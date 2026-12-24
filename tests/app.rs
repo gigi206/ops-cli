@@ -3241,6 +3241,121 @@ fn with_deps_imports_the_bundle_and_the_group_it_reaches_through_it() {
     );
 }
 
+/// A profile that names a bundle twice asks for one file of it: `--with-deps` writes it once, and
+/// what comes after it, and the plain import names one command for it.
+#[test]
+fn a_bundle_a_profile_names_twice_is_imported_once() {
+    let fx = Project::new("app");
+    fx.catalogue(
+        "net-groups",
+        "demo-lane",
+        "entries = [\"api.example.com\"]\n",
+    );
+    fx.catalogue(
+        "bundle",
+        "demo-tool",
+        "allow = [\"@demo-lane\"]\n[packages]\ntool = \"nix:hello\"\n",
+    );
+    let profile = fx.catalogue(
+        "app",
+        "demo-app",
+        "cmd = \"demo\"\nuse = [\"demo-tool\", \"demo-tool\"]\n",
+    );
+    let out = fx.run_with_path(&["app", "import"], &profile, &["--with-deps"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(fx.bundle_path("demo-tool").exists(), "{}", text(&out));
+    assert!(fx.group_path("demo-lane").exists(), "{}", text(&out));
+
+    std::fs::remove_file(fx.bundle_path("demo-tool")).unwrap();
+    let plain = fx.run_with_path(&["app", "import", "--force"], &profile, &[]);
+    assert_eq!(
+        text(&plain).matches("sbx bundle import").count(),
+        1,
+        "{}",
+        text(&plain)
+    );
+}
+
+/// The copy a forced import keeps goes back under the name it was kept from, for the three kinds of
+/// file an import writes, and the file it replaces is kept in its turn. A bundle's goes away with
+/// the bundle, as a profile's does with the app.
+#[test]
+fn importing_the_kept_copy_puts_the_previous_file_back() {
+    let fx = Project::new("app");
+    let kinds: [(&str, &[&str], std::path::PathBuf, [&str; 2]); 3] = [
+        (
+            "app",
+            &["app", "import"],
+            fx.profile_path("demo"),
+            ["cmd = \"one\"\n", "cmd = \"two\"\n"],
+        ),
+        (
+            "bundle",
+            &["bundle", "import"],
+            fx.bundle_path("demo"),
+            [
+                "[packages]\none = \"nix:hello\"\n",
+                "[packages]\ntwo = \"nix:hello\"\n",
+            ],
+        ),
+        (
+            "net-groups",
+            &["net", "groups", "import"],
+            fx.group_path("demo"),
+            [
+                "entries = [\"one.example.com\"]\n",
+                "entries = [\"two.example.com\"]\n",
+            ],
+        ),
+    ];
+    for (kind, verb, dest, [first, second]) in &kinds {
+        for body in [first, second] {
+            let file = fx.catalogue(kind, "demo", body);
+            let out = fx.run_with_path(&[*verb, &["--force"]].concat(), &file, &[]);
+            assert!(out.status.success(), "{}", text(&out));
+        }
+        let kept = dest.with_extension("toml.replaced");
+        let out = fx.run_with_path(&[*verb, &["--force"]].concat(), &kept, &[]);
+        assert!(out.status.success(), "{kind}: {}", text(&out));
+        let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap_or_default();
+        assert_eq!(
+            (read(dest).as_str(), read(&kept).as_str()),
+            (*first, *second),
+            "{kind}: {}",
+            text(&out)
+        );
+        assert!(
+            !dest.with_extension("toml.toml").exists(),
+            "{kind}: a second file was written: {}",
+            text(&out)
+        );
+    }
+    for (verb, dest) in [("app", &kinds[0].2), ("bundle", &kinds[1].2)] {
+        let out = fx.run(&[verb, "rm", "demo"]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(
+            !dest.exists() && !dest.with_extension("toml.replaced").exists(),
+            "`sbx {verb} rm` left the copy: {}",
+            text(&out)
+        );
+    }
+}
+
+/// A file that is not what its import reads is a bad argument, exit `2`, for the three kinds.
+#[test]
+fn an_import_of_the_wrong_file_is_a_usage_error() {
+    let fx = Project::new("app");
+    for (kind, verb) in [
+        ("app", &["app", "import"][..]),
+        ("bundle", &["bundle", "import"]),
+        ("net-groups", &["net", "groups", "import"]),
+    ] {
+        let file = fx.catalogue(kind, "demo", "no_such_key = = 1\n");
+        let out = fx.run_with_path(verb, &file, &[]);
+        assert_eq!(out.status.code(), Some(2), "{kind}: {}", text(&out));
+    }
+}
+
 #[test]
 fn with_deps_writes_nothing_at_all_when_a_reference_has_no_file() {
     let fx = Project::new("app");

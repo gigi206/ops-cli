@@ -160,8 +160,9 @@ A forced overwrite is the one import that can lose work, since a declared group 
 an entry added by hand on this machine, and a group is policy: dropping an entry narrows
 what an app may reach, adding one widens it. So it keeps the file it replaced beside it as
 `<name>.toml.replaced`, and names both what the incoming group no longer declares and what
-it declares on top. Re-import that copy to put the previous group back. A re-import that
-changes nothing keeps no copy and reports no loss.
+it declares on top. Re-import that copy with `--force` to put the previous group back: it is
+filed under the name it was kept from. A re-import that changes nothing keeps no copy and reports
+no loss.
 
 Imported groups are **inert** until a `[network]` `allow`/`deny` list references them
 with `@name`.

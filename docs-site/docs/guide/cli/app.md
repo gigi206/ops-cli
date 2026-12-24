@@ -363,7 +363,8 @@ Importing over a profile that already exists needs `--force`; without it the exi
 is refused, not replaced. A forced import is the one import that can lose work, since the
 profile on disk may carry a rule, a credential or a package added by hand on this machine.
 So it names the settings the incoming file no longer sets, and keeps the bytes it replaced
-beside the profile as `<name>.toml.replaced`, to read a per-machine setting back from. That
+beside the profile as `<name>.toml.replaced`, to read a per-machine setting back from, or to
+put the previous profile back by importing that file with `--force`. That
 copy is not itself a profile (only `*.toml` files are read as profiles) and goes away with
 `sbx app rm <name>`. A re-import of an identical file keeps no copy and reports no loss.
 

@@ -116,8 +116,10 @@ sbx: warning: replaced bundle `demo`, which declared 1 line the new one does not
      per-machine entry can be read back and re-imported
 ```
 
-Putting the entry back is `sbx bundle import --force ~/.config/sbx/bundles/demo.toml.replaced`.
-A re-import that changes nothing keeps no copy and reports no loss.
+Putting the entry back is `sbx bundle import --force ~/.config/sbx/bundles/demo.toml.replaced`:
+the copy is filed under the name it was kept from, and keeps in its turn the bundle it replaces.
+It goes away with `sbx bundle rm demo`. A re-import that changes nothing keeps no copy and reports
+no loss.
 
 Because an import is the one moment you consciously take in another author's data, a
 bundle that would grant anything beyond the tools it installs and their environment

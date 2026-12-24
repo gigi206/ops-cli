@@ -504,13 +504,19 @@ pub(crate) fn import_args(
     }
 }
 
-/// The name an imported file is filed under: `--as`, else the source file's stem. It keys an
+/// The name an imported file is filed under: `--as`, else the source file's stem, or for the copy a
+/// forced import kept the name it was kept from, so that importing the copy puts it back. It keys an
 /// on-disk file, so a stem that is not usable UTF-8 is refused rather than guessed at.
 pub(crate) fn imported_name(args: &ImportArgs, path: &[&str]) -> Result<String, ExitCode> {
     if let Some(name) = &args.as_name {
         return Ok(name.clone());
     }
-    match args.file.file_stem().and_then(|s| s.to_str()) {
+    let kept_from = args
+        .file
+        .file_name()
+        .and_then(|name| name.to_str()?.strip_suffix(KEPT_SUFFIX))
+        .filter(|name| !name.is_empty());
+    match kept_from.or_else(|| args.file.file_stem().and_then(|s| s.to_str())) {
         Some(s) => Ok(s.to_string()),
         None => {
             diag::error(&format!(
@@ -551,6 +557,18 @@ pub(crate) fn hint_at_as_name(args: &ImportArgs) {
 /// permissions, because `rename` replaces the entry rather than the inode's bits.
 pub(crate) fn keep_replaced_file(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     crate::sandbox::atomicfile::write_atomic_mode(dest, bytes, Some(0o600))
+}
+
+/// What follows the name of an imported config file in the name of the copy that a forced import
+/// keeps of it, beside it. Only a `*.toml` file is read as configuration, so the copy never is.
+const KEPT_SUFFIX: &str = ".toml.replaced";
+
+/// Remove the copy a forced import kept of the file `name` in `dir`, if there is one. Called from
+/// every path that removes such a file: the copy belongs to it, not to the directory, and one left
+/// behind would outlive it and read as one that is still there. Best-effort: a missing copy is the
+/// common case, and a removal that fails must not fail the removal of the file.
+pub(crate) fn drop_replaced_copy(dir: &Path, name: &str) {
+    let _ = std::fs::remove_file(dir.join(format!("{name}{KEPT_SUFFIX}")));
 }
 
 /// One imported config file that a forced import replaced: the bytes that were there, and where
@@ -696,7 +714,7 @@ pub(crate) fn install_named_file(
     }
     let replaced = match std::fs::read(&dest) {
         Ok(previous) if previous != bytes => {
-            let kept = dir.join(format!("{name}.toml.replaced"));
+            let kept = dir.join(format!("{name}{KEPT_SUFFIX}"));
             match keep_replaced_file(&kept, &previous) {
                 Ok(()) => Some(ReplacedFile { previous, kept }),
                 Err(e) => {
@@ -903,9 +921,9 @@ pub(crate) struct MissingRef {
     pub(crate) file: Option<PathBuf>,
 }
 
-/// The entries of `referenced` that `declared` does not carry, each paired with the sibling file
-/// that declares it. Caller order is preserved: a profile's `use` is authored order, and group
-/// references arrive sorted and deduplicated from `config::group_refs`.
+/// The entries of `referenced` that `declared` does not carry, each once and paired with the
+/// sibling file that declares it. Caller order is preserved: a profile's `use` is authored order,
+/// and may name a bundle twice.
 pub(crate) fn missing_refs<D, T>(
     referenced: &[String],
     declared: &std::collections::BTreeMap<String, D>,
@@ -913,9 +931,10 @@ pub(crate) fn missing_refs<D, T>(
     dir: &str,
     read: impl Fn(&std::path::Path) -> Result<std::collections::BTreeMap<String, T>, String>,
 ) -> Vec<MissingRef> {
+    let mut seen = std::collections::BTreeSet::new();
     referenced
         .iter()
-        .filter(|name| !declared.contains_key(*name))
+        .filter(|name| !declared.contains_key(*name) && seen.insert(*name))
         .map(|name| MissingRef {
             name: name.clone(),
             file: fragment_beside(src, dir, name, &read),
@@ -950,7 +969,7 @@ pub(crate) fn import_remedy(verb: &str, missing: &[MissingRef]) -> String {
     missing
         .iter()
         .filter_map(|m| m.file.as_ref())
-        .map(|p| format!("`sbx {verb} {}`", crate::diag::visible_path(p)))
+        .map(|p| format!("`sbx {verb} {}`", crate::config::manage::path_word(p)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -1583,6 +1602,11 @@ mod tests {
                 &[missing("a", Some("examples/bundle/a.toml")), b]
             ),
             "`sbx bundle import examples/bundle/a.toml`, `sbx bundle import examples/bundle/b.toml`",
+        );
+        // The path is one word of the shell the command is pasted in.
+        assert_eq!(
+            super::import_remedy("bundle import", &[missing("a", Some("/my files/a.toml"))]),
+            "`sbx bundle import '/my files/a.toml'`",
         );
         // One unresolved name returns the WHOLE clause to the placeholder. Naming the subset would
         // read as the complete remedy and leave the unnamed reference undeclared and unmentioned.

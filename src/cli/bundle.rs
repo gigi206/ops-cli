@@ -99,6 +99,7 @@ fn bundle_rm(args: &[OsString]) -> ExitCode {
         let path = dir.join(format!("{name}.toml"));
         match std::fs::remove_file(&path) {
             Ok(()) => {
+                crate::cli::drop_replaced_copy(&dir, name);
                 outln!(
                     "{}",
                     crate::cli::confirm::render_removed(Some("bundle"), name, &pal)

@@ -640,7 +640,7 @@ fn app_import(args: &[OsString]) -> ExitCode {
                 "sbx: {} is not a valid app profile: {e}",
                 diag::visible_path(src_path)
             ));
-            return ExitCode::FAILURE;
+            return ExitCode::from(2);
         }
     };
 
@@ -1030,13 +1030,10 @@ fn report_missing_refs(name: &str, bundles: &[super::MissingRef], groups: &[supe
     }
 }
 
-/// Remove the copy a `--force` import kept, if there is one. Called from every path that removes a
-/// profile: the copy belongs to the profile, not to the directory, and one left behind would
-/// outlive the app and read as a profile that is still there. Best-effort — a missing copy is the
-/// common case, and a removal that fails must not fail the removal of the app.
+/// [`crate::cli::drop_replaced_copy`] for the profile of `name`.
 fn drop_replaced_copy(name: &str) {
     if let Some(dir) = config::profiles_dir() {
-        let _ = std::fs::remove_file(dir.join(format!("{name}.toml.replaced")));
+        crate::cli::drop_replaced_copy(&dir, name);
     }
 }
 
