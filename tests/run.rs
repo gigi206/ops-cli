@@ -1135,6 +1135,63 @@ echo "o:$(touch "${P%/*/*}/own" 2>/dev/null && echo OK || echo FAIL)"
     }
 }
 
+/// A declared operation runs in a cage of its own, which mounts the project read-only: launched
+/// from the home, that is the home, with sbx's own directories in it. The operation finds them in
+/// place and empty, or the agent would read through it what its own cage closes. A bind that lies
+/// in one has the agent's cage show that one, and the operation, which mounts no bind, still finds
+/// it empty.
+#[test]
+fn a_task_launched_from_the_home_does_not_show_the_control_plane() {
+    let (_home, h) = control_plane_home("cpt");
+    let [share, state, config] = [DATA_REL, STATE_REL, CONFIG_REL].map(|rel| h.join(rel));
+    let mount = TmpDir::prefixed("r", "cptm");
+    let marker = trust_marker(&state);
+    let pointer = share.join("sbx/storage.toml");
+    let image = share.join("sbx-storage.btrfs");
+    std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+    std::fs::write(&pointer, format!("image = \"{}\"\n", image.display())).unwrap();
+    std::fs::write(&image, b"VOLUME").unwrap();
+    std::fs::write(h.join("own"), b"MINE").unwrap();
+    let global = config.join("sbx/sbx.toml");
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    let bound = config.join("sbx/bound");
+    std::fs::write(&bound, b"BOUND\n").unwrap();
+    std::fs::write(
+        &global,
+        format!(
+            "binds = [{}]\n[task.show]\ncmd = [\"cat\", \"{{file}}\"]\n\
+             params = {{ file = \"^[A-Za-z0-9/._-]+$\" }}\n",
+            common::toml_str(&bound)
+        ),
+    )
+    .unwrap();
+    let elsewhere = TmpDir::prefixed("r", "cptp");
+    probe_or_skip!(
+        "a task launched from the home",
+        probe_without_pins(elsewhere.path(), mount.path())
+    );
+
+    let script = r#"cat "$1"
+        for f in "$@"; do
+            echo "$(sbx task run show -p "file=$f" 2>/dev/null || echo CLOSED)"
+        done"#;
+    let out = sh_command(
+        &h,
+        [&share, &state, &config],
+        script,
+        &[&bound, &h.join("own"), &marker, &pointer, &image, &global],
+    )
+    .env("SBX_DATA_DIR", mount.path().join("sbx"))
+    .output()
+    .expect("spawn sbx run");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "BOUND\nCLOSED\nMINE\nCLOSED\nCLOSED\nCLOSED\nCLOSED\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A project beside the trust store, under a read-write bind of the home, has a directory above it
 /// that is also one of the control plane's pins, and another that is none. Both are held, and
 /// holding them leaves the pins on top: the trust store beneath the shared one stays read-only and

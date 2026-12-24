@@ -262,6 +262,9 @@ pub(crate) struct TaskEngine {
     /// The session's `[fs]` masks and the decoys they mount, when the config declared any. Every
     /// task cage re-emits them over its own project bind, minus what that task's `unmask` lifts.
     fs_masks: Option<(super::fsmask::Expanded, super::fsmask::Decoys)>,
+    /// The pins that close sbx's own directories where the project contains one, laid over every
+    /// task cage's project bind. See [`TaskEngine::with_control_plane_pins`].
+    control_plane_pins: Vec<super::binds::ExtraBind>,
     /// The session's `[redact] min_len`: the shortest credential an invocation builds a needle for.
     /// Held by the engine rather than read per invocation so a task's output and the session's own
     /// egress are watched to the same depth — they are the two renderings of one floor.
@@ -509,6 +512,7 @@ impl TaskEngine {
             running: Arc::new(Mutex::new(BTreeMap::new())),
             notify: None,
             fs_masks: None,
+            control_plane_pins: Vec::new(),
             redact_min_len,
             brokers: Vec::new(),
             egress_log: None,
@@ -562,6 +566,18 @@ impl TaskEngine {
         decoys: super::fsmask::Decoys,
     ) -> Self {
         self.fs_masks = Some((masks, decoys));
+        self
+    }
+
+    /// Close sbx's own directories in every task cage this engine builds, where the project
+    /// contains them: launched from the home, the project is the home. An operation that takes a
+    /// path would otherwise read to the agent what the agent's own cage closes.
+    ///
+    /// `pins` are the ones of the project mounted alone and read-only, which is what a task cage
+    /// mounts of the host: not the agent's, which also answer for the config's binds. No `unmask`
+    /// lifts one.
+    pub(crate) fn with_control_plane_pins(mut self, pins: Vec<super::binds::ExtraBind>) -> Self {
+        self.control_plane_pins = pins;
         self
     }
 
@@ -1230,6 +1246,7 @@ impl TaskEngine {
         // `unmask` names it, so declaring a mask does not quietly open it to whatever operations
         // the session happens to offer. Only `deny` is carried; the project is already read-only
         // here, so a `readonly` entry would restate what this cage's shape says.
+        let mut pins = self.control_plane_pins.clone();
         if let Some((masks, decoys)) = &self.fs_masks {
             let (mask_mounts, unused) =
                 super::fsmask::task_mounts(masks, decoys, &self.project, &task.unmask);
@@ -1239,6 +1256,9 @@ impl TaskEngine {
                 // the same answer rather than the only one.
                 crate::diag::warn_config(&format!("task `{}`: {warning}", task.name));
             }
+            // A mask this task keeps closes what lies beneath it already, and a pin has nothing to
+            // land on there. One its `unmask` lifts leaves the pin to do it.
+            pins.retain(|pin| !mask_mounts.iter().any(|m| pin.dest.starts_with(m.dest())));
             mounts.extend(mask_mounts);
         }
         SandboxSpec::new(
@@ -1252,7 +1272,19 @@ impl TaskEngine {
         // is the one number naming this invocation everywhere else it is named, and a cage shown in
         // `systemctl --user` or `systemd-cgls` reads back to the invocation that stood it up.
         .map(|s| s.with_cage_slug(format!("{}-task{invocation}", self.slug)))
-        .map_err(|e| format!("cannot build the task cage: {e:?}"))
+        .map_err(|e| format!("cannot build the task cage: {e:?}"))?
+        .with_pins(&pins)
+        .map_err(|unlaid| {
+            let paths: Vec<String> = unlaid
+                .iter()
+                .map(|pin| crate::diag::visible_path(&pin.dest))
+                .collect();
+            format!(
+                "cannot build the task cage: the project contains sbx's own {}, which cannot be \
+                 closed there",
+                paths.join(", ")
+            )
+        })
     }
 
     /// Run the assembled cage, capturing both streams up to the task's ceiling and killing it at the
@@ -2884,6 +2916,7 @@ impl TaskEngine {
     pub(crate) fn inventory_only(tasks: Vec<crate::config::TaskSpec>) -> Self {
         Self {
             fs_masks: None,
+            control_plane_pins: Vec::new(),
             notify: None,
             brokers: Vec::new(),
             egress_log: None,

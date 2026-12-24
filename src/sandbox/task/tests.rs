@@ -875,6 +875,7 @@ fn a_networked_task_carries_the_egress_forwarder_and_a_local_one_does_not() {
 fn engine_with_pool(pool: &Path, tasks: Vec<TaskSpec>) -> TaskEngine {
     TaskEngine {
         fs_masks: None,
+        control_plane_pins: Vec::new(),
         notify: None,
         brokers: Vec::new(),
         egress_log: None,
@@ -1652,6 +1653,78 @@ fn a_task_declaring_output_gets_one_writable_directory() {
         "the output directory must be the only writable bind: {:?}",
         spec.mounts()
     );
+}
+
+/// The directories of sbx that the project contains are closed in a task's cage, over the project
+/// and whatever the masks say of them: a mask the task keeps closes a root beneath it by itself,
+/// and one its `unmask` lifts leaves the root closed.
+#[test]
+fn a_task_cage_closes_the_control_plane_the_project_contains() {
+    let root = crate::testutil::TmpDir::new();
+    let engine = engine_with_project(root.path(), vec![task()]);
+    let project = engine.project.clone();
+    let state = project.join(".local/state");
+    std::fs::create_dir_all(&state).expect("a directory to mask");
+    let decoys = crate::sandbox::fsmask::stage_decoys(&root.path().join("mask")).unwrap();
+    let pin = |dest: PathBuf| super::super::binds::ExtraBind {
+        src: decoys.dir.clone(),
+        dest,
+        writable: false,
+    };
+    let (config, trusted) = (project.join(".config/sbx"), state.join("sbx/trusted"));
+    let engine = engine.with_control_plane_pins(vec![pin(config.clone()), pin(trusted.clone())]);
+    let expanded = crate::sandbox::fsmask::Expanded {
+        denied: vec![crate::sandbox::fsmask::Masked {
+            path: state.clone(),
+            is_dir: true,
+            pattern: String::from(".local/state/"),
+            builtin: false,
+        }],
+        ..Default::default()
+    };
+    let masked = engine.clone().with_fs_masks(expanded, decoys.clone());
+
+    // What a cage closes of the project, and that the project is mounted before any of it.
+    let closed = |engine: &TaskEngine, unmask: &[&str]| -> Result<Vec<PathBuf>, String> {
+        let mut task = task();
+        task.unmask = unmask.iter().map(|entry| entry.to_string()).collect();
+        let nothing = Invocation {
+            number: 1,
+            proxy_binds: &[],
+            tcp: &Default::default(),
+            output: None,
+        };
+        let spec = engine.build_spec(vec![OsString::from("cat")], &[], &task, &nothing)?;
+        let at = spec.mounts().iter().position(|m| m.dest() == project);
+        let mut closed = Vec::new();
+        for (i, m) in spec.mounts().iter().enumerate() {
+            if let Mount::RoBind { src, dest } = m
+                && *src == decoys.dir
+            {
+                assert!(at.is_some_and(|at| at < i), "{:?}", spec.mounts());
+                closed.push(dest.clone());
+            }
+        }
+        closed.sort();
+        Ok(closed)
+    };
+    assert_eq!(
+        closed(&engine, &[]).unwrap(),
+        [config.clone(), trusted.clone()]
+    );
+    assert_eq!(
+        closed(&masked, &[]).unwrap(),
+        [config.clone(), state.clone()]
+    );
+    assert_eq!(
+        closed(&masked, &[".local/state"]).unwrap(),
+        [config, trusted]
+    );
+
+    // One with nothing of the project to land on is not left open: the task does not run.
+    let stray = engine.with_control_plane_pins(vec![pin(root.path().join("elsewhere"))]);
+    let why = closed(&stray, &[]).expect_err("a root that cannot be closed");
+    assert!(why.contains("elsewhere"), "{why}");
 }
 
 /// And a task that declares none gets no writable path at all — the property the whole task cage

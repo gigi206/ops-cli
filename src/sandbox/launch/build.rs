@@ -290,6 +290,22 @@ fn pin_decoys(
     crate::sandbox::fsmask::stage_decoys(&dir).map(Some)
 }
 
+/// The control-plane pins of a cage that mounts `sources`, ready to be laid, and the decoys they
+/// are bound from where one is needed: `staged`, or ones staged here.
+fn control_plane_binds(
+    data_dir: &Path,
+    staged: Option<&crate::sandbox::fsmask::Decoys>,
+    sources: &[crate::config::Bind],
+) -> io::Result<(
+    Vec<binds::ExtraBind>,
+    Option<crate::sandbox::fsmask::Decoys>,
+)> {
+    let wanted = crate::config::control_plane_pins(sources);
+    let decoys = pin_decoys(data_dir, staged, &wanted, sources)?;
+    let pins = establish_control_plane_pins(&wanted, sources, decoys.as_ref())?;
+    Ok((pins, decoys))
+}
+
 /// The host-side resources a launch must keep alive for the whole session — a filtering egress
 /// proxy, an forward loopback forwarder, or both — returned by [`build()`] and held by the
 /// supervisor paths ([`run_supervised`], the `--detach` child) so the proxy/forwarder threads
@@ -3182,16 +3198,24 @@ pub(super) fn build(
     if refused {
         return Err(ExitCode::FAILURE);
     }
-    let wanted = crate::config::control_plane_pins(&sources);
-    let pins = match pin_decoys(
-        prep.layout.data_dir(),
-        fs.decoys.as_ref(),
-        &wanted,
-        &sources,
-    )
-    .and_then(|decoys| establish_control_plane_pins(&wanted, &sources, decoys.as_ref()))
-    {
-        Ok(pins) => pins_clear_of_masks(pins, &fs.masks, &fs.binds),
+    let data_dir = prep.layout.data_dir();
+    let laid =
+        control_plane_binds(data_dir, fs.decoys.as_ref(), &sources).and_then(|(pins, decoys)| {
+            // A task's cage mounts the project, read-only, and none of the config's binds: its pins
+            // are worked out from that mount alone, and a root the agent's cage shows itself, for a
+            // bind that lies in it, is closed there. One set of decoys serves both cages, since
+            // staging a second would replace the first.
+            let of_tasks = if prep.cfg.tasks.is_empty() {
+                Vec::new()
+            } else {
+                let staged = fs.decoys.as_ref().or(decoys.as_ref());
+                let project = pin_sources(&[], &prep.cwd, false);
+                control_plane_binds(data_dir, staged, &project)?.0
+            };
+            Ok((pins, of_tasks))
+        });
+    let (pins, task_pins) = match laid {
+        Ok((pins, of_tasks)) => (pins_clear_of_masks(pins, &fs.masks, &fs.binds), of_tasks),
         Err(e) => {
             // Fail closed: if a pin cannot be established the containing bind would leave the root
             // open, so abort the launch rather than run with a gap. An extreme case — a mkdir
@@ -3550,7 +3574,8 @@ pub(super) fn build(
                 egress_guard
                     .as_ref()
                     .map(crate::sandbox::egress::Egress::event_log),
-            );
+            )
+            .with_control_plane_pins(task_pins);
             // Carry the session's `[fs]` masks into every task cage, so a denied path is closed
             // there too unless the task's own `unmask` names it. The decoys are the ones this
             // launch already staged: a task cage is derived from the agent's, and pointing it at a

@@ -108,7 +108,7 @@ let a cloned repository pre-approve itself.
 
 ## Why the control plane is under `$HOME`
 
-All three trees live under your home directory, which means a broad read-write
+All three trees live under your home directory by default, which means a broad read-write
 [`binds`](../configuration/binds) could in principle expose them to a cage. `sbx`
 prevents that: a read-write bind at or inside one of these directories is forced
 read-only, and a broad bind that merely contains them keeps each pinned read-only in
