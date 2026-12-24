@@ -27,14 +27,16 @@
 //!   under `sbx` or `sbx · <session>` ([`super::notify_sink`]), and those carry the copy-and-paste
 //!   command that widens a launch's network policy — so a cage free to spell its own `app_name`
 //!   could ask the user, in sbx's own voice, to open a hole for it. The same line is reachable by a
-//!   second route, and it is closed with it: a daemon that is handed a `desktop-entry` hint resolves
-//!   it to an installed host application and renders the toast under *that* application's name and
-//!   icon, ahead of the arguments it was called with, so those hints are dropped
-//!   ([`HOST_IDENTITY_HINTS`]).
+//!   second route, and it is closed with it: a daemon takes the name and icon it renders a toast
+//!   under from a hint, ahead of the arguments it was called with. The specification's own is
+//!   `desktop-entry`, and daemons add theirs, KDE's `x-kde-display-appname` among them, so no hint
+//!   crosses but the ones listed as harmless ([`RELAYED_HINTS`]).
 //! - **Host files.** The icon a daemon renders is a path *the daemon* opens, host-side, in its own
-//!   process. A relayed `app_icon` is therefore reduced to a bare theme name and the hints that name
-//!   a file are dropped ([`relayed_app_icon`], [`HOST_PATH_HINTS`]); a caged app has no host path
-//!   worth naming in any case, since everything it can see is inside the cage.
+//!   process. A relayed `app_icon` is therefore reduced to a bare theme name, the hints that name a
+//!   file do not cross ([`theme_name`], [`RELAYED_HINTS`]), and neither does a body's markup past
+//!   bold, italic and underline, since an image there names a file and a link names whatever the
+//!   user's click opens ([`relayed_markup`]). A caged app has no host path worth naming in any case,
+//!   since everything it can see is inside the cage.
 //! - **Unbounded text.** The cage writes the words of a toast; it does not get to decide how many
 //!   are rendered. The summary, the body and each action label are cut to a ceiling, and the action
 //!   list to a length ([`bounded`], [`SUMMARY_MAX`], [`BODY_MAX`], [`ACTIONS_MAX`]). Without one,
@@ -52,11 +54,10 @@
 //!   with `LimitsExceeded` and forwarded nowhere. The legitimate case it refuses is stated rather
 //!   than implied: an `image-data` icon of 512 by 512 RGBA pixels no longer fits, where a 256 by
 //!   256 one takes a quarter of the ceiling. What *is* ruled on hint by hint is which hints cross
-//!   at all: those that name a host file for the daemon to open ([`HOST_PATH_HINTS`]) and those
-//!   that name the application the daemon renders the toast as ([`HOST_IDENTITY_HINTS`]), and, for
-//!   one of the rest, which value ([`capped_urgency`]). The trigger to revisit: a hint the cage can
-//!   make the host daemon persist or execute, or one that decides something the arguments above
-//!   were held to, where the question stops being size.
+//!   at all ([`RELAYED_HINTS`]) and, for two of them, which value ([`capped_urgency`],
+//!   [`theme_name`]). The trigger to revisit: a hint of the specification the cage can make the host
+//!   daemon persist or execute, or one that decides something the arguments above were held to,
+//!   where the question stops being size.
 //! - **Insistence.** Two fields ask the desktop to keep a toast on screen until a person clicks it
 //!   away: `urgency = critical` and `expire_timeout = 0`. Neither is something sbx sends for its
 //!   own announcements — [`super::notify_sink`] writes the reason, that a toast which must be
@@ -559,38 +560,92 @@ impl OwnedIds {
 /// glance, and a marker that starts the same way as the thing it is distinguishing from is not one.
 const RELAYED_BY: &str = "sandboxed";
 
-/// Hints that name a **file for the host daemon to open**, dropped from every relayed call.
+/// The hints that cross to the host daemon: the ones the Desktop Notifications Specification
+/// defines, less those that name something of the host's. Every other hint is dropped.
 ///
-/// A notification daemon fetches an `image-path` (and its deprecated `image_path` spelling) and a
-/// `sound-file` itself, host-side, in its own process — so a hint forwarded verbatim points a host
-/// process at a host path the cage chose, sbx's own mark under the data directory included. Nothing
-/// legitimate is lost: a caged app's paths name files inside the cage, where the host daemon cannot
-/// follow them anyway.
+/// What the specification defines and is not here:
 ///
-/// The in-band pixel hints (`image-data`, `icon_data`) are deliberately **not** here: they carry the
-/// image rather than a path to one, so they open nothing, and they are how an ordinary application
-/// puts an avatar or a cover on its own notification.
-const HOST_PATH_HINTS: &[&str] = &["image-path", "image_path", "sound-file"];
+/// - `image-path` (and its deprecated `image_path` spelling) and `sound-file` name a **file the
+///   daemon opens** itself, host-side, in its own process. Forwarded verbatim they point a host
+///   process at a host path the cage chose, sbx's own mark under the data directory included.
+///   Nothing legitimate is lost: a caged app's paths name files inside the cage, where the host
+///   daemon cannot follow them.
+/// - `desktop-entry` names an **installed host application**, under whose name and icon the daemon
+///   then draws the notification, ahead of the `app_name` and `app_icon` arguments it was called
+///   with. Forwarded it hands the cage the one line [`relayed_app_name`] exists to own.
+/// - `action-icons` has the daemon read each action's id as the name of an icon, and an id crosses
+///   as the app wrote it ([`Served::relayed_actions`]), a path included. The buttons show their
+///   labels.
+///
+/// A list of what crosses rather than of what does not, because each daemon adds hints of its own
+/// and some do what those two do: KDE's `x-kde-display-appname` replaces the application's name
+/// outright.
+///
+/// The in-band pixel hints ([`PIXEL_HINTS`]) are here: they carry the image rather than a path to
+/// one, so they open nothing, and they are how an ordinary application puts an avatar or a cover on
+/// its own notification.
+const RELAYED_HINTS: &[&str] = &[
+    "category",
+    "icon_data",
+    "image-data",
+    "image_data",
+    "resident",
+    "sound-name",
+    "suppress-sound",
+    "transient",
+    "urgency",
+    "x",
+    "y",
+];
 
 /// The in-band pixel hints, which carry an image as `(iiibiiay)` and cross whole: the one structured
 /// value a relayed hint may have.
 const PIXEL_HINTS: &[&str] = &["image-data", "image_data", "icon_data"];
 
-/// Hints that name an **installed host application** for the daemon to render the toast as, dropped
-/// from every relayed call.
+/// The capabilities of the host daemon a caged app is told of: the ones whose feature works through
+/// the relay.
 ///
-/// A daemon resolves `desktop-entry` (and the vendor spellings of the same hint) to a `.desktop`
-/// file installed on the host, and then draws the notification under *that* application's name and
-/// icon — ahead of the `app_name` and `app_icon` arguments it was called with. Forwarded verbatim it
-/// hands the cage the one line [`relayed_app_name`] exists to own, and loads a host file of the
-/// cage's choosing by the same route [`HOST_PATH_HINTS`] closes. Nothing legitimate is lost: a caged
-/// app's own desktop entry lives inside the cage, where the host daemon has nothing to resolve.
-const HOST_IDENTITY_HINTS: &[&str] = &[
-    "desktop-entry",
-    "desktop_entry",
-    "x-gnome-desktop-entry",
-    "x-kde-desktop-entry",
+/// An app offers what the daemon says it can do, so naming a capability the relay does not carry
+/// costs the user something: under `inline-reply` the app shows a field to answer in, and the answer
+/// comes back in a signal that does not cross. `body-images` and `body-hyperlinks` name markup that
+/// [`relayed_markup`] escapes, and a daemon's own capabilities announce hints that are not in
+/// [`RELAYED_HINTS`].
+const RELAYED_CAPABILITIES: &[&str] = &[
+    "actions",
+    "body",
+    "body-markup",
+    "icon-multi",
+    "icon-static",
+    "persistence",
+    "sound",
 ];
+
+/// The markup a relayed body keeps, as the specification spells it.
+const RELAYED_TAGS: &[&str] = &["<b>", "</b>", "<i>", "</i>", "<u>", "</u>"];
+
+/// `body` with every tag but [`RELAYED_TAGS`] turned into the text it is written as.
+///
+/// The specification lets a body carry an image, which names a file the *daemon* opens, and a link,
+/// which the user's click opens on the host. Every `<` that does not begin one of the kept tags is
+/// escaped, rather than the two others being looked for: how much of a malformed tag a daemon still
+/// reads as one is the daemon's parser to say. An entity the app wrote itself crosses as it is.
+fn relayed_markup(body: &str) -> String {
+    let mut relayed = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(at) = rest.find('<') {
+        relayed.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(tag) = RELAYED_TAGS.iter().find(|tag| rest.starts_with(**tag)) {
+            relayed.push_str(tag);
+            rest = &rest[tag.len()..];
+        } else {
+            relayed.push_str("&lt;");
+            rest = &rest[1..];
+        }
+    }
+    relayed.push_str(rest);
+    relayed
+}
 
 /// `urgency = critical`, the level that pins a toast on screen until it is dismissed by hand.
 ///
@@ -650,20 +705,22 @@ fn relayed_app_name(app_name: &str) -> String {
     }
 }
 
-/// The icon a relayed notification is announced with: a bare freedesktop theme name, or none.
+/// `name` when it is a bare freedesktop theme name, and nothing otherwise: what a relayed
+/// notification's icon and its `sound-name` are held to.
 ///
 /// `app_icon` is either a theme name the daemon resolves or a filename the daemon **opens**, and the
 /// daemon is a host process — so a path here is the cage naming a host file for something else to
 /// read. Anything shaped like a path or a URI is therefore dropped and the toast simply carries no
 /// icon; a bare name is kept, since resolving it against the user's own theme reaches nothing the
-/// cage chose. See [`HOST_PATH_HINTS`] for the hints that carry the same thing by another route.
-fn relayed_app_icon(app_icon: &str) -> &str {
+/// cage chose. A `sound-name` is resolved in the sound theme the same way. See [`RELAYED_HINTS`] for
+/// the hints that name a file by another route.
+fn theme_name(name: &str) -> &str {
     // A path carries a separator and a URI a scheme's colon — `file:notes` names a file relative
     // to the daemon's own directory with neither a slash nor a root. A theme name carries none.
-    if app_icon.contains(['/', '\\', ':']) {
+    if name.contains(['/', '\\', ':']) {
         return "";
     }
-    app_icon
+    name
 }
 
 /// The most characters a relayed notification's summary may carry. A summary is the one line a
@@ -755,8 +812,9 @@ impl Served {
         .0
     }
 
-    /// The hints that cross, by the type of their value: a string, redacted like the summary; a
-    /// number or a boolean, which carries no text; and the in-band pixel hints ([`PIXEL_HINTS`]),
+    /// The hints of [`RELAYED_HINTS`] that cross, by the type of their value: a string, redacted
+    /// like the summary; a number or a boolean, which carries no text; and the in-band pixel hints
+    /// ([`PIXEL_HINTS`]),
     /// whose structure holds an image and not words. Anything else — an array, a dictionary, a
     /// variant wrapping a string, an object path — is dropped: each is a place a credential could
     /// ride past a redaction that reads strings alone, and no hint of the specification is one.
@@ -767,12 +825,16 @@ impl Served {
         use zbus::Variant;
         hints
             .into_iter()
+            .filter(|(name, _)| RELAYED_HINTS.contains(&name.as_str()))
             .filter_map(|(name, value)| {
                 if PIXEL_HINTS.contains(&name.as_str()) {
                     return Some((name, value));
                 }
                 match &*value {
                     Variant::Str(text) => {
+                        if name == "sound-name" && theme_name(text) != text.as_str() {
+                            return None;
+                        }
                         let clean = self.redacted(text.to_string());
                         if clean == text.as_str() {
                             return Some((name, value));
@@ -797,6 +859,45 @@ impl Served {
             .collect()
     }
 
+    /// The body as the host daemon is handed it: through [`relayed_markup`], unless the daemon says
+    /// it renders no markup, where an escape would show as the characters it is made of.
+    ///
+    /// The daemon is asked only about a body the escaping changes, and each time, so the answer is
+    /// that of the daemon about to be handed it. One that does not answer is taken to render markup.
+    async fn relayed_body(&self, body: String) -> String {
+        let relayed = relayed_markup(&body);
+        if relayed == body {
+            return body;
+        }
+        match self.host.get_capabilities().await {
+            Ok(offered) if !offered.iter().any(|cap| cap == "body-markup") => body,
+            _ => relayed,
+        }
+    }
+
+    /// The `(id, label)` pairs of `actions` that cross.
+    ///
+    /// The label is shown, so it is folded to one line and cut like a summary. The id is not: the
+    /// daemon hands it back in `ActionInvoked` for the app to know its button by, so it crosses as
+    /// it was sent, and a pair whose id is over the ceiling is dropped rather than offered as a
+    /// button that would come back under a name the app never gave.
+    fn relayed_actions(&self, actions: Vec<String>) -> Vec<String> {
+        let mut entries = actions.into_iter().take(ACTIONS_MAX);
+        let mut relayed = Vec::new();
+        while let Some(id) = entries.next() {
+            let label = entries.next();
+            let id = self.redacted(id);
+            if id.chars().count() > SUMMARY_MAX {
+                continue;
+            }
+            relayed.push(id);
+            relayed.extend(
+                label.map(|label| bounded(diag::one_line(&self.redacted(label)), SUMMARY_MAX)),
+            );
+        }
+        relayed
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn notify(
         &self,
@@ -819,37 +920,24 @@ impl Served {
         };
         // The identity fields are the supervisor's to write, not the cage's: see the module header
         // for what a verbatim `app_name` and a verbatim icon path each buy an agent inside the cage.
-        let mut relayed_hints = hints;
-        relayed_hints.retain(|hint, _| {
-            let hint = hint.as_str();
-            !HOST_PATH_HINTS.contains(&hint) && !HOST_IDENTITY_HINTS.contains(&hint)
-        });
-        relayed_hints = self.redacted_hints(capped_urgency(relayed_hints));
+        let relayed_hints = self.redacted_hints(capped_urgency(hints));
         // Every string the cage chose is redacted, the identity fields and the hints' values
         // included. The one-line fields are folded to one line, so none can forge a second line in
         // the daemon's rendering or its journal; the body keeps its line breaks.
         let app_name = diag::one_line(&self.redacted(app_name));
         let app_icon = self.redacted(app_icon);
+        // Cut before the markup is ruled on, so a tag the cut went through is not one any more.
+        let body = bounded(without_controls(&self.redacted(body)), BODY_MAX);
+        let body = self.relayed_body(body).await;
         let id = self
             .host
             .notify(NotifyCall {
                 app_name: bounded(relayed_app_name(&app_name), APP_IDENTITY_MAX),
                 replaces_id,
-                app_icon: bounded(relayed_app_icon(&app_icon).to_string(), APP_IDENTITY_MAX),
+                app_icon: bounded(theme_name(&app_icon).to_string(), APP_IDENTITY_MAX),
                 summary: bounded(diag::one_line(&self.redacted(summary)), SUMMARY_MAX),
-                body: bounded(without_controls(&self.redacted(body)), BODY_MAX),
-                actions: actions
-                    .into_iter()
-                    .take(ACTIONS_MAX)
-                    .enumerate()
-                    .map(|(i, a)| {
-                        let a = self.redacted(a);
-                        // `(id, label)` pairs: the id is echoed back to the app in
-                        // `ActionInvoked` and must cross as it was sent; the label is shown.
-                        let a = if i % 2 == 1 { diag::one_line(&a) } else { a };
-                        bounded(a, SUMMARY_MAX)
-                    })
-                    .collect(),
+                body,
+                actions: self.relayed_actions(actions),
                 hints: relayed_hints,
                 expire_timeout: relayed_expire_timeout(expire_timeout),
             })
@@ -875,10 +963,13 @@ impl Served {
     }
 
     async fn get_capabilities(&self) -> fdo::Result<Vec<String>> {
-        self.host
+        let mut offered = self
+            .host
             .get_capabilities()
             .await
-            .map_err(|e| fdo::Error::Failed(format!("forward GetCapabilities: {e}")))
+            .map_err(|e| fdo::Error::Failed(format!("forward GetCapabilities: {e}")))?;
+        offered.retain(|cap| RELAYED_CAPABILITIES.contains(&cap.as_str()));
+        Ok(offered)
     }
 
     async fn get_server_information(&self) -> fdo::Result<(String, String, String, String)> {
@@ -1504,6 +1595,8 @@ mod tests {
         calls: Arc<Mutex<Vec<NotifyCall>>>,
         /// The id of every forwarded `CloseNotification`, in order.
         closed: Arc<Mutex<Vec<u32>>>,
+        /// What it answers `GetCapabilities` with, or, `None`, a failure.
+        capabilities: Option<Vec<&'static str>>,
     }
 
     impl FakeHost {
@@ -1531,7 +1624,12 @@ mod tests {
         }
 
         fn get_capabilities(&self) -> BoxFuture<'_, zbus::Result<Vec<String>>> {
-            Box::pin(std::future::ready(Ok(Vec::new())))
+            Box::pin(std::future::ready(
+                self.capabilities
+                    .as_ref()
+                    .map(|caps| caps.iter().map(|cap| cap.to_string()).collect())
+                    .ok_or_else(|| zbus::Error::Failure("no answer".to_string())),
+            ))
         }
 
         fn get_server_information(
@@ -1818,9 +1916,9 @@ mod tests {
             .unwrap();
         let hints = HashMap::from([
             ("category".to_string(), string("im ghp-abcdefghij")),
-            ("x-plain".to_string(), string("nothing here")),
-            ("x-wrapped".to_string(), wrapped),
-            ("x-listed".to_string(), listed),
+            ("sound-name".to_string(), string("bell")),
+            ("x".to_string(), wrapped),
+            ("y".to_string(), listed),
             ("transient".to_string(), OwnedVariant::from(true)),
         ]);
         notify_as(
@@ -1837,9 +1935,9 @@ mod tests {
         assert_eq!(call.app_icon, "icon-${gh_token}");
         let hint = |name: &str| call.hints[name].downcast_ref::<&str>().unwrap().to_string();
         assert_eq!(hint("category"), "im ${gh_token}");
-        assert_eq!(hint("x-plain"), "nothing here");
+        assert_eq!(hint("sound-name"), "bell");
         assert!(
-            !call.hints.contains_key("x-wrapped") && !call.hints.contains_key("x-listed"),
+            !call.hints.contains_key("x") && !call.hints.contains_key("y"),
             "a string inside a variant or an array does not cross: {:?}",
             call.hints.keys().collect::<Vec<_>>()
         );
@@ -1901,13 +1999,13 @@ mod tests {
 
     #[test]
     fn an_icon_shaped_like_a_relative_uri_or_a_windows_path_is_dropped() {
-        assert_eq!(relayed_app_icon("file:notes"), "");
-        assert_eq!(relayed_app_icon("http:host"), "");
-        assert_eq!(relayed_app_icon("C:\\x"), "");
-        assert_eq!(relayed_app_icon("..\\x"), "");
-        assert_eq!(relayed_app_icon("/etc/x"), "");
-        assert_eq!(relayed_app_icon("firefox"), "firefox");
-        assert_eq!(relayed_app_icon("dialog-information"), "dialog-information");
+        assert_eq!(theme_name("file:notes"), "");
+        assert_eq!(theme_name("http:host"), "");
+        assert_eq!(theme_name("C:\\x"), "");
+        assert_eq!(theme_name("..\\x"), "");
+        assert_eq!(theme_name("/etc/x"), "");
+        assert_eq!(theme_name("firefox"), "firefox");
+        assert_eq!(theme_name("dialog-information"), "dialog-information");
     }
 
     #[test]
@@ -2165,8 +2263,8 @@ mod tests {
                 String::new(),
                 long(SUMMARY_MAX * 10),
                 long(BODY_MAX * 10),
-                (0..ACTIONS_MAX * 4)
-                    .map(|_| long(SUMMARY_MAX * 2))
+                (0..ACTIONS_MAX * 2)
+                    .flat_map(|n| [n.to_string(), long(SUMMARY_MAX * 2)])
                     .collect(),
                 HashMap::new(),
                 -1,
@@ -2181,9 +2279,113 @@ mod tests {
         assert_eq!(call.actions.len(), ACTIONS_MAX);
         assert!(
             call.actions
-                .iter()
-                .all(|a| a.chars().count() == SUMMARY_MAX),
+                .chunks(2)
+                .all(|pair| pair[1].chars().count() == SUMMARY_MAX),
             "an action label is a line of text like a summary, and is cut like one"
+        );
+    }
+
+    /// An action's id is what the app knows its button by, so it reaches the daemon whole or its
+    /// button is not offered at all: one cut to a ceiling would come back in `ActionInvoked` as an
+    /// id the app never gave.
+    #[test]
+    fn an_action_id_crosses_whole_or_not_at_all() {
+        let served = served(&FakeHost::default());
+        let given = |ids: &[&str]| -> Vec<String> {
+            ids.iter()
+                .flat_map(|id| [id.to_string(), format!("label of {}", id.len())])
+                .collect()
+        };
+        let (fits, over) = ("i".repeat(SUMMARY_MAX), "i".repeat(SUMMARY_MAX + 1));
+        assert_eq!(
+            served.relayed_actions(given(&["reply", &over, &fits])),
+            given(&["reply", &fits])
+        );
+        // A list the app sent odd stays as it sent it.
+        let odd = vec!["reply".to_string(), "Reply".to_string(), "open".to_string()];
+        assert_eq!(served.relayed_actions(odd.clone()), odd);
+    }
+
+    /// What of a body's markup reaches the daemon: bold, italic and underline, and the rest as the
+    /// characters it is written with. An image in a body names a file the host daemon opens, the
+    /// route [`RELAYED_HINTS`] and [`theme_name`] close for the two other places a file can be named.
+    #[test]
+    fn a_body_names_no_host_file_and_no_link_to_the_daemon() {
+        for (body, relayed) in [
+            (
+                "<b>new</b> <img src=\"/etc/hostname\" alt=\"x\"/>",
+                "<b>new</b> &lt;img src=\"/etc/hostname\" alt=\"x\"/>",
+            ),
+            ("<IMG SRC='/etc/x'>", "&lt;IMG SRC='/etc/x'>"),
+            (
+                "<a href=\"file:///etc/x\">open</a>",
+                "&lt;a href=\"file:///etc/x\">open&lt;/a>",
+            ),
+            ("<b onclick=x>y</b>", "&lt;b onclick=x>y</b>"),
+            ("cut <im", "cut &lt;im"),
+            ("<<b>img>", "&lt;<b>img>"),
+            ("Vec<String> & 1 < 2", "Vec&lt;String> & 1 &lt; 2"),
+            ("<i>a</i> <u>b</u> &lt;c&gt;", "<i>a</i> <u>b</u> &lt;c&gt;"),
+        ] {
+            let forwarded = |capabilities: Option<Vec<&'static str>>| {
+                let host = FakeHost {
+                    capabilities,
+                    ..FakeHost::default()
+                };
+                zbus::block_on(served(&host).notify(
+                    "app".to_string(),
+                    0,
+                    String::new(),
+                    "summary".to_string(),
+                    body.to_string(),
+                    Vec::new(),
+                    HashMap::new(),
+                    -1,
+                ))
+                .expect("the recording host accepts every call forwarded to it");
+                let calls = locked(&host.calls);
+                calls[0].body.clone()
+            };
+            assert_eq!(forwarded(Some(vec!["body", "body-markup"])), relayed);
+            // A daemon that does not say is taken to render it.
+            assert_eq!(forwarded(None), relayed);
+            // One that renders none shows the characters, and an escape would show as itself.
+            assert_eq!(forwarded(Some(vec!["body"])), body);
+        }
+    }
+
+    /// The cage is told of the capabilities that work through the relay, and of no other. Told of
+    /// `inline-reply`, an app offers a field to answer in, and what the user writes there reaches
+    /// nobody.
+    #[test]
+    fn a_caged_app_is_told_only_of_what_the_relay_carries() {
+        let host = FakeHost {
+            capabilities: Some(vec![
+                "action-icons",
+                "body",
+                "body-hyperlinks",
+                "body-markup",
+                "body-images",
+                "icon-static",
+                "actions",
+                "persistence",
+                "inline-reply",
+                "sound",
+                "x-kde-urls",
+                "x-kde-display-appname",
+            ]),
+            ..FakeHost::default()
+        };
+        assert_eq!(
+            zbus::block_on(served(&host).get_capabilities()).unwrap(),
+            [
+                "body",
+                "body-markup",
+                "icon-static",
+                "actions",
+                "persistence",
+                "sound"
+            ]
         );
     }
 
@@ -2370,6 +2572,8 @@ mod tests {
         );
         hints.insert("image_path".to_string(), hint("/etc/hostname"));
         hints.insert("sound-file".to_string(), hint("/home/user/secret.wav"));
+        hints.insert("sound-name".to_string(), hint("../../home/user/secret"));
+        hints.insert("action-icons".to_string(), OwnedVariant::from(true));
         hints.insert("category".to_string(), hint("device.error"));
         notify_as(
             &served,
@@ -2378,8 +2582,9 @@ mod tests {
             "/home/user/.local/share/sbx/sbx.png",
             hints,
         );
-        // A theme name is not a path, and is what `app_icon` is for.
-        notify_as(&served, "Slack", 0, "dialog-warning", HashMap::new());
+        // A theme name is not a path, and is what `app_icon` and `sound-name` are for.
+        let bell = HashMap::from([("sound-name".to_string(), hint("bell"))]);
+        notify_as(&served, "Slack", 0, "dialog-warning", bell);
 
         let calls = locked(&host.calls);
         assert_eq!(
@@ -2398,15 +2603,18 @@ mod tests {
             calls[1].app_icon, "dialog-warning",
             "a bare theme name resolves against the user's own theme and is still forwarded"
         );
+        assert!(calls[1].hints.contains_key("sound-name"));
     }
 
-    /// A relayed toast names no host application for the daemon to render it as.
+    /// A relayed toast names no host application for the daemon to render it as, and no other name
+    /// for its sender than the one the supervisor wrote.
     ///
     /// A daemon handed a `desktop-entry` hint looks the entry up among the host's installed
     /// applications and draws the notification under that application's name and icon, ahead of the
-    /// `app_name` and `app_icon` it was called with. Forwarded verbatim it would give the cage back
-    /// the line `relayed_app_name` exists to own — the head a forged refusal toast needs — and load a
-    /// host file the cage named, the same shape `HOST_PATH_HINTS` closes.
+    /// `app_name` and `app_icon` it was called with; KDE's takes the name to show straight from
+    /// `x-kde-display-appname`. Forwarded verbatim either would give the cage back the line
+    /// `relayed_app_name` exists to own — the head a forged refusal toast needs. A daemon's own hints
+    /// are for it to add, so the last one here is one no daemon reads.
     #[test]
     fn notify_forwards_no_desktop_entry_for_the_daemon_to_resolve() {
         let host = FakeHost::default();
@@ -2419,7 +2627,9 @@ mod tests {
             "x-gnome-desktop-entry".to_string(),
             hint("org.gnome.Settings"),
         );
-        hints.insert("x-kde-desktop-entry".to_string(), hint("systemsettings"));
+        hints.insert("x-kde-display-appname".to_string(), hint("sbx"));
+        hints.insert("x-kde-origin-name".to_string(), hint("sbx"));
+        hints.insert("x-some-daemon-name".to_string(), hint("sbx"));
         hints.insert("category".to_string(), hint("device.error"));
         notify_as(&served, "", 0, "", hints);
 
@@ -2511,7 +2721,7 @@ mod tests {
         );
 
         let icon = bounded(
-            relayed_app_icon(&"i".repeat(APP_IDENTITY_MAX * 4)).to_string(),
+            theme_name(&"i".repeat(APP_IDENTITY_MAX * 4)).to_string(),
             APP_IDENTITY_MAX,
         );
         assert_eq!(icon.chars().count(), APP_IDENTITY_MAX);
@@ -2523,8 +2733,8 @@ mod tests {
                 "an ordinary app name is untouched"
             );
             assert_eq!(
-                bounded(relayed_app_icon(icon).to_string(), APP_IDENTITY_MAX),
-                relayed_app_icon(icon),
+                bounded(theme_name(icon).to_string(), APP_IDENTITY_MAX),
+                theme_name(icon),
                 "and so is a theme name"
             );
         }

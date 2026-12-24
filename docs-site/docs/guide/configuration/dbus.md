@@ -70,8 +70,12 @@ The app probes *that* portal and gets three things:
   never follow a switch, whereas the portal channel re-themes a running app.
 - **Notifications**, a host-side relay bridges `org.freedesktop.Notifications` on the private bus to
   the host notifications daemon, so the app's desktop notifications work end to end (including
-  click-to-focus and dismiss). The relay writes the application name itself, drops an icon or hint
-  that names a host file for the daemon to open, replaces the launch's credentials in every string
+  click-to-focus and dismiss). The relay writes the application name itself, drops an icon that
+  names a host file for the daemon to open, passes on only the hints the notifications
+  specification defines, less the ones that name a file or an application of the host, and keeps of
+  a body's markup its bold, italic and underline alone, a link or an image showing as the text it is
+  written with. It tells the app of no capability it does not carry, such as KDE's reply field. It
+  replaces the launch's credentials in every string
   the app sent with their placeholders, folds the name, the title and the button labels to one
   line, cuts the text to a ceiling, and refuses the two
   ways of asking that a toast stay on screen until it is clicked away (`urgency = critical` and an
