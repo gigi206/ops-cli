@@ -180,7 +180,8 @@ fn parse_toml_tools(bytes: &[u8]) -> Option<Vec<(String, String)>> {
 }
 
 /// The requested version a `[tools]` value carries: a bare string, a table's `version`
-/// field, or the first element of an array. `None` for a shape with no version string.
+/// field, or the first element of an array, itself either of those. `None` for a shape with no
+/// version string.
 fn version_of(spec: &toml::Value) -> Option<String> {
     match spec {
         toml::Value::String(s) => Some(s.clone()),
@@ -188,7 +189,7 @@ fn version_of(spec: &toml::Value) -> Option<String> {
             .get("version")
             .and_then(toml::Value::as_str)
             .map(String::from),
-        toml::Value::Array(a) => a.first().and_then(toml::Value::as_str).map(String::from),
+        toml::Value::Array(a) => a.first().and_then(version_of),
         _ => None,
     }
 }
@@ -838,10 +839,9 @@ fn fetch_url_bytes(nix: &Path, layout: &Layout, url: &str, fresh: bool) -> io::R
     }
     // Read bounded rather than through `output()`, which buffers the whole of stdout in sbx's own
     // address space at the speed of the writer. These bodies are remote and their size is the
-    // endpoint's choice: a nixhub answer, a GitHub release document, an apt index. The ceiling is
-    // the one `resolver` already derives for an answer sbx reads off a pipe, for the same reason —
-    // the deadline ([`FETCH_DEADLINE`]) stops an endpoint that answers slowly, not one that answers
-    // fast and without end.
+    // endpoint's choice: a nixhub answer, a GitHub release document, an apt index. The deadline
+    // ([`FETCH_DEADLINE`]) stops an endpoint that answers slowly, not one that answers fast and
+    // without end.
     //
     // What this does NOT bound, and the honest limit of it: `fetchurl` has already written the body
     // into sbx's nix store (disk) and `readFile` has already materialised it as a nix string (nix's
@@ -864,12 +864,8 @@ fn fetch_url_bytes(nix: &Path, layout: &Layout, url: &str, fresh: bool) -> io::R
             &format!("no answer within {} seconds", FETCH_DEADLINE.as_secs()),
         ));
     };
-    if !status.success() {
-        return Err(fetch_failed(url, &stderr));
-    }
-    if fresh && let Some(warnings) = store::cached_answer(&stderr) {
-        return Err(store::unchecked(&crate::diag::visible(url), &warnings));
-    }
+    // Before the status: the read stops at the ceiling and closes the pipe, so nix fails on the
+    // rest of a body past it, and its own word for that is a broken pipe.
     if body.len() > MAX_METADATA_BYTES {
         return Err(fetch_refused(
             url,
@@ -877,6 +873,12 @@ fn fetch_url_bytes(nix: &Path, layout: &Layout, url: &str, fresh: bool) -> io::R
                 "the answer is larger than the {MAX_METADATA_BYTES} bytes sbx reads for metadata"
             ),
         ));
+    }
+    if !status.success() {
+        return Err(fetch_failed(url, &stderr));
+    }
+    if fresh && let Some(warnings) = store::cached_answer(&stderr) {
+        return Err(store::unchecked(&crate::diag::visible(url), &warnings));
     }
     Ok(body)
 }
@@ -992,10 +994,14 @@ fn read_bounded(
     }))
 }
 
-/// The most sbx will read from one metadata fetch. Derived from the ceiling `resolver` already
-/// applies to an answer read off a pipe, so the two limits move together rather than drifting: both
-/// exist because a deadline cannot stop an endpoint that answers quickly and without end.
-const MAX_METADATA_BYTES: usize = crate::plugins::broker::MAX_FRAME_CEILING;
+/// The most sbx will read from one metadata fetch: eight mebibytes.
+///
+/// These documents are lists that only grow: nixhub's answer names every release of a package with
+/// its store paths on each system, and an apt index every version a vendor keeps. The answer for a
+/// package with a long history, `nodejs` among them, is several hundred kilobytes. The ceiling sits
+/// well above that because reaching it refuses the package, and it is there for an endpoint that
+/// answers without end, which the deadline does not stop when the answer comes quickly.
+const MAX_METADATA_BYTES: usize = 8 * 1024 * 1024;
 
 /// The expression [`fetch_url_bytes`] evaluates. A function of its own so a test can hand it to
 /// nix rather than assert on its text: a URL is interpolated into a nix string literal here, and
@@ -1161,6 +1167,36 @@ mod tests {
         assert_eq!(
             fetched(true).expect("a retry that went through"),
             "the body"
+        );
+    }
+
+    /// A list of every release of a package runs to several hundred kilobytes, and is read whole. An
+    /// answer past the ceiling is refused as that, though nix fails too once its pipe is closed.
+    #[test]
+    fn a_long_answer_is_read_and_one_past_the_ceiling_is_named_as_that() {
+        use crate::testutil::{TmpDir, result_past_etxtbsy, write_script};
+        let tmp = TmpDir::new();
+        let nix = tmp.path().join("nix");
+        let layout = Layout::under(&tmp.join("sbx"));
+        let answering = |bytes: usize| {
+            write_script(
+                &nix,
+                &format!("#!/bin/sh\nhead -c {bytes} /dev/zero || {{ echo cut >&2; exit 1; }}\n"),
+            );
+            result_past_etxtbsy("nix", || {
+                fetch_url_text(&nix, &layout, "https://e.test/index", false)
+            })
+        };
+        let long = 1024 * 1024;
+        assert_eq!(answering(long).expect("a long answer").len(), long);
+        assert_eq!(
+            answering(2 * MAX_METADATA_BYTES)
+                .expect_err("an answer past the ceiling")
+                .to_string(),
+            format!(
+                "fetching https://e.test/index failed: the answer is larger than the \
+                 {MAX_METADATA_BYTES} bytes sbx reads for metadata"
+            )
         );
     }
 
@@ -1497,19 +1533,24 @@ mod tests {
             ".mise.toml",
             "[tools]\n\
              \"nix:python3\" = { version = \"3.12\" }\n\
+             \"nix:nodejs\" = [{ version = \"22\" }, { version = \"20\" }]\n\
              \"nix:go\" = [\"1.22\", \"1.21\"]\n",
         )]);
         let got = parse_nix_tools(&f);
-        // a TOML table iterates in sorted key order (`go` before `python3`), which is
+        // a TOML table iterates in sorted key order (`go` before `nodejs`), which is
         // deterministic; ordering across a single file's own tools is not load-bearing
         // (the cross-file precedence is what matters). A table takes its `version` key;
-        // an array takes its first element.
+        // an array takes its first element, a string or a table.
         assert_eq!(
             got.nix,
             vec![
                 NixTool {
                     pkg: "go".into(),
                     version: "1.22".into()
+                },
+                NixTool {
+                    pkg: "nodejs".into(),
+                    version: "22".into()
                 },
                 NixTool {
                     pkg: "python3".into(),
