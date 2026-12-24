@@ -104,7 +104,9 @@ rules already written, `undeny` the deny rules, `unmute` the mute rules, and
 app's own profile, the file the removal would edit. The add verbs deliberately offer none
 of them: `sbx net allow` takes precisely a rule that is *not* in the list yet. A rule is
 inserted quoted, so `*.example.com` and `{GET,HEAD}api.test` reach the command as the rules
-they are, not as the files a glob matches or as two words.
+they are, not as the files a glob matches or as two words. A rule that holds a space, such as
+`{GET} https://example.com`, or a character a shell acts on, as a `re:` pattern often does, is not
+offered: type it in full, in quotes.
 
 A **`config` verb completes the keys it takes**, each written in full as a dotted key.
 `sbx config get <TAB>` offers the single values the file holds, `set` those and the lists,
