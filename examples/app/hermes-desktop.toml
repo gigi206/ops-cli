@@ -131,7 +131,8 @@ with os.fdopen(fd, "w", encoding="utf-8") as f:
 os.replace(tmp, path)
 PY
 fi
-exec hermes-desktop --no-sandbox --ozone-platform=wayland --disable-dev-shm-usage "$@"
+exec hermes-desktop --no-sandbox --ozone-platform=wayland --disable-dev-shm-usage \
+  --password-store=gnome-libsecret "$@"
 ''',
     # `$0` placeholder: the arguments after `--` arrive as `$1 $2 …`.
     "hermes-desktop",
@@ -156,7 +157,10 @@ exec hermes-desktop --no-sandbox --ozone-platform=wayland --disable-dev-shm-usag
 # a private in-cage desktop portal (dbus) so the app's file chooser renders in-cage and follows the
 # host theme. All three are trusted-only security fields, honored because this profile lives in
 # your trusted config dir. Drop any you don't need (the app still launches without them, software-
-# rendered with no file portal).
+# rendered with no file portal). The host's keyring is never exposed:
+# `--password-store=gnome-libsecret` names the in-cage keyring a `dbus = true` portal starts
+# (Chromium picks its backend from `XDG_CURRENT_DESKTOP`, which a cage does not set). Drop it from
+# the `cmd` along with `dbus`.
 gui = "wayland"
 gpu = true
 dbus = true

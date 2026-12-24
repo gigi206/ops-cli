@@ -78,13 +78,16 @@
 # bus to your notifications daemon) and follows your host light/dark theme both at launch AND live (a
 # relay mirrors host theme switches into the cage), and is network-independent (the private bus
 # touches no host socket). Requires `gui = "wayland"` (the GTK backend renders on the compositor).
-# The login keyring is never exposed.
+# The login keyring is never exposed: `--password-store=gnome-libsecret` names the in-cage keyring a
+# `dbus = true` portal starts (Chromium picks its backend from `XDG_CURRENT_DESKTOP`, which a cage
+# does not set).
 cmd = [
     "opencode-desktop",
     "--no-sandbox",
     "--ozone-platform=wayland",
     "--disable-dev-shm-usage",
     "--use-system-ca",
+    "--password-store=gnome-libsecret",
 ]
 
 gui = "wayland"

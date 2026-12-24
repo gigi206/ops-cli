@@ -44,8 +44,9 @@ goose-desktop = "deb:github:aaif-goose/goose"
 
 [env]
 # Provider-neutral: disable the parts that have no business in a cage, whatever provider you use.
-# The cage's private portal exposes no host keyring, so tell Goose to fall back to a file under the
-# isolated home instead of hanging on Secret Service.
+# Goose keeps your provider's key in a file under the isolated home rather than in a Secret Service:
+# the host's is never exposed, and the cage has one of its own only where the app declares
+# `dbus = true`.
 GOOSE_DISABLE_KEYRING = "1"
 # Cut Goose's non-essential traffic (telemetry, update checks) at the source, complementing the
 # consuming app's deny-by-construction backstop.
