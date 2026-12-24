@@ -250,6 +250,119 @@ fn an_amending_overlay_keeps_the_posture_of_the_layer_below_it() {
     }
 }
 
+/// A table that amends `none` keeps it: with no posture of its own it is an addition, and an
+/// addition to a cage with no network opens none. Every key it carries is addressed to a proxy that
+/// is not there, so they are named rather than passed over, with the one word that would open a
+/// filtered network.
+///
+/// The two layers that amend are held to it, a project's overlay on an app and a one-shot override,
+/// the latter over the posture of the app it is laid on and not over the baseline's. The witnesses
+/// are the shapes that filter all the same: a table that replaces the layer below, one that names
+/// its `mode`, and one that amends `shared`, where filtering is what narrows.
+#[test]
+fn a_table_that_amends_no_network_opens_none() {
+    use crate::allowlist::DefaultAction;
+    let raw = |text: &str| toml::from_str::<RawConfig>(text).expect("the layer parses");
+    let filters_under_deny = |policy: &NetworkPolicy| matches!(policy, NetworkPolicy::Allowlist(p) if p.default_action() == DefaultAction::Deny);
+    let names = |said: &[String], key: &str| {
+        said.iter()
+            .any(|w| w.contains(key) && w.contains("the layer below is `none`"))
+    };
+    let app = |posture: &str| format!("[app.demo]\ncmd = \"demo\"\nnetwork = \"{posture}\"\n");
+    let mut wrong = Vec::new();
+    for (key, entry) in [
+        ("capture", "capture = \"headers\""),
+        ("allow", "allow = [\"a.example.test\"]"),
+        ("deny", "deny = [\"a.example.test\"]"),
+        ("reserve", "reserve.\"a.example.test\".by = [\"curl\"]"),
+    ] {
+        // A one-shot table over the project's posture.
+        let laid = |base: &str, table: &str| {
+            let base = resolve_no_plugins(raw(&format!("network = \"{base}\"\n")), None);
+            with_override(base, raw(&format!("[network]\n{table}\n")))
+        };
+        let over_none = laid("none", entry);
+        if over_none.network != NetworkPolicy::Isolated {
+            wrong.push(format!("one-shot `{key}`: {:?}", over_none.network));
+        }
+        if !names(&over_none.warnings, key) {
+            wrong.push(format!("one-shot `{key}` unsaid: {:?}", over_none.warnings));
+        }
+
+        // The same over an app that has no network, in a project that filters.
+        let mut of_app =
+            resolve_no_plugins(raw(&format!("network = \"deny\"\n{}", app("none"))), None);
+        let demo = of_app.apps.remove("demo").expect("the app resolves");
+        of_app.merge_app(demo);
+        let of_app = with_override(of_app, raw(&format!("[network]\n{entry}\n")));
+        if of_app.network != NetworkPolicy::Isolated || !names(&of_app.warnings, key) {
+            wrong.push(format!(
+                "one-shot `{key}` over an app: {:?}",
+                of_app.network
+            ));
+        }
+
+        // A project's overlay on that app.
+        let overlay = |posture: &str| {
+            let project = raw(&format!("[app.demo.network]\n{entry}\n"));
+            let project = Some((project, TrustState::Trusted));
+            let mut resolved = resolve_no_plugins(raw(&app(posture)), project);
+            resolved.apps.remove("demo").expect("the app resolves")
+        };
+        let demo = overlay("none");
+        if demo.network != Some(NetworkPolicy::Isolated) || !names(&demo.warnings, key) {
+            wrong.push(format!(
+                "overlay `{key}`: {:?} {:?}",
+                demo.network, demo.warnings
+            ));
+        }
+
+        // The witnesses, which filter.
+        let project = raw(&format!("[network]\n{entry}\n"));
+        let replaced = resolve_no_plugins(
+            raw("network = \"none\"\n"),
+            Some((project, TrustState::Trusted)),
+        );
+        for (shape, policy) in [
+            ("replaces", &replaced.network),
+            (
+                "names a mode",
+                &laid("none", &format!("mode = \"deny\"\n{entry}")).network,
+            ),
+            ("amends `shared`", &laid("shared", entry).network),
+            (
+                "overlays `shared`",
+                &overlay("shared").network.expect("the app sets a network"),
+            ),
+        ] {
+            if !filters_under_deny(policy) {
+                wrong.push(format!("a table that {shape}, `{key}`: {policy:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An unreadable `deny` of a one-shot table stops the launch of an app that filters, whatever the
+/// project under it does. Over a project with no network the check made before the app is laid
+/// has nothing to read the entry against, so it is the application, once the app is, that refuses.
+/// The witness is the app with no network of its own, where the entry closes nothing.
+#[test]
+fn an_unreadable_one_shot_deny_stops_an_app_that_filters_over_a_project_that_has_no_network() {
+    let raw = |text: &str| toml::from_str::<RawConfig>(text).expect("the layer parses");
+    let refused = |app: &str| {
+        let base = format!("network = \"none\"\n[app.demo]\ncmd = \"demo\"\n{app}");
+        let mut resolved = resolve_no_plugins(raw(&base), None);
+        let ov = || Override::for_test(raw("[network]\ndeny = [\"re:(\"]\n"));
+        assert_eq!(resolved.validate_override(&ov()), Ok(()), "{app}");
+        let demo = resolved.apps.remove("demo").expect("the app resolves");
+        resolved.merge_app(demo);
+        resolved.apply_override(ov(), None).is_err()
+    };
+    assert!(refused("network = \"deny\"\n"));
+    assert!(!refused(""));
+}
+
 /// A group the resolver refuses is not shown as defined by the verb that lists groups.
 ///
 /// `sbx net groups` reads the raw table, and the resolver refuses a name outside

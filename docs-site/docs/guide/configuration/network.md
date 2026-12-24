@@ -754,20 +754,33 @@ sbx: warning: .sbx.toml [app.demo]: this `network` posture replaces the one belo
 The app still runs as the project wrote it. A `deny` entry of a bundle the profile uses is
 named the same way, and nothing is said under `none`, where nothing reaches.
 
-The posture it keeps is the profile's, whichever it is: an app on a denylist (`mode = "allow"`)
-stays on it. A table that *replaces* inherits differently, falling back to `deny` when the layer
-below is open, because there a mode-less table's own `allow` list would be inert. Nothing is
-inert here and nothing widens: the overlay adds to a policy that already stood, and a `deny`
-written into a denylist is exactly what tightens it.
+The posture it keeps is the profile's, whichever mode it filters under: an app on a denylist
+(`mode = "allow"`) stays on it. A table that *replaces* inherits differently, falling back to
+`deny` when the layer below is open, because there a mode-less table's own `allow` list would be
+inert. Nothing widens here: the overlay adds to a policy that already stood, and a `deny` written
+into a denylist is exactly what tightens it.
 
 This is why `sbx net allow|deny|mute --app <name> --local` writes a mode-less table: the rule
 you add joins the app's own rules instead of standing in for them. It is also why `deny` and
 `mute` are accepted there even though they are refused where no posture exists at all: an app
 that inherits a filtering posture has something to tighten and something to suppress.
 
+An app that does not filter has no rules to add to. Over `network = "none"` the overlay leaves
+the app with no network, and a warning names what has no effect. Say a profile sets
+`network = "none"` and the project writes `allow` in `[app.demo.network]`:
+
+```text
+sbx: warning: .sbx.toml [app.demo]: ignoring `allow` under `[network]` — this table names no `mode` and the layer below is `none`, which gives the cage no network at all, so there is no egress proxy for these to address. Write `mode = "deny"` or `"ask"` in it to open a filtered network.
+```
+
+Over `network = "shared"`, which reads no rule, the overlay falls back to `deny`: the app reaches
+the hosts it lists and the [built-in set](../networking/modes#the-built-in-self-equip-set), and no
+longer the whole host network.
+
 A one-shot `--config` blob whose `[network]` table names no `mode` amends the same way, for one
 launch: `--config 'network.capture = "headers"'` watches an app's traffic under the rules it
-already has. See [One-shot overrides](overrides#the---net-posture).
+already has, and opens nothing for an app under `none`. See
+[One-shot overrides](overrides#the---net-posture).
 
 ### Rules every app of the project shares: `[apps.network]`
 

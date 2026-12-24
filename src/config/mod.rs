@@ -1727,10 +1727,12 @@ impl Resolved {
 
     /// Validate a one-shot override's scalar security postures **without applying anything**, so a
     /// launch can reject a mistyped value *before* the expensive channel/userland resolution rather
-    /// than after. Same verdict [`Resolved::apply_override`] would reach for those fields (the
-    /// baseline is the mode-inheritance parent — and a mode-less table never *fails*, only resolves
-    /// to a different valid policy, so validating against the baseline catches exactly the fatal
-    /// values an app overlay would too). Borrows the override, so the scalar fields are cloned.
+    /// than after. The baseline is the mode-inheritance parent here, since an app's posture is not
+    /// laid over it yet. A mode left out never *fails*, so the two parents give one verdict but for
+    /// a single value: an unreadable `deny` in a table with no `mode` is fatal over a posture that
+    /// filters and without effect over `none`. [`Resolved::apply_override`] weighs it again once
+    /// the app is laid, so an app that filters refuses it whatever the baseline. Borrows the
+    /// override, so the scalar fields are cloned.
     pub(crate) fn validate_override(&self, ov: &Override) -> Result<(), Vec<String>> {
         let mut notes = Vec::new();
         let (_, fatal) = build_override_scalars(
@@ -1805,7 +1807,8 @@ fn build_override_scalars(
         // from `baseline`, and an `@ref` naming no group is dropped with a warning like anywhere
         // else — fail-closed in an `allow` list, which is where a one-shot reference belongs.
         // A `deny` entry that cannot be read is fatal here like an unknown mode: a one-shot
-        // override must be exact, and one entry left out would leave its host reachable.
+        // override must be exact, and one entry left out would leave its host reachable. Where
+        // the policy it lands on is no network at all, no host is, and the key is named unread.
         //
         // A table naming no `mode` amends the policy below rather than replacing it, as a project's
         // mode-less app overlay does: with no posture of its own it is an addition to one. Replaced,
@@ -5311,6 +5314,10 @@ fn unknown_notify_event(source_label: &str, name: &str) -> String {
 /// `Isolated` parent falls back to the safe `Deny`, so a table that lists `allow` rules is never
 /// silently turned into a wide-open denylist (which would make its own allow-list inert — the exact
 /// `allow`-vs-`deny` footgun) or into the open host network.
+///
+/// This is the rule for a table that replaces its parent. One that amends it instead
+/// ([`validate::Layering::Amend`]) takes the fallback over `Shared` alone: it keeps any filtering
+/// posture, and no network where there is none.
 fn mode_from_parent(parent: &NetworkPolicy) -> crate::allowlist::DefaultAction {
     use crate::allowlist::DefaultAction;
     match parent {

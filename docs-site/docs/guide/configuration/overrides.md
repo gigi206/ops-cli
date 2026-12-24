@@ -231,8 +231,10 @@ configuration it replaced, and an app's own authenticated traffic was refused.
 
 To add to the configured policy rather than replace it, give `--config` a `[network]` table
 that names **no `mode`**. It amends the policy below, as a project's mode-less
-[app overlay](network#the-one-table-that-amends-a-mode-less-app-overlay) does: its lists are appended, and a setting it leaves out keeps
-the configured value. This is the one-launch way to watch an app's traffic without changing
+[app overlay](network#the-one-table-that-amends-a-mode-less-app-overlay) does: its lists are
+appended, and a setting it leaves out keeps the configured value. Over `none` it opens nothing,
+and a warning names what has no effect; over `shared`, which reads no rule, it filters under
+`deny`. This is the one-launch way to watch the traffic of an app that filters without changing
 what it may reach:
 
 ```sh
