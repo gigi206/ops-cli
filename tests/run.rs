@@ -12219,6 +12219,8 @@ fn a_scan_closes_a_file_to_a_task_that_would_read_it_back() {
         );
     }
     assert!(!shown.contains("MOVED"), "{shown}");
+    // A masked file is one the scan cannot read either, and it is not open for that.
+    assert!(!said.contains("could not be read"), "{said}");
     assert_eq!(answered("cert:"), "token: sk-THECERT4DEF456GHI", "{said}");
     let work = answered("work:");
     assert!(work.contains("ORDINARY http"), "{work}\n{said}");

@@ -5861,18 +5861,14 @@ fn an_execve_that_could_not_be_read_is_still_allowed_by_a_denylist_that_holds_a_
     assert_eq!(parts.undecidable.exec.load(Ordering::Relaxed), 1);
 }
 
-/// A file the lens meant to examine and did not is reported, at every step that can fail.
-///
-/// Between resolving a path and reading its bytes the supervisor takes four reads, and each one
-/// allows the open when it does not answer -- which is the lens's posture and stays. What must not
-/// stay is a *silent* allow: nothing downstream records an open the lens decided nothing about, so
-/// a bare allow is indistinguishable from a file that was scanned and came back clean.
+/// A file the lens meant to examine and could not is closed, and said to be where the failure is
+/// this process's own: nothing else would tell its reader why the open was refused.
 ///
 /// The two reads here act on an `O_PATH` descriptor this process already holds, which is why they
 /// are driven through the seam that decides on their results rather than by making `readlink` and
 /// `fstat` fail: the failing arm exists and has to be reachable.
 #[test]
-fn a_probe_whose_own_reads_did_not_answer_is_allowed_but_never_in_silence() {
+fn a_probe_whose_own_reads_did_not_answer_closes_the_file_and_says_so() {
     let dir = TmpDir::new();
     let file = dir.join("resolved.txt");
     std::fs::write(&file, b"x").expect("write the fixture");
@@ -5893,13 +5889,14 @@ fn a_probe_whose_own_reads_did_not_answer_is_allowed_but_never_in_silence() {
         match probe_facts("resolved.txt", resolved, m) {
             Ok(_) => panic!("{which} did not answer, so there is nothing to decide on"),
             Err(outcome) => {
-                assert!(
-                    !outcome.refused,
-                    "{which}: an open the lens could not examine is still allowed"
+                assert_eq!(
+                    outcome.errno,
+                    Some(libc::EACCES),
+                    "{which}: this process's own errno says nothing to the cage"
                 );
-                let report = outcome.report.unwrap_or_else(|| {
-                    panic!("{which}: allowed with nothing examined, and nothing said")
-                });
+                let report = outcome
+                    .report
+                    .unwrap_or_else(|| panic!("{which}: closed, and nothing said"));
                 assert_eq!(
                     report.uncovered,
                     Some(super::open_lens::Uncovered::Unread),
@@ -8921,17 +8918,14 @@ fn a_parked_target_this_supervisor_cannot_read_reads_as_no_path_at_all() {
     assert!(read_u64(pid, addr, None).is_none());
 }
 
-/// A file the scan cannot read at all is allowed — and **says so**.
-///
-/// The lens is not an allowlist, so an undecidable open goes through; that is the written contract.
-/// What was missing is the other half of the rule the truncation case states: a file that came back
-/// clean only because the scan stopped is a false negative, and one that came back clean because
-/// nothing was read is the same error with less read. Only the first of the two was reported.
+/// A file whose mode the scan cannot read past is answered with the errno the cage's own open would
+/// have met, and nothing is said of it: a file `[fs] deny` masks is one, and a line per open would
+/// call open what the mask closes.
 ///
 /// The fixture is a regular file, inside the scanned root, that this process cannot open for
 /// reading: the `O_PATH` probe still resolves it, and the re-open for the scan is what fails.
 #[test]
-fn a_file_the_scan_cannot_read_is_allowed_and_reported() {
+fn a_file_the_scan_cannot_read_is_answered_as_the_cage_would_have_been() {
     use std::os::unix::fs::PermissionsExt;
     if unsafe { libc::geteuid() } == 0 {
         skip_incapable!("running as root, which reads a 0000 file and never reaches the failure");
@@ -8959,18 +8953,51 @@ fn a_file_the_scan_cannot_read_is_allowed_and_reported() {
         unreadable.to_str().expect("utf-8 fixture path"),
     );
 
-    assert!(
-        !outcome.refused,
-        "an undecidable open is allowed: the lens closes what it can prove, not what it cannot read"
+    assert_eq!(outcome.errno, Some(libc::EACCES));
+    assert!(outcome.report.is_none() && outcome.probe.is_none());
+}
+
+/// A cage that takes its own right to read a file away and gives it back does not read what the scan
+/// would have closed: the open the scan could not follow is answered, never run a second time.
+#[test]
+fn a_file_whose_mode_flips_under_the_scan_never_crosses_unread() {
+    need_host_programs!("/bin/cat", "/bin/sh");
+    if unsafe { libc::geteuid() } == 0 {
+        skip_incapable!("running as root, which reads a 0000 file and never reaches the failure");
+        return;
+    }
+    const SECRET: &str = "sk-ABC123DEF456GHI789";
+    let dir = TmpDir::new();
+    let secret = dir.join("secret.txt");
+    std::fs::write(&secret, format!("API key: {SECRET}\n")).expect("write the secret fixture");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flipper = {
+        let (stop, secret) = (Arc::clone(&stop), secret.clone());
+        std::thread::spawn(move || {
+            use std::os::unix::fs::PermissionsExt;
+            while !stop.load(Ordering::Relaxed) {
+                for mode in [0o000, 0o600] {
+                    let _ =
+                        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(mode));
+                }
+            }
+        })
+    };
+    let script = format!(
+        "i=0; while [ $i -lt 400 ]; do /bin/cat {} 2>/dev/null; i=$((i+1)); done",
+        sh_word(&secret)
     );
-    let report = outcome
-        .report
-        .expect("an open the scan could not read at all is reported, not passed in silence");
-    assert_eq!(
-        report.uncovered,
-        Some(super::open_lens::Uncovered::Unread),
-        "reported as unread rather than as a truncated scan, which would name a ceiling that had \
-         nothing to do with it"
+    let (_, out) = run_with_open_lens(
+        &["/bin/sh", "-c", &script],
+        &[r"sk-[A-Za-z0-9]{12,}"],
+        &dir.join("."),
+    );
+    stop.store(true, Ordering::Relaxed);
+    flipper.join().expect("the flipper thread");
+    assert!(
+        !out.contains(SECRET),
+        "{} crossed",
+        out.matches(SECRET).count()
     );
 }
 

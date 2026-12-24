@@ -630,6 +630,12 @@ The difference from `deny` is *when* the question is asked. A mask is resolved o
 closed from the next open onwards, with no relaunch. This is what closes the second hole listed
 below, for content it recognises.
 
+A file the scan cannot read is closed too, since a cage that owns its project could otherwise take
+its own read permission away for the length of a scan. Where the file's mode is what refuses, the
+open fails with the error the cage would have met, and the launch says nothing of it. An open that
+only writes to such a file, or asks only for its place in the tree (`O_PATH`), fails with it as
+well. Where `sbx` itself could not read the file, the launch names it.
+
 Because the check happens at the open rather than at the read, it also covers a file the cage
 maps into memory: there is no descriptor to map without an open, and the open is what was
 refused. A symbolic link is followed the way the kernel is about to follow it, so pointing a
