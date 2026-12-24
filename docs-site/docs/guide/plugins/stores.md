@@ -16,7 +16,13 @@ behalf. One store serves **every kind** ([resolvers](resolvers),
 [brokers](broker) and [signers](signer)), under one key
 and one catalogue: the store is not what fences a broker, since installing one grants
 nothing until a global [`[broker.<name>] socket`](../configuration/broker) binds it to a
-host resource. A second store would ask you to pin a second key where nothing is decided. Because you do not inspect what is fetched, authenticity
+host resource. A second store would ask you to pin a second key where nothing is decided.
+
+`--url` takes an `https://` URL or a local repository. `ssh://`, `git@host:…` and `http://` are
+refused, and your git configuration is not read: no credential helper, no `insteadOf`, and no
+password prompt.
+
+Because you do not inspect what is fetched, authenticity
 cannot come from the transport: git moves bytes and checks their *integrity*,
 never their *origin*. It comes from a signature.
 
@@ -253,14 +259,17 @@ key pinned, but silently, which is why `rekey` exists. It forgets the rollback f
 store added again has none, so whatever revision it serves is accepted.
 
 **`store install`** uses only the cached, verified catalogue: it re-verifies the
-plugin's pinned hash and places it exactly as a local install would: no network.
+plugin's pinned hash and places it exactly as a local install would: no network for the plugin
+itself. A [`[plugin.<name>] programs`](configuring#programs-where-to-get-a-tool-this-machine-does-not-have)
+entry it needs is then built, which may download.
 A catalogue entry's `path` is a plain repo-relative path (no `..`, no absolute parts)
 and its `sha256` exactly 64 lowercase hex characters; a character refused above,
 anywhere in the catalogue, refuses the whole catalogue. A symlink at any level of a
 catalogued path refuses the install: it is never followed.
 
 **`store publish`** is the **operator/signer** counterpart of `add`, never
-reachable from a cage. It walks a directory of plugins, pins each by its
+reachable from a cage. It takes the root of the store repository and walks its `plugins/`
+directory, one plugin per subdirectory, pins each by its
 `dir_digest`, and builds and signs `catalogue.toml` with `--rev` (monotonic, so
 consumers refuse a rollback). A publish refuses an empty tree, a subdirectory without
 a `plugin.toml`, two plugins sharing one name, an executable its owner may not execute
@@ -279,6 +288,10 @@ cannot have a publish write over a file outside it. The refusal comes before a k
 generated or any of the four is written, so the tree is left as it was. The
 **signing key is the store's secret and never leaves the operator's host**; the
 public key it prints is what consumers pin with `add --key`.
+
+The key file is an Ed25519 key in PKCS#8. One that does not exist is generated there, owner-only,
+on the first publish. Check the path on every later one: a mistyped path signs the store with a new
+key, and every consumer refuses the next update.
 
 ## An honest residual: the default store is not registered yet
 
