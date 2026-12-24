@@ -111,9 +111,10 @@ The `sbx config` command that writes the global table answers for what it can re
 `socket` of neither form, a name too long or a `secret` ref with no scheme is refused, and a table
 left with no `socket` is written with a note, since its keys are set one at a time.
 
-The one fatal case is a broker that was asked for, could be provided, and still could not
-be stood up: the socket cannot be bound. That fails the launch rather than silently
-running without the fence the config asked for.
+Two cases are fatal, since the broker was asked for and could be provided: its `secret` resolves
+from none of its sources (an `env://` variable that is not set, a locked vault), or its socket
+cannot be bound. Either fails the launch rather than silently running without the fence the config
+asked for.
 
 ## Placing a credential the cage does not have
 
@@ -228,9 +229,11 @@ each of them. Two forms, because clients differ:
 
 `socket_name` is a **file name, never a path**: the directory stays `sbx`'s to choose, which
 is what keeps a manifest from placing a socket over something the cage needs and keeps two
-brokers from colliding. Without these two, a client with its own naming convention could
-only be served by linking the socket into place by hand, the difference between a
-mechanism that works and one that works for whoever knows the trick.
+brokers' sockets apart. Their variables are the manifests' own: when two brokers name the same one,
+both start, the later one wins it, and the launch warns that the other is unreachable. Without these
+two, a client with its own naming convention could only be served by linking the socket into place
+by hand, the difference between a mechanism that works and one that works for whoever knows the
+trick.
 
 A manifest also cannot name a variable that loads code (`LD_*`, `PATH`, and the rest of the
 reserved set), nor one `sbx` sets for a broker of its own: a broker points a client at its
@@ -315,8 +318,9 @@ listener stopped accepting held it for good. The name a TCP endpoint is written 
 the system's resolver, and that lookup is bounded by the resolver's own settings.
 
 The *first* thing the cage says on a connection is bounded too, for the same reason read from the
-other end: by then the plugin is running and the host resource is connected, so a connection that
-opens and then says nothing holds all of it. That bound is thirty seconds or the protocol's own
+other end: a connection that opens and then says nothing holds a thread and one of the broker's
+connections, and on a protocol whose host speaks first (`host_greets`) a running plugin and an open
+host resource as well. That bound is thirty seconds or the protocol's own
 deadline, whichever is shorter, and it is deliberately not the raised one: ten minutes is what a
 person needs to type a passphrase, not what a client needs to send a request it had already composed
 when it connected. Once the first frame is in, the connection may sit idle between frames as long
@@ -386,10 +390,12 @@ tool's own error to stand for it.
 
 ## Seeing what is bound
 
-`sbx config show` lists every broker a launch would stand up, and leads each line with the
+`sbx config show` lists every broker the config binds, and leads each line with the
 **socket**: that path is the whole of what is exposed, so it is what a reader auditing a
 config checks first. The plugin it feeds and the policy follow, and the provenance tag is
-the **policy's** layer, since the socket is always the global config's.
+the **policy's** layer, since the socket is always the global config's. Whether a listed broker
+stands is settled at launch, which is when its plugin, its socket and the `[network]` rule of a
+`tcp://` endpoint are checked.
 
 ## The honest limits
 
@@ -420,22 +426,22 @@ the **policy's** layer, since the socket is always the global config's.
   (`forward`, `answer`, `refuse`, `withhold`) is `sbx`'s own account and leads each line, after that
   name; the plugin's reason is appended after it, sanitised. A plugin cannot make a forward *read* as a
   refusal by choosing its words. What separates `refuse` from `withhold` is whether `sbx`
-  sent the cage's request on to the host resource. A `refuse` was never sent. A `withhold`
-  was, so the resource may have acted on it, and then the cage did not get the answer:
-  the plugin refused it on the way back, or the exchange failed once the request was out.
-  A lookup the plugin had `sbx` make at the resource is counted on whichever line follows
-  it ("after 1 host lookup(s)"), since a plugin can look up with the cage's own bytes and
-  then refuse. On top of that, the **first** refusal or withheld answer of a connection is
-  printed at the terminal, and a plugin that stops answering has its request refused (or
-  the answer withheld, once the request was out) and its connection ended, since a broker
-  that stopped deciding is not one to keep asking.
-  A connection refused before any request is recorded as a `refuse` too: one past the
-  concurrency ceiling, and one that could not be served at all because it said nothing in
-  time, the plugin did not start or declined, the host resource could not be reached, or the
-  plugin could not rule on its greeting. The plugin's words in that reason are sanitised and cut short there as well.
-  So is a request the cage begins and does not finish within its frame budget: it never
-  reached the host resource, and the connection ends there.
-  Refusals past the ceiling cost the caller nothing, so they are counted rather than written
-  one by one: the first of a run, then one line every ten seconds saying how many it covers,
-  and what is left when a connection is next served. The ssh-agent broker counts its own the
-  same way.
+  sent the cage's request on to the host resource. A `refuse` was never sent, with one exception: a
+  frame stopped on its way into the cage because it carried the credential or its marker is a
+  `refuse` of its own, after the line of the request it answers, and that line says whether the
+  request went out. A `withhold` was, so the resource may have acted on it, and then the cage did
+  not get the answer: the plugin refused it on the way back, or the exchange failed once the request
+  was out. A lookup the plugin had `sbx` make at the resource is counted on whichever line follows
+  it ("after 1 host lookup(s)"), since a plugin can look up with the cage's own bytes and then
+  refuse. On top of that, the **first** refusal or withheld answer of a connection is printed at the
+  terminal, and a plugin that stops answering has its request refused (or the answer withheld, once
+  the request was out) and its connection ended, since a broker that stopped deciding is not one to
+  keep asking. A connection refused before any request is recorded as a `refuse` too: one past the
+  concurrency ceiling, and one that could not be served at all because it said nothing in time, the
+  plugin did not start or declined, the host resource could not be reached, or the plugin could not
+  rule on its greeting. The plugin's words in that reason are sanitised and cut short there as well.
+  So is a request the cage begins and does not finish within its frame budget: it never reached the
+  host resource, and the connection ends there. Refusals past the ceiling cost the caller nothing,
+  so they are counted rather than written one by one: the first of a run, then one line every ten
+  seconds saying how many it covers, and what is left when a connection is next served. The
+  ssh-agent broker counts its own the same way.
