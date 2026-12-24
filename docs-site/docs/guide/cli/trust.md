@@ -91,9 +91,11 @@ sbx: .sbx.toml changed since it was trusted; trusting it grants:
 
 A grant marked `!!` hands the cage something hard to take back: a credential sent to a
 new destination or able to do more where it already goes, a writable host path, the
-unfiltered host network, a syscall back, an ssh key. One marked `!` opens a named hole
-whose cost is written beside it: a filtered network where there was none, a wildcard, a
-raw `tcp://` splice, cleartext `http://`, a private address, a port a database or cache
+unfiltered host network, a network that lets through whatever it does not deny, a rule that matches
+every host, a reservation lifted from a destination the cage still reaches, a syscall back, an ssh
+key. One marked `!` opens a named hole whose cost is written beside it, such as a host path the cage
+can read, `git_writable`, a declared operation, a filtered network where there was none, a wildcard,
+a raw `tcp://` splice, cleartext `http://`, a private address, a port a database or cache
 listens on, a lifted `deny`, a content scan that reads less of each file, a changed or removed
 limit, a display, a device, an app whose home every project now shares, or an `env` name
 [reserved](../configuration/env#the-reserved-names) for what it can load or run. Any other
