@@ -41,15 +41,16 @@ Those same five words are what `--net` and `SBX_NET` take for a single launch
 
 ## `none`
 
-An empty network namespace: the cage has loopback and nothing else: no route, no
-DNS, no way out. A direct connection fails immediately (`Could not resolve host` /
+An empty network namespace: the cage has loopback and, for a graphical app, a black-hole
+interface, with no route, no DNS and no way out. A direct connection fails immediately (`Could not resolve host` /
 `Could not connect`). Use it for fully offline work, or to be certain a tool cannot
 phone home.
 
 Because there is no proxy, there are no rules, no [stats](observability), and no
-[live log](observability#sbx-net-logs). Note that a project's *first* provision
-of a tool needs the network: an offline `none` cage can only run what is already
-in the per-project store.
+[live log](observability#sbx-net-logs). A tool sbx fetches host-side (`nix:`, `deb:`,
+`appimage:`, `tarball:`, `binary:`) still arrives under `none`. A `mise:` tool or an inline
+flake, fetched from inside the cage, is absent unless it was installed before, and a warning
+names it.
 
 ## `shared`
 
@@ -121,10 +122,10 @@ mode = "allow"
 deny = ["telemetry.example.com", "*.doubleclick.net"]
 ```
 
-Under `allow`, the `allow` list has almost no remaining effect (every public host
-is already permitted); its one job is the [SSRF exception](architecture#the-ssrf-guard), a private or internal address is refused unless an allow rule names that exact
-host. In other words, `allow` opens the *public* internet, not your internal
-network.
+Under `allow`, an `allow` rule is only needed for what the posture never opens by itself: a
+private or internal address (the [SSRF exception](architecture#the-ssrf-guard), by its exact
+name), cleartext `http://`, a raw `tcp://` splice, and a WebSocket (`{WS}`). In other words,
+`allow` opens the *public* internet over HTTPS, not your internal network.
 
 ## `ask`
 
@@ -176,14 +177,15 @@ sbx run --net allow -- ./x.sh           # allow-by-default, an empty denylist
 | public `https://`, any port | direct | allowed | allowed |
 | cleartext `http://` | works | **refused (403)** | **refused (403)** |
 | raw `tcp://` (ssh, a database) | works | never spliced | never spliced |
+| a WebSocket | works | **refused (403)** | **refused (403)** |
 | host loopback and LAN | **reachable** | out of reach | out of reach |
 | DNS and any other non-HTTP traffic | direct, like on the host | nothing leaves the namespace | nothing leaves the namespace |
 | `[secret]` header injection | **dropped, with a warning** | injected | injected |
 | `sbx net rules` / `logs` / `stats` / `capture` | nothing to show | full | full |
-| [`--net-learn`](../cli/app#learning-an-apps-egress---net-learn) | refused (needs a filtering posture) | accepted, learns nothing | accepted, learns nothing |
+| [`--net-learn`](../cli/app#learning-an-apps-egress---net-learn) | refused (needs a filtering posture) | accepted, learns only cleartext and WebSocket refusals | accepted, learns only cleartext and WebSocket refusals |
 
-`--net-learn` turns each refusal into a rule, so under a posture where nothing is
-refused it has nothing to write: learn an app's egress under its **own** posture, not
+`--net-learn` turns each refusal into a rule, so under a posture where almost nothing is
+refused it has almost nothing to write: learn an app's egress under its **own** posture, not
 under one of these.
 
 ### Why only `shared` is a real bypass
@@ -207,7 +209,7 @@ Three consequences are worth knowing before reaching for it:
 ### What the two filtering spellings still refuse
 
 A catch-all rule and an allow-by-default posture only move the *verdict*; the
-proxy's structural guards are untouched, so three refusals survive both:
+proxy's structural guards are untouched, so four refusals survive both:
 
 - **Cleartext is opt-in.** `http://` needs an explicit `http://host` allow rule; the
   default action is never consulted for it, and a regex never opens it. A plain
@@ -218,11 +220,14 @@ proxy's structural guards are untouched, so three refusals survive both:
   blocked. See [rules](rules), and
   [what a `deny` reaches on a spliced host](#what-a-deny-reaches-on-a-spliced-host)
   for how a `deny` interacts with one.
+- **A WebSocket is opt-in.** An upgrade needs a rule that names [`WS`](rules#method-scoping),
+  such as `{WS} api.example.com`: neither the default action nor `re:.*` opens one.
 - **Private addresses stay out of reach.** The [SSRF guard](architecture#the-ssrf-guard)
   admits a private or loopback address only when the *deciding rule names that exact
   host*: a regex never does, and an allow-by-default verdict has no deciding rule at
   all. Under a filtering posture the cage cannot even route to them (its namespace is
-  empty), and the host-side proxy answers `403` at CONNECT time.
+  empty), and the host-side proxy answers `403`: to the `CONNECT` itself for an IP literal, to
+  the request inside the tunnel for a name.
   [`sbx test net`](../cli/test#private-and-internal-addresses) replays that guard: it
   reports the refusal outright for an IP literal, and, since it resolves nothing, notes
   the condition for a name no rule covers exactly.
@@ -252,19 +257,21 @@ host to be reachable at all, and that rule is opt-in.
 
 The posture is the readable one: `network = "allow"` in a file, `--net allow` for one
 launch. It reads as "everything except my `deny` list", and a `deny` entry keeps working
-on top of it. The catch-all `re:.*` is a `deny` posture wearing a disguise; prefer it
-only when you want each allowed request to carry a *visible deciding rule* in
-[`sbx net logs`](observability) rather than an `allowed-by-default` verdict.
+on top of it. The catch-all `re:.*` is a `deny` posture wearing a disguise, and
+[`sbx net logs`](observability) records the two alike: a line never names the rule that decided.
+[`sbx test net`](../cli/test) is what names it.
 
-So there is no reason to write `--net 'allow=re:.*'` (or `--net 'allow=re:'`) just to
+So there is no reason to write `--net 'allow=re:.*'` (or `--net 'allow=re:'`) to
 open the network for a run: `--net allow` reaches the same hosts, spelled as the posture
-it is. The catch-all remains available for the logging difference above.
+it is.
 
 Two practical notes on the catch-all form:
 
 - `--net allow=…` splits its value on **commas**, so a regex containing one (a
   `{n,m}` quantifier, an alternation list) must go through
-  `--config 'network.allow = ["re:…"]'` instead. You do not have to remember it:
+  `--config 'network = { mode = "deny", allow = ["re:…"] }'` instead. Name the `mode`: a
+  table without one adds to the configured policy rather than replacing it. You do not have
+  to remember it:
   a value whose split would break a `re:` pattern is refused whole, naming the cure.
   A comma-free regex (`--net 'allow=re:.*'`) and a list mixing hosts with an intact
   pattern (`--net 'allow=github.com,re:^https://api\.'`) are unaffected.
@@ -292,7 +299,7 @@ allowed, trusted project or not, so a cage can always equip a toolchain:
 - `*.nixos.org`: channels, releases, tarballs
 - `github.com`, `api.github.com`, `codeload.github.com`: nixpkgs GitHub sources
 - `*.githubusercontent.com`: raw content and release assets
-- `search.devbox.sh`: the Nixhub metadata endpoint the nix resolver queries (overridable via the per-toolkit resolver plugin)
+- `search.devbox.sh`: the Nixhub metadata endpoint that resolves a `nix:` tool's version
 - `mise-versions.jdx.dev`: mise's version index
 - `tuf-repo-cdn.sigstore.dev`: Sigstore's trust root, which mise verifies a release's
   artifact attestations against before it installs an `aqua:` or `github:` tool that
