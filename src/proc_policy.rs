@@ -270,14 +270,19 @@ impl ProcPolicy {
         }
     }
 
+    /// The policy of a supervisor only the **content lens** asked for: an `enforce` denylist with
+    /// nothing on it, so that every `execve` is notified and allowed.
+    pub(crate) fn no_rule() -> Self {
+        ProcPolicy::new(ProcMode::Enforce, &[], &[])
+    }
+
     /// Whether this policy can refuse anything at all.
     ///
-    /// True for the one shape a launch takes when only the **content lens** asked for a supervisor:
-    /// `[proc]` is off, and the exec side is built as an `enforce` denylist with nothing on it so
-    /// that every `execve` is notified and allowed. Nothing there can decide a second program, so
-    /// the reads that would find one are not worth taking -- and a refusal formed on a read that
-    /// failed would stop a program no rule speaks about. `ask` and `confine` are never this: the
-    /// first parks an unmatched target and the second refuses it, both of which are decisions.
+    /// True for [`no_rule`](Self::no_rule), which the agent's cage takes with `[proc]` off and a
+    /// task's cage without `spawn`. Nothing there can decide a second program, so the reads that
+    /// would find one are not worth taking -- and a refusal formed on a read that failed would stop
+    /// a program no rule speaks about. `ask` and `confine` are never this: the first parks an
+    /// unmatched target and the second refuses it, both of which are decisions.
     pub(crate) fn governs_nothing(&self) -> bool {
         self.mode == ProcMode::Enforce
             && self.allow.is_empty()

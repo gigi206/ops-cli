@@ -902,6 +902,7 @@ fn a_networked_task_carries_the_egress_forwarder_and_a_local_one_does_not() {
 fn engine_with_pool(pool: &Path, tasks: Vec<TaskSpec>) -> TaskEngine {
     TaskEngine {
         fs_masks: None,
+        fs_scan: None,
         control_plane_pins: Vec::new(),
         notify: None,
         brokers: Vec::new(),
@@ -1752,6 +1753,48 @@ fn a_task_cage_closes_the_control_plane_the_project_contains() {
     let stray = engine.with_control_plane_pins(vec![pin(root.path().join("elsewhere"))]);
     let why = closed(&stray, &[]).expect_err("a root that cannot be closed");
     assert!(why.contains("elsewhere"), "{why}");
+}
+
+/// A session with an `[fs] scan` runs every task's command under the supervisor that applies it,
+/// whether or not the task declares `spawn`, and names no program refused where it does not. One
+/// without a scan runs a task that declares no `spawn` as it is written.
+#[test]
+fn a_session_scan_supervises_a_task_that_declares_no_spawn() {
+    let root = crate::testutil::TmpDir::new();
+    // Stands in for bubblewrap: what it prints is what the cage would have been given to run.
+    let launcher = crate::pathfind::find_on_path("echo").expect("`echo` is on the path");
+    let mut bare = task();
+    (bare.network, bare.secrets, bare.injections) = (Vec::new(), Vec::new(), Vec::new());
+    (bare.params, bare.cmd) = (Vec::new(), vec!["psql".to_string()]);
+    let engine = engine_with_store(root.path(), &["psql"], vec![bare.clone()])
+        .with_launcher(launcher)
+        .with_tree(root.path(), root.path().to_path_buf());
+    let policy = crate::open_policy::OpenPolicy::compile(&["sk-[0-9]+".to_string()], 1024);
+    let scan = super::super::proc_enforce::ContentScan::new(
+        policy.expect("the pattern compiles").expect("a policy"),
+        root.path().to_path_buf(),
+    );
+    let ran = |engine: &TaskEngine| {
+        let nothing = BTreeMap::new();
+        let outcome = engine
+            .run(&bare.name, &nothing, &nothing, next_invocation())
+            .expect("the stand-in runs");
+        assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
+        let args = String::from_utf8(outcome.stdout.expect("a shown stream")).unwrap();
+        let args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+        assert_eq!(args.last().map(String::as_str), Some("psql"), "{args:?}");
+        args
+    };
+    let shim = super::super::proc_enforce::SHIM_CAGE_PATH;
+    let supervised = ran(&engine.clone().with_fs_scan(Some(scan)));
+    let command = super::super::proc_enforce::wrap_command(vec!["psql".into()], true);
+    let command: Vec<String> = command
+        .into_iter()
+        .map(|arg| arg.into_string().unwrap())
+        .collect();
+    assert!(supervised.ends_with(&command), "{supervised:?}");
+    let plain = ran(&engine.with_fs_scan(None));
+    assert!(!plain.iter().any(|arg| arg == shim), "{plain:?}");
 }
 
 /// And a task that declares none gets no writable path at all — the property the whole task cage

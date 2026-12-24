@@ -369,7 +369,7 @@ fn a_credential_in_a_refused_exec_path_is_substituted_by_the_real_supervisor() {
             ": > \"/tmp/$DEMO_TOKEN\"; exec \"/tmp/$DEMO_TOKEN\"".into(),
         ];
         task.params = vec![];
-        // Declared and empty: stand the supervisor up, and let the command run nothing further.
+        // Declared and empty: the command may run nothing further.
         task.spawn = Some(vec![]);
         vec![task]
     }) else {

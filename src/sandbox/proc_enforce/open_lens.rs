@@ -151,17 +151,18 @@ pub(super) fn handle_open(
             _ => OpenOutcome::ALLOWED,
         };
         if let Some(report) = &outcome.report {
+            let cage = lens.map_or("the cage", |lens| &lens.cage);
             if let Some(uncovered) = report.uncovered {
                 match uncovered {
                     Uncovered::Truncated => crate::diag::warn(&format!(
                         "`{}` is longer than the {} bytes the content scan reads, so it is open to \
-                         the cage on the strength of its start alone — anything past that was not \
+                         {cage} on the strength of its start alone — anything past that was not \
                          examined",
                         report.path,
                         policy_scan_ceiling(lens)
                     )),
                     Uncovered::Unread => crate::diag::warn(&format!(
-                        "`{}` could not be read for the content scan, so it is open to the cage \
+                        "`{}` could not be read for the content scan, so it is open to {cage} \
                          with nothing examined at all",
                         report.path
                     )),
@@ -171,7 +172,7 @@ pub(super) fn handle_open(
                 // is one they will turn the lens off to escape.
                 let shapes = report.shapes.join("`, `");
                 crate::diag::warn(&format!(
-                    "closed `{}` to the cage: its content matches `{shapes}`",
+                    "closed `{}` to {cage}: its content matches `{shapes}`",
                     report.path
                 ));
             }
@@ -603,6 +604,44 @@ fn policy_scan_ceiling(open: Option<&OpenLens>) -> usize {
     open.map(|l| l.policy.max_scan()).unwrap_or(0)
 }
 
+/// What a cage's content lens is armed with: the launch's compiled patterns, where they are looked
+/// for, and what this one cage reads without them.
+#[derive(Debug, Clone)]
+pub(crate) struct ContentScan {
+    policy: crate::open_policy::OpenPolicy,
+    root: PathBuf,
+    lifted: BTreeSet<PathBuf>,
+    /// How a message names the cage the scan answers for.
+    cage: String,
+}
+
+impl ContentScan {
+    /// The scan of the agent's cage. `root` is the project, canonical: the bound is applied to
+    /// paths the kernel has resolved.
+    pub(crate) fn new(policy: crate::open_policy::OpenPolicy, root: PathBuf) -> ContentScan {
+        ContentScan {
+            policy,
+            root,
+            lifted: BTreeSet::new(),
+            cage: "the cage".to_string(),
+        }
+    }
+
+    /// The same scan for the cage of the task `name`, which reads `lifted` without it.
+    ///
+    /// `lifted` are the paths an `[fs] deny` closes to the agent and this task's `unmask` opens to
+    /// it. Nothing else may be put there. A name the agent can write is one it can move a file
+    /// onto, and a rename opens nothing: the scan would then pass over whatever file it closes to
+    /// the agent.
+    pub(crate) fn for_task(&self, name: &str, lifted: BTreeSet<PathBuf>) -> ContentScan {
+        ContentScan {
+            lifted,
+            cage: format!("the cage of task `{name}`"),
+            ..self.clone()
+        }
+    }
+}
+
 /// The content lens a launch runs with: the compiled patterns, and what this launch already decided.
 ///
 /// Held together because neither is useful alone — and because the cache is per launch, so two
@@ -621,6 +660,11 @@ pub(super) struct OpenLens {
     /// a symlink pointing out of the tree cannot smuggle a scan-worthy file past it — nor one
     /// pointing in be scanned twice under two names.
     root: PathBuf,
+    /// The paths under the root read without a scan, whole for a directory
+    /// ([`ContentScan::for_task`]).
+    lifted: BTreeSet<PathBuf>,
+    /// How a message names the cage ([`ContentScan`]).
+    cage: String,
     /// The mounts each cage namespace can see, which is what tells a walk that stayed inside from
     /// one that left through an absolute symlink.
     mounts: CageMounts,
@@ -635,13 +679,25 @@ impl OpenLens {
         &self.mounts
     }
 
-    pub(super) fn new(policy: crate::open_policy::OpenPolicy, root: PathBuf) -> OpenLens {
+    pub(super) fn new(scan: ContentScan) -> OpenLens {
         OpenLens {
-            policy,
+            policy: scan.policy,
             cache: ScanCache::default(),
-            root,
+            root: scan.root,
+            lifted: scan.lifted,
+            cage: scan.cage,
             mounts: CageMounts::default(),
         }
+    }
+
+    /// Whether the file at `resolved` is one this lens decides about by its content: inside the
+    /// project, and not at or under a path the task's `unmask` opens to it.
+    ///
+    /// Asked of the path the **kernel resolved**, so another name of a lifted file is no exemption
+    /// of its own, and a link that leads to one is.
+    fn judges(&self, resolved: &Path) -> bool {
+        resolved.starts_with(&self.root)
+            && !self.lifted.iter().any(|path| resolved.starts_with(path))
     }
 }
 
@@ -885,7 +941,7 @@ pub(super) fn open_is_refused(
     // descriptor too. Nothing outside is *scanned* — that is what the bound is for — but a
     // `CONTINUE` there would re-resolve a path the cage can point back *into* the tree after the
     // fact, which would leave the whole lens walkable by naming `/etc/hostname` first.
-    if !meta.is_file() || !resolved.starts_with(&lens.root) {
+    if !meta.is_file() || !lens.judges(&resolved) {
         return OpenOutcome::allowed_from(probe);
     }
     let id = FileId::of(&meta);

@@ -536,7 +536,7 @@ fn a_read_failed_for_a_reason_of_this_process_is_unread_and_no_other_is() {
 #[test]
 fn an_overlong_name_is_answered_as_the_kernel_answers_it() {
     let dir = crate::testutil::TmpDir::new();
-    let lens = OpenLens::new(
+    let lens = OpenLens::new(ContentScan::new(
         crate::open_policy::OpenPolicy::compile(
             &["AKIA[0-9A-Z]{16}".to_string()],
             crate::open_policy::MAX_SCAN_DEFAULT,
@@ -544,7 +544,7 @@ fn an_overlong_name_is_answered_as_the_kernel_answers_it() {
         .expect("the pattern compiles")
         .expect("a non-empty list yields a policy"),
         std::fs::canonicalize(dir.path()).expect("canonical fixture root"),
-    );
+    ));
     let me = std::process::id();
     let asked = |path: &str| {
         let outcome = super::open_lens::open_is_refused(&lens, me, libc::AT_FDCWD, path);
@@ -637,7 +637,7 @@ fn the_reads_made_with_no_descriptor_left() {
         let file = Path::new(dir).join("plain");
         std::fs::write(&file, "nothing a pattern matches\n")?;
         let file = file.to_str().expect("a UTF-8 path").to_string();
-        let lens = OpenLens::new(
+        let lens = OpenLens::new(ContentScan::new(
             crate::open_policy::OpenPolicy::compile(
                 &[r"sk-[A-Za-z0-9]{12,}".to_string()],
                 crate::open_policy::MAX_SCAN_DEFAULT,
@@ -645,7 +645,7 @@ fn the_reads_made_with_no_descriptor_left() {
             .expect("the test pattern compiles")
             .expect("a non-empty list yields a policy"),
             std::fs::canonicalize(dir)?,
-        );
+        ));
         // Standing in `/proc`, so a relative `self` stands at the cage's `/proc` too.
         let mut caller = std::process::Command::new("sleep")
             .arg("30")

@@ -620,6 +620,11 @@ A file whose content matches is refused with `EACCES`, and the refusal happens *
 open returns**, so not one byte of it reaches the cage. The launch says which pattern closed
 which file, so a refusal can be told apart from a broken build.
 
+The same patterns hold in the cage of each [declared operation](../tasks/), so a file closed to the
+agent does not come back to it in the output of a task that reads it. That refusal names the task.
+The one exception is a path the task's own `unmask` lifts, which it reads whatever the file holds
+([below](#opening-a-path-for-one-operation)).
+
 The difference from `deny` is *when* the question is asked. A mask is resolved once, at launch;
 `scan` is asked at every open, so a file that acquires a secret in the middle of a session is
 closed from the next open onwards, with no relaunch. This is what closes the second hole listed
@@ -694,7 +699,8 @@ without one.
 
 **What it costs you.** Every open of a project file goes through the supervisor, so a build is
 slower than it is without a scan. `scan` also brings that supervisor up on its own, without
-`[proc]`, because it is the same notification listener read for a different syscall.
+`[proc]`, and in a task's cage without `spawn`, because it is the same notification listener read
+for a different syscall.
 
 **What an allow hands over.** When a scan comes back clean, `sbx` gives the cage a descriptor for
 the file it just read, rather than letting the open run a second time from the path the cage wrote.
@@ -802,11 +808,6 @@ every open instead of at launch and so covers a file that appears or changes mid
 the content it recognises; or **relaunch** the session after adding a secret the pattern should
 have caught.
 
-`scan` has a limit of its own: it covers the agent's cage only. A
-[declared operation](../tasks/) runs in a cage of its own, where the `deny` and `readonly` masks
-hold but no scan runs, so a file `scan` closes to the agent can be read by a task and reach the
-agent through the task's output. Name the file in `deny` to close it there too.
-
 ## git
 
 Masking a file git **tracks** breaks git wholesale: git compares the worktree against its
@@ -883,6 +884,10 @@ task reads `certs/client.pem` and is refused `certs/server.pem`, both of which t
 An `unmask` entry may only name a path `[fs] deny` already closed. One naming anything else
 lifts nothing and is reported: it is an unmask, never a second `binds`. Like the rest of
 `[task]`, it is honored only from a trusted source.
+
+A lifted path is out of reach of [`scan`](#scan-closing-a-file-by-what-it-holds) for that task too:
+a key is just what a scan looks for. A file that only `scan` closes is closed to every task. To open
+one to an operation, name it in `deny` and lift it with that task's `unmask`.
 
 One rule to know: an `unmask` lifts a mask **whole**. A wildcard entry closes each matching file
 separately, so one of them can be lifted on its own; a `deny` on a *directory* closes the directory

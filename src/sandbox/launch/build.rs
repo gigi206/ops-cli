@@ -1268,6 +1268,9 @@ struct ProcLens {
     /// The running supervisor. `Some` forces the supervised launch path — its receive loop is a
     /// host thread that must outlive the cage.
     guard: Option<crate::sandbox::proc_enforce::ProcEnforce>,
+    /// The `[fs] scan` this launch runs with, for the cages its tasks run in: built once, since a
+    /// scanner is what a long list costs.
+    scan: Option<crate::sandbox::proc_enforce::ContentScan>,
 }
 
 /// Stand up the seccomp user-notification supervisor when this launch declared either lens, and
@@ -1307,9 +1310,8 @@ fn proc_lens<'a>(
         let window = prep.cfg.fs.scan_window();
         match crate::open_policy::OpenPolicy::compile(&prep.cfg.fs.scan, window) {
             Ok(policy) => policy.map(|policy| {
-                // Canonical, because the bound is applied to paths the kernel has resolved.
                 let root = std::fs::canonicalize(&prep.cwd).unwrap_or_else(|_| prep.cwd.clone());
-                (policy, root)
+                crate::sandbox::proc_enforce::ContentScan::new(policy, root)
             }),
             Err(e) => {
                 // Refused rather than dropped: a launch that ran with a scan it could not build
@@ -1329,19 +1331,17 @@ fn proc_lens<'a>(
             crate::diag::error(&format!("sbx: cannot place the exec-enforcement shim: {e}"));
             ExitCode::FAILURE
         })?;
-        // With `[proc]` off, the exec side is a denylist with nothing on it: every `execve` is
-        // notified and allowed, which is what the shim's filter produces anyway. The lens is what
-        // this launch asked for.
+        // With `[proc]` off, the lens is what this launch asked for.
         let exec_policy = if prep.cfg.proc.enforcing() {
             prep.cfg.proc.clone()
         } else {
-            crate::proc_policy::ProcPolicy::new(crate::proc_policy::ProcMode::Enforce, &[], &[])
+            crate::proc_policy::ProcPolicy::no_rule()
         };
         let (guard, wiring) = crate::sandbox::proc_enforce::start(
             prep.layout.data_dir(),
             &shim_bin,
             exec_policy,
-            content_lens,
+            content_lens.clone(),
             Arc::clone(&notify_wiring.notifier),
             prep.learn_exec,
             record,
@@ -1364,6 +1364,7 @@ fn proc_lens<'a>(
     Ok(ProcLens {
         binds: proc_binds,
         guard: proc_enforce_guard,
+        scan: content_lens,
     })
 }
 
@@ -3603,7 +3604,8 @@ pub(super) fn build(
                     .as_ref()
                     .map(crate::sandbox::egress::Egress::event_log),
             )
-            .with_control_plane_pins(task_pins);
+            .with_control_plane_pins(task_pins)
+            .with_fs_scan(proc_lens.scan);
             // Carry the session's `[fs]` masks into every task cage, so a denied path is closed
             // there too unless the task's own `unmask` names it. The decoys are the ones this
             // launch already staged: a task cage is derived from the agent's, and pointing it at a

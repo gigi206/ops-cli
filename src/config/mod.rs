@@ -4314,7 +4314,7 @@ fn take_unknown_default_keys(
 /// ([`secrets::host_secret_faults`]).
 ///
 /// A task is where an ignored key costs the most, because one of this table's fields is what
-/// stands the exec supervisor up: `spawn` absent means no supervision at all, so `spwan = ["ssh"]`
+/// confines what the command may run: `spawn` absent means any program, so `spwan = ["ssh"]`
 /// reads as a command confined to two programs and is a command that may `execve` anything in the
 /// cage. The same misspelling one level down, in a `[task.<name>.exec.<program>]` node, is already
 /// refused by name — a node that means less than it says is the failure that field exists to
@@ -6229,8 +6229,8 @@ mod bad_fields_cost_a_field {
 
     #[test]
     fn a_misspelled_task_key_is_named_like_the_exec_node_one_level_down() {
-        // `spawn` is the field that stands a task's exec supervisor up — absent means no
-        // supervision at all — so a `spwan` parsing into silence left a command the author
+        // `spawn` is the field that confines what a task's command may run — absent means any
+        // program — so a `spwan` parsing into silence left a command the author
         // believed confined to `git` plus `ssh` free to `execve` anything in the cage, with its
         // credential in the environment. The same misspelling inside
         // `[task.<name>.exec.<program>]` was already refused by name; the task's own table is now

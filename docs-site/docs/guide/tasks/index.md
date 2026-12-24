@@ -98,6 +98,9 @@ overwrite the very binary a task is about to run. A task cage instead gets:
   that legitimately needs one names it in its own
   [`unmask`](../configuration/fs#opening-a-path-for-one-operation), which lifts it for that task and
   no other: the operation reads the key, and the agent that invokes it never can;
+- the session's [`[fs] scan`](../configuration/fs#scan-closing-a-file-by-what-it-holds) as well: a
+  project file whose content it closes to the agent is refused to the task, except at a path the
+  task's `unmask` lifts;
 - [sbx's own directories](../concepts/security-model#the-control-plane-is-pinned) closed as well
   where the project contains them, as it does when you launch from your home. No `unmask` opens
   them;

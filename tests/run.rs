@@ -12129,6 +12129,101 @@ fn a_task_reads_the_key_its_own_unmask_names_and_nothing_else() {
     );
 }
 
+/// A file `[fs] scan` closes to the agent is closed to a task as well, whether or not the task
+/// declares `spawn`: what a task reads comes back to the agent in its output. The key a task's own
+/// `unmask` names is read whatever it holds, by that task alone, and the agent can put no other
+/// file at that path. A task that reads, writes and reaches the network runs as it would without a
+/// scan.
+#[test]
+fn a_scan_closes_a_file_to_a_task_that_would_read_it_back() {
+    let project = TmpDir::prefixed("r", "taskscan-proj");
+    let data = TmpDir::prefixed("r", "taskscan-data");
+    let state = TmpDir::prefixed("r", "taskscan-state");
+    let p = project.path();
+    std::fs::write(p.join("notes.txt"), b"token: sk-NOTES23DEF456GHI\n").unwrap();
+    std::fs::write(p.join("prod.key"), b"token: sk-THEKEY3DEF456GHI\n").unwrap();
+    std::fs::write(p.join("plain.txt"), b"ORDINARY\n").unwrap();
+    std::fs::create_dir(p.join("certs")).unwrap();
+    std::fs::write(p.join("certs/a.pem"), b"token: sk-THECERT4DEF456GHI\n").unwrap();
+    std::os::unix::fs::symlink("notes.txt", p.join("alias.txt")).unwrap();
+    std::fs::write(
+        p.join(".sbx.toml"),
+        "[fs]\nscan = [\"sk-[A-Z0-9]{12,}\"]\ndeny = [\"prod.key\", \"certs/*\"]\n\n\
+         [task.read]\ncmd = [\"cat\", \"{file}\"]\nparams = { file = '^[a-z.]+$' }\n\n\
+         [task.confined]\ncmd = [\"cat\", \"{file}\"]\nparams = { file = '^[a-z.]+$' }\n\
+         spawn = []\n\n\
+         [task.decrypt]\ncmd = [\"cat\", \"{file}\"]\nparams = { file = '^[a-z.]+$' }\n\
+         unmask = [\"prod.key\"]\n\n\
+         [task.cert]\ncmd = [\"cat\", \"certs/a.pem\"]\nunmask = [\"certs/a.pem\"]\n\n\
+         [task.work]\ncmd = [\"sh\", \"-c\", \"cat plain.txt > {out}/copy; cat {out}/copy; \
+         echo $https_proxy\"]\noutput = true\nnetwork = [\"https://example.com/\"]\n",
+    )
+    .unwrap();
+    probe_or_skip!("a scan in a task's cage", run_in(p, data.path(), &["true"]));
+    assert!(
+        sbx_in(
+            p,
+            data.path(),
+            state.path(),
+            &["trust", "--yes", ".sbx.toml"]
+        )
+        .status
+        .success(),
+        "the project must be trusted for its `[task]` blocks to be honored"
+    );
+
+    let script = "for t in read confined decrypt; do \
+          for f in notes.txt alias.txt prod.key plain.txt; do \
+            echo \"$t $f: $(sbx task run $t -p file=$f 2>/dev/null)\"; \
+          done; \
+        done; echo \"work: $(sbx task run work 2>/dev/null | tr '\\n' ' ')\"; \
+        for to in prod.key certs/a.pem; do mv -f notes.txt $to 2>/dev/null && echo MOVED; done; \
+        mv certs old 2>/dev/null && echo MOVED; echo \"cert: $(sbx task run cert 2>/dev/null)\"";
+    let out = sbx()
+        .args(["run", "--", "sh", "-c", script])
+        .current_dir(p)
+        .env("XDG_DATA_HOME", data.path())
+        .env("XDG_STATE_HOME", state.path())
+        .output()
+        .expect("spawn sbx run");
+    let shown = String::from_utf8_lossy(&out.stdout);
+    let said = String::from_utf8_lossy(&out.stderr);
+    let answered = |what: &str| {
+        let line = shown.lines().find_map(|line| line.strip_prefix(what));
+        line.unwrap_or_else(|| panic!("no answer for {what}\nstdout: {shown}\nstderr: {said}"))
+            .trim()
+            .to_string()
+    };
+    for task in ["read", "confined", "decrypt"] {
+        for file in ["notes.txt", "alias.txt"] {
+            assert_eq!(answered(&format!("{task} {file}:")), "", "{said}");
+        }
+        assert_eq!(
+            answered(&format!("{task} plain.txt:")),
+            "ORDINARY",
+            "{said}"
+        );
+        let key = answered(&format!("{task} prod.key:"));
+        assert_eq!(
+            key.contains("sk-THEKEY"),
+            task == "decrypt",
+            "{key}\n{said}"
+        );
+        // Why it was refused, and in which cage: a read that failed for another reason would leave
+        // the same empty answer.
+        assert!(
+            said.contains(&format!(
+                "closed `notes.txt` to the cage of task `{task}`: its content matches"
+            )),
+            "{said}"
+        );
+    }
+    assert!(!shown.contains("MOVED"), "{shown}");
+    assert_eq!(answered("cert:"), "token: sk-THECERT4DEF456GHI", "{said}");
+    let work = answered("work:");
+    assert!(work.contains("ORDINARY http"), "{work}\n{said}");
+}
+
 #[test]
 fn a_one_shot_config_mask_closes_the_path_and_unions_with_the_project() {
     // `[fs]` has no typed flag, so `--config` is the only way to close a path for a single launch —

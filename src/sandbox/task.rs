@@ -262,6 +262,8 @@ pub(crate) struct TaskEngine {
     /// The session's `[fs]` masks and the decoys they mount, when the config declared any. Every
     /// task cage re-emits them over its own project bind, minus what that task's `unmask` lifts.
     fs_masks: Option<(super::fsmask::Expanded, super::fsmask::Decoys)>,
+    /// The session's `[fs] scan`, when the config declared one. See [`TaskEngine::with_fs_scan`].
+    fs_scan: Option<super::proc_enforce::ContentScan>,
     /// The pins that close sbx's own directories where the project contains one, laid over every
     /// task cage's project bind. See [`TaskEngine::with_control_plane_pins`].
     control_plane_pins: Vec<super::binds::ExtraBind>,
@@ -512,6 +514,7 @@ impl TaskEngine {
             running: Arc::new(Mutex::new(BTreeMap::new())),
             notify: None,
             fs_masks: None,
+            fs_scan: None,
             control_plane_pins: Vec::new(),
             redact_min_len,
             brokers: Vec::new(),
@@ -567,6 +570,24 @@ impl TaskEngine {
     ) -> Self {
         self.fs_masks = Some((masks, decoys));
         self
+    }
+
+    /// Hold every task cage this engine builds to the session's `[fs] scan`, so a file whose content
+    /// closes it to the agent does not reach it through a task that reads it back.
+    pub(crate) fn with_fs_scan(mut self, scan: Option<super::proc_enforce::ContentScan>) -> Self {
+        self.fs_scan = scan;
+        self
+    }
+
+    /// The scan `task`'s cage runs under: the session's, minus the masked paths its `unmask` lifts.
+    /// Those are the files this task is declared to read, and a key looks like what a scan closes.
+    fn content_scan(&self, task: &TaskSpec) -> Option<super::proc_enforce::ContentScan> {
+        let scan = self.fs_scan.as_ref()?;
+        let lifted = self
+            .fs_masks
+            .as_ref()
+            .map(|(masks, _)| super::fsmask::lift_paths(masks, &self.project, &task.unmask));
+        Some(scan.for_task(&task.name, lifted.unwrap_or_default()))
     }
 
     /// Close sbx's own directories in every task cage this engine builds, where the project
@@ -861,21 +882,23 @@ impl TaskEngine {
         let mut tcp_plan = super::egress::TcpPlan::default();
         let mut argv = argv;
 
-        // Exec confinement, when the task declares `spawn`: a supervisor of this invocation's own,
-        // and the command wrapped in the shim **innermost** — before the egress wrap below, so the
-        // filter covers the command and its descendants and not the forwarder the cage needs to
-        // reach its proxy. Fail-closed: a supervisor that cannot be stood up refuses the invocation
-        // rather than running the command unconfined.
+        // Exec confinement, when the task declares `spawn`, and the content scan, when the session
+        // has one: a supervisor of this invocation's own for either, and the command wrapped in the
+        // shim **innermost** — before the egress wrap below, so the filter covers the command and
+        // its descendants and not the forwarder the cage needs to reach its proxy. Fail-closed: a
+        // supervisor that cannot be stood up refuses the invocation rather than running the command
+        // unconfined.
         let mut proc_binds = Vec::new();
-        let enforce = match spawn {
-            None => None,
-            Some(policy) => {
+        let enforce = match (spawn, self.content_scan(task)) {
+            (None, None) => None,
+            (spawn, scan) => {
+                let policy = spawn.unwrap_or_else(crate::proc_policy::ProcPolicy::no_rule);
                 let shim = crate::store::ensure_proc_shim(&self.layout).map_err(TaskError::Io)?;
                 let (guard, wiring) = super::proc_enforce::start_for_task(
                     self.layout.data_dir(),
                     &shim,
                     policy,
-                    None,
+                    scan,
                     invocation,
                     self.notify
                         .as_ref()
@@ -2948,6 +2971,7 @@ impl TaskEngine {
     pub(crate) fn inventory_only(tasks: Vec<crate::config::TaskSpec>) -> Self {
         Self {
             fs_masks: None,
+            fs_scan: None,
             control_plane_pins: Vec::new(),
             notify: None,
             brokers: Vec::new(),

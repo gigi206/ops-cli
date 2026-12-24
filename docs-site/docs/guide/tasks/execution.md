@@ -43,10 +43,9 @@ so it inherits the credential. The output that comes back to the caller is redac
 matches the credential's **exact bytes**: a child that encodes it first is not caught. Confining
 what may run closes that.
 
-**Leaving `spawn` out is not the same as `spawn = []`.** Absent means no exec supervision at all: the
-command runs as it always has. Present, including empty, stands up a supervisor for that
-invocation, after which **only the command, what it lists, and what a section below allows may
-run**. `spawn = []` is therefore the strictest form: a command that must run nothing else.
+**Leaving `spawn` out is not the same as `spawn = []`.** Absent means the command may run any program
+its cage holds. Present, including empty, puts that invocation under a policy in which **only the
+command, what it lists, and what a section below allows may run**. `spawn = []` is therefore the strictest form: a command that must run nothing else.
 
 **A name is resolved to the program, not to a filename.** Each entry is looked up on the cage's own
 `PATH` and becomes the absolute path it will run as, in the read-only store. A rule matching a bare
@@ -138,7 +137,7 @@ plausibly runs.
 | Written | Why |
 |---|---|
 | `spawn = ["*"]` or `spawn = ["**"]`, on the task or in a section | it allows everything, which is what leaving `spawn` out already means |
-| a section with no `spawn` on the task | nothing enforces it: `spawn` is what stands the supervisor up |
+| a section with no `spawn` on the task | nothing enforces it: `spawn` is what has the programs checked |
 | a section nothing can reach | it says what a program may run when no program may run that program |
 | `[exec.git]` where the list says `/nix/store/…/bin/git` | reachability is by **spelling**: the cage's `PATH` is what resolves a name, and there is no cage yet at load. Write the section key the way the list writes it |
 | a section for the command itself | what the command may run is `spawn`; two declarations would each be half of one |

@@ -6361,7 +6361,11 @@ pub(crate) fn task_mounts(
 /// what is actually masked. The intersection is the rule — `unmask` lifts a mask, it never exposes
 /// anything the `[fs] deny` list did not already close, which is what keeps it from being a second
 /// `binds` without that field's gate.
-fn lift_paths(expanded: &Expanded, project: &Path, unmask: &[String]) -> BTreeSet<PathBuf> {
+pub(crate) fn lift_paths(
+    expanded: &Expanded,
+    project: &Path,
+    unmask: &[String],
+) -> BTreeSet<PathBuf> {
     let mut out = BTreeSet::new();
     for entry in unmask {
         for m in &expanded.denied {
