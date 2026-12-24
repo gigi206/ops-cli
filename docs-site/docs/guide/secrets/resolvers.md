@@ -145,7 +145,8 @@ key    = "npm_token"
 ```
 
 A terse `key` is expanded through the resolver **order**, and each resolver's
-per-scheme binding says how the bare key becomes a locator:
+per-scheme binding says how the bare key becomes a locator. A `key`, like the part of a `sops://`
+ref after `#`, is made of segments of letters, digits, `_` and `-`, separated by dots:
 
 | Resolver | Binding | A terse key `k` expands to |
 |---|---|---|
@@ -209,6 +210,10 @@ fallback is reached, so secrets that have nothing to do with it fail with it.
 Pinning those that do live there with `key@scheme` confines the dependency to
 them.
 
+A `sops://` store has a case of its own: only a missing file is absent. A file that exists without
+the key asked for is a hard error, so put `sops` last in `order`, or pin the keys that live
+elsewhere.
+
 What pinning does not do is keep the launch alive. Every declared secret must
 resolve or the launch aborts, so an entry that needs an unavailable vault stops
 it either way, unless the entry is
@@ -232,8 +237,10 @@ header = "Authorization"
 type   = "bearer"
 ```
 
-`sbx` tries `env://GH_TOKEN`; if that variable is unset it falls back to the SOPS
-key. The first ref that resolves at launch wins; the rest are fallbacks. This is
+`sbx` tries `env://GH_TOKEN`; if that variable is unset or empty it falls back to the SOPS
+key. The first ref that resolves at launch wins; the rest are fallbacks. Whatever the scheme, one
+trailing line ending is dropped, an empty value counts as absent, and a value holding a line break
+or another control character is a hard error. This is
 how a developer's local `env://` overrides a shared `sops://` default without
 editing the file.
 

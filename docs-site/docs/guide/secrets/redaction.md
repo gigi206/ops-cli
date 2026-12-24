@@ -116,6 +116,9 @@ response back, replacing it with an **equal-length run of `*`**:
   let it test guesses at one. What the sizes can still show is the order of size
   of the longest secret.
 
+To keep the response readable to the scan, `sbx` asks these hosts for an uncompressed answer
+(`Accept-Encoding: identity`) in place of the client's own offer.
+
 ### Scoped to injection-target responses only
 
 Inbound masking runs **only** on responses from a host `sbx` injects a secret
