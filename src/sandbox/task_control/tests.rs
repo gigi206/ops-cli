@@ -1273,7 +1273,7 @@ fn a_detached_invocation_is_answered_at_once_and_collected_afterwards() {
     .expect("the detached invocation must finish and hold its result");
     assert_eq!(
         result.stdout.as_deref(),
-        Some("the-answer\n"),
+        Some(&b"the-answer\n"[..]),
         "collecting must give the command's own output"
     );
     assert_eq!(result.exit, 0, "and its own exit code");
@@ -1407,6 +1407,31 @@ fn a_finishing_foreground_invocation_is_never_reported_as_one_that_never_ran() {
             .expect("the caller's answer");
         std::fs::remove_file(&gate).expect("close the gate");
     }
+}
+
+/// What a command prints need not be text: a dump, an archive, a file in another encoding. It
+/// reaches the caller as the command wrote it, and an output cut at `max_output` ends on the last
+/// byte kept, inside a character or not. Read as text on the way, each invalid byte would arrive
+/// as the three of U+FFFD, under the command's own exit code and with nothing said.
+#[test]
+fn an_output_that_is_not_text_arrives_as_the_command_wrote_it() {
+    let Some((_data, plane, _script)) =
+        plane_with_launcher("printf '\\377\\000\\211PNG'\nprintf 'caf\\351' >&2\n")
+    else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
+    let result = client::run(
+        &plane.cage_socket,
+        client::Reach::Host,
+        "probe",
+        &BTreeMap::from([("sql".to_string(), AWKWARD.to_string())]),
+        &BTreeMap::new(),
+    )
+    .expect("the invocation");
+    assert_eq!(result.error, None);
+    assert_eq!(result.stdout.as_deref(), Some(&b"\xff\0\x89PNG"[..]));
+    assert_eq!(result.stderr.as_deref(), Some(&b"caf\xe9"[..]));
 }
 
 /// Reading a result does not consume it: a caller whose terminal scrolled gets a second look.
@@ -2349,8 +2374,8 @@ fn the_client_parses_what_write_outcome_produces() {
 
     let outcome = super::super::task::TaskOutcome {
         exit: 3,
-        stdout: Some("exit 42\nok\nstderr 7\n".to_string()),
-        stderr: Some("caf\u{e9} warning\n".to_string()),
+        stdout: Some(b"exit 42\nok\nstderr 7\n\xff\0".to_vec()),
+        stderr: Some("caf\u{e9} warning\n".into()),
         truncated: true,
         redacted: 2,
         redacted_withheld: 0,
@@ -2390,8 +2415,7 @@ fn the_client_parses_what_write_outcome_produces() {
 
     assert_eq!(out.status.code(), Some(3), "the command's own exit code");
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "exit 42\nok\nstderr 7\n",
+        out.stdout, b"exit 42\nok\nstderr 7\n\xff\0",
         "a payload carrying the protocol's keywords is copied, never re-parsed"
     );
     let err = String::from_utf8_lossy(&out.stderr);
@@ -2425,8 +2449,8 @@ fn a_refused_exec_is_reported_to_the_caller_by_name() {
     let outcome = super::super::task::TaskOutcome {
         exit: 0,
         // What a refused `psql \!` actually looks like: nothing printed, a success code.
-        stdout: Some(String::new()),
-        stderr: Some(String::new()),
+        stdout: Some(Vec::new()),
+        stderr: Some(Vec::new()),
         truncated: false,
         redacted: 0,
         redacted_withheld: 0,
@@ -2511,7 +2535,7 @@ fn a_hidden_stream_and_an_empty_one_stay_distinguishable() {
     let outcome = super::super::task::TaskOutcome {
         exit: 0,
         // Shown but empty, beside a hidden one: the pair that a mis-framed reader confuses.
-        stdout: Some(String::new()),
+        stdout: Some(Vec::new()),
         stderr: None,
         truncated: false,
         redacted: 0,
@@ -2890,7 +2914,7 @@ fn the_log_counts_a_withheld_streams_substitutions_and_the_caller_does_not() {
     let outcome = super::super::task::TaskOutcome {
         exit: 0,
         stdout: None, // withheld
-        stderr: Some(String::new()),
+        stderr: Some(Vec::new()),
         truncated: false,
         redacted: 1,          // what the caller received
         redacted_withheld: 3, // what it did not
@@ -2987,7 +3011,7 @@ fn the_run_parser_takes_streams_by_length_not_by_keyword() {
     let parsed = client::parse_run(raw.as_bytes()).unwrap();
     assert_eq!(parsed.exit, 0);
     assert_eq!(parsed.redacted, 1);
-    assert_eq!(parsed.stdout.as_deref(), Some(payload));
+    assert_eq!(parsed.stdout.as_deref(), Some(payload.as_bytes()));
     assert_eq!(
         parsed.stderr, None,
         "a hidden stream is absent, not empty — the two must stay distinguishable"
@@ -3012,7 +3036,7 @@ fn an_answer_without_its_closing_ok_is_not_a_result() {
     // An `ok` the command printed is part of its stream, so the answer still needs its own.
     let whole = client::parse_run(b"id 4\nexit 3\nstdout 2\nok\nstderr -1\nok\n").unwrap();
     assert_eq!(whole.exit, 3);
-    assert_eq!(whole.stdout.as_deref(), Some("ok"));
+    assert_eq!(whole.stdout.as_deref(), Some(&b"ok"[..]));
 }
 
 // The nonce must survive the socket: a `${NAME@nonce}` in the text is unforgeable only because
@@ -3039,7 +3063,7 @@ fn a_declared_output_longer_than_the_answer_is_an_error() {
     );
     // Exactly as many bytes as declared is the ordinary case and still parses.
     let exact = client::parse_run(b"exit 0\nstdout 2\nab\nstderr -1\nok\n").unwrap();
-    assert_eq!(exact.stdout.as_deref(), Some("ab"));
+    assert_eq!(exact.stdout.as_deref(), Some(&b"ab"[..]));
 }
 
 /// A field of the answer that does not read as what the plane writes is an error, never a default.
@@ -3082,15 +3106,18 @@ fn an_answer_field_that_does_not_parse_is_an_error() {
         (4, 3, true, 12)
     );
     assert_eq!(whole.output, Some(("/out dir".to_string(), 7)));
-    assert_eq!((whole.stdout, whole.stderr.as_deref()), (None, Some("no")));
+    assert_eq!((whole.stdout, whole.stderr), (None, Some(b"no".to_vec())));
 }
 
 #[test]
 fn the_nonce_crosses_the_wire_out_of_band() {
-    let raw = "exit 0\nredacted 1\nnonce a91f3c\nstdout 22\ntok=${DEMO@a91f3c} ok\nstderr -1\nok\n";
+    let raw = "exit 0\nredacted 1\nnonce a91f3c\nstdout 21\ntok=${DEMO@a91f3c} ok\nstderr -1\nok\n";
     let parsed = client::parse_run(raw.as_bytes()).unwrap();
     assert_eq!(parsed.nonce.as_deref(), Some("a91f3c"));
-    assert!(parsed.stdout.unwrap().contains("${DEMO@a91f3c}"));
+    assert_eq!(
+        parsed.stdout.as_deref(),
+        Some(&b"tok=${DEMO@a91f3c} ok"[..])
+    );
 
     // Without the flag there is no nonce line, and none is invented.
     let plain = client::parse_run(b"exit 0\nredacted 0\nstdout -1\nstderr -1\nok\n").unwrap();
@@ -3124,7 +3151,7 @@ fn an_admitted_refusal_carries_the_id_it_is_logged_under() {
 fn an_empty_stream_is_not_a_withheld_one() {
     let raw = "exit 0\nstdout 0\n\nstderr -1\nok\n";
     let parsed = client::parse_run(raw.as_bytes()).unwrap();
-    assert_eq!(parsed.stdout.as_deref(), Some(""));
+    assert_eq!(parsed.stdout.as_deref(), Some(&b""[..]));
     assert_eq!(parsed.stderr, None);
 }
 

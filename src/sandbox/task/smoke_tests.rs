@@ -2,6 +2,11 @@ use super::*;
 use crate::config::{Encoding, OutputDisposition, ParamBound, TaskParam, TaskSecret};
 use crate::testutil::{EnvVar, TmpDir, env_lock};
 
+/// A stream of an outcome as text, to search or to show in a failure; a hidden one reads as empty.
+fn text(stream: Option<&[u8]>) -> String {
+    String::from_utf8_lossy(stream.unwrap_or_default()).into_owned()
+}
+
 /// The engine, wired to a real provisioned userland — or `None`, the skip recorded, as
 /// [`engine_on`] says. `pool`, when given, points the engine at a task tool pool already realized on
 /// disk.
@@ -235,8 +240,13 @@ fn a_declared_task_runs_in_a_sibling_cage_and_comes_back_substituted() {
         )
         .expect("the task runs");
 
-    assert_eq!(outcome.exit, 0, "stderr: {:?}", outcome.stderr);
-    let stdout = outcome.stdout.expect("stdout is shown");
+    assert_eq!(
+        outcome.exit,
+        0,
+        "stderr: {:?}",
+        text(outcome.stderr.as_deref())
+    );
+    let stdout = text(outcome.stdout.as_deref());
     // The credential reached the command (it printed something for it) but comes back named,
     // never in the clear — and the parameter arrived as ONE argument, spaces included.
     assert!(
@@ -468,11 +478,12 @@ fn a_pool_tool_runs_by_name_and_its_pool_is_read_only() {
         .run("pool-tool", &BTreeMap::new(), &BTreeMap::new(), 1)
         .expect("the pool task runs");
 
-    let stdout = outcome.stdout.unwrap_or_default();
+    let stdout = text(outcome.stdout.as_deref());
     assert_eq!(
-        outcome.exit, 0,
+        outcome.exit,
+        0,
         "stdout: {stdout:?} stderr: {:?}",
-        outcome.stderr
+        text(outcome.stderr.as_deref())
     );
     assert!(
         stdout.contains("pool-tool ran"),
@@ -553,13 +564,14 @@ fn the_timeout_kills_a_hanging_task_and_the_cap_truncates_a_loud_one() {
     // also produces no output, which is how the scope collision above read as an untruncated
     // stream for as long as it did.
     assert_eq!(
-        cut.exit, 0,
+        cut.exit,
+        0,
         "the loud command must actually run: {:?}",
-        cut.stderr
+        text(cut.stderr.as_deref())
     );
     assert!(cut.truncated, "the output cap must report the truncation");
     assert!(
-        cut.stdout.as_deref().map(str::len).unwrap_or(0) <= 256,
+        cut.stdout.as_deref().map(<[u8]>::len).unwrap_or(0) <= 256,
         "no more than the declared ceiling is kept"
     );
 }
@@ -602,12 +614,13 @@ fn a_declared_task_runs_on_the_distribution_the_session_declared() {
     let outcome = engine
         .run("on-the-image", &BTreeMap::new(), &BTreeMap::new(), 1)
         .expect("the task runs");
-    let stdout = outcome.stdout.clone().unwrap_or_default();
+    let stdout = text(outcome.stdout.as_deref());
     assert_eq!(
-        outcome.exit, 0,
+        outcome.exit,
+        0,
         "a task naming a program of the declared distribution must run; stdout: {stdout}, \
          stderr: {:?}",
-        outcome.stderr
+        text(outcome.stderr.as_deref())
     );
     assert!(
         stdout.contains("ID=debian"),
@@ -698,8 +711,13 @@ fn a_networked_task_resolves_its_own_destination_and_leaves_no_file_behind() {
             next_invocation(),
         )
         .expect("the task runs");
-    assert_eq!(outcome.exit, 0, "stderr: {:?}", outcome.stderr);
-    let stdout = outcome.stdout.expect("stdout is shown");
+    assert_eq!(
+        outcome.exit,
+        0,
+        "stderr: {:?}",
+        text(outcome.stderr.as_deref())
+    );
+    let stdout = text(outcome.stdout.as_deref());
     assert!(
         stdout.contains("db.smoke.test"),
         "the declared destination must resolve inside the task's cage: {stdout}"

@@ -156,6 +156,12 @@ pub(crate) fn emit(args: std::fmt::Arguments<'_>) {
     let _ = std::io::stderr().write_fmt(args);
 }
 
+/// [`emit`] for what is not text: a command's own stderr, relayed byte for byte.
+pub(crate) fn emit_bytes(bytes: &[u8]) {
+    use std::io::Write as _;
+    let _ = std::io::stderr().write_all(bytes);
+}
+
 /// Put `question` to the user on stderr, flushed, and say whether it was written.
 ///
 /// Unlike [`emit`], a failure here is not dropped: an answer read after a question nobody saw is

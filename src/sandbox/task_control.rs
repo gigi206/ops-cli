@@ -1465,9 +1465,9 @@ fn write_outcome(writer: &mut UnixStream, id: u64, outcome: &TaskOutcome) -> io:
     }
     for (label, stream) in [("stdout", &outcome.stdout), ("stderr", &outcome.stderr)] {
         match stream {
-            Some(text) => {
-                writeln!(writer, "{label} {}", text.len())?;
-                writer.write_all(text.as_bytes())?;
+            Some(bytes) => {
+                writeln!(writer, "{label} {}", bytes.len())?;
+                writer.write_all(bytes)?;
                 writeln!(writer)?;
             }
             None => writeln!(writer, "{label} -1")?,
@@ -2126,8 +2126,11 @@ pub(crate) mod client {
         /// `sbx task stop` would have taken while it ran.
         pub(crate) id: u64,
         pub(crate) exit: i32,
-        pub(crate) stdout: Option<String>,
-        pub(crate) stderr: Option<String>,
+        /// The command's stdout as it wrote it, credentials substituted; `None` when hidden. Bytes
+        /// rather than text, which the command's output need not be.
+        pub(crate) stdout: Option<Vec<u8>>,
+        /// The command's stderr, on the same terms.
+        pub(crate) stderr: Option<Vec<u8>>,
         pub(crate) redacted: usize,
         pub(crate) truncated: bool,
         pub(crate) timed_out: bool,
@@ -2220,15 +2223,15 @@ pub(crate) mod client {
                             ),
                         ));
                     }
-                    let text = String::from_utf8_lossy(&rest[..len]).into_owned();
+                    let stream = rest[..len].to_vec();
                     rest = &rest[len..];
                     if rest.first() == Some(&b'\n') {
                         rest = &rest[1..];
                     }
                     if key == "stdout" {
-                        out.stdout = Some(text);
+                        out.stdout = Some(stream);
                     } else {
-                        out.stderr = Some(text);
+                        out.stderr = Some(stream);
                     }
                 }
                 _ => {}

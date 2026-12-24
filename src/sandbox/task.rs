@@ -300,10 +300,11 @@ pub(crate) struct CageForwarder {
 pub(crate) struct TaskOutcome {
     /// The command's exit code, or 128 + signal if it was killed.
     pub(crate) exit: i32,
-    /// stdout after substitution, or `None` when the declaration hides it.
-    pub(crate) stdout: Option<String>,
-    /// stderr after substitution, or `None` when the declaration hides it.
-    pub(crate) stderr: Option<String>,
+    /// stdout after substitution, or `None` when the declaration hides it. The command's own bytes,
+    /// which need not be text: a dump or an archive reaches the caller as it was written.
+    pub(crate) stdout: Option<Vec<u8>>,
+    /// stderr after substitution, on the same terms as [`stdout`](Self::stdout).
+    pub(crate) stderr: Option<Vec<u8>>,
     /// Whether a stream hit `max_output` and was cut. Reported, never silent — a truncated result
     /// that looked complete would be worse than no result.
     pub(crate) truncated: bool,
@@ -983,11 +984,11 @@ impl TaskEngine {
             },
             exit: raw.exit,
             stdout: match task.stdout {
-                OutputDisposition::Show => Some(String::from_utf8_lossy(&out_bytes).into_owned()),
+                OutputDisposition::Show => Some(out_bytes),
                 OutputDisposition::Hide => None,
             },
             stderr: match task.stderr {
-                OutputDisposition::Show => Some(String::from_utf8_lossy(&err_bytes).into_owned()),
+                OutputDisposition::Show => Some(err_bytes),
                 OutputDisposition::Hide => None,
             },
             truncated: raw.truncated(),

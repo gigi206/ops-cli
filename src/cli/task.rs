@@ -965,11 +965,12 @@ fn render_result(
         return ExitCode::from(REFUSED_EXIT);
     }
     // Streams go to their own channels, so a caller can pipe stdout while still seeing stderr.
+    // Written as bytes: a redirect holds exactly what the command printed, text or not.
     if let Some(out) = &result.stdout {
-        out!("{out}");
+        super::print_bytes(out);
     }
     if let Some(err) = &result.stderr {
-        err!("{err}");
+        diag::emit_bytes(err);
     }
     if result.timed_out {
         diag::warn(&format!(
@@ -1049,9 +1050,10 @@ struct RunView<'a> {
     /// The command's own exit status, or `null` when nothing ran (`error` says why).
     exit: Option<i32>,
     /// The captured streams, **after** credential substitution. `null` is a stream the declaration
-    /// withholds (`stdout = "hide"`), which is not the same as an empty one.
-    stdout: Option<&'a str>,
-    stderr: Option<&'a str>,
+    /// withholds (`stdout = "hide"`), which is not the same as an empty one. A JSON string holds
+    /// text alone, so a byte that is not UTF-8 is U+FFFD here; the prose path writes the bytes.
+    stdout: Option<std::borrow::Cow<'a, str>>,
+    stderr: Option<std::borrow::Cow<'a, str>>,
     /// The command was killed at the operation's `timeout`.
     timed_out: bool,
     /// A person ended it with `sbx task stop`. Distinct from `timed_out`: same lever, different
@@ -1114,8 +1116,8 @@ fn run_view<'a>(name: Option<&'a str>, result: &'a client::RunResult) -> RunView
         // Drawn after admission, so a zero is the plane declining before any invocation existed.
         id: (result.id != 0).then_some(result.id),
         exit: result.error.is_none().then_some(result.exit),
-        stdout: result.stdout.as_deref(),
-        stderr: result.stderr.as_deref(),
+        stdout: result.stdout.as_deref().map(String::from_utf8_lossy),
+        stderr: result.stderr.as_deref().map(String::from_utf8_lossy),
         timed_out: result.timed_out,
         stopped: result.stopped,
         truncated: result.truncated,
@@ -2496,8 +2498,8 @@ mod tests {
         let result = client::RunResult {
             id: 7,
             exit: 3,
-            stdout: Some("id\n1\n".to_string()),
-            stderr: Some(String::new()),
+            stdout: Some(b"id\n1\n".to_vec()),
+            stderr: Some(b"caf\xe9".to_vec()),
             redacted: 2,
             truncated: true,
             timed_out: true,
@@ -2519,6 +2521,10 @@ mod tests {
         assert_eq!(doc["id"], 7);
         assert_eq!(doc["exit"], 3);
         assert_eq!(doc["stdout"], "id\n1\n");
+        assert_eq!(
+            doc["stderr"], "caf\u{fffd}",
+            "a JSON string holds text alone"
+        );
         assert_eq!(doc["elapsed_ms"], 412);
         assert_eq!(doc["redacted"], 2);
         assert_eq!(doc["nonce"], "a91f3c");
@@ -2586,7 +2592,7 @@ mod tests {
     fn a_withheld_stream_is_null_and_an_empty_one_is_a_string() {
         let result = client::RunResult {
             stdout: None,
-            stderr: Some(String::new()),
+            stderr: Some(Vec::new()),
             ..Default::default()
         };
         let doc = serde_json::to_value(run_view(Some("quiet"), &result)).expect("encode");

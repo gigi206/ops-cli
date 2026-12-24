@@ -280,6 +280,10 @@ $ sbx task run db-query --param sql="SELECT id FROM users" --json
 }
 ```
 
+A JSON string holds text alone, so a byte of a stream that is not UTF-8 becomes U+FFFD in this
+document. For output that is not text (an archive, a binary dump), leave `--json` out and redirect
+stdout.
+
 A stream the declaration **withholds** is `null`; one that ran and printed nothing is `""`. `redacted`
 is the substitution count **over the streams you received**: a withheld stream's substitutions are
 recorded in `sbx task logs` and are not reported here, because a count over output that was never
