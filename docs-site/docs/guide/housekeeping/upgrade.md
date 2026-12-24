@@ -56,7 +56,8 @@ sbx upgrade --app <name>
 
 That narrows the roll to the app's own layer across every backend it rides, and leaves
 what belongs to the project alone: the mise engine, the project's `nix:` tools, the task
-pool, the baseline's packages, and the image. What each backend does when a roll reaches
+pool, the baseline's packages, and the image. A `mise:` package of the baseline is the exception:
+the app's cage equips it too, so the copy in the app's home rolls. What each backend does when a roll reaches
 it is the table in [What each backend does on upgrade](#what-each-backend-does-on-upgrade).
 
 Each cage a roll starts serves its app's own declarations and nothing else. The tools the
@@ -102,8 +103,10 @@ lock:
 - With `--app <name>` and no such pin, it rewrites that app's lock and nothing else.
 - Otherwise it rolls the global channel, which no app follows.
 
-A *revision* pin refreshes to itself (a reported no-op). An untrusted/changed pin is
-dropped, so `upgrade` rolls the global channel and prints the config warning.
+A *revision* pin refreshes to itself (a reported no-op). A pin in a project you never approved is
+dropped, so `upgrade` rolls the global channel and prints the config warning. In a project that
+changed since its approval no channel is rolled, and the run exits 1 (see
+[`sbx upgrade`](../cli/upgrade#behavior)).
 
 ## What each backend does on upgrade
 
@@ -122,8 +125,9 @@ the apt index for the `github:` / `apt:` locator forms (`nix store prefetch-file
 `appimage:github:` locator likewise re-reads the latest release asset.
 
 For every backend but `mise:`, a changed hash **rebuilds host-side at the next launch**,
-re-pointing the package's name-keyed out-link at the new build. Nothing is rebuilt during
-`upgrade` itself.
+re-pointing the package's name-keyed out-link at the new build. Rewriting a lock rebuilds nothing.
+A roll that needs a cage (`mise:` packages, the project's own mise tools, the install steps)
+prepares it as a launch would, so it downloads and builds then what that cage's locks name.
 
 ### The newest eligible release, not the newest release
 
