@@ -42,8 +42,8 @@ mod wire;
 
 use crate::notify::{Block, NotifyEvent};
 use crate::sandbox::control::{
-    CaptureCaps, CaptureRing, FlowRegistry, HttpVer, LogRing, LogVerdict, Masked, Plane, Proto,
-    RpcKind, SecretWay,
+    CaptureCaps, CaptureRing, Filed, FlowRegistry, HttpVer, LogRing, LogVerdict, Masked, Plane,
+    Proto, RpcKind, SecretWay, TUNNELS_KEPT,
 };
 use crate::sandbox::egress_stats::{EgressStats, StatKind};
 use crate::sandbox::locks::locked;
@@ -635,16 +635,35 @@ fn apply_all(channel: UnixStream, mut acks: UnixStream, mut applier: Applier) {
 /// numbers the proxy gave its logged decisions and the ones the ring gave them.
 struct Applier {
     sinks: Sinks,
-    /// `(proxy's number, ring's number)` for every logged decision an amendment can still reach, in
-    /// increasing order of the first. Bounded by the ring's capacity, and exactly: the entries hold
-    /// only decisions the ring keeps in its main view, which it evicts oldest first, so once more
-    /// than its capacity of them are newer an entry names an event the ring no longer holds. A muted
-    /// denial has no entry, since nothing amends it.
-    ids: VecDeque<(u64, u64)>,
+    /// Every logged decision an amendment can still reach, in increasing order of the proxy's
+    /// number. Bounded by the ring's capacity, and exactly: the entries hold only decisions the ring
+    /// keeps in its main view, which it evicts oldest first, so once more than its capacity of them
+    /// are newer an entry names an event the ring no longer holds. A muted denial has no entry,
+    /// since nothing amends it.
+    ids: VecDeque<Numbered>,
+    /// The WebSockets `ids` let go of, in the same order: a secret can be seen crossing one for as
+    /// long as it is open, and the ring keeps as many ([`TUNNELS_KEPT`]) to put them back for it.
+    tunnels: VecDeque<Numbered>,
+    /// Whether a sighting the ring could not show has been said. Once is enough: what a proxy
+    /// reports is its own to repeat, and this line goes to the session's standard error.
+    said_unlisted: bool,
     /// The highest number a logged decision has arrived with. A decision arriving with one no
     /// higher is recorded but gets no entry, so the order the lookup relies on holds whatever the
     /// proxy sends.
     last_id: u64,
+}
+
+/// One logged decision under both its numbers: the proxy's, and where the ring filed it.
+struct Numbered {
+    id: u64,
+    filed: Filed,
+    /// Whether it opened a WebSocket.
+    tunnel: bool,
+}
+
+/// Where in `held` the decision the proxy numbered `id` is.
+fn position(held: &VecDeque<Numbered>, id: u64) -> Option<usize> {
+    held.binary_search_by_key(&id, |entry| entry.id).ok()
 }
 
 impl Applier {
@@ -652,16 +671,33 @@ impl Applier {
         Applier {
             sinks,
             ids: VecDeque::new(),
+            tunnels: VecDeque::new(),
+            said_unlisted: false,
             last_id: 0,
         }
     }
 
-    /// The ring's number for the decision the proxy numbered `id`, while the ring may still hold it.
+    /// The ring's number for the decision the proxy numbered `id`, while the ring may still hold it:
+    /// one of its last, or a WebSocket it took back in.
     fn seq(&self, id: u64) -> Option<u64> {
-        self.ids
-            .binary_search_by_key(&id, |&(proxy, _)| proxy)
-            .ok()
-            .map(|at| self.ids[at].1)
+        let last = position(&self.ids, id).map(|at| self.ids[at].filed);
+        let back = || {
+            let filed = self.tunnels[position(&self.tunnels, id)?].filed;
+            filed.is_back().then_some(filed)
+        };
+        last.or_else(back).map(|filed| filed.seq)
+    }
+
+    /// Note on `log` that the secret `name` was seen crossing the tunnel the proxy numbered `id`,
+    /// and say it on standard error when the log can no longer show it.
+    fn sighted(&mut self, log: &LogRing, id: u64, name: &str, way: SecretWay) {
+        let shown = [&mut self.ids, &mut self.tunnels]
+            .into_iter()
+            .find_map(|held| position(held, id).map(|at| &mut held[at].filed))
+            .is_some_and(|filed| log.secret_seen(filed, name, way));
+        if !shown && !std::mem::replace(&mut self.said_unlisted, true) {
+            crate::diag::warn(&unlisted_sighting(name));
+        }
     }
 
     /// File `capture` for the decision the ring numbered `seq`, if the launch captures and the
@@ -739,9 +775,18 @@ impl Applier {
                 }
                 self.last_id = id;
                 if !entry.muted {
-                    self.ids.push_back((id, seq));
+                    self.ids.push_back(Numbered {
+                        id,
+                        filed: Filed::under(seq),
+                        tunnel: entry.method.as_deref() == Some("WS")
+                            && entry.verdict == LogVerdict::Allow,
+                    });
                     while self.ids.len() > log.cap() {
-                        self.ids.pop_front();
+                        let gone = self.ids.pop_front();
+                        self.tunnels.extend(gone.filter(|entry| entry.tunnel));
+                    }
+                    while self.tunnels.len() > TUNNELS_KEPT {
+                        self.tunnels.pop_front();
                     }
                 }
             }
@@ -771,10 +816,10 @@ impl Applier {
                 }
             }
             ProxyEvent::SecretSeen { id, name, way } => {
-                if let (Some(log), Some(seq)) = (&sinks.log, self.seq(id))
+                if let Some(log) = sinks.log.clone()
                     && name.len() <= MAX_FIELD
                 {
-                    log.secret_seen(seq, &name, way);
+                    self.sighted(&log, id, &name, way);
                 }
             }
             ProxyEvent::Caller { id, exe } => {
@@ -812,6 +857,16 @@ impl Applier {
             }
         }
     }
+}
+
+/// What is said of a secret seen crossing a WebSocket the log no longer finds: `name`, held to what
+/// a line may carry like every field the proxy reports.
+fn unlisted_sighting(name: &str) -> String {
+    format!(
+        "the secret `{}` was seen crossing a WebSocket that `sbx net logs` no longer lists; another \
+         one is not announced here",
+        crate::sandbox::sanitize(name)
+    )
 }
 
 /// The announcement of a refusal the proxy reported: a `method` request to `host` and `port`
@@ -1355,6 +1410,73 @@ mod tests {
         events.flush();
         let applied = ring.snapshot(None, None, false).events;
         assert!(applied.iter().all(|e| e.status.is_none()), "{applied:?}");
+    }
+
+    /// A secret seen crossing a WebSocket is shown however long ago the tunnel opened: its number
+    /// outlasts its event in the ring, through what another proxy logs there as well, and a second
+    /// sighting finds the event where the first one put it back.
+    #[test]
+    fn a_sighting_finds_a_tunnel_opened_long_before() {
+        let ring = Arc::new(LogRing::new(2));
+        let task = for_log(Arc::clone(&ring), None);
+        task.log(entry("task.example.com", LogVerdict::Allow, false));
+        task.flush();
+        let events = for_log(Arc::clone(&ring), None);
+        let mut opening = entry("ws.example.com", LogVerdict::Allow, false);
+        opening.method = Some("WS".into());
+        let tunnel = events.log(opening);
+        for n in 0..5 {
+            events.log(entry(
+                &format!("h{n}.example.com"),
+                LogVerdict::Allow,
+                false,
+            ));
+        }
+        for way in [SecretWay::Out, SecretWay::Back] {
+            events.send(ProxyEvent::SecretSeen {
+                id: tunnel,
+                name: "API_TOKEN".into(),
+                way,
+            });
+        }
+        // What comes later for the exchange finds it there too.
+        events.send(ProxyEvent::Status {
+            id: tunnel,
+            status: 101,
+        });
+        events.flush();
+        let shown = ring.snapshot(None, None, false).events;
+        assert_eq!(shown[1].status, Some(101));
+        let ways: Vec<(&str, Vec<SecretWay>)> = shown
+            .iter()
+            .map(|e| {
+                (
+                    e.host.as_str(),
+                    e.secrets_seen.iter().map(|s| s.way).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ways,
+            [
+                ("h4.example.com", vec![]),
+                ("ws.example.com", vec![SecretWay::Out, SecretWay::Back]),
+            ]
+        );
+    }
+
+    /// A sighting the log cannot show, its tunnel forgotten or a number the proxy never gave, is
+    /// said once per proxy on standard error, in words that name the secret and hold what the
+    /// proxy reported to one line.
+    #[test]
+    fn a_sighting_the_log_cannot_show_is_said_once() {
+        let ring = LogRing::new(2);
+        let mut applier = Applier::new(Sinks::default());
+        assert!(!applier.said_unlisted);
+        applier.sighted(&ring, 7, "API_TOKEN", SecretWay::Out);
+        assert!(applier.said_unlisted);
+        let said = unlisted_sighting("API\u{1b}[2K\nTOKEN");
+        assert!(said.contains("the secret `API [2K TOKEN`"), "{said}");
     }
 
     /// A decision whose field no request the proxy read can have produced is dropped on arrival.

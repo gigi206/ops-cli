@@ -482,7 +482,7 @@ Separately from the capture, and shown **with no flag asked for**, `sbx net logs
 configured secret seen crossing an exchange's WebSocket tunnel:
 
 ```
-  1234  14:22:07  https/h1  chat.example.com:443  GET /realtime  allow  ws
+  1234  14:22:07  https/h1  chat.example.com:443  WS /realtime  allow  ws
       ! secret `openai-key` crossed this websocket (upstream → cage); it was NOT blocked or masked
 ```
 
@@ -502,6 +502,10 @@ closes the tunnel instead: see below.)
 - **Once per credential per direction.** A value that keeps crossing says nothing new, and
   repeating it would turn an alarm into noise. An exchange lists at most 32 sightings, both
   directions of sixteen names, so the log's memory stays bounded whatever the proxy reports.
+- **However long the tunnel has been open.** A tunnel can outlive its line in the log, which keeps
+  the last 1000 events. A secret seen crossing it then puts the exchange back at the end of the log
+  as a new line, sighting included. That holds for the 512 tunnels that left the log last. For an
+  older one the session says it on its standard error instead, once.
 - **Independent of `capture`.** It runs whenever a secret is configured, whether or not the
   launch captures. A check that followed a debugging setting would be missing exactly when it
   mattered. It sees the same decoded payloads a capture would, so a masked frame and a

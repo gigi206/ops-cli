@@ -12168,15 +12168,43 @@ fn a_secret_leaving_through_a_websocket_crosses_or_not_by_the_configured_posture
 /// absent exactly when it was needed.
 #[test]
 fn a_secret_reflected_into_a_websocket_frame_is_reported_on_its_event() {
-    use crate::sandbox::control::{LOG_RING_CAP, LogRing, SecretWay};
+    reports_a_reflected_secret(0);
+}
+
+/// The same report for a tunnel whose opening has left the log: what the proxy logged since then
+/// has taken its place there, and the sighting brings the exchange back.
+#[test]
+fn a_secret_crossing_a_websocket_the_log_no_longer_lists_is_reported_on_its_event() {
+    reports_a_reflected_secret(5);
+}
+
+/// What the two tests above assert, `since` requests having been logged between the tunnel's
+/// opening and the frame, in a log that keeps two.
+#[cfg(test)]
+fn reports_a_reflected_secret(since: usize) {
+    use crate::sandbox::control::{LogRing, LogVerdict, Proto, SecretWay};
     const LEAK: &[u8] = br#"{"echo":"SECRET-VALUE-0123456789"}"#;
-    let (addr, upstream_ca, up) = spawn_leaking_ws_upstream(LEAK);
+    let (hand, handed) = std::sync::mpsc::channel::<Arc<ProxyCtx>>();
+    let (addr, upstream_ca, up) = spawn_leaking_ws_upstream(LEAK, move || {
+        let ctx = handed.recv().expect("the proxy's context");
+        for _ in 0..since {
+            ctx.push_log(
+                Proto::Https,
+                "other.test",
+                443,
+                Some("GET"),
+                Some("/"),
+                LogVerdict::Allow,
+                "allowed",
+            );
+        }
+    });
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
     let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
-    let log = Arc::new(LogRing::new(LOG_RING_CAP));
+    let log = Arc::new(LogRing::new(2));
     let ctx = Arc::new(
         ProxyCtx::new(proxy_ca, policy(&["{WS} upstream.test:*"]))
             .unwrap()
@@ -12189,6 +12217,7 @@ fn a_secret_reflected_into_a_websocket_frame_is_reported_on_its_event() {
             )])
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
+    hand.send(ctx.clone()).unwrap();
 
     let relayed =
         through_proxy_ws_frames(ctx.clone(), proxy_ca_der, "upstream.test", addr.port()).unwrap();
@@ -12205,7 +12234,10 @@ fn a_secret_reflected_into_a_websocket_frame_is_reported_on_its_event() {
     let seen = loop {
         let events = log.snapshot(None, None, false).events;
         match events.iter().find(|e| !e.secrets_seen.is_empty()) {
-            Some(e) => break e.secrets_seen.clone(),
+            Some(e) => {
+                assert_eq!((e.host.as_str(), e.is_ws()), ("upstream.test", true));
+                break e.secrets_seen.clone();
+            }
             None => assert!(
                 std::time::Instant::now() < deadline,
                 "the secret crossing the tunnel was never reported: {events:?}"
@@ -12658,10 +12690,12 @@ fn capturing_ws_ctx(
 
 /// A WebSocket upstream that REFLECTS a secret back inside a frame: it accepts the upgrade and
 /// pushes one text frame carrying `payload`. The shape the leak tripwire exists for — a
-/// cooperating or compromised far side echoing a credential into the tunnel.
+/// cooperating or compromised far side echoing a credential into the tunnel. `meanwhile` runs once
+/// the request is read, which the proxy has logged by then, and before anything is answered.
 #[cfg(test)]
 fn spawn_leaking_ws_upstream(
     payload: &'static [u8],
+    meanwhile: impl FnOnce() + Send + 'static,
 ) -> (SocketAddr, CertificateDer<'static>, thread::JoinHandle<()>) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
@@ -12688,6 +12722,7 @@ fn spawn_leaking_ws_upstream(
                 }
             }
         }
+        meanwhile();
         let mut opening = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
                  Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
             .to_vec();
