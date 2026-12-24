@@ -216,8 +216,8 @@ flowchart LR
     class CAGE,ROOT cs
 ```
 
-The shared store is written only while sbx itself provisions into it, and is never bound
-into a cage. The per-project copy is what the agent gets, so self-equipping is real without
+The shared store is written only while sbx itself provisions into it, and no cage ever holds it
+writable: a cage sees it, at most, through read-only mounts. The per-project copy is what the agent gets, so self-equipping is real without
 being able to corrupt what other projects consume. Versions move only when
 [`sbx upgrade`](../housekeeping/upgrade) rewrites a lock, never because the binary was updated. See
 [Provisioning](provisioning) for the store model, and

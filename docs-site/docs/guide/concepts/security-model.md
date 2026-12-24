@@ -408,9 +408,10 @@ Modes are not what would stop that. A store path is read-only (`0555`), but it i
 by you and the cage runs as your uid, and an owner may `chmod` what it owns. Nor is the
 store re-verified at launch. What protects the **shared** store against all of this is
 that no cage ever holds it writable: each project gets a physically independent copy, so
-a write inside a cage cannot reach the original. The one place a cage sees the shared
-store at all is the read-only pins sbx binds for the programs it execs itself, and there
-it is bytes the cage cannot write. A project's own store has no such separation from the
+a write inside a cage cannot reach the original. An agent's cage sees the shared store only
+through the read-only pins sbx binds for the programs it execs itself, and a cage that runs a
+fixed job (a [declared operation](../tasks/), a `resolve` command, a `[distro]` build) mounts it
+read-only: in each, it is bytes the cage cannot write. A project's own store has no such separation from the
 cages that run in it, since those cages are precisely what writes to it.
 
 Two agents you need kept apart therefore belong in two project directories, which is two
