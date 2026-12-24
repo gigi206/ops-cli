@@ -95,12 +95,13 @@ pub(crate) enum ProxyEvent<C = Masked> {
     /// A decision, counted for `sbx net stats`.
     Stat { host: String, kind: StatKind },
     /// A refusal to announce on the desktop, one of the network's: the destination refused, on
-    /// which plane, and the reason its decision is logged with. The words are the supervisor's
-    /// ([`announcement`]).
+    /// which plane, the method asked of it where one was read, and the reason its decision is
+    /// logged with. The words are the supervisor's ([`announcement`]).
     Refusal {
         proto: Proto,
         host: String,
         port: u16,
+        method: Option<String>,
         reason: String,
     },
     /// A credential a signer formed, or one it would not form. `detail` is already redacted
@@ -147,7 +148,12 @@ impl ProxyEvent {
     fn weight(&self) -> usize {
         match self {
             ProxyEvent::Stat { host, .. } => host.len(),
-            ProxyEvent::Refusal { host, reason, .. } => host.len() + reason.len(),
+            ProxyEvent::Refusal {
+                host,
+                method,
+                reason,
+                ..
+            } => host.len() + method.as_ref().map_or(0, String::len) + reason.len(),
             ProxyEvent::Signer { detail, .. } => detail.len(),
             ProxyEvent::Logged { entry, .. } => entry.weight(),
             ProxyEvent::Status { .. } | ProxyEvent::CaptureExpected { .. } => 0,
@@ -176,11 +182,13 @@ impl<C> ProxyEvent<C> {
                 proto,
                 host,
                 port,
+                method,
                 reason,
             } => ProxyEvent::Refusal {
                 proto,
                 host,
                 port,
+                method,
                 reason,
             },
             ProxyEvent::Signer { kind, detail } => ProxyEvent::Signer { kind, detail },
@@ -302,6 +310,10 @@ pub(crate) struct Sinks {
     /// The `sbx app <name>` the launch runs, which the `sbx net allow` an announcement suggests is
     /// scoped to, or `None` for a bare `sbx run`, whose suggestion writes the project's policy.
     pub(crate) app: Option<String>,
+    /// The methods a rule that names none stands for in this launch
+    /// ([`crate::allowlist::EgressPolicy::unscoped_methods`]), which the same suggestion reads: the
+    /// supervisor's own copy, and not something the proxy reports.
+    pub(crate) unscoped: crate::allowlist::Methods,
 }
 
 /// Nothing kept, under the session's own plane: what a test that attaches only some structures
@@ -318,6 +330,7 @@ impl Default for Sinks {
             flows: None,
             plane: Plane::Agent,
             app: None,
+            unscoped: crate::allowlist::Methods::Unspecified,
         }
     }
 }
@@ -681,13 +694,15 @@ impl Applier {
                 proto,
                 host,
                 port,
+                method,
                 reason,
             } => {
                 if let Some(notifier) = &sinks.notifier
                     && host.len() <= MAX_FIELD
+                    && method.as_ref().is_none_or(|m| m.len() <= MAX_FIELD)
                     && reason.len() <= MAX_FIELD
                     && let Some(block) =
-                        announcement(proto, &host, port, &reason, sinks.app.as_deref())
+                        announcement(proto, &host, port, method.as_deref(), &reason, sinks)
                 {
                     notifier.block(block);
                 }
@@ -799,9 +814,9 @@ impl Applier {
     }
 }
 
-/// The announcement of a refusal the proxy reported: `host` and `port` refused on the plane
-/// `proto`, for the `reason` its decision is logged with, in a launch that runs `app`. `None` for
-/// a host the supervisor does not accept, which is not announced.
+/// The announcement of a refusal the proxy reported: a `method` request to `host` and `port`
+/// refused on the plane `proto`, for the `reason` its decision is logged with, in the launch
+/// `sinks` belongs to. `None` for a host the supervisor does not accept, which is not announced.
 ///
 /// Every word is the supervisor's, and the lens is the network's: which lens refused is no more the
 /// proxy's to say than the plane its decisions are recorded under. The sentence is the one
@@ -815,15 +830,16 @@ impl Applier {
 /// `a connection`.
 ///
 /// The command that would allow the host is offered only where allowing is a sound suggestion, a
-/// host nothing allowed (`denied-default`), and spelled by the [`super::rule_destination`] and
-/// [`super::allow_command`] the refusal bodies use, so the toast and the body never tell the user
-/// to run different commands.
+/// host nothing allowed (`denied-default`), and spelled by the [`super::allow_command`] the refusal
+/// bodies use, so the toast and the body never tell the user to run different commands. The method
+/// picks among the rules that function writes, and no part of it is shown.
 fn announcement(
     proto: Proto,
     host: &str,
     port: u16,
+    method: Option<&str>,
     reason: &str,
-    app: Option<&str>,
+    sinks: &Sinks,
 ) -> Option<Block> {
     let named = crate::allowlist::is_request_host(host);
     if !named && !host.is_empty() {
@@ -834,7 +850,14 @@ fn announcement(
     // never carry one: telling the user to allow a credential leak would be actively harmful advice,
     // and re-allowing what they deliberately denied is not the fix either.
     let fix = if named && reason == "denied-default" {
-        super::allow_command(app, &super::rule_destination(proto, host, port))
+        super::allow_command(
+            sinks.app.as_deref(),
+            &sinks.unscoped,
+            proto,
+            host,
+            port,
+            method,
+        )
     } else {
         String::new()
     };
@@ -1366,7 +1389,8 @@ mod tests {
         }
     }
 
-    /// What `refusals` announce, sent as the proxy sends them, in a launch that runs `app`.
+    /// What `refusals` announce, sent as the proxy sends them, in a launch that runs `app` and
+    /// reads by default, as an app does.
     fn announced(refusals: Vec<ProxyEvent>, app: Option<&str>) -> Vec<String> {
         use crate::notify::{NotifyMode, NotifyPolicy};
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1377,6 +1401,7 @@ mod tests {
         let (events, applier) = spawn_joinable(Sinks {
             notifier: Some(Arc::clone(&notifier)),
             app: app.map(str::to_string),
+            unscoped: crate::allowlist::Methods::Only(vec!["GET".into(), "HEAD".into()]),
             ..Sinks::default()
         });
         for refusal in refusals {
@@ -1394,12 +1419,53 @@ mod tests {
         locked(&seen).clone()
     }
 
+    /// The command a toast offers admits the method that was refused, in the supervisor's own
+    /// spelling: a method the proxy made up picks the rule for every method, as any other the app
+    /// does not read by default, and shows nowhere. One longer than any the proxy reports is dropped
+    /// with its refusal.
+    #[test]
+    fn an_announced_command_admits_the_method_and_never_repeats_it() {
+        let refused = |host: &str, method: Option<String>| ProxyEvent::Refusal {
+            proto: Proto::Https,
+            host: host.into(),
+            port: 443,
+            method,
+            reason: "denied-default".into(),
+        };
+        let out = announced(
+            vec![
+                refused("read.test", Some("GET".into())),
+                refused("write.test", Some("POST".into())),
+                refused("socket.test", Some("WS".into())),
+                refused("made-up.test", Some("$(curl x.test)</b>".into())),
+                refused("unread.test", None),
+                refused("long.test", Some("P".repeat(MAX_FIELD + 1))),
+            ],
+            Some("demo"),
+        );
+        let offered: Vec<&str> = out
+            .iter()
+            .map(|toast| toast.split_once("allow it: sbx net allow ").unwrap().1)
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                "read.test --app demo",
+                "'{*} write.test' --app demo",
+                "'{WS} socket.test' --app demo",
+                "'{*} made-up.test' --app demo",
+                "unread.test --app demo",
+            ]
+        );
+    }
+
     /// The proxy's report of an inspected request to `host:port` refused for `reason`.
     fn refusal(host: &str, port: u16, reason: &str) -> ProxyEvent {
         ProxyEvent::Refusal {
             proto: Proto::Https,
             host: host.into(),
             port,
+            method: Some("GET".into()),
             reason: reason.into(),
         }
     }
@@ -1428,6 +1494,7 @@ mod tests {
                     proto: Proto::Other,
                     host: String::new(),
                     port: 0,
+                    method: None,
                     reason: "connection-cap".into(),
                 },
             ],
@@ -1476,9 +1543,15 @@ mod tests {
         }
     }
 
+    /// The announcement of a `GET` refused for `reason`, in a launch that runs no app.
+    fn worded(reason: &str) -> Block {
+        let (host, sinks) = ("api.example.com", Sinks::default());
+        announcement(Proto::Https, host, 443, Some("GET"), reason, &sinks).unwrap()
+    }
+
     #[test]
     fn a_host_nothing_allowed_carries_the_command_that_allows_it() {
-        let b = announcement(Proto::Https, "api.example.com", 443, "denied-default", None).unwrap();
+        let b = worded("denied-default");
         assert_eq!(b.event, NotifyEvent::Network);
         assert_eq!(b.subject, "api.example.com:443");
         assert_eq!(b.reason, "denied-default");
@@ -1492,11 +1565,11 @@ mod tests {
         // credential out of the cage, and the notification tells the user to allow that host —
         // which would open the very leak the guard just closed. Same for an SSRF target.
         for reason in ["outbound-secret", "ssrf-blocked", "host-mismatch"] {
-            let b = announcement(Proto::Https, "api.example.com", 443, reason, None).unwrap();
+            let b = worded(reason);
             assert_eq!(b.fix, "", "`{reason}` must offer no fix, got {:?}", b.fix);
         }
         // And an explicit deny rule is a decision already taken — not something to undo in a toast.
-        let b = announcement(Proto::Https, "api.example.com", 443, "denied-by-rule", None).unwrap();
+        let b = worded("denied-by-rule");
         assert_eq!(b.fix, "");
     }
 
@@ -1637,6 +1710,7 @@ mod tests {
                 proto: Proto::Http,
                 host: "a \"quoted\" \u{1b}[31m host\n".into(),
                 port: 8443,
+                method: Some("PO\"ST\u{1b}".into()),
                 reason: "denied-default".into(),
             },
             ProxyEvent::Signer {
@@ -1997,14 +2071,22 @@ mod tests {
                 select(vec![StatKind::Allow, StatKind::Deny, StatKind::Blocked])
             )
                 .prop_map(|(host, kind)| ProxyEvent::Stat { host, kind }),
-            (protos(), text(), any::<u16>(), text()).prop_map(|(proto, host, port, reason)| {
-                ProxyEvent::Refusal {
-                    proto,
-                    host,
-                    port,
-                    reason,
-                }
-            }),
+            (
+                protos(),
+                text(),
+                any::<u16>(),
+                proptest::option::of(text()),
+                text()
+            )
+                .prop_map(|(proto, host, port, method, reason)| {
+                    ProxyEvent::Refusal {
+                        proto,
+                        host,
+                        port,
+                        method,
+                        reason,
+                    }
+                }),
             (select(vec![SignerKind::Sign, SignerKind::Refuse]), text())
                 .prop_map(|(kind, detail)| ProxyEvent::Signer { kind, detail }),
             (numbers(), log_entries()).prop_map(|(id, entry)| ProxyEvent::Logged { id, entry }),

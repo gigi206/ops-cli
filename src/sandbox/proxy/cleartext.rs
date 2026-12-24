@@ -145,11 +145,7 @@ pub(super) fn handle_cleartext(
                 &format!(
                     "cleartext `http://{host}:{port}` is not allowed by the network policy. \
                      Allow it: {}",
-                    ctx.allow_suggestion(&rule_destination(
-                        crate::sandbox::control::Proto::Http,
-                        &host,
-                        port
-                    ))
+                    ctx.allow_suggestion(crate::sandbox::control::Proto::Http, &host, port, method)
                 ),
             );
         }

@@ -217,7 +217,8 @@ mean "never told about this", which is the exact failure this field exists to pr
 ## When a fix is suggested
 
 A notification for a host that **nothing allowed** carries the copy-paste command that allows it
-(`sbx net allow <host>`, scoped to the app when the launch is an `sbx app`). A `trust` one carries
+(`sbx net allow <host>`, scoped to the app when the launch is an `sbx app`), the same one the
+[refusal's body](network#when-a-host-is-refused) offers the agent. A `trust` one carries
 `sbx trust`.
 
 A refusal on a **security** ground never does: not for an explicit `deny` rule you wrote, and not

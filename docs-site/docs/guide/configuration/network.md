@@ -620,6 +620,11 @@ rides the response the client already receives (scoped `--app <name>` under an
 for a host nothing allowed: an **explicit** `deny` rule or a security refusal (an SSRF
 target, a leaked credential) never suggests allowing it.
 
+The command admits the request that was refused, its method included. An app reads a rule with no
+method as its [`default_methods`](#default_methods-apps), so for a method they leave out it reads
+`sbx net allow '{*} github.com' --app claude`. A WebSocket opens only on a rule that names it, so
+for one it reads `sbx net allow '{WS} github.com'`.
+
 A refused request is *not* a rule, so it does **not** appear in
 [`sbx net rules`](../cli/net) (which lists the policy). To see what was refused, use
 [`sbx net logs`](../networking/observability) (each request and its verdict) or

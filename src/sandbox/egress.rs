@@ -1167,6 +1167,7 @@ pub(crate) fn start(
         flows: Some(Arc::clone(&flows)),
         plane,
         app: app.map(str::to_string),
+        unscoped: policy.unscoped_methods().clone(),
     };
     // The stop signal of the control thread. Set by the guard's `Drop`, which then connects to the
     // socket once to unpark the `accept` that would otherwise block forever: see `Egress`.
@@ -2597,6 +2598,80 @@ mod tests {
             took < super::super::proxy::child::STOP_WAIT,
             "the guard waited out a bound: {took:?}"
         );
+    }
+
+    /// The body a refused client reads and the announcement the person reads offer one command, and
+    /// it is the launch's: scoped to its app, and naming methods where that app's `default_methods`
+    /// would leave the refused one out. The proxy has both from what it is started with, the
+    /// supervisor from the same policy.
+    #[test]
+    fn a_refusal_in_an_app_offers_the_app_a_rule_for_the_refused_method() {
+        use crate::notify::{NotifyMode, NotifyPolicy};
+        use crate::sandbox::notify_sink::{Notifier, NotifyWiring, Sink};
+        use std::io::{Read, Write};
+        use std::sync::Mutex;
+        struct Bodies(Arc<Mutex<Vec<String>>>);
+        impl Sink for Bodies {
+            fn deliver(&mut self, _: &str, body: &str, _: Option<u32>) -> Result<Option<u32>, ()> {
+                self.0.lock().unwrap().push(body.to_string());
+                Ok(None)
+            }
+        }
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let mut policy = EgressPolicy::default();
+        policy.apply_default_methods(&crate::allowlist::Methods::Only(vec![
+            "GET".into(),
+            "HEAD".into(),
+        ]));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let notify = NotifyWiring {
+            notifier: Arc::new(Notifier::recording(
+                NotifyPolicy::uniform(NotifyMode::Always),
+                Box::new(Bodies(Arc::clone(&seen))),
+            )),
+            needles: Arc::new(std::sync::RwLock::new(Vec::new())),
+        };
+        let (guard, _wiring) = start(
+            &layout,
+            policy,
+            &[],
+            Path::new("/"),
+            Path::new(UNUSED_BWRAP),
+            Some("demo"),
+            false,
+            None,
+            "-refused",
+            Some(&notify),
+            crate::sandbox::redact::MIN_LEN_DEFAULT,
+            &[],
+            None,
+            Plane::Agent,
+            None,
+            Unresolved::Abort,
+            None,
+            None,
+        )
+        .expect("start the egress proxy");
+        let mut client = std::os::unix::net::UnixStream::connect(&guard.host_uds).unwrap();
+        client
+            .write_all(
+                b"POST http://api.test/ HTTP/1.1\r\nHost: api.test\r\nContent-Length: 0\r\n\
+                  Connection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut answered = String::new();
+        client.read_to_string(&mut answered).unwrap();
+        // The guard applies what the proxy still had to report before it goes, and the notifier
+        // delivers what it holds as it is let go.
+        drop(guard);
+        drop(notify);
+        let announced = seen.lock().unwrap().clone();
+        let command = "llow it: sbx net allow '{*} http://api.test' --app demo";
+        assert!(answered.contains(command), "{answered}");
+        assert_eq!(announced.len(), 1, "{announced:?}");
+        assert!(announced[0].ends_with(command), "{announced:?}");
     }
 
     /// Either of the launch's own egress servers left without a thread fails the start with an error

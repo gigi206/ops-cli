@@ -3192,6 +3192,7 @@ fn every_field_of_a_policy_survives_the_transfer() {
     builtin.builtin = true;
     let policy = EgressPolicy {
         reserved: None,
+        unscoped: Methods::Only(vec!["GET".into(), "HEAD".into()]),
         allow: vec![
             grouped,
             builtin,
