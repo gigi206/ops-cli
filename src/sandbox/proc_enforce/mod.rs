@@ -679,7 +679,7 @@ fn decide_behind(
                 Ok(program) => program,
                 // No rule can be matched against it, and the kernel starts it all the same.
                 Err(e) => {
-                    let program = spelled_out(e.as_bytes());
+                    let program = crate::diag::spelled_out(e.as_bytes());
                     links.push(Link { by, program });
                     let errno = unnameable_errno(pid, e.as_bytes());
                     return decided(Verdict::Deny, &links, Because::Unnameable(errno));
@@ -959,7 +959,7 @@ fn unnameable(
     name: &[u8],
     refused_with: impl FnOnce() -> libc::c_int,
 ) -> Decided {
-    let shown = spelled_out(name);
+    let shown = crate::diag::spelled_out(name);
     let (verdict, because) = if cx.governs() {
         (Verdict::Deny, Because::Unnameable(refused_with()))
     } else {
@@ -971,19 +971,6 @@ fn unnameable(
         shown,
         because,
     }
-}
-
-/// `name` with each byte that is no UTF-8 text written `\xNN`, for a record that has to say which
-/// name it was: one replacement character for all of them would make one name of two.
-fn spelled_out(name: &[u8]) -> String {
-    let mut shown = String::with_capacity(name.len());
-    for chunk in name.utf8_chunks() {
-        shown.push_str(chunk.valid());
-        for byte in chunk.invalid() {
-            shown.push_str(&format!("\\x{byte:02x}"));
-        }
-    }
-    shown
 }
 
 /// Decide one exec target against the policy folded with the live overlay — and, on a learning run,

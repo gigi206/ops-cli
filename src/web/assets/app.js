@@ -927,13 +927,17 @@ function drawDiff(lines) {
   const runs = [];
   for (const line of lines) {
     if (line.at) runs.push({ at: line.at, removed: [], added: [] });
-    runs.at(-1)[line.added ? "added" : "removed"].push(line.text);
+    runs.at(-1)[line.added ? "added" : "removed"].push(line);
   }
+  const drawn = (lines, name) => lines.map((line) => [
+    h("div", { class: name }, line.text),
+    line.unended && h("div", { class: "unended" }, line.unended),
+  ]);
   return runs.flatMap(({ at, removed, added }) => [
     h("div", { class: "at" }, `line ${removed.length ? at[0] : at[1]}`),
-    removed.map((text) => h("div", { class: "removed" }, text)),
-    added.map((text) => h("div", { class: "added" }, text)),
-  ]).flat();
+    drawn(removed, "removed"),
+    drawn(added, "added"),
+  ]);
 }
 
 const RISKS = { high: "High", notable: "Notable", info: "Plain" };
@@ -1504,7 +1508,7 @@ async function drawTrust() {
     review.files.map((file) => h("div", { class: "end" }, h("h3", { class: "mono" }, file.name),
       file.diff.length
         ? h("pre", { class: "toml diff" }, file.known ? drawDiff(file.diff) : file.text.replace(/\n$/, "").split("\n").map(tomlLine))
-        : h("p", { class: "help" }, "The same as when you approved it."))),
+        : h("p", { class: "help" }, file.same ? "The same as when you approved it." : file.known ? "An empty file you approved, and it is no longer there." : "An empty file."))),
     unsaved && h("p", { class: "hint end" }, "The changes you have not saved are not part of this."),
     h("div", { class: "row end" }, h("button", { class: "button primary", type: "button", onclick: approve }, "Trust these contents")),
   ];

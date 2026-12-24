@@ -330,6 +330,7 @@ a.trust { text-decoration: none; }
 .toml .added::before { content: "+ "; }
 .toml .removed::before { content: "- "; }
 .toml .at { color: var(--stone-muted); padding-top: 0.6rem; }
+.toml .unended { color: var(--stone-muted); }
 .toml .comment { color: var(--stone-muted); }
 .toml .table { color: var(--stone-key); }
 .toml .string { color: var(--stone-string); }

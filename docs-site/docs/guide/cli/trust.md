@@ -20,7 +20,7 @@ The [web console](web) shows the same review and records the same approval.
 |---|---|
 | `[path]` | the config to act on (default `./.sbx.toml`) |
 | `--show` | report the trust state and what approving would grant, without changing anything (accepted before or after `[path]`) |
-| `--yes` | record without asking; required when there is no terminal to confirm at |
+| `--yes` | record without asking; required when there is no terminal to confirm at, and refused with `--show`, which records nothing |
 
 See also: [The trust gate](../concepts/trust) · [`sbx untrust`](untrust) · [Configuration overview](../configuration/).
 
@@ -59,6 +59,11 @@ or `\x0d`, and so is a character that reorders the text around it, such as `\u{2
 or a line separator, such as `\u{2028}`.
 You see that the character is there rather than what it would do to the lines you read.
 A tab is left as it is.
+
+What you approve is the file's bytes, so a change that no line shows by its text is shown too:
+new line endings as a `\x0d` at the end of each line, a byte that is no UTF-8 text as `\xNN`, a
+last line that gained or lost its line break by a note under it, and an empty file that came or
+went by a note under its name.
 
 The global config, app profiles, imported bundles and egress groups are **trusted by
 location**: they need no `sbx trust`, and asking for one says so and records nothing,

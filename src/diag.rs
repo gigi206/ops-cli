@@ -65,6 +65,19 @@ pub(crate) fn visible_byte(b: u8) -> String {
     }
 }
 
+/// `bytes` with each one that is no UTF-8 text written `\xNN`, for a record or a review that has to
+/// say which bytes they were: one replacement character for all of them would make one text of two.
+pub(crate) fn spelled_out(bytes: &[u8]) -> String {
+    let mut shown = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        shown.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            shown.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    shown
+}
+
 /// A message as a terminal is to show it: each line written the way [`visible`] writes it, the
 /// line breaks kept. Text whose only control characters are line breaks and tabs, and that holds no
 /// character that reorders a line or separates lines, comes back byte for byte, and escaping twice
