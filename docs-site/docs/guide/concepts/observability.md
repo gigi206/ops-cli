@@ -48,8 +48,8 @@ sbx task logs --session 12345          # the operations it invoked
 
 Each of those shows the most of its own feed. When the question is what happened in what **order**,
 read them together instead: [`sbx logs`](../cli/logs) interleaves all seven by time, is the only
-reader of the two plugin feeds, and names any feed that is not recording so an empty column is
-never mistaken for a quiet one.
+reader of the two plugin feeds, and names any feed that is not recording (except under `--json`) so
+an empty column is never mistaken for a quiet one.
 
 ```sh
 sbx logs 12345 -f                      # all of it, in one column of time
