@@ -67,8 +67,17 @@ impl NoteSource {
     }
 }
 
-/// How many characters of the title and of the body a note carries.
+/// How many characters of each of its fields a note carries.
 const NOTE_FIELD_CAP: usize = 512;
+
+/// How many bytes of a note the Mac's bridge reads (`dist/macos/sbx-bridge`), wherever that falls. A
+/// note longer than that would lose its end without a sign, and end in the middle of a character,
+/// which the Mac refuses to read as text.
+const NOTE_BYTES_CAP: usize = 2048;
+
+/// How many bytes of a note its title and its subtitle may each take, so that two long ones leave
+/// the body room.
+const NOTE_HEAD_CAP: usize = NOTE_BYTES_CAP / 4;
 
 /// Whether `path` is a virtiofs mount point in `mountinfo`, the text of `/proc/self/mountinfo`.
 /// Pure.
@@ -153,17 +162,35 @@ fn read_scheme_file(path: &Path) -> Option<String> {
 ///
 /// Every field may carry the cage's writing, a refused host, an exec target or a caged app's own
 /// words, so each is sanitised, which takes out the newlines that would otherwise let a field add
-/// lines of its own, and is cut to [`NOTE_FIELD_CAP`] characters. The Mac's agent sanitises again
+/// lines of its own, and is cut to [`NOTE_FIELD_CAP`] characters and to its share of
+/// [`NOTE_BYTES_CAP`], an ellipsis where the rest was. The Mac's agent sanitises again
 /// before raising the note, because the directory is the guest's to write and the agent trusts
 /// nothing it finds there.
 pub(crate) fn note_text(title: &str, subtitle: &str, body: &str) -> String {
-    let field = |s: &str| {
-        crate::sandbox::sanitize(s)
-            .chars()
-            .take(NOTE_FIELD_CAP)
-            .collect::<String>()
-    };
-    format!("{}\n{}\n{}\n", field(title), field(subtitle), field(body))
+    let title = note_field(title, NOTE_HEAD_CAP);
+    let subtitle = note_field(subtitle, NOTE_HEAD_CAP);
+    let line_feeds = 3;
+    let left = NOTE_BYTES_CAP - line_feeds - title.len() - subtitle.len();
+    let body = note_field(body, left);
+    format!("{title}\n{subtitle}\n{body}\n")
+}
+
+/// `text` sanitised, and cut to [`NOTE_FIELD_CAP`] characters and `bytes` bytes. Pure.
+fn note_field(text: &str, bytes: usize) -> String {
+    const CUT: char = '…';
+    let text = crate::sandbox::sanitize(text);
+    if text.len() <= bytes && text.chars().count() <= NOTE_FIELD_CAP {
+        return text.to_string();
+    }
+    let mut kept = String::new();
+    for c in text.chars().take(NOTE_FIELD_CAP - 1) {
+        if kept.len() + c.len_utf8() + CUT.len_utf8() > bytes {
+            break;
+        }
+        kept.push(c);
+    }
+    kept.push(CUT);
+    kept
 }
 
 /// The counter in a note's name, which keeps one process's notes apart.
@@ -437,6 +464,30 @@ mod tests {
         let long = note_text(&"x".repeat(5000), "", "");
         assert!(long.lines().next().unwrap().chars().count() <= NOTE_FIELD_CAP);
         assert_eq!(note_text("t", "", "").lines().count(), 3);
+    }
+
+    /// The Mac's bridge reads a note's first [`NOTE_BYTES_CAP`] bytes and no more, so a note fits in
+    /// them whatever its characters take, and one that was cut says so.
+    #[test]
+    fn a_note_fits_in_what_the_bridge_reads_of_it() {
+        let bridge = include_str!("../../dist/macos/sbx-bridge");
+        assert!(bridge.contains(&format!("$(head -c {NOTE_BYTES_CAP} \"$entry\"")));
+        for c in ["x", "é", "中", "🦀"] {
+            let long = c.repeat(5000);
+            for (title, subtitle) in [("Blocked", ""), (long.as_str(), long.as_str())] {
+                let text = note_text(title, subtitle, &long);
+                assert!(text.len() <= NOTE_BYTES_CAP, "{c}: {} bytes", text.len());
+                let body = text.lines().nth(2).unwrap();
+                assert!(body.ends_with('…'), "{c}: {body}");
+                assert!(body.chars().count() > 200, "{c}: {body}");
+            }
+            // What fits is not touched.
+            let short = c.repeat(100);
+            assert_eq!(
+                note_text(&short, &short, &short),
+                format!("{short}\n{short}\n{short}\n")
+            );
+        }
     }
 
     /// A note reaches the queue through staging, named after its source, and the cap stops the

@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::notify::{Block, Coalescer, NotifyPolicy, Speak};
 use crate::sandbox::proxy::SecretNeedle;
@@ -360,6 +360,27 @@ fn toast_is_visible_through(powershell: &std::path::Path, deadline: Duration) ->
     Some(interop == desktop)
 }
 
+/// How many of a [`Toaster`]'s toasts may be on their way to Windows at once.
+///
+/// Each one is a `powershell.exe` started on the Windows side and not waited for, and one takes about
+/// a second to start .NET and raise its toast. A cage that has a refusal announced, or that calls
+/// `Notify`, in a loop would otherwise start them as fast as it can ask, on the host's processors.
+pub(crate) const TOASTS_IN_FLIGHT: usize = 4;
+
+/// How long a toast may be on its way before the launcher raising it is ended on this side and its
+/// place given back. Far past what one takes, so that what is ended is one that hangs, and would
+/// otherwise count among [`TOASTS_IN_FLIGHT`] for the rest of the session.
+const TOAST_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Why a toast was not handed to Windows.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Unraised {
+    /// [`TOASTS_IN_FLIGHT`] of them are still on their way.
+    Busy,
+    /// There is no trusted `powershell.exe` on the `PATH`, or it could not be started.
+    NoLauncher,
+}
+
 /// The interop launcher toasts are raised through, and the toasts it has raised that are still
 /// running. Shared by sbx's own refusals ([`WslToastSink`]) and a caged app's notifications under
 /// WSL ([`super::notify_relay`]).
@@ -374,7 +395,8 @@ pub(crate) struct Toaster {
     /// owner and mode, which costs a `stat` per candidate, and under WSL several `PATH` entries
     /// are on the Windows drive — once per launcher, not once per toast.
     powershell: Option<Option<std::path::PathBuf>>,
-    /// The toasts already handed to Windows, kept so they can be reaped.
+    /// The toasts already handed to Windows and when each was, kept so they can be counted, ended
+    /// past [`TOAST_DEADLINE`] and reaped.
     ///
     /// A toast is spawned and never waited on, deliberately: an announcement must not cost a
     /// launch an interop round-trip of its own time. A child nobody waits on stays a zombie in the
@@ -382,43 +404,34 @@ pub(crate) struct Toaster {
     /// session — one entry per toast raised, on a process whose whole job is to keep running. They
     /// are reaped on the way into the next toast, which is the next moment the owner is alive and
     /// not in a hurry.
-    pending: Vec<std::process::Child>,
+    pending: Vec<(Instant, std::process::Child)>,
 }
 
 impl Toaster {
-    /// How many of the toasts handed to Windows are still running, once those that have finished
-    /// are reaped.
-    pub(crate) fn in_flight(&mut self) -> usize {
-        reap_finished(&mut self.pending);
-        self.pending.len()
-    }
-
     /// Hand one toast showing `texts` (see [`toast_script`]) to Windows, without waiting for it.
-    /// Whether one was spawned: `false` when there is no trusted `powershell.exe` on the `PATH`, or
-    /// it could not be started.
-    pub(crate) fn raise(&mut self, texts: &[&str]) -> bool {
-        reap_finished(&mut self.pending);
+    pub(crate) fn raise(&mut self, texts: &[&str]) -> Result<(), Unraised> {
+        let now = Instant::now();
+        reap_finished(&mut self.pending, now);
+        if self.pending.len() >= TOASTS_IN_FLIGHT {
+            return Err(Unraised::Busy);
+        }
         // The lookup the visibility probe takes, so a binary that probe refused is never the one
         // a toast is spawned from.
         if self.powershell.is_none() {
             self.powershell = Some(crate::store::find_trusted_on_path("powershell.exe"));
         }
         let Some(powershell) = self.powershell.as_ref().and_then(Option::as_ref) else {
-            return false;
+            return Err(Unraised::NoLauncher);
         };
-        match std::process::Command::new(powershell)
+        let child = std::process::Command::new(powershell)
             .args(["-NoProfile", "-Command", &toast_script(texts)])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-        {
-            Ok(child) => {
-                self.pending.push(child);
-                true
-            }
-            Err(_) => false,
-        }
+            .map_err(|_| Unraised::NoLauncher)?;
+        self.pending.push((now, child));
+        Ok(())
     }
 
     /// A toaster that raises through `launcher` rather than the `powershell.exe` a `PATH` search
@@ -434,7 +447,7 @@ impl Toaster {
     /// Count `child` as a toast still on its way to Windows.
     #[cfg(test)]
     pub(crate) fn hold(&mut self, child: std::process::Child) {
-        self.pending.push(child);
+        self.pending.push((Instant::now(), child));
     }
 }
 
@@ -456,13 +469,20 @@ struct WslToastSink {
     toaster: Toaster,
 }
 
-/// Drop the toasts that have finished, keeping those still running.
+/// Drop the toasts that have finished by `now`, keeping those still running, and end the ones that
+/// have been on their way for [`TOAST_DEADLINE`]. One just ended may be kept until the next call,
+/// when it has gone.
 ///
 /// `try_wait` is what reaps: it collects the status of a child that has exited, and answers `None`
 /// for one that has not. A child dropped without that is never collected at all, so the ones that
 /// answered are the ones removed here.
-fn reap_finished(pending: &mut Vec<std::process::Child>) {
-    pending.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+fn reap_finished(pending: &mut Vec<(Instant, std::process::Child)>, now: Instant) {
+    pending.retain_mut(|(raised, child)| {
+        if now.saturating_duration_since(*raised) >= TOAST_DEADLINE {
+            let _ = child.kill();
+        }
+        matches!(child.try_wait(), Ok(None))
+    });
 }
 
 impl Sink for WslToastSink {
@@ -476,8 +496,9 @@ impl Sink for WslToastSink {
         // Detached and not waited for: a toast is an announcement, and a launch must not spend an
         // interop round-trip of its own time on one. A failure to spawn is not a transport that is
         // gone either — the stderr half above is the delivery that always lands — so this sink
-        // never asks to be replaced.
-        self.toaster.raise(&[summary, body]);
+        // never asks to be replaced. That half is also all a refusal gets while Windows is still
+        // raising the toasts of the ones before it.
+        let _ = self.toaster.raise(&[summary, body]);
         if !self.diagnosed {
             self.diagnosed = true;
             // Last, so neither the line above nor the toast waits on it. What it explains is a
@@ -2347,9 +2368,10 @@ mod tests {
                 .expect("the shell spawns")
         };
 
-        let mut pending = vec![spawn("exit 0"), spawn("sleep 30")];
-        let done = pending[0].id();
-        let alive = pending[1].id();
+        let raised = Instant::now();
+        let mut pending = vec![(raised, spawn("exit 0")), (raised, spawn("sleep 30"))];
+        let done = pending[0].1.id();
+        let alive = pending[1].1.id();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while state_of(done) != Some('Z') && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2360,12 +2382,53 @@ mod tests {
             "the witness: a child nobody waits on is a zombie"
         );
 
-        reap_finished(&mut pending);
+        reap_finished(&mut pending, raised);
         assert_ne!(state_of(done), Some('Z'), "and the reap collects it");
         assert_eq!(pending.len(), 1, "the one still running is kept");
-        assert_eq!(pending[0].id(), alive);
-        let _ = pending[0].kill();
-        let _ = pending[0].wait();
+        assert_eq!(pending[0].1.id(), alive);
+
+        // One that hangs is ended once its time is up, and its place given back.
+        let ended = (0..500).any(|_| {
+            reap_finished(&mut pending, raised + TOAST_DEADLINE);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            pending.is_empty()
+        });
+        for (_, child) in &mut pending {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(ended, "a toast that hangs kept its place");
+    }
+
+    /// A refusal announced while [`TOASTS_IN_FLIGHT`] toasts are still on their way starts no
+    /// process of its own: under `always` an agent that retries a blocked host in a loop would
+    /// otherwise start one on Windows per attempt.
+    #[test]
+    fn a_refusal_raises_no_toast_while_enough_are_on_their_way() {
+        let mut sink = WslToastSink {
+            context: "test".into(),
+            diagnosed: true,
+            toaster: Toaster::with_launcher("/bin/true".into()),
+        };
+        for _ in 0..TOASTS_IN_FLIGHT {
+            sink.toaster.hold(
+                std::process::Command::new("sleep")
+                    .arg("30")
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        let delivered = sink.deliver("refused", "body", None);
+        let raised = sink.toaster.pending.len();
+        for (_, child) in &mut sink.toaster.pending {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert_eq!((delivered, raised), (Ok(None), TOASTS_IN_FLIGHT));
+        // The witness: with nothing on its way, the same refusal does raise one.
+        sink.toaster.pending.clear();
+        assert!(sink.deliver("refused", "body", None).is_ok());
+        assert_eq!(sink.toaster.pending.len(), 1);
     }
 
     /// The interop launcher is searched for once per sink, and the answer is what later toasts
@@ -2413,7 +2476,7 @@ mod tests {
             1,
             "the kept launcher is the one a toast is spawned from"
         );
-        for child in &mut sink.toaster.pending {
+        for (_, child) in &mut sink.toaster.pending {
             let _ = child.wait();
         }
     }

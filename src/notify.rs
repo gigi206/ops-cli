@@ -133,7 +133,9 @@ pub(crate) enum NotifyMode {
     /// Every occurrence — the default. A repeat does not stack a second toast: it updates the one
     /// already on screen through `replaces_id` (see [`Coalescer::decide`]), so what `always` costs
     /// over `once` is an accurate count rather than a pile to dismiss. An agent retrying a blocked
-    /// host in a loop therefore leaves one notification, not two hundred.
+    /// host in a loop therefore leaves one notification, not two hundred. Windows and the Mac give
+    /// no id to revise, so there each repeat is a notification of its own, held to a ceiling by the
+    /// sink that raises it.
     #[default]
     Always,
 }

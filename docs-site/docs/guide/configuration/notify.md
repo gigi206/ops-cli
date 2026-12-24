@@ -109,6 +109,12 @@ one in place. So what you get over `once` is a problem that keeps saying it is s
 not a desktop to clear. Switch to `once` if you would rather each problem be stated exactly once
 and never again.
 
+Under WSL and in a Lima guest on macOS a repeat cannot revise what is on screen: Windows and the Mac
+give no way to name an earlier notification, so each repeat is a new one. A ceiling holds them back.
+At most four toasts are on their way to Windows at once, and at most 32 notes wait for the Mac, which
+shows a few at a time. A refusal past the ceiling is on stderr alone. There, `once` or
+`repeat_after` is what keeps a retrying agent quiet.
+
 ### Spacing repeats out: `repeat_after`
 
 Revising a toast is free, but an agent retrying for an hour keeps putting that toast back in front

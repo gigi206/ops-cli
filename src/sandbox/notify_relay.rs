@@ -105,8 +105,9 @@
 //! every guard. A toast is shown under PowerShell's name whoever raised it, so the title is the
 //! supervisor's application name here too, and the app's summary and body are the two lines under
 //! it. Nothing comes back from Windows either: no actions, no close, no icon. Each toast is a
-//! `powershell.exe` started on the Windows side, so at most [`TOASTS_IN_FLIGHT`] of a cage's
-//! toasts are on their way at once, and a call past that is refused rather than queued.
+//! `powershell.exe` started on the Windows side, so at most
+//! [`super::notify_sink::TOASTS_IN_FLIGHT`] of a cage's toasts are on their way at once, and a call
+//! past that is refused rather than queued.
 //!
 //! Lifecycle:[`NotifyRelay::start`] spawns a dedicated thread that drives the async work with
 //! `zbus::block_on` (zbus's own pure-Rust runtime — no tokio, and the runtime never leaves this
@@ -121,7 +122,7 @@
 
 use crate::diag;
 use crate::sandbox::locks::locked;
-use crate::sandbox::notify_sink::Toaster;
+use crate::sandbox::notify_sink::{Toaster, Unraised};
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use futures_util::{FutureExt, StreamExt};
@@ -373,14 +374,6 @@ struct WindowsToasts {
     next: AtomicU32,
 }
 
-/// How many of a cage's toasts may be on their way to Windows at once.
-///
-/// Each one is a `powershell.exe` the relay starts on the Windows side and does not wait for, and
-/// one takes about a second to start .NET and raise its toast. A cage that calls `Notify` in a loop
-/// would otherwise start them as fast as it can call, on the host's processors; past this count a
-/// call is refused, as a full queue refuses one on the Mac, and the app hears an error it can retry.
-const TOASTS_IN_FLIGHT: usize = 4;
-
 impl WindowsToasts {
     fn new(toaster: Toaster) -> WindowsToasts {
         WindowsToasts {
@@ -398,17 +391,16 @@ fn toast_texts(call: &NotifyCall) -> [&str; 3] {
 
 impl HostBus for WindowsToasts {
     fn notify(&self, call: NotifyCall) -> BoxFuture<'_, zbus::Result<u32>> {
-        let mut toaster = locked(&self.toaster);
-        let raised = if toaster.in_flight() >= TOASTS_IN_FLIGHT {
-            Err(zbus::Error::Failure(
+        // Refused past the toaster's ceiling, as a full queue refuses a note on the Mac: the app
+        // hears an error it can retry.
+        let raised = match locked(&self.toaster).raise(&toast_texts(&call)) {
+            Ok(()) => Ok(self.next.fetch_add(1, Ordering::Relaxed)),
+            Err(Unraised::Busy) => Err(zbus::Error::Failure(
                 "Windows is still raising this cage's earlier toasts".to_string(),
-            ))
-        } else if toaster.raise(&toast_texts(&call)) {
-            Ok(self.next.fetch_add(1, Ordering::Relaxed))
-        } else {
-            Err(zbus::Error::Failure(
+            )),
+            Err(Unraised::NoLauncher) => Err(zbus::Error::Failure(
                 "no powershell.exe to raise a Windows toast with".to_string(),
-            ))
+            )),
         };
         Box::pin(std::future::ready(raised))
     }
@@ -1705,14 +1697,14 @@ mod tests {
     }
 
     /// Each toast is a process on the Windows side, so a cage that calls `Notify` in a loop is held
-    /// to [`TOASTS_IN_FLIGHT`] of them at once: the next call is refused while they run, and taken
+    /// to `TOASTS_IN_FLIGHT` of them at once: the next call is refused while they run, and taken
     /// again once they have finished.
     #[test]
     fn a_cage_has_at_most_a_few_toasts_on_their_way_at_once() {
         // Toasts still on their way: each runs long enough for the refused call below to be made
         // while all of them are alive, and ends on its own after that.
         let mut toaster = Toaster::with_launcher("/bin/true".into());
-        for _ in 0..TOASTS_IN_FLIGHT {
+        for _ in 0..crate::sandbox::notify_sink::TOASTS_IN_FLIGHT {
             toaster.hold(
                 std::process::Command::new("sleep")
                     .arg("2")
