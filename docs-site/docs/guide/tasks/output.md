@@ -48,7 +48,9 @@ Two things to keep in mind:
 nonce is drawn per call and reported out of band, so the command could not have predicted it, and a
 placeholder copied from an earlier result is detectably stale. When the host's randomness cannot be
 read, the invocation is refused before its command runs, rather than run under a nonce the command
-could guess. Escaping the command's own `${…}` was
+could guess. The setting covers the tasks of [the layers that read
+it](../configuration/task#section-defaults): one in a project does not reach a task the global config
+declares. Escaping the command's own `${…}` was
 considered and rejected, it is imitable, and it would corrupt legitimate payloads (shell, CI YAML,
 templates are full of `${…}`).
 
