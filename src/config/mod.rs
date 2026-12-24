@@ -3649,10 +3649,10 @@ pub(super) fn unknown_fs_key(key: &str) -> String {
     )
 }
 
-/// One layer's `[fs] scan` list as [`apply_fs`] keeps it, `kept` being its patterns that compile on
-/// their own, built into one scanner: the list once each, or why no scanner is built. The set has a
-/// ceiling of its own, past what each pattern clears, and only building it answers whether a list
-/// fits under it. The write gate asks it of the list a write leaves, so the two cannot disagree.
+/// One layer's `[fs] scan` list as [`apply_fs`] keeps it, `kept` being its patterns that are each
+/// valid, built into one scanner: the list once each, or why no scanner is built. The set has a
+/// ceiling, and only building it answers whether a list fits under it. The write gate asks it of the
+/// list a write leaves, so the two cannot disagree.
 ///
 /// The scan ceiling passed is the built-in one: it bounds how many bytes a scan *reads* and has no
 /// bearing on whether the set compiles, which is the only question asked.
@@ -3751,8 +3751,18 @@ fn apply_fs(
         }
         fspolicy::union_entries(out, kept);
     }
+    let scan = match crate::open_policy::check_count(raw.scan.len()) {
+        Ok(()) => raw.scan,
+        Err(reason) => {
+            unapplied(format!(
+                "{source}: cannot apply `[fs] scan` ({reason}), and a launch stops rather than scan \
+                 no file for those shapes"
+            ));
+            Vec::new()
+        }
+    };
     let mut kept = Vec::new();
-    for entry in raw.scan {
+    for entry in scan {
         match crate::open_policy::validate_pattern(&entry) {
             Ok(()) => kept.push(entry),
             // The reason may be the regex library's drawing, over several lines: folded, so the

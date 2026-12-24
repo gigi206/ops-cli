@@ -636,13 +636,14 @@ would pass everything while still looking like a scan, and so is a negative numb
 ceiling at all. Where two layers both set it, the **larger** window is the one that applies: a
 bigger number closes more files.
 
-A pattern that matches the **empty** content is refused for the mirror-image reason: it can
-match where no byte of a shape is present. The empty pattern and most of the others (`.*`, `a*`,
-`^`, `(?:)`) then match every file, so a list holding one would close everything under `enforce`
-and report every open under `observe`, while the shapes beside it stopped deciding anything; an
-anchored one such as `^$` names a file with nothing in it, which is no shape either. A pattern that does not
-compile is refused the same way, for its own reason. In both cases the launch stops and names the
-pattern, rather than run without the shape it was written to catch; `sbx config show` still lists
+A pattern that can match an **empty** text is refused for the mirror-image reason: it matches
+where no byte of a shape is present. The empty pattern and most of the others (`.*`, `a*`, `^`,
+`(?:)`) match every file, and `\b` every file that holds a word, so a list holding one would close
+nearly everything under `enforce` and report nearly every open under `observe`, while the shapes
+beside it stopped deciding anything; an anchored one such as `^$` names a file with nothing in it,
+which is no shape either. A pattern that does not compile is refused the same way, for its own
+reason. In both cases the launch stops and names the pattern, rather than run without the shape it
+was written to catch; `sbx config show` still lists
 the patterns beside it.
 
 A pattern carrying a **control character**, or a character that reorders a line, is refused for a
@@ -663,7 +664,8 @@ trusted project sets the ceiling as before.
 
 **One scanner per layer.** Every pattern a layer lists is compiled into a single scanner, so the
 cost of a scan does not grow with the length of the list; that scanner has a size ceiling, though,
-and a list too large to fit it compiles into nothing. Such a list stops the launch, named with the
+and takes at most 1000 patterns, and a list too large to fit it compiles into nothing. Such a list
+stops the launch, named with the
 layer that wrote it, since a scan that compiled into nothing would let every file through. That
 holds for a project you have not trusted too: its `[fs]` applies without trust, so a project that
 piles on patterns is fixed in its own file. The config verbs build the list the same way before

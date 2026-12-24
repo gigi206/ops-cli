@@ -3776,8 +3776,8 @@ fn entry_faults(place: &Place<'_>) -> Vec<String> {
                 compiled.push(pattern.clone());
             }
         }
-        // Each of these patterns compiles on its own; the set the load builds of them has a ceiling
-        // of its own, and past it the load keeps none of them.
+        // Each of these patterns is valid; the set the load builds of them has a ceiling, and past it
+        // the load keeps none of them.
         if let Err(reason) = super::layer_scan_set(compiled) {
             refused.push(format!(
                 "cannot apply `[fs] scan` ({}), and a launch would stop rather than scan no file \

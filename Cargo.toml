@@ -51,6 +51,9 @@ http = "1"
 libc = "0.2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
 regex = "1"
+# The parser `regex` is built on. It answers what a compiled regex does not expose, at the cost of
+# reading the pattern: whether an `[fs] scan` pattern can match without consuming a byte.
+regex-syntax = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 seccompiler = "0.5"
 sha2 = "0.11"

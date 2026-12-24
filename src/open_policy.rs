@@ -50,6 +50,13 @@ pub(crate) const MAX_SCAN_DEFAULT: usize = 1 << 20;
 /// pattern silently dropped.
 const SET_SIZE_LIMIT: usize = 32 << 20;
 
+/// The most patterns one scanner is built from.
+///
+/// Several times the longest list of credential shapes in use, a few hundred. [`SET_SIZE_LIMIT`]
+/// stops the build of a list that is too large; this stops the reading of one, each of whose
+/// patterns is parsed first so that a refusal can name it.
+const MAX_PATTERNS: usize = 1000;
+
 /// How much of the content a verdict covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scanned {
@@ -87,10 +94,26 @@ pub(crate) struct OpenPolicy {
     max_scan: usize,
 }
 
+/// Whether a list of `count` patterns is one a scanner is built from, asked before any of them is
+/// read.
+pub(crate) fn check_count(count: usize) -> Result<(), String> {
+    if count > MAX_PATTERNS {
+        return Err(format!(
+            "{count} patterns are more than one scanner takes, which is {MAX_PATTERNS}"
+        ));
+    }
+    Ok(())
+}
+
 /// Whether one configured pattern is a regex this scanner can carry.
 ///
 /// Exposed so the config layer can refuse an entry where the user can still see which line is
 /// wrong, rather than failing the whole launch at scan-build time with the set's own error.
+///
+/// The pattern is parsed and not compiled. `[fs]` is honored from an untrusted project, a few
+/// characters of pattern (`\w{400}`) take a tenth of a second to compile, and every verb that reads
+/// the configuration comes through here once per pattern. What parses compiles, but for the size,
+/// which is the whole list's and is met once where the set is built ([`OpenPolicy::compile`]).
 pub(crate) fn validate_pattern(pattern: &str) -> Result<(), String> {
     // No control byte and no character that reorders a line, for the reason `[fs] deny` refuses
     // one in an entry: an accepted pattern is named back (`config show` lists it in the grants
@@ -112,22 +135,23 @@ pub(crate) fn validate_pattern(pattern: &str) -> Result<(), String> {
             bad.escape_debug()
         ));
     }
-    let regex = regex::bytes::RegexBuilder::new(pattern)
-        .size_limit(SET_SIZE_LIMIT)
+    // Read as `regex::bytes` reads it: over bytes, so an escape may name one that is no UTF-8.
+    let parsed = regex_syntax::ParserBuilder::new()
+        .utf8(false)
         .build()
+        .parse(pattern)
         .map_err(|e| e.to_string())?;
-    // A pattern that matches the empty content — the empty pattern, and every one that can match
-    // without consuming a byte (`.*`, `a*`, `^`, `(?:)`) — can match where no byte of a shape is
-    // present: wherever it is unanchored, that is every content there is, and an anchored one
-    // (`^$`) names a file with nothing in it. A list holding one answers "matched" on every open, so the shapes beside it
-    // stop deciding anything: under `enforce` the scan closes files the list never named, under
-    // `observe` it reports one per open. Refused here rather than dropped, because a person who
-    // typed it is owed the line that did nothing. A credential shape is never empty, so no shape is
-    // lost.
-    if regex.is_match(b"") {
+    // A pattern that can match without consuming a byte — the empty pattern, `.*`, `a*`, `^`, and
+    // `\b` or `\bx*`, which ask for a word beside them and take none of it — matches where no byte of
+    // a shape is present: every content there is, or every one that holds a word. A list holding one
+    // answers "matched" on nearly every open, so the shapes beside it stop deciding anything: under
+    // `enforce` the scan closes files the list never named, under `observe` it reports one per open.
+    // Refused here rather than dropped, because a person who typed it is owed the line that did
+    // nothing. A credential shape is never empty, so no shape is lost.
+    if parsed.properties().minimum_len() == Some(0) {
         return Err(
-            "this pattern matches the empty content: it can match where no byte of a \
-                    shape is present, which for most such patterns is every file"
+            "this pattern can match an empty text: it matches where no byte of a shape is \
+             present, which for most such patterns is every file"
                 .to_string(),
         );
     }
@@ -146,6 +170,7 @@ impl OpenPolicy {
         if patterns.is_empty() {
             return Ok(None);
         }
+        check_count(patterns.len())?;
         // Validated one at a time first: `RegexSet`'s own error names the set, not the entry, and a
         // person editing a list of hundreds needs the one that is wrong. Through
         // [`validate_pattern`], so that what a pattern may be has one definition: the config layer
@@ -161,11 +186,15 @@ impl OpenPolicy {
         let set = RegexSetBuilder::new(patterns)
             .size_limit(SET_SIZE_LIMIT)
             .build()
-            .map_err(|e| {
-                format!(
+            .map_err(|e| match patterns {
+                [one] => format!(
+                    "the pattern `{}` does not compile into a scanner: {e}",
+                    crate::diag::visible(one)
+                ),
+                many => format!(
                     "the {} patterns do not compile into one scanner: {e}",
-                    patterns.len()
-                )
+                    many.len()
+                ),
             })?;
         Ok(Some(OpenPolicy {
             set,
@@ -312,13 +341,41 @@ mod tests {
         assert!(!escaped.verdict(b"key sk-42").matched);
     }
 
-    /// The empty pattern is one of a family: every pattern that can match without consuming a
-    /// byte matches every file, wherever it is unanchored, and is refused for the same reason.
+    /// A pattern is read without being compiled, so a list costs one build whatever its length: one
+    /// no scanner can hold passes on its own and is refused, by name, where the set is built.
     #[test]
-    fn a_pattern_that_matches_the_empty_content_is_refused() {
-        for raw in [".*", "a*", "^", "$", "(?:)", "(?m)^$", "x?"] {
+    fn a_pattern_too_large_to_compile_is_met_once_where_the_scanner_is_built() {
+        let large = r"(\w{1000}){1000}".to_string();
+        validate_pattern(&large).expect("read, not compiled");
+        let alone = OpenPolicy::compile(std::slice::from_ref(&large), MAX_SCAN_DEFAULT)
+            .expect_err("past the ceiling");
+        assert!(
+            alone.contains(&format!("the pattern `{large}` does not compile")),
+            "{alone}"
+        );
+        let listed = OpenPolicy::compile(&["sk-[0-9]".to_string(), large], MAX_SCAN_DEFAULT)
+            .expect_err("past the ceiling");
+        assert!(listed.contains("the 2 patterns do not compile"), "{listed}");
+    }
+
+    /// A list longer than one scanner takes is refused on its length.
+    #[test]
+    fn a_list_of_too_many_patterns_is_refused_before_any_is_read() {
+        let list = |count: usize| vec!["(unclosed".to_string(); count];
+        let reason = |count| OpenPolicy::compile(&list(count), MAX_SCAN_DEFAULT).unwrap_err();
+        assert!(reason(1001).contains("1001 patterns are more than one scanner takes"));
+        assert!(reason(1000).contains("(unclosed"));
+    }
+
+    /// The empty pattern is one of a family: every pattern that can match without consuming a
+    /// byte matches where no shape is, and is refused for the same reason.
+    #[test]
+    fn a_pattern_that_can_match_an_empty_text_is_refused() {
+        for raw in [
+            ".*", "a*", "^", "$", "(?:)", "(?m)^$", "x?", r"\b", r"\B", r"\bx*", r"[ab]?\b",
+        ] {
             let reason = validate_pattern(raw).expect_err(raw);
-            assert!(reason.contains("empty content"), "{raw}: {reason}");
+            assert!(reason.contains("empty text"), "{raw}: {reason}");
             assert!(
                 OpenPolicy::compile(&[raw.to_string()], MAX_SCAN_DEFAULT).is_err(),
                 "{raw}: the set builder must refuse it too"
@@ -328,6 +385,8 @@ mod tests {
             r"sk-[A-Za-z0-9]{20,}",
             "-----BEGIN [A-Z ]*PRIVATE KEY-----",
             r"\bx+",
+            r"\bsk-\w+\b",
+            r"(?-u)\xff\xfe",
         ] {
             assert!(validate_pattern(shape).is_ok(), "{shape}");
         }
