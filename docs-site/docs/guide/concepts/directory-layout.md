@@ -33,6 +33,9 @@ Owner-only.
 
 This is the tree that grows: the store, the per-project runtime trees and the app homes
 all live here. [`sbx store`](../cli/store) reports its size and inode count.
+With a volume, the plain directory keeps one file, `storage.toml`, naming the image
+(`sbx-storage.btrfs` beside that directory by default). Without that file, sbx no longer knows
+about the volume.
 On a fresh install that can mount one, the first interactive launch puts it in a compressed
 volume that sbx mounts by itself, and [`sbx storage`](../cli/storage) moves an existing one there
 whole; [`SBX_DATA_DIR`](../reference/environment-variables#sbx_data_dir) relocates it for a
@@ -45,13 +48,13 @@ The important subtrees:
 | `store/` | the **shared** user-owned nix store (`store/nix/store`), read-only to a cage |
 | `engine/` | the bundled `nix` / `bwrap` engines a self-contained release materializes |
 | `gcroots/` | gcroots keeping provisioned closures alive (base, mise, gui, per-project; an app's under `projects/<id>/apps/<name>/`) |
-| `projects/<id>/` | the **per-project** writable store and its locks |
+| `projects/<id>/` | the **per-project** writable store, the isolated `$HOME` of `sbx run` there (and, under `apps/<name>/home/`, of an app scoped to the project), and its locks: see [`sbx projects`](../cli/projects) |
 | `projects/<id>/apps/<name>/mise/` | a global app's **per-project mise pool**: its `nix:`-via-mise self-equips, kept `/nix`-aligned |
 | `apps/<name>/home/` | an app's persistent isolated `$HOME` (`home_scope = "global"`) |
 | `apps/<name>/nixpkgs.lock` | that app's own base channel revision, rolled by [`sbx upgrade nix --app <name>`](../cli/upgrade#an-apps-base-channel) |
 | `sessions/` | the daemonless session registry ([`sbx session ls`](../housekeeping/sessions)) |
 | `logs/` | detached sessions' captured output, read by [`sbx session logs <id>`](../cli/session#logs); the hundred most recent are kept |
-| `egress/` | per-launch egress proxy sockets and CA material |
+| `egress/` | per-launch egress proxy sockets and CA material, and the decision counters [`sbx net stats`](../cli/net#sbx-net-stats) reads |
 | `proc/` | per-launch exec-enforcement sockets |
 | `fs/` | per-launch filesystem plumbing: the observation socket, and `mask-<pid>/` holding the two decoys an [`[fs]`](../configuration/fs) policy mounts |
 | `tasks/` | per-launch declared-operation sockets (one directory per session), and `sweep.lock`, which keeps the cleanup of crashed sessions' directories from removing one a launch is creating |
