@@ -69,7 +69,9 @@ blocks inside the cage while it waits for your live decision.
 
 4. **Optionally remember or persist the answer** (see below).
 
-The tool sees the network appear (or a 403) the instant you answer.
+The tool sees the network appear (or a 403) the instant you answer. If it gave up first, on a
+timeout of its own, its line stays listed until you answer it or `ask_timeout` runs out, and an
+answer for that request alone comes too late: add `--session`, so that the retry passes.
 
 The **Requests** page of the [web console](../cli/web#requests) lists the same requests and
 answers them, for once, for the session or [for good](../cli/web#always).
@@ -130,6 +132,10 @@ sbx net allow "{GET} api.example.com" --session
 
 A WebSocket upgrade never waits for an answer: without a rule that names `WS` it is refused at
 once. `sbx net allow "{WS} api.example.com" --session` opens it for the live session.
+
+A cleartext `http://` request never waits either, nor does one to a host you designated
+[`http2`](../configuration/network#http2-and-grpc) (`http2-ask-unsupported`): both are refused at
+once, and each needs an `allow` rule.
 
 `--session` and `--save` combine. With `--session`, the destination is remembered
 **before** the request is freed, so a client that retries at once is decided by the
@@ -227,7 +233,7 @@ ask_notice   = false    # silence the inline stderr park alert
 ```
 
 - **`ask_timeout`**, a duration (`"90s"`, `"5m"`, …) bounding how long a parked
-  request waits before it times out to a **deny**. Absent means wait indefinitely
+  request waits before it times out to a **deny**. Absent, or `"0"`, means wait indefinitely
   until answered. Useful when an agent runs unattended and you do not want it wedged
   forever on an unanswered park.
 - **`ask_notice`**, `true` by default. When a request parks, a notice is printed to
@@ -235,8 +241,9 @@ ask_notice   = false    # silence the inline stderr park alert
   parks (answer it with `sbx net pending`): you have just chosen to watch via
   `sbx net pending watch` instead of inline notices.
 
-Both are [trusted-only](modes#security-gated) and inherit across layers (a layer
-that omits them leaves the inherited value unchanged).
+Both are [trusted-only](modes#security-gated), and neither is inherited by a `[network]` table that
+replaces the layer below: restate them there, or they go back to their defaults (see [what a table
+does not inherit](../configuration/network#what-a-table-does-not-inherit)).
 
 ---
 
