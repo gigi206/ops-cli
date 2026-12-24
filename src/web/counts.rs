@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::api::{Answer, project_dir};
+use super::api::{Answer, project_key};
 use super::http::Response;
 use crate::diag;
 use crate::sandbox::egress_stats::{self, Counts};
@@ -24,29 +24,10 @@ pub(super) struct Of {
     app: Option<String>,
 }
 
-impl Of {
-    /// The key the counters of the project are filed under.
-    fn key(&self) -> Result<String, Response> {
-        let unnamed = |why: &str| Response::refusal(422, why);
-        let project = project_dir(&self.project)?;
-        let (_, canonical) = crate::sandbox::project_identity(&project)
-            .map_err(|e| unnamed(&format!("the project directory cannot be resolved: {e}")))?;
-        egress_stats::project_key(&canonical)
-            .filter(|key| egress_stats::identity_is_recordable(key, None))
-            .map(str::to_string)
-            .ok_or_else(|| {
-                unnamed(
-                    "the path of this project cannot be written in the counters, so no session of \
-                     it is counted",
-                )
-            })
-    }
-}
-
 /// What was decided for each address, the most asked for first, with what is in none of the rows,
 /// so that they add up to every request.
 pub(super) fn counts(data_dir: &Path, args: &Of) -> Answer {
-    let project = args.key()?;
+    let project = project_key(&args.project)?;
     let dir = data_dir.join("egress");
     let tally = egress_stats::aggregate(&dir, &project, args.app.as_deref());
     let mut hosts: Vec<_> = tally.hosts.iter().collect();
@@ -74,7 +55,7 @@ fn counts_json(counts: &Counts) -> Json {
 
 /// Clear the counters [`counts`] shows, as `sbx net stats --reset` does it.
 pub(super) fn clear(data_dir: &Path, args: &Of) -> Answer {
-    let project = args.key()?;
+    let project = project_key(&args.project)?;
     let (dir, app) = (data_dir.join("egress"), args.app.clone());
     let (tell, told) = mpsc::channel();
     let clearing = std::thread::Builder::new().spawn(move || {
@@ -242,7 +223,7 @@ pub(super) mod tests {
                 answer["error"]
                     .as_str()
                     .unwrap()
-                    .contains("no session of it is counted")
+                    .contains("nothing is kept of its sessions")
             );
         }
     }

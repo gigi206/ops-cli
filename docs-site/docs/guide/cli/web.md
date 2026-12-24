@@ -326,9 +326,13 @@ the search keeps the lines that hold a text.
   the session no longer held when the page read it, on opening it or since, are counted where they
   are missing.
 - A session that does not answer is named, and asked again from where the page was.
-- When the session ends, the lines stay until you leave the page. A session that ran with
-  [`[observe] record`](../configuration/observe) is still read afterwards by [`sbx logs`](logs),
-  in the terminal.
+- When the session ends, the lines stay until you leave the page. When it kept a record, **Read all
+  it did** reads the whole of it in their place.
+
+A session that has ended is listed under **Finished**, on the Sessions page, when it ran with
+[`[observe] record`](../configuration/observe) and in the project the page is on. **What it did**
+reads its record, in the same lines, with what it did not record and why. The page keeps the latest
+2000 lines there too, and [`sbx logs`](logs) reads all of them.
 
 ### Output
 

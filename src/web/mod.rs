@@ -11,6 +11,7 @@ mod auth;
 mod checks;
 mod clean;
 mod counts;
+mod finished;
 mod http;
 mod journal;
 mod live;

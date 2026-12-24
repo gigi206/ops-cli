@@ -18,11 +18,14 @@ use serde_json::Value as Json;
 use self::browser::Browser;
 use super::api::tests::Desk;
 use super::counts::tests::counted;
+use super::finished::tests::Was;
 use super::live::tests::Machine;
 use super::*;
 use crate::sandbox;
 use crate::sandbox::control::{HttpVer, LogVerdict, Plane, Proto, RpcKind, Verdict};
 use crate::sandbox::egress_stats::StatKind;
+use crate::sandbox::fs_control::fs_control_dir;
+use crate::sandbox::lens::record_path;
 use crate::session::{Kind, Registry, Session, SessionRuntime, read_start_ticks};
 use crate::testutil::TmpDir;
 
@@ -220,6 +223,13 @@ fn every_page_can_be_read() {
         let asked =
             [StatKind::Allow, StatKind::Deny, StatKind::Blocked].map(|kind| ("api.test", kind));
         counted(&desk.data_dir(), &desk.project(), Some("agent"), &asked);
+        let was = Was {
+            project: &desk.project(),
+            app: Some("agent"),
+            pid: std::process::id(),
+            ticks: 1,
+        };
+        was.execs(&desk.data_dir()).push(1, "git status");
     }) else {
         return;
     };
@@ -848,6 +858,9 @@ fn unfolds(browser: &mut Browser, pid: u32) {
     browser.until(&card);
     if browser.tells(&format!("{card}.open")) != true {
         browser.clicks(&format!("{card}.querySelector('summary')"));
+        // What it is filled with moves the buttons under it.
+        browser.tells("new Promise(requestAnimationFrame)");
+        browser.settles();
     }
 }
 
@@ -933,6 +946,13 @@ fn what_a_session_does_and_prints_is_read_then_it_is_stopped() {
     stage.browser.agrees("Stop it");
     assert!(!child.wait().unwrap().success());
     stage.browser.until(&format!("!{}", card(child.id())));
+
+    // Neither kept a record, and the page leads to what has the next ones keep one.
+    stage.browser.reads("None of this project left a record.");
+    stage.browser.presses("the setting for it");
+    stage
+        .browser
+        .until("document.getElementById('s-observe.record')?.checkVisibility()");
 }
 
 /// Narrowed to an app, to an address and to what was refused, then forgotten.
@@ -1012,6 +1032,96 @@ fn the_connections_past_those_listed_are_in_the_total() {
         .browser
         .until("!sbx.text('.page').includes('Other addresses')");
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+/// A session that ended leaves the list of the ones that run, and is read from what it left.
+#[test]
+fn a_session_that_ended_is_found_again_and_read_whole() {
+    let (mut machine, mut child) = (None, None);
+    let Some(mut stage) = Stage::on(|desk| {
+        let machine = machine.insert(Machine::on(&desk.project()));
+        let (project, data) = (desk.project(), machine.data.path());
+        let was = |pid, ticks| Was {
+            project: &project,
+            app: Some("agent"),
+            pid,
+            ticks,
+        };
+        let gone = was(std::process::id(), 1);
+        gone.execs(data).push(1, "git status");
+        let unread = record_path(&fs_control_dir(data), gone.pid, gone.ticks);
+        std::fs::create_dir_all(unread).unwrap();
+        // The ones that run keep a record too.
+        let child = child.insert(asleep(data, project.clone(), ""));
+        let ticks = |pid| read_start_ticks(pid).unwrap();
+        let brief = was(child.id(), ticks(child.id())).execs(data);
+        brief.push(1, "npm test");
+        let execs = was(std::process::id(), ticks(std::process::id())).execs(data);
+        for command in ["cargo build", "cargo test"] {
+            execs.push(1, command);
+        }
+        data.into()
+    }) else {
+        return;
+    };
+    let (machine, mut child) = (machine.unwrap(), child.unwrap());
+    let asked = "performance.getEntriesByType('resource').filter((e) => e.name.endsWith('/journal')).length";
+    let me = card(std::process::id());
+
+    stage.browser.goes("#/sessions");
+    stage.browser.reads("The ones of this project");
+    assert_eq!(
+        stage
+            .browser
+            .tells("document.querySelectorAll('.ended').length"),
+        1
+    );
+    stage.browser.clicks("sbx.named('What it did')");
+    stage.browser.reads("git status");
+    stage.browser.reads("This is what it left on disk.");
+    stage.browser.reads("Files: cannot read the session record");
+    let title = stage.browser.tells("sbx.text('h1')");
+    assert_eq!(title, "sbx-agent");
+    let before = stage.browser.tells(asked);
+    stage
+        .browser
+        .tells("new Promise((then) => setTimeout(then, 1500))");
+    assert_eq!(stage.browser.tells(asked), before, "it is asked for once");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+
+    // One that ends goes from the list of those that run to the other one.
+    stage.browser.goes("#/sessions");
+    let running = card(child.id());
+    stage.browser.until(&running);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let ended = format!(
+        "document.querySelector('.ended a[href*=\"/{}/\"]')",
+        child.id()
+    );
+    stage.browser.until(&format!("!{running} && {ended}"));
+    stage.browser.clicks(&ended);
+    stage.browser.reads("npm test");
+
+    // One that ends while it is read has lines here already: the whole of it takes their place.
+    machine.execs.push(1, "cargo build");
+    within(
+        &mut stage.browser,
+        std::process::id(),
+        "Follow what it does",
+    );
+    stage.browser.reads("cargo build");
+    let registry = machine.data.path().join("sessions");
+    std::fs::remove_dir_all(registry).unwrap();
+    stage
+        .browser
+        .reads("What it did just before may be missing here.");
+    stage.browser.presses("Read all it did");
+    stage.browser.reads("cargo test");
+    let twice = "sbx.text('.journal').split('cargo build').length - 1";
+    assert_eq!(stage.browser.tells(twice), 1);
+    stage.browser.goes("#/sessions");
+    stage.browser.until(&format!("!{me}"));
 }
 
 /// Looked at first, then done, with what it says on the page all along, and stopped when asked.

@@ -1529,6 +1529,9 @@ let listening;
 let turnOfLive = 0;
 
 /** Ask the sessions what they run and hold, now and again after a while. */
+/** The project of each session seen running, which what it leaves behind is filed under. */
+const projects = new Map();
+
 async function listen() {
   clearTimeout(listening);
   const turn = ++turnOfLive;
@@ -1536,6 +1539,7 @@ async function listen() {
     const now = await call("live", {});
     if (turn !== turnOfLive) return;
     live = now;
+    for (const { pid, start, project: of } of live.sessions) projects.set(`${pid}/${start}`, of);
     lost = undefined;
   } catch (e) {
     if (turn !== turnOfLive || !token) return;
@@ -1603,6 +1607,7 @@ function drawLive() {
     card.el.remove();
     drawn.delete(key);
     moved = true;
+    if (ofSessions) readFinished();
   }
   for (const [key, of] of now) {
     let card = drawn.get(key);
@@ -1627,8 +1632,10 @@ function drawLive() {
   ].filter(Boolean));
 }
 
-const sessionOf = (pid) => live?.sessions.find((s) => s.pid === pid);
-const nameOf = (pid) => sessionOf(pid)?.name ?? `Session ${pid}`;
+/** The session that runs as `pid`. One that is named with its `start` is that one or none: the pid
+ * may have been given to another since. */
+const sessionOf = (pid, start) => live?.sessions.find((s) => s.pid === pid && (start === undefined || s.start === start));
+const nameOf = (pid, start) => sessionOf(pid, start)?.name ?? `Session ${pid}`;
 
 function drawRequests() {
   drawn.clear();
@@ -1807,8 +1814,37 @@ async function openShell(about) {
 
 function drawSessions() {
   drawn.clear();
-  return [h("div", { class: "titled" }, h("h1", {}, "Sessions"), h("a", { class: "button", href: "#/start" }, "Start a session")), h("p", { class: "lead" }, "The sandboxes running on this machine, of every project."), h("div", { class: "live", "data-of": "sessions" })];
+  return [h("div", { class: "titled" }, h("h1", {}, "Sessions"), h("a", { class: "button", href: "#/start" }, "Start a session")), h("p", { class: "lead" }, "The sandboxes running on this machine, of every project."), h("div", { class: "live", "data-of": "sessions" }), drawFinished()];
 }
+
+/** Have the list of the sessions that ended read again. */
+let readFinished = () => {};
+
+/** The sessions of the project that ended and left something to read. */
+function drawFinished() {
+  const box = h("section", { "aria-label": "Finished sessions" });
+  const row = ({ pid, start, name, age }) => h("div", { class: "ended" },
+    h("b", {}, name), h("span", { class: "about" }, `process ${pid}, ${ago(age)}`),
+    h("a", { href: `#/activity/${pid}/${enc(start)}` }, "What it did"));
+  const read = async () => {
+    let list;
+    try {
+      const { sessions } = await call("finished", { project });
+      list = sessions.length
+        ? [h("p", { class: "help" }, "The ones of this project, with when each last did something."), ...firstOf(sessions.map(row), "session")]
+        : [h("p", { class: "help" }, "None of this project left a record. One is kept of each session when ", h("a", { href: RECORDS }, "the setting for it"), " is on.")];
+    } catch (error) {
+      list = [unread(error.message)];
+    }
+    box.replaceChildren(h("h2", { class: "section-title" }, "Finished"), ...list.filter(Boolean));
+  };
+  readFinished = read;
+  read();
+  return box;
+}
+/** Where the setting that has sessions keep a record is. */
+const RECORDS = `${linkTo({ kind: "project" }, "alerts")}/observe.record`;
+
 function aboveSessions(now) {
   const { what, state } = live.starting ?? {};
   return [
@@ -1949,20 +1985,23 @@ const LINES_MAX = 2000;
 /** Words sbx wrote for a terminal, with what it puts between backticks as code. */
 const coded = (text) => text.split("`").map((part, i) => (i % 2 ? h("code", {}, part) : part));
 
-/** The top of the pages about one session, which name each other when there are two. */
-function sessionHead(here, lead) {
+/** The top of the pages about one session, which name each other when there are two. `lead` says
+ * what is read there while the session runs, and `past` once it has ended. */
+function sessionHead(here, lead, past) {
   const { pid, start } = route;
-  const title = h("h1", {}, nameOf(pid));
+  const title = h("h1", {}, nameOf(pid, start));
+  const about = h("span", {}, lead);
   const views = h("div", { class: "segments", role: "group", "aria-label": "What to read of it" },
     [["", "Activity"], ["/output", "Output"]].map(([view, label]) => h("a", { href: `#/activity/${pid}/${enc(start)}${view}`, "aria-current": here === label ? "page" : null }, label)));
-  const update = () => {
-    const session = sessionOf(pid);
-    if (session) title.textContent = visible(session.name);
+  const update = (was) => {
+    const session = sessionOf(pid, start);
+    if (session ?? was) title.textContent = visible((session ?? was).name);
+    if (was) about.textContent = past;
     // What a session prints is read here only when it has no terminal of its own.
     views.hidden = here === "Activity" && !session?.detached;
   };
   update();
-  return { update, el: [h("div", { class: "titled" }, title, views), h("p", { class: "lead" }, lead, " ", h("a", { href: "#/sessions" }, "All sessions"))] };
+  return { update, el: [h("div", { class: "titled" }, title, views), h("p", { class: "lead" }, about, " ", h("a", { href: "#/sessions" }, "All sessions"))] };
 }
 
 /** A column of lines, of which `fits` chooses the ones shown. The last one is kept in view until a
@@ -1988,6 +2027,8 @@ function lineBox(label, fits, empty) {
   };
   const box = {
     log,
+    /** What is said where there is no line. */
+    empty,
     el: h("div", { class: "lines" }, log, latest),
     find: h("input", { type: "search", placeholder: "Find in these lines", "aria-label": "Find in these lines", oninput: (e) => { words = e.target.value.trim().toLowerCase(); box.filter(); } }),
     /** Choose the lines shown again. */
@@ -2017,7 +2058,7 @@ function lineBox(label, fits, empty) {
     count() {
       const all = log.children.length;
       const visibleLines = [...log.children].filter((line) => !line.hidden).length;
-      log.dataset.empty = visibleLines ? "" : all ? "No line matches." : empty;
+      log.dataset.empty = visibleLines ? "" : all ? "No line matches." : box.empty;
       return h("p", { class: "hint" }, [
         all > 0 && (visibleLines === all ? count(all, "line") : `${visibleLines} of ${count(all, "line")}`),
         earlier > 0 && `${earlier === Infinity ? "earlier lines" : count(earlier, "earlier line")} not shown`,
@@ -2068,17 +2109,25 @@ function keepAsking(name, log, args, take, lost, soon = 0) {
 /** What a session does: its feeds in one column of time. */
 function drawActivity() {
   const { pid, start } = route;
-  const head = sessionHead("Activity", "What it does, as it happens.");
+  const head = sessionHead("Activity", "What it does, as it happens.", "What it did.");
   /** What was read of each feed, as the server is to be told it. */
   const after = {};
   const absent = {};
   const silent = {};
+  /** What the record of a session that ended has no whole answer for: why it cannot be read, or that
+   * it stops too soon. */
+  const spoilt = {};
+  const short = [];
   let only = "all";
   let refused = false;
   let ended = false;
+  /** Whether the session left a record, and whether that is what the lines are read from. */
+  let kept = false;
+  let whole = false;
+  let left = 0;
   let lost;
 
-  const box = lineBox(`What ${nameOf(pid)} does`,
+  const box = lineBox(`What ${nameOf(pid, start)} does`,
     (line) => (only === "all" || line.dataset.feed === only) && (!refused || ["refused", "asked"].includes(line.dataset.tone)),
     "Nothing yet. What it does shows here as it happens.");
   const { log } = box;
@@ -2107,6 +2156,20 @@ function drawActivity() {
     return line;
   };
 
+  const theEnd = (lines) => {
+    if (whole) {
+      return [
+        h("div", { class: "notice" }, h("p", {}, "This session has ended. This is what it left on disk."),
+          short.length > 0 && h("p", { class: "help" }, `The record is full before the end for: ${short.map((feed) => FEEDS[feed]).join(", ")}.`),
+          left > 0 && h("p", { class: "help" }, "All of it is read with ", h("code", {}, `sbx logs ${pid}`), ", from the folder of its project.")),
+        ...Object.entries(spoilt).map(([feed, reason]) => unread(`${FEEDS[feed]}: ${reason}`)),
+      ];
+    }
+    return h("div", { class: "notice" }, h("p", {}, "This session has ended.", lines > 0 && " What it did just before may be missing here."),
+      kept ? h("button", { class: "button", type: "button", onclick: () => drawPage() }, "Read all it did")
+        : h("p", { class: "help" }, "This project has no record of what it did. One is kept of each session when ", h("a", { href: RECORDS }, "the setting for it"), " is on."));
+  };
+
   box.tell = () => {
     const read = Object.keys(after).length;
     const lines = log.children.length;
@@ -2116,12 +2179,11 @@ function drawActivity() {
     say(state,
       mute.length > 0 && !ended && h("div", { class: "notice bad" }, h("p", {}, `It did not answer for: ${mute.join(", ")}. It may be stopped or stuck, and is asked again.`)),
       unread(lost),
-      ended && h("div", { class: "notice" }, h("p", {}, "This session has ended.", lines > 0 && " What it did just before may be missing here."),
-        h("p", { class: "help" }, "If it ran with ", h("code", {}, "[observe] record"), ", ", h("code", {}, `sbx logs ${pid}`), " still reads what it did, from the folder of its project.")));
+      ended && theEnd(lines));
     const reasons = Object.entries(absent);
-    others.replaceChildren(...(reasons.length && !ended ? [
+    others.replaceChildren(...(reasons.length && (!ended || whole) ? [
       h("details", { class: "more", open: others.querySelector("details")?.open ?? !read },
-        h("summary", {}, read ? `${count(reasons.length, "other thing")} this session does not record` : "This session records nothing of what it does"),
+        h("summary", {}, read || whole ? `${count(reasons.length, "other thing")} this session ${ended ? "did" : "does"} not record` : "This session records nothing of what it does"),
         h("dl", { class: "facts" }, reasons.map(([feed, reason]) => [h("dt", {}, FEEDS[feed]), h("dd", {}, coded(reason))]))),
     ] : []));
   };
@@ -2134,23 +2196,29 @@ function drawActivity() {
     which.replaceChildren(...["all", ...read].map((feed) => h("button", { type: "button", "aria-pressed": String(only === feed), onclick: () => { only = feed; drawWhich(); box.filter(); $(`[aria-pressed="true"]`, which).focus(); } }, FEEDS[feed] ?? "All")));
   };
 
-  keepAsking("journal", log, () => ({ pid, start, after }), (answer) => {
+  const of = () => projects.get(`${pid}/${start}`) ?? project;
+  keepAsking("journal", log, () => ({ pid, start, project: of(), after }), (answer) => {
+    ({ ended, left } = answer);
+    kept = Boolean(answer.session);
+    whole = kept && answer.feeds.length > 0;
+    if (whole) box.empty = "Nothing it did is in it.";
     for (const feed of answer.feeds) {
       delete absent[feed.name];
       delete silent[feed.name];
       if (feed.state === "read") after[feed.name] = feed.cursor;
       else if (feed.state === "absent") absent[feed.name] = feed.why;
       else if (feed.state === "silent") silent[feed.name] = feed.why;
+      else if (feed.state === "unreadable") spoilt[feed.name] = feed.why;
+      if (feed.cut) short.push(feed.name);
     }
     box.add(() => {
       const missed = answer.missed > 0 && gap(`${count(answer.missed, "event")} went by before this page could read ${answer.missed === 1 ? "it" : "them"}`, answer.missed);
       if (missed) place(Object.assign(missed, { at: answer.rows[0]?.at ?? log.lastElementChild?.at ?? 0 }));
       const lines = answer.rows.map((row) => place(lineOf(row)));
       return missed ? [missed, ...lines] : lines;
-    }, answer.left);
-    ({ ended } = answer);
+    }, left);
     lost = undefined;
-    head.update();
+    head.update(answer.session);
     drawWhich();
     box.tell();
     return ended;
@@ -2194,7 +2262,7 @@ function lineWriter(log) {
 function drawOutput() {
   const { pid, start } = route;
   const head = sessionHead("Output", "What it prints, as it comes.");
-  const box = lineBox(`What ${nameOf(pid)} prints`, () => true, "Nothing yet. What it prints shows here as it comes.");
+  const box = lineBox(`What ${nameOf(pid, start)} prints`, () => true, "Nothing yet. What it prints shows here as it comes.");
   const { log } = box;
   const tools = h("div", { class: "tools" }, box.find);
   const tally = h("div", { class: "tally" });
@@ -3617,7 +3685,7 @@ function drawPlaces({ bytes, subtrees, unreadable, shares_storage: shares }, { v
 function firstOf(cards, one, many) {
   const box = h("div", { class: "entries" }, cards.slice(0, FIRST));
   const others = cards.slice(FIRST);
-  return [box, others.length > 0 && h("div", { class: "row more-of" }, h("button", { class: "button", type: "button", onclick: (e) => { e.currentTarget.parentElement.remove(); box.append(...others); others[0].querySelector("summary").focus(); } }, `Show ${count(others.length, `other ${one}`, `other ${many ?? `${one}s`}`)}`))];
+  return [box, others.length > 0 && h("div", { class: "row more-of" }, h("button", { class: "button", type: "button", onclick: (e) => { e.currentTarget.parentElement.remove(); box.append(...others); others[0].querySelector("summary, a").focus(); } }, `Show ${count(others.length, `other ${one}`, `other ${many ?? `${one}s`}`)}`))];
 }
 
 function drawTrees(trees) {

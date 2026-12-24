@@ -21,11 +21,12 @@ use super::http::Response;
 use super::reports::Reports;
 use super::runs::{Kind, Runs};
 use super::terminal::Terminals;
-use super::{clean, counts, plugins, roll, start, storage};
+use super::{clean, counts, finished, plugins, roll, start, storage};
 use super::{journal, live, output, reconcile, rules};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, Shown, line_diff};
 use crate::config::manage::{self, ManageError};
+use crate::sandbox::egress_stats;
 use crate::trust::{self, ConfigRead, TrustState};
 use crate::{config, diag, sandbox};
 
@@ -263,6 +264,22 @@ fn grants_json(grants: &[config::Grant]) -> Json {
         .collect()
 }
 
+/// The key what sbx keeps of the sessions of a project is filed under, for the project a call names.
+pub(super) fn project_key(given: &str) -> Result<String, Response> {
+    let unnamed = |why: &str| Response::refusal(422, why);
+    let (_, canonical) = crate::sandbox::project_identity(&project_dir(given)?)
+        .map_err(|e| unnamed(&format!("the project directory cannot be resolved: {e}")))?;
+    egress_stats::project_key(&canonical)
+        .filter(|key| egress_stats::identity_is_recordable(key, None))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            unnamed(
+                "the path of this project is not one sbx can file a session under, so nothing is \
+                 kept of its sessions",
+            )
+        })
+}
+
 /// A project directory a call names: an absolute path to a directory that is there.
 pub(super) fn project_dir(given: &str) -> Result<PathBuf, Response> {
     let path = Path::new(given);
@@ -416,6 +433,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         }),
         "inside" => on_data(body, data_dir, live::inside),
         "journal" => on_data(body, data_dir, journal::since),
+        "finished" => on_data(body, data_dir, finished::finished),
         "output" => on_data(body, data_dir, output::past),
         "stop" => on_data(body, data_dir, live::stop),
         "give" => on_data(body, data_dir, live::give),

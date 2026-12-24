@@ -58,6 +58,12 @@ impl OnSession {
         Ok(self.among(&live_sessions(data_dir)?).cloned())
     }
 
+    /// The start time, which is also what the files a session leaves behind are named for.
+    pub(super) fn ticks(&self) -> Result<u64, Response> {
+        let unread = |_| Response::refusal(400, "a session is named by its pid and start time");
+        self.start.parse().map_err(unread)
+    }
+
     /// The one of `live` this names.
     fn among<'a>(&self, live: &'a [Session]) -> Option<&'a Session> {
         live.iter()

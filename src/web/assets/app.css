@@ -457,6 +457,10 @@ a.trust { text-decoration: none; }
 .size { color: var(--ink); text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .entry > summary .size { min-width: 5.5rem; }
 .section-title + .help, .help + .entries { margin-top: 0.4rem; }
+.ended { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.1rem 1rem; padding: 0.55rem 0.8rem; border-bottom: 1px solid var(--line); }
+.ended b { overflow-wrap: anywhere; }
+.ended .about { flex: 1; min-width: 9rem; color: var(--muted); font-size: 0.9rem; }
+.entries:has(> .ended) { gap: 0; border-top: 1px solid var(--line); }
 .entry > summary b { overflow-wrap: anywhere; }
 .entry > summary .about.bad, .hint.bad { color: var(--deny); }
 .facts.reach { grid-template-columns: 9.5rem 1fr; margin: 0.7rem 0 1.2rem; }
