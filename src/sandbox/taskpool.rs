@@ -30,7 +30,10 @@
 //! The install runs with the **host** network, like every other host-side provisioning step
 //! (`nix build` for a `nix:` package). A cage's `network` allowlist governs what the *agent* may
 //! reach; it is not a budget for sbx's own setup, and routing an install through it would demand
-//! that the author allowlist registries they never asked to talk to.
+//! that the author allowlist registries they never asked to talk to. The names are the host's to
+//! resolve too: the skeleton carries the session's own `/etc/resolv.conf` and `/etc/hosts`, which
+//! under a filtering posture name a resolver and addresses that answer in the session's network
+//! alone, so the install cage gets the host's files in their place.
 
 #![allow(
     clippy::expect_used,
@@ -588,6 +591,9 @@ fn ensure_pool_dir(pool: &Path) -> io::Result<()> {
     std::fs::set_permissions(pool, Permissions::from_mode(0o700))
 }
 
+/// The files a name is resolved through, which the install cage takes from this host.
+const HOST_RESOLUTION: [&str; 2] = ["/etc/resolv.conf", "/etc/hosts"];
+
 /// Assemble the install cage. Pure but for the spec's own validation, so what the install runs
 /// under is testable without a kernel.
 fn install_spec(
@@ -605,6 +611,17 @@ fn install_spec(
         .iter()
         .cloned()
         .map(|mount| match mount {
+            // Of this host, whose network the install runs on (see the module doc). `try`, so a
+            // host missing one does not fail the install.
+            _ if HOST_RESOLUTION
+                .iter()
+                .any(|file| mount.dest() == Path::new(file)) =>
+            {
+                Mount::RoBindTry {
+                    src: mount.dest().to_path_buf(),
+                    dest: mount.dest().to_path_buf(),
+                }
+            }
             Mount::Bind { src, dest } => Mount::RoBind { src, dest },
             other => other,
         })
@@ -1246,8 +1263,8 @@ mod tests {
                 dest: PathBuf::from("/nix"),
             },
             Mount::Bind {
-                src: PathBuf::from("/host/etc/hosts"),
-                dest: PathBuf::from("/etc/hosts"),
+                src: PathBuf::from("/host/etc/passwd"),
+                dest: PathBuf::from("/etc/passwd"),
             },
         ];
         let spec = install_spec(
@@ -1273,12 +1290,42 @@ mod tests {
         );
         assert!(
             spec.mounts().contains(&Mount::RoBind {
-                src: PathBuf::from("/host/etc/hosts"),
-                dest: PathBuf::from("/etc/hosts"),
+                src: PathBuf::from("/host/etc/passwd"),
+                dest: PathBuf::from("/etc/passwd"),
             }),
             "the inherited bind is kept, read-only: {:?}",
             spec.mounts()
         );
+    }
+
+    /// The install runs on the host's network and resolves names by the host's files. The session's,
+    /// which the skeleton carries, name a resolver and addresses of the session's own network.
+    #[test]
+    fn the_install_cage_resolves_names_as_this_host_does() {
+        let session = |dest: &str| Mount::RoBind {
+            src: PathBuf::from("/data/egress/session"),
+            dest: PathBuf::from(dest),
+        };
+        let spec = install_spec(
+            &[session("/etc/resolv.conf"), session("/etc/hosts")],
+            &[],
+            Path::new("/nix/store/abc-mise/bin/mise"),
+            Path::new("/data/projects/abc/task-mise"),
+            &["jq".to_string()],
+        )
+        .unwrap();
+        for file in ["/etc/resolv.conf", "/etc/hosts"] {
+            let mounted: Vec<&Mount> = spec
+                .mounts()
+                .iter()
+                .filter(|m| m.dest() == Path::new(file))
+                .collect();
+            let host = Mount::RoBindTry {
+                src: PathBuf::from(file),
+                dest: PathBuf::from(file),
+            };
+            assert_eq!(mounted, [&host]);
+        }
     }
 
     // The install cage is the task cage's skeleton plus exactly one writable non-tmpfs mount: the
