@@ -661,6 +661,7 @@ fn collect_roots_unions_base_then_packages_then_tools_then_fonts() {
         mise_bin: PathBuf::from("/nix/store/mise/bin/mise"),
         nix_bin: PathBuf::from("/nix/store/nix/bin/nix"),
         locale_archive: PathBuf::from("/nix/store/locales/lib/locale/locale-archive"),
+        locale_names: vec!["en_US".to_string()],
         zoneinfo_src: PathBuf::from("/nix/store/tzdata/share/zoneinfo"),
     };
     let pkg_roots = [PathBuf::from("/nix/store/jq")];

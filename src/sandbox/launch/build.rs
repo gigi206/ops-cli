@@ -3209,7 +3209,10 @@ pub(super) fn build(
     // back upstream, so it can neither redirect the
     // egress nor swap the CA; a trusted config overriding them only harms its own cage.
     let layers = vec![
-        (EnvLayer::Passthrough, passthrough_env()),
+        (
+            EnvLayer::Passthrough,
+            passthrough_env(&prep.userland.locale_names),
+        ),
         (EnvLayer::Cacert, binds::cacert_env()),
         (EnvLayer::Gui, gui.env),
         (EnvLayer::MiseTrust, mise_trust_env),
@@ -4015,27 +4018,32 @@ fn mise_env(prep: &Prepared) -> Result<Vec<(String, String)>, ExitCode> {
 
 /// Host variables worth carrying through the cleared environment for a usable
 /// session. Secrets are never passed this way. `LANG`/`LC_ALL` carry the host's locale so the
-/// cage renders text in the user's language; the base userland builds a matching locale archive
-/// (see `fhs::host_locales`), and both upsert over the structural `LANG=C.UTF-8` floor.
-fn passthrough_env() -> Vec<(String, String)> {
+/// cage renders text in the user's language; the base userland builds a matching locale archive,
+/// whose locales are `carried`, and both upsert over the structural `LANG=C.UTF-8` floor.
+fn passthrough_env(carried: &[String]) -> Vec<(String, String)> {
     keep_passthrough(
         ["TERM", "LANG", "LC_ALL"]
             .iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_string(), v))),
+        carried,
     )
 }
 
-/// Drop a `LANG`/`LC_ALL` whose value is the non-UTF-8 `C`/`POSIX` builtin, so a host that
-/// selects it (a developer forcing deterministic tooling on the host) cannot override the cage's
-/// structural `LANG=C.UTF-8` floor and byte-escape accented text — almost never the intent inside
-/// an agent cage, and a config `[env]` remains the explicit escape hatch. Every other value — a
-/// real locale, or `C.UTF-8` itself — is kept and upserts over the floor; `TERM` and any
-/// non-locale key pass unconditionally. Pure, so the rule is unit-tested without the environment.
-fn keep_passthrough(vars: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
+/// Drop a `LANG`/`LC_ALL` the cage's glibc cannot load ([`fhs::loads_locale`](super::super::fhs::loads_locale)):
+/// the non-UTF-8 `C`/`POSIX` builtin a developer forces on the host for deterministic tooling, and a
+/// locale the archive does not carry. Either would override the cage's structural `LANG=C.UTF-8`
+/// floor and byte-escape accented text — almost never the intent inside an agent cage, and a config
+/// `[env]` remains the explicit escape hatch. Every other value is kept and upserts over the floor;
+/// `TERM` and any non-locale key pass unconditionally. Pure, so the rule is unit-tested without the
+/// environment.
+fn keep_passthrough(
+    vars: impl IntoIterator<Item = (String, String)>,
+    carried: &[String],
+) -> Vec<(String, String)> {
     vars.into_iter()
         .filter(|(k, v)| {
             !matches!(k.as_str(), "LANG" | "LC_ALL")
-                || (!v.eq_ignore_ascii_case("C") && !v.eq_ignore_ascii_case("POSIX"))
+                || crate::sandbox::fhs::loads_locale(v, carried)
         })
         .collect()
 }

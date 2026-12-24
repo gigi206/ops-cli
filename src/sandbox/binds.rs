@@ -255,6 +255,8 @@ pub(crate) struct Userland {
     /// `LOCALE_ARCHIVE` so the cage's glibc can load a UTF-8 `LANG` without a host
     /// `/usr/lib/locale`; ships no binary, so it is off `PATH`.
     pub(crate) locale_archive: PathBuf,
+    /// The locales that archive carries, as [`super::fhs::loads_locale`] looks one up.
+    pub(crate) locale_names: Vec<String>,
     /// sbx's own IANA zone database (tzdata's `share/zoneinfo`), bound read-only at
     /// [`CAGE_ZONEINFO`] so a cage can resolve a zone name at all. A physical bind source (it
     /// backs a mount), like `ca_bundle_src` and unlike the locale archive, which is named by
@@ -1520,8 +1522,8 @@ fn cage_env(
         // it glibc falls back to the C locale and byte-escapes accented text and filenames.
         // `LANG` defaults to the always-available compiled `C.UTF-8` so a cage with no host
         // locale is still UTF-8-clean; the host's `LANG` passes through the overlay and
-        // upserts over this floor, loading fully from the archive when it is a locale the
-        // archive carries. Both are structural (lowest precedence): a trusted `[env]` may
+        // upserts over this floor when it names a locale the archive carries. Both are
+        // structural (lowest precedence): a trusted `[env]` may
         // override them, which only mis-sets the project's own cage locale (self-sabotage,
         // the same class as `FONTCONFIG_FILE`), so neither needs a denylist entry.
         (

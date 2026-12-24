@@ -61,62 +61,89 @@ const BASE_TOOLS: &[(&str, &str, &str)] = &[
     ("which", "bin/which", "which"),
 ];
 
-/// The locale always compiled into the cage's archive: a known-good UTF-8 anchor (English) so
-/// there is always at least one real named locale and English tooling messages render, on top of
-/// glibc's always-available compiled `C.UTF-8`.
-const ANCHOR_LOCALE: &str = "en_US.UTF-8";
+/// The locale always compiled into the cage's archive: a known-good anchor (English) so there is
+/// always at least one real named locale and English tooling messages render, on top of glibc's
+/// always-available compiled `C.UTF-8`.
+const ANCHOR_LOCALE: &str = "en_US";
 
-/// Normalize a host locale env value (e.g. from `LANG`) to the glibc UTF-8 locale name the cage's
-/// archive is built for (e.g. `fr_FR.utf8` → `fr_FR.UTF-8`), or `None` if it is not a UTF-8 locale
-/// sbx should build. Only an explicit UTF-8 codeset is accepted: a bare `fr_FR`, a non-UTF-8
-/// codeset (`fr_FR.ISO-8859-1`), or the built-in `C`/`POSIX`/`C.UTF-8` all yield `None` (the last
-/// needs no archive — glibc has it compiled in). A final safe-charset gate (letters, digits, and
-/// `_ . - @`) rejects anything that could not be a locale name, so a hostile `LANG` cannot inject
-/// into the Nix build expression the name is interpolated into.
-fn normalize_utf8_locale(raw: &str) -> Option<String> {
-    let (head, modifier) = match raw.trim().split_once('@') {
-        Some((h, m)) => (h, Some(m)),
-        None => (raw.trim(), None),
+/// Where glibc's own output keeps the definition each locale is compiled from, one file per
+/// language, territory and modifier (`fr_FR`, `sr_RS@latin`).
+const LOCALE_DEFINITIONS: &str = "share/i18n/locales";
+
+/// Whether a locale's codeset is UTF-8, in any of the spellings glibc reads as it.
+fn is_utf8(codeset: &str) -> bool {
+    codeset.eq_ignore_ascii_case("UTF-8") || codeset.eq_ignore_ascii_case("utf8")
+}
+
+/// The locale a host `LANG` or `LC_ALL` names, as the cage's archive names it: without its codeset
+/// (`fr_FR.utf8` → `fr_FR`, `sr_RS.UTF-8@latin` → `sr_RS@latin`). `None` for a codeset other than
+/// UTF-8, which a cage does not speak, and for the built-in `C` and `POSIX`, which no archive holds.
+///
+/// An archive entry built under the bare name answers to every spelling of its codeset, so a host
+/// that says `vi_VN`, the only name glibc's own list gives that locale, and one that says
+/// `vi_VN.UTF-8` are served by the same one. A bare name whose codeset the host reads as another
+/// (`fr_FR`) keeps its language and becomes UTF-8 with the rest of the cage.
+///
+/// A final charset gate (letters, digits, and `_ . - @`) rejects anything that could not be a locale
+/// name, so a hostile `LANG` cannot inject into the Nix build expression the name is interpolated
+/// into, nor name a path outside [`LOCALE_DEFINITIONS`].
+fn archive_name(raw: &str) -> Option<String> {
+    let (head, modifier) = match raw.split_once('@') {
+        Some((head, modifier)) => (head, Some(modifier)),
+        None => (raw, None),
     };
-    let (name, codeset) = head.split_once('.')?;
-    if !codeset.eq_ignore_ascii_case("UTF-8") && !codeset.eq_ignore_ascii_case("utf8") {
-        return None;
-    }
+    let name = match head.split_once('.') {
+        Some((name, codeset)) => is_utf8(codeset).then_some(name)?,
+        None => head,
+    };
     if name.is_empty() || name.eq_ignore_ascii_case("C") || name.eq_ignore_ascii_case("POSIX") {
         return None;
     }
-    let normalized = match modifier {
-        Some(m) => format!("{name}.UTF-8@{m}"),
-        None => format!("{name}.UTF-8"),
+    let named = match modifier {
+        Some(modifier) => format!("{name}@{modifier}"),
+        None => name.to_string(),
     };
-    normalized
+    named
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@'))
-        .then_some(normalized)
+        .then_some(named)
 }
 
-/// The UTF-8 locales to compile into the cage's archive, derived from the host's own locale
-/// (`LC_ALL` then `LANG` — the general selectors the cage inherits through the passthrough) so
-/// each machine's cage renders that machine's language, plus the [`ANCHOR_LOCALE`] English
-/// fallback. A host locale sbx cannot recognize is simply omitted (the cage falls back to the
-/// compiled-in `C.UTF-8`, still UTF-8-clean); `C.UTF-8` stays the structural `LANG` default
-/// regardless.
-fn host_locales() -> Vec<String> {
+/// Whether the cage's glibc can load the locale a `LANG` or `LC_ALL` names: one its `archive`
+/// carries, or the `C.UTF-8` compiled into it.
+///
+/// A name it cannot load is worse than none. glibc falls back to the C locale for it, not to
+/// `C.UTF-8`, so accented text and filenames come out byte-escaped.
+pub(crate) fn loads_locale(raw: &str, archive: &[String]) -> bool {
+    raw.strip_prefix("C.").is_some_and(is_utf8)
+        || archive_name(raw).is_some_and(|name| archive.contains(&name))
+}
+
+/// The locales to compile into the cage's archive, derived from the host's own locale (`LC_ALL` then
+/// `LANG` — the general selectors the cage inherits through the passthrough) so each machine's cage
+/// renders that machine's language, plus the [`ANCHOR_LOCALE`] English fallback. A host locale the
+/// base's `glibc` holds no definition for, or sbx cannot recognize, is omitted, and [`loads_locale`]
+/// keeps it out of the cage, whose structural `LANG=C.UTF-8` then stands.
+fn host_locales(glibc: &Path) -> Vec<String> {
     locale_set(
         ["LC_ALL", "LANG"]
             .iter()
             .filter_map(|k| std::env::var(k).ok()),
+        &glibc.join(LOCALE_DEFINITIONS),
     )
 }
 
-/// Pure core of [`host_locales`]: normalize the raw locale values, add the anchor, and dedup +
-/// sort for a stable build expression (so an unchanged host locale re-uses the built archive).
+/// Pure core of [`host_locales`]: name the raw locale values as the archive does, keep those
+/// `definitions` holds, add the anchor, and dedup + sort for a stable build expression (so an
+/// unchanged host locale re-uses the built archive).
 ///
-/// Separated from the environment read so the derivation is unit-testable.
-fn locale_set(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+/// A locale without a definition is left out here rather than offered to the build: glibc refuses
+/// the whole set for one name, and a build that fails is attempted again on every launch.
+fn locale_set(raw: impl IntoIterator<Item = String>, definitions: &Path) -> Vec<String> {
     let mut set: Vec<String> = raw
         .into_iter()
-        .filter_map(|v| normalize_utf8_locale(&v))
+        .filter_map(|v| archive_name(&v))
+        .filter(|name| definitions.join(name).is_file())
         .collect();
     set.push(ANCHOR_LOCALE.to_string());
     set.sort();
@@ -124,14 +151,14 @@ fn locale_set(raw: impl IntoIterator<Item = String>) -> Vec<String> {
     set
 }
 
-/// Provision a UTF-8 locale archive carrying exactly `locales` into sbx's store, gcrooted under
-/// `roots`. Built with `glibcLocales.override` (a curated set, ~3 MB) rather than the stock
+/// Provision the UTF-8 locale archive `expr` describes ([`locale_archive_expr`],
+/// [`anchor_archive_expr`]) into sbx's store, gcrooted under `roots`. Built with `glibcLocales.override` (a curated set, ~3 MB) rather than the stock
 /// `glibcLocales` (every locale, ~230 MB) — and *not* the stock `glibcLocalesUtf8`, whose archive
 /// lists locales but does not actually load them. Built against the base's own `nixpkgs`
 /// reference, so the archive and the base glibc stay version-locked (glibc ignores an archive
 /// built for another version). Every interpolated value is sbx-controlled or charset-validated
-/// (the resolved reference, the detected system, and the normalized locale names), so the
-/// expression carries nothing to escape.
+/// (the resolved reference, the detected system, and the names [`archive_name`] lets through), so
+/// the expression carries nothing to escape.
 ///
 /// The gcroot is the fixed name `locales` (not keyed by the locale set): `provision_expr` always
 /// runs `nix build`, which rebuilds and repoints the out-link when the set changes, so no stale
@@ -142,32 +169,52 @@ fn provision_locale_archive(
     nix: &Path,
     layout: &Layout,
     roots: &Path,
-    nixpkgs: &str,
-    system: &str,
-    locales: &[String],
+    expr: &str,
 ) -> io::Result<PathBuf> {
     crate::store::provision_expr(
         nix,
         layout,
         &roots.join("locales"),
-        &locale_archive_expr(nixpkgs, system, locales),
+        expr,
         "glibcLocales",
         "lib/locale/locale-archive",
     )
 }
 
-/// The expression [`provision_locale_archive`] builds. A function of its own so a test can hand it
-/// to nix rather than assert on its text: what the emitter owes nix is an *expression*, and a
-/// substring survives one nix refuses.
+/// The archive of `locales`, as an expression. A function of its own so a test can hand it to nix
+/// rather than assert on its text: what the emitter owes nix is an *expression*, and a substring
+/// survives one nix refuses.
+///
+/// The recipe refuses a name glibc's `SUPPORTED` does not list, and that file spells a locale one way
+/// alone: `fr_FR.UTF-8` with its codeset, `vi_VN` without. The names asked for are added to it first,
+/// so the bare one is accepted for every locale. They are added while the source is patched, which
+/// runs at the root of glibc's own tree: the path is then glibc's, and not the build directory's,
+/// which the recipe has moved from one nixpkgs release to the next.
 fn locale_archive_expr(nixpkgs: &str, system: &str, locales: &[String]) -> String {
-    let locale_list = locales
+    let names = locales
         .iter()
-        .map(|l| format!("\"{l}/UTF-8\""))
+        .map(|l| format!("{l}/UTF-8"))
+        .collect::<Vec<_>>();
+    let listed = names
+        .iter()
+        .map(|n| format!("\"{n}\""))
         .collect::<Vec<_>>()
         .join(" ");
+    let names = names.join(" ");
+    format!(
+        "((builtins.getFlake \"{nixpkgs}\").legacyPackages.{system}.glibcLocales.override \
+         {{ allLocales = false; locales = [ {listed} ]; }}).overrideAttrs (old: {{ postPatch = \
+         \"printf '%s \\\\\\\\\\n' {names} >> localedata/SUPPORTED\\n\" + (old.postPatch or \"\"); }})"
+    )
+}
+
+/// The archive of the [`ANCHOR_LOCALE`] alone, which a launch falls back to: nixpkgs' recipe as it
+/// stands, asked for the name glibc lists that locale under. Nothing here adds to the recipe, so what
+/// [`locale_archive_expr`] does to it cannot fail this one too, and a launch with it.
+fn anchor_archive_expr(nixpkgs: &str, system: &str) -> String {
     format!(
         "(builtins.getFlake \"{nixpkgs}\").legacyPackages.{system}.glibcLocales.override \
-         {{ allLocales = false; locales = [ {locale_list} ]; }}"
+         {{ allLocales = false; locales = [ \"{ANCHOR_LOCALE}.UTF-8/UTF-8\" ]; }}"
     )
 }
 
@@ -281,24 +328,25 @@ pub(crate) fn resolve_userland(
     // it in `LOCALE_ARCHIVE`. The locale set is derived from the host's own locale
     // ([`host_locales`]), so each machine's cage renders that machine's language. Best-effort: a
     // host locale glibc cannot build would fail the whole set, so on failure it retries with just
-    // the known-good anchor — the host locale then falls back to the compiled-in `C.UTF-8`
-    // (still UTF-8-clean) rather than bricking the launch.
+    // the known-good anchor. No name is then reported beside the archive, so the cage keeps its
+    // `C.UTF-8` (still UTF-8-clean) rather than bricking the launch.
     let system = super::current_system();
-    let locales = provision_locale_archive(nix, layout, &roots, nixpkgs, &system, &host_locales())
-        .or_else(|e| {
+    let archive_of = |expr: &str| provision_locale_archive(nix, layout, &roots, expr);
+    let wanted = host_locales(&crate::store::physical_path(layout, &glibc));
+    let (locales, locale_names) = match archive_of(&locale_archive_expr(nixpkgs, &system, &wanted))
+    {
+        Ok(archive) => (archive, wanted),
+        Err(e) => {
             crate::diag::warn(&format!(
-                "could not build the host locale archive ({e}); \
-                 falling back to {ANCHOR_LOCALE}"
+                "could not build the host locale archive ({e}); the cage speaks C.UTF-8 instead of \
+                 the host's language"
             ));
-            provision_locale_archive(
-                nix,
-                layout,
-                &roots,
-                nixpkgs,
-                &system,
-                &[ANCHOR_LOCALE.to_string()],
+            (
+                archive_of(&anchor_archive_expr(nixpkgs, &system))?,
+                Vec::new(),
             )
-        })?;
+        }
+    };
 
     // The IANA zone database, so the cage can answer what time it is at all. A hermetic cage
     // carries no `/usr/share/zoneinfo` and no `/etc/localtime`, and a tool that resolves the local
@@ -407,6 +455,7 @@ pub(crate) fn resolve_userland(
         // The UTF-8 locale archive, named in `LOCALE_ARCHIVE` so the cage's glibc loads a
         // UTF-8 `LANG`. An in-sandbox logical path (it resolves through the store at `/nix`).
         locale_archive: locales.join("lib/locale/locale-archive"),
+        locale_names,
         // The zone database directory, a host-side bind source (it backs the `/usr/share/zoneinfo`
         // mount), so physical — like the CA bundle above and unlike the locale archive, which is
         // named by store path rather than bound.
@@ -420,48 +469,62 @@ mod locale_tests {
     use super::*;
 
     #[test]
-    fn normalizes_utf8_locales_and_rejects_the_rest() {
-        // a UTF-8 locale normalizes to glibc's canonical spelling
-        assert_eq!(
-            normalize_utf8_locale("fr_FR.UTF-8").as_deref(),
-            Some("fr_FR.UTF-8")
-        );
-        assert_eq!(
-            normalize_utf8_locale("fr_FR.utf8").as_deref(),
-            Some("fr_FR.UTF-8")
-        );
-        assert_eq!(
-            normalize_utf8_locale("de_DE.UTF-8").as_deref(),
-            Some("de_DE.UTF-8")
-        );
-        assert_eq!(
-            normalize_utf8_locale("ja_JP.UTF-8").as_deref(),
-            Some("ja_JP.UTF-8")
-        );
-        // a @modifier is preserved after the normalized codeset
-        assert_eq!(
-            normalize_utf8_locale("sr_RS.UTF-8@latin").as_deref(),
-            Some("sr_RS.UTF-8@latin")
-        );
-        // the built-in C.UTF-8 needs no archive entry; C/POSIX and a bare or non-UTF-8 locale
-        // are not UTF-8 archive locales
-        assert_eq!(normalize_utf8_locale("C.UTF-8"), None);
-        assert_eq!(normalize_utf8_locale("C"), None);
-        assert_eq!(normalize_utf8_locale("POSIX"), None);
-        assert_eq!(normalize_utf8_locale("en_US"), None);
-        assert_eq!(normalize_utf8_locale("fr_FR.ISO-8859-1"), None);
+    fn a_locale_is_named_without_its_codeset() {
+        for (raw, named) in [
+            ("fr_FR.UTF-8", "fr_FR"),
+            ("fr_FR.utf8", "fr_FR"),
+            ("vi_VN", "vi_VN"),
+            ("vi_VN.UTF-8", "vi_VN"),
+            ("sr_RS.UTF-8@latin", "sr_RS@latin"),
+            ("sr_RS@latin", "sr_RS@latin"),
+        ] {
+            assert_eq!(archive_name(raw).as_deref(), Some(named), "{raw}");
+        }
+        // The built-ins need no archive entry, and a codeset other than UTF-8 is not the cage's.
+        for raw in [
+            "C.UTF-8",
+            "C",
+            "POSIX",
+            "",
+            "fr_FR.ISO-8859-1",
+            "fr_FR.UTF-8 ",
+        ] {
+            assert_eq!(archive_name(raw), None, "{raw:?}");
+        }
     }
 
     #[test]
-    fn a_hostile_locale_value_cannot_inject_into_the_build_expression() {
-        // a value carrying quote/space/shell metacharacters fails the safe-charset gate, so it
-        // never reaches the Nix `--expr` string
-        assert_eq!(
-            normalize_utf8_locale("fr_FR.UTF-8\" ]; evil = 1; x = [ \"y"),
-            None
-        );
-        assert_eq!(normalize_utf8_locale("a b.UTF-8"), None);
-        assert_eq!(normalize_utf8_locale("$(touch pwned).UTF-8"), None);
+    fn a_hostile_locale_value_reaches_neither_the_expression_nor_a_path() {
+        for raw in [
+            "fr_FR.UTF-8\" ]; evil = 1; x = [ \"y",
+            "fr_FR@\" ]; evil = 1; x = [ \"y",
+            "a b.UTF-8",
+            "$(touch pwned).UTF-8",
+            "../../../etc/passwd",
+            "fr_FR@../fr_FR",
+        ] {
+            assert_eq!(archive_name(raw), None, "{raw}");
+        }
+    }
+
+    /// A name glibc cannot load leaves the cage in the C locale, so only one the archive carries, or
+    /// the `C.UTF-8` compiled into glibc, is loadable.
+    #[test]
+    fn a_locale_is_loadable_when_the_archive_carries_it() {
+        let archive = ["en_US", "vi_VN"].map(String::from);
+        for raw in ["vi_VN", "vi_VN.UTF-8", "en_US.utf8", "C.UTF-8", "C.utf8"] {
+            assert!(loads_locale(raw, &archive), "{raw}");
+        }
+        for raw in [
+            "fr_FR.UTF-8",
+            "vi_VN.ISO-8859-1",
+            "vi_VN@x",
+            "C",
+            "POSIX",
+            "",
+        ] {
+            assert!(!loads_locale(raw, &archive), "{raw:?}");
+        }
     }
 
     /// The gate above keeps a hostile value out of the expression; this asks nix whether what the
@@ -472,32 +535,47 @@ mod locale_tests {
             skip_incapable!("skipping locale archive parse: no nix-instantiate on this host");
             return;
         };
-        // The set a launch really passes (built by `locale_set`, so the anchor is in it), and the
-        // empty list, which is its own syntax case: `locales = [ ]`.
-        for locales in [locale_set(["fr_FR.UTF-8".into()]), Vec::new()] {
+        // The set a launch passes, a modifier in it, and the empty list, which is its own syntax
+        // case: `locales = [ ]`.
+        let set = ["en_US", "sr_RS@latin", "vi_VN"].map(String::from);
+        for locales in [set.to_vec(), Vec::new()] {
             let expr = locale_archive_expr("github:NixOS/nixpkgs/abc", "x86_64-linux", &locales);
             crate::testutil::assert_nix_parses(&instantiate, "fhs::locale_archive_expr", &expr);
         }
+        let expr = anchor_archive_expr("github:NixOS/nixpkgs/abc", "x86_64-linux");
+        crate::testutil::assert_nix_parses(&instantiate, "fhs::anchor_archive_expr", &expr);
+    }
+
+    /// The archive a launch falls back to is nixpkgs' own recipe, so that a change of ours to it
+    /// that some release refuses costs the host's language and not the launch.
+    #[test]
+    fn the_archive_fallen_back_to_changes_nothing_of_the_recipe() {
+        let fallback = anchor_archive_expr("github:NixOS/nixpkgs/abc", "x86_64-linux");
+        assert!(!fallback.contains("overrideAttrs"), "{fallback}");
+        assert!(
+            fallback.contains("locales = [ \"en_US.UTF-8/UTF-8\" ]"),
+            "{fallback}"
+        );
     }
 
     #[test]
     fn the_locale_set_adds_the_anchor_dedups_and_sorts() {
+        let definitions = crate::testutil::TmpDir::new();
+        for name in ["de_DE", "en_US", "fr_FR", "sr_RS@latin"] {
+            std::fs::write(definitions.join(name), "").unwrap();
+        }
+        let set = |raw: &[&str]| locale_set(raw.iter().map(|v| v.to_string()), definitions.path());
         // the host's own locale is kept, C is dropped, the anchor is always present, sorted+deduped
         assert_eq!(
-            locale_set(["fr_FR.UTF-8".into(), "C".into(), "de_DE.utf8".into()]),
-            vec![
-                "de_DE.UTF-8".to_string(),
-                "en_US.UTF-8".to_string(),
-                "fr_FR.UTF-8".to_string(),
-            ]
+            set(&["fr_FR.UTF-8", "C", "de_DE.utf8"]),
+            ["de_DE", "en_US", "fr_FR"]
         );
-        // no host locale → just the anchor
-        assert_eq!(locale_set([]), vec!["en_US.UTF-8".to_string()]);
-        // a host locale equal to the anchor does not duplicate it
-        assert_eq!(
-            locale_set(["en_US.UTF-8".into()]),
-            vec!["en_US.UTF-8".to_string()]
-        );
+        assert_eq!(set(&["sr_RS.UTF-8@latin"]), ["en_US", "sr_RS@latin"]);
+        // no host locale → just the anchor, and a host locale equal to it does not duplicate it
+        assert_eq!(set(&[]), ["en_US"]);
+        assert_eq!(set(&["en_US.UTF-8"]), ["en_US"]);
+        // one glibc holds no definition for would fail the build of the others
+        assert_eq!(set(&["xx_YY.UTF-8", "fr_FR.UTF-8"]), ["en_US", "fr_FR"]);
     }
 }
 

@@ -1112,26 +1112,26 @@ fn the_directories_above_the_project_are_laid_under_it() {
     assert_eq!(laid(covered.clone(), &holds), covered);
 }
 
+/// A host locale the cage's glibc cannot load would take the place of the structural `C.UTF-8` and
+/// leave the cage in the C locale.
 #[test]
-fn keep_passthrough_drops_bare_c_locale_but_keeps_real_ones() {
-    let out = keep_passthrough([
-        ("TERM".to_string(), "xterm".to_string()),
-        ("LANG".to_string(), "C".to_string()),
-        ("LC_ALL".to_string(), "fr_FR.UTF-8".to_string()),
-    ]);
-    // TERM always passes; a bare `C` LANG is dropped so it cannot break the UTF-8 floor;
-    // a real locale is kept
-    assert!(out.iter().any(|(k, v)| k == "TERM" && v == "xterm"));
-    assert!(!out.iter().any(|(k, _)| k == "LANG"));
-    assert!(out.iter().any(|(k, v)| k == "LC_ALL" && v == "fr_FR.UTF-8"));
-
-    // `POSIX` is dropped too (case-insensitive), while `C.UTF-8` — a real UTF-8 locale — passes
-    let out = keep_passthrough([
-        ("LC_ALL".to_string(), "posix".to_string()),
-        ("LANG".to_string(), "C.UTF-8".to_string()),
-    ]);
-    assert!(!out.iter().any(|(k, _)| k == "LC_ALL"));
-    assert!(out.iter().any(|(k, v)| k == "LANG" && v == "C.UTF-8"));
+fn keep_passthrough_carries_a_locale_the_cage_can_load_and_no_other() {
+    let kept = |vars: &[(&str, &str)]| -> Vec<String> {
+        let vars = vars.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        keep_passthrough(vars, &["en_US".to_string(), "fr_FR".to_string()])
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect()
+    };
+    assert_eq!(
+        kept(&[("TERM", "xterm"), ("LANG", "C"), ("LC_ALL", "fr_FR.UTF-8")]),
+        ["TERM=xterm", "LC_ALL=fr_FR.UTF-8"]
+    );
+    assert_eq!(
+        kept(&[("LC_ALL", "posix"), ("LANG", "C.UTF-8")]),
+        ["LANG=C.UTF-8"]
+    );
+    assert!(kept(&[("LC_ALL", ""), ("LANG", "vi_VN.UTF-8")]).is_empty());
 }
 
 /// A userland whose programs are named and never run, but for the two a test supplies: the shell
@@ -1153,6 +1153,7 @@ fn stand_in_userland(shell_bin: PathBuf, mise_bin: PathBuf) -> Userland {
         mise_bin,
         nix_bin: PathBuf::from("/nix/store/nix/bin/nix"),
         locale_archive: PathBuf::from("/nix/store/locales/lib/locale/locale-archive"),
+        locale_names: vec!["en_US".to_string()],
         zoneinfo_src: PathBuf::from("/nix/store/tzdata/share/zoneinfo"),
     }
 }
@@ -1293,6 +1294,7 @@ fn the_programs_every_wrap_preamble_execs_are_pinned_read_only_from_the_shared_s
         mise_bin: PathBuf::from("/nix/store/hash-mise/bin/mise"),
         nix_bin: PathBuf::from("/nix/store/hash-nix/bin/nix"),
         locale_archive: PathBuf::from("/nix/store/hash-locales/lib/locale/locale-archive"),
+        locale_names: vec!["en_US".to_string()],
         zoneinfo_src: PathBuf::from("/nix/store/hash-tzdata/share/zoneinfo"),
     };
     let layout = crate::store::Layout::under(Path::new("/data/sbx"));

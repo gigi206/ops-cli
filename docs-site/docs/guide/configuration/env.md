@@ -252,3 +252,9 @@ The cage does **not** inherit your host environment. Only a small structural set
 of [confidentiality by absence](../concepts/security-model). So a variable a tool
 needs must be declared in `env` (or injected as a [secret](secret) if it is a
 credential, a credential should **not** go in `env`, which is visible in the cage).
+
+A cage speaks UTF-8. `sbx` builds it a locale archive holding the host's language, so `LANG` and
+`LC_ALL` reach it when they name a locale that archive carries, whatever way the name is spelled
+(`fr_FR.UTF-8`, `fr_FR.utf8`, `vi_VN`). One they cannot be served with stays out, and the cage
+keeps `LANG=C.UTF-8`: `C` and `POSIX`, another codeset (`fr_FR.ISO-8859-1`), a language glibc has
+no definition for. Set the variable in `env` to have it anyway.

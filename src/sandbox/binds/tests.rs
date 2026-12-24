@@ -49,6 +49,7 @@ fn userland() -> Userland {
         mise_bin: PathBuf::from("/store/mise/bin/mise"),
         nix_bin: PathBuf::from("/store/nix/bin/nix"),
         locale_archive: PathBuf::from("/nix/store/locales/lib/locale/locale-archive"),
+        locale_names: vec!["en_US".to_string()],
         zoneinfo_src: PathBuf::from("/nix/store/tzdata/share/zoneinfo"),
     }
 }
