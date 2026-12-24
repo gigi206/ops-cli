@@ -865,10 +865,10 @@ fn resolve_brokers<'a>(plugin: &CagePlan<'a>) -> Vec<&'a super::broker::Reachabl
 }
 
 /// Emit a warning the first time this process is asked to: what is wrong with a plugin's grant or
-/// its programs is asked again for each secret, and again for a refresh in the middle of a session.
-/// The state is the message itself, so two
-/// callers that would say the same thing say it once and two that differ both speak.
-fn warn_once(message: &str) {
+/// its programs is asked again for each secret, and again for a refresh in the middle of a session,
+/// and an engine is resolved many times over. The state is the message itself, so two callers that
+/// would say the same thing say it once and two that differ both speak.
+pub(crate) fn warn_once(message: &str) {
     use std::collections::BTreeSet;
     use std::sync::{Mutex, OnceLock};
     static SAID: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();

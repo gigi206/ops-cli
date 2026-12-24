@@ -1499,11 +1499,12 @@ pub(crate) fn first_channel_pin(
 /// A project never launched has none, and building a cage there creates the project's runtime tree
 /// and fills its store with the base userland, which is a launch's work, not a question's. So
 /// `sbx upgrade --dry-run` asks this beside [`first_channel_pin`] and says the reason instead of
-/// building one. A project whose identity cannot be read counts as one with no store. Pure file
-/// reads.
+/// building one. A project whose identity cannot be read, or whose tree cannot be looked into, counts
+/// as one with no store. Pure file reads.
 pub(crate) fn would_seed_project_store(layout: &Layout, cwd: &Path) -> bool {
     binds::project_runtime_id(cwd)
-        .map_or(true, |id| !super::projectstore::store_exists(layout, &id))
+        .and_then(|id| super::projectstore::store_exists(layout, &id))
+        .map_or(true, |there| !there)
 }
 
 /// Seed (or top up) the project's own writable store with the closure of everything

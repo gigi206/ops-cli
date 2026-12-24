@@ -478,14 +478,21 @@ fn sweep_current(prune: bool, optimise: bool, pal: &crate::style::Palette) -> Re
         .ok()
         .zip(Layout::from_env())
         .and_then(|(cwd, layout)| Some((layout, binds::project_identity(&cwd).ok()?)));
-    if let Some((layout, (id, project))) = &early
-        && !crate::sandbox::projectstore::store_exists(layout, id)
-    {
-        outln!(
-            "{}: {dim}no per-project store yet, nothing to reclaim.{r}",
-            sweep_heading(project, pal)
-        );
-        return Ok(());
+    if let Some((layout, (id, project))) = &early {
+        match crate::sandbox::projectstore::store_exists(layout, id) {
+            Ok(true) => {}
+            Ok(false) => {
+                outln!(
+                    "{}: {dim}no per-project store yet, nothing to reclaim.{r}",
+                    sweep_heading(project, pal)
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                crate::diag::error(&format!("sbx gc: {e}"));
+                return Err(ExitCode::FAILURE);
+            }
+        }
     }
 
     let prep = prepare_to_reclaim()?;
@@ -734,7 +741,7 @@ pub(crate) fn superseded_reclaimable_hint(
     let Ok(id) = binds::project_runtime_id(cwd) else {
         return;
     };
-    if !crate::sandbox::projectstore::store_exists(layout, &id) {
+    if !crate::sandbox::projectstore::store_exists(layout, &id).unwrap_or(false) {
         return;
     }
     let Some(rev) = effective_lock_target(cwd, layout, cfg, app)

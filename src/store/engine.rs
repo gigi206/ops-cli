@@ -230,11 +230,15 @@ fn resolve_engine_bin(name: &str, layout: Option<&Layout>) -> Result<PathBuf, En
     let owned_dir = layout.map(Layout::engine_dir);
     // When sbx ships its own static nix, lay it into the owned engine directory (once;
     // idempotent thereafter) so the owned tier below resolves it. Best-effort: a failure
-    // leaves that tier empty and resolution falls through to `PATH`, exactly as it would
-    // without the feature. The explicit `SBX_NIX_BIN` override still wins over it.
+    // leaves that tier as it was and resolution falls through to `PATH`, exactly as it would
+    // without the feature, once the cause is said (`unplaced`). The explicit `SBX_NIX_BIN`
+    // override still wins over it.
     #[cfg(feature = "bundled-nix")]
-    if let Some(dir) = owned_dir.as_deref() {
-        let _ = ensure_owned_engine(dir, bundled::NIX_BIN, bundled::NIX_SHA256);
+    if let Some(dir) = owned_dir.as_deref()
+        && let Err(e) = ensure_owned_engine(dir, bundled::NIX_BIN, bundled::NIX_SHA256)
+        && override_nix.is_none()
+    {
+        crate::sandbox::resolver::warn_once(&unplaced("nix", dir, &e));
     }
     pick_engine_bin(
         name,
@@ -242,6 +246,17 @@ fn resolve_engine_bin(name: &str, layout: Option<&Layout>) -> Result<PathBuf, En
         owned_dir.as_deref(),
         &|p| engine_probe(p),
         &|n| crate::pathfind::find_all_on_path(n),
+    )
+}
+
+/// The warning for the `engine` this binary carries when it cannot be laid into `dir`. Resolution goes
+/// on to what else there is, and what it then uses, or reports as not installed, says nothing of the
+/// full disk or the closed directory that made it look there.
+#[cfg(any(feature = "bundled-nix", feature = "bundled-bwrap", test))]
+fn unplaced(engine: &str, dir: &Path, e: &io::Error) -> String {
+    format!(
+        "cannot write the {engine} sbx carries into `{}`: {e}; looking for another one",
+        crate::diag::visible_path(dir)
     )
 }
 
@@ -257,7 +272,7 @@ fn resolve_engine_bin(name: &str, layout: Option<&Layout>) -> Result<PathBuf, En
 ///
 /// `sha256` is the embedded engine's precomputed hash, compared as a string against the
 /// marker; nothing is re-hashed here. Best-effort by contract: every error is returned for
-/// the caller to ignore.
+/// the caller to go on from (`unplaced`).
 #[cfg(any(feature = "bundled-nix", test))]
 fn ensure_owned_engine(dir: &Path, bytes: &[u8], sha256: &str) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
@@ -693,8 +708,8 @@ pub(crate) struct BwrapChoice {
 /// base, or a base that resolved and was then refused — in which case the owned tier is skipped.
 ///
 /// Under the `bundled-bwrap` feature this materializes the embedded engine into the owned
-/// directory (once; idempotent) before resolving; best-effort, so a failure simply leaves
-/// that tier empty and resolution falls through.
+/// directory (once; idempotent) before resolving; best-effort, so a failure leaves that tier as it
+/// was and resolution falls through, once the cause is said (`unplaced`).
 pub(crate) fn resolve_bwrap(layout: Option<&Layout>) -> Option<BwrapChoice> {
     try_resolve_bwrap(layout).ok()
 }
@@ -704,8 +719,12 @@ pub(crate) fn try_resolve_bwrap(layout: Option<&Layout>) -> Result<BwrapChoice, 
     let override_bin = absolute_override(BWRAP_OVERRIDE_ENV);
     let owned_dir = layout.map(Layout::engine_dir);
     #[cfg(feature = "bundled-bwrap")]
-    if let Some(dir) = owned_dir.as_deref() {
-        let _ = ensure_owned_bwrap(dir, bundled_bwrap::BWRAP_BIN, bundled_bwrap::BWRAP_SHA256);
+    if let Some(dir) = owned_dir.as_deref()
+        && let Err(e) =
+            ensure_owned_bwrap(dir, bundled_bwrap::BWRAP_BIN, bundled_bwrap::BWRAP_SHA256)
+        && override_bin.is_none()
+    {
+        crate::sandbox::resolver::warn_once(&unplaced("bwrap", dir, &e));
     }
     let apparmor_restricted = apparmor_userns_restricted();
     let shims = std::cell::RefCell::new(Vec::new());
@@ -773,7 +792,7 @@ pub(crate) fn apparmor_userns_restricted() -> bool {
 /// The marker is named distinctly from the nix engine's `.sha256` because both engines share
 /// `<data>/engine/`; the two never clobber each other's markers. `sha256` is the embedded
 /// engine's precomputed hash, compared as a string; nothing is re-hashed here. Best-effort by
-/// contract: every error is returned for the caller to ignore.
+/// contract: every error is returned for the caller to go on from (`unplaced`).
 #[cfg(any(feature = "bundled-bwrap", test))]
 fn ensure_owned_bwrap(dir: &Path, bytes: &[u8], sha256: &str) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
@@ -1463,7 +1482,15 @@ mod tests {
         let dir = base.join("engine");
         // A non-empty directory at the sibling's name: no rename replaces it.
         std::fs::create_dir_all(dir.join("nix-store/held")).unwrap();
-        assert!(ensure_owned_engine(&dir, b"v1-bytes", "hash-v1").is_err());
+        let failed = ensure_owned_engine(&dir, b"v1-bytes", "hash-v1")
+            .expect_err("a directory is in the way of the sibling");
+        // What resolution says of it before it looks for another engine: which one, where, and why.
+        let said = unplaced("nix", &dir, &failed);
+        assert!(
+            said.contains(&format!("the nix sbx carries into `{}`", dir.display()))
+                && said.contains(&failed.to_string()),
+            "{said}"
+        );
         assert!(no_temp_left(&dir), "the temp link was left behind");
     }
 

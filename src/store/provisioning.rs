@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Build a daemonless nix invocation against the user-owned store: the daemon is
 /// disabled (`NIX_REMOTE` empty), so nix runs as the invoking user with no
@@ -349,8 +350,25 @@ const CHANNEL_SOURCE_ROOT: &str = "channel-source";
 /// **Cheap when warm, and best-effort.** A link that still resolves short-circuits before any nix
 /// runs, so `nix flake metadata` is paid once per revision rather than once per launch. Every
 /// failure path leaves the source unrooted — precisely the previous behaviour — and never fails a
-/// launch: this reclaims churn, it is not a correctness control.
+/// launch: this reclaims churn, it is not a correctness control. Nor does it hold one for long
+/// ([`CHANNEL_SOURCE_DEADLINE`]).
 pub(crate) fn root_channel_source(nix: &Path, layout: &Layout, roots: &Path, flake_ref: &str) {
+    root_channel_source_within(CHANNEL_SOURCE_DEADLINE, nix, layout, roots, flake_ref);
+}
+
+/// How long [`root_channel_source`] waits for nix to say where the source is. The base was built
+/// from it, so nix has it and answers at once. Where it has lost it, it downloads it again, and a
+/// launch does not wait on a server for a step it can do without.
+const CHANNEL_SOURCE_DEADLINE: Duration = Duration::from_secs(60);
+
+/// [`root_channel_source`] with its deadline passed in, so a test need not wait for the real one.
+fn root_channel_source_within(
+    deadline: Duration,
+    nix: &Path,
+    layout: &Layout,
+    roots: &Path,
+    flake_ref: &str,
+) {
     let link = roots.join(CHANNEL_SOURCE_ROOT);
     // The link points at the *logical* `/nix/store/...` path, which does not exist on the host, so
     // its target is probed through `physical_path` — never followed — exactly as the marked-output
@@ -361,7 +379,7 @@ pub(crate) fn root_channel_source(nix: &Path, layout: &Layout, roots: &Path, fla
         return;
     }
 
-    let Some(source) = channel_source_path(nix, layout, flake_ref) else {
+    let Some(source) = channel_source_path(deadline, nix, layout, flake_ref) else {
         return;
     };
     let Some(nix_store) = resolve_nix_store(Some(layout)) else {
@@ -387,14 +405,27 @@ pub(crate) fn root_channel_source(nix: &Path, layout: &Layout, roots: &Path, fla
 }
 
 /// The store path of `flake_ref`'s source tree, read from `nix flake metadata`. `None` when nix
-/// fails or reports no usable path — the caller then simply leaves the source unrooted.
-fn channel_source_path(nix: &Path, layout: &Layout, flake_ref: &str) -> Option<PathBuf> {
-    let out = nix_command(nix, layout)
-        .env("NO_COLOR", "1")
+/// fails or reports no usable path — the caller then simply leaves the source unrooted. So it does
+/// when nix has not answered by `deadline`, which is said: the launch stood still for that long.
+fn channel_source_path(
+    deadline: Duration,
+    nix: &Path,
+    layout: &Layout,
+    flake_ref: &str,
+) -> Option<PathBuf> {
+    let mut cmd = nix_command(nix, layout);
+    cmd.env("NO_COLOR", "1")
         .args(["--extra-experimental-features", "nix-command flakes"])
-        .args(["flake", "metadata", flake_ref])
-        .stderr(Stdio::null())
-        .output()
+        .args(["flake", "metadata", flake_ref]);
+    let subject = format!("`nix flake metadata {flake_ref}`");
+    let out = crate::sandbox::resolver::output_within(&mut cmd, deadline, &subject)
+        .inspect_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                crate::diag::warn(&format!(
+                    "{e}; the launch goes on, and `sbx gc` may collect the channel's source"
+                ));
+            }
+        })
         .ok()?;
     out.status
         .success()
@@ -1354,6 +1385,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(chosen, Path::new("/nix/store/aaaa-pkg"));
+    }
+
+    /// A nix that does not answer holds a launch no longer than the deadline, and leaves the source
+    /// unrooted.
+    #[test]
+    fn a_nix_that_does_not_answer_does_not_hold_the_channel_source_root() {
+        let tmp = TmpDir::new();
+        let layout = Layout::under(&tmp.path().join("data"));
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let nix = tmp.join("nix");
+        let asked = tmp.join("asked");
+        crate::testutil::write_script(
+            &nix,
+            &format!("echo asked > '{}'; exec sleep 600", asked.display()),
+        );
+        let roots = layout.data_dir().join("gcroots");
+        let at = roots.clone();
+        // A stand-in just written can meet `ETXTBSY` while a forking thread holds it open, which this
+        // function swallows with every other failure, so the call is repeated until nix was asked.
+        crate::testutil::returns_within(
+            Duration::from_secs(60),
+            "a launch rooting its channel's source",
+            move || {
+                while !asked.exists() {
+                    let short = Duration::from_millis(500);
+                    root_channel_source_within(short, &nix, &layout, &at, "github:NixOS/nixpkgs/x");
+                }
+            },
+        );
+        assert!(!roots.exists(), "a source nobody named was rooted");
     }
 
     /// The directory the channel source is rooted in is created owner-only, as every other gcroot

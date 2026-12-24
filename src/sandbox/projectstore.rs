@@ -166,8 +166,20 @@ pub(crate) fn store_dir_for(layout: &Layout, project_id: &str) -> PathBuf {
 /// none, so there is nothing to garbage-collect — and seeding one just to sweep it would be a heavy
 /// (possibly networked) side effect, which is what lets `sbx gc` skip a never-launched directory
 /// rather than materialise a store for it.
-pub(crate) fn store_exists(layout: &Layout, project_id: &str) -> bool {
-    store_dir_for(layout, project_id).exists()
+///
+/// An error is not an absence: a tree that cannot be looked into may hold a store, and a sweep that
+/// took it for one never launched would report nothing to reclaim.
+pub(crate) fn store_exists(layout: &Layout, project_id: &str) -> io::Result<bool> {
+    let store = store_dir_for(layout, project_id);
+    store.try_exists().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "cannot look for `{}`: {e}",
+                crate::diag::visible_path(&store)
+            ),
+        )
+    })
 }
 
 /// An advisory lock serialising sbx's reads of the **shared** store against the shared-store
@@ -550,7 +562,7 @@ pub(crate) fn lock_existing_project_store(
     let Some(lock) = lock_project_store(layout, project_id, waiting)? else {
         return Ok(None);
     };
-    Ok(store_exists(layout, project_id).then_some(lock))
+    Ok(store_exists(layout, project_id)?.then_some(lock))
 }
 
 /// Record the project's canonical path in a durable marker beside its store, so a later `sbx gc`
@@ -2296,6 +2308,33 @@ mod tests {
         assert!(
             !layout.data_dir().join(STORE_LOCK).exists(),
             "a lock in no project's tree took a store lock"
+        );
+    }
+
+    /// A project's tree that cannot be looked into is an error, not a project without a store: a
+    /// sweep would report nothing to reclaim there.
+    #[test]
+    fn a_tree_that_cannot_be_looked_into_is_not_one_without_a_store() {
+        // SAFETY: `geteuid` takes no argument, has no precondition and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("skipping the closed project tree: root looks into any directory");
+            return;
+        }
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        assert!(!store_exists(&layout, "p").expect("a project never launched has none"));
+        std::fs::create_dir_all(store_dir_for(&layout, "p")).unwrap();
+        assert!(store_exists(&layout, "p").unwrap());
+        let tree = project_dir(&layout, "p");
+        std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let looked = store_exists(&layout, "p");
+        std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = looked.expect_err("a closed tree is not an absent store");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            err.to_string()
+                .contains(&store_dir_for(&layout, "p").display().to_string()),
+            "{err}"
         );
     }
 
