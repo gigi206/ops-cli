@@ -108,6 +108,10 @@ forward = ["9200:9119"]
 - **At most 512 connections at once per listener.** A connection past that is closed on
   accept rather than bridged. A forward bound on both `127.0.0.1` and `[::1]` has a
   listener on each, so each admits 512.
+- **A client that has finished sending is waited on for five minutes.** A connection whose client
+  closed its sending side (`nc -N`, a relay) stays open for the answer, and is closed once
+  nothing has come back for that long. A client that left without a word looks the same, so its
+  connection counts among the 512 until the service closes it or the five minutes end.
 - **Orthogonal to egress.** Inbound is a new, declared *inbound* hole; the empty netns and the
   egress allowlist are unchanged. An OAuth flow needs **both**: `forward` for the callback,
   and the provider's host in `[network].allow` so the CLI can reach the authorize endpoint

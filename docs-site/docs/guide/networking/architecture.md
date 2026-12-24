@@ -163,8 +163,11 @@ Tools want a `127.0.0.1:PORT` proxy, but the only egress is a Unix socket. A sma
 in-cage `socat` bridges the two:
 
 ```
-socat TCP-LISTEN:18043,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/…/proxy.sock
+socat -t 300 TCP-LISTEN:18043,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/…/proxy.sock
 ```
+
+`-t 300` keeps a connection whose client has finished sending open for five silent minutes,
+where socat closes it after half a second by default and the client loses a slower answer.
 
 It is provisioned by **nix** into the base userland (so its glibc matches the cage's
 by construction) and launched by absolute store path. The launched command runs as

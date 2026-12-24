@@ -645,9 +645,10 @@ pub(crate) fn wrap_command(
     let mut preamble = String::new();
     for f in forwards {
         preamble.push_str(&format!(
-            "{socat} UNIX-LISTEN:{uds},fork TCP-CONNECT:127.0.0.1:{port},nodelay \
+            "{socat} {half_closed} UNIX-LISTEN:{uds},fork TCP-CONNECT:127.0.0.1:{port},nodelay \
              </dev/null >/dev/null 2>&1 & ",
             socat = socat.to_string_lossy(),
+            half_closed = super::egress::HALF_CLOSED,
             uds = f.cage_uds.display(),
             port = f.cage_port,
         ));
@@ -1068,6 +1069,69 @@ mod tests {
         assert_eq!(out[3], OsString::from("sbx-forward"));
         assert_eq!(out[4], OsString::from("demo-app"));
         assert_eq!(out[5], OsString::from("login"));
+    }
+
+    /// A client that sends its request and closes its sending side reads the whole answer, however
+    /// long the service takes over it. Asked of the script the cage is given, run by the host's
+    /// bash and socat, with the service on loopback as it is in the cage.
+    #[test]
+    fn a_client_that_has_finished_sending_still_reads_a_late_answer() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::process::CommandExt as _;
+        use std::time::Duration;
+        let (Some(socat), Some(bash)) = (
+            crate::pathfind::find_on_path("socat"),
+            crate::pathfind::find_on_path("bash"),
+        ) else {
+            skip_incapable!("skipping: bash or socat is not on PATH");
+            return;
+        };
+        let dir = crate::testutil::TmpDir::new();
+        let cage_uds = dir.join("p.sock");
+        let service = TcpListener::bind(("127.0.0.1", 0)).expect("bind the service");
+        let cage_port = service.local_addr().expect("its address").port();
+        let argv = wrap_command(
+            &socat,
+            &bash,
+            &[Forward {
+                cage_port,
+                cage_uds: cage_uds.clone(),
+            }],
+            vec![OsString::from("sleep"), OsString::from("60")],
+        );
+        let mut forwarder = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .process_group(0)
+            .spawn()
+            .expect("start the forwarder");
+        let answered = std::thread::spawn(move || {
+            let (mut conn, _) = service.accept().expect("the forwarded connection");
+            let mut asked = String::new();
+            conn.read_to_string(&mut asked).expect("the request");
+            std::thread::sleep(Duration::from_millis(1500));
+            let _ = conn.write_all(b"answer");
+            asked
+        });
+        let mut client = loop {
+            match UnixStream::connect(&cage_uds) {
+                Ok(client) => break client,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        client.write_all(b"request").expect("ask");
+        client.shutdown(Shutdown::Write).expect("finish sending");
+        client
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("bound the read");
+        let mut answer = String::new();
+        let read = client.read_to_string(&mut answer);
+        // SAFETY: a negative pid names a process group, the one this test's child was started to
+        // lead and which is not reaped yet.
+        unsafe { libc::kill(-(forwarder.id() as libc::pid_t), libc::SIGKILL) };
+        let _ = forwarder.wait();
+        assert_eq!(answered.join().expect("the service"), "request");
+        read.expect("read the answer");
+        assert_eq!(answer, "answer");
     }
 
     /// Every TCP address the in-cage forwarder owns carries `nodelay`, the rule

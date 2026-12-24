@@ -325,8 +325,8 @@ pub(crate) fn wrap_command(
     // remove: these are localhost sockets carrying an agent's traffic, where latency is the whole
     // budget and there is no congestion for Nagle to protect anyone from.
     let preamble = format!(
-        "{socat} TCP-LISTEN:{port},bind=127.0.0.1,fork,reuseaddr,nodelay UNIX-CONNECT:{uds} \
-         </dev/null >/dev/null 2>&1 & {tcp_forwarders}{ready}",
+        "{socat} {HALF_CLOSED} TCP-LISTEN:{port},bind=127.0.0.1,fork,reuseaddr,nodelay \
+         UNIX-CONNECT:{uds} </dev/null >/dev/null 2>&1 & {tcp_forwarders}{ready}",
         socat = socat.to_string_lossy(),
         port = CAGE_PROXY_PORT,
         uds = CAGE_UDS,
@@ -335,6 +335,16 @@ pub(crate) fn wrap_command(
     );
     wrap_background(bash, &preamble, "sbx-egress-forward", cmd)
 }
+
+/// The socat option every forwarder of the cage carries: how long, in seconds, a connection one side
+/// has stopped sending on is kept while the other stays silent.
+///
+/// A client that sends its request and closes its sending side is still owed the answer. socat's
+/// default is half a second, past which it closes the connection, and the client reads an empty
+/// answer from a service that took longer. It is bounded because a client that is gone looks the
+/// same: until the service closes too, its connection keeps a place among those the host side
+/// allows at once.
+pub(super) const HALF_CLOSED: &str = "-t 300";
 
 /// How each forwarder's listening socket appears in `/proc/net/tcp`: the local address in the
 /// kernel's own spelling, little-endian hex for the IPv4 quad and big-endian hex for the port.
@@ -744,7 +754,7 @@ fn tcp_forwarders(socat: &Path, destinations: &[TcpDestination]) -> String {
     for dest in destinations {
         for port in &dest.ports {
             out.push_str(&format!(
-                "{socat} TCP-LISTEN:{port},bind={addr},fork,reuseaddr,nodelay \
+                "{socat} {HALF_CLOSED} TCP-LISTEN:{port},bind={addr},fork,reuseaddr,nodelay \
                  PROXY:127.0.0.1:{host}:{port},proxyport={proxy},nodelay \
                  </dev/null >/dev/null 2>&1 & ",
                 socat = socat.to_string_lossy(),
@@ -2378,6 +2388,13 @@ mod tests {
                 "`{address}` must disable Nagle: {script}"
             );
         }
+        assert_eq!(
+            script
+                .matches(&format!("/bin/socat {HALF_CLOSED} TCP-LISTEN:"))
+                .count(),
+            2,
+            "each forwarder waits for the answer to a client that has finished sending: {script}"
+        );
     }
 
     #[test]
