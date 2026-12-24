@@ -242,7 +242,9 @@ than 2 so it stays distinguishable from the wrapped command exiting 2 itself, th
 convention `env` and `docker` use for that distinction. A session that cannot be reached is exit
 **1** and ran nothing. An answer that stops early once the session has read the request is exit
 **1** too, and says `the operation may have run; its result is unknown`: running it again may run
-it twice.
+it twice. So is an answer to `list` or `secrets` that stops early, of which nothing is printed, and
+a run whose output could not be written where the caller sent it (a full disk): the operation has
+run then.
 
 **Output.** stdout and stderr come back only if the declaration shows them, and every credential
 value found in either is replaced by `${NAME}` first. sbx reports, on stderr, when the output was

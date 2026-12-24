@@ -783,6 +783,7 @@ fn plane_and_client_inner(
         &socat,
         &head,
         plane.cage_socket.to_str().expect("a utf-8 socket path"),
+        Duration::from_secs(30),
     )
     .expect("write the client");
     Some((data, plane, script))
@@ -1054,6 +1055,7 @@ fn plane_with_launcher(body: &str) -> Option<(TmpDir, TaskPlane, PathBuf)> {
         &socat,
         &head,
         plane.cage_socket.to_str().expect("a utf-8 socket path"),
+        Duration::from_secs(30),
     )
     .expect("write the client");
     Some((data, plane, script))
@@ -2409,6 +2411,7 @@ fn the_client_parses_what_write_outcome_produces() {
         &socat,
         &head,
         socket.to_str().expect("a utf-8 socket path"),
+        Duration::from_secs(30),
     )
     .expect("write the client");
     let out = run_client(&script, &["task", "run", "probe"]);
@@ -2492,6 +2495,7 @@ fn a_refused_exec_is_reported_to_the_caller_by_name() {
         &socat,
         &head,
         socket.to_str().expect("a utf-8 socket path"),
+        Duration::from_secs(30),
     )
     .expect("write the client");
     let out = run_client(&script, &["task", "run", "probe"]);
@@ -2570,6 +2574,7 @@ fn a_hidden_stream_and_an_empty_one_stay_distinguishable() {
         socket
             .to_str()
             .expect("the client names its socket as text: a launch passes a constant"),
+        Duration::from_secs(30),
     )
     .expect("write the client");
     let out = run_client(&script, &["task", "run", "probe"]);

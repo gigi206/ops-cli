@@ -643,6 +643,16 @@ impl TaskEngine {
         &self.tasks
     }
 
+    /// The longest `timeout` a task of this session declares, which is as long as an answer can
+    /// honestly take to come.
+    pub(crate) fn longest_timeout(&self) -> Duration {
+        self.tasks
+            .iter()
+            .map(|task| task.timeout)
+            .max()
+            .unwrap_or_default()
+    }
+
     /// Look up a task by name.
     pub(crate) fn task(&self, name: &str) -> Option<&TaskSpec> {
         self.tasks.iter().find(|t| t.name == name)

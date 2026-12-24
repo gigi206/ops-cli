@@ -31,6 +31,12 @@
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::Duration;
+
+/// How much longer than the longest operation the client waits for an answer: for what an invocation
+/// does around its command, which its `timeout` does not count (a credential resolved, a proxy
+/// started). Far past either, so that reaching it means a plane that is stuck.
+const ANSWER_MARGIN: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Quote a path for the script. Store paths never contain a quote, but a generated file that
 /// interpolates a path must not depend on that being true.
@@ -61,7 +67,16 @@ fn socat_path(path: &str) -> String {
 /// client that resolved `head` through it would break — or behave differently — for reasons that
 /// have nothing to do with the task plane. The socket is used only inside socat addresses, so it is
 /// written as one ([`socat_path`]).
-pub(crate) fn render(bash: &Path, socat: &Path, head: &Path, socket: &str) -> String {
+///
+/// `longest` is the longest `timeout` an operation of the session declares: the client waits for an
+/// answer that long and [`ANSWER_MARGIN`] more.
+pub(crate) fn render(
+    bash: &Path,
+    socat: &Path,
+    head: &Path,
+    socket: &str,
+    longest: Duration,
+) -> String {
     format!(
         r##"#!{bash}
 # The task client this sandbox exposes. Generated per session by sbx, and deliberately NOT the sbx
@@ -85,9 +100,10 @@ head={head}
 # connection down. An operation is a *command being run* on the other end — the default timeout is
 # thirty seconds and a declaration may raise it — so at the default this client reads a truncated
 # answer for anything but an instant operation, while the same call succeeds host-side. Waiting is
-# safe: the plane closes the connection when the operation ends, and a plane that died closes it too,
-# so this bound is only ever reached by a plane that is alive and stuck.
-wait_for_answer=86400
+# safe: the plane closes the connection when the operation ends, and a plane that died closes it too.
+# The bound is the longest timeout this session declares and a day more, so it is only ever reached
+# by a plane that is alive and stuck.
+wait_for_answer={wait_for_answer}
 
 die() {{
     printf 'sbx: %s\n' "$1" >&2
@@ -105,6 +121,17 @@ unreachable() {{
 truncated_answer() {{
     printf 'sbx: task run: the answer from the task plane stopped early\n' >&2
     printf '       the operation may have run; its result is unknown.\n' >&2
+    exit 1
+}}
+
+# The caller's own output took no more of the operation's. What is left on descriptor 3 is what the
+# command printed, not the plane's answer, so nothing reads on: a line of it that said `exit 0` would
+# become the operation's exit code. The status is `$head`'s. 141 is a reader that left (`… | sed 1q`),
+# which ends this client as it ends any program, without a word.
+unwritten() {{
+    exec 3<&-
+    [ "$1" = 141 ] && exit 141
+    printf 'sbx: task run: the output could not be written; the operation has run\n' >&2
     exit 1
 }}
 
@@ -156,6 +183,13 @@ inventory() {{
     local command=$1 prefix=$2 empty=$3 verb=$4 response line shown=0 known= name=
     response=$(printf '%s\n' "$command" | "$socat" -t "$wait_for_answer" - "UNIX-CONNECT:$sock" 2>/dev/null) ||
         unreachable
+    # Finished on `ok`, or on the `err` that stands in its place. Anything else was cut short, and is
+    # refused before a row of it is printed: a partial listing reads as a whole one, and an empty
+    # answer as a session that declares nothing.
+    case $'\n'$response in
+        *$'\nok' | *$'\nerr '*) ;;
+        *) die "task $verb: the answer from the task plane stopped early" 1 ;;
+    esac
     while IFS= read -r line; do
         case $line in
             ok) break ;;
@@ -217,7 +251,7 @@ copy_stream() {{
             "$head" -c "$len" <&3
         else
             "$head" -c "$len" <&3 >&2
-        fi
+        fi || unwritten "$?"
     fi
     # The payload is followed by a newline that frames it and is not part of it. An empty payload
     # still carries one, so it is consumed unconditionally and the next header line starts clean.
@@ -420,6 +454,7 @@ esac
         socket = quote(Path::new(&socat_path(socket))),
         socat = quote(socat),
         head = quote(head),
+        wait_for_answer = longest.saturating_add(ANSWER_MARGIN).as_secs(),
     )
 }
 
@@ -433,9 +468,10 @@ pub(crate) fn write(
     socat: &Path,
     head: &Path,
     socket: &str,
+    longest: Duration,
 ) -> io::Result<()> {
     let _ = std::fs::remove_file(path);
-    std::fs::write(path, render(bash, socat, head, socket))?;
+    std::fs::write(path, render(bash, socat, head, socket, longest))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555))
 }
 
@@ -450,6 +486,7 @@ mod tests {
             Path::new("/store/socat/bin/socat"),
             Path::new("/store/coreutils/bin/head"),
             "/tmp/sbx-task.sock",
+            Duration::from_secs(30),
         )
     }
 
@@ -551,6 +588,7 @@ mod tests {
             Path::new("/store/socat/bin/socat"),
             Path::new("/store/coreutils/bin/head"),
             "/r/c:o/sock",
+            Duration::from_secs(30),
         );
         assert!(script.contains(r"sock='/r/c\:o/sock'"), "{script}");
     }
@@ -585,6 +623,7 @@ mod tests {
             Path::new("./socat"),
             Path::new("/usr/bin/head"),
             "/tmp/sbx-task.sock",
+            Duration::from_secs(30),
         )
         .expect("write the client");
         (dir, path)
@@ -746,6 +785,88 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// A listing cut short is refused and nothing of it printed: rows that arrived would read as
+    /// the whole inventory, and an answer of nothing at all as a session that declares no operation.
+    #[test]
+    fn a_listing_cut_short_is_not_a_listing() {
+        let mut wrong = Vec::new();
+        for (verb, reply) in [
+            ("list", ""),
+            ("list", "task build\tparams=\n"),
+            ("list", "task build\tparams=\no"),
+            ("secrets", ""),
+            ("secrets", "secret TOKEN\ttask=build\tvia=env\n"),
+        ] {
+            let (_dir, client) = client_answering(reply);
+            let (code, out, err) = run_client(&client, &["task", verb]);
+            if code != 1 || !out.is_empty() || !err.contains("stopped early") {
+                wrong.push(format!("{verb} on {reply:?}: exit {code}, {out:?}, {err}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// An output the caller's own descriptor does not take whole ends the run there. The rest of it
+    /// is still on the wire: read on as the answer, a line the command printed would give the run
+    /// its exit code, here `exit 0` for an operation that exited 3.
+    #[test]
+    fn an_output_that_cannot_be_written_is_not_read_as_the_answer() {
+        let printed = format!("{}\nexit 0\nok\n", "x".repeat(200_000));
+        let reply = format!(
+            "exit 3\nstdout {}\n{printed}\nstderr -1\nok\n",
+            printed.len()
+        );
+        let (dir, client) = client_answering(&reply);
+        // The cage's `head` is GNU's, and a host may carry another one, which ends with 0 when its
+        // reader leaves, and keep GNU's under `gnuhead`.
+        let head = crate::pathfind::find_on_path("gnuhead")
+            .or_else(|| crate::pathfind::find_on_path("head"))
+            .expect("head");
+        let _ = std::fs::remove_file(&client);
+        write(
+            &client,
+            Path::new("/usr/bin/bash"),
+            Path::new("./socat"),
+            &head,
+            "/tmp/sbx-task.sock",
+            Duration::from_secs(30),
+        )
+        .expect("write the client");
+        let run = |to: &str| {
+            let out = crate::testutil::output_past_etxtbsy(
+                std::process::Command::new("/usr/bin/bash")
+                    .args(["-c", &format!("./task-client task run build {to}")])
+                    .current_dir(dir.path()),
+            );
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let (code, _, err) = run(">/dev/full");
+        assert_eq!(code, Some(1), "{err}");
+        assert!(err.contains("the output could not be written"), "{err}");
+
+        let (_, codes, err) = run("| : ; echo ${PIPESTATUS[0]}");
+        assert_eq!(codes, "141\n", "a reader that left: {err}");
+        assert!(!err.contains("sbx:"), "and nothing is said of it: {err}");
+    }
+
+    /// The client waits for its answer longer than the longest operation the session declares may
+    /// run, and a declaration may allow one more than a day.
+    #[test]
+    fn the_client_outwaits_the_longest_operation() {
+        let script = render(
+            Path::new("/store/bash/bin/bash"),
+            Path::new("/store/socat/bin/socat"),
+            Path::new("/store/coreutils/bin/head"),
+            "/tmp/sbx-task.sock",
+            Duration::from_secs(48 * 3600),
+        );
+        assert!(script.contains("\nwait_for_answer=259200\n"), "{script}");
+    }
+
     /// The code a run exits with follows the host's rule ([`crate::cli::task::exit_byte`]) for any
     /// value the plane's `exit` line could carry: the expected code is the host's own answer for the
     /// same line, so the two ends cannot drift apart unseen. A value no process returns is a
@@ -795,6 +916,7 @@ mod tests {
             Path::new("/store/socat/bin/socat"),
             Path::new("/store/coreutils/bin/head"),
             "/tmp/sbx-task.sock",
+            Duration::from_secs(30),
         )
         .expect("write the client");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;

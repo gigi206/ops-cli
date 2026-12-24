@@ -799,6 +799,7 @@ pub(crate) fn start(
         client.socat,
         client.head,
         CAGE_TASK_UDS,
+        engine.longest_timeout(),
     )?;
 
     let engine = Arc::new(engine);
