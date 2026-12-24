@@ -298,7 +298,8 @@ real signal.
 ## Watching and deciding
 
 - [`sbx proc logs [<id>] [-f]`](../cli/proc#logs): the exec feed, each line carrying its verdict
-  (`allow`/`deny`/`ask`, or `observe` for a non-enforcing run).
+  (`allow`/`deny`/`ask`, `absent` for a refused file that was not there, or `observe` for a
+  non-enforcing run).
 - [`sbx proc pending`](../cli/proc#pending): list, and `allow`/`deny`, the `execve`s an `ask`
   session has parked.
 
