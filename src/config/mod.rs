@@ -2176,36 +2176,45 @@ pub(crate) fn validated_programs(
     let mut out = Vec::with_capacity(raw.len());
     let table = table_header("plugin", plugin_name);
     for (program, locator) in raw {
-        if !manifest_programs.iter().any(|p| p == program) {
-            let declared = if manifest_programs.is_empty() {
-                "none".to_string()
-            } else {
-                manifest_programs.join(", ")
-            };
-            warnings.push(format!(
-                "`{table} programs`: ignoring `{program}` — the plugin's manifest \
-                 does not run it (it declares: {declared})"
-            ));
-            continue;
+        match program_attr(manifest_programs, program, locator) {
+            Ok(attr) => out.push((program.clone(), attr.to_string())),
+            Err(why) => {
+                let entry = match manifest_programs.contains(program) {
+                    true => format!("{} = \"{locator}\"", shown_key(program)),
+                    false => program.clone(),
+                };
+                warnings.push(format!("`{table} programs`: ignoring `{entry}` — {why}"));
+            }
         }
-        let key = shown_key(program);
-        let Some(attr) = locator.strip_prefix("nix:").filter(|a| !a.is_empty()) else {
-            warnings.push(format!(
-                "`{table} programs`: ignoring `{key} = \"{locator}\"` — only a \
-                 `nix:<attribute>` value can be provisioned for a plugin"
-            ));
-            continue;
-        };
-        if !is_valid_attr(attr) {
-            warnings.push(format!(
-                "`{table} programs`: ignoring `{key} = \"{locator}\"` — \
-                 `{attr}` is not a nix attribute"
-            ));
-            continue;
-        }
-        out.push((program.clone(), attr.to_string()));
     }
     out
+}
+
+/// The nix attribute one entry of a `[plugin.<name>] programs` table provisions `program` from, or
+/// why the entry is ignored: the rules of [`validated_programs`], said in the same words where a
+/// launch warns and where `sbx plugins info` shows the table.
+pub(crate) fn program_attr<'a>(
+    manifest_programs: &[String],
+    program: &str,
+    locator: &'a str,
+) -> Result<&'a str, String> {
+    if !manifest_programs.iter().any(|p| p == program) {
+        let declared = if manifest_programs.is_empty() {
+            "none".to_string()
+        } else {
+            manifest_programs.join(", ")
+        };
+        return Err(format!(
+            "the plugin's manifest does not run it (it declares: {declared})"
+        ));
+    }
+    let Some(attr) = locator.strip_prefix("nix:").filter(|a| !a.is_empty()) else {
+        return Err("only a `nix:<attribute>` value can be provisioned for a plugin".to_string());
+    };
+    if !is_valid_attr(attr) {
+        return Err(format!("`{attr}` is not a nix attribute"));
+    }
+    Ok(attr)
 }
 
 /// The variables a plugin's manifest says it reads, for a diagnostic that names the alternatives

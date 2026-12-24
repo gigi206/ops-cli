@@ -194,8 +194,10 @@ brokers     = []                   # broker plugins whose fenced socket replaces
     it must not climb with `..`. A value that breaks either rule is dropped with
     a warning, and the variable with it. An unset
     variable simply leaves the manifest's own `allow_paths` in force.
-  - `sbx plugins info <scheme|name>` prints what each variable currently names, so a
-    relocated store can be confirmed reachable before the first secret.
+  - `sbx plugins info <scheme|name>` prints what each variable currently names, the
+    value of a [`[plugin.<name>]`](configuring) table ahead of the environment's as at a
+    launch, and says when nothing stands there, so a relocated store can be confirmed
+    reachable before the first secret.
 - `brokers` names [broker plugins](../configuration/broker) whose **filtered**
   socket the resolver is given, in place of the host resource behind it. It is
   the only entry here that takes something away: reading a password store means

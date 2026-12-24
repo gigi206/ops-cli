@@ -3241,7 +3241,10 @@ fn print_shared_grant(
     print_grant_paths("allow_paths", &grant.allow_paths);
     print_grant_masks(&grant.mask_paths);
     print_grant_env("allow_env", &grant.allow_env);
-    print_grant_env_paths(&grant.allow_env_paths, err, r);
+    let configured = here
+        .and_then(|cfg| cfg.plugin.get(name))
+        .map(|raw| &raw.env);
+    print_grant_env_paths(name, &grant.allow_env_paths, configured, err, r);
     if let Some(brokers) = fences {
         print_grant_brokers(brokers, here);
     }
@@ -3498,9 +3501,10 @@ fn info_signer(
 /// the plugin asked for and was signed with, this is what the machine supplies, and reading them as
 /// one block would blur which of the two a line came from.
 ///
-/// A variable the manifest does not declare is shown as ignored rather than omitted: the config
-/// says it, so the answer to "why is it not applying" belongs here. One printer for every type,
-/// because `[plugin.<name>]` means the same thing whatever the plugin does with it.
+/// A variable the manifest does not declare is shown as ignored rather than omitted, and so is a
+/// program a launch would not provision, with the reason it gives: the config says it, so the
+/// answer to "why is it not applying" belongs here. One printer for every type, because
+/// `[plugin.<name>]` means the same thing whatever the plugin does with it.
 fn print_plugin_host_config(
     name: &str,
     grant: &plugins::SandboxGrant,
@@ -3511,7 +3515,7 @@ fn print_plugin_host_config(
     let Some(raw) = here.and_then(|resolved| resolved.plugin.get(name)) else {
         return;
     };
-    if raw.env.is_empty() {
+    if raw.env.is_empty() && raw.programs.is_empty() {
         return;
     }
     outln!(
@@ -3527,6 +3531,28 @@ fn print_plugin_host_config(
             true => outln!("    {k}={v}"),
             false => outln!("    {k}={v}  {err}[ignored: the manifest does not declare it]{r}"),
         }
+    }
+    for (program, locator) in &raw.programs {
+        outln!(
+            "    {}",
+            configured_program_line(&grant.programs, program, locator, err, r)
+        );
+    }
+}
+
+/// One `[plugin.<name>] programs` entry as [`print_plugin_host_config`] shows it, with why a launch
+/// ignores it when it does. The verdict is the launch's own ([`crate::config::program_attr`]).
+fn configured_program_line(
+    declared: &[String],
+    program: &str,
+    locator: &str,
+    err: &str,
+    r: &str,
+) -> String {
+    let entry = diag::visible(&format!("programs.{program}={locator}"));
+    match crate::config::program_attr(declared, program, locator) {
+        Ok(_) => entry,
+        Err(why) => format!("{entry}  {err}[ignored: {}]{r}", diag::visible(&why)),
     }
 }
 
@@ -3585,16 +3611,33 @@ fn print_grant_brokers(names: &[String], here: Option<&crate::config::Resolved>)
 /// path it currently names, so the answer to "will my relocated store be reachable?" comes before
 /// the first secret rather than during it.
 ///
-/// An unset variable is not a fault — the manifest's own `allow_paths` then apply — so it is said
-/// plainly. A value a launch drops is called out, with the reason the launch gives.
-fn print_grant_env_paths(keys: &[String], err: &str, r: &str) {
+/// `configured` is the `env` this host's `[plugin.<name>]` table gives the plugin `name`, which a
+/// launch takes over the same name in sbx's own environment. An unset variable is not a fault — the
+/// manifest's own `allow_paths` then apply — so it is said plainly. A value a launch drops is called
+/// out, with the reason the launch gives, and so is a path where nothing stands.
+fn print_grant_env_paths(
+    name: &str,
+    keys: &[String],
+    configured: Option<&std::collections::BTreeMap<String, String>>,
+    err: &str,
+    r: &str,
+) {
     if keys.is_empty() {
         outln!("    allow_env_paths: (none)");
         return;
     }
     let shown: Vec<String> = keys
         .iter()
-        .map(|k| env_path_shown(k, std::env::var(k).ok(), err, r))
+        .map(|k| match configured.and_then(|env| env.get(k)) {
+            Some(value) => {
+                let shown = env_path_shown(k, Some(value.clone()), err, r);
+                format!(
+                    "{shown} (from `{}`)",
+                    crate::config::table_header("plugin", name)
+                )
+            }
+            None => env_path_shown(k, std::env::var(k).ok(), err, r),
+        })
         .collect();
     outln!("    allow_env_paths: {}", shown.join(", "));
 }
@@ -3607,6 +3650,12 @@ fn env_path_shown(key: &str, value: Option<String>, err: &str, r: &str) -> Strin
         None => format!("{key} -> unset (the manifest's own paths apply)"),
         // An environment value, held to no charset: shown as text, as a config's values are.
         Some(v) => match crate::sandbox::resolver::unbindable(&v) {
+            // The mount is a `try`, so a launch goes on without it and the plugin finds nothing.
+            None if std::fs::symlink_metadata(&v)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                format!("{key} -> {err}{} (nothing is there){r}", diag::visible(&v))
+            }
             None => format!("{key} -> {}", diag::visible(&v)),
             Some(why) => format!(
                 "{key} -> {err}{} (it {why}, so a launch drops it){r}",
@@ -4246,7 +4295,13 @@ mod tests {
     #[test]
     fn a_path_valued_variable_is_shown_as_the_launch_resolves_it() {
         let shown = |value: Option<&str>| env_path_shown("S", value.map(str::to_string), "", "");
-        assert_eq!(shown(Some("/srv/store")), "S -> /srv/store");
+        let store = crate::testutil::TmpDir::new();
+        let there = store.path().display().to_string();
+        assert_eq!(shown(Some(&there)), format!("S -> {there}"));
+        assert_eq!(
+            shown(Some(&format!("{there}/gone"))),
+            format!("S -> {there}/gone (nothing is there)")
+        );
         assert_eq!(
             shown(Some("/srv/nope/../store")),
             "S -> /srv/nope/../store (it climbs with `..`, so a launch drops it)"

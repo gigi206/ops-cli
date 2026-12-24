@@ -41,8 +41,9 @@ configuration.
 - **Not for secrets.** A value here sits in plaintext in a config file. A credential belongs in
   [`[secret]`](../configuration/secret), whose sources are resolved at launch.
 
-`sbx plugins info <scheme|name>` prints the table under the grant, marking any variable that will be
-ignored, so the answer to "why is my setting not applying" is in the same place as the setting.
+`sbx plugins info <scheme|name>` prints the table under the grant, marking any variable and any
+program that will be ignored, so the answer to "why is my setting not applying" is in the same place
+as the setting.
 
 ## `programs`: where to get a tool this machine does not have
 

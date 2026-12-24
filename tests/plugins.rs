@@ -1809,6 +1809,48 @@ fn an_unreadable_current_directory_is_said_rather_than_read_as_no_config() {
     );
 }
 
+/// `plugins info` answers "why is my setting not applying" for the whole `[plugin.<name>]` table:
+/// the path a configured variable names, which a launch takes over the environment's, and a
+/// `programs` entry a launch ignores, with its reason.
+#[test]
+fn the_page_of_a_plugin_shows_the_host_config_as_a_launch_takes_it() {
+    let home = TmpDir::new("plugins");
+    let src = TmpDir::new("plugins");
+    let grant = "[sandbox]\nprograms=[\"sh\"]\nallow_env_paths=[\"DEMO_STORE\", \"DEMO_HOME\"]\n";
+    install(
+        &local_signer(src.path(), "demo-signer", "Authorization", grant),
+        home.path(),
+    );
+    let store = src.path().display();
+    std::fs::write(
+        home.path().join("sbx/sbx.toml"),
+        format!(
+            "[plugin.demo-signer]\nenv = {{ DEMO_STORE = \"{store}\" }}\n\
+             programs = {{ sh = \"mise:bash\", other = \"nix:other\" }}\n"
+        ),
+    )
+    .unwrap();
+    let mut cmd = sbx(&["plugins", "info", "demo-signer"], home.path());
+    cmd.env("DEMO_STORE", "/ambient/store")
+        .env("DEMO_HOME", "/ambient/home");
+    let (code, out, err) = both(&mut cmd);
+    assert_eq!(code, 0, "{err}");
+    for line in [
+        format!(
+            "    allow_env_paths: DEMO_STORE -> {store} (from `[plugin.demo-signer]`), \
+             DEMO_HOME -> /ambient/home (nothing is there)\n"
+        ),
+        "    programs.sh=mise:bash  [ignored: only a `nix:<attribute>` value can be provisioned \
+         for a plugin]\n"
+            .to_string(),
+        "    programs.other=nix:other  [ignored: the plugin's manifest does not run it (it \
+         declares: sh)]\n"
+            .to_string(),
+    ] {
+        assert!(out.contains(&line), "{line:?} in:\n{out}");
+    }
+}
+
 /// What `plugins list` and `plugins info` print from a source they do not vouch for is written as
 /// text: the reason an executable would be refused can name a component of the manifest's `exec`,
 /// held to no charset, and an `allow_env_paths` variable's value is the host environment's. An
