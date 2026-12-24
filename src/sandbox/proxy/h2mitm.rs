@@ -4255,6 +4255,50 @@ mod tests {
         );
     }
 
+    /// Of two credentials that write one header, the upstream receives the one for the narrower
+    /// destination, and no second copy: two of `authorization` would have it refuse the request or
+    /// choose between them.
+    #[test]
+    fn two_credentials_for_one_header_reach_the_upstream_as_one_on_the_h2_plane() {
+        use crate::allowlist::classify;
+        use crate::sandbox::proxy::HeaderInjection;
+
+        let trace = Arc::new(H2Trace::default());
+        let (addr, upstream_ca) = spawn_h2_upstream(
+            1,
+            vec![b"h2".to_vec()],
+            UpstreamReply::grpc("PONG"),
+            Arc::clone(&trace),
+        );
+        let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+        let credential = |to: &str, name: &str, value: &str| {
+            HeaderInjection::fixed(classify(to).unwrap(), name.to_string(), value.to_string())
+        };
+        let ctx = ctx.with_injections(vec![
+            credential("grpc.test:*/pkg.Svc/*", "Authorization", "Bearer narrow"),
+            credential("grpc.test:*", "authorization", "Bearer wide"),
+        ]);
+
+        let answer = through_h2_proxy(
+            &ctx,
+            "grpc.test",
+            addr.port(),
+            grpc_request(&[]),
+            None,
+            &trace,
+        );
+        assert_eq!(answer.status, StatusCode::OK, "the stream was relayed");
+
+        let seen = trace.seen_one();
+        let received: Vec<&str> = seen
+            .headers
+            .iter()
+            .filter(|(n, _)| n == "authorization")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(received, ["Bearer narrow"], "{seen:?}");
+    }
+
     /// A credential whose value is not ASCII reaches the upstream byte for byte. The HTTP/1.1 planes
     /// write such a value verbatim, so refusing it here would make one secret work on one plane and
     /// fail on the other.

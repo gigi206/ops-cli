@@ -455,13 +455,39 @@ fn render_sent_url_verdict(
     // **cleartext** (`http://`) request never receives an injection (a bearer is not sent in
     // the clear — the proxy skips injection wholesale), so no note is shown for it.
     if !clear && allowed {
-        for secret in secrets {
-            if allowlist::rule_matches(&secret.to, &host, port, &path) {
-                o.push_str(&render_injection_note(secret, pal));
-            }
+        for secret in injected_for(secrets, &host, port, &path) {
+            o.push_str(&render_injection_note(secret, pal));
         }
     }
     Ok(o)
+}
+
+/// The credentials of `secrets` a request to this destination may receive, as the proxy chooses
+/// them ([`sandbox::one_writer_a_header`]). Which program sends the request is not known here, so a
+/// credential held for some (`by`) is counted for them, beside the one another program receives.
+fn injected_for<'a>(
+    secrets: &'a [config::HeaderSecret],
+    host: &str,
+    port: u16,
+    path: &str,
+) -> Vec<&'a config::HeaderSecret> {
+    let matched: Vec<usize> = (0..secrets.len())
+        .filter(|&i| allowlist::rule_matches(&secrets[i].to, host, port, path))
+        .collect();
+    let mut received = std::collections::BTreeSet::new();
+    for holders in std::iter::once(&[][..]).chain(matched.iter().map(|&i| &secrets[i].by[..])) {
+        let sent = matched
+            .iter()
+            .copied()
+            .filter(|&i| secrets[i].by.is_empty() || secrets[i].by == holders)
+            .collect();
+        received.extend(sandbox::one_writer_a_header(
+            sent,
+            |i| secrets[i].to.narrowness(),
+            |i| secrets[i].headers(),
+        ));
+    }
+    received.into_iter().map(|i| &secrets[i]).collect()
 }
 
 /// Render an egress allowlist decision — a pure presenter (so its colored layout is asserted in a
@@ -767,8 +793,12 @@ fn render_loopback_note(host: &str, port: u16, pal: &style::Palette) -> String {
 /// in a test); every span is empty under a non-terminal, so a capture is plain text.
 fn render_injection_note(secret: &config::HeaderSecret, pal: &style::Palette) -> String {
     let (dim, n, r) = (pal.dim, pal.name, pal.reset);
+    let held = match &secret.by[..] {
+        [] => String::new(),
+        by => format!(", for {} only", diag::visible(&by.join(", "))),
+    };
     format!(
-        "  {dim}+ a credential would be injected:{r} {n}{}{r} {dim}(from {}){r}\n",
+        "  {dim}+ a credential would be injected:{r} {n}{}{r} {dim}(from {}{held}){r}\n",
         diag::visible(&secret.headers().join(", ")),
         diag::visible(&secret.describe_sources())
     )
@@ -1467,6 +1497,58 @@ mod tests {
         );
         assert_eq!(note.lines().count(), 1, "the note stays one line: {note:?}");
         assert!(note.contains("S02") && note.contains("X-H03"), "{note}");
+    }
+
+    /// The credentials announced for a request are those the proxy sends: of two that write one
+    /// header, the one for the narrower destination. One held for some programs is announced as
+    /// theirs, beside the one any other receives.
+    #[test]
+    fn the_credentials_announced_are_those_the_proxy_chooses() {
+        let secret = |to: &str, header: &str, env: &str, by: &[&str]| config::HeaderSecret {
+            by_other: crate::config::ByOther::Bare,
+            by: by.iter().map(|b| b.to_string()).collect(),
+            name: env.into(),
+            description: None,
+            sources: vec![config::SecretSource::Env(env.into())],
+            to: allowlist::classify(to).unwrap(),
+            header: header.into(),
+            shape: config::HeaderShape::new("", false),
+            signer: None,
+            optional: false,
+        };
+        let policy = allowlist::EgressPolicy::new(
+            vec![allowlist::classify("api.test").unwrap()],
+            Vec::new(),
+        );
+        let announced = |secrets: &[config::HeaderSecret], url: &str| -> Vec<String> {
+            let p = style::Palette::plain();
+            render_url_verdict(url, &policy, &policy, "GET", secrets, &p)
+                .unwrap()
+                .lines()
+                .filter(|l| l.contains("a credential would be injected"))
+                .map(|l| {
+                    l.split("(from env ")
+                        .nth(1)
+                        .unwrap()
+                        .trim_end_matches(')')
+                        .to_string()
+                })
+                .collect()
+        };
+        let wide = secret("api.test", "Authorization", "WIDE", &[]);
+        let narrow = secret("api.test/v1/*", "authorization", "NARROW", &[]);
+        let both = [
+            narrow,
+            wide.clone(),
+            secret("api.test", "X-Key", "KEY", &[]),
+        ];
+        assert_eq!(announced(&both, "https://api.test/v1/x"), ["NARROW", "KEY"]);
+        assert_eq!(announced(&both, "https://api.test/v2"), ["WIDE", "KEY"]);
+        let held = secret("api.test/v1/*", "Authorization", "HELD", &["curl", "git"]);
+        assert_eq!(
+            announced(&[held, wide], "https://api.test/v1/x"),
+            ["HELD, for curl, git only", "WIDE"]
+        );
     }
 
     #[test]

@@ -1550,29 +1550,38 @@ fn matching_injection_ids(
         })
         .map(|(i, _)| i)
         .collect();
-    one_writer_a_header(creds, matched)
+    one_writer_a_header(
+        matched,
+        |i| creds.injections[i].rule.narrowness(),
+        |i| creds.injections[i].header_names(),
+    )
 }
 
-/// Those of the injections `matched` that a request receives: where two write one header, the one
-/// for the narrower destination ([`Rule::narrowness`]), or the last declared when neither is. Two
-/// copies of a header would have the upstream refuse the request or choose between them.
+/// Those of the credentials `matched`, named by their place among the declared ones, that a request
+/// receives: where two write one header, the one for the narrower destination (`narrowness`, a
+/// [`Rule::narrowness`]), or the last declared when neither is. Two copies of a header would have
+/// the upstream refuse the request or choose between them.
 ///
-/// The other gives way whole, with every header it writes, as one declaration gives way to another
-/// for the same destination when the configuration is read.
-fn one_writer_a_header(creds: &CredentialSet, mut matched: Vec<usize>) -> Vec<usize> {
+/// The other gives way whole, with every header it `writes`, as one declaration gives way to
+/// another for the same destination when the configuration is read.
+///
+/// `sbx test net` asks it of the declarations, so what it announces is what the proxy sends.
+pub(crate) fn one_writer_a_header<'a, N: Ord>(
+    mut matched: Vec<usize>,
+    narrowness: impl Fn(usize) -> N,
+    writes: impl Fn(usize) -> Vec<&'a str>,
+) -> Vec<usize> {
     if matched.len() < 2 {
         return matched;
     }
-    let injection = |i: usize| &creds.injections[i];
-    matched.sort_by_cached_key(|&i| std::cmp::Reverse((injection(i).rule.narrowness(), i)));
+    matched.sort_by_cached_key(|&i| std::cmp::Reverse((narrowness(i), i)));
     let mut received: Vec<usize> = Vec::with_capacity(matched.len());
     for i in matched {
-        let writes = injection(i).header_names();
+        let mine = writes(i);
         let written = received.iter().any(|&other| {
-            injection(other)
-                .header_names()
+            writes(other)
                 .iter()
-                .any(|theirs| writes.iter().any(|mine| header_name_eq(mine, theirs)))
+                .any(|theirs| mine.iter().any(|mine| header_name_eq(mine, theirs)))
         });
         if !written {
             received.push(i);

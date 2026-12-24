@@ -9735,6 +9735,28 @@ fn a_credential_held_for_other_programs_is_withheld_or_refuses() {
     );
 }
 
+/// Of two credentials that write one header, the upstream receives the one for the narrower
+/// destination and no second copy, inside a tunnel.
+#[test]
+fn two_credentials_for_one_header_reach_the_upstream_as_one() {
+    let (resp, head) = run_with_injections(
+        &["host.test:*"],
+        vec![
+            injection("host.test:*/v1/*", "Authorization", "Bearer narrow"),
+            injection("host.test:*", "authorization", "Bearer wide"),
+        ],
+        "host.test",
+        b"GET /v1/data HTTP/1.1\r\nHost: host.test\r\nConnection: close\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    let received: Vec<String> = head
+        .lines()
+        .map(str::to_ascii_lowercase)
+        .filter(|l| l.starts_with("authorization:"))
+        .collect();
+    assert_eq!(received, ["authorization: bearer narrow"], "{head}");
+}
+
 /// Drive one request through a proxy that allows `allow` and carries `injections`, to a
 /// loopback capturing upstream. Returns the client-visible response and the request head the
 /// upstream received — so a test can assert exactly what was forwarded (which headers sbx

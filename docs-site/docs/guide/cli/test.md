@@ -38,7 +38,8 @@ See also: [`sbx net`](net) · [`sbx fs`](fs) · [`sbx proc`](proc) · [the `[fs]
 Reports **ALLOWED / DENIED / WOULD ASK** and the rule that decides it, against the
 effective [egress policy](../networking/modes) a launch would serve. The built-in
 self-equip allow-set is included, and a declared [credential injection](../secrets/injection)
-is noted (by header and source, never the value, and not resolved). Reflects the
+is noted (by header and source, never the value, and not resolved). Of two that write one header,
+the one the proxy sends is noted; one held for some programs (`by`) is noted as theirs. Reflects the
 [trust gate](../concepts/trust): an untrusted project's policy is dropped. The rule and the
 credential are written as text, as [`sbx config show`](config) writes them: a control
 character, a character that reorders a line or a line separator is written out as an escape
