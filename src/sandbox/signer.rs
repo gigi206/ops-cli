@@ -31,6 +31,11 @@ pub(crate) const PROTOCOL_VERSION: u32 = 1;
 
 /// How long sbx waits for one signature before treating the plugin as gone.
 ///
+/// The budget of a whole exchange, the question written and the answer read
+/// ([`super::deadline::Deadlined`]), and the timeout of each wait on the socket. The timeout alone
+/// starts again at every byte, so a plugin that writes one just inside it would hold the request,
+/// and every other one for that host behind it, for as long as an answer may be long.
+///
 /// A signature is a computation, not a conversation with a human, and it sits in the path of a
 /// request the cage is waiting on. The wait must be bounded at all, because a silent plugin
 /// otherwise holds the request thread for as long as the session lives.
@@ -459,6 +464,8 @@ pub(crate) struct SignerProcess {
     channel: std::os::unix::net::UnixStream,
     /// The headers this plugin's manifest declared, which bound every answer it gives.
     sets: Vec<String>,
+    /// The budget of the handshake: [`SIGN_DEADLINE`], a field so a test can shorten it.
+    budget: std::time::Duration,
 }
 
 impl SignerProcess {
@@ -505,6 +512,7 @@ impl SignerProcess {
             child: Some(child),
             channel: writer,
             sets: plugin.signer.sets_headers.clone(),
+            budget: SIGN_DEADLINE,
         };
         me.handshake(plugin, host, credential, reader_side)?;
         Ok(me)
@@ -517,6 +525,16 @@ impl SignerProcess {
         credential: Credential,
         reader_side: std::os::unix::net::UnixStream,
     ) -> io::Result<()> {
+        // The key, for a plugin that is handed it: a reason to decline that repeats it is masked.
+        let key: Vec<_> = match &credential {
+            Credential::Plaintext(key) if !key.is_empty() => {
+                vec![super::proxy::SecretNeedle::named(
+                    "credential",
+                    key.as_bytes().to_vec(),
+                )]
+            }
+            Credential::Plaintext(_) | Credential::Marker(_) => Vec::new(),
+        };
         let hello = Hello {
             signer: &plugin.name,
             host,
@@ -524,15 +542,23 @@ impl SignerProcess {
             sees: &plugin.signer.sees_headers,
             credential,
         };
-        self.channel.write_all(hello.line().as_bytes())?;
-        self.channel.flush()?;
+        let deadline = std::time::Instant::now() + self.budget;
+        let mut writer = super::deadline::Deadlined::new(&mut self.channel, deadline);
+        writer.write_all(hello.line().as_bytes())?;
+        writer.flush()?;
         let mut reader = io::BufReader::new(reader_side);
-        let line = super::broker::read_bounded_line(&mut reader, MAX_LINE_BYTES)?;
+        let line = super::broker::read_bounded_line(
+            &mut super::deadline::Deadlined::new(&mut reader, deadline),
+            MAX_LINE_BYTES,
+        )?;
         // The reason quotes the plugin's own words — its `error`, or a field name it invented — and
         // this error reaches the launching terminal. Escaping there keeps a line break, which would
         // start a line that reads as sbx's, and cuts nothing from a line read up to
         // [`MAX_LINE_BYTES`]: so it is reduced the way a resolver's stderr is, to one bounded line.
+        // The key is masked first: a line cut inside it would show the part before the cut.
         let cannot = |why: &str| {
+            let (why, _) =
+                super::redact::redact_string(why, &key, &super::redact::Placeholder::Plain);
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -583,6 +609,7 @@ impl SignerProcess {
             child: None,
             channel: ours,
             sets: sets.iter().map(ToString::to_string).collect(),
+            budget: SIGN_DEADLINE,
         };
         (me, theirs)
     }
@@ -619,6 +646,9 @@ pub(crate) struct SignerChannel {
     /// is a bounded cost; one restarted per request is a sandbox spawn per request, and one whose
     /// stream desynchronized would answer the wrong question.
     dead: Option<String>,
+    /// The budget of one question and its answer: [`SIGN_DEADLINE`], a field so a test can shorten
+    /// it.
+    budget: std::time::Duration,
 }
 
 impl SignerChannel {
@@ -629,13 +659,17 @@ impl SignerChannel {
             sets,
             seq: 0,
             dead: None,
+            budget: SIGN_DEADLINE,
         }
     }
 
-    /// One line from the plugin, or an error when it says nothing in time, closes, or says more than
-    /// an answer can be.
-    fn read_line(&mut self) -> io::Result<String> {
-        super::broker::read_bounded_line(&mut self.reader, MAX_LINE_BYTES)
+    /// One line from the plugin, or an error when it does not finish it by `deadline`, closes, or
+    /// says more than an answer can be.
+    fn read_line(&mut self, deadline: std::time::Instant) -> io::Result<String> {
+        super::broker::read_bounded_line(
+            &mut super::deadline::Deadlined::new(&mut self.reader, deadline),
+            MAX_LINE_BYTES,
+        )
     }
 
     /// Why the plugin cannot be asked a question now, when it has spoken unasked or hung up: bytes
@@ -681,14 +715,16 @@ impl Signing for SignerChannel {
         }
         let seq = self.seq;
         self.seq += 1;
-        let mut writer = self.reader.get_ref();
+        let deadline = std::time::Instant::now() + self.budget;
+        let mut socket = self.reader.get_ref();
+        let mut writer = super::deadline::Deadlined::new(&mut socket, deadline);
         if let Err(e) = writer
             .write_all(req.line(seq).as_bytes())
             .and_then(|()| writer.flush())
         {
             return Err(bury(self, format!("cannot reach the plugin: {e}")));
         }
-        let line = match self.read_line() {
+        let line = match self.read_line(deadline) {
             Ok(line) => line,
             Err(e) => return Err(bury(self, format!("no signature from the plugin: {e}"))),
         };
@@ -1253,6 +1289,108 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A plugin that answers a byte at a time, each well inside the socket's timeout, is given up on
+    /// at the budget, for a signature and at the handshake alike: past it, it holds the requests to
+    /// its host, or the launch, for as long as a line may be long.
+    #[test]
+    fn a_plugin_trickling_its_answer_is_cut_off_at_the_budget() {
+        use std::time::{Duration, Instant};
+        let budget = Duration::from_millis(300);
+        let trickle = |mut plugin: std::os::unix::net::UnixStream| {
+            std::thread::spawn(move || {
+                for _ in 0..60 {
+                    if plugin.write_all(b" ").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+
+        let (mut process, plugin) = SignerProcess::stand_in(&["Authorization"]);
+        process.budget = budget;
+        let reader_side = process.channel.try_clone().expect("a second handle");
+        let trickling = trickle(plugin);
+        let started = Instant::now();
+        let at_handshake = process
+            .handshake(
+                &demo_plugin(),
+                "api.example.com",
+                Credential::Plaintext("the-key".to_string()),
+                reader_side,
+            )
+            .expect_err("no acceptance")
+            .to_string();
+        let handshake_took = started.elapsed();
+        drop(process);
+        trickling.join().expect("the stand-in ends");
+
+        // The bytes wait behind the question, so they are not taken for ones written unasked.
+        let (process, plugin) = SignerProcess::stand_in(&["Authorization"]);
+        let mut channel =
+            SignerChannel::new(process.handoff().expect("a handoff"), process.sets.clone());
+        channel.budget = budget;
+        let trickling = std::thread::spawn(move || {
+            let mut question = String::new();
+            let mut questions = io::BufReader::new(plugin.try_clone().expect("a second handle"));
+            io::BufRead::read_line(&mut questions, &mut question).expect("the question");
+            trickle(plugin).join().expect("the trickle ends");
+        });
+        let started = Instant::now();
+        let at_signature = channel
+            .sign(&SignRequest {
+                method: "GET",
+                host: "api.example.com",
+                port: 443,
+                target: "/",
+                headers: Vec::new(),
+                body: None,
+            })
+            .expect_err("no signature");
+        let signature_took = started.elapsed();
+        drop((channel, process));
+        trickling.join().expect("the stand-in ends");
+
+        for (what, said, took) in [
+            ("handshake", at_handshake, handshake_took),
+            ("signature", at_signature, signature_took),
+        ] {
+            assert!(
+                said.contains(super::super::deadline::READ_DEADLINE_PASSED),
+                "{what}: {said}"
+            );
+            assert!(
+                took < Duration::from_secs(2),
+                "{what}: cut off near the budget, not after the trickle: {took:?}"
+            );
+        }
+    }
+
+    /// A plugin that is handed the key and repeats it in its reason to decline does not put it on
+    /// the launching terminal, wherever the line is cut.
+    #[test]
+    fn the_key_a_plugin_repeats_as_it_declines_is_masked() {
+        let key = "the-key-this-plugin-was-handed";
+        for before in [0, 185] {
+            let (mut process, plugin) = SignerProcess::stand_in(&["Authorization"]);
+            let reader_side = process.channel.try_clone().expect("a second handle");
+            let error = format!("{}invalid key {key}", "x".repeat(before));
+            let line = format!("{}\n", serde_json::json!({ "ok": false, "error": error }));
+            (&plugin).write_all(line.as_bytes()).expect("the refusal");
+            let shown = process
+                .handshake(
+                    &demo_plugin(),
+                    "api.example.com",
+                    Credential::Plaintext(key.to_string()),
+                    reader_side,
+                )
+                .expect_err("refused")
+                .to_string();
+            assert!(shown.contains("cannot sign: "), "{shown}");
+            assert!(!shown.contains("the-key"), "{shown}");
+        }
     }
 
     /// What a plugin says when it declines, or when its answer is unreadable, reaches the launching

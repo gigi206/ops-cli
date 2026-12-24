@@ -1248,9 +1248,9 @@ pub(crate) struct CredentialRefresh {
 /// How long a signer plugin a re-resolution replaced is kept alive after it.
 ///
 /// The proxy may be asking it at that moment, through the conversation the set it just replaced
-/// held, and the supervisor cannot see that from where it stands. A question and its answer are
-/// each bounded by [`crate::sandbox::signer::SIGN_DEADLINE`], so twice that lets one asked just
-/// before the replacement be answered. A request that holds the old set longer than that before it
+/// held, and the supervisor cannot see that from where it stands. A question and its answer share
+/// one [`crate::sandbox::signer::SIGN_DEADLINE`], and the last wait on the socket may outlast it by
+/// as much again, so twice that lets one asked just before the replacement be answered. A request that holds the old set longer than that before it
 /// asks is refused rather than signed with the key that was just replaced.
 const RETIRE_AFTER: std::time::Duration = crate::sandbox::signer::SIGN_DEADLINE.saturating_mul(2);
 

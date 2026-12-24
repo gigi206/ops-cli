@@ -186,7 +186,11 @@ An answer may carry a `label`, the plugin's own account of what it formed (the r
 and service a signature was scoped to, the identity it signed as). It is appended after
 what sbx observed, never before, and the whole line is scrubbed of every credential the
 launch declared: a plugin that echoed the key it was handed writes `${name}` into the
-record, not the key.
+record, not the key. The reason a plugin gives when it declines at the start is scrubbed of
+that key too, before the launch prints it.
+
+A plugin has ten seconds to answer, at the start and for each request: an answer that is not
+whole by then fails the launch, or refuses the request and every later one to that host.
 
 ## The published signer
 
