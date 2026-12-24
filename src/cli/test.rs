@@ -153,12 +153,10 @@ fn parse_net_test_args(args: &[OsString]) -> Result<NetTestArgs<'_>, Vec<String>
                 app = Some(name.to_string());
             }
             Some("--method") | Some("-X") => {
-                let Some(m) = it.next().and_then(|n| n.to_str()) else {
-                    return Err(vec![
-                        "sbx: test net: `--method` needs an HTTP verb (e.g. GET, POST)".to_string(),
-                    ]);
-                };
-                method = m.to_ascii_uppercase();
+                let verb = "an HTTP verb (e.g. GET, POST)";
+                method = crate::cli::option_value(it.next(), "test net", "--method", verb)
+                    .map_err(|why| vec![why])?
+                    .to_ascii_uppercase();
             }
             Some(flag) if flag.starts_with('-') => {
                 return Err(vec![
@@ -833,6 +831,18 @@ fn parse_proc_test_args(args: &[OsString]) -> Result<ProcTestArgs<'_>, Vec<Strin
             format!("sbx: usage: {}", help::synopsis_of(&["test", "proc"])),
         ]
     };
+    // The value of the option at `at`: one that is empty names nothing.
+    let value_of = |at: usize, flag: &str, what: &str| {
+        let why = match crate::cli::option_value(args.get(at + 1), "test proc", flag, what) {
+            Ok("") => format!("sbx: test proc: `{flag}` needs {what}"),
+            Ok(value) => return Ok(value.to_string()),
+            Err(why) => why,
+        };
+        Err(vec![
+            why,
+            format!("sbx: usage: {}", help::synopsis_of(&["test", "proc"])),
+        ])
+    };
     let mut app: Option<String> = None;
     let mut caller: Vec<String> = Vec::new();
     let mut program: Option<&str> = None;
@@ -840,34 +850,13 @@ fn parse_proc_test_args(args: &[OsString]) -> Result<ProcTestArgs<'_>, Vec<Strin
     while i < args.len() {
         match args[i].to_str() {
             Some("-a") | Some("--app") => {
-                match crate::cli::option_value(args.get(i + 1), "test proc", "--app", "an app name")
-                {
-                    Ok(name) if !name.is_empty() => {
-                        app = Some(name.to_string());
-                        i += 2;
-                    }
-                    refused => {
-                        return Err(vec![
-                            refused.err().unwrap_or_else(|| {
-                                "sbx: test proc: `--app` needs an app name".to_string()
-                            }),
-                            format!("sbx: usage: {}", help::synopsis_of(&["test", "proc"])),
-                        ]);
-                    }
-                }
+                app = Some(value_of(i, "--app", "an app name")?);
+                i += 2;
             }
-            Some("--caller") => match args.get(i + 1).and_then(|a| a.to_str()) {
-                Some(path) if !path.is_empty() => {
-                    caller.push(path.to_string());
-                    i += 2;
-                }
-                _ => {
-                    return Err(vec![
-                        "sbx: test proc: --caller needs a program path".to_string(),
-                        format!("sbx: usage: {}", help::synopsis_of(&["test", "proc"])),
-                    ]);
-                }
-            },
+            Some("--caller") => {
+                caller.push(value_of(i, "--caller", "a program path")?);
+                i += 2;
+            }
             // Refused rather than taken for the program, like its egress sibling: a mistyped flag
             // must not silently become the thing under test.
             Some(flag) if flag.starts_with('-') => {
@@ -1424,8 +1413,17 @@ mod tests {
             r#"sbx: test proc: at most one program, and "git" is a second one"#
         );
         // A flag with no value is refused rather than swallowing the program.
-        refused(&["curl", "--caller"]);
-        refused(&["curl", "-a"]);
+        for (flag, needs) in [("--caller", "a program path"), ("--app", "an app name")] {
+            for args in [
+                &["curl", flag][..],
+                &["curl", flag, ""],
+                &[flag, "--json", "curl"],
+            ] {
+                let why = &refused(args)[0];
+                let said = format!("sbx: test proc: `{flag}` needs {needs}");
+                assert!(why.starts_with(&said), "{args:?}: {why}");
+            }
+        }
     }
 
     #[test]

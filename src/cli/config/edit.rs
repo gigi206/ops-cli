@@ -1306,10 +1306,24 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     // the edit brought is told from what the file already held by it.
     let was = config::safety::read_safe_bytes(&path);
     let launch = LaunchRefusals::over(&cwd, &path, Some(&was));
+    let was = was.map_err(|e| e.kind());
     let before = was
+        .as_ref()
         .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
         .unwrap_or_default();
+    // Said where the edit ends the approval the file had, whichever way the editor ended.
+    let note_rearmed = || {
+        let now = || store_dir.as_deref().map(|d| trust::state(d, &gate.config));
+        if was_trusted && now() == Some(trust::TrustState::Changed) {
+            diag::warn(&format!(
+                "your edit re-armed the trust gate for {shown_gate}"
+            ));
+            diag::hint(&format!(
+                "       a launch stops until you run `sbx trust {word}`, which shows what changed"
+            ));
+        }
+    };
     // The flags a command a note below recommends needs to reach the file edited.
     let reach = config::manage::Reach::of(&scope, None, &path);
 
@@ -1396,11 +1410,24 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     // So a non-zero exit stops here, before anything is trusted and before a trust state is
     // reported for an edit that did not happen. It is also the only way this function's own exit
     // code can mean anything, since it returned SUCCESS whatever the editor did.
+    //
+    // It may have saved the file before it failed, so what is said of the file is read off it.
     if !code.success() {
+        let left = match (&was, &config::safety::read_safe_bytes(&path)) {
+            (Ok(was), Ok(now)) if was == now => "was not edited",
+            (Err(std::io::ErrorKind::NotFound), Err(e))
+                if e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                "was not edited"
+            }
+            (Err(_), Err(_)) => "cannot be read, so whether it was edited is not known",
+            _ => "was changed all the same",
+        };
         diag::error(&format!(
-            "sbx: config: the editor `{shown_editor}` exited {code} — {shown} was not edited, and \
+            "sbx: config: the editor `{shown_editor}` failed ({code}) — {shown} {left}, and \
              nothing was trusted"
         ));
+        note_rearmed();
         return ExitCode::FAILURE;
     }
     // The file the editor left, read as the load and the key-writing verbs read it: through the
@@ -1419,7 +1446,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
                 .map(|text| launch.introduced(text))
                 .unwrap_or_default();
             stops.clone_from(&introduced.stops);
-            let notes = config::manage::edit_notes(&path, &before, &saved, &mut stops);
+            let notes = config::manage::edit_notes(&path, before, &saved, &mut stops);
             let left_out = introduced.left_out_beyond(&notes);
             for note in stops.iter().filter(|_| !reviewed) {
                 diag::note(note);
@@ -1485,16 +1512,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
             return code;
         }
     } else if was_trusted {
-        // Only warn if the edit actually changed the file (the verdict is now Changed).
-        let now = store_dir.as_deref().map(|d| trust::state(d, &gate.config));
-        if now == Some(trust::TrustState::Changed) {
-            diag::warn(&format!(
-                "your edit re-armed the trust gate for {shown_gate}"
-            ));
-            diag::hint(&format!(
-                "       a launch stops until you run `sbx trust {word}`, which shows what changed"
-            ));
-        }
+        note_rearmed();
     } else if holds_security_fields(&path) {
         // The note `set` gives a security field it writes to an untrusted file, for the state the
         // editor leaves: fields that apply only once the file is trusted, or, where no trust can be

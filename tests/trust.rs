@@ -78,6 +78,65 @@ fn trust_without_a_terminal_or_yes_shows_the_contents_and_records_nothing() {
     assert_eq!(marker_count(state.path()), 0, "nothing was trusted");
 }
 
+/// An editor can save the file and then fail, so what is said of the file comes from the file: one
+/// that was changed is not said to be as it was, and a trusted one is said to need a new approval.
+/// Either way the command fails and nothing is trusted.
+#[test]
+fn an_editor_that_fails_is_not_taken_for_one_that_saved_nothing() {
+    for (held, script, left, rearmed) in [
+        (Some("gpu = true\n"), ":", "was not edited", false),
+        (None, ":", "was not edited", false),
+        (
+            Some("gpu = true\n"),
+            "echo 'gpu = false' > \"$1\"",
+            "was changed all the same",
+            true,
+        ),
+        // A config that is gone has nothing to approve again.
+        (
+            Some("gpu = true\n"),
+            "rm \"$1\"",
+            "was changed all the same",
+            false,
+        ),
+        (
+            None,
+            "echo 'gpu = true' > \"$1\"",
+            "was changed all the same",
+            false,
+        ),
+    ] {
+        let (state, proj) = (TmpDir::new("trust"), TmpDir::new("trust"));
+        let run = |args: &[&str]| {
+            sbx()
+                .args(args)
+                .current_dir(proj.path())
+                .env("XDG_STATE_HOME", state.path())
+                .env_remove("VISUAL")
+                .env("EDITOR", "sh ./editor.sh")
+                .output()
+                .expect("spawn sbx")
+        };
+        if let Some(held) = held {
+            std::fs::write(proj.path().join(".sbx.toml"), held).unwrap();
+            assert!(run(&["trust", "--yes"]).status.success());
+        }
+        let approved = marker_count(state.path());
+        std::fs::write(proj.path().join("editor.sh"), format!("{script}\nexit 3\n")).unwrap();
+        let out = run(&["config", "edit", "--trust", "--yes"]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        let case = format!("{held:?}, `{script}`:\n{said}");
+        assert_eq!(out.status.code(), Some(1), "{case}");
+        assert!(said.contains("failed (exit status: 3)"), "{case}");
+        assert!(
+            said.contains(&format!("{left}, and nothing was trusted")),
+            "{case}"
+        );
+        assert_eq!(said.contains("re-armed the trust gate"), rearmed, "{case}");
+        assert_eq!(marker_count(state.path()), approved, "{case}");
+    }
+}
+
 /// The scenario the review exists for, end to end: a trusted config gains a bind it was not
 /// approved with; the launch-time warning names the path, and the re-approval shows the line.
 #[test]

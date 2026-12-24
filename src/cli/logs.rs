@@ -1077,13 +1077,16 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            Some("--feed") => match rest.next().and_then(|v| v.to_str()) {
-                Some(v) => only = Some(v.split(',').map(|s| s.trim().to_string()).collect()),
-                None => {
-                    diag::error("sbx: logs: --feed takes a comma-separated list of feed names");
-                    return ExitCode::from(2);
+            Some("--feed") => {
+                let names = "a comma-separated list of feed names";
+                match crate::cli::option_value(rest.next(), "logs", "--feed", names) {
+                    Ok(v) => only = Some(v.split(',').map(|s| s.trim().to_string()).collect()),
+                    Err(why) => {
+                        diag::error(&why);
+                        return ExitCode::from(2);
+                    }
                 }
-            },
+            }
             Some(s) if !s.starts_with('-') => {
                 if id.is_some() {
                     diag::error(&format!(

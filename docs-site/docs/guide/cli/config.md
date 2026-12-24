@@ -462,6 +462,9 @@ grants, as [`sbx trust`](trust) does (the lines changed since it was last approv
 every line when nothing was), and asks you to confirm. Without a terminal it refuses
 unless `--yes` is given. What is trusted is the contents it showed, so a change made after
 that is not; a file that already matches its approval is re-recorded without a question.
+
+An editor that fails ends the command with exit code 1, and nothing is trusted. It may have
+saved the file first, so sbx says whether the file was changed.
 An editor that exits with an error stops there, with exit code 1 and nothing trusted.
 
 All of this is about a gated file. The global config is trusted by location, exactly as

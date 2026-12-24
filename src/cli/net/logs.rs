@@ -101,8 +101,8 @@ fn parse_log_args(args: &[OsString]) -> Result<LogView, String> {
                     Some(crate::cli::option_text(it.next(), "--app", "an app name")?.to_string());
             }
             Some("--host") => {
-                let h = it.next().ok_or("`--host` needs a hostname")?;
-                v.host = Some(h.to_string_lossy().into_owned());
+                v.host =
+                    Some(crate::cli::option_text(it.next(), "--host", "a hostname")?.to_string());
             }
             Some("--verdict") => {
                 let val = it
