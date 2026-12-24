@@ -279,12 +279,15 @@ fn build_exact(
             continue;
         }
         let segs = canonical_segments(e.path.as_deref().unwrap_or("/"));
-        if !written_as_is(&segs) {
+        let path = exact_path(e.path.as_deref());
+        let rule = format!("{{{method}}} {host}{path}");
+        // A rule is read without the blanks at its ends, so a path that ends on one would be
+        // learned as a rule for the path before it.
+        if !written_as_is(&segs) || rule.trim() != rule {
             notes.push(unwritable_path(host, e, "exact"));
             continue;
         }
-        let path = exact_path(e.path.as_deref());
-        rules.insert(format!("{{{method}}} {host}{path}"));
+        rules.insert(rule);
     }
 }
 
@@ -1443,11 +1446,20 @@ mod tests {
 
     /// Every rule `exact` learns admits the request it came from and no other path. A path whose
     /// decoded segments a rule cannot spell back is skipped with a note quoting the path as logged:
-    /// a decoded `*` as the last segment is the subtree wildcard, and a decoded `%` re-reads as an
-    /// escape naming another path.
+    /// a decoded `*` as the last segment is the subtree wildcard, a decoded `%` re-reads as an
+    /// escape naming another path, and a blank at the end is dropped when the rule is read.
     #[test]
     fn exact_learns_only_a_rule_that_admits_its_own_request_and_nothing_else() {
-        for path in ["/v1/chat", "/a%2Fb", "/v1/%2A", "/%2541", "/a%2A"] {
+        for path in [
+            "/v1/chat",
+            "/a%2Fb",
+            "/v1/%2A",
+            "/%2541",
+            "/a%2A",
+            "/v1/keys%20",
+            "/v1/keys%C2%A0",
+            "/v1%20/keys",
+        ] {
             let out = synthesize(
                 &[ev(
                     "api.test",
@@ -1462,7 +1474,14 @@ mod tests {
             let shown = (&out.rules, &out.notes);
             for rule in &out.rules {
                 assert!(admits(rule, path), "{rule} must admit {path}");
-                for other in ["/v1/other", "/v1/chat/x", "/A", "/a/b/c", "/zzz"] {
+                for other in [
+                    "/v1/other",
+                    "/v1/chat/x",
+                    "/A",
+                    "/a/b/c",
+                    "/zzz",
+                    "/v1/keys",
+                ] {
                     if canonical_segments(other) != canonical_segments(path) {
                         assert!(
                             !admits(rule, other),
@@ -1486,6 +1505,8 @@ mod tests {
             ("/a%2Fb", true),
             ("/v1/%2A", false),
             ("/%2541", false),
+            ("/v1/keys%20", false),
+            ("/v1%20/keys", true),
         ] {
             let out = synthesize(
                 &[ev(
