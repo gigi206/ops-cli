@@ -699,7 +699,8 @@ pub(super) fn warn_resolver_bindings(
     raw: &RawSecretDefaults,
     plugins: &PluginRegistry,
 ) {
-    for scheme in raw.resolver.keys() {
+    for (scheme, binding) in &raw.resolver {
+        let source = super::load::entry_source(source, binding.from_bundle.as_deref());
         // A built-in has a binding table of its own, with a shape this one cannot express. Two
         // mechanisms for one expansion is the ambiguity; say which table is the real one.
         if matches!(scheme.as_str(), "env" | "file" | "sops") {

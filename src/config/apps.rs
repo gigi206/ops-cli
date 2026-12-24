@@ -1293,8 +1293,7 @@ fn app_secret_defaults(
 ) -> SecretDefaults {
     match section.and_then(|section| section.defaults.as_ref()) {
         Some(raw) => {
-            let source = load::entry_source(source, raw.from_bundle.as_deref());
-            warn_resolver_bindings(warnings, &source, raw, plugins);
+            warn_resolver_bindings(warnings, source, raw, plugins);
             base_defaults.merged_with(raw)
         }
         None => base_defaults.clone(),

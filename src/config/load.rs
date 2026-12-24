@@ -2667,7 +2667,8 @@ pub(super) fn expand_bundles(
             // neither by design, so writing one is a natural mistake that changed nothing and said
             // nothing.
             notes.extend(unread_bundle_keys(name, &bundle));
-            // Stamp each declared operation, each host secret and the resolver defaults with the
+            carry_secret_shape(&mut bundle);
+            // Stamp each declared operation, each host secret and each resolver binding with the
             // bundle they came from, here — the fold below makes a bundle's entry indistinguishable
             // from one the app wrote itself, which is the point everywhere except when a reader
             // asks where an entry is declared, or a warning about it names its file
@@ -2681,17 +2682,18 @@ pub(super) fn expand_bundles(
                 }
             }
             if let Some(section) = bundle.secret.as_mut() {
+                // Named and taken out here: the fold makes one table of several bundles' and the
+                // app's, where a key no longer says who wrote it.
                 if let Some(defaults) = section.defaults.as_mut() {
-                    defaults.from_bundle = Some(name.clone());
-                }
-                for entry in section.hosts.values_mut() {
-                    let entries = match entry {
-                        schema::RawHostSecrets::One(one) => std::slice::from_mut(one),
-                        schema::RawHostSecrets::Many(many) => many.as_mut_slice(),
-                    };
-                    for raw in entries {
-                        raw.from_bundle = Some(name.clone());
+                    let source = bundle_source(name);
+                    notes.extend(super::take_unknown_default_keys(&source, defaults));
+                    for binding in defaults.resolver.values_mut() {
+                        binding.from_bundle = Some(name.clone());
                     }
+                }
+                let entries = section.hosts.values_mut();
+                for raw in entries.flat_map(schema::RawHostSecrets::entries_mut) {
+                    raw.from_bundle = Some(name.clone());
                 }
             }
             // The keys sbx does not know in a resolver table are stamped too, and moved out of the
@@ -2728,7 +2730,7 @@ pub(super) fn expand_bundles(
                 }
             }
             origin.absorb(name, &bundle);
-            absorb_bundle(&mut acc, bundle, &mut notes);
+            absorb_bundle(&mut acc, name, bundle, &mut notes);
         }
         if let Some(lost) = fold_bundle_into_app(app, acc, origin, &mut notes, layer) {
             fold.lost_egress
@@ -3093,9 +3095,99 @@ fn fold_resolver_tables(
     }
 }
 
-/// Merge `higher` onto `acc` with `higher` winning per key — the "a later `use` entry overrides an
-/// earlier one" half of the fold. A tool is won by name over every table ([`yield_tools`]).
-fn absorb_bundle(acc: &mut RawBundle, higher: RawBundle, notes: &mut Vec<String>) {
+/// Take the `header` and the `type` out of `bundle`'s `[secret.defaults]`, and write them on each
+/// credential of it that names none, those its operations inject included. They say how the tool's
+/// service takes a credential: no other bundle and no app it is folded with changes that, and no
+/// credential of theirs is sent under a header chosen for this one. What the table says of where a
+/// credential is read is a machine's to set, and folds by field ([`fold_secret_defaults`]).
+///
+/// A signed credential takes neither, and is left without.
+fn carry_secret_shape(bundle: &mut RawBundle) {
+    let Some(defaults) = bundle.secret.as_mut().and_then(|s| s.defaults.as_mut()) else {
+        return;
+    };
+    let (header, value_type) = (defaults.header.take(), defaults.value_type.take());
+    let hosts = bundle.secret.iter_mut().flat_map(|s| s.hosts.values_mut());
+    let tasks = bundle.task.iter_mut().flat_map(|t| t.tasks.values_mut());
+    let entries = hosts.chain(tasks.flat_map(|task| task.inject.values_mut()));
+    for raw in entries.flat_map(schema::RawHostSecrets::entries_mut) {
+        if raw.sign.is_some() {
+            continue;
+        }
+        if raw.header.is_none() {
+            raw.header.clone_from(&header);
+        }
+        if raw.value_type.is_none() {
+            raw.value_type.clone_from(&value_type);
+        }
+    }
+}
+
+/// Fold `lower`, the `[secret.defaults]` of a bundle, under `over`, that of `whose`: field by field,
+/// as a project's lies over the global one ([`super::secrets::SecretDefaults::merged_with`]). `lower`
+/// says where a terse `key` is read and no more ([`carry_secret_shape`]), so a field that `over` sets
+/// otherwise is named: the credentials of that bundle are read from elsewhere than it says.
+fn fold_secret_defaults(
+    over: &mut Option<schema::RawSecretDefaults>,
+    lower: Option<schema::RawSecretDefaults>,
+    whose: &str,
+    notes: &mut Vec<String>,
+) {
+    let Some(lower) = lower else { return };
+    let Some(over) = over else {
+        *over = Some(lower);
+        return;
+    };
+    let mut replaced = Vec::new();
+    if over.order.is_empty() {
+        over.order = lower.order;
+    } else if !lower.order.is_empty() && lower.order != over.order {
+        replaced.push("`order`".to_string());
+    }
+    match (&over.sops, lower.sops) {
+        (None, under) => over.sops = under,
+        (Some(own), Some(under)) if own.file != under.file => replaced.push("`sops.file`".into()),
+        _ => {}
+    }
+    match (&mut over.env, lower.env) {
+        (own @ None, under) => *own = under,
+        (Some(own), Some(under)) if own.case.is_none() => own.case = under.case,
+        (Some(own), Some(under)) if under.case.is_some() && own.case != under.case => {
+            replaced.push("`env.case`".into());
+        }
+        _ => {}
+    }
+    match (&over.file, lower.file) {
+        (None, under) => over.file = under,
+        (Some(own), Some(under)) if own.dir != under.dir => replaced.push("`file.dir`".into()),
+        _ => {}
+    }
+    for (scheme, under) in lower.resolver {
+        match over.resolver.entry(scheme) {
+            std::collections::btree_map::Entry::Vacant(free) => {
+                free.insert(under);
+            }
+            std::collections::btree_map::Entry::Occupied(own) => {
+                if own.get().locator != under.locator {
+                    let path = ["resolver".to_string(), own.key().clone()];
+                    replaced.push(format!("`{}`", schema::render_path(&path)));
+                }
+            }
+        }
+    }
+    if !replaced.is_empty() {
+        notes.push(format!(
+            "{whose} sets {} under `[secret.defaults]` otherwise than a bundle it overrides — a \
+             credential that bundle declares with a `key` is read as {whose} says",
+            replaced.join(", ")
+        ));
+    }
+}
+
+/// Merge `higher`, the bundle `name`, onto `acc` with `higher` winning per key — the "a later `use`
+/// entry overrides an earlier one" half of the fold. A tool is won by name over every table
+/// ([`yield_tools`]).
+fn absorb_bundle(acc: &mut RawBundle, name: &str, higher: RawBundle, notes: &mut Vec<String>) {
     yield_tools(acc, &higher.packages, &higher.flakes);
     acc.packages.extend(higher.packages);
     acc.accepts_fresh_releases
@@ -3125,12 +3217,13 @@ fn absorb_bundle(acc: &mut RawBundle, higher: RawBundle, notes: &mut Vec<String>
         let under = std::mem::replace(into, over);
         fold_resolver_tables(into, under);
     }
-    if let Some(secret) = higher.secret {
+    if let Some(mut secret) = higher.secret {
         match acc.secret.as_mut() {
             Some(base) => {
-                if secret.defaults.is_some() {
-                    base.defaults = secret.defaults;
-                }
+                let lower = base.defaults.take();
+                let whose = bundle_source(name);
+                fold_secret_defaults(&mut secret.defaults, lower, &whose, notes);
+                base.defaults = secret.defaults;
                 merge_entries(
                     &mut base.hosts,
                     secret.hosts,
@@ -3203,9 +3296,7 @@ fn fold_bundle_into_app(
     if let Some(secret) = acc.secret {
         match app.secret.as_mut() {
             Some(own) => {
-                if own.defaults.is_none() {
-                    own.defaults = secret.defaults;
-                }
+                fold_secret_defaults(&mut own.defaults, secret.defaults, "this app", notes);
                 merge_entries(
                     &mut own.hosts,
                     secret.hosts,
@@ -4062,6 +4153,159 @@ mod tests {
             let app = &resolved.apps["demo"];
             assert_eq!((app.secrets.len(), app.tasks.len()), (left, left), "{by}");
             assert!(app.secrets.iter().all(|s| s.by == ["gh"]), "{by}");
+        }
+    }
+
+    /// A bundle's credentials keep the `header` and the `type` its own `[secret.defaults]` gives
+    /// them, those an operation injects included, whatever another bundle or the app sets. None is
+    /// lent: a credential of the app or of another bundle that names no header takes the app's
+    /// default, or is left out when there is none. A signed one takes neither.
+    #[test]
+    fn a_bundles_credentials_keep_the_shape_its_own_defaults_give_them() {
+        let shaped =
+            |name: &str| format!("[secret.defaults]\nheader = \"X-{name}\"\ntype = \"raw\"\n");
+        let carries = |name: &str, defaults: &str| {
+            let text = format!(
+                "{defaults}[secret.\"{name}.test\"]\nfrom = \"env://K\"\n\
+                 [[secret.\"signed.test\"]]\nfrom = \"env://K\"\nsign = \"s\"\n\
+                 [task.{name}]\ncmd = [\"/bin/true\"]\nnetwork = [\"{name}.test\"]\n\
+                 [task.{name}.inject.\"{name}.test\"]\nfrom = \"env://K\"\n"
+            );
+            schema::parse_bundle(text.as_bytes()).expect("the bundle parses")
+        };
+        let bundles = [
+            ("a", carries("a", &shaped("a"))),
+            ("b", carries("b", &shaped("b"))),
+            ("c", carries("c", "")),
+        ];
+        for uses in [["a", "b", "c"], ["c", "b", "a"]] {
+            for own in [None, Some("app")] {
+                let text = format!(
+                    "cmd = \"demo\"\nnetwork = \"deny\"\n{}[secret.\"app.test\"]\n\
+                     from = \"env://K\"\n",
+                    own.map_or(String::new(), shaped)
+                );
+                let mut app = schema::parse_app(text.as_bytes()).expect("the profile parses");
+                app.uses = uses.iter().map(ToString::to_string).collect();
+                let (app, _) = fold_one(app, &bundles);
+                let signed = &mut app.secret.clone().expect("the credentials").hosts;
+                for raw in signed.get_mut("signed.test").expect("it").entries_mut() {
+                    assert_eq!((&raw.header, &raw.value_type), (&None, &None));
+                }
+                let mut global = RawConfig::default();
+                global.app.insert("demo".to_string(), app);
+                let resolved = resolve(global, None, &PluginRegistry::default());
+                let app = &resolved.apps["demo"];
+                let sent = |set: &[super::super::HeaderSecret]| {
+                    let one = |s: &super::super::HeaderSecret| (s.to.to_string(), s.header.clone());
+                    set.iter().map(one).collect::<BTreeMap<_, _>>()
+                };
+                let to = |name: &str, header: &str| {
+                    (format!("https://{name}.test"), format!("X-{header}"))
+                };
+                let mut expected = BTreeMap::from([to("a", "a"), to("b", "b")]);
+                if own.is_some() {
+                    expected.extend([to("c", "app")]);
+                }
+                let injected: Vec<_> = app.tasks.iter().map(|t| sent(&t.injections)).collect();
+                let injected: BTreeMap<_, _> = injected.into_iter().flatten().collect();
+                assert_eq!(injected, expected, "{uses:?} {own:?}: {:?}", app.warnings);
+                if own.is_some() {
+                    expected.extend([to("app", "app")]);
+                }
+                assert_eq!(sent(&app.secrets), expected, "{uses:?} {own:?}");
+            }
+        }
+    }
+
+    /// Where a credential is read folds by field, a later bundle's over an earlier one's and the
+    /// app's over both. A field written otherwise than a bundle's is named, and one written alike or
+    /// on one side alone is not. A key sbx does not know is named by the bundle that wrote it, and
+    /// the app's own stay the app's.
+    #[test]
+    fn where_a_bundle_reads_its_credentials_folds_by_field() {
+        let table = |lines: &str| format!("[secret.defaults]\n{lines}");
+        let bundle =
+            |lines: &str| schema::parse_bundle(table(lines).as_bytes()).expect("the bundle parses");
+        const SOPS: &str = "order = [\"sops\"]\nsops = { file = \"a.yaml\", typo_a = 1 }\n";
+        const REST: &str = "env = { case = \"upper\" }\nfile = { dir = \"/a\" }\n\
+             resolver.vault = { locator = \"a/{key}\" }\n";
+        const ALL: [&str; 5] = [
+            "order",
+            "sops.file",
+            "env.case",
+            "file.dir",
+            "resolver.vault",
+        ];
+        for (over, replaced) in [
+            ("", &[][..]),
+            ("typo_own = 1\n", &[]),
+            ("env = {}\n", &[]),
+            ("order = [\"sops\"]\nenv = { case = \"upper\" }\n", &[]),
+            ("resolver.other = {}\n", &[]),
+            ("order = [\"env\"]\n", &["order"]),
+            ("resolver.vault = {}\n", &["resolver.vault"]),
+            (
+                "order = [\"file\"]\nsops = { file = \"b\" }\nenv = { case = \"lower\" }\n\
+                 file = { dir = \"/b\" }\nresolver.vault = { locator = \"b/{key}\" }\n",
+                &ALL,
+            ),
+        ] {
+            let lower = format!("{SOPS}{REST}");
+            // The same table as the app's, then as a later bundle's.
+            for whose in ["this app", "bundle `b`"] {
+                let own = if whose == "this app" { over } else { "" };
+                let text = format!("cmd = \"demo\"\nuse = [\"a\", \"b\"]\n{}", table(own));
+                let app = schema::parse_app(text.as_bytes()).expect("the profile parses");
+                let later = if own == over { "" } else { over };
+                let (app, notes) = expand_one(app, &[("a", bundle(&lower)), ("b", bundle(later))]);
+                let folded = app.secret.unwrap().defaults.unwrap();
+                let merged = schema::RawSecretDefaults::default();
+                let as_layers = [&lower, over].map(|lines| {
+                    let read = schema::parse_bundle(table(lines).as_bytes()).unwrap();
+                    read.secret.unwrap().defaults.unwrap()
+                });
+                let expected = super::super::secrets::SecretDefaults::from_raw(&merged)
+                    .merged_with(&as_layers[0])
+                    .merged_with(&as_layers[1]);
+                assert_eq!(
+                    super::super::secrets::SecretDefaults::from_raw(&folded),
+                    expected,
+                    "{whose}: {over}"
+                );
+                let told: Vec<_> = notes
+                    .iter()
+                    .filter(|n| n.contains("otherwise than"))
+                    .collect();
+                assert_eq!(
+                    told.len(),
+                    usize::from(!replaced.is_empty()),
+                    "{over}: {notes:?}"
+                );
+                for field in ALL {
+                    let named = told
+                        .iter()
+                        .any(|n| n.starts_with(whose) && n.contains(&format!("`{field}`")));
+                    assert_eq!(
+                        named,
+                        replaced.contains(&field),
+                        "{over}: {field}: {notes:?}"
+                    );
+                }
+                let by = |of: &str, key: &str| {
+                    let label = format!("{of}: ignoring unknown key `{key}`");
+                    notes.iter().filter(|n| n.starts_with(&label)).count()
+                };
+                assert_eq!(by("bundle `a`", "typo_a"), 1, "{over}: {notes:?}");
+                let typo = over.contains("typo_own");
+                let app_wrote = typo && own == over;
+                assert_eq!(
+                    by("bundle `b`", "typo_own"),
+                    usize::from(typo && !app_wrote)
+                );
+                assert_eq!(folded.rest.contains_key("typo_own"), app_wrote);
+                assert!(folded.sops.is_some_and(|sops| sops.rest.is_empty()));
+            }
         }
     }
 

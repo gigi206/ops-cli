@@ -252,6 +252,12 @@ reservation of the same destination overrides an earlier one's, and the app's ow
 `[network.reserve]` entry overrides both. The destination is compared by host and port, so two
 spellings of one (`codeload.github.com` and `https://codeload.github.com`) are one entry.
 
+A bundle's [`[secret.defaults]`](secret#secretdefaults) is overridden by field. Its `header` and
+`type` say how the tool's service takes a credential, so the bundle's own credentials keep them,
+whatever another bundle or the app sets, and lend them to no other credential. `order` and the resolver bindings say where a credential
+is read on this machine: a later bundle's override an earlier one's, the app's override both, and
+the app is told when one that a bundle set is replaced by another.
+
 ```toml
 # bundles/git-tools.toml
 allow = ["*.github.com"]

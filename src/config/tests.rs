@@ -12738,7 +12738,7 @@ fn raw_plugin_defaults(order: &[&str], scheme: &str, locator: Option<&str>) -> R
         scheme.to_string(),
         RawResolverDefaults {
             locator: locator.map(str::to_string),
-            rest: BTreeMap::new(),
+            ..Default::default()
         },
     );
     RawSecretDefaults {
@@ -13888,14 +13888,14 @@ fn a_project_binds_one_scheme_without_unbinding_the_others() {
                 "keepassxc".to_string(),
                 RawResolverDefaults {
                     locator: Some("shared.kdbx/{key}".into()),
-                    rest: BTreeMap::new(),
+                    ..Default::default()
                 },
             ),
             (
                 "pass".to_string(),
                 RawResolverDefaults {
                     locator: Some("team/{key}".into()),
-                    rest: BTreeMap::new(),
+                    ..Default::default()
                 },
             ),
         ]),

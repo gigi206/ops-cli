@@ -1640,6 +1640,16 @@ pub(crate) enum RawHostSecrets {
     Many(Vec<RawHostSecret>),
 }
 
+impl RawHostSecrets {
+    /// The entries, in either form.
+    pub(crate) fn entries_mut(&mut self) -> &mut [RawHostSecret] {
+        match self {
+            RawHostSecrets::One(one) => std::slice::from_mut(one),
+            RawHostSecrets::Many(many) => many,
+        }
+    }
+}
+
 /// One credential bound to a host (the host is the section key, so there is no `to` field). The
 /// source is either the terse `key` (expanded through `[secret.defaults]`) or an explicit `from`
 /// resolver ref/chain — exactly one of the two. `header`/`type`/`prefix` shape what is set.
@@ -1765,10 +1775,6 @@ pub(crate) struct RawSecretDefaults {
     /// rather than leaving two mechanisms to disagree over the same expansion.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) resolver: BTreeMap<String, RawResolverDefaults>,
-    /// The bundle this table was folded into an app from, or `None` when the layer wrote it itself:
-    /// what [`RawHostSecret::from_bundle`] is to an entry beside it.
-    #[serde(skip)]
-    pub(crate) from_bundle: Option<String>,
     /// Unknown keys in this table, kept so they can be reported.
     #[serde(flatten)]
     pub(crate) rest: BTreeMap<String, RawIgnored>,
@@ -1814,6 +1820,10 @@ pub(crate) struct RawResolverDefaults {
     /// A template that never writes `{key}` is refused: it would hand every terse key the same
     /// locator, so one entry's secret would silently answer for another's.
     pub(crate) locator: Option<String>,
+    /// The bundle this binding was folded into an app from, or `None` when the layer wrote it
+    /// itself: what [`RawHostSecret::from_bundle`] is to a credential.
+    #[serde(skip)]
+    pub(crate) from_bundle: Option<String>,
     /// Unknown keys in this table, kept so they can be reported.
     #[serde(flatten)]
     pub(crate) rest: BTreeMap<String, RawIgnored>,

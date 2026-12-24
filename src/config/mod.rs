@@ -4247,28 +4247,36 @@ fn warn_unknown_entry_keys(
         }
     }
     if let Some(defaults) = tables.defaults.filter(|_| whole) {
-        let source = load::entry_source(source, defaults.from_bundle.as_deref());
-        let mut report = |at: &[&str], keys| {
-            report(
-                &source,
-                &under_table(&[&["secret", "defaults"], at].concat()),
-                keys,
-            );
-        };
-        report(&[], &defaults.rest);
-        if let Some(sops) = &defaults.sops {
-            report(&["sops"], &sops.rest);
-        }
-        if let Some(env) = &defaults.env {
-            report(&["env"], &env.rest);
-        }
-        if let Some(file) = &defaults.file {
-            report(&["file"], &file.rest);
-        }
-        for (scheme, binding) in &defaults.resolver {
-            report(&["resolver", scheme], &binding.rest);
-        }
+        warnings.extend(take_unknown_default_keys(source, &mut defaults.clone()));
     }
+}
+
+/// Take out of `defaults`, the `[secret.defaults]` of `source`, every key sbx does not know, its
+/// own and those of each resolver's binding, and name them ([`unknown_key`]).
+fn take_unknown_default_keys(
+    source: &str,
+    defaults: &mut schema::RawSecretDefaults,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    let mut take = |at: &[&str], keys: &mut BTreeMap<String, schema::RawIgnored>| {
+        let under = under_table(&[&["secret", "defaults"], at].concat());
+        let taken = std::mem::take(keys);
+        notes.extend(taken.keys().map(|key| unknown_key(source, key, &under)));
+    };
+    take(&[], &mut defaults.rest);
+    if let Some(sops) = &mut defaults.sops {
+        take(&["sops"], &mut sops.rest);
+    }
+    if let Some(env) = &mut defaults.env {
+        take(&["env"], &mut env.rest);
+    }
+    if let Some(file) = &mut defaults.file {
+        take(&["file"], &mut file.rest);
+    }
+    for (scheme, binding) in &mut defaults.resolver {
+        take(&["resolver", scheme], &mut binding.rest);
+    }
+    notes
 }
 
 /// Report the keys a `[task.<name>]` entry declared that sbx does not know, the task-scoped half of
