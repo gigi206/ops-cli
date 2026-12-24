@@ -39,7 +39,7 @@
 //! ## Two deliberate departures from the archive's modes
 //!
 //! The owner's read and write bits are **added** to every member, search as well on a directory,
-//! and `setuid`/`setgid` are **removed**.
+//! and `setuid`, `setgid` and the sticky bit are **removed**.
 //!
 //! Adding write is what lets a later layer replace a member of a read-only directory, and it is
 //! what lets the tree be deleted again: a store that cannot be reclaimed without a recursive
@@ -58,8 +58,10 @@
 
 use super::gzip::GzipReader;
 use std::cell::Cell;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufReader};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
@@ -235,8 +237,12 @@ impl<R: io::Read> io::Read for Metered<R> {
 }
 
 /// The prefix a deletion marker carries, and the exact name of the opaque-directory marker.
-const WHITEOUT: &str = ".wh.";
-const OPAQUE: &str = ".wh..wh..opq";
+const WHITEOUT: &[u8] = b".wh.";
+const OPAQUE: &[u8] = b".wh..wh..opq";
+
+/// What the keys of a PAX record describing a sparse file start with, in every version of GNU tar's
+/// form of it.
+const PAX_SPARSE: &[u8] = b"GNU.sparse.";
 
 /// Apply the layer `blob` reads over `root`, creating `root` if it is not there yet.
 ///
@@ -301,18 +307,25 @@ fn unpack<R: io::Read>(layer: R, root: &Path, budget: &mut Budget) -> io::Result
         }
         let path = entry.path()?.into_owned();
         resolvable(&path)?;
+        // GNU tar's PAX form of a sparse file is a regular member under a name of its own
+        // (`GNUSparseFile.<n>/…`), whose data starts with the map of the holes and whose real name
+        // is in the record. The tar reader hands it on as it stands, so written it would be another
+        // file, of another content, and the one the image declares would be missing.
+        if let Some(records) = entry.pax_extensions()?
+            && records
+                .flatten()
+                .any(|record| record.key_bytes().starts_with(PAX_SPARSE))
+        {
+            return Err(io::Error::other(format!(
+                "layer member `{}` is a sparse file in the PAX form GNU tar writes, which this \
+                 unpacker does not read",
+                path.display()
+            )));
+        }
+        // Read as bytes, which is what a name is: the markers are ASCII, and a name that is not
+        // UTF-8 is one an image may give a file.
         let name = match path.file_name() {
-            Some(raw) => match raw.to_str() {
-                Some(name) => name,
-                // A final component that is not UTF-8 cannot be compared against the whiteout
-                // markers, and a name that cannot be read is a name that cannot be checked.
-                None => {
-                    return Err(io::Error::other(format!(
-                        "layer member has an unreadable name: {}",
-                        path.display()
-                    )));
-                }
-            },
+            Some(name) => name.as_bytes(),
             // The archive's own root, `.` or `./`, which a good many images ship as their first
             // member: it names the directory the unpack is already writing into. There is nothing
             // to create and no marker to read, so skipping it is the whole of the handling. Refusing
@@ -348,14 +361,14 @@ fn unpack<R: io::Read>(layer: R, root: &Path, budget: &mut Budget) -> io::Result
             // A whiteout deletes the entry beside it that it names. An empty name or `.` would name
             // the directory it sits in and remove it whole, and `..` the one above: none is an entry
             // beside the marker.
-            if matches!(target, "" | "." | "..") {
+            if matches!(target, b"" | b"." | b"..") {
                 return Err(io::Error::other(format!(
                     "layer member `{}` is a whiteout that names no entry beside it",
                     path.display()
                 )));
             }
             let parent = path.parent().unwrap_or(Path::new(""));
-            let dest = safe_path(root, &parent.join(target))?;
+            let dest = safe_path(root, &parent.join(OsStr::from_bytes(target)))?;
             // A whiteout reaches only what the layers below put there: an entry its own layer
             // wrote stays, and a directory its layer wrote loses only what a lower one left in it.
             if !written.holds(&dest) {

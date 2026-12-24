@@ -1068,6 +1068,65 @@ fn a_pax_global_header_is_skipped_rather_than_refusing_the_image() {
     assert!(!root.join("pax_global_header").exists());
 }
 
+/// GNU tar's PAX form of a sparse file is a regular member under another name, its data headed by a
+/// map of the holes: written as it stands, the file the image declares would be missing and another
+/// would be there. Each version of the form is refused by the record that names it.
+#[test]
+fn a_sparse_file_in_the_pax_form_is_refused_by_name() {
+    for key in ["GNU.sparse.major", "GNU.sparse.map", "GNU.sparse.size"] {
+        let tmp = crate::testutil::TmpDir::new();
+        let root = tmp.join("root");
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([("mtime", &b"1"[..]), (key, &b"1"[..])])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(4);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "GNUSparseFile.7/disk.img", &b"1\n0\n"[..])
+            .unwrap();
+        let err = apply_tar(tmp.path(), &root, &builder.into_inner().unwrap()).expect_err(key);
+        let said = err.to_string();
+        assert!(
+            said.contains("GNUSparseFile.7/disk.img") && said.contains("sparse"),
+            "{key}: {said}"
+        );
+        assert!(!root.join("GNUSparseFile.7").exists(), "{key}");
+    }
+}
+
+/// A name is bytes, and an image may give a file one that is not UTF-8. It is written under those
+/// bytes, and the marker naming them deletes it and nothing else.
+#[test]
+fn a_name_that_is_not_utf_8_is_written_and_deleted_as_its_bytes() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let tmp = crate::testutil::TmpDir::new();
+    let root = tmp.join("root");
+    let member = |name: &[u8]| {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(1);
+        let field = &mut header.as_gnu_mut().expect("a gnu header").name;
+        field[..name.len()].copy_from_slice(name);
+        header.set_cksum();
+        let mut builder = tar::Builder::new(Vec::new());
+        builder.append(&header, &b"x"[..]).unwrap();
+        builder.into_inner().unwrap()
+    };
+    let named = |name: &[u8]| root.join(std::ffi::OsStr::from_bytes(name));
+    apply_tar(tmp.path(), &root, &member(b"caf\xe9")).expect("the member is written");
+    apply_tar(tmp.path(), &root, &member(b"caf\xe8")).unwrap();
+    assert!(named(b"caf\xe9").is_file());
+    apply_tar(tmp.path(), &root, &member(b".wh.caf\xe9")).expect("the marker is read");
+    assert!(!named(b"caf\xe9").exists());
+    assert!(named(b"caf\xe8").is_file());
+    assert!(!named(b".wh.caf\xe9").exists());
+}
+
 /// A whiteout names the entry beside it that it deletes, so one naming no entry, or the directory
 /// it sits in, is refused rather than taking that directory with it.
 #[test]

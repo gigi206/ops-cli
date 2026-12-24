@@ -352,7 +352,9 @@ header, which describes the archive rather than a member (`git archive` writes o
 **other** member type stops the unpack and is named, by the type flag its header carries
 (a `Z`, say), rather than being dropped in silence: a member the image declares and the
 cage never sees is a difference between the published image and the tree it runs on, and
-it would surface much later as a missing file nobody can account for.
+it would surface much later as a missing file nobody can account for. For the same reason a
+sparse file in the PAX form (GNU tar's `--sparse --format=posix`) stops it: its record names
+the file, and the member itself is another name holding a map of the holes.
 
 ### Where a layer is unpacked
 
