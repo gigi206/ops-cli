@@ -1271,12 +1271,9 @@ fn validate_task_injections(
         for one in list {
             let secret = validate_host_secret(&host, &one, defaults, plugins)?;
             // The (target, header) uniqueness `secrets::upsert_secret` keeps for the session path,
-            // kept here too — its doc gives the reason: "Two secrets to the same host and header
-            // would otherwise inject two copies of the header upstream." The runtime does not
-            // compensate. `matching_injection_ids` returns *every* injection whose rule matches and
-            // `pairs_for` emits one pair per id, so both copies reach the wire, where a server
-            // either refuses the request or picks one of them — silently, and not necessarily the
-            // one the author meant.
+            // kept here too. The proxy sends one of two that write one header
+            // (`matching_injection_ids`), and for one target that is the last declared, silently
+            // and not necessarily the one the author meant.
             //
             // A map key is not the guard it looks like: `Many` lists several secrets under one host,
             // and two host spellings that differ only in case or a trailing dot are two keys that
@@ -1292,20 +1289,14 @@ fn validate_task_injections(
             // because this one has nowhere to put a warning — `validate_task` returns `Result` and
             // every other thing it rejects is an error. A task is validated before it can run, so
             // the author sees this at the moment they can fix it.
-            let writes = secret.headers();
-            if let Some((clash, shared)) = out.iter().find_map(|s| {
-                if s.to != secret.to {
-                    return None;
-                }
-                let shared = s
-                    .headers()
-                    .into_iter()
-                    .find(|h| writes.iter().any(|w| w.eq_ignore_ascii_case(h)))?;
-                Some((s, shared.to_string()))
-            }) {
+            if let Some((clash, shared)) = out
+                .iter()
+                .filter(|s| s.to == secret.to)
+                .find_map(|s| Some((s, s.header_shared_with(&secret)?)))
+            {
                 return Err(format!(
-                    "`inject` declares `{shared}` twice for {} (as `{}` and `{}`) — two copies of \
-                     one header would reach the upstream; give them different headers or one target",
+                    "`inject` declares `{shared}` twice for {} (as `{}` and `{}`) — a request \
+                     carries one; give them different headers or one target",
                     secret.to, clash.name, secret.name
                 ));
             }
@@ -2699,12 +2690,9 @@ mod tests {
         }
     }
 
-    /// `secrets::upsert_secret` keeps one secret per (target, header) for the session path, and says
-    /// why: "Two secrets to the same host and header would otherwise inject two copies of the header
-    /// upstream." The task path pushed straight into its vector instead, and the runtime does not
-    /// compensate — `matching_injection_ids` returns every matching injection and `pairs_for` emits
-    /// one pair per id, so both copies reach the wire and the upstream either refuses the request or
-    /// picks one, silently.
+    /// Two injections of one header for one target are refused, since a request carries one of them
+    /// and the author would not be told which. The session path keeps the last with a warning
+    /// (`secrets::upsert_secret`), and a task has nowhere to put one.
     ///
     /// A map key is not the guard it looks like: `Many` lists several secrets under one host, and
     /// two host spellings differing only in case are two keys that canonicalise to one target.

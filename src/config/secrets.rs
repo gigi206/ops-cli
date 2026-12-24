@@ -9,8 +9,9 @@ use super::*;
 /// through `defaults`. Each entry is fully validated (keys, kind, source, target, header, type); a
 /// malformed one is dropped with a warning naming the host — fail-closed, since a credential
 /// injection is security-relevant. A later entry for the same (host, header) overrides an
-/// earlier one (last-wins) with a warning, so a duplicate destination never silently emits two
-/// header copies upstream.
+/// earlier one (last-wins) with a warning. Two whose destinations only overlap, a host and a path
+/// of it, both stand, and the proxy gives a request they both cover the narrower one's
+/// ([`crate::sandbox`]'s `matching_injection_ids`), so no request carries two copies of a header.
 pub(super) fn apply_secret_section(
     out: &mut Vec<HeaderSecret>,
     warnings: &mut Vec<String>,

@@ -13727,6 +13727,34 @@ fn a_default_header_collapses_array_entries_that_omit_it() {
     );
 }
 
+/// Two secrets for one host whose headers differ in the spelling the proxy reads as one name, letter
+/// case and `_` for `-`, are one credential declared twice: the later stands, with a warning.
+#[test]
+fn two_spellings_of_one_header_are_one_credential() {
+    let named = |key: &str, header: &str| {
+        let mut secret = terse_bare(key);
+        secret.header = Some(header.into());
+        secret
+    };
+    let mut hosts = BTreeMap::new();
+    hosts.insert(
+        "api.test".to_string(),
+        RawHostSecrets::Many(vec![named("a", "X-Api-Key"), named("b", "x_api_key")]),
+    );
+    let global = RawConfig {
+        network: allowlist_net(&["api.test"]),
+        secret: Some(RawSecretSection {
+            defaults: Some(defaults_with_shape(&["sops"], Some("prod.yaml"))),
+            hosts,
+        }),
+        ..RawConfig::default()
+    };
+    let r = resolve_no_plugins(global, None);
+    let headers: Vec<_> = r.secrets.iter().map(|s| s.header.as_str()).collect();
+    assert_eq!(headers, ["x_api_key"]);
+    assert!(r.warnings.iter().any(|w| w.contains("overrides")));
+}
+
 #[test]
 fn a_global_default_header_and_type_reach_a_project_through_merge() {
     // global sets the default header/type; a trusted project that declares its OWN

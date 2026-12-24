@@ -112,6 +112,10 @@ Each entry is keyed by `(host, header)` for deduplication, so give each a
 distinct header. (Two entries that both fall back to the same default `header`
 would collapse to the last, with a warning.)
 
+A host and a path of it are two destinations, and a request under the path is covered by both. It
+gets one copy of a header they both write, from the narrower: the deeper path, then the fewer
+ports, then the one declared last.
+
 Between an app and a [bundle](../configuration/bundles) it uses, the host decides rather than the
 header: what the app declares for a host stands in place of all the bundle declares for it, and a
 later bundle's stands in place of an earlier one's. `API.example.com` and

@@ -384,14 +384,14 @@ impl HeaderSecret {
         }
     }
 
-    /// The first header both declarations write, by a name's own rule: letter case aside. Two for one
-    /// target that share a header are one credential declared twice, and two that share none stand
-    /// side by side.
+    /// The first header both declarations write, compared as the proxy replaces one: letter case
+    /// aside, and `_` read as `-`. Two for one target that share a header are one credential declared
+    /// twice, and two that share none stand side by side.
     pub(crate) fn header_shared_with(&self, other: &HeaderSecret) -> Option<&str> {
         let writes = other.headers();
         self.headers()
             .into_iter()
-            .find(|h| writes.iter().any(|w| w.eq_ignore_ascii_case(h)))
+            .find(|h| writes.iter().any(|w| crate::sandbox::header_name_eq(w, h)))
     }
 
     /// How the value is formed, for the inventory and for `sbx config`. A signed declaration names

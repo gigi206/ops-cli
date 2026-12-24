@@ -14079,6 +14079,79 @@ fn a_credential_held_for_a_named_program_is_matched_for_that_program_alone() {
     );
 }
 
+/// A request two credentials cover receives one copy of a header they both write: the one declared
+/// for the narrower destination, wherever it stands in the configuration, and the last declared
+/// where neither is narrower. Credentials that share no header are both received, and one held for a
+/// program the connection is not from leaves its place to the wider one.
+#[test]
+fn a_request_receives_one_copy_of_a_header_two_credentials_write() {
+    let ctx = loopback_ctx(&["host.test:*"]);
+    let received = |injections: &[HeaderInjection], port: u16, target: &str| {
+        let creds = CredentialSet {
+            injections: injections.to_vec(),
+            needles: Vec::new(),
+        };
+        let who = Who::named_as(named("/usr/bin/curl"));
+        matching_injection_ids(&creds, "host.test", port, target, &who, &ctx)
+    };
+    let auth = |to: &str| injection(to, "Authorization", "Bearer sbx-secret");
+    let narrower_first = [
+        ("host.test/v1", "host.test/v1/*"),
+        ("host.test/v1/x/*", "host.test/v1/*"),
+        ("host.test/v1/*", "host.test"),
+        ("host.test/*", "host.test:*"),
+        ("host.test:443", "host.test:1-1000"),
+        ("host.test:1-1000", "host.test:*"),
+        ("host.test:*/v1/*", "host.test:443"),
+    ];
+    for (narrow, wide) in narrower_first {
+        let target = if narrow.ends_with("/v1") {
+            "/v1"
+        } else {
+            "/v1/x/y"
+        };
+        let case = format!("{narrow} beside {wide}");
+        assert_eq!(
+            received(&[auth(narrow), auth(wide)], 443, target),
+            [0],
+            "{case}"
+        );
+        assert_eq!(
+            received(&[auth(wide), auth(narrow)], 443, target),
+            [1],
+            "{case}"
+        );
+    }
+    let twice = [auth("host.test"), auth("host.test")];
+    assert_eq!(received(&twice, 443, "/"), [1], "the last declared");
+
+    let scoped = [auth("host.test"), auth("host.test/v1/*")];
+    assert_eq!(
+        received(&scoped, 443, "/v2"),
+        [0],
+        "the narrower covers it not"
+    );
+    let spelled = [
+        injection("host.test", "X-Api-Key", "a"),
+        injection("host.test/v1/*", "x_api_key", "b"),
+        auth("host.test"),
+    ];
+    assert_eq!(
+        received(&spelled, 443, "/v1/x"),
+        [1, 2],
+        "one name, two spellings"
+    );
+    let held = [
+        auth("host.test"),
+        auth("host.test/v1/*").for_programs(&["gh".to_string()], crate::config::ByOther::Bare),
+    ];
+    assert_eq!(
+        received(&held, 443, "/v1/x"),
+        [0],
+        "held for another program"
+    );
+}
+
 /// The absolute-form `https://` plane refuses a reserved destination as the tunnel does.
 #[test]
 fn a_reserved_destination_is_refused_on_the_absolute_form_plane() {

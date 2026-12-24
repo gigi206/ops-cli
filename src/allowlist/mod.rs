@@ -553,6 +553,28 @@ impl Rule {
         }
     }
 
+    /// How narrow a destination this rule names, to order two that match one request, the greater
+    /// being the narrower: the deeper path first, one that names that path alone above one that
+    /// takes in what is below it, then the fewer ports. Asked of the concrete destinations a
+    /// credential is given, which name one host.
+    pub(crate) fn narrowness(&self) -> impl Ord + use<> {
+        let (depth, exact) = match &self.kind {
+            RuleKind::Url { path, subtree, .. } => (
+                canonical_segments(path.strip_suffix("/*").unwrap_or(path)).len(),
+                !subtree,
+            ),
+            _ => (0, false),
+        };
+        let open = match self.kind.host_reach() {
+            Some((_, Ports::Ranges(ranges))) => ranges
+                .iter()
+                .map(|(low, high)| u32::from(high.saturating_sub(*low)) + 1)
+                .sum(),
+            _ => u32::MAX,
+        };
+        (depth, exact, std::cmp::Reverse(open))
+    }
+
     /// Whether this rule matches the (already-canonicalized) request for `method` (uppercased by
     /// the caller): its method set must admit the verb **and** its [`RuleKind`] must match the
     /// host/port/path. The method is a separate dimension, kept out of the canonical URL the

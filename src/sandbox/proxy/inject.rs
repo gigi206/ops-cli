@@ -193,8 +193,9 @@ impl HeaderInjection {
     /// May, not will. A signer decides per request, so what it actually set is read off the formed
     /// pairs instead ([`super::injected_names`]) wherever the difference matters — skipping a
     /// header nothing replaced would leave a credential the cage sent for itself unlearned. This
-    /// answers the question that is about the declaration alone: whether two resolutions describe
-    /// the same set of headers ([`same_values`]).
+    /// answers the questions that are about the declaration alone: whether two resolutions describe
+    /// the same set of headers ([`same_values`]), and which of two that write one header a request
+    /// receives ([`super::matching_injection_ids`]).
     pub(crate) fn header_names(&self) -> Vec<&str> {
         match &self.form {
             Form::Fixed { header, .. } => vec![header.as_str()],

@@ -1527,6 +1527,8 @@ fn hold_request_body<R: BufRead>(
 /// them. Ascending by construction, so two requests matching the same rules produce the same list.
 /// The two functions share this one matcher so the partition can never drift from the injection.
 ///
+/// No two of them write one header ([`one_writer_a_header`]).
+///
 /// A credential held for named programs is matched only for a connection `who` the supervisor names
 /// as one of them; for any other it is as if no rule matched, so the request is forwarded without
 /// it and lands in the pool partition of the credentials it did receive.
@@ -1538,7 +1540,7 @@ fn matching_injection_ids(
     who: &Who,
     ctx: &ProxyCtx,
 ) -> Vec<usize> {
-    creds
+    let matched = creds
         .injections
         .iter()
         .enumerate()
@@ -1547,7 +1549,37 @@ fn matching_injection_ids(
                 && inj.injects_for(|| who.named(ctx))
         })
         .map(|(i, _)| i)
-        .collect()
+        .collect();
+    one_writer_a_header(creds, matched)
+}
+
+/// Those of the injections `matched` that a request receives: where two write one header, the one
+/// for the narrower destination ([`Rule::narrowness`]), or the last declared when neither is. Two
+/// copies of a header would have the upstream refuse the request or choose between them.
+///
+/// The other gives way whole, with every header it writes, as one declaration gives way to another
+/// for the same destination when the configuration is read.
+fn one_writer_a_header(creds: &CredentialSet, mut matched: Vec<usize>) -> Vec<usize> {
+    if matched.len() < 2 {
+        return matched;
+    }
+    let injection = |i: usize| &creds.injections[i];
+    matched.sort_by_cached_key(|&i| std::cmp::Reverse((injection(i).rule.narrowness(), i)));
+    let mut received: Vec<usize> = Vec::with_capacity(matched.len());
+    for i in matched {
+        let writes = injection(i).header_names();
+        let written = received.iter().any(|&other| {
+            injection(other)
+                .header_names()
+                .iter()
+                .any(|theirs| writes.iter().any(|mine| header_name_eq(mine, theirs)))
+        });
+        if !written {
+            received.push(i);
+        }
+    }
+    received.sort_unstable();
+    received
 }
 
 /// The header names this request's injections **actually** set, read off the formed pairs.
