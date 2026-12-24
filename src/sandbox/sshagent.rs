@@ -889,9 +889,40 @@ pub(crate) struct Admission {
     pub(crate) withheld: usize,
 }
 
+/// How long a launch waits for the host agent to list its keys.
+///
+/// The launch does nothing else meanwhile and says nothing of it, so an agent that takes a
+/// connection and never answers, as one forwarded over a link that died does, would leave it
+/// looking hung. Long enough for an agent that asks its user to unlock it first: a listing asks for
+/// no other confirmation, unlike a signature, which nothing bounds.
+const LISTING_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Resolve the allowlist against the host agent's current identities.
 pub(crate) fn admission(host_sock: &Path, filter: &Filter) -> io::Result<Admission> {
-    admit(&mut UnixStream::connect(host_sock)?, filter)
+    admission_within(host_sock, filter, LISTING_DEADLINE)
+}
+
+/// [`admission`], with the time the agent is given.
+fn admission_within(
+    host_sock: &Path,
+    filter: &Filter,
+    budget: std::time::Duration,
+) -> io::Result<Admission> {
+    let deadline = std::time::Instant::now() + budget;
+    let mut host = super::broker::connect_unix_within(host_sock, budget)?;
+    host.set_read_timeout(Some(budget))?;
+    host.set_write_timeout(Some(budget))?;
+    admit(
+        &mut super::deadline::Deadlined::new(&mut host, deadline),
+        filter,
+    )
+    .map_err(|e| match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("it did not list its keys within {} s", budget.as_secs()),
+        ),
+        _ => e,
+    })
 }
 
 /// [`admission`] over an agent already reached. A key's label is printed on the launch terminal,
@@ -2018,6 +2049,26 @@ mod tests {
         assert!(!Filter::new(&[String::new()]).admits(&bare));
         // The witness: the same key is admitted by an entry that names it.
         assert!(Filter::new(&[bare.fingerprint()]).admits(&bare));
+    }
+
+    /// A launch does not wait for good on an agent that takes its connection and says nothing, which
+    /// is what an agent forwarded over a dead link does.
+    #[test]
+    fn an_agent_that_never_lists_its_keys_is_given_up_on() {
+        let dir = crate::testutil::TmpDir::new();
+        let silent = dir.join("silent.sock");
+        // Never accepted: the kernel completes the connection, and nothing reads it.
+        let _listener = UnixListener::bind(&silent).expect("bind the silent agent");
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let budget = std::time::Duration::from_secs(1);
+            let got = admission_within(&silent, &Filter::default(), budget);
+            let _ = answered.send(got.map(|a| a.withheld).map_err(|e| e.to_string()));
+        });
+        let got = answer
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the listing is given up on");
+        assert_eq!(got, Err("it did not list its keys within 1 s".to_string()));
     }
 
     /// A host agent that cannot be reached, or stops answering, is recorded and answered.

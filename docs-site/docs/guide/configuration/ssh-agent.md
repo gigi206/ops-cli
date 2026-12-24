@@ -87,6 +87,9 @@ is answered with a refusal and the failure is recorded, so a channel that stops 
 in `sbx ssh-agent logs`. A signature is recorded only when your agent actually returned one: an
 answer that is neither a signature nor a refusal reaches the cage as a refusal.
 
+A launch asks your agent for its keys once, to say which ones the grant admits, and gives it a minute
+to answer. Past that the launch goes on, with a warning, and the cage gets no agent.
+
 Admission is re-derived from your agent on **every** request, so a key you `ssh-add -d`
 mid-session stops working immediately, and one you add mid-session is picked up without
 relaunching, provided the grant names it *and* the broker is running. If nothing matched
