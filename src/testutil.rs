@@ -1470,6 +1470,21 @@ pub(crate) fn crate_sources() -> Vec<PathBuf> {
     files_under(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &["rs"])
 }
 
+/// Every `.rs` file under `src/` and `tests/`, as its repo-relative path and its contents.
+pub(crate) fn crate_and_test_sources() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut paths = crate_sources();
+    paths.extend(files_under(&root.join("tests"), &["rs"]));
+    paths.sort();
+    paths
+        .into_iter()
+        .filter_map(|p| {
+            let rel = p.strip_prefix(root).unwrap_or(&p).display().to_string();
+            Some((rel, read_listed(&p)?))
+        })
+        .collect()
+}
+
 /// A sorted `(relative path, size)` fingerprint of a tree — sensitive to any
 /// addition, removal, or size change, enough to assert a store never moved.
 ///
@@ -2293,50 +2308,33 @@ pub(crate) fn assert_nix_parses(instantiate: &Path, emitter: &str, expr: &str) {
 /// this sweep still reads is every skip written out by hand.
 #[test]
 fn an_off_host_skip_is_never_written_with_the_enforceable_macro() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     // Built at runtime, so this file does not match its own needle.
     let needle = format!("skip_{}!(", "incapable");
     const OFF_HOST: [&str; 3] = ["is unreachable", "download fault", "flake upstream"];
     let mut offenders = Vec::new();
     let mut scanned = 0;
-    let mut stack = vec![root.join("src"), root.join("tests")];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)
-            .expect("read a source directory")
-            .flatten()
-        {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
+    for (rel, text) in crate_and_test_sources() {
+        let mut from = 0;
+        while let Some(at) = text[from..].find(&needle) {
+            let call = from + at + needle.len();
+            from = call;
+            // The reason is the first string literal of the call, which rustfmt may have put on
+            // the next line. Read it raw: an escaped quote inside it would end it early, and a
+            // reason that quotes a command's own error is exactly where that happens.
+            let Some(open) = text[call..].find('"') else {
                 continue;
+            };
+            let start = call + open + 1;
+            let mut end = start;
+            let bytes = text.as_bytes();
+            while end < bytes.len() && (bytes[end] != b'"' || bytes[end - 1] == b'\\') {
+                end += 1;
             }
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).expect("read a source file");
-            let mut from = 0;
-            while let Some(at) = text[from..].find(&needle) {
-                let call = from + at + needle.len();
-                from = call;
-                // The reason is the first string literal of the call, which rustfmt may have put on
-                // the next line. Read it raw: an escaped quote inside it would end it early, and a
-                // reason that quotes a command's own error is exactly where that happens.
-                let Some(open) = text[call..].find('"') else {
-                    continue;
-                };
-                let start = call + open + 1;
-                let mut end = start;
-                let bytes = text.as_bytes();
-                while end < bytes.len() && (bytes[end] != b'"' || bytes[end - 1] == b'\\') {
-                    end += 1;
-                }
-                let reason = &text[start..end.min(text.len())];
-                scanned += 1;
-                if OFF_HOST.iter().any(|o| reason.contains(o)) {
-                    let rel = path.strip_prefix(root).unwrap_or(&path).display();
-                    let line = text[..start].lines().count();
-                    offenders.push(format!("{rel}:{line}: {reason}"));
-                }
+            let reason = &text[start..end.min(text.len())];
+            scanned += 1;
+            if OFF_HOST.iter().any(|o| reason.contains(o)) {
+                let line = text[..start].lines().count();
+                offenders.push(format!("{rel}:{line}: {reason}"));
             }
         }
     }
@@ -2408,39 +2406,15 @@ fn a_failed_build_is_the_networks_only_while_the_cache_is_out_of_reach() {
 /// written yet.
 #[test]
 fn no_test_gives_up_through_a_bare_print() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    // Built at runtime, so this file does not match its own needle.
-    let needles: Vec<String> = ["eprintln!", "println!", "errln!", "outln!"]
-        .iter()
-        .map(|m| format!("{m}(\"skipping"))
-        .collect();
     let mut offenders = Vec::new();
     let mut macro_uses = 0;
     let mut files = 0;
-    let mut stack = vec![root.join("src"), root.join("tests")];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)
-            .expect("read a source directory")
-            .flatten()
-        {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).expect("read a source file");
-            files += 1;
-            macro_uses += text.matches("skip_incapable!(").count();
-            macro_uses += text.matches("skip_unreachable!(").count();
-            for (n, line) in text.lines().enumerate() {
-                if needles.iter().any(|needle| line.contains(needle.as_str())) {
-                    let rel = path.strip_prefix(root).unwrap_or(&path).display();
-                    offenders.push(format!("{rel}:{}", n + 1));
-                }
-            }
+    for (rel, text) in crate_and_test_sources() {
+        files += 1;
+        macro_uses += text.matches("skip_incapable!(").count();
+        macro_uses += text.matches("skip_unreachable!(").count();
+        for line in skips_printed_by_hand(&text) {
+            offenders.push(format!("{rel}:{line}"));
         }
     }
     assert!(
@@ -2456,6 +2430,42 @@ fn no_test_gives_up_through_a_bare_print() {
         macro_uses > 100,
         "only {macro_uses} skip macro uses — has the sweep gone stale?"
     );
+}
+
+/// The lines of `text` that print a skip by hand: a print macro opened on a message whose first word
+/// says so, in either case. The message is looked for past the line break rustfmt puts after the
+/// parenthesis of a call too long for one line.
+fn skips_printed_by_hand(text: &str) -> Vec<usize> {
+    let call =
+        regex::Regex::new(r#"\b(?:eprint|eprintln|print|println|errln|outln)!\(\s*"(?i:skip)"#)
+            .expect("the print pattern compiles");
+    call.find_iter(text)
+        .map(|found| text[..found.start()].matches('\n').count() + 1)
+        .collect()
+}
+
+/// Each way a skip is printed by hand, and what is left alone. Built with `format!`, so this file
+/// does not carry the shape the guard sweeps for.
+#[test]
+fn a_skip_printed_by_hand_is_read_in_each_way_it_is_written() {
+    for (name, open, word) in [
+        ("eprintln", "(", "skipping: no nix"),
+        ("println", "(", "skip: no nix"),
+        ("errln", "(", "SKIP no nix"),
+        (
+            "outln",
+            "(\n            ",
+            "skipping {name}: a message rustfmt moved",
+        ),
+        ("eprint", "(\n\n", "Skipped, no nix"),
+    ] {
+        let text = format!("fn a() {{\n    {name}!{open}\"{word}\");\n}}\n");
+        assert_eq!(skips_printed_by_hand(&text), [2], "{text}");
+    }
+    for (name, word) in [("eprintln", "no skip here"), ("panic", "skipping")] {
+        let text = format!("{name}!(\"{word}\");\n");
+        assert!(skips_printed_by_hand(&text).is_empty(), "{text}");
+    }
 }
 
 /// Every fixture tree is rooted outside the workspace, and stays there.
@@ -2490,62 +2500,41 @@ fn every_fixture_root_is_the_shared_one() {
     // that has since been fixed is one the next reader trusts.
     const ROOTED_IN_THE_WORKSPACE: &[&str] = &[];
 
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     // Assembled at runtime, so this file does not match its own needle.
     let in_workspace = format!("target/{}", "test-tmp");
     let (mut own_root, mut hardcoded, mut declaring, mut reaching, mut files) =
         (Vec::new(), Vec::new(), 0, 0, 0);
     let mut used_exception = std::collections::BTreeSet::new();
 
-    let mut stack = vec![root.join("src"), root.join("tests")];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)
-            .expect("read a source directory")
-            .flatten()
-        {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).expect("read a source file");
-            files += 1;
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .display()
-                .to_string();
-            let excused = ROOTED_IN_THE_WORKSPACE.contains(&rel.as_str());
+    for (rel, text) in crate_and_test_sources() {
+        files += 1;
+        let excused = ROOTED_IN_THE_WORKSPACE.contains(&rel.as_str());
 
-            // Counted apart: a file that *reaches* a fixture tree names `TmpDir`, whether it
-            // declares the type or uses the shared one. The precondition below rests on that count
-            // rather than on the number of declarations, which is now two by design.
-            if text.contains("TmpDir") {
-                reaching += 1;
-            }
-            if text.contains("struct TmpDir") {
-                declaring += 1;
-                if !text.contains("fixture_root()") {
-                    if excused {
-                        used_exception.insert(rel.clone());
-                    } else {
-                        own_root.push(rel.clone());
-                    }
-                }
-            }
-            for (n, line) in text.lines().enumerate() {
-                // Prose may name the old location; code may not.
-                if line.trim_start().starts_with("//") || !line.contains(&in_workspace) {
-                    continue;
-                }
+        // Counted apart: a file that *reaches* a fixture tree names `TmpDir`, whether it
+        // declares the type or uses the shared one. The precondition below rests on that count
+        // rather than on the number of declarations, which is now two by design.
+        if text.contains("TmpDir") {
+            reaching += 1;
+        }
+        if text.contains("struct TmpDir") {
+            declaring += 1;
+            if !text.contains("fixture_root()") {
                 if excused {
                     used_exception.insert(rel.clone());
                 } else {
-                    hardcoded.push(format!("{rel}:{}", n + 1));
+                    own_root.push(rel.clone());
                 }
+            }
+        }
+        for (n, line) in text.lines().enumerate() {
+            // Prose may name the old location; code may not.
+            if line.trim_start().starts_with("//") || !line.contains(&in_workspace) {
+                continue;
+            }
+            if excused {
+                used_exception.insert(rel.clone());
+            } else {
+                hardcoded.push(format!("{rel}:{}", n + 1));
             }
         }
     }
@@ -2646,33 +2635,12 @@ fn nothing_joins_a_path_that_traverses_out_of_the_one_it_is_joined_to() {
         "a file name that begins with two dots is not a traversal"
     );
 
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let (mut traversing, mut files) = (Vec::new(), 0);
-    let mut stack = vec![root.join("src"), root.join("tests")];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)
-            .expect("read a source directory")
-            .flatten()
-        {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).expect("read a source file");
-            files += 1;
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .display()
-                .to_string();
-            for (n, line) in text.lines().enumerate() {
-                if offends(line) {
-                    traversing.push(format!("{rel}:{}", n + 1));
-                }
+    for (rel, text) in crate_and_test_sources() {
+        files += 1;
+        for (n, line) in text.lines().enumerate() {
+            if offends(line) {
+                traversing.push(format!("{rel}:{}", n + 1));
             }
         }
     }

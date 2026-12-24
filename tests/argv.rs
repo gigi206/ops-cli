@@ -38,7 +38,7 @@ fn run_env<S: AsRef<std::ffi::OsStr> + std::fmt::Debug>(
     env: &[(&str, &str)],
 ) -> (i32, String) {
     let out = common::procs::output_within(
-        Command::new(env!("CARGO_BIN_EXE_sbx"))
+        common::pin_inherited_environment(&mut Command::new(env!("CARGO_BIN_EXE_sbx")))
             .args(args)
             .current_dir(home)
             .env("HOME", home)

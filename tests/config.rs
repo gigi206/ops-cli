@@ -7829,11 +7829,10 @@ fn an_unreadable_global_config_refuses_a_launch_but_not_the_verb_that_shows_it()
     std::fs::create_dir(&global).unwrap();
 
     let run = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_sbx"));
+        common::pin_inherited_environment(&mut cmd)
             .args(args)
             .env("XDG_CONFIG_HOME", home.path())
-            .env("LC_ALL", "C.UTF-8")
-            .env_remove("LANG")
             .output()
             .expect("spawn sbx")
     };

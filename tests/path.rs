@@ -296,6 +296,40 @@ fn every_shared_launcher_leaves_an_inherited_data_dir_out() {
     );
 }
 
+/// A one-shot override the shell of whoever runs the suite carries reaches no `sbx` a test starts:
+/// each would answer for that posture, and not for the configuration the test wrote. The engines of
+/// the machine, and what the suite is run under, are left as they are.
+#[test]
+fn an_override_left_in_the_environment_reaches_no_test() {
+    let mut command = std::process::Command::new("sbx");
+    let inherited = [
+        "SBX_NET",
+        "SBX_CONFIG",
+        "SBX_ENV_TOKEN",
+        "SBX_LIMIT_TASKS_MAX",
+        "SBX_PACKAGE_JQ",
+        "SBX_DATA_DIR",
+        "SBX_AN_OVERRIDE_ADDED_LATER",
+        "SBX_NIX_BIN",
+        "SBX_BWRAP_BIN",
+        "SBX_REQUIRE_CAPABLE",
+        "SBX_SKIP_LOG",
+        "SBX_TEST_TMPDIR",
+        "PATH",
+    ];
+    common::pin_environment(&mut command, inherited.into_iter().map(Into::into));
+    let mut removed: Vec<_> = command
+        .get_envs()
+        .filter(|(_, value)| value.is_none())
+        .filter_map(|(name, _)| name.to_str())
+        .filter(|name| name.starts_with("SBX_"))
+        .collect();
+    removed.sort_unstable();
+    let mut wanted = inherited[..7].to_vec();
+    wanted.sort_unstable();
+    assert_eq!(removed, wanted);
+}
+
 /// The host's git that sbx asks what a project's repository reads finds a global configuration
 /// through the inherited `HOME`, and a `core.hooksPath` there turns a path of the project
 /// read-only: a test of the mask would pass or fail on the configuration of whoever runs the suite.
