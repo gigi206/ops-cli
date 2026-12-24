@@ -88,9 +88,9 @@ sbx fs unreadonly <path> [-l|--local|-g|--global] [-a|--app <name>]
 ```
 
 Remove a mask added by its namesake, so an entry is undone with the vocabulary it was written in.
-The `<path>` is an **exact-string** match of what was written, as
-[`sbx config show`](config#sbx-config-show) lists it, and one a list holds twice is taken out
-whole. Idempotent: removing an entry that is not there is a
+The `<path>` is an **exact-string** match of what the file holds, and one a list holds twice is
+taken out whole. [`sbx config show`](config#sbx-config-show) lists the normalized form, so an entry
+written `./prod.key` shows there as `prod.key` and is removed as `./prod.key`. Idempotent: removing an entry that is not there is a
 reported no-op, not an error. The two do not reach each other's list.
 
 ```sh
@@ -192,9 +192,10 @@ Only the **project tree** is watched: the writes you care about. Deliberately ex
 
 Honest limits:
 
-- inotify reports a completed write-and-close, not each in-progress write, and if the project tree is
-  very large the kernel's watch limit (`fs.inotify.max_user_watches`) can be reached: either is
-  surfaced with a one-time warning rather than hidden.
+- inotify reports a completed write-and-close, so a file still being written does not show yet.
+- Two losses are surfaced with a one-time warning rather than hidden: the kernel's watch limit
+  (`fs.inotify.max_user_watches`), which a very large project tree can reach, and an event queue
+  that overflowed because the agent wrote faster than `sbx` could read.
 - inotify needs read access to a directory to watch it, and the directory's owner, the agent
   included, can take that away and still write in it. Such a directory is not watched, and that is
   surfaced with a one-time warning naming the first one met. So is an observer that stops for good
@@ -209,10 +210,12 @@ Honest limits:
   untrusted agent, anything it writes under `.git`, `node_modules`, `target`, or `.venv` is not shown.
   They are filtered because they would flood the feed and slow the launch. The cage is still the
   boundary while the session runs, so this is visibility rather than enforcement, but the gap has a
-  sharp edge: a hook the agent leaves in `.git/hooks/` is run by your next `commit`, outside the cage,
-  and this feed will not have shown it. See [where the protection
-  stops](../concepts/security-model#where-the-protection-stops), which names the `[fs]` entry that
-  closes that one.
+  sharp edge: a hook in `.git/hooks/` is run by your next `commit`, outside the cage, and this feed
+  would not show one being written. The project's own `.git/hooks/` and `.git/config` are read-only
+  in the cage for that reason, [without any
+  entry](../configuration/fs#read-only-without-an-entry-the-project-config-and-git), unless
+  a trusted layer sets `git_writable`. See [where the protection
+  stops](../concepts/security-model#where-the-protection-stops) for the carriers that stay open.
 - A **directory renamed** while the session runs keeps its old path in the feed for later writes
   under it: the event still fires, only its reported path can be stale.
 - The feed watches the **project tree on disk**, so it reports every writer to it: if two sessions
