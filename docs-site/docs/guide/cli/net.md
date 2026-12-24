@@ -146,7 +146,7 @@ sbx net unmute <rule> [-l|--local|-g|--global] [-a|--app <name>]
 Each takes one rule back out of the config file it was written to, in the vocabulary it was
 written in: `unallow` undoes [`allow`](#sbx-net-allow-and-deny), `undeny` undoes `deny`, and
 `unmute` undoes [`mute`](#sbx-net-mute). The `<rule>` is an exact-string match of what was
-written, as [`rules`](#sbx-net-rules) lists it.
+written, as [`rules`](#sbx-net-rules) lists it, and one a list holds twice is taken out whole.
 
 Same scope vocabulary and the same trust gate as the add verbs: editing the project
 `.sbx.toml` re-trusts it, and only when something actually changed, while the global config

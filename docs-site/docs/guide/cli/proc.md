@@ -299,7 +299,8 @@ sbx proc undeny <rule> [-l|--local|-g|--global] [-a|--app <name>]
 ```
 
 Take one rule back out of the config file it was written to, in the vocabulary it was
-written in. The `<rule>` is an exact-string match of what was written. Same scope
+written in. The `<rule>` is an exact-string match of what was written, and one a list
+holds twice is taken out whole. Same scope
 vocabulary and the same trust gate as the add verbs: editing the project `.sbx.toml`
 re-trusts it, and only when something actually changed, while the global config and an
 `-a <name>` app profile are trusted by location. Removing a rule that is not there is a

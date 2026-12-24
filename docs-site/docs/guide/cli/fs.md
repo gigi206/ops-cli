@@ -89,7 +89,8 @@ sbx fs unreadonly <path> [-l|--local|-g|--global] [-a|--app <name>]
 
 Remove a mask added by its namesake, so an entry is undone with the vocabulary it was written in.
 The `<path>` is an **exact-string** match of what was written, as
-[`sbx config show`](config#sbx-config-show) lists it. Idempotent: removing an entry that is not there is a
+[`sbx config show`](config#sbx-config-show) lists it, and one a list holds twice is taken out
+whole. Idempotent: removing an entry that is not there is a
 reported no-op, not an error. The two do not reach each other's list.
 
 ```sh

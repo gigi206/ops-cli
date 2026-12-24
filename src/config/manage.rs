@@ -1541,7 +1541,8 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
     })
 }
 
-/// `sbx config rm <key> <entry>`: remove one entry from the list at `key`. Returns whether the file
+/// `sbx config rm <key> <entry>`: remove one entry from the list at `key`, every copy of it, so that
+/// a list written by hand does not keep what the verb says it took out. Returns whether the file
 /// changed, with the document text a caller re-trusts against ([`Written`]); an entry that is not
 /// there is a no-op, like [`unset`] on an absent key. The now-empty list is left in place rather
 /// than deleted: `deny = []` states "nothing is closed here" and is a different claim from the key
@@ -1554,10 +1555,8 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
     let shape = super::load::config_shape(path);
     let list =
         list_at(&mut doc, key).map_err(|refused| list_refusal(refused, &before, key, shape))?;
-    let Some(idx) = list
-        .iter()
-        .position(|v| v.as_str().is_some_and(|s| s == entry) || render_value(v) == entry)
-    else {
+    let named = |v: &Value| v.as_str().is_some_and(|s| s == entry) || render_value(v) == entry;
+    if !remove_entries(list, named) {
         // `before`, not the document: `list_at` may have materialized an empty list that was never
         // written, and what is attested to must be the file as it stands.
         return Ok(Written {
@@ -1567,8 +1566,7 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
             notes: Vec::new(),
             ignored: false,
         });
-    };
-    remove_entry(list, idx);
+    }
     match admit_edit(&before, &doc, key, shape) {
         Ok(()) => {
             let (notes, ignored) = removal_notes(path, &before, &doc, key, shape);
@@ -1670,8 +1668,8 @@ fn list_refusal(refused: ManageError, before: &str, key: &str, shape: ConfigShap
 /// that would be inert under the current mode is refused rather than written, and a deliberate
 /// non-filtering choice is never flipped in silence. `[network.groups]` is deliberately absent: a
 /// group is a named set of entries with no posture of its own, so adding to one cannot produce an
-/// inert rule. It is out of reach of the tail match too — `network.groups.<name>` leaves
-/// `groups.<name>` after the table prefix, never a bare verb.
+/// inert rule. It is out of reach of [`rule_list_verb`] too: the last two segments of
+/// `network.groups.<name>` are no rule table and one of its lists.
 ///
 /// The `config add` page says how each of these rules comes back out, and its guard reads this
 /// table for the namespaces it must account for.
@@ -1721,34 +1719,25 @@ fn set_retry(
 /// The lists of `[apps.network]` are none's: no verb writes them, and the table has no posture for
 /// one to carry.
 fn rule_list_verb(key: &str) -> Option<String> {
-    if split_key(key).is_ok_and(|segments| segments[0] == "apps") {
+    // By segment, as the write reads the key: a quoted one (`"network".allow`) names the same list,
+    // and `anetwork.allow` names no `[network]` one.
+    let segments = split_key(key).ok()?;
+    let [head @ .., table, list] = segments.as_slice() else {
+        return None;
+    };
+    if segments[0] == "apps" {
         return None;
     }
-    for &(table, namespace, verbs) in RULE_LISTS {
-        // The table name must be a whole segment: `anetwork.allow` names no `[network]` list.
-        if let Some(tail) = key
-            .rsplit_once(&format!("{table}."))
-            .filter(|(head, _)| head.is_empty() || head.ends_with('.'))
-            .map(|(_, tail)| tail)
-            && let Some(verb) = verbs.iter().find(|v| **v == tail)
-        {
-            // Only a name an app can carry: `-a` refuses any other, and the key's segment is text
-            // the user typed, which the refusal would otherwise print unescaped.
-            let app = split_key(key)
-                .ok()
-                .and_then(|segments| match segments.as_slice() {
-                    [app, name, _, _] if app == "app" && super::is_valid_app_name(name) => {
-                        Some(name.clone())
-                    }
-                    _ => None,
-                });
-            return Some(match app {
-                Some(name) => format!("{namespace} {verb} -a {name}"),
-                None => format!("{namespace} {verb}"),
-            });
+    let (_, namespace, verbs) = RULE_LISTS.iter().find(|(name, ..)| name == table)?;
+    let verb = verbs.iter().find(|verb| *verb == list)?;
+    Some(match head {
+        // Only a name an app can carry: `-a` refuses any other, and the key's segment is text the
+        // user typed, which the refusal would otherwise print unescaped.
+        [app, name] if app == "app" && super::is_valid_app_name(name) => {
+            format!("{namespace} {verb} -a {name}")
         }
-    }
-    None
+        _ => format!("{namespace} {verb}"),
+    })
 }
 
 /// Render a TOML value the way it is written, so `add`/`rm` can match a non-string entry (a port in
@@ -1912,11 +1901,17 @@ fn append_entry(list: &mut Array, value: Value) {
     text.write(list);
 }
 
-/// Take the entry at `idx` out of `list`, with what is written about it and nothing else.
-fn remove_entry(list: &mut Array, idx: usize) {
+/// Take the entries `named` answers yes to out of `list`, each with what is written about it and
+/// nothing else. Returns whether there was one.
+fn remove_entries(list: &mut Array, named: impl Fn(&Value) -> bool) -> bool {
     let mut text = ListText::of(list);
-    text.entries.remove(idx);
+    let held = text.entries.len();
+    text.entries.retain(|entry| !named(&entry.value));
+    if text.entries.len() == held {
+        return false;
+    }
     text.write(list);
+    true
 }
 
 /// Parse a command-line value that is written as a TOML array (`'["a", "b"]'`), for `set` on a list
@@ -4913,7 +4908,9 @@ pub(crate) fn add_fs_mask(
     let shape = super::load::config_shape(path);
     let fs = ["fs", list.key()];
     let key = app.map_or(key_path(&fs), |app| key_path(&["app", app, fs[0], fs[1]]));
-    if let Err(detail) = admit_edit(&before, &doc, &key, shape) {
+    if matches!(outcome, AddOutcome::Added { .. })
+        && let Err(detail) = admit_edit(&before, &doc, &key, shape)
+    {
         let key = format!("[fs] {}", list.key());
         return Err(refusal_of(path, &before, &doc, &key, detail));
     }
@@ -4939,8 +4936,8 @@ pub(crate) fn remove_fs_mask(
     remove_rule_from(path, app, "fs", list.key(), entry)
 }
 
-/// Take one `rule` out of the array at `key` inside the target's `table` (`network` or `proc`),
-/// under `[app.<name>]` when an app is named. An absent file, an absent table, a bare-string posture
+/// Take one `rule` out of the array at `key` inside the target's `table` (`network`, `proc` or
+/// `fs`), every copy of it, under `[app.<name>]` when an app is named. An absent file, an absent table, a bare-string posture
 /// (which carries no lists), or a rule simply not in the array are all a clean
 /// [`RemoveOutcome::NotPresent`], never an error, so removing something already gone is idempotent.
 /// Unlike the add paths it **never creates** the app/table scaffolding — there is nothing to remove
@@ -4958,15 +4955,15 @@ fn remove_rule_from(
     let writing = hold_for_write(path)?;
     let mut doc = read_or_empty(path)?;
     // Navigate to the table's parent WITHOUT creating anything (the add paths create the
-    // `[app.<name>]` scaffolding; removal must not).
-    let parent = match app {
+    // `[app.<name>]` scaffolding; removal must not), through a header table or an inline one alike,
+    // as [`layer_parent`] does.
+    let parent: Option<&mut dyn TableLike> = match app {
         None => Some(doc.as_table_mut()),
         Some(name) => doc
-            .as_table_mut()
             .get_mut("app")
-            .and_then(Item::as_table_mut)
+            .and_then(Item::as_table_like_mut)
             .and_then(|apps| apps.get_mut(name))
-            .and_then(Item::as_table_mut),
+            .and_then(Item::as_table_like_mut),
     };
     let Some(parent) = parent else {
         return Ok(RemoveOutcome::NotPresent);
@@ -4976,7 +4973,7 @@ fn remove_rule_from(
             let hit = t
                 .get_mut(key)
                 .and_then(Item::as_array_mut)
-                .is_some_and(|arr| remove_from_array(arr, rule));
+                .is_some_and(|arr| remove_entries(arr, |v| v.as_str() == Some(rule)));
             // Drop a now-empty list so no `mute = []` residue is left behind.
             if hit
                 && t.get(key)
@@ -4994,7 +4991,7 @@ fn remove_rule_from(
             let hit = it
                 .get_mut(key)
                 .and_then(Value::as_array_mut)
-                .is_some_and(|arr| remove_from_array(arr, rule));
+                .is_some_and(|arr| remove_entries(arr, |v| v.as_str() == Some(rule)));
             if hit
                 && it
                     .get(key)
@@ -5028,6 +5025,15 @@ pub(crate) fn proc_rules_in(path: &Path, app: Option<&str>, list: ProcList) -> V
     rules_in(path, app, "proc", list.key())
 }
 
+/// The `field` of the target as `doc` holds it, its own or that of `app`, an app written inline
+/// included, or `None` without creating anything.
+fn held_field<'d>(doc: &'d DocumentMut, app: Option<&str>, field: &str) -> Option<&'d Item> {
+    match app {
+        None => doc.get(field),
+        Some(name) => doc.get("app")?.get(name)?.get(field),
+    }
+}
+
 /// The string entries of the array at `key` inside the target's `table`, navigating exactly as
 /// [`remove_rule_from`] does so the two cannot disagree about where a rule lives. Unreadable file,
 /// absent table, bare-string posture: all simply empty, never an error.
@@ -5035,19 +5041,7 @@ fn rules_in(path: &Path, app: Option<&str>, table: &str, key: &str) -> Vec<Strin
     let Ok(doc) = read_or_empty(path) else {
         return Vec::new();
     };
-    let parent = match app {
-        None => Some(doc.as_table()),
-        Some(name) => doc
-            .as_table()
-            .get("app")
-            .and_then(Item::as_table)
-            .and_then(|apps| apps.get(name))
-            .and_then(Item::as_table),
-    };
-    let Some(parent) = parent else {
-        return Vec::new();
-    };
-    let array = match parent.get(table) {
+    let array = match held_field(&doc, app, table) {
         Some(Item::Table(t)) => t.get(key).and_then(Item::as_array),
         Some(Item::Value(v)) if v.is_inline_table() => v
             .as_inline_table()
@@ -5060,18 +5054,6 @@ fn rules_in(path: &Path, app: Option<&str>, table: &str, key: &str) -> Vec<Strin
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect()
-}
-
-/// Remove the first exact-string match of `rule` from `arr`, reporting whether one was removed.
-fn remove_from_array(arr: &mut Array, rule: &str) -> bool {
-    let idx = arr.iter().position(|v| v.as_str() == Some(rule));
-    match idx {
-        Some(i) => {
-            remove_entry(arr, i);
-            true
-        }
-        None => false,
-    }
 }
 
 /// Validate the `mode` of a `[network]` table/inline-table before appending an allow/deny rule to
@@ -9373,7 +9355,8 @@ mod tests {
     /// A rule verb aimed at an app declared inline, `[app]` with `foo = { cmd = "x" }` or
     /// `app = { foo = { … } }`, writes its field under it in the inline form, keeping what the app
     /// held: the loader reads such an app, so refusing it left a declared app no rule verb could
-    /// reach.
+    /// reach. The rule is listed where it was written, for the completion of the verb that removes
+    /// it, and that verb takes it out, the app kept.
     #[test]
     fn a_rule_verb_writes_under_an_app_written_inline() {
         let tmp = crate::testutil::TmpDir::new();
@@ -9383,6 +9366,26 @@ mod tests {
             "app = { foo = { cmd = \"x\" } }\n",
         ] {
             type Writer = fn(&Path, &[String]) -> Result<(), ManageError>;
+            type Listed = fn(&Path) -> Vec<String>;
+            type Remover = fn(&Path) -> Result<RemoveOutcome, ManageError>;
+            let undone: [(Listed, Remover); 4] = [
+                (
+                    |p| egress_rules_in(p, Some("foo"), EgressList::Allow),
+                    |p| remove_egress_rule(p, Some("foo"), EgressList::Allow, "a.example"),
+                ),
+                (
+                    |p| proc_rules_in(p, Some("foo"), ProcList::Deny),
+                    |p| remove_proc_rule(p, Some("foo"), ProcList::Deny, "curl"),
+                ),
+                (
+                    |p| proc_rules_in(p, Some("foo"), ProcList::Allow),
+                    |p| remove_proc_rule(p, Some("foo"), ProcList::Allow, "curl"),
+                ),
+                (
+                    |p| rules_in(p, Some("foo"), "fs", "deny"),
+                    |p| remove_fs_mask(p, Some("foo"), FsList::Deny, ".env"),
+                ),
+            ];
             let writers: [(&str, &str, &str, Writer); 4] = [
                 ("network", "allow", "a.example", |p, _| {
                     add_egress_rule(
@@ -9404,7 +9407,7 @@ mod tests {
                     add_fs_mask(p, Some("foo"), FsList::Deny, ".env").map(drop)
                 }),
             ];
-            for (field, list, entry, write) in writers {
+            for ((field, list, entry, write), (listed, remove)) in writers.into_iter().zip(undone) {
                 let p = doc_at(tmp.path(), text);
                 write(&p, &rules).unwrap_or_else(|e| panic!("{text:?} {field}: {e}"));
                 let after = std::fs::read_to_string(&p).unwrap();
@@ -9421,8 +9424,53 @@ mod tests {
                     .unwrap_or_else(|| panic!("{field}.{list} under app foo:\n{after}"));
                 assert!(held.iter().any(|v| v.as_str() == Some(entry)), "{after}");
                 assert!(!after.contains("[app.foo"), "kept inline:\n{after}");
+
+                assert_eq!(listed(&p), [entry], "{after}");
+                let removed = remove(&p).unwrap_or_else(|e| panic!("{text:?} {field}: {e}"));
+                assert!(matches!(removed, RemoveOutcome::Removed { .. }), "{after}");
+                let after = std::fs::read_to_string(&p).unwrap();
+                assert!(
+                    !after.contains(entry) && after.contains("cmd = \"x\""),
+                    "{after}"
+                );
+                assert!(listed(&p).is_empty(), "{after}");
             }
         }
+    }
+
+    /// A rule a list written by hand holds twice is taken out whole, by the verb of the list and by
+    /// `config rm`: with a copy left, what was said to be removed would stay in force. The others
+    /// keep their place and their comments.
+    #[test]
+    fn a_rule_held_twice_is_taken_out_whole() {
+        let tmp = crate::testutil::TmpDir::new();
+        let text = "[fs]\ndeny = [\n  \"x\", # one\n  \"y\", # kept\n  \"x\", # two\n]\n";
+        type Remover = fn(&Path) -> Result<bool, ManageError>;
+        let by_verb: Remover = |p| {
+            let done = remove_fs_mask(p, None, FsList::Deny, "x")?;
+            Ok(matches!(done, RemoveOutcome::Removed { .. }))
+        };
+        let by_key: Remover = |p| remove(p, "fs.deny", "x").map(|w| w.outcome);
+        for taken in [by_verb, by_key] {
+            let p = doc_at(tmp.path(), text);
+            assert!(taken(&p).expect("the entry is taken out"));
+            let after = std::fs::read_to_string(&p).unwrap();
+            assert_eq!(after, "[fs]\ndeny = [\n  \"y\", # kept\n]\n");
+            assert!(!taken(&p).expect("nothing is left to take out"));
+        }
+    }
+
+    /// The mask a file already holds changes nothing, so it is answered without judging the rest of
+    /// the file: one at fault elsewhere refuses a mask it does not hold, and not this one.
+    #[test]
+    fn a_mask_already_held_is_answered_whatever_else_the_file_holds() {
+        let tmp = crate::testutil::TmpDir::new();
+        let text = "gui = \"zz\"\n[fs]\ndeny = [\".env\"]\n";
+        let p = doc_at(tmp.path(), text);
+        let held = add_fs_mask(&p, None, FsList::Deny, ".env").expect("already there");
+        assert_eq!(held.outcome, AddOutcome::AlreadyPresent);
+        assert!(add_fs_mask(&p, None, FsList::Deny, "x").is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
     }
 
     #[test]
@@ -15579,6 +15627,14 @@ mod tests {
             Some("net allow")
         );
         assert_eq!(rule_list_verb("anetwork.allow"), None);
+        // A quoted segment names the list its bare spelling does, as the write reads it.
+        for key in [
+            "\"network\".allow",
+            "network.\"allow\"",
+            "'network'.'allow'",
+        ] {
+            assert_eq!(rule_list_verb(key).as_deref(), Some("net allow"), "{key}");
+        }
         // The rules every app of a project shares: `net allow` writes another table.
         assert_eq!(rule_list_verb("apps.network.allow"), None);
         assert_eq!(rule_list_verb("\"apps\".network.deny"), None);
