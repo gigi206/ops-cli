@@ -68,7 +68,7 @@ an **allowlist of message types**:
 |---|---|
 | list identities | the keys `allow` names, the rest are **absent from the listing**, not merely unusable |
 | sign with a listed key | forwarded to your agent; the signature comes back |
-| sign with any other key | refused, **without contacting your agent** |
+| sign with any other key | refused, **without your agent being asked to sign** |
 | add a key, remove one, remove all | refused: the cage cannot plant a key in your agent, or wipe it |
 | lock / unlock / smartcard | refused |
 | any other extension, or a message type sbx has never seen | refused |
@@ -78,14 +78,16 @@ section, where it does real work.
 
 A connection that opens and then says nothing is given up on after 30 seconds and recorded as
 a refusal. A client connects because it has a request to make, so silence has no legitimate
-reason behind it; left alone, enough silent connections would fill the broker's concurrency
-ceiling and leave the cage's own `ssh` with nothing to reach. Your agent is contacted only once
-a request has actually arrived, so such a connection never touches it at all.
+reason behind it; left alone, enough silent connections would fill the broker's ceiling of
+sixty-four connections at once and leave the cage's own `ssh` with nothing to reach. Your agent is
+contacted only once a request has actually arrived, so such a connection never touches it at all.
 
-When your agent itself fails (it cannot be reached, or it stops answering mid-request), the cage
-is answered with a refusal and the failure is recorded, so a channel that stops working says why
-in `sbx ssh-agent logs`. A signature is recorded only when your agent actually returned one: an
-answer that is neither a signature nor a refusal reaches the cage as a refusal.
+When your agent itself fails (it cannot be reached, or it closes the connection mid-request), the
+cage is answered with a refusal and the failure is recorded, so a channel that stops working says
+why in `sbx ssh-agent logs`. An agent that keeps the connection open and does not answer is waited
+for, since it may be asking you something: the cage's `ssh` hangs, and the log says nothing. A
+signature is recorded only when your agent actually returned one: an answer that is neither a
+signature nor a refusal reaches the cage as a refusal.
 
 A launch asks your agent for its keys once, to say which ones the grant admits, and gives it a minute
 to answer. Past that the launch goes on, with a warning, and the cage gets no agent.
