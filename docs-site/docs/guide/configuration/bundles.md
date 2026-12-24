@@ -263,8 +263,8 @@ the app is told when one that a bundle set is replaced by another.
 # bundles/git-tools.toml
 allow = ["*.github.com"]
 
-[reserve."codeload.github.com"]
-by = ["git"]
+[reserve."github.com"]
+by = ["git-remote-http"]           # the program git runs to speak HTTPS
 ```
 
 ## Global-only, and `use` is a security field
