@@ -67,9 +67,10 @@ The table covers the fields that shape the header. `name`, `description`, `sign`
 ### `header` and `type` are required: never silently defaulted
 
 A secret must name a `header` and a `type`, either on the entry itself or via
-`[secret.defaults]`. A secret that supplies **neither** is an **explicit error**,
-not a silent fallback: an unnamed header or an unnamed transform would inject the
-wrong thing quietly, and `sbx` refuses that. A per-entry value always overrides
+`[secret.defaults]`. A secret that supplies **neither** is left out with a warning, never given a
+default: an unnamed header or an unnamed transform would inject the wrong thing quietly. The launch
+goes on without it, so its requests leave unauthenticated;
+[`sbx config check --strict`](../cli/config) fails on one. A per-entry value always overrides
 the default.
 
 ### The `type` transforms
@@ -128,9 +129,10 @@ Injection **strips any client-supplied copy of the header and replaces it** with
 case-insensitively and with `_` treated as `-`, because a server that folds
 `X_API_KEY` onto `X-Api-Key` would otherwise receive the caller's spelling
 sitting beside `sbx`'s. The same rule applies on HTTP/1.1 and HTTP/2 alike. A
-WebSocket upgrade toward an injected host is not stripped but refused with a `403`
+WebSocket upgrade that would carry the credential is not stripped but refused with a `403`
 (`ws-injection-refused`), because the frames past the handshake cannot be
-redacted; see [OAuth](oauth#limits-worth-knowing-before-you-start). An agent that tries to set its
+redacted; see [OAuth](oauth#limits-worth-knowing-before-you-start). A credential scoped to a path
+leaves the upgrades of the host's other paths alone. An agent that tries to set its
 own `Authorization` header cannot smuggle a value past the broker or observe
 interference: the proxy always presents `sbx`'s credential, and only that, to the
 upstream. Injection is re-matched per request, so it tracks the live,

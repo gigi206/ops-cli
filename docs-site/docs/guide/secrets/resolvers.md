@@ -266,8 +266,8 @@ Without a reference it does the same for every credential the configuration decl
 ## Everything is host-side
 
 Whichever scheme and form you use, the resolution runs in `sbx`'s host process
-before the cage exists. The plaintext lives briefly in host memory, is consumed
-by the broker, and is discarded. It is never an argument to a cage process, never
+before the cage exists. The plaintext stays in the host memory of the running session, where the
+broker uses it, and is discarded when the session ends. It is never an argument to a cage process, never
 a cage file, never a cage variable. A resolver *plugin* also runs host-side (in
 the trusted computing base, sandboxed under bubblewrap): see
 [Plugins](../plugins/). That sandbox is the one difference that shows: the
