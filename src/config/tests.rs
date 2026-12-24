@@ -195,9 +195,10 @@ fn net_field(mode: &str, allow: &[&str], deny: &[&str]) -> NetworkField {
 /// map and any warnings `build_net_groups` emitted.
 fn make_groups(defs: &[(&str, &[&str])]) -> (NetGroups, Vec<String>) {
     let mut w = Vec::new();
-    let raw: BTreeMap<String, Vec<String>> = defs
+    let entries = |es: &[&str]| es.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let raw = defs
         .iter()
-        .map(|(n, es)| (n.to_string(), es.iter().map(|s| s.to_string()).collect()))
+        .map(|(n, es)| (n.to_string(), entries(es).into()))
         .collect();
     (build_net_groups(&mut w, raw), w)
 }
@@ -259,12 +260,15 @@ fn an_amending_overlay_keeps_the_posture_of_the_layer_below_it() {
 #[test]
 fn a_net_group_the_resolver_refuses_is_withheld_from_the_listing_too() {
     let mut warnings = Vec::new();
-    let raw: BTreeMap<String, Vec<String>> = [
-        ("good".to_string(), vec!["api.example.test".to_string()]),
-        ("bad name".to_string(), vec!["api.example.test".to_string()]),
-    ]
-    .into_iter()
-    .collect();
+    let raw = ["good", "bad name"]
+        .map(|name| {
+            (
+                name.to_string(),
+                vec!["api.example.test".to_string()].into(),
+            )
+        })
+        .into_iter()
+        .collect();
     let groups = build_net_groups(&mut warnings, raw);
     assert!(groups.contains_key("good"), "the valid group resolves");
     assert!(!groups.contains_key("bad name"));
@@ -1015,6 +1019,41 @@ fn a_group_file_is_named_by_its_file_and_refuses_a_key_it_does_not_have() {
         std::fs::write(&bad, text).unwrap();
         let err = read_net_groups_fragment(&bad).unwrap_err();
         assert!(err.contains("is not a field of a group file"), "{err}");
+    }
+}
+
+/// A group whose entries are under a key its file does not have holds none of them. A `deny` or a
+/// `reserve` that names it would leave those hosts open, so a launch stops on it, as on a group
+/// that left out an entry; an `allow` or a `mute` only opens or quiets less.
+#[test]
+fn a_group_file_with_an_unknown_key_stops_the_launch_of_a_list_that_restricts_by_it() {
+    for (file, held) in [
+        ("allow = [\"a.test\"]\n", false),
+        ("entries = [\"a.test\"]\nentry = [\"b.test\"]\n", false),
+        ("entries = [\"a.test\"]\n", true),
+    ] {
+        for (list, restricts) in [
+            ("deny = [\"@g\"]\n", true),
+            ("[network.reserve.\"@g\"]\nby = [\"git\"]\n", true),
+            ("allow = [\"@g\"]\n", false),
+            ("mute = [\"@g\"]\n", false),
+        ] {
+            let text = format!("[network]\nmode = \"allow\"\n{list}");
+            let mut global = schema::parse(text.as_bytes()).unwrap();
+            let group = schema::parse_group(file.as_bytes()).unwrap();
+            global.net_group_files.insert("g".to_string(), group);
+            let cfg = resolve_no_plugins(global, None);
+            let stops = cfg
+                .refusals
+                .iter()
+                .any(|r| r.contains("references group `@g`"));
+            assert_eq!(
+                stops,
+                restricts && !held,
+                "{file}{list}: {:?}",
+                cfg.refusals
+            );
+        }
     }
 }
 
@@ -17624,6 +17663,15 @@ fn an_export_names_the_config_it_could_not_read() {
     let err = export_profile(proj.path(), "demo", &mut said).unwrap_err();
     assert!(err.contains(GLOBAL_CONFIG), "{err}");
     assert_eq!(said, Vec::<String>::new());
+
+    // A profile that is a link to nothing is one that could not be read, whatever is inline.
+    let profile = profile_path("demo").unwrap();
+    std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(proj.path().join("gone"), &profile).unwrap();
+    std::fs::write(&project, app).unwrap();
+    let err = export_profile(proj.path(), "demo", &mut said).unwrap_err();
+    assert!(err.contains("demo.toml: a link to "), "{err}");
+    std::fs::remove_file(&profile).unwrap();
 
     std::fs::write(&project, format!("{app}[app.demo.env]\nA = 5\n")).unwrap();
     let exported = export_profile(proj.path(), "demo", &mut said)

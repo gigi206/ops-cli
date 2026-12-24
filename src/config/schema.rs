@@ -397,7 +397,7 @@ pub(crate) struct RawConfig {
     /// synthesizing that table to carry them would move the global posture's provenance off the
     /// built-in default, and a directory of groups says nothing about the posture.
     #[serde(skip)]
-    pub(crate) net_group_files: BTreeMap<String, Vec<String>>,
+    pub(crate) net_group_files: BTreeMap<String, RawGroupFile>,
     /// Every top-level key sbx does not know. Unknown keys stay **ignored** — that is what lets a
     /// config written for a newer sbx load on an older one — but a misspelled `memory_maxx` and a
     /// field from next year's release are indistinguishable in silence, and only one of them is
@@ -3145,6 +3145,15 @@ pub(crate) struct RawGroupFile {
     pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
+impl From<Vec<String>> for RawGroupFile {
+    fn from(entries: Vec<String>) -> Self {
+        RawGroupFile {
+            entries,
+            rest: BTreeMap::new(),
+        }
+    }
+}
+
 /// Parse bytes as a single egress group file — a top-level [`RawGroupFile`].
 pub(crate) fn parse_group(bytes: &[u8]) -> Result<RawGroupFile, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not valid UTF-8: {e}"))?;
@@ -3154,11 +3163,7 @@ pub(crate) fn parse_group(bytes: &[u8]) -> Result<RawGroupFile, String> {
 
 /// Serialize a group's entries as its own file — the inverse of [`parse_group`].
 pub(crate) fn serialize_group(entries: &[String]) -> Result<String, String> {
-    toml::to_string(&RawGroupFile {
-        entries: entries.to_vec(),
-        rest: BTreeMap::new(),
-    })
-    .map_err(|e| e.to_string())
+    toml::to_string(&RawGroupFile::from(entries.to_vec())).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

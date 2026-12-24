@@ -48,8 +48,11 @@ prefix. (See the [rule grammar](rules).)
 A group is a **vocabulary**: it says what a name stands for, and grants nothing on its
 own. It lives in its own file, so there is one place to look for what `@name` means, and
 the name lives in exactly one place: the file name. The entries go under `entries`,
-because TOML has no top-level array; nothing else belongs in the file, and a key sbx does
-not know there is refused rather than filed as an empty group.
+because TOML has no top-level array, and nothing else belongs in the file:
+[`sbx net groups import`](../cli/net) refuses a key sbx does not know. In a file already in place,
+such a key is named and left out, with the entries it may hold. A `deny` or a `reserve` that
+references the group would then leave hosts open, so a launch stops on it, as it does on a group
+with an entry sbx cannot read; an `allow` or a `mute` opens or quiets less, and the launch goes on.
 
 That is also why your posture stays where it is. A group used to be a sub-table of
 `[network]`, which forced any config defining one into the table form of the posture;

@@ -147,7 +147,9 @@ for a project you have not trusted too, since its `[fs]` applies without trust. 
 profile that is there and cannot be loaded stops that app alone, even when the project
 declares an app of the same name: what the project wrote does not run in its place.
 Read-only commands such as `sbx config show` still work, set the file aside, and say
-why. [`sbx config check`](../cli/config#sbx-config-check) turns all of this into an exit
+why. A config that is a link whose target is missing, a directory of dotfiles that is not
+mounted for one, is there and cannot be read, and is refused the same way.
+[`sbx config check`](../cli/config#sbx-config-check) turns all of this into an exit
 code without launching.
 
 A value of the **wrong type** costs that value, not the file. `allow = "github.com"`

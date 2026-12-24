@@ -929,7 +929,8 @@ pub(crate) fn net_groups() -> (BTreeMap<String, Vec<String>>, Vec<String>) {
         }
         ok
     });
-    (groups, warnings)
+    let entries = groups.into_iter().map(|(name, file)| (name, file.entries));
+    (entries.collect(), warnings)
 }
 
 /// The egress groups of `net-groups/` as the resolver builds them, for the write gate
@@ -1280,9 +1281,9 @@ fn read_named_config(path: &Path, kind: &FileKind) -> Result<(String, Vec<u8>), 
 
 /// Read the project config and decide its trust on the *same bytes* it parses, so
 /// the verdict and the applied content cannot belong to two different files. An
-/// absent file is simply no project layer, `Ok(None)`; an unsafe or unparseable one is
-/// `Err`, naming it, for the caller to set aside and weigh as [`read_global`]'s refusal
-/// is weighed. A config that cannot be trust-checked (no store) is treated as
+/// absent file is simply no project layer, `Ok(None)`; an unsafe or unparseable one, or a
+/// link that leads nowhere, is `Err`, naming it, for the caller to set aside and weigh as
+/// [`read_global`]'s refusal is weighed. A config that cannot be trust-checked (no store) is treated as
 /// untrusted — fail closed.
 ///
 /// Returns the parsed config, its trust verdict, and the validated `(filename,
@@ -1295,10 +1296,8 @@ fn read_project(
     warnings: &mut Vec<String>,
 ) -> Result<Option<(RawConfig, TrustState, trust::MiseInputs)>, String> {
     let path = cwd.join(PROJECT_CONFIG);
-    let bytes = match safety::read_safe_bytes(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
+    let Some(bytes) = safety::read_if_present(&path).map_err(|e| e.to_string())? else {
+        return Ok(None);
     };
 
     // Fold the sibling mise files and the sops files the config names into the verdict —
@@ -1413,7 +1412,7 @@ fn mise_status(
             Vec::new(),
         ),
         None => {
-            if !cwd.join(PROJECT_CONFIG).exists() {
+            if matches!(safety::standing_at(&cwd.join(PROJECT_CONFIG)), Ok(None)) {
                 warnings.push(format!(
                     "mise file ({name}) ignored: mise is anchored on `{PROJECT_CONFIG}`, \
                      which is missing — add one (it may be empty) to enable it"
@@ -1457,14 +1456,14 @@ fn uncovered_mise_warning(files: &[String]) -> Option<String> {
 /// turned into a layer.
 ///
 /// Absence is the only reading that may quietly yield nothing. A file that is there and unusable —
-/// refused by the safety gate, unreadable, or unparseable — is not the same as a machine with no
+/// refused by the safety gate, unreadable, unparseable, or a link to nothing — is not the same as a machine with no
 /// global config, and answering as though it were hands the launch a posture nobody chose: this is
 /// the layer that carries `[proc]`, `[network]` and `[fs]`, whose built-in defaults are the
 /// permissive end of each. The caller decides what to do with the refusal; the gate's own verdict
 /// (`PermissionDenied`, "refusing to load config") already names why.
 fn read_layer(path: &Path, warnings: &mut Vec<String>) -> Result<Option<RawConfig>, String> {
-    match safety::read_safe_bytes(path) {
-        Ok(bytes) => {
+    match safety::read_if_present(path) {
+        Ok(Some(bytes)) => {
             let mut dropped = Vec::new();
             let parsed = schema::parse_layer(&bytes, &mut dropped);
             for d in dropped {
@@ -1474,7 +1473,7 @@ fn read_layer(path: &Path, warnings: &mut Vec<String>) -> Result<Option<RawConfi
                 .map(Some)
                 .map_err(|e| format!("{}: {e}", crate::diag::visible_path(path)))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Ok(None) => Ok(None),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -1759,18 +1758,18 @@ fn unloaded_profile(dir: &Path, name: &str) -> Option<String> {
         return None;
     }
     let path = dir.join(format!("{name}.toml"));
-    // The link itself, not what it names: a dangling one is a profile that could not be loaded.
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => Some(format!(
+    let there = safety::standing_at(&path).transpose()?;
+    Some(match there {
+        Ok(at) if at == path => format!(
             "has a profile, {}, that is there and could not be loaded",
             crate::diag::visible_path(&path)
-        )),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => Some(format!(
-            "may have a profile that could not be loaded: cannot read {}: {e}",
-            crate::diag::visible_path(&path)
-        )),
-    }
+        ),
+        Ok(link) => format!(
+            "may have a profile that could not be loaded: {} is a link that leads nowhere",
+            crate::diag::visible_path(&link)
+        ),
+        Err(e) => format!("may have a profile that could not be loaded: cannot read {e}"),
+    })
 }
 
 /// Refuse the launch of each app of `resolved` whose profile under `dir` is not one of `loaded`.
@@ -1812,11 +1811,11 @@ pub(crate) fn unloaded_profiles(cfg: &super::Resolved) -> Vec<String> {
     let Some(dir) = profiles_dir() else {
         return why;
     };
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return why,
+    let entries = match safety::list_if_present(&dir) {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return why,
         Err(e) => {
-            why.push(unlisted_profiles(&dir, &e));
+            why.push(format!("cannot read {e}"));
             return why;
         }
     };
@@ -1846,7 +1845,7 @@ pub(crate) fn unloaded_profiles(cfg: &super::Resolved) -> Vec<String> {
     why
 }
 
-/// What [`undeclarable_apps`] says of the profiles directory when it cannot be listed. The
+/// What [`undeclarable_apps`] says of the profiles directory when its listing ends on an error. The
 /// directory is written out: it sits under the config base, whose path the environment chose.
 fn unlisted_profiles(dir: &Path, e: &io::Error) -> String {
     format!("cannot read {}: {e}", crate::diag::visible_path(dir))
@@ -2432,7 +2431,8 @@ pub(crate) fn config_file_names() -> (ConfigFileNames, Vec<String>) {
 /// returned in sorted order so warnings are deterministic.
 ///
 /// The one definition of what counts as a file in a config directory, shared by the three families:
-/// an absent directory yields nothing (it is simply not populated), an unreadable one warns once,
+/// an absent directory yields nothing (it is simply not populated), an unreadable one or a link that
+/// leads nowhere warns once,
 /// one whose listing fails part-way warns once and keeps what it had read (the listing ends at its
 /// first error), a non-`*.toml` entry is skipped silently (a `.replaced` copy, an editor swap
 /// file), so is a project's config ([`is_project_config_file`]), which a launch from the directory
@@ -2444,15 +2444,11 @@ fn named_toml_files(
     warnings: &mut Vec<String>,
 ) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return out,
+    let entries = match safety::list_if_present(dir) {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return out,
         Err(e) => {
-            warnings.push(format!(
-                "ignoring {} directory {}: {e}",
-                kind.many,
-                dir.display()
-            ));
+            warnings.push(format!("ignoring {} directory {e}", kind.many));
             return out;
         }
     };
@@ -2543,7 +2539,7 @@ fn read_dir_bundles_from(dir: &Path, warnings: &mut Vec<String>) -> BTreeMap<Str
 }
 
 /// Read every egress group from the groups directory, keyed by its filename stem (the group name).
-fn read_dir_net_groups(warnings: &mut Vec<String>) -> BTreeMap<String, Vec<String>> {
+fn read_dir_net_groups(warnings: &mut Vec<String>) -> BTreeMap<String, schema::RawGroupFile> {
     match net_groups_dir() {
         Some(dir) => read_dir_net_groups_from(&dir, warnings),
         None => BTreeMap::new(),
@@ -2555,11 +2551,12 @@ fn read_dir_net_groups(warnings: &mut Vec<String>) -> BTreeMap<String, Vec<Strin
 ///
 /// An unknown key is named rather than left to make the group look empty: `allow = [...]`, written
 /// out of habit from the `[network]` table this factors out of, would otherwise yield a group that
-/// resolves to nothing and says nothing.
+/// resolves to nothing and says nothing. It stays with the group, for a list that restricts by it to
+/// weigh ([`super::NetGroup`]).
 fn read_dir_net_groups_from(
     dir: &Path,
     warnings: &mut Vec<String>,
-) -> BTreeMap<String, Vec<String>> {
+) -> BTreeMap<String, schema::RawGroupFile> {
     let mut out = BTreeMap::new();
     for (name, path) in named_toml_files(dir, &GROUP_FILES, warnings) {
         let bytes = match safety::read_safe_bytes(&path) {
@@ -2574,7 +2571,7 @@ fn read_dir_net_groups_from(
                 for key in group.rest.keys() {
                     warnings.push(unknown_group_key(&name, key));
                 }
-                out.insert(name, group.entries);
+                out.insert(name, group);
             }
             Err(e) => warnings.push(format!("ignoring group {}: {e}", path.display())),
         }
@@ -2604,7 +2601,7 @@ pub(crate) fn unknown_group_key(name: &str, key: &str) -> String {
 fn merge_config_dirs(
     global: &mut RawConfig,
     bundles: BTreeMap<String, RawBundle>,
-    groups: BTreeMap<String, Vec<String>>,
+    groups: BTreeMap<String, schema::RawGroupFile>,
     warnings: &mut Vec<String>,
 ) {
     warnings.extend(inline_bundles_ignored(&global.bundle, true));
@@ -3505,11 +3502,9 @@ pub(crate) fn export_profile(
 ) -> Result<Option<Vec<u8>>, String> {
     // 1. An imported profile: emit it verbatim (fidelity over re-serialization).
     if let Some(path) = profile_path(name)
-        && path.exists()
+        && let Some(bytes) = safety::read_if_present(&path).map_err(|e| e.to_string())?
     {
-        return safety::read_safe_bytes(&path)
-            .map(Some)
-            .map_err(|e| e.to_string());
+        return Ok(Some(bytes));
     }
     // 2. An inline app: serialize its raw definition. The project layer is preferred over the
     //    global (the local definition is the one being packaged for sharing).
@@ -4834,8 +4829,24 @@ mod tests {
         );
         assert!(alone.apps.values().all(|app| app.refusals.is_empty()));
 
-        // A profiles directory that cannot be looked into holds a profile for all anyone can say.
+        // A link to a directory that is not there may lead to a profile once it is.
         std::fs::remove_dir_all(&apps).unwrap();
+        std::os::unix::fs::symlink(home.path().join("gone"), &apps).unwrap();
+        let cfg = load_as(project.path(), text, TrustState::Trusted).expect("the project parses");
+        for (name, app) in &cfg.apps {
+            assert!(
+                app.refusals
+                    .iter()
+                    .any(|w| w.contains("a link that leads nowhere")),
+                "{name}: {:?}",
+                app.refusals
+            );
+        }
+        let told = |said: &[String]| said.iter().any(|w| w.contains("which is not there"));
+        assert!(told(&cfg.warnings) && told(&undeclarable_apps(&cfg)));
+
+        // A profiles directory that cannot be looked into holds a profile for all anyone can say.
+        std::fs::remove_file(&apps).unwrap();
         std::fs::write(&apps, b"").unwrap();
         let cfg = load_as(project.path(), text, TrustState::Trusted).expect("the project parses");
         for (name, app) in &cfg.apps {
@@ -4844,6 +4855,54 @@ mod tests {
                 "{name}: {:?}",
                 app.refusals
             );
+        }
+    }
+
+    /// A config that is a link to a file that is not there is a config that could not be read: a
+    /// launch stops on it, whichever layer it is and whatever its directory, and one that says why
+    /// names the link. A machine and a project with none are not refused, and only there is a mise
+    /// file said to lack the `.sbx.toml` that anchors it.
+    #[test]
+    fn a_config_that_is_a_link_to_nothing_stops_a_launch() {
+        let _lock = crate::testutil::env_lock();
+        let state = TmpDir::new();
+        let _state = crate::testutil::EnvVar::set("XDG_STATE_HOME", state.path());
+        let _data_home = crate::testutil::EnvVar::set("XDG_DATA_HOME", state.path());
+        for at in ["none", "global", "directory", "project"] {
+            let (home, project) = (TmpDir::new(), TmpDir::new());
+            let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
+            std::fs::write(project.join("mise.toml"), b"[tools]\n").unwrap();
+            let link = match at {
+                "global" => home.path().join("sbx").join(GLOBAL_CONFIG),
+                "directory" => home.path().join("sbx"),
+                _ => project.path().join(PROJECT_CONFIG),
+            };
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            if at != "none" {
+                std::os::unix::fs::symlink(home.path().join("gone"), &link).unwrap();
+            }
+            let cfg = load(project.path());
+            let named = |said: &[String]| {
+                said.iter().any(|w| {
+                    w.contains(&format!("{}: a link to ", link.display()))
+                        && w.contains("which is not there")
+                })
+            };
+            assert_eq!(
+                named(&cfg.refusals),
+                at != "none",
+                "{at}: {:?}",
+                cfg.refusals
+            );
+            assert_eq!(
+                named(&cfg.warnings),
+                at != "none",
+                "{at}: {:?}",
+                cfg.warnings
+            );
+            assert_eq!(cfg.refusals.is_empty(), at == "none", "{at}");
+            let unanchored = cfg.warnings.iter().any(|w| w.contains("which is missing"));
+            assert_eq!(unanchored, at != "project", "{at}: {:?}", cfg.warnings);
         }
     }
 
@@ -4971,11 +5030,8 @@ mod tests {
         std::fs::write(dir.path().join("typo.toml"), b"allow = [\"api.test\"]\n").unwrap();
         let mut warnings = Vec::new();
         let groups = read_dir_net_groups_from(dir.path(), &mut warnings);
-        assert_eq!(groups["ci"], vec!["api.test".to_string()]);
-        assert!(
-            groups["typo"].is_empty(),
-            "a group whose entries went under the wrong key resolves to nothing"
-        );
+        assert_eq!(groups["ci"], vec!["api.test".to_string()].into());
+        assert!(groups["typo"].entries.is_empty() && groups["typo"].rest.contains_key("allow"));
         assert!(
             warnings.iter().any(|w| w.contains("unknown key `allow`")),
             "…and says so rather than shipping an empty group: {warnings:?}"
@@ -5000,7 +5056,10 @@ mod tests {
         merge_config_dirs(
             &mut global,
             BTreeMap::from([("filed".to_string(), filed)]),
-            BTreeMap::from([("filed-lane".to_string(), vec!["new.example".to_string()])]),
+            BTreeMap::from([(
+                "filed-lane".to_string(),
+                vec!["new.example".to_string()].into(),
+            )]),
             &mut warnings,
         );
 

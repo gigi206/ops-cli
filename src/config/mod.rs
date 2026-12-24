@@ -2266,7 +2266,8 @@ fn resolve(
     // merged in. The table is *taken* out of every raw layer, because taking is what makes "a group
     // is declared in one place" enforceable: a `groups` table that survives to validation is one a
     // layer wrote where it may not, and is reported there.
-    let mut declared = take_net_groups(&mut global.network);
+    let inline = take_net_groups(&mut global.network).into_iter();
+    let mut declared: BTreeMap<_, _> = inline.map(|(name, own)| (name, own.into())).collect();
     declared.append(&mut global.net_group_files);
     let net_groups = build_net_groups(&mut warnings, declared);
     if let Some((proj, _)) = &mut project {
@@ -5591,8 +5592,9 @@ pub(crate) const DURATION_MAX_SECS: u64 = 365 * 24 * 3600;
 /// when a `[network]` `allow`/`deny` list references a group with `@<name>`.
 type NetGroups = BTreeMap<String, NetGroup>;
 
-/// One group of [`NetGroups`]: the rules its entries classify to, and how many of its entries were
-/// left out, malformed or a nested reference, each named in a warning when the group was built. The
+/// One group of [`NetGroups`]: the rules its entries classify to, and how much of its file was left
+/// out, an entry malformed or a nested reference, or a key its file does not have, under which
+/// entries may be written, each named in a warning when the group was read or built. The
 /// count travels with the group because what leaving them out costs depends on the list that
 /// references it ([`classify_entries`]), and a group is built before any list does.
 #[derive(Clone, Debug, Default)]
@@ -5689,8 +5691,8 @@ fn classify_entries(
                     if restricts && group.dropped > 0 {
                         left_out(format!(
                             "{source_label}: {list} references group `@{name}`, which left out {} \
-                             of its entries (`sbx net groups {name}` names each) — a launch stops \
-                             rather than run with them not {}",
+                             of its entries or keys (`sbx net groups {name}` names each) — a \
+                             launch stops rather than run with them not {}",
                             group.dropped,
                             slot.consequence(),
                             name = crate::diag::visible(name)
@@ -5801,8 +5803,8 @@ pub(crate) fn invalid_net_group_name(name: &str) -> String {
 /// Validate and pre-classify the global `[network.groups]` table into a [`NetGroups`] map. Each
 /// group's name is charset-validated (an invalid name is skipped with a warning), and each entry
 /// is classified like an `allow`/`deny` entry — a malformed one is dropped with a warning naming
-/// the group, and how many were dropped stays with the group ([`NetGroup`]) for the list that
-/// references it to weigh. A nested reference (`@other` inside a group) is rejected: a group is a flat list of
+/// the group, and how many were dropped, with the keys the file does not have, stays with the group
+/// ([`NetGroup`]) for the list that references it to weigh. A nested reference (`@other` inside a group) is rejected: a group is a flat list of
 /// egress entries in this version, so an unbounded or cyclic expansion is impossible by
 /// construction. Building every defined group here (not only referenced ones) surfaces a typo in
 /// an unused group early rather than only when some app first references it.
@@ -5813,15 +5815,18 @@ pub(crate) fn invalid_net_group_name(name: &str) -> String {
 /// a group entry written as `*` is answered as if it sat in an `allow` list even when the group is
 /// only ever referenced from a `deny`. The verdict is identical either way (the entry is dropped
 /// with a warning naming the group); only the way out it suggests could point at the wrong posture.
-fn build_net_groups(warnings: &mut Vec<String>, raw: BTreeMap<String, Vec<String>>) -> NetGroups {
+fn build_net_groups(
+    warnings: &mut Vec<String>,
+    raw: BTreeMap<String, schema::RawGroupFile>,
+) -> NetGroups {
     let mut groups = NetGroups::new();
-    for (name, entries) in raw {
+    for (name, schema::RawGroupFile { entries, rest }) in raw {
         if !is_valid_group_name(&name) {
             warnings.push(invalid_net_group_name(&name));
             continue;
         }
         let mut rules = Vec::new();
-        let mut dropped = 0;
+        let mut dropped = rest.len();
         for entry in entries {
             match group_rule(&entry) {
                 // Tag each rule with the group it came from, so a `@<name>` expansion carries its

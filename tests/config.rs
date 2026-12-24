@@ -6718,10 +6718,42 @@ fn config_edit_creates_the_file_owner_only() {
 
 /// A global config that is a link to a file not written yet, in a directory not made yet, is what a
 /// dotfiles checkout leaves on a new machine. The editor is handed a path it can save, as it is for
-/// a direct one: the directory and the file are made owner-only, and the link stays.
+/// a direct one: the directory and the file are made owner-only, and the link stays. A key is
+/// written to the file the link leads to, by the command that names it. What the file will say is
+/// unknown until then, and `sbx config check` refuses it.
 #[test]
 fn config_edit_reaches_a_global_config_linked_to_a_file_not_there_yet() {
     use std::os::unix::fs::PermissionsExt as _;
+    let fx = Project::new("cfg");
+    let target = fx.scratch().join("other/sbx.toml");
+    let link = fx.config_home.path().join("sbx/sbx.toml");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let checked = fx.run(&["config", "check"]);
+    let said = [checked.stdout, checked.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    assert!(!checked.status.success(), "{said}");
+    assert!(said.contains("which is not there"), "{said}");
+    let refused = fx.run(&["config", "set", "-g", "env.A", "1"]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    let named = format!("config set -c {}", target.display());
+    assert!(!refused.status.success() && said.contains(&named), "{said}");
+    fx.run_ok(&[
+        "config",
+        "set",
+        "-c",
+        target.to_str().unwrap(),
+        "env.A",
+        "1",
+    ]);
+    assert!(
+        std::fs::read_to_string(&target)
+            .unwrap()
+            .contains("A = \"1\"")
+    );
+    assert_eq!(std::fs::read_link(&link).unwrap(), target, "the link stays");
+    fx.run_ok(&["config", "check"]);
+
     let fx = Project::new("cfg");
     let editor = fx.stage_editor("#!/bin/sh\nprintf '[env]\\nA = \"1\"\\n' >> \"$1\"\n");
     let target = fx.scratch().join("dotfiles/sbx/sbx.toml");
@@ -6744,6 +6776,7 @@ fn config_edit_reaches_a_global_config_linked_to_a_file_not_there_yet() {
     assert_eq!(mode(&target), 0o600);
     assert_eq!(mode(target.parent().unwrap()), 0o700);
     assert_eq!(std::fs::read_link(&link).unwrap(), target, "the link stays");
+    fx.run_ok(&["config", "check"]);
 }
 
 /// A project's `.sbx.toml` is whatever the project's author made it, a link to a path of theirs

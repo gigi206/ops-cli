@@ -5933,6 +5933,31 @@ fn a_saved_answer_decides_its_request_in_the_launches_to_come() {
     assert!(missed.is_empty(), "{}", missed.join("\n---\n"));
 }
 
+/// A launch stops on a `deny` that references a group whose file has a key sbx does not know, and
+/// the command its refusal names, `sbx net groups <name>`, says which.
+#[test]
+fn a_group_left_short_by_an_unknown_key_is_told_by_the_command_the_refusal_names() {
+    let fx = Project::new("net");
+    let sbx = fx.config_home.path().join("sbx");
+    std::fs::create_dir_all(sbx.join("net-groups")).unwrap();
+    std::fs::write(sbx.join("net-groups/ads.toml"), "allow = [\"a.test\"]\n").unwrap();
+    std::fs::write(
+        sbx.join("sbx.toml"),
+        "[network]\nmode = \"allow\"\ndeny = [\"@ads\"]\n",
+    )
+    .unwrap();
+    let run = fx.run(&["run", "--", "true"]);
+    let said = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(2), "{said}");
+    assert!(said.contains("`sbx net groups ads` names each"), "{said}");
+    let told = fx.run(&["net", "groups", "ads"]);
+    let said = String::from_utf8_lossy(&told.stderr);
+    assert!(
+        said.contains("group `ads`: ignoring unknown key `allow`"),
+        "{said}"
+    );
+}
+
 /// `sbx config edit` names each value the edit left that the load drops for its type, as a write of
 /// its key does, with the command that repairs one a list field was given alone: run as a shell
 /// reads it, the load keeps the value. A value the file already held so is not named again, though

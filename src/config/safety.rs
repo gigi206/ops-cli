@@ -8,7 +8,7 @@
 
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Pure safety decision for a config file's owner uid and mode.
 ///
@@ -95,6 +95,59 @@ fn gate(owner_and_mode: io::Result<(u32, u32)>, path: &Path, what: &str) -> io::
 /// write) names the path in those, since nothing else will.
 pub(crate) fn read_safe_bytes(path: &Path) -> io::Result<Vec<u8>> {
     read_safe_bytes_as(path, "config")
+}
+
+/// [`read_safe_bytes`] for a file that may be absent: `None` when nothing stands at `path`.
+pub(crate) fn read_if_present(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    if_present(path, read_safe_bytes(path))
+}
+
+/// The entries of the directory `dir`, or `None` when nothing stands there. An error names it.
+pub(crate) fn list_if_present(dir: &Path) -> io::Result<Option<std::fs::ReadDir>> {
+    if_present(dir, std::fs::read_dir(dir).map_err(|e| with_path(&e, dir)))
+}
+
+/// What opening `path` gave, `None` when nothing stands there ([`standing_at`]). A link whose target
+/// is missing opens as an absent file does and is an error here, naming the link: what the file
+/// says is unknown, where an absent one says nothing.
+fn if_present<T>(path: &Path, opened: io::Result<T>) -> io::Result<Option<T>> {
+    let error = match opened {
+        Ok(opened) => return Ok(Some(opened)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => e,
+        Err(e) => return Err(e),
+    };
+    let Some(at) = standing_at(path)? else {
+        return Ok(None);
+    };
+    Err(match std::fs::read_link(&at) {
+        Ok(target) => with_path(
+            &io::Error::other(format!(
+                "a link to {}, which is not there",
+                crate::diag::visible_path(&target)
+            )),
+            &at,
+        ),
+        // It was put there since `path` was opened.
+        Err(_) => io::Error::other(error),
+    })
+}
+
+/// What stands at `path`, whether or not it can be read: `path` itself, a link that leads nowhere
+/// included, or the link among the directories leading to it whose target is missing, as one to
+/// dotfiles not mounted yet. `None` when nothing does. An error when that cannot be told.
+pub(crate) fn standing_at(path: &Path) -> io::Result<Option<PathBuf>> {
+    for at in path.ancestors() {
+        match std::fs::symlink_metadata(at) {
+            Ok(_) => {
+                let missing =
+                    || std::fs::metadata(at).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+                return Ok((at == path || missing()).then(|| at.to_path_buf()));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(with_path(&e, at)),
+        }
+    }
+    Ok(None)
 }
 
 /// [`read_safe_bytes`] for a file the gate covers that is not a config, `what` naming its kind in
@@ -240,6 +293,57 @@ mod tests {
             err.to_string().contains("absent.toml"),
             "a missing file must name the path; got: {err}"
         );
+    }
+
+    /// Nothing at a path is an absent file or directory, and a link leading to nothing is not: the
+    /// file itself, or a directory on the way to it. What stands there and is not the file, a
+    /// directory link that resolves included, leaves the file absent.
+    #[test]
+    fn a_link_that_leads_nowhere_is_not_an_absent_file() {
+        let dir = TmpDir::new();
+        let link = |to: &str, at: &str| {
+            std::os::unix::fs::symlink(dir.join(to), dir.join(at)).unwrap();
+            dir.join(at)
+        };
+        std::fs::create_dir(dir.join("real")).unwrap();
+        std::fs::write(dir.join("real/a.toml"), b"a").unwrap();
+        let through = link("real", "through");
+        assert_eq!(
+            read_if_present(&through.join("a.toml")).unwrap().unwrap(),
+            b"a"
+        );
+        for absent in [
+            dir.join("b.toml"),
+            dir.join("no/b.toml"),
+            through.join("b.toml"),
+        ] {
+            assert_eq!(standing_at(&absent).unwrap(), None, "{absent:?}");
+            assert!(read_if_present(&absent).unwrap().is_none(), "{absent:?}");
+            assert!(list_if_present(&absent).unwrap().is_none(), "{absent:?}");
+        }
+
+        let (file, directory) = (link("gone", "c.toml"), link("gone\nx", "dotfiles"));
+        let again = link("c.toml", "again.toml");
+        for (path, at) in [
+            (file.clone(), &file),
+            (again.clone(), &again),
+            (directory.join("sbx/sbx.toml"), &directory),
+        ] {
+            assert_eq!(standing_at(&path).unwrap().as_ref(), Some(at), "{path:?}");
+            for e in [
+                read_if_present(&path).map(|_| ()).unwrap_err(),
+                list_if_present(&path).map(|_| ()).unwrap_err(),
+            ] {
+                let said = e.to_string();
+                assert_ne!(e.kind(), io::ErrorKind::NotFound, "{said}");
+                assert!(
+                    said.starts_with(&format!("{}: a link to ", at.display()))
+                        && said.ends_with(", which is not there")
+                        && !said.contains('\n'),
+                    "{said}"
+                );
+            }
+        }
     }
 
     /// A config larger than the ceiling is refused unread rather than pulled into host memory.
