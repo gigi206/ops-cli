@@ -59,7 +59,8 @@ could not list its operations may. `sbx session logs <id>` exits 1 rather than 2
 not there when the session registry cannot be read, since whether the id names a session is then
 not known. [`sbx task run`](../cli/task#run) and `sbx task result` are
 the exception the other way: they answer an unknown operation or invocation with 125, the code
-every refusal of theirs gets, because 2 is a code the command they wrap can return itself.
+every refusal of theirs gets, because 2 is a code the command they wrap can return itself. An
+argument to `result` that is not an invocation id at all exits 2.
 
 An `--app` that filters live sessions is not a name to look up. `sbx net pending`, `sbx net
 logs`, `sbx net stats`, `sbx proc rules` and `sbx net rules --source session` show what the
