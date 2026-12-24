@@ -2064,9 +2064,18 @@ fn a_doc_line_without_its_space_is_still_text() {
 /// takes a blob is matched, `--config` and the `SBX_CONFIG=` variable, quoted either way and with
 /// the quote escaped, as a Rust literal writes it.
 ///
+/// `typed` says the text is read as it stands, as a page of the guide is. A `\n` after the header is
+/// then a backslash and a letter, which a shell hands over as they are between its quotes, and not
+/// the line break a Rust literal makes of them.
+///
 /// TOML ends a table header at the line, so such a blob is refused at the launch with a parse error
 /// on the key. Its dotted form (`'network.capture = "bodies"'`) says the same in one line.
-fn one_line_table_blobs(text: &str) -> Vec<usize> {
+fn one_line_table_blobs(text: &str, typed: bool) -> Vec<usize> {
+    let gap: &[&str] = if typed {
+        &[" ", "\t", "\\n"]
+    } else {
+        &[" ", "\t"]
+    };
     let mut out = Vec::new();
     for flag in ["--config", "SBX_CONFIG="] {
         for (at, _) in text.match_indices(flag) {
@@ -2085,7 +2094,7 @@ fn one_line_table_blobs(text: &str) -> Vec<usize> {
             if name_len > 0
                 && rest
                     .strip_prefix(']')
-                    .and_then(|r| r.strip_prefix([' ', '\t']))
+                    .and_then(|r| gap.iter().find_map(|gap| r.strip_prefix(gap)))
                     .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphabetic()))
             {
                 out.push(at);
@@ -2105,8 +2114,9 @@ fn no_one_shot_blob_offered_to_a_reader_opens_a_table_on_its_own_line() {
     let sources = crate::testutil::crate_sources()
         .into_iter()
         .filter_map(|path| Some((path.clone(), crate::testutil::read_listed(&path)?)));
-    for (path, text) in guide_pages().into_iter().chain(sources) {
-        for at in one_line_table_blobs(&text) {
+    let pages = guide_pages().into_iter().map(|page| (page, true));
+    for ((path, text), typed) in pages.chain(sources.map(|source| (source, false))) {
+        for at in one_line_table_blobs(&text, typed) {
             let line = text[..at].lines().count().max(1);
             found.push(format!("{}:{line}", path.display()));
         }
@@ -2132,14 +2142,24 @@ fn a_one_line_table_blob_is_found_in_each_spelling() {
         format!("`--config \\'{} capture = 1\\'`", header("network")),
         format!("SBX_CONFIG='{} mode = \"ask\"'", header("proc")),
     ] {
-        assert_eq!(one_line_table_blobs(&blob).len(), 1, "{blob}");
+        for typed in [false, true] {
+            assert_eq!(one_line_table_blobs(&blob, typed).len(), 1, "{blob}");
+        }
     }
+    // Written out in a page, the line break is two characters the launch reads as they are.
+    let escaped = format!("--config '{}\\ncapture = 1'", header("network"));
+    assert_eq!(one_line_table_blobs(&escaped, true).len(), 1, "{escaped}");
+    assert!(
+        one_line_table_blobs(&escaped, false).is_empty(),
+        "{escaped}"
+    );
     for fine in [
         "sbx run --config 'network.capture = \"bodies\"'".to_string(),
-        format!("--config '{}\\ncapture = 1'", header("network")),
         "--config @extra.toml".to_string(),
         format!("a `{} capture` key", header("network")),
     ] {
-        assert!(one_line_table_blobs(&fine).is_empty(), "{fine}");
+        for typed in [false, true] {
+            assert!(one_line_table_blobs(&fine, typed).is_empty(), "{fine}");
+        }
     }
 }

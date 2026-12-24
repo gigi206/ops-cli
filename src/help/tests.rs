@@ -283,6 +283,91 @@ fn no_page_names_a_command_the_binary_does_not_have() {
     assert!(checked > 150, "only {checked} quoted commands swept");
 }
 
+/// What a namespace page says of its verbs holds for each of them: the `task` page lists the verbs
+/// a cage cannot reach, in the help and in the guide, and every verb whose own page says
+/// `(host-only)` is on both lists.
+#[test]
+fn the_task_pages_list_every_host_only_verb() {
+    let guide = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/docs-site/docs/guide/cli/task.md"
+    );
+    let guide = std::fs::read_to_string(guide).expect("the `task` page of the guide");
+    let help = find(&["task"]).expect("the `task` page").details;
+    let host_only: Vec<&str> = PAGES
+        .iter()
+        .filter(|p| p.path.first() == Some(&"task") && p.summary.contains("(host-only)"))
+        .filter_map(|p| p.path.get(1).copied())
+        .collect();
+    assert!(host_only.len() > 3, "{host_only:?}");
+    for (text, at) in [(help, "the help"), (guide.as_str(), "the guide")] {
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (before, _) = flat.split_once("**host-only**").expect("the list");
+        let list = before.rsplit(". ").next().unwrap_or(before);
+        let missing: Vec<_> = host_only
+            .iter()
+            .filter(|verb| !list.contains(&format!("`{verb}`")))
+            .collect();
+        assert!(missing.is_empty(), "{at} leaves out {missing:?}: {list}");
+    }
+}
+
+/// The page of a feed `[observe] record` keeps says so. Without it, a reader takes what the feed
+/// holds for gone with the session, when it is on disk and `sbx logs` reads it.
+#[test]
+fn the_page_of_a_recorded_feed_says_what_keeps_it() {
+    let silent: Vec<String> = PAGES
+        .iter()
+        .filter(|p| p.path.last() == Some(&"logs") && p.path != ["session", "logs"])
+        .filter(|p| !p.details.contains("`[observe] record`"))
+        .map(|p| p.path.join(" "))
+        .collect();
+    assert!(silent.is_empty(), "{silent:?}");
+}
+
+/// Each argument a usage line asks for has a row that says what it is, as each option has. An
+/// argument is looked for by any of the forms it is offered under, `<url|tcp://host:port>` by its
+/// `<url>`. An option's value is described by the row of the option, and a verb named in a
+/// namespace's usage line has a page of its own. `sbx mise` hands its arguments to another program.
+#[test]
+fn every_argument_of_a_usage_line_has_a_row() {
+    let value = regex::Regex::new(r"(?:--?[A-Za-z-]+[ =]|[=:])<[^>]*>").expect("the value pattern");
+    let argument = regex::Regex::new(r"<([^>]+)>").expect("the argument pattern");
+    let (mut bare, mut read) = (Vec::new(), 0);
+    for page in PAGES {
+        let namespace = page.options.is_empty() && !children(page.path).is_empty();
+        if namespace || page.path == ["mise"] {
+            continue;
+        }
+        let usage = page.synopsis.split(" | ").next().unwrap_or_default();
+        let usage = value.replace_all(usage, "");
+        for found in argument.captures_iter(&usage) {
+            read += 1;
+            let named = |form: &str| page.options.iter().any(|(name, _)| name.contains(form));
+            let described = named(&found[0])
+                || found[1].split('|').any(|form| {
+                    named(&format!("<{form}>"))
+                        || page.options.iter().any(|(name, _)| *name == form)
+                });
+            if !described {
+                bare.push(format!("{}: {}", page.path.join(" "), &found[0]));
+            }
+        }
+    }
+    assert!(bare.is_empty(), "{bare:?}");
+    assert!(read > 50, "only {read} arguments read");
+}
+
+/// A bundle is a file taken from elsewhere, so the page read before importing one names what it can
+/// have run, and not only what it installs.
+#[test]
+fn the_bundle_page_names_what_a_bundle_runs() {
+    let details = find(&["bundle"]).expect("the `bundle` page").details;
+    for field in ["`provision`", "`service`", "`[task.<name>]`"] {
+        assert!(details.contains(field), "{field}: {details}");
+    }
+}
+
 /// One Rust source with the line breaks a quoted span may wrap across closed up: leading
 /// whitespace, a comment's `///`/`//!`/`//` continuation marker, and a string literal's trailing
 /// `\` (with the `\n` a page's prose puts before it) are dropped, and the lines are joined by a

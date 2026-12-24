@@ -16,7 +16,11 @@ config; the listing and `export` only read it.
 
 A bundle is everything one tool needs to be installed and to reach its own
 services: its `packages`, the `env` it reads, its `allow`/`deny`/`mute` egress rules and
-its `[secret]` credential. An app names one with `use = ["<name>"]`. Bundles are
+its `[secret]` credential. It may also carry what **runs**: a `provision` command that finishes the
+install and a `service` run beside the app, both in the cage of an app that names it, and
+`[task.<name>]` operations. Read a bundle file before importing it
+([what a bundle may carry](../configuration/bundles#what-a-bundle-may-carry-and-what-it-may-not)).
+An app names one with `use = ["<name>"]`. Bundles are
 **global-only**, so these commands have no scope flag: they always read the global
 config.
 

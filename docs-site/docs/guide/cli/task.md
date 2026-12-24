@@ -32,7 +32,7 @@ operation it may declare, and pass over a session that has ended since. Across s
 `list`, `secrets`, `status` and `logs` name one that did not answer on standard error and show what
 the others hold; they do not say that nothing is there while one is missing. `--session` is host-only, since a cage reaches exactly
 one plane, its own (the plane address travels as `SBX_TASK_SOCKET`): inside a cage `list` and
-`secrets` refuse it, and `run` accepts it and ignores it. `status`, `stop`, `result`, `logs` and `run --detach` are **host-only**, by
+`secrets` refuse it, and `run` accepts it and ignores it. `status`, `show`, `stop`, `result`, `logs` and `run --detach` are **host-only**, by
 construction first: they live on a second socket that is never bound into a cage, and that socket
 also refuses a caller outside `sbx`'s own PID namespace, should a mount show it to a cage. The record is not
 for the recorded party to read, and an invocation id is per session: a cage able to stop one could

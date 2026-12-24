@@ -3259,7 +3259,7 @@ mod tests {
         "N", "n", "secs", "port",
         // Free text the user is composing, not choosing: a value being set, a search
         // substring, a host pattern.
-        "value", "substr", "h",
+        "value", "substr", "h", "query",
         // A rule being *written*. Its removal twin completes from what is already there
         // (`kind_of_metavar` answers `<rule>` on `net unallow` and friends); an add takes
         // precisely the rule that is not in the list yet.

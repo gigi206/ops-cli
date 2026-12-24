@@ -169,7 +169,7 @@ mode is a **hard error** (like `--gui`/`--net`): keeping the baseline could leav
 enforcement than you asked for, a fail-open a security posture must not have.
 
 The one-shot **allow/deny lists** are not on this flag: set them in a `--config` blob's `[proc]`
-table (`sbx run --config '[proc]\nmode="enforce"\ndeny=["curl"]' -- …`), or add them live to a
+table (`sbx run --config 'proc = { mode = "enforce", deny = ["curl"] }' -- …`), or add them live to a
 running session with [`sbx proc allow`/`deny --session`](proc). A bare `--proc <mode>` **replaces
 the whole policy** (mode *and* any lists), and `sbx` names each `deny` rule it leaves behind, so put the mode and its lists **together in one `--config`
 blob**: do **not** split them across `--proc enforce` + `--config 'proc.deny=[…]'`, as the typed

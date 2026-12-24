@@ -967,9 +967,9 @@ pub(crate) fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
         Feed {
             name: "proc",
             socket: crate::sandbox::proc_control::proc_control_socket(data_dir, pid),
-            absent: "not observed — relaunch with `--observe` to record what it execs",
+            absent: "not observed — relaunch with `--observe`, a `[proc] mode` other than `off` or an `[fs] scan` to record what it execs",
             read: |socket, after, within| lens_rows(socket, after, within, proc_row),
-            no_record: "no record — the exec lens did not run (`--observe`, or a `[proc] mode`), or the launch had no `[observe] record`",
+            no_record: "no record — the exec lens did not run (`--observe`, a `[proc] mode` or an `[fs] scan`), or the launch had no `[observe] record`",
             record: Some((
                 crate::sandbox::proc_control::proc_control_dir,
                 record_proc_rows,

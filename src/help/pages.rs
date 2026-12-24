@@ -422,10 +422,16 @@ pub(super) const PAGES: &[Page] = &[
         path: &["search"],
         synopsis: "sbx search <query> [--json]",
         summary: "discover the nix: tools a project can declare, via nixhub",
-        options: &[(
-            "--json",
-            "emit every match, and the versions of the package the query names, as a document",
-        )],
+        options: &[
+            (
+                "<query>",
+                "a package name, which leads with its versions, or a word to look for",
+            ),
+            (
+                "--json",
+                "emit every match, and the versions of the package the query names, as a document",
+            ),
+        ],
         details: "Queries nixhub for tools to declare. A fuzzy query lists matches; a query that\n\
             names a package exactly leads with that package's versions and the lines to\n\
             declare it in `[tools]` or `[packages]`. Host-side and read-only — it resolves\n\
@@ -988,6 +994,9 @@ pub(super) const PAGES: &[Page] = &[
             watch a detached (`--detach`) one. With no id this project's sole live session is used;\n\
             otherwise name one by its NAME or PID.\n\
             \n\
+            A session that has **ended** is read too, when it ran under `[observe] record`, which\n\
+            keeps its events on disk; without it they go with the session.\n\
+            \n\
             Scope: only the project tree is watched. The per-project nix store and the app home are\n\
             excluded as provisioning/state noise, build/VCS/vendor trees (`.git`, `node_modules`,\n\
             `target`, `.venv`) are filtered out, and the cage's `/tmp` is a private tmpfs invisible\n\
@@ -1085,6 +1094,10 @@ pub(super) const PAGES: &[Page] = &[
         summary: "resolve the credentials without launching, and say which do not",
         options: &[
             (
+                "<ref>",
+                "a `scheme://locator` to resolve alone, whether an entry names it or not (default: every credential)",
+            ),
+            (
                 "--json",
                 "print what came of each credential as a JSON document (never a value)",
             ),
@@ -1134,16 +1147,17 @@ pub(super) const PAGES: &[Page] = &[
             `match` pattern or an `enum`) and the variable names in `env_allow`. The program, the\n\
             environment, the credential and the ceilings are the declaration's.\n\
             \n\
-            Every verb takes the thing it is about as its argument — an operation, or an invocation\n\
-            for `stop` and `result` — and `--session <id>` names which session, for the case where more than one\n\
-            is offering operations. An **invocation id** is the number `status` shows while it runs\n\
-            and the one its line in `logs` carries afterwards; it is not a session id.\n\
+            Every verb takes the thing it is about as its argument — an operation, an invocation for\n\
+            `result`, either one for `status`, `show`, `stop` and `logs` — and `--session <id>` names\n\
+            which session, for the case where more than one is offering operations. An **invocation\n\
+            id** is the number `status` shows while it runs and the one its line in `logs` carries\n\
+            afterwards; it is not a session id.\n\
             \n\
             `list`, `secrets` and `run` work both inside the cage (where the agent uses them) and on\n\
-            the host, so an operation is testable exactly as the agent sees it. `status`, `stop`,\n\
-            `result`, `logs` and `run --detach` are **host-only**, and by construction: they live on\n\
-            a socket that is never bound into a cage. The record is not for the recorded party to\n\
-            read, and an invocation id is per session — a cage that could stop one could stop the\n\
+            the host, so an operation is testable exactly as the agent sees it. `status`, `show`,\n\
+            `stop`, `result`, `logs` and `run --detach` are **host-only**, and by construction: they\n\
+            live on a socket that is never bound into a cage. The record is not for the recorded party\n\
+            to read, and an invocation id is per session — a cage that could stop one could stop the\n\
             invocation *you* started. `--detach` is there too because a detached invocation is only\n\
             reachable through those verbs: a caller that could start one without being able to watch\n\
             or end it would be creating invocations nobody owns, several at once.\n\
@@ -1396,15 +1410,16 @@ pub(super) const PAGES: &[Page] = &[
             the timeout fired or a stop ended it, and how long it took. A refusal is recorded too,\n\
             with its reason.\n\
             \n\
-            `seq=` is the invocation's own id — the one `sbx task status` showed while it ran. It is\n\
+            `ID` is the invocation's own id — the one `sbx task status` showed while it ran. It is\n\
             drawn when the invocation starts and the line is written when it ends, so two overlapping\n\
-            invocations appear in the order they finished and their ids can read out of order. A\n\
-            `seq=0` marks a request refused before it was admitted at all.\n\
+            invocations appear in the order they finished and their ids can read out of order. An id\n\
+            of `-` marks a request refused before it was admitted at all.\n\
             \n\
             Neither the command nor any parameter value is recorded: the command is fixed by the\n\
             declaration, and a value can carry a secret. The log is in-RAM, bounded, and dies with\n\
-            the session — and it is not readable from inside the cage, because the recorded party\n\
-            does not get to read the record.",
+            the session unless `[observe] record` keeps it on disk, where `sbx logs <id>` reads it\n\
+            once the session is over. It is not readable from inside the cage, because the recorded\n\
+            party does not get to read the record.",
     },
     Page {
         path: &["plugins"],
@@ -3061,6 +3076,9 @@ pub(super) const PAGES: &[Page] = &[
             and its `[secret]` credential. An app names one with `use = [\"<name>\"]` and it is folded\n\
             in before resolution — so an orchestrator that drives another agent's CLI states that\n\
             agent's requirements once instead of copying them, and the copies cannot drift apart.\n\
+            It may also carry what RUNS: a `provision` command that finishes the install and a\n\
+            `service` run beside the app, both in the cage of an app that names it, and\n\
+            `[task.<name>]` operations. Read a bundle file before importing it.\n\
             A bundle carries NOTHING about the shape of the cage: no `cmd`, no `binds`, `forward`,\n\
             `devices`, `ssh_agent`, `seccomp` or `limits`, and none of the postures (`network` mode,\n\
             `gui`, `gpu`,\n\
