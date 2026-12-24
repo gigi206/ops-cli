@@ -455,3 +455,41 @@ fn a_truncated_detached_signature_is_refused() {
         let _ = detached_issuer_fingerprint(cut);
     }
 }
+
+/// A throwaway key, and a detached signature of [`SHORT_SIGNED`] by it whose value begins with a
+/// zero byte. An OpenPGP integer drops its leading zeros, so the packet carries 255 bytes for a
+/// modulus of 256.
+const SHORT_KEY: &str = "\
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mQENBGVT8QABCACj0SIrWgnAUJi+7H/xCvRwRSd4tKwkZ/zfkrVUKkPUo7efA+Nh
+anwyzyERZILA+xSra1hqB1MDP1ZP1JR3gRHCVmFd36asHXLCzEHxDbzZrcIFkoYn
+6IwdewSM6fZUJFAbkSqiciZB/bygqm6Pj0oWWkZlyR/y8RUeBnw7sTkmRxKykjwP
+xWaT5ATJPfzoqnK1QqtzepmSCv1zxSHEL5tG2hcx0xp/OGyLlmKKwWUmELY5xm5E
+WCHYm49q07q8vzu412s6gmazVtcuVqEDXFERNWGNJmUfK8SA5hYmuMJTHFmL1OBn
+N6xPYwexwYyUGklxnODtRxCz/BLO+Nl1HTVtABEBAAE=
+-----END PGP PUBLIC KEY BLOCK-----";
+const SHORT_SIGNATURE: &str = "\
+-----BEGIN PGP SIGNATURE-----
+
+iQEoBAABCAAdFiEE+FTChiuMME617mVcO0M53hn4l54FAmVT8WQAAIWvB/izpM+r
+PQtwiuhcq4W/WKalgb6j9AvNWULHra28TBP1OTuDJNXqZxo+hm+RrCzmy4dSPXfp
+TYj8cWc4+RONKu6AoiWweW9yyzkbXJgTX6BoUtNQtFx/X6lt9WTbsBSJE9qSQb5J
+Hb7now4+0Dq8yugjAgnVuFCjKmk0tQIky+IO+0z1WpNcqQIk971AKtGdvnejnu6w
+kIc2HeYIAKxDd5n01PKVWhkNYnKOA/sNhmhSLX0+lnCjkleEC4+zJgJ3BOLgdfD5
+YyLYrF6GoaSY632kkHoXgQQLZVcl9yCeegn9cHWnOJ0bz4fCf8V1q8rYKzKihPMd
+BYHtvpS6dHvbhHA=
+-----END PGP SIGNATURE-----";
+const SHORT_SIGNED: &str = "Origin: sonde\nSerial: 183\n";
+
+/// A signature is taken whatever its value: about one RSA signature in 256 begins with a zero byte,
+/// which the packet leaves out and the verification wants back. Refused, it reads as a tampered
+/// index, for as long as the repository publishes that one.
+#[test]
+fn a_signature_whose_value_begins_with_a_zero_byte_verifies() {
+    let key = parse_public_key(SHORT_KEY).expect("the key parses");
+    let pin = key.fingerprint;
+    verify_detached(SHORT_SIGNED, SHORT_SIGNATURE, &key, &pin).expect("a genuine signature");
+    let changed = SHORT_SIGNED.replacen("183", "184", 1);
+    verify_detached(&changed, SHORT_SIGNATURE, &key, &pin).expect_err("a changed document");
+}

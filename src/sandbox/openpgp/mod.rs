@@ -477,11 +477,15 @@ fn verify(
     } else {
         &RSA_PKCS1_2048_8192_SHA256
     };
+    // An MPI drops the leading zero bytes of its value, and the verification takes a signature as
+    // long as the modulus: the ones that were dropped are put back.
+    let mut value = vec![0; key.modulus.len().saturating_sub(signature.value.len())];
+    value.extend_from_slice(&signature.value);
     aws_lc_rs::signature::RsaPublicKeyComponents {
         n: key.modulus.as_slice(),
         e: key.exponent.as_slice(),
     }
-    .verify(algorithm, &message, &signature.value)
+    .verify(algorithm, &message, &value)
     .map_err(|_| DOES_NOT_HOLD.to_string())
 }
 
