@@ -100,6 +100,9 @@ fn base_of(read: &ConfigRead) -> Option<String> {
     }
 }
 
+/// Why an edit that a launch could not read is not trusted: nobody was told what it grants.
+const UNTOLD: &str = "what it grants cannot be told, since a setting in it does not read";
+
 /// A target as one read found it, and what its trust says.
 pub(super) struct Found {
     pub(super) place: Place,
@@ -269,6 +272,13 @@ pub(super) fn project_dir(given: &str) -> Result<PathBuf, Response> {
         ));
     }
     match path.canonicalize() {
+        Ok(dir) if dir.to_str().is_none() => Err(Response::refusal(
+            422,
+            &format!(
+                "the path {} is not text, so the page cannot name it",
+                shown(&dir)
+            ),
+        )),
         Ok(dir) if dir.is_dir() => Ok(dir),
         Ok(dir) => Err(Response::refusal(
             422,
@@ -383,6 +393,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "preview" => read(body).and_then(|args| preview(&args)),
         "apply" => read(body).and_then(|args| apply(&args)),
         "remove" => read(body).and_then(|args| remove(&args)),
+        "leaves" => read(body).and_then(|args| leaves(&args)),
         "review" => read(body).and_then(|args| review(&args)),
         "approve" => read(body).and_then(|args| approve(&args)),
         "revoke" => read(body).and_then(|args| revoke(&args)),
@@ -521,10 +532,16 @@ pub(super) fn outcome(project: &Path, found: &Found, text: &str) -> Json {
     let verdict = manage::judge_document(&found.place.file, &found.text, text);
     let mut grants = Json::Null;
     let mut stops = Vec::new();
+    let mut why_untrusted = found.untrusted_with(text);
     if let Some((state, _)) = &found.trust {
-        // What a launch reads today, against what it reads once the edit is approved.
-        let before = config::load_as(project, found.text.as_bytes(), *state);
+        // What a launch reads today, against what it reads once the edit is approved. A file that
+        // does not read gives nothing today, so all that the edit gives is told.
+        let before = config::load_as(project, found.text.as_bytes(), *state)
+            .or_else(|_| config::load_as(project, b"", *state));
         let after = config::load_as(project, text.as_bytes(), TrustState::Trusted);
+        if after.is_err() {
+            why_untrusted.get_or_insert_with(|| UNTOLD.into());
+        }
         if let (Ok(before), Ok(after)) = (before, after) {
             let mut given = config::grants(&before, &after);
             config::sort_grants(&mut given);
@@ -533,7 +550,6 @@ pub(super) fn outcome(project: &Path, found: &Found, text: &str) -> Json {
         }
     }
     let parsed = text.parse::<toml_edit::DocumentMut>().ok();
-    let why_untrusted = found.untrusted_with(text);
     json!({
         "text": text,
         "value": parsed.as_ref().map(reconcile::to_json),
@@ -558,8 +574,12 @@ fn apply(args: &Write) -> Answer {
     if found.base != args.base {
         return Err(changed_since());
     }
+    let untold = || {
+        let reads = |text: &str| config::load_as(&project, text.as_bytes(), TrustState::Trusted);
+        (found.trust.is_some() && reads(&args.text).is_err()).then(|| UNTOLD.to_string())
+    };
     if args.trust
-        && let Some(why) = found.untrusted_with(&args.text)
+        && let Some(why) = found.untrusted_with(&args.text).or_else(untold)
     {
         return Err(Response::refusal(
             409,
@@ -606,23 +626,43 @@ fn remove(args: &Removal) -> Answer {
     if found.base != args.base {
         return Err(changed_since());
     }
-    let (users, unread) = match &args.target {
-        Target::Bundle { name } => config::apps_using_bundle(name),
-        _ => Default::default(),
-    };
+    let (stays, unread) = left_naming(&args.target, &project);
     manage::remove_document(&found.place.entry, found.read).map_err(|e| match e {
         ManageError::ChangedSinceChecked(_) => changed_since(),
         e => Response::refusal(422, &e.to_string()),
     })?;
-    let mut notes = unread;
-    if !users.is_empty() {
-        notes.push(format!(
-            "these apps still use it, and none of them starts until it is back or dropped from \
-             their `use`: {}",
-            users.join(", ")
-        ));
-    }
-    Ok(json!({ "notes": notes }))
+    let notes: Vec<String> = stays.into_iter().chain(unread).collect();
+    Ok(json!({ "notes": visible(&notes) }))
+}
+
+/// What a removal of the target would leave without what it names, for a person to read before.
+fn leaves(args: &OnTarget) -> Answer {
+    let (stays, unread) = left_naming(&args.target, &project_dir(&args.project)?);
+    let notes: Vec<String> = stays.into_iter().chain(unread).collect();
+    Ok(json!({ "notes": visible(&notes) }))
+}
+
+/// What still names the bundle or the network group `target`, and what comes of it once its file is
+/// gone; and what could not be read to tell. The settings of another project are not read.
+fn left_naming(target: &Target, project: &Path) -> (Option<String>, Vec<String>) {
+    let ((users, unread), stays): (_, fn(&str) -> String) = match target {
+        Target::Bundle { name } => (config::apps_using_bundle(name), |users| {
+            format!(
+                "these apps still use it, and none of them starts until it is back or dropped from \
+                 their `use`: {users}"
+            )
+        }),
+        Target::Group { name } => (config::naming_net_group(name, project), |users| {
+            format!(
+                "it is still named in the rules of {users}. Until it is back or no longer named, \
+                 no sandbox starts where it is refused, and its destinations are closed where it \
+                 is allowed"
+            )
+        }),
+        _ => return Default::default(),
+    };
+    let told = (!users.is_empty()).then(|| stays(&users.join(", ")));
+    (told, unread)
 }
 
 /// The project config a review is about, and the trust store its answer is kept in.
@@ -640,6 +680,7 @@ fn reviewed(project: &str) -> Result<(PathBuf, PathBuf), Response> {
 fn review(args: &OnProject) -> Answer {
     let (entry, store) = reviewed(&args.project)?;
     let review = Review::of(&store, &entry).map_err(|e| Response::refusal(422, &e.to_string()))?;
+    let about = review.shown(&store, &entry);
     let was = |name: &str| {
         let text = |files: &Vec<Shown>| {
             files
@@ -647,9 +688,9 @@ fn review(args: &OnProject) -> Answer {
                 .find(|(held, _)| held == name)
                 .map(|(_, text)| text.clone())
         };
-        review.was.as_ref().and_then(text)
+        about.was.as_ref().and_then(text)
     };
-    let mut files: Vec<Json> = review
+    let mut files: Vec<Json> = about
         .now
         .iter()
         .map(|(name, text)| {
@@ -663,17 +704,17 @@ fn review(args: &OnProject) -> Answer {
         })
         .collect();
     // A file the approval covered and the project no longer has is a change like another.
-    let gone = review
+    let gone = about
         .was
         .iter()
         .flatten()
-        .filter(|(name, _)| !review.now.iter().any(|(now, _)| now == name));
+        .filter(|(name, _)| !about.now.iter().any(|(now, _)| now == name));
     files.extend(gone.map(|(name, text)| {
         json!({
             "name": diag::visible(name), "text": "", "known": true, "diff": diff_json(text, ""),
         })
     }));
-    let (grants, stops, fault) = match &review.approval {
+    let (grants, stops, fault) = match &about.approval {
         Some(Ok(approval)) => (
             grants_json(&approval.grants),
             visible(&approval.stops),
@@ -686,7 +727,7 @@ fn review(args: &OnProject) -> Answer {
         "path": shown(&entry),
         "state": state_word(review.state),
         "digest": review.digest,
-        "approved_before": review.was.is_some(),
+        "approved_before": about.was.is_some(),
         "files": files,
         "grants": grants,
         "stops": stops,
@@ -994,6 +1035,117 @@ pub(super) mod tests {
         let write = json!({ "target": target, "base": doc["base"], "text": seen["text"] });
         desk.get("apply", write);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "gpu = true\n");
+    }
+
+    /// The person trusts what was listed to them, so nothing is listed as given when it is not
+    /// known, and all of it is when nothing was given before.
+    #[test]
+    fn an_edit_is_trusted_with_what_was_told_of_it_alone() {
+        let desk = Desk::new();
+        std::fs::write(desk.config(), "network = [\n").unwrap();
+        let shown = desk.get("review", json!({}));
+        desk.get("approve", json!({ "digest": shown["digest"] }));
+        let doc = desk.get("document", json!({ "target": project_file() }));
+        let edit =
+            |text: &str| json!({ "target": project_file(), "base": doc["base"], "text": text });
+        let seen = desk.get("preview", edit("network = \"shared\"\ngpu = true\n"));
+        let grants = seen["grants"].to_string();
+        assert!(
+            grants.contains("network") && grants.contains("gpu"),
+            "{seen}"
+        );
+        assert_eq!(seen["may_trust"], true, "{seen}");
+
+        // It is TOML, and one of its settings does not read.
+        let mut half = edit("network = \"shared\"\ngpu = 3\n");
+        let seen = desk.get("preview", half.clone());
+        assert_eq!(seen["grants"], Json::Null, "{seen}");
+        assert_eq!(seen["may_trust"], false, "{seen}");
+        assert!(seen["why_untrusted"].to_string().contains("cannot be told"));
+        half["trust"] = json!(true);
+        assert_eq!(desk.call("apply", half).0, 409);
+        assert_eq!(
+            std::fs::read_to_string(desk.config()).unwrap(),
+            "network = [\n"
+        );
+    }
+
+    /// Every reader refuses such a file, this page included, which could then not undo it.
+    #[test]
+    fn an_edit_larger_than_sbx_reads_is_not_written() {
+        let desk = Desk::new();
+        let doc = desk.get("document", json!({ "target": project_file() }));
+        let text = format!("# {}\ngpu = true\n", "x".repeat(1024 * 1024));
+        let edit = json!({ "target": project_file(), "base": doc["base"], "text": text });
+        let seen = desk.get("preview", edit.clone());
+        assert!(
+            seen["refused"].to_string().contains("larger"),
+            "{}",
+            seen["refused"]
+        );
+        assert_eq!(desk.call("apply", edit).0, 422);
+        assert!(!desk.config().exists());
+    }
+
+    #[test]
+    fn a_folder_whose_path_is_not_text_is_refused() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let desk = Desk::new();
+        let named = std::ffi::OsString::from_vec(b"shop-\xff".to_vec());
+        std::fs::create_dir(desk.tmp.path().join(&named)).unwrap();
+        let link = desk.tmp.path().join("link");
+        std::os::unix::fs::symlink(&named, &link).unwrap();
+        let args = json!({ "project": link }).to_string();
+        for name in ["overview", "effective", "review"] {
+            let answer = call(name, args.as_bytes(), &State::new(None)).unwrap();
+            assert_eq!(answer.status(), 422, "{name}");
+            assert!(answer.why().unwrap().contains("not text"), "{name}");
+        }
+    }
+
+    #[test]
+    fn what_names_a_group_is_told_before_it_goes_and_after() {
+        let desk = Desk::new();
+        desk.write_global("net-groups/hosts.toml", "hosts = [\"a.test\"]\n");
+        desk.write_global("net-groups/other.toml", "hosts = [\"b.test\"]\n");
+        desk.write_global(
+            "sbx.toml",
+            "[network]\nmode = \"allow\"\ndeny = [\"@hosts\"]\n\n\
+             [app.inline.network]\nmode = \"deny\"\nmute = [\"@hosts\"]\n",
+        );
+        desk.write_global(
+            "apps/tool.toml",
+            "cmd = \"tool\"\n[network]\nmode = \"deny\"\nallow = [\"@hosts\"]\n",
+        );
+        desk.write_global("bundles/kit.toml", "allow = [\"@hosts\"]\n");
+        std::fs::write(
+            desk.config(),
+            "[apps.network]\nallow = [\"@hosts\"]\n\n\
+             [app.shop.network]\nmode = \"deny\"\nallow = [\"@hosts\"]\n",
+        )
+        .unwrap();
+        let group = |name: &str| json!({ "kind": "group", "name": name });
+        let told = |notes: &Json| {
+            let notes = notes["notes"].to_string();
+            for user in [
+                "the settings of every project",
+                "the app inline",
+                "this project",
+                "the app shop in this project",
+                "the app tool",
+                "the bundle kit",
+            ] {
+                assert!(notes.contains(user), "{user}: {notes}");
+            }
+        };
+        told(&desk.get("leaves", json!({ "target": group("hosts") })));
+        let unnamed = desk.get("leaves", json!({ "target": group("other") }));
+        assert_eq!(unnamed["notes"], json!([]));
+        let base =
+            |name: &str| desk.get("document", json!({ "target": group(name) }))["base"].clone();
+        let removal = |name: &str| json!({ "target": group(name), "base": base(name) });
+        told(&desk.get("remove", removal("hosts")));
+        assert_eq!(desk.get("remove", removal("other"))["notes"], json!([]));
     }
 
     #[test]

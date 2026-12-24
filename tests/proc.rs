@@ -324,6 +324,34 @@ fn a_session_load_passes_over_a_session_that_only_observes() {
     assert_eq!(out.status.code(), Some(1), "got: {err}");
 }
 
+/// `sbx test proc` gives no verdict where nothing is decided: every program runs under `observe`, one
+/// a `deny` rule names included.
+#[test]
+fn a_program_is_given_no_verdict_where_programs_are_recorded_alone() {
+    let base = TmpDir::new("p");
+    let config = base.path().join("config");
+    std::fs::create_dir_all(config.join("sbx")).unwrap();
+    for (mode, refused) in [("observe", false), ("enforce", true)] {
+        let text = format!("[proc]\nmode = \"{mode}\"\ndeny = [\"curl\"]\n");
+        std::fs::write(config.join("sbx/sbx.toml"), text).unwrap();
+        let out = common::isolated_sbx("")
+            .args(["test", "proc", "curl"])
+            .current_dir(base.path())
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_DATA_HOME", base.path())
+            .output()
+            .expect("run sbx");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "{mode}: {said}");
+        assert_eq!(said.contains("DENIED"), refused, "{mode}: {said}");
+        assert_eq!(
+            said.contains("every program runs"),
+            !refused,
+            "{mode}: {said}"
+        );
+    }
+}
+
 /// `sbx proc live --json` whose snapshot cannot be written fails, said once, and one whose reader
 /// has gone does not. A full disk under `> file` leaves a stream cut short there, which a script
 /// reading the exit code has to learn; a reader gone, `… | head`, is the end of a pipeline the

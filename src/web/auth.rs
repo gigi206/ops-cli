@@ -5,7 +5,7 @@
 //! what it serves writes the configuration every cage runs under, and approves a project's. So a
 //! request is answered only when all of these hold:
 //!
-//! * its connection was opened by a process of the user running sbx ([`Gate::is_same_user`]);
+//! * its connection was opened by a process of the user running sbx ([`Gate::client_of`]);
 //! * it names the console by the one address it was opened at ([`Gate::is_addressed`]), so a page
 //!   whose name was made to resolve to this machine is refused;
 //! * a call to the API comes from the console's own page ([`Gate::is_own_page`]), and carries the
@@ -119,19 +119,39 @@ impl Gate {
             .is_some_and(|origin| origin == self.origin())
     }
 
-    /// Whether the process at the other end of `stream` runs as the user this one runs as.
-    ///
-    /// Root is not taken for it, though it could do as much without the console: the kernel shows
-    /// uid 0 for the socket of any client that has closed its end, so accepting it would accept
-    /// every user who sends a request and leaves. A console that root itself runs cannot tell them
-    /// apart, and rests on its token alone.
-    pub(super) fn is_same_user(stream: &TcpStream) -> bool {
-        let (Ok(client), Ok(server)) = (stream.peer_addr(), stream.local_addr()) else {
-            return false;
+    /// Who is at the other end of `stream`. Root is another user like the others, though it could
+    /// do as much without the console.
+    pub(super) fn client_of(stream: &TcpStream) -> Client {
+        let ends = (stream.peer_addr(), stream.local_addr());
+        let uid = match ends {
+            (Ok(client), Ok(server)) => crate::sandbox::uid_of_client(client, server),
+            _ => None,
         };
         // SAFETY: `geteuid` takes nothing, writes nothing and cannot fail.
         let own = unsafe { libc::geteuid() };
-        crate::sandbox::uid_of_client(client, server) == Some(own)
+        match uid {
+            Some(uid) if uid == own => Client::Own,
+            Some(_) => Client::Stranger,
+            None => Client::Unknown,
+        }
+    }
+}
+
+/// Who made a connection, as the kernel tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Client {
+    /// The user this console runs as.
+    Own,
+    /// Another user.
+    Stranger,
+    /// Nobody can tell: a client that has left holds no socket to read it off.
+    Unknown,
+}
+
+impl Client {
+    /// Whether the console answers it.
+    pub(super) fn is_served(self) -> bool {
+        self == Client::Own
     }
 }
 
@@ -231,7 +251,7 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (served, _) = listener.accept().unwrap();
-        assert!(Gate::is_same_user(&served));
+        assert_eq!(Gate::client_of(&served), Client::Own);
         // The same question about a connection no socket holds the other end of.
         let (client_at, server_at) = (served.peer_addr().unwrap(), served.local_addr().unwrap());
         drop((client, served));
@@ -240,17 +260,32 @@ mod tests {
     }
 
     #[test]
-    fn a_client_that_has_gone_is_not_known_for_the_user() {
-        // SAFETY: `geteuid` takes nothing, writes nothing and cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
-            return; // Root is the one user such a client is shown as.
+    fn the_user_of_the_console_alone_is_served() {
+        for (client, served) in [
+            (Client::Own, true),
+            (Client::Stranger, false),
+            (Client::Unknown, false),
+        ] {
+            assert_eq!(client.is_served(), served, "{client:?}");
         }
+    }
+
+    /// It is refused as nobody the console answers, and is not taken for another user either: a
+    /// program that looks at the port and leaves is most often one of the user's own.
+    #[test]
+    fn a_client_that_has_gone_is_nobody_known() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (served, _) = listener.accept().unwrap();
         drop(client);
         let by = Instant::now() + Duration::from_secs(5);
-        while Gate::is_same_user(&served) {
+        loop {
+            let client = Gate::client_of(&served);
+            assert_ne!(client, Client::Stranger);
+            assert_eq!(client.is_served(), client == Client::Own);
+            if client == Client::Unknown {
+                break;
+            }
             assert!(
                 Instant::now() < by,
                 "a closed end is still read as this user's"

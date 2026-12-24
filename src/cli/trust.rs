@@ -203,8 +203,9 @@ pub(crate) fn review_and_trust(
         }
     };
     if review.state != trust::TrustState::Trusted {
+        let shown = review.shown(store_dir, path);
         let epal = style::Palette::for_stream(std::io::stderr().is_terminal());
-        note_but(match &review.approval {
+        note_but(match &shown.approval {
             Some(Ok(approval)) => &approval.stops,
             _ => &[],
         });
@@ -212,9 +213,9 @@ pub(crate) fn review_and_trust(
             "{}",
             render_trust_review(
                 path,
-                review.was.as_deref(),
-                &review.now,
-                review.approval.as_ref(),
+                shown.was.as_deref(),
+                &shown.now,
+                shown.approval.as_ref(),
                 &epal
             )
         );
@@ -231,22 +232,25 @@ pub(crate) fn review_and_trust(
     }
 }
 
-/// One read of a config and of the files its trust covers, with what approving it brings: what a
-/// person is shown before they answer, and the bytes their answer is about.
+/// One read of a config and of the files its trust covers: the bytes an approval is about.
 pub(crate) struct Review {
     /// The verdict over what was read.
     pub(crate) state: trust::TrustState,
     /// The hash of what was read, the one a marker would hold: two reviews of the same contents
     /// carry the same one, so an answer can name the contents it was given for.
     pub(crate) digest: String,
+    sbx: Vec<u8>,
+    covered: trust::TrustInputs,
+}
+
+/// What a person is shown of a [`Review`] before they answer.
+pub(crate) struct ShownReview {
     /// The contents last approved, when a copy is on record.
     pub(crate) was: Option<Vec<Shown>>,
     /// The contents read.
     pub(crate) now: Vec<Shown>,
     /// What approving them brings ([`approval_of`]).
     pub(crate) approval: Option<Result<Approval, String>>,
-    sbx: Vec<u8>,
-    covered: trust::TrustInputs,
 }
 
 impl Review {
@@ -255,18 +259,25 @@ impl Review {
         let sbx = crate::config::safety::read_safe_bytes(path)?;
         let covered = trust::trust_inputs_for(path, &sbx)?;
         let digest = trust::content_hash(&sbx, &covered);
-        let before = trust::approved(store_dir, path);
         Ok(Review {
             state: trust::verdict_for_hash(store_dir, path, &digest),
-            was: before
-                .as_ref()
-                .map(|(sbx, covered)| contents_of(path, sbx, covered)),
-            now: contents_of(path, &sbx, &covered),
-            approval: approval_of(path, before.as_ref(), &sbx, &covered),
             digest,
             sbx,
             covered,
         })
+    }
+
+    /// What there is to show of what was read. The configuration is resolved twice for it, so a
+    /// caller that shows nothing asks for nothing.
+    pub(crate) fn shown(&self, store_dir: &Path, path: &Path) -> ShownReview {
+        let before = trust::approved(store_dir, path);
+        ShownReview {
+            was: before
+                .as_ref()
+                .map(|(sbx, covered)| contents_of(path, sbx, covered)),
+            now: contents_of(path, &self.sbx, &self.covered),
+            approval: approval_of(path, before.as_ref(), &self.sbx, &self.covered),
+        }
     }
 
     /// Record trust over the bytes this review read ([`trust::trust_written`]): what changed since

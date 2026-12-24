@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::Value as Json;
 
 use super::{fault, row};
-use crate::proc_policy::{ProcMode, ProcRule, basename, validate_rule};
+use crate::proc_policy::{ProcMode, ProcRule, basename, glob_match, validate_rule};
 
 /// The list an entry stands in.
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -78,16 +78,25 @@ fn entry(list: List, under: Under, text: &str) -> Json {
     }
 }
 
-/// Whether a rule names every program there is.
-fn every(rule: &ProcRule) -> bool {
-    !rule.on_path() && rule.pattern().chars().all(|c| c == '*')
+/// Whether a rule names every program there is: whatever its name is, or whatever its full path is.
+/// A pattern with nothing but wildcards takes every text that is as long as the shortest it takes.
+pub(super) fn every(rule: &ProcRule) -> bool {
+    let shortest = if rule.on_path() { "/x" } else { "x" };
+    rule.pattern().chars().all(|c| matches!(c, '*' | '?' | '/'))
+        && [shortest, &format!("{shortest}yz")]
+            .iter()
+            .all(|program| glob_match(rule.pattern(), program))
 }
 
 /// The programs a rule names, for its line and in full.
 pub(super) fn named(rule: &ProcRule) -> (&'static str, String) {
     let pattern = rule.pattern();
     if every(rule) {
-        return ("every program", "every program".into());
+        let programs = match rule.on_path() {
+            true => "every program started by its full path",
+            false => "every program",
+        };
+        return ("every program", programs.into());
     }
     let mut stands = String::new();
     if pattern.contains('*') {
@@ -148,7 +157,7 @@ fn limit(list: List, rule: &ProcRule) -> Option<String> {
     let name = basename(rule.pattern());
     let one_name = !name.is_empty() && !name.contains(['*', '?']);
     Some(match (list, rule.on_path()) {
-        _ if every(rule) => return None,
+        (_, false) if every(rule) => return None,
         (List::Deny, true) if one_name => format!(
             "the same program started by another path or through a link is not refused. Its name \
              alone, {name}, covers every path"
@@ -314,6 +323,33 @@ mod tests {
             assert_eq!(told["gist"], "in any folder", "{told}");
             assert!(fact(told, "Effect").unwrap().contains(modes), "{told}");
             assert!(fact(told, "Worth a look").is_some(), "{told}");
+        }
+    }
+
+    #[test]
+    fn an_allowed_entry_that_leaves_nothing_out_is_marked() {
+        let desk = Desk::new();
+        let programs = ["/x", "/usr/bin/git", "/tmp/a/b/c.sh"];
+        for (entry, every) in [
+            ("*", true),
+            ("**", true),
+            ("?*", true),
+            ("*?", true),
+            ("/*", true),
+            ("*/*", true),
+            ("/**?", true),
+            ("??", false),
+            ("/?", false),
+            ("/usr/*", false),
+            ("*g*", false),
+        ] {
+            let told = &desk.told("programs", "allow", json!({ "mode": "ask" }), &[entry])[0];
+            assert_eq!(told["wide"], every, "{entry}: {told}");
+            assert_eq!(told["gist"] == "every program", every, "{entry}: {told}");
+            let all = programs
+                .iter()
+                .all(|path| verdict("allow", "ask", entry, path) == Verdict::Allow);
+            assert_eq!(all, every, "{entry}");
         }
     }
 

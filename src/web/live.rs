@@ -53,9 +53,13 @@ pub(super) struct OnSession {
 impl OnSession {
     /// The live session this names, or `None` when it has ended.
     pub(super) fn find(&self, data_dir: &Path) -> Result<Option<Session>, Response> {
-        Ok(live_sessions(data_dir)?
-            .into_iter()
-            .find(|s| s.pid == self.pid && s.start_ticks.to_string() == self.start))
+        Ok(self.among(&live_sessions(data_dir)?).cloned())
+    }
+
+    /// The one of `live` this names.
+    fn among<'a>(&self, live: &'a [Session]) -> Option<&'a Session> {
+        live.iter()
+            .find(|s| s.pid == self.pid && s.start_ticks.to_string() == self.start)
     }
 
     /// [`Self::find`], for a call that has nothing to say about a session that has ended.
@@ -70,36 +74,79 @@ pub(super) fn live_sessions(data_dir: &Path) -> Result<Vec<Session>, Response> {
     crate::asked_sessions(data_dir).map_err(|why| Response::refusal(500, &why))
 }
 
+/// What `ask` gets from each of `asks`, in their order, all of them asked at once: a session that is
+/// stopped or stuck answers nothing, and is waited for once however many of them there are. An
+/// error is a question that could not be asked.
+pub(super) fn at_once<T: Send, R: Send>(
+    asks: impl IntoIterator<Item = T>,
+    ask: impl Fn(T) -> R + Sync,
+) -> Vec<io::Result<R>> {
+    let ask = &ask;
+    std::thread::scope(|scope| {
+        let asked: Vec<_> = asks
+            .into_iter()
+            .map(|of| std::thread::Builder::new().spawn_scoped(scope, move || ask(of)))
+            .collect();
+        asked
+            .into_iter()
+            .map(|asking| {
+                asking?
+                    .join()
+                    .map_err(|_| io::Error::other("its answer could not be read"))
+            })
+            .collect()
+    })
+}
+
+/// What one session said it has parked.
+enum Said {
+    Requests(control::SessionPending),
+    Programs(Vec<proc_control::ParkedView>),
+}
+
 /// What runs now, and what waits. A session that was reached and did not say what it has parked is
 /// named in `unread`, so that the page never takes it for one with nothing parked.
 pub(super) fn now(data_dir: &Path) -> Answer {
     let sessions = live_sessions(data_dir)?;
-    let mut unread = BTreeMap::new();
-    let swept = control::list_all_within(data_dir, SAYS_WITHIN);
-    unread.extend(swept.unread.into_iter().map(|(pid, e)| (pid, silence(&e))));
-    let mut requests = Vec::new();
-    for held in &swept.read {
-        for group in group_pending(&held.rows) {
-            requests.push(json!({
-                "session": held.pid,
-                "id": control::format_id(held.pid, group.seq, held.incarnation),
-                "host": diag::visible(&group.request.host),
-                "port": group.request.port,
-                "method": group.request.method.as_deref().map(diag::visible),
-                "path": diag::visible(&group.request.path),
-                "count": group.count,
-                "waiting": group.waiting_secs,
-            }));
+    // A session can hold requests with no record of it, and is then found by its socket alone.
+    let holding = control::session_pids(data_dir);
+    let asks: Vec<(u32, Option<&Session>)> = holding
+        .into_iter()
+        .map(|pid| (pid, None))
+        .chain(sessions.iter().map(|s| (s.pid, Some(s))))
+        .collect();
+    let said = at_once(&asks, |(pid, session)| match session {
+        None => {
+            let socket = control::control_socket(data_dir, *pid);
+            control::session_pending(*pid, &socket, SAYS_WITHIN).map(Said::Requests)
         }
-    }
-    let mut programs = Vec::new();
-    for s in &sessions {
-        let socket = proc_control_socket(data_dir, s.pid);
-        match proc_control::read_pending_within(&socket, SAYS_WITHIN) {
-            Ok(rows) => programs.extend(rows.iter().map(|row| {
+        Some(_) => {
+            let socket = proc_control_socket(data_dir, *pid);
+            proc_control::read_pending_within(&socket, SAYS_WITHIN).map(Said::Programs)
+        }
+    });
+    let mut unread = BTreeMap::new();
+    let (mut requests, mut programs) = (Vec::new(), Vec::new());
+    for ((pid, session), said) in asks.iter().zip(said) {
+        match (said.flatten(), session) {
+            (Ok(Said::Requests(held)), _) => {
+                requests.extend(group_pending(&held.rows).iter().map(|group| {
+                    json!({
+                        "session": pid,
+                        "id": control::format_id(*pid, group.seq, held.incarnation),
+                        "host": diag::visible(&group.request.host),
+                        "port": group.request.port,
+                        "method": group.request.method.as_deref().map(diag::visible),
+                        "path": diag::visible(&group.request.path),
+                        "count": group.count,
+                        "waiting": group.waiting_secs,
+                    })
+                }));
+            }
+            (Ok(Said::Programs(rows)), session) => programs.extend(rows.iter().map(|row| {
                 json!({
-                    "session": s.pid,
-                    "start": s.start_ticks.to_string(),
+                    "session": pid,
+                    "start": session.map(|s| s.start_ticks.to_string()),
                     // Text: the kernel gives ids past what a number of the page can hold.
                     "id": row.id.to_string(),
                     "path": diag::visible(&row.path),
@@ -110,11 +157,12 @@ pub(super) fn now(data_dir: &Path) -> Answer {
                     },
                 })
             })),
-            Err(e) if lens::unanswered(&e) => {
-                unread.insert(s.pid, silence(&e));
-            }
             // No program is ever parked there: the session decides none, or has ended.
-            Err(_) => {}
+            (Err(e), Some(_)) if !lens::unanswered(&e) => {}
+            (Err(e), None) if control::session_gone(&e) => {}
+            (Err(e), _) => {
+                unread.insert(*pid, silence(&e));
+            }
         }
     }
     Ok(json!({
@@ -257,26 +305,38 @@ pub(super) struct Decision {
 
 /// What came of answering one thing: how many it released, whether its session holds the answer,
 /// and what a person must know besides.
+#[derive(Default)]
 struct Outcome {
     answered: usize,
     held: bool,
     why: Option<String>,
+    /// Whether its session was given the time to answer and did not.
+    silent: bool,
 }
 
 impl Outcome {
     fn answered(answered: usize) -> Self {
         Outcome {
             answered,
-            held: false,
-            why: None,
+            ..Outcome::default()
         }
     }
 
     fn not(why: impl Into<String>) -> Self {
         Outcome {
-            answered: 0,
-            held: false,
             why: Some(why.into()),
+            ..Outcome::default()
+        }
+    }
+
+    /// Nothing is known of it, for the `e` its session gave in place of an answer.
+    fn after(e: &io::Error, why: String) -> Self {
+        Outcome {
+            silent: matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            ..Outcome::not(why)
         }
     }
 
@@ -293,33 +353,82 @@ impl Outcome {
 
 const GONE: &str = "it is no longer waiting: it was answered elsewhere, or ran out of time";
 const ENDED: &str = "its session has ended";
+const NOT_SENT: &str = "it was not answered: its session did not answer about the one before";
 
 /// A session reached that did not answer in full may have acted on what it was sent.
 fn unsure(e: &io::Error) -> Outcome {
-    Outcome::not(format!(
+    let why = format!(
         "its session did not answer in full ({}), so whether it was answered is not known",
         silence(e)
-    ))
+    );
+    Outcome::after(e, why)
+}
+
+/// One thing to answer, once what names it was read.
+enum Named<'a> {
+    Request {
+        pid: u32,
+        seq: u64,
+        incarnation: Option<u64>,
+        remember: bool,
+    },
+    Program {
+        session: &'a OnSession,
+        id: u64,
+        width: Option<ProcGranularity>,
+    },
+}
+
+impl<'a> Named<'a> {
+    fn read(parked: &'a Parked) -> Result<Self, Response> {
+        match parked {
+            Parked::Request { id, remember } => {
+                let (pid, seq, incarnation) = control::parse_id(id).ok_or_else(|| not_an_id(id))?;
+                Ok(Named::Request {
+                    pid,
+                    seq,
+                    incarnation,
+                    remember: *remember,
+                })
+            }
+            Parked::Program {
+                session,
+                id,
+                remember,
+            } => Ok(Named::Program {
+                session,
+                id: id.parse().map_err(|_| not_an_id(id))?,
+                width: remember
+                    .as_deref()
+                    .map(ProcGranularity::parse)
+                    .transpose()
+                    .map_err(|why| Response::refusal(400, &why))?,
+            }),
+        }
+    }
+
+    /// What holds it: a session answers about its requests and about its programs apart.
+    fn holder(&self) -> (u32, bool) {
+        match self {
+            Named::Request { pid, .. } => (*pid, false),
+            Named::Program { session, .. } => (session.pid, true),
+        }
+    }
 }
 
 /// Answer what `args` names, each on its own, and say what came of each in the same order. The rule
 /// for later launches comes with it, once something was answered: what waits is not kept waiting
 /// for a person to read it.
 pub(super) fn answer(data_dir: &Path, args: &Decision) -> Answer {
-    // Read first: what is answered is no longer listed.
-    let asked = args.always.then(|| asked(data_dir, &args.parked));
-    let outcomes = args
+    let parked: Vec<Named> = args
         .parked
         .iter()
-        .map(|parked| match parked {
-            Parked::Request { id, remember } => answer_request(data_dir, id, args.allow, *remember),
-            Parked::Program {
-                session,
-                id,
-                remember,
-            } => answer_program(data_dir, session, id, args.allow, remember.as_deref()),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(Named::read)
+        .collect::<Result<_, _>>()?;
+    let live = live_sessions(data_dir)?;
+    // Read first: what is answered is no longer listed.
+    let asked = args.always.then(|| asked(data_dir, &args.parked));
+    let outcomes = answer_each(data_dir, &live, &parked, args.allow);
     let rule = asked
         .filter(|_| outcomes.iter().any(|of| of.answered > 0 || of.held))
         .map(|asked| match asked {
@@ -331,6 +440,49 @@ pub(super) fn answer(data_dir: &Path, args: &Decision) -> Answer {
         .map(|of| json!({ "answered": of.answered, "why": of.why.as_deref().map(diag::visible) }))
         .collect();
     Ok(json!({ "outcomes": outcomes, "rule": rule }))
+}
+
+/// What came of each of `parked`, in order. The sessions are answered at once, and what one of them
+/// holds in turn, up to the first thing it does not answer about: it would keep the person waiting
+/// for each of the others too.
+fn answer_each(data_dir: &Path, live: &[Session], parked: &[Named], allow: bool) -> Vec<Outcome> {
+    let mut held: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+    for (at, of) in parked.iter().enumerate() {
+        held.entry(of.holder()).or_default().push(at);
+    }
+    let answers = at_once(held.values(), |ats| {
+        let mut silent = false;
+        ats.iter()
+            .map(|at| {
+                if silent {
+                    return Outcome::not(NOT_SENT);
+                }
+                let outcome = match &parked[*at] {
+                    Named::Request {
+                        pid,
+                        seq,
+                        incarnation,
+                        remember,
+                    } => answer_request(data_dir, (*pid, *seq, *incarnation), allow, *remember),
+                    Named::Program { session, .. } if session.among(live).is_none() => {
+                        Outcome::not(ENDED)
+                    }
+                    Named::Program { session, id, width } => {
+                        answer_program(data_dir, session.pid, *id, allow, *width)
+                    }
+                };
+                silent = outcome.silent;
+                outcome
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut outcomes: Vec<_> = parked.iter().map(|_| Outcome::not(NOT_SENT)).collect();
+    for (ats, answered) in held.values().zip(answers) {
+        for (at, outcome) in ats.iter().zip(answered.into_iter().flatten()) {
+            outcomes[*at] = outcome;
+        }
+    }
+    outcomes
 }
 
 /// What `parked` names, as its session lists it, and that session; or why no rule can be made of it.
@@ -397,19 +549,15 @@ fn asked(data_dir: &Path, parked: &[Parked]) -> Result<(Session, Asked), String>
 /// Answer a parked request, and with it the identical retries waiting beside it.
 fn answer_request(
     data_dir: &Path,
-    id: &str,
+    (pid, seq, incarnation): (u32, u64, Option<u64>),
     allow: bool,
     remember: bool,
-) -> Result<Outcome, Response> {
-    let Some((pid, seq, incarnation)) = control::parse_id(id) else {
-        return Err(not_an_id(id));
-    };
+) -> Outcome {
     let verdict = match allow {
         true => control::Verdict::Allow,
         false => control::Verdict::Deny,
     };
-    let outcome = match control::answer_request(data_dir, pid, seq, incarnation, verdict, remember)
-    {
+    match control::answer_request(data_dir, pid, seq, incarnation, verdict, remember) {
         Ok(control::AnswerOutcome::Answered { count: 0, .. }) => Outcome::late("destination"),
         Ok(control::AnswerOutcome::Answered { count, .. }) => Outcome::answered(count),
         Ok(control::AnswerOutcome::NotFound) => Outcome::not(GONE),
@@ -419,40 +567,31 @@ fn answer_request(
         ),
         Err(e) if control::session_gone(&e) => Outcome::not(ENDED),
         Err(e) => unsure(&e),
-    };
-    Ok(outcome)
+    }
 }
 
 /// Answer a parked program. What is to be remembered is in force before the program is let go or
 /// refused, so that the same one started again meets the rule.
 fn answer_program(
     data_dir: &Path,
-    session: &OnSession,
-    id: &str,
+    pid: u32,
+    id: u64,
     allow: bool,
-    remember: Option<&str>,
-) -> Result<Outcome, Response> {
-    let id: u64 = id.parse().map_err(|_| not_an_id(id))?;
-    let width = remember
-        .map(ProcGranularity::parse)
-        .transpose()
-        .map_err(|why| Response::refusal(400, &why))?;
-    if session.find(data_dir)?.is_none() {
-        return Ok(Outcome::not(ENDED));
-    }
-    let socket = proc_control_socket(data_dir, session.pid);
+    width: Option<ProcGranularity>,
+) -> Outcome {
+    let socket = proc_control_socket(data_dir, pid);
     if let Some(width) = width
         && let Err(outcome) = remember_program(&socket, id, allow, width)
     {
-        return Ok(outcome);
+        return outcome;
     }
-    Ok(match proc_control::answer_pending(&socket, id, allow) {
+    match proc_control::answer_pending(&socket, id, allow) {
         Ok(Some(_)) => Outcome::answered(1),
         Ok(None) if width.is_some() => Outcome::late("program"),
         Ok(None) => Outcome::not(GONE),
         Err(e) if control::session_gone(&e) => Outcome::not(ENDED),
         Err(e) => unsure(&e),
-    })
+    }
 }
 
 /// Have the session behind `socket` decide the program parked as `id` by itself from now on, or say
@@ -465,10 +604,13 @@ fn remember_program(
 ) -> Result<(), Outcome> {
     let not_asked = |e: io::Error| match control::session_gone(&e) {
         true => Outcome::not(ENDED),
-        false => Outcome::not(format!(
-            "its session could not be asked to remember it ({}), so nothing was answered",
-            silence(&e)
-        )),
+        false => {
+            let why = format!(
+                "its session could not be asked to remember it ({}), so nothing was answered",
+                silence(&e)
+            );
+            Outcome::after(&e, why)
+        }
     };
     let listed = listed_program(socket, id)
         .map_err(not_asked)?
@@ -904,6 +1046,62 @@ pub(super) mod tests {
             found["unread"],
             json!(["no answer in time", "no answer in time"])
         );
+    }
+
+    /// Each would otherwise be waited for in turn, and the page asks again every few seconds.
+    #[test]
+    fn sessions_that_do_not_answer_are_waited_for_once() {
+        let data = TmpDir::new();
+        let silent = [1 << 30, (1 << 30) + 1, (1 << 30) + 2, (1 << 30) + 3];
+        let _held = silent.map(|pid| bound(&control::control_socket(data.path(), pid)));
+        let asked = Instant::now();
+        let Ok(now) = now(data.path()) else {
+            panic!("the sessions are listed");
+        };
+        assert!(asked.elapsed() < SAYS_WITHIN * 3, "{:?}", asked.elapsed());
+        let named: Vec<_> = now["unread"].as_array().unwrap().iter().collect();
+        assert_eq!(named.len(), silent.len(), "{now}");
+    }
+
+    #[test]
+    fn what_a_silent_session_holds_is_asked_about_once() {
+        let data = TmpDir::new();
+        let me = registered(data.path(), Path::new("/work/shop"));
+        let silent = [
+            bound(&proc_control_socket(data.path(), me.pid)),
+            bound(&control::control_socket(data.path(), me.pid)),
+        ];
+        let request = |seq: u64| {
+            let id = control::format_id(me.pid, seq, Some(1));
+            json!({ "kind": "request", "id": id })
+        };
+        let program = |id: &str| {
+            json!({
+                "kind": "program", "pid": me.pid, "start": me.start_ticks.to_string(),
+                "id": id, "remember": "name",
+            })
+        };
+        let gone = json!({ "kind": "request", "id": format!("{}.1@1", 1 << 30) });
+        let args = json!({
+            "allow": false,
+            "parked": [
+                program("1"), gone, program("2"), request(1), program("3"), request(2), request(3),
+            ],
+        });
+        let Ok(said) = answer(data.path(), &serde_json::from_value(args).unwrap()) else {
+            panic!("each is answered for");
+        };
+        let why = |at: usize| said["outcomes"][at]["why"].as_str().unwrap().to_string();
+        assert!(why(0).contains("no answer in time"), "{said}");
+        assert_eq!(why(1), ENDED);
+        assert!(why(3).contains("no answer in time"), "{said}");
+        for at in [2, 4, 5, 6] {
+            assert_eq!(why(at), NOT_SENT, "{at}");
+        }
+        for socket in silent {
+            socket.set_nonblocking(true).unwrap();
+            assert_eq!(std::iter::from_fn(|| socket.accept().ok()).count(), 1);
+        }
     }
 
     #[test]

@@ -19,6 +19,13 @@ pub(super) fn web_cmd(args: &[OsString]) -> ExitCode {
         Ok(cwd) => cwd,
         Err(code) => return code,
     };
+    if project.to_str().is_none() {
+        diag::error(&format!(
+            "sbx: web: the path of this folder is not text, so the page could not name it: {}",
+            diag::visible_path(&project)
+        ));
+        return ExitCode::FAILURE;
+    }
     crate::web::serve(port, open, project)
 }
 

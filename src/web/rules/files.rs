@@ -68,10 +68,16 @@ fn path(text: &str, closed: bool) -> Json {
              is"
         }
     };
+    let held = if closed { "closed" } else { "protected" };
+    let link = format!(
+        "what it leads to is {held}, if that is in the project. Nothing is if it is not, and a \
+         session can put another file in the place of the link"
+    );
     let facts = [
         ("Covers", covers),
         ("In the sandbox", sees.into()),
         ("When", when.into()),
+        ("For a link", link),
     ];
     row(text, &gist, false, &facts)
 }
@@ -263,6 +269,41 @@ mod tests {
                     assert_eq!(cover, None, "{at} leaves {path}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_entry_that_names_a_link_is_told_to_be_about_what_it_leads_to() {
+        let desk = Desk::new();
+        let tmp = TmpDir::new();
+        let root = tmp.path().canonicalize().unwrap().join("shop");
+        for file in ["shop/conf/env", "outside"] {
+            let file = tmp.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x").unwrap();
+        }
+        std::os::unix::fs::symlink("conf/env", root.join(".env")).unwrap();
+        std::os::unix::fs::symlink("../outside", root.join(".out")).unwrap();
+        for (list, held) in [("deny", "is closed"), ("readonly", "is protected")] {
+            let told = &desk.told("files", list, json!({}), &[".env"])[0];
+            let said = fact(told, "For a link").unwrap();
+            assert!(
+                said.starts_with(&format!("what it leads to {held}")),
+                "{said}"
+            );
+            let covers = |entry: &str, path: &str| {
+                let mut policy = FsPolicy::default();
+                let entries = match list {
+                    "deny" => &mut policy.deny,
+                    _ => &mut policy.readonly,
+                };
+                entries.push(validate_entry(entry).unwrap());
+                let expanded = expand(&root, &policy, &[], None);
+                expanded.covering(&root.join(path)).is_some()
+            };
+            assert!(covers(".env", "conf/env"), "{list}");
+            assert!(!covers(".out", "../outside"), "{list}");
+            assert!(!covers(".out", ".out"), "{list}");
         }
     }
 

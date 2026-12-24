@@ -4,7 +4,6 @@
 //! here between two calls, so a page that is closed leaves nothing behind.
 
 use std::collections::BTreeMap;
-use std::io;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -12,7 +11,7 @@ use serde_json::{Value as Json, json};
 
 use super::api::Answer;
 use super::http::Response;
-use super::live::{OnSession, SAYS_WITHIN, silence};
+use super::live::{OnSession, SAYS_WITHIN, at_once, silence};
 use crate::cli::json_epoch_ms;
 use crate::cli::logs::{Answered, FEED_NAMES, Feed, Row, Tone, feeds_for};
 use crate::diag;
@@ -48,8 +47,9 @@ pub(super) fn since(data_dir: &Path, args: &Since) -> Answer {
     let mut rows = Vec::new();
     let mut missed = 0;
     let mut stand = Vec::new();
-    for (feed, answered) in feeds.iter().zip(ask_at_once(&feeds, cursor)) {
-        stand.push(match answered {
+    let asked = at_once(&feeds, |feed| feed.ask(cursor(feed), SAYS_WITHIN));
+    for (feed, answered) in feeds.iter().zip(asked) {
+        stand.push(match answered.unwrap_or_else(Answered::Cut) {
             Answered::Whole((new, head, evicted)) => {
                 rows.extend(new);
                 missed += evicted;
@@ -72,29 +72,6 @@ pub(super) fn since(data_dir: &Path, args: &Since) -> Answer {
         "missed": missed,
         "left": left,
     }))
-}
-
-/// Ask every feed for what is past its cursor, all at once: a session that is stopped or stuck
-/// answers none of them, and is waited for once rather than once per feed.
-fn ask_at_once(feeds: &[Feed], cursor: impl Fn(&Feed) -> Option<u64>) -> Vec<Answered> {
-    std::thread::scope(|scope| {
-        let asked: Vec<_> = feeds
-            .iter()
-            .map(|feed| {
-                let after = cursor(feed);
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, move || feed.ask(after, SAYS_WITHIN))
-            })
-            .collect();
-        asked
-            .into_iter()
-            .map(|asking| match asking.map(|thread| thread.join()) {
-                Ok(Ok(answered)) => answered,
-                Ok(Err(_)) => Answered::Cut(io::Error::other("its answer could not be read")),
-                Err(e) => Answered::Cut(e),
-            })
-            .collect()
-    })
 }
 
 /// The latest [`ROWS_MAX`] of `rows` in the order they happened, and how many earlier ones are left

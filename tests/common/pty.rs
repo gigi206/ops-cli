@@ -181,12 +181,19 @@ impl Pty {
 /// Make the terminal on `stream` — one of the standard descriptors `command` was given a slave on —
 /// the controlling terminal of the launch, as the terminal a person types the launch in is.
 ///
-/// `setsid` starts a fresh session, which `TIOCSCTTY` then gives the terminal to.
+/// `setsid` starts a fresh session, which `TIOCSCTTY` then gives the terminal to. The keys that end
+/// what runs there do so: a shell that starts a suite in its background has it ignore both signals,
+/// and the launch would inherit that.
 pub fn controlled_through(command: &mut Command, stream: libc::c_int) {
-    // SAFETY: `setsid` and `ioctl(TIOCSCTTY)` are async-signal-safe. The spawn has moved the slave
-    // onto the standard streams before `pre_exec` runs, so `stream` is the slave by then.
+    // SAFETY: `signal`, `setsid` and `ioctl(TIOCSCTTY)` are async-signal-safe. The spawn has moved
+    // the slave onto the standard streams before `pre_exec` runs, so `stream` is the slave by then.
     unsafe {
         command.pre_exec(move || {
+            for ends in [libc::SIGINT, libc::SIGQUIT] {
+                if libc::signal(ends, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }

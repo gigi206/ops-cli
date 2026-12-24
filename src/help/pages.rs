@@ -2967,8 +2967,8 @@ pub(super) const PAGES: &[Page] = &[
         details: "Reports ALLOWED/DENIED/PARKED against the effective `[proc]` policy a launch\n\
             enforces, and names the mode that decides an unmatched program. The verdict comes from\n\
             the same function the supervisor calls on a real `execve`, so it cannot drift from the\n\
-            wire. Reflects the trust gate (an untrusted project's policy is dropped). No launch, no\n\
-            nix.\n\
+            wire. Under `off` and `observe` every program runs, so there is no verdict to give.\n\
+            Reflects the trust gate (an untrusted project's policy is dropped). No launch, no nix.\n\
             \n\
             What it cannot answer is the part that needs a live process. On a real `execve` the\n\
             supervisor resolves the target through the calling process's own `/proc` entry, follows\n\

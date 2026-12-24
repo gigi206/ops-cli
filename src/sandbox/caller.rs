@@ -462,7 +462,8 @@ fn tcp_rows(pid: u32) -> Vec<TcpRow> {
 }
 
 /// The uid that owns the client's end of a TCP connection made on this machine, from `client` to
-/// `server`, or `None` when no table of this process's network namespace holds that end.
+/// `server`, or `None` when no table of this process's network namespace holds that end, or when
+/// the client has closed it.
 ///
 /// A loopback port carries no owner: any user of the machine can connect to it. The kernel does
 /// record who holds each socket, so a server that answers one user alone can ask it.
@@ -474,12 +475,14 @@ pub(crate) fn uid_of_client(client: SocketAddr, server: SocketAddr) -> Option<u3
 }
 
 /// The uid column of the row of `text`, a `/proc/net/tcp` or `tcp6` table, for the socket from
-/// `client` to `server`.
+/// `client` to `server`. The row of a socket nobody holds any more has 0 for its uid and for its
+/// inode, whoever held it, so it tells of no user.
 fn uid_in_table(text: &str, client: SocketAddr, server: SocketAddr) -> Option<u32> {
     text.lines().find_map(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
         let ends = (parse_addr(fields.get(1)?)?, parse_addr(fields.get(2)?)?);
-        (ends == (client, server)).then(|| fields.get(7)?.parse().ok())?
+        let held = ends == (client, server) && *fields.get(9)? != "0";
+        held.then(|| fields.get(7)?.parse().ok())?
     })
 }
 
@@ -1082,6 +1085,10 @@ mod tests {
         assert_eq!(uid_in_table(&table, lo(18043), lo(43210)), Some(1000));
         assert_eq!(uid_in_table(&table, lo(43211), lo(18043)), None);
         assert_eq!(uid_in_table("", lo(43210), lo(18043)), None);
+        // The same row once the client has closed its end: root's uid, and no inode.
+        let gone = TABLE.replace("1000        0 333", "   0        0 0");
+        assert_ne!(gone, TABLE);
+        assert_eq!(uid_in_table(&gone, lo(43210), lo(18043)), None);
     }
 
     #[test]

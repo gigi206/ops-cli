@@ -30,8 +30,9 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
-use auth::Gate;
+use auth::{Client, Gate};
 use http::{Request, Response};
 
 use crate::diag;
@@ -152,13 +153,37 @@ fn link(gate: &Gate) -> Option<String> {
 }
 
 /// Print a link each time the person at the terminal presses Enter.
+///
+/// A job in the background of a terminal that reads it is stopped whole by `SIGTTIN`. Blocked in
+/// this thread, which alone reads, the signal has the read fail instead: the console goes on
+/// answering, and the terminal is read again once the job is in the foreground.
 fn links_on_demand(gate: &Gate) {
-    for line in std::io::stdin().lock().lines() {
-        let (Ok(_), Some(link)) = (line, link(gate)) else {
-            return;
-        };
-        outln!("{link}");
+    // SAFETY: plain operations on a local signal set, and the mask changed is this thread's alone.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTTIN);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
     }
+    for line in std::io::stdin().lock().lines() {
+        match line {
+            Ok(_) => match link(gate) {
+                Some(link) => outln!("{link}"),
+                None => return,
+            },
+            Err(e) if e.raw_os_error() == Some(libc::EIO) && has_terminal() => {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Whether the terminal this was started in is still there. One that was closed fails a read as one
+/// that another job holds does.
+fn has_terminal() -> bool {
+    // SAFETY: `tcgetpgrp` reads the state of a descriptor and writes nothing.
+    unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) != -1 }
 }
 
 /// Hand `link` to the browser of the desktop. A machine with none has the link on the terminal.
@@ -166,13 +191,15 @@ fn open_in_browser(link: &str) {
     let Some(opener) = crate::store::find_trusted_on_path("xdg-open") else {
         return;
     };
-    let spawned = Command::new(opener)
+    let mut command = Command::new(opener);
+    command
         .arg(link)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    if let Ok(mut child) = spawned {
+        .stderr(Stdio::null());
+    // The browser it starts may be its child, and outlives the console.
+    crate::sandbox::away_from_the_terminal(&mut command);
+    if let Ok(mut child) = command.spawn() {
         std::thread::spawn(move || child.wait());
     }
 }
@@ -210,8 +237,9 @@ impl Drop for Place<'_> {
 
 /// Answer the one request `stream` carries.
 fn answer(console: &Console, stream: &mut TcpStream) {
-    if !Gate::is_same_user(stream) {
-        if !console.stranger_told.swap(true, Ordering::SeqCst) {
+    let client = Gate::client_of(stream);
+    if !client.is_served() {
+        if client == Client::Stranger && !console.stranger_told.swap(true, Ordering::SeqCst) {
             diag::warn("web: refused a connection that this user did not open");
         }
         http::send(

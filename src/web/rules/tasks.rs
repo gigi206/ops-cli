@@ -10,12 +10,12 @@ use serde_json::Value as Json;
 
 use super::files::covered;
 use super::network::{numbers, of_a_task};
-use super::programs::named;
+use super::programs::{every, named};
 use super::{fault, row};
 use crate::allowlist::{EgressPolicy, Layer, Ports, Rule, RuleKind, classify};
 use crate::config::fspolicy::validate_entry;
 use crate::config::tasks::{names_an_interpreter, spawn_entry_fault};
-use crate::proc_policy::{ProcRule, basename, glob_match};
+use crate::proc_policy::{ProcRule, basename};
 use crate::sandbox::egress::{proxy_exempt, tcp_destinations, unreachable_loopback_rules};
 
 /// The list an entry stands in.
@@ -151,9 +151,7 @@ fn started(text: &str, caller: Option<&str>) -> Json {
     if rule.pattern().is_empty() {
         return fault(text, "matches nothing", "No program has this path.");
     }
-    let every = rule.pattern().contains('*')
-        && rule.pattern().chars().all(|c| matches!(c, '*' | '/'))
-        && glob_match(rule.pattern(), "/");
+    let every = every(&rule);
     let pattern = rule.pattern().contains(['*', '?']);
     let (gist, programs) = match rule.on_path() {
         _ if every => ("every program", "every program".to_string()),
@@ -213,7 +211,8 @@ fn opened(text: &str) -> Json {
         (
             "In the task's sandbox",
             "it can be read, if the unreadable files of the project include it. If they do not, \
-             the entry changes nothing"
+             the entry changes nothing. A file closed through a link is named by where it is, not \
+             by the link"
                 .into(),
         ),
     ];
@@ -554,6 +553,15 @@ mod tests {
             let opened: Vec<_> = all.iter().filter(|path| !left.contains(path)).collect();
             let opens: Vec<PathBuf> = opens.iter().map(PathBuf::from).collect();
             assert_eq!(opened, opens.iter().collect::<Vec<_>>(), "{entry}");
+        }
+        // A closed file is known by where it is, whatever link it was closed through.
+        std::os::unix::fs::symlink("secrets/key", root.join("link")).unwrap();
+        policy.deny = vec![validate_entry("link").unwrap()];
+        let expanded = expand(&root, &policy, &[], None);
+        for (entry, held) in [("link", 1), ("secrets/key", 0)] {
+            let unmask = [validate_entry(entry).unwrap()];
+            let (mounts, _) = task_mounts(&expanded, &decoys, &root, &unmask);
+            assert_eq!(mounts.len(), held, "{entry}");
         }
         for told in desk.told("tasks", "unmask", json!({}), &["../x", "/etc/passwd", ""]) {
             assert_eq!(told["gist"], "not saved", "{told}");
