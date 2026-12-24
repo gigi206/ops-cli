@@ -45,7 +45,8 @@ What the host-side proxy does with each request:
 - injects a `[secret]` header, and redacts secret bytes.
 
 The cage has an **empty network namespace**: loopback and nothing else (with one
-nuanced exception, the GUI `dummy0` black-hole interface, described below). The one
+nuanced exception, the black-hole `dummy0` interface of a graphical app or of the capture tap,
+described below). The one
 path out is a Unix-domain socket bound into the cage's tmpfs; an in-cage `socat`
 listens on `127.0.0.1:18043` and forwards to that socket, so tools set the standard
 `http_proxy`/`https_proxy` env vars to `127.0.0.1:18043` and comply unchanged. On
@@ -188,7 +189,8 @@ The host-side MITM CONNECT proxy is where the policy is enforced. On each connec
 
 ### Host-side DNS (no DNS exfil)
 
-The cage cannot resolve names: it has no resolver. A `CONNECT host:port` carries the
+The cage has no way to a real resolver. Where the capture tap is wired, one does answer inside
+it, with a placeholder address for every name and without asking anyone. A `CONNECT host:port` carries the
 **hostname**, and the *proxy* resolves it, host-side. Two things follow. The policy
 matches on the name the tool asked for and not on a resolved IP, so a server that
 answers with one address and connects to another decides nothing: DNS rebinding is
