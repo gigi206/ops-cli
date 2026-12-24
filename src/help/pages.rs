@@ -1470,9 +1470,10 @@ pub(super) const PAGES: &[Page] = &[
             sequence the agent printed reaches your terminal as it would have in the foreground,\n\
             and `| cat -v` shows it as text. Two lines are sbx's own, both marked\n\
             `=== … ===` and both written before the agent's first byte: a header naming the\n\
-            session, and one `=== sbx trust-drop: … ===` per security field the trust gate dropped\n\
-            from this launch. That note is here because a detached session states its dropped\n\
-            fields on the terminal it is about to lose — this is the only record that outlives it.\n\
+            session, its app and its project, which only --all shows, and one\n\
+            `=== sbx trust-drop: … ===` per security field the trust gate dropped from this\n\
+            launch. That note is here because a detached session states its dropped fields on the\n\
+            terminal it is about to lose — this is the only record that outlives it.\n\
             Logs are keyed by PID and appended to, so a PID the kernel later reuses writes into\n\
             the same file — the header line separates them and only the most recent session is\n\
             shown unless you pass --all. Host-side: reads a file, launches nothing. The hundred\n\

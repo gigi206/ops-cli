@@ -154,7 +154,7 @@ fn detached_child(
     // Open the session log before signalling ready: a daemon whose output we cannot capture is
     // not ready. Its name is keyed by this process's pid — the session id the parent reports.
     let log_path = detach_log_path(prep.layout.data_dir(), std::process::id());
-    let log = match open_detach_log(&log_path) {
+    let log = match open_detach_log(&log_path, Launched::here(&prep.cwd, runtime).as_ref()) {
         Ok(f) => f,
         Err(e) => {
             crate::diag::error(&unopened_log(&log_path, &e));
@@ -391,7 +391,8 @@ pub(crate) fn detach_log_path(data_dir: &Path, pid: u32) -> PathBuf {
 }
 
 /// The opening and closing text of a session header line, written once per detached launch:
-/// `=== sbx session <pid> started=<epoch-seconds> ===`.
+/// `=== sbx session <pid> started=<epoch-seconds> ticks=<n> app=<name> project=<path> ===`, or what
+/// comes before `ticks=` alone for a session [`Launched`] cannot name.
 ///
 /// The log is opened in append mode, so a pid the kernel later reuses writes into the file its
 /// predecessor left behind. This line is what separates the two, letting a reader show only the
@@ -413,6 +414,74 @@ pub(crate) struct SessionHeader {
     pub(crate) pid: u32,
     /// Wall-clock start of that session, in seconds since the epoch.
     pub(crate) started: u64,
+    /// Which session of that pid it is and what it ran in, when the header says so.
+    pub(crate) launched: Option<Launched>,
+}
+
+/// Which session a log's header opens, for a reader that finds the log once the registry has
+/// forgotten the session: a pid alone names every session that was ever given it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Launched {
+    /// The start time of its process, which with the pid is what the registry and a lens's record
+    /// name a session by.
+    pub(crate) ticks: u64,
+    pub(crate) app: Option<String>,
+    /// The key of its project ([`crate::sandbox::egress_stats::project_key`]).
+    pub(crate) project: String,
+}
+
+impl Launched {
+    /// This process, as the session it launches from `cwd`; `None` for a project no key names.
+    fn here(cwd: &Path, runtime: binds::Runtime) -> Option<Self> {
+        let (_, canonical) = binds::project_identity(cwd).ok()?;
+        Some(Launched {
+            ticks: crate::session::current_start_ticks()?,
+            app: runtime.app().map(str::to_string),
+            project: crate::sandbox::egress_stats::project_key(&canonical)?.to_string(),
+        })
+    }
+
+    /// The part of a header that names this session, for [`Launched::parse`] to read back, or
+    /// nothing for one it cannot carry: `sbx session logs --all` copies the line to a terminal as
+    /// it is, so a name that would break the line or act on the terminal is left out.
+    fn told(&self) -> String {
+        let app = self.app.as_ref().map(|app| format!(" app={app}"));
+        let told = format!(
+            " ticks={}{} project={}",
+            self.ticks,
+            app.unwrap_or_default(),
+            self.project
+        );
+        match told.chars().any(crate::diag::alters_its_line) {
+            true => String::new(),
+            false => told,
+        }
+    }
+
+    /// The session `text`, the end of a header, names. The project comes last and is all that is
+    /// left, whatever its path is made of.
+    fn parse(text: &str) -> Option<Self> {
+        let (ticks, rest) = text.strip_prefix("ticks=")?.split_once(' ')?;
+        let (app, project) = match rest.strip_prefix("app=") {
+            Some(rest) => {
+                let (app, project) = rest.split_once(" project=")?;
+                (Some(app.to_string()), project)
+            }
+            None => (None, rest.strip_prefix("project=")?),
+        };
+        Some(Launched {
+            ticks: ticks.parse().ok()?,
+            app,
+            project: project.to_string(),
+        })
+    }
+}
+
+/// The header line of the session `pid`, without its line break: what [`parse_session_header`]
+/// reads.
+pub(crate) fn session_header(pid: u32, started: u64, launched: Option<&Launched>) -> String {
+    let told = launched.map(Launched::told).unwrap_or_default();
+    format!("{SESSION_LOG_HEADER_OPEN}{pid} started={started}{told}{SESSION_LOG_HEADER_CLOSE}")
 }
 
 /// Parse a session header line, or `None` for any other line.
@@ -422,8 +491,9 @@ pub(crate) struct SessionHeader {
 /// silently stops matching — leaving a reader that quietly attributes an old session's output to
 /// the current one instead of failing loudly.
 ///
-/// Every field must parse, so an agent line that merely resembles a header is not mistaken for
-/// one. The converse is not defended and cannot be: the log holds the agent's own output, so an
+/// The pid and the start must parse, so an agent line that merely resembles a header is not mistaken
+/// for one. What names the session after them may be absent or unreadable, and the line is a header
+/// all the same: where one session's output stops must not depend on it. The converse is not defended and cannot be: the log holds the agent's own output, so an
 /// agent that prints a well-formed header hides its earlier output from the default view. That is
 /// self-concealment within its own log, not a boundary — `--all` still shows the whole file.
 pub(crate) fn parse_session_header(line: &[u8]) -> Option<SessionHeader> {
@@ -431,10 +501,12 @@ pub(crate) fn parse_session_header(line: &[u8]) -> Option<SessionHeader> {
     let rest = text
         .strip_prefix(SESSION_LOG_HEADER_OPEN)?
         .strip_suffix(SESSION_LOG_HEADER_CLOSE)?;
-    let (pid, started) = rest.split_once(" started=")?;
+    let (pid, rest) = rest.split_once(" started=")?;
+    let (started, launched) = rest.split_once(' ').unwrap_or((rest, ""));
     Some(SessionHeader {
         pid: pid.parse().ok()?,
         started: started.parse().ok()?,
+        launched: Launched::parse(launched),
     })
 }
 
@@ -501,14 +573,14 @@ fn reap_old_logs(dir: &Path, opening: &Path) {
 }
 
 /// Open (creating, owner-only, appending) the detached session's log, making `<data>/logs` if
-/// absent, and mark the start of this session's output with a header line.
+/// absent, and mark the start of this session's output with a header line that names it `launched`.
 ///
 /// Append rather than truncate so a reused pid's log is added to rather than destroying a
 /// still-relevant one; the header is what keeps that append unambiguous. Writing it here, in the
 /// same function that opens the file, is deliberate — a header written by a separate caller could
 /// be forgotten on a new launch path, and a log whose incarnations cannot be told apart is worse
 /// than one with no header at all (the reader would silently attribute old output to this session).
-fn open_detach_log(path: &Path) -> io::Result<File> {
+fn open_detach_log(path: &Path, launched: Option<&Launched>) -> io::Result<File> {
     use std::fs::{DirBuilder, OpenOptions};
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -533,11 +605,8 @@ fn open_detach_log(path: &Path) -> io::Result<File> {
     let own_line = if ends_inside_a_line(path) { "\n" } else { "" };
     // Best-effort: a header that cannot be written costs the reader its session split, which is a
     // degraded listing — never a reason to refuse a session that is otherwise ready to run.
-    let _ = writeln!(
-        file,
-        "{own_line}{SESSION_LOG_HEADER_OPEN}{} started={started}{SESSION_LOG_HEADER_CLOSE}",
-        std::process::id()
-    );
+    let header = session_header(std::process::id(), started, launched);
+    let _ = writeln!(file, "{own_line}{header}");
     Ok(file)
 }
 

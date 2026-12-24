@@ -1123,12 +1123,7 @@ fn record_wiring(
         return None;
     }
     let (_, canonical) = binds::project_identity(&prep.cwd).ok()?;
-    let app = match runtime {
-        binds::Runtime::GlobalApp(name) | binds::Runtime::ProjectApp(name) => {
-            Some(name.to_string())
-        }
-        binds::Runtime::ProjectDefault => None,
-    };
+    let app = runtime.app().map(str::to_string);
     crate::sandbox::lens::RecordWiring::new(&canonical, app, Arc::clone(needles))
 }
 

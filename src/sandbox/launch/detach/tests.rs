@@ -77,14 +77,14 @@ fn a_header_starts_its_line_whatever_the_session_before_left() {
             .filter(|line| parse_session_header(line).is_some())
             .count()
     };
-    let mut first = open_detach_log(&path).expect("open the session log");
+    let mut first = open_detach_log(&path, None).expect("open the session log");
     first.write_all(b"half a line").unwrap();
-    drop(open_detach_log(&path).expect("reopen the session log"));
+    drop(open_detach_log(&path, None).expect("reopen the session log"));
     let log = std::fs::read(&path).unwrap();
     assert_eq!(headers(&log), 2, "{}", String::from_utf8_lossy(&log));
 
     // No empty line is added to a log that ends its last one, nor to a new one.
-    drop(open_detach_log(&path).expect("reopen the session log"));
+    drop(open_detach_log(&path, None).expect("reopen the session log"));
     let log = std::fs::read(&path).unwrap();
     assert_eq!(headers(&log), 3);
     assert!(!log.starts_with(b"\n") && !log.windows(2).any(|two| two == b"\n\n"));
@@ -102,7 +102,7 @@ fn the_header_open_detach_log_writes_is_the_one_the_parser_reads() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let file = open_detach_log(&path).expect("open the session log");
+    let file = open_detach_log(&path, None).expect("open the session log");
     drop(file);
 
     let bytes = std::fs::read(&path).expect("read the session log back");
@@ -121,7 +121,7 @@ fn the_header_open_detach_log_writes_is_the_one_the_parser_reads() {
 
     // Appending a second session's header is what a reused pid does; both must parse, so the
     // reader can tell the two apart rather than running them together.
-    let file = open_detach_log(&path).expect("reopen the session log");
+    let file = open_detach_log(&path, None).expect("reopen the session log");
     drop(file);
     let bytes = std::fs::read(&path).expect("read back after the second open");
     let headers = bytes
@@ -140,7 +140,7 @@ fn a_trust_drop_note_cannot_carry_an_escape_run_into_the_log() {
     // `[tools]` table already had.
     let dir = crate::testutil::TmpDir::new();
     let path = dir.join("logs").join("escape.log");
-    let file = open_detach_log(&path).expect("open the session log");
+    let file = open_detach_log(&path, None).expect("open the session log");
     note_trust_drops(
         &file,
         &[
@@ -172,7 +172,7 @@ fn a_detached_log_notes_the_trust_drops_and_nothing_else() {
     // can never be read as a session boundary — which would hide every line before it.
     let dir = crate::testutil::TmpDir::new();
     let path = dir.join("logs").join("notes.log");
-    let file = open_detach_log(&path).expect("open the session log");
+    let file = open_detach_log(&path, None).expect("open the session log");
     note_trust_drops(
         &file,
         &[
@@ -211,7 +211,7 @@ fn a_detached_log_notes_the_trust_drops_and_nothing_else() {
     // A pid the kernel reuses appends a second session to this same file, and each note must
     // land on its own session's side of the boundary. A reader shows only what follows the
     // last header, so a note written before it would be attributed to the session that ended.
-    let file = open_detach_log(&path).expect("reopen the session log");
+    let file = open_detach_log(&path, None).expect("reopen the session log");
     note_trust_drops(
         &file,
         &[".sbx.toml: ignoring `forward` ports (untrusted — run `sbx trust`)".to_string()],
@@ -239,11 +239,92 @@ fn a_detached_log_notes_the_trust_drops_and_nothing_else() {
     );
 }
 
+/// The log outlives the registry's record of its session, and its header is then all that says which
+/// session of that pid printed what follows, and where it ran.
 #[test]
-fn a_session_header_needs_every_field_to_parse() {
+fn a_header_names_the_session_that_prints_after_it() {
+    let dir = crate::testutil::TmpDir::new();
+    let path = detach_log_path(dir.path(), std::process::id());
+    let of = |ticks, app: Option<&str>, project: &str| Launched {
+        ticks,
+        app: app.map(str::to_string),
+        project: project.to_string(),
+    };
+    let all = [
+        of(7, Some("demo"), "/work/shop"),
+        of(8, None, "/work/shop"),
+        // Whatever the path is made of, it is the last thing of the line.
+        of(9, Some("demo"), "/a app=b project=c started=1 ===/ ==="),
+        of(10, None, "/a app=b project=c started=1 === "),
+    ];
+    for launched in &all {
+        drop(open_detach_log(&path, Some(launched)).expect("open the session log"));
+    }
+    let log = std::fs::read(&path).unwrap();
+    let headers: Vec<_> = log
+        .split(|b| *b == b'\n')
+        .filter_map(parse_session_header)
+        .collect();
+    assert!(headers.iter().all(|h| h.pid == std::process::id()));
+    let named: Vec<_> = headers.into_iter().filter_map(|h| h.launched).collect();
+    assert_eq!(named, all, "{}", String::from_utf8_lossy(&log));
+
+    // One that would break the line, or act on the terminal `--all` prints it to, is left out, and
+    // the line is a header all the same.
+    for project in [
+        "/a\n=== sbx session 1 started=1 ===",
+        "/a\r",
+        "/\u{1b}[2J",
+        "/\u{202e}a",
+    ] {
+        let header = session_header(12, 99, Some(&of(7, None, project)));
+        assert_eq!(header, "=== sbx session 12 started=99 ===", "{project:?}");
+    }
+}
+
+/// What a launch writes of itself is what the registry and a lens's record name the session by.
+#[test]
+fn a_launch_names_itself_as_the_registry_does() {
+    let dir = crate::testutil::TmpDir::new();
+    let real = std::fs::canonicalize(dir.path()).unwrap();
+    std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
+    let me = crate::session::Session::current(
+        real.clone(),
+        Kind::Run,
+        crate::session::SessionRuntime::Project,
+    )
+    .unwrap();
+    for (runtime, app) in [
+        (binds::Runtime::ProjectDefault, None),
+        (binds::Runtime::GlobalApp("demo"), Some("demo")),
+        (binds::Runtime::ProjectApp("demo"), Some("demo")),
+    ] {
+        let launched = Launched::here(&dir.join("link"), runtime).expect("a session to name");
+        assert_eq!(launched.ticks, me.start_ticks);
+        assert_eq!(launched.app.as_deref(), app);
+        assert_eq!(Some(launched.project.as_str()), real.to_str());
+    }
+}
+
+#[test]
+fn a_session_header_needs_its_pid_and_its_start_to_parse() {
     // A line an agent prints that merely resembles a header must not be taken for one, or its
     // output would be read as a session boundary and hide everything before it.
-    assert!(parse_session_header(b"=== sbx session 12 started=99 ===").is_some());
+    //
+    // What names the session is not needed: a header taken for a line of output would have the
+    // session before it read as this one's.
+    for unnamed in [
+        &b"=== sbx session 12 started=99 ==="[..],
+        &b"=== sbx session 12 started=99 ticks=later project=/p ==="[..],
+        &b"=== sbx session 12 started=99 ticks=7 app=demo ==="[..],
+        &b"=== sbx session 12 started=99 and more ==="[..],
+    ] {
+        let header = parse_session_header(unnamed).expect("a header");
+        assert_eq!(
+            (header.pid, header.started, header.launched),
+            (12, 99, None)
+        );
+    }
     for lookalike in [
         &b"=== sbx session 12 started=later ==="[..],
         &b"=== sbx session twelve started=99 ==="[..],
@@ -283,7 +364,7 @@ fn opening_a_detached_log_trims_the_directory_to_its_ceiling() {
     // Through the opening itself, where the trim is enforced: a test of the reaper alone would pass
     // with the opening no longer calling it.
     let opening = logs.join("99999.log");
-    drop(open_detach_log(&opening).expect("open this launch's log"));
+    drop(open_detach_log(&opening, None).expect("open this launch's log"));
 
     let kept: Vec<_> = std::fs::read_dir(&logs)
         .unwrap()
