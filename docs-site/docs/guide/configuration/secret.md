@@ -234,6 +234,15 @@ other value is refused when a terse key is expanded through `env`.
 
 Because `defaults` is reserved, a host cannot be named `defaults`.
 
+The table lays over the one below by field, and serves what its own file declares:
+
+- a trusted project's credentials are read by the global table under the project's;
+- those of an app profile, by the global table under the profile's own `[secret.defaults]`;
+- those a trusted project gives an app, by the global table, the project's, then its
+  `[app.<name>.secret.defaults]`. The profile's table does not reach them.
+
+An app's table serves the credentials of its [tasks](../tasks/credentials) as it does its own.
+
 A [resolver plugin](../plugins/) is bound the same way, under `resolver`, keyed by the
 **scheme** it claims rather than by its name (the two differ for a plugin whose name says what it
 is while its scheme says what it addresses):

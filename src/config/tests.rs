@@ -10689,6 +10689,70 @@ fn a_mistyped_restriction_of_a_credential_costs_the_credential() {
     }
 }
 
+/// The `[secret.defaults]` of an app says how its tasks' credentials are read as it does for the
+/// app's own, whichever layer writes the app: the header of one a task injects, and where the terse
+/// `key` of one in its environment is read.
+#[test]
+fn a_task_of_an_app_reads_its_credentials_by_the_defaults_of_the_app() {
+    let layer = |own: &str| {
+        format!(
+            "[secret.defaults]\norder = [\"env\"]\nheader = \"X-Base\"\ntype = \"raw\"\n\
+             [app.a]\ncmd = \"x\"\nnetwork = \"deny\"\n{own}[app.a.secret.\"h.test\"]\nkey = \"k\"\n\
+             [app.a.task.t]\ncmd = [\"/bin/true\"]\nnetwork = [\"h.test\"]\n\
+             secret = {{ K = \"k\" }}\ninject.\"h.test\".key = \"k\"\n"
+        )
+    };
+    let own = "[app.a.secret.defaults]\norder = [\"file\"]\nheader = \"X-App\"\n\
+               file.dir = \"/run/keys\"\n";
+    let env = SecretSource::Env("k".to_string());
+    let file = SecretSource::File(PathBuf::from("/run/keys/k"));
+    for (own, header, read) in [("", "X-Base", env), (own, "X-App", file)] {
+        let raw = || schema::parse(layer(own).as_bytes()).expect("the layer parses");
+        let trusted = Some((raw(), TrustState::Trusted));
+        for (at, cfg) in [
+            ("profile", resolve_no_plugins(raw(), None)),
+            ("project", resolve_no_plugins(RawConfig::default(), trusted)),
+        ] {
+            let app = &cfg.apps["a"];
+            let [secret] = &app.secrets[..] else {
+                panic!("{at}: {:?}", app.warnings);
+            };
+            let [task] = &app.tasks[..] else {
+                panic!("{at}: {:?}", app.warnings);
+            };
+            for one in [secret, &task.injections[0]] {
+                assert_eq!(one.header, header, "{at}");
+                assert_eq!(one.sources, std::slice::from_ref(&read), "{at}");
+            }
+            assert_eq!(task.secrets[0].sources, std::slice::from_ref(&read), "{at}");
+        }
+    }
+
+    // What a project adds to the app is read by the tables of the project, not by the profile's.
+    let global = schema::parse(layer(own).as_bytes()).expect("the profile parses");
+    let added = "[app.a.secret.\"p.test\"]\nkey = \"k\"\n\
+                 [app.a.task.p]\ncmd = [\"/bin/true\"]\nnetwork = [\"p.test\"]\n\
+                 inject.\"p.test\".key = \"k\"\n";
+    let project = schema::parse(added.as_bytes()).expect("the project parses");
+    let cfg = resolve_no_plugins(global, Some((project, TrustState::Trusted)));
+    let app = &cfg.apps["a"];
+    let sent = |set: &[HeaderSecret]| {
+        let one = |s: &HeaderSecret| (s.to.to_string(), s.header.clone());
+        set.iter().map(one).collect::<BTreeMap<_, _>>()
+    };
+    let expected = [("https://h.test", "X-App"), ("https://p.test", "X-Base")]
+        .map(|(to, header)| (to.to_string(), header.to_string()));
+    let expected = BTreeMap::from(expected);
+    let injected = app.tasks.iter().flat_map(|task| sent(&task.injections));
+    assert_eq!(
+        injected.collect::<BTreeMap<_, _>>(),
+        expected,
+        "{:?}",
+        app.warnings
+    );
+    assert_eq!(sent(&app.secrets), expected);
+}
+
 /// What a cage gets from `lower` under `upper`, each a layer's lines: the credentials, by
 /// destination and header, the programs they are for, and the tasks; for the project over the
 /// global config, an app's profile over it, and a project's table for the app over its profile.

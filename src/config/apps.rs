@@ -728,18 +728,26 @@ fn resolve_app(
             ssh_agent_origin = Provenance::Global;
         }
         union_ssh_agent(&mut ssh_agent, global_ssh_agent);
+        let own_defaults = app_secret_defaults(
+            &mut warnings,
+            &source,
+            app.secret.as_ref(),
+            secret_defaults,
+            plugins,
+        );
         if let Some(section) = app.secret {
-            left_out.secrets.extend(apply_app_secret(
+            left_out.secrets.extend(apply_secret_section(
                 &mut secrets,
                 &mut warnings,
                 &mut refusals,
                 &source,
-                section,
-                secret_defaults,
+                section.hosts,
+                &own_defaults,
                 plugins,
             ));
         }
-        // The app's tasks — trusted by location at this layer, like its secrets. The section
+        // The app's tasks — trusted by location at this layer, like its secrets, and reading a
+        // credential by the same `[secret.defaults]`. The section
         // ceilings come from the baseline's `[task.defaults]`; an app tunes a task's own `timeout`
         // and `max_output` on the task itself.
         if let Some(section) = app.task {
@@ -754,7 +762,7 @@ fn resolve_app(
                 },
                 section,
                 task_defaults,
-                secret_defaults,
+                &own_defaults,
                 plugins,
             ));
         }
@@ -1096,19 +1104,26 @@ fn resolve_app(
                 union_forward,
             );
         }
+        // A project-local app resolves its secrets against the project-effective defaults (global +
+        // the project's own `[secret.defaults]`), unlike the global-layer site above which uses the
+        // global defaults — a project's resolver order/bindings reach its own apps, never a
+        // globally-declared one.
+        let own_defaults = app_secret_defaults(
+            &mut warnings,
+            &source,
+            app.secret.as_ref().filter(|_| trusted),
+            project_secret_defaults,
+            plugins,
+        );
         if let Some(section) = app.secret {
             if trusted {
-                // A project-local app resolves its secrets against the project-effective defaults
-                // (global + the project's own `[secret.defaults]`), unlike the global-layer site
-                // above which uses the global defaults — a project's resolver order/bindings reach
-                // its own apps, never a globally-declared one.
-                left_out.secrets.extend(apply_app_secret(
+                left_out.secrets.extend(apply_secret_section(
                     &mut secrets,
                     &mut warnings,
                     &mut refusals,
                     &source,
-                    section,
-                    project_secret_defaults,
+                    section.hosts,
+                    &own_defaults,
                     plugins,
                 ));
             } else {
@@ -1137,7 +1152,7 @@ fn resolve_app(
                     },
                     section,
                     task_defaults,
-                    project_secret_defaults,
+                    &own_defaults,
                     plugins,
                 ));
             } else {
@@ -1266,35 +1281,24 @@ fn resolve_app(
     }
 }
 
-/// Apply an app's `[app.<name>.secret]` section, merging any app-level `defaults` over the
-/// base resolver defaults before resolving each host's credential — the same shape as the
-/// baseline `[secret]` section.
-fn apply_app_secret(
-    out: &mut Vec<HeaderSecret>,
+/// The defaults an app's credentials are read by, those its `[secret]` section declares and those
+/// its tasks do: the section's own `defaults` over the base ones, as a project's lie over the global
+/// config's.
+fn app_secret_defaults(
     warnings: &mut Vec<String>,
-    refusals: &mut Vec<String>,
     source: &str,
-    section: schema::RawSecretSection,
+    section: Option<&schema::RawSecretSection>,
     base_defaults: &SecretDefaults,
     plugins: &PluginRegistry,
-) -> Vec<secrets::LeftOutSecret> {
-    let effective = match &section.defaults {
+) -> SecretDefaults {
+    match section.and_then(|section| section.defaults.as_ref()) {
         Some(raw) => {
             let source = load::entry_source(source, raw.from_bundle.as_deref());
             warn_resolver_bindings(warnings, &source, raw, plugins);
             base_defaults.merged_with(raw)
         }
         None => base_defaults.clone(),
-    };
-    apply_secret_section(
-        out,
-        warnings,
-        refusals,
-        source,
-        section.hosts,
-        &effective,
-        plugins,
-    )
+    }
 }
 
 /// The warning source label for a field of a **global** app — e.g. `"apps/demo-app.toml"`.
