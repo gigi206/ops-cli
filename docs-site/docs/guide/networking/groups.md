@@ -9,6 +9,10 @@ A group is a **named set of egress entries**, declared once and referenced from 
 [`allow`/`deny` list](rules) with `@name`. Instead of copying the same hosts into every
 app profile, you declare them in one place and share them.
 
+A group is referenced from the `allow`, `deny` and `mute` lists and the `reserve` keys of a
+`[network]`, an app's and a bundle's included. A task's `network` takes no `@name`: one there
+leaves the whole task out, so write its hosts.
+
 Each group is a file under `net-groups/`, beside the global config, and **the file name
 is the group name**:
 
@@ -122,8 +126,8 @@ sbx net groups anthropic       # resolve one group to its authored entries
 sbx net groups anthropic --json
 ```
 
-`sbx net groups` reads the global config only. A malformed or nested entry in a
-group is flagged. To see a group *expanded inline* within an effective policy, use
+`sbx net groups` reads the global config only. Naming a group, or `--json`, flags its malformed
+or nested entries; the bare list gives counts only. To see a group *expanded inline* within an effective policy, use
 [`sbx net rules --expand`](observability): a rule that came from a group shows
 its `@name` origin.
 
