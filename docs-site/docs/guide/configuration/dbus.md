@@ -43,8 +43,8 @@ The app probes *that* portal and gets three things:
   only on the GTK library the Electron app already carries.
 - **Theme**, the host light/dark preference is read host-side and seeded into the cage so both the
   app window **and the file chooser** open in the right theme, and a host-side relay mirrors later
-  host theme switches into the cage, so both surfaces **follow the theme live** (the file dialog
-  re-themes even while it is open). Where the host runs no portal the preference is read from
+  host theme switches into the cage, one made while the launch is still being prepared included, so
+  both surfaces **follow the theme live** (the file dialog re-themes even while it is open). Where the host runs no portal the preference is read from
   the desktop the host belongs to: the Windows registry under WSL, and the Mac's appearance in
   a Lima guest on macOS (see [Installation](../getting-started/installation)).
 
@@ -96,12 +96,12 @@ This posture:
 - is **unaffected by the network posture**: the private bus is internal, so it works even under
   `network = "shared"`;
 - is **best-effort**, if the portal stack cannot be provisioned, the app runs without an in-cage
-  portal (its file chooser falls back to its own dialog); if the host theme cannot be read, the app
-  opens in its default theme; if there is no host notifications daemon, notifications are simply
+  portal (its file chooser falls back to its own dialog); if the host theme cannot be read, or
+  cannot be written into the cage's home, the app opens in the theme it last had there, or its
+  default; if there is no host notifications daemon, notifications are simply
   absent. None of these fail the launch. Neither does a step that fails inside the cage: if the
-  private bus does not start, if the cage's Secret Service does not start or does not answer in
-  time, or if the theme cannot be written into the cage, a line starting `sbx:` on the app's
-  standard error says which, and the app runs without it.
+  private bus does not start, or if the cage's Secret Service does not start or does not answer in
+  time, a line starting `sbx:` on the app's standard error says which, and the app runs without it.
 
 The in-cage front-end activates every portal backend interface in-cage (Screenshot, ScreenCast, …),
 not only the file chooser. This adds **no** reach beyond what the display hole already grants: those

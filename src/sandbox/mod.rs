@@ -132,7 +132,7 @@ mod guidata;
 pub(crate) mod lima_mac;
 mod notify_relay;
 mod notify_sink;
-mod portal;
+pub(crate) mod portal;
 mod theme_relay;
 mod wsl;
 

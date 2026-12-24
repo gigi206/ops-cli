@@ -849,9 +849,6 @@ struct PortalStack {
     /// whose store roots join the project store and whose programs the command wrap runs. `Some`
     /// implies `host_dir` is `Some`.
     portal: Option<crate::sandbox::portal::Provision>,
-    /// The host's light/dark preference at launch, seeding the cage's scheme. `None` when there is
-    /// no portal to seed, or when the host would not answer.
-    scheme: Option<String>,
 }
 
 /// Provision the in-cage desktop portal and start the relays it needs, or degrade to no portal.
@@ -895,8 +892,8 @@ fn portal_stack(
                         hd.socket(),
                         needles,
                     ));
-                    // The home the live-theme relay writes into, started below once the seed has
-                    // been read. Derived exactly as `build_spec` binds it, so both target the same
+                    // The home the live-theme relay writes into, started below once the host's theme
+                    // has been read. Derived exactly as `build_spec` binds it, so both target the same
                     // file — and handed over unjoined because the relay walks the rest of the way
                     // itself, refusing a symlink at every cage-writable component. Best-effort: a
                     // home path that cannot be resolved just leaves the at-launch theme.
@@ -931,22 +928,22 @@ fn portal_stack(
     } else {
         None
     };
-    // The host light/dark preference, read host-side (best-effort) to seed the cage theme. Read
-    // over the session bus directly rather than by running a provisioned `dbus-send`: a binary in
-    // sbx's relocated store names an interpreter under a `/nix` the host does not have, so it
-    // could not be executed here at all.
+    // The host light/dark preference, read host-side (best-effort) for the theme relay to seed the
+    // cage with. Read over the session bus directly rather than by running a provisioned
+    // `dbus-send`: a binary in sbx's relocated store names an interpreter under a `/nix` the host
+    // does not have, so it could not be executed here at all.
     let host_theme = portal
         .as_ref()
         .map(|_| crate::sandbox::theme_relay::read_host_theme());
-    // The live-theme relay: it mirrors later host light/dark switches into the in-cage GSettings
-    // keyfile (through the home bind), so the in-cage portal re-emits SettingChanged and the app
-    // follows the change live. Started after the seed, and handed what the seed found, so it follows
-    // the source the seed read rather than asking the bus again.
-    let theme_relay = match (theme_home, &host_theme) {
-        (Some(home), Some(theme)) => Some(crate::sandbox::theme_relay::ThemeRelay::start(
-            home,
-            theme.portal_answered,
-        )),
+    // The live-theme relay: it writes that preference into the in-cage GSettings keyfile, and mirrors
+    // later host light/dark switches there (through the home bind), so the in-cage portal re-emits
+    // SettingChanged and the app follows the change live. The seed is its to write rather than the
+    // cage's own start-up: the launch goes on preparing for as long as a first one takes to download,
+    // and a value read before that must not land over a switch the relay wrote meanwhile.
+    let theme_relay = match (theme_home, host_theme) {
+        (Some(home), Some(theme)) => {
+            Some(crate::sandbox::theme_relay::ThemeRelay::start(home, theme))
+        }
         _ => None,
     };
 
@@ -955,7 +952,6 @@ fn portal_stack(
         notify_relay,
         host_dir: portal_host,
         portal,
-        scheme: host_theme.and_then(|theme| theme.scheme),
     }
 }
 
@@ -3013,7 +3009,6 @@ pub(super) fn build(
                     &prep.userland.shell_bin,
                     &prep.userland.env_bin,
                     p,
-                    portal_stack.scheme.as_deref(),
                     cmd,
                 )
             }),

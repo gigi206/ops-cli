@@ -1548,6 +1548,7 @@ async fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{bus_address, test_bus};
     use std::time::Instant;
 
     /// How long a test waits for a bus, a name or a signal before it fails rather than hangs.
@@ -2064,7 +2065,7 @@ mod tests {
                 skip_incapable!("skipping: no dbus-daemon on PATH");
                 return;
             };
-            let host_address = address_of(&host);
+            let host_address = bus_address(&host);
             let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let _daemon = fake_daemon(&host_address, &seen, false);
             let _silent = std::os::unix::net::UnixListener::bind(&sock).unwrap();
@@ -2121,7 +2122,7 @@ mod tests {
         crate::testutil::leave_stale_socket(&sock);
         let relay = NotifyRelay::start_on(
             sock.clone(),
-            Some(address_of(&dir.join("host"))),
+            Some(bus_address(&dir.join("host"))),
             Default::default(),
         );
         // Long enough for the relay to have found the name and been refused.
@@ -2162,7 +2163,7 @@ mod tests {
             let dir = std::path::Path::new(dir);
             let host = dir.join("host");
             crate::testutil::leave_stale_socket(&host);
-            relay_stopping_on_its_own(dir, address_of(&host))
+            relay_stopping_on_its_own(dir, bus_address(&host))
         });
     }
 
@@ -2852,53 +2853,6 @@ mod tests {
         }
     }
 
-    /// A `dbus-daemon` of the test's own, killed when the test ends however it ends.
-    struct TestBus(std::process::Child);
-
-    impl Drop for TestBus {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    /// A bus of the test's own listening at `sock`, up by the time it is returned; `None` when this
-    /// machine has no `dbus-daemon`.
-    ///
-    /// Both sides of a relay run on one, the cage's private bus and the bus standing in for the
-    /// host's, and both are configured by the document the portal writes: a configuration the
-    /// daemon refuses fails here before it fails a launch, and the test reads no configuration of
-    /// the machine's own, which a `dbus-daemon` from the nix store would look for under `/etc`.
-    fn test_bus(sock: &std::path::Path) -> Option<TestBus> {
-        let dir = sock.parent().expect("a socket inside the test's directory");
-        let conf = sock.with_extension("conf");
-        let path = sock.to_str().expect("a UTF-8 test path");
-        std::fs::write(&conf, super::super::portal::session_conf(path, dir, dir))
-            .expect("the configuration is written");
-        let mut bus = TestBus(
-            std::process::Command::new("dbus-daemon")
-                .arg(format!("--config-file={}", conf.display()))
-                .arg("--nofork")
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .ok()?,
-        );
-        assert!(
-            crate::testutil::accepts_within(sock, SOCKET_WAIT, || matches!(
-                bus.0.try_wait(),
-                Ok(None)
-            )),
-            "the bus at {} never came up",
-            sock.display()
-        );
-        Some(bus)
-    }
-
-    /// The address of the bus listening at `sock`.
-    fn address_of(sock: &std::path::Path) -> String {
-        format!("unix:path={}", sock.display())
-    }
-
     /// A host notifications daemon on the bus at `address` that counts every `Notify` as it
     /// arrives, and answers it with an id or, `stalled`, never at all.
     struct FakeDaemon {
@@ -2962,7 +2916,7 @@ mod tests {
     /// notifications name there.
     async fn cage_app(sock: &std::path::Path) -> zbus::Connection {
         let started = Instant::now();
-        let app = connection::Builder::address(address_of(sock).as_str())
+        let app = connection::Builder::address(bus_address(sock).as_str())
             .build()
             .await
             .expect("the private bus accepts the app");
@@ -2998,7 +2952,7 @@ mod tests {
             skip_incapable!("skipping: no dbus-daemon on PATH");
             return;
         };
-        let host_address = address_of(&host);
+        let host_address = bus_address(&host);
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let _daemon = fake_daemon(&host_address, &seen, true);
         let relay = NotifyRelay::start_on(sock.clone(), Some(host_address), Default::default());
@@ -3060,7 +3014,7 @@ mod tests {
             skip_incapable!("skipping: no dbus-daemon on PATH");
             return;
         };
-        let host_address = address_of(&host);
+        let host_address = bus_address(&host);
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let _daemon = fake_daemon(&host_address, &seen, false);
         let _relay = NotifyRelay::start_on(sock.clone(), Some(host_address), Default::default());
@@ -3129,7 +3083,7 @@ mod tests {
             skip_incapable!("skipping: no dbus-daemon on PATH");
             return;
         };
-        let host_address = address_of(&host);
+        let host_address = bus_address(&host);
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let daemon = fake_daemon(&host_address, &seen, false);
         let _relay = NotifyRelay::start_on(sock.clone(), Some(host_address), Default::default());
@@ -3270,7 +3224,7 @@ mod tests {
             skip_incapable!("skipping: no dbus-daemon on PATH");
             return;
         };
-        let host_address = address_of(&host);
+        let host_address = bus_address(&host);
         zbus::block_on(async {
             let daemon = connection::Builder::address(host_address.as_str())
                 .name(IFACE)
@@ -3323,7 +3277,7 @@ mod tests {
             skip_incapable!("skipping: no dbus-daemon on PATH");
             return;
         };
-        let host_address = address_of(&host);
+        let host_address = bus_address(&host);
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let _daemon = fake_daemon(&host_address, &seen, false);
         let _relay = NotifyRelay::start_on(sock.clone(), Some(host_address), Default::default());

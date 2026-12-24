@@ -2069,24 +2069,13 @@ mod tests {
     /// that depends on who owns the name.
     #[test]
     fn a_session_bus_nobody_serves_notifications_on_yields_no_desktop_sink() {
-        let Ok(bus) = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--print-address", "--nofork"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-        else {
+        let dir = crate::testutil::TmpDir::new();
+        let sock = dir.join("bus");
+        let Some(_bus) = crate::testutil::test_bus(&sock) else {
             skip_incapable!("skipping: no dbus-daemon on PATH");
             return;
         };
-        let mut bus = ChildGuard(bus);
-        let address = {
-            use std::io::BufRead as _;
-            let out = bus.0.stdout.take().expect("piped stdout");
-            let mut line = String::new();
-            std::io::BufReader::new(out)
-                .read_line(&mut line)
-                .expect("the bus prints its address");
-            line.trim().to_string()
-        };
+        let address = crate::testutil::bus_address(&sock);
 
         assert!(
             DesktopSink::connect_to(Some(&address), app_name("kiro@demo-app[4242]")).is_none(),
@@ -2114,24 +2103,13 @@ mod tests {
         // this test, and is read once per process. Under the lock the binary shares, so that is the
         // ambient directory and never one another test pinned for its own run.
         let _lock = crate::testutil::env_lock();
-        let Ok(bus) = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--print-address", "--nofork"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-        else {
+        let dir = crate::testutil::TmpDir::new();
+        let sock = dir.join("bus");
+        let Some(_bus) = crate::testutil::test_bus(&sock) else {
             skip_incapable!("skipping: no dbus-daemon on PATH");
             return;
         };
-        let mut bus = ChildGuard(bus);
-        let address = {
-            use std::io::BufRead as _;
-            let out = bus.0.stdout.take().expect("piped stdout");
-            let mut line = String::new();
-            std::io::BufReader::new(out)
-                .read_line(&mut line)
-                .expect("the bus prints its address");
-            line.trim().to_string()
-        };
+        let address = crate::testutil::bus_address(&sock);
 
         let calls = Arc::new(AtomicU64::new(0));
         let seen: Arc<RwLock<Vec<Served>>> = Arc::new(RwLock::new(Vec::new()));
@@ -2241,24 +2219,13 @@ mod tests {
     #[test]
     fn a_repeat_revises_nothing_once_the_daemon_was_replaced() {
         let _lock = crate::testutil::env_lock();
-        let Ok(bus) = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--print-address", "--nofork"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-        else {
+        let dir = crate::testutil::TmpDir::new();
+        let sock = dir.join("bus");
+        let Some(_bus) = crate::testutil::test_bus(&sock) else {
             skip_incapable!("skipping: no dbus-daemon on PATH");
             return;
         };
-        let mut bus = ChildGuard(bus);
-        let address = {
-            use std::io::BufRead as _;
-            let out = bus.0.stdout.take().expect("piped stdout");
-            let mut line = String::new();
-            std::io::BufReader::new(out)
-                .read_line(&mut line)
-                .expect("the bus prints its address");
-            line.trim().to_string()
-        };
+        let address = crate::testutil::bus_address(&sock);
         let calls = Arc::new(AtomicU64::new(0));
         let seen: Arc<RwLock<Vec<Served>>> = Arc::new(RwLock::new(Vec::new()));
         let first = serve_fake(&address, Arc::clone(&calls), Arc::clone(&seen));
@@ -2312,24 +2279,13 @@ mod tests {
         // this test, and is read once per process. Under the lock the binary shares, so that is the
         // ambient directory and never one another test pinned for its own run.
         let _lock = crate::testutil::env_lock();
-        let Ok(bus) = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--print-address", "--nofork"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-        else {
+        let dir = crate::testutil::TmpDir::new();
+        let sock = dir.join("bus");
+        let Some(_bus) = crate::testutil::test_bus(&sock) else {
             skip_incapable!("skipping: no dbus-daemon on PATH");
             return;
         };
-        let mut bus = ChildGuard(bus);
-        let address = {
-            use std::io::BufRead as _;
-            let out = bus.0.stdout.take().expect("piped stdout");
-            let mut line = String::new();
-            std::io::BufReader::new(out)
-                .read_line(&mut line)
-                .expect("the bus prints its address");
-            line.trim().to_string()
-        };
+        let address = crate::testutil::bus_address(&sock);
 
         // Both fills must exist for this test to mean anything: with one missing the ladder would
         // send the survivor whatever the portal said, and the assertions would pass for the wrong
@@ -2424,16 +2380,6 @@ mod tests {
                 .await
                 .expect("the fake daemon owns the name")
         })
-    }
-
-    /// Kills the bus when the test ends, however it ends.
-    struct ChildGuard(std::process::Child);
-
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
     }
 
     #[test]

@@ -1,11 +1,14 @@
 //! The in-cage live-theme relay (`dbus = true`).
 //!
-//! The in-cage portal ([`super::portal`]) seeds the host light/dark theme into the cage **once** at
-//! launch (so the app opens in the right scheme), but does not follow a host theme switch made
-//! afterwards. This relay closes that gap. It runs **host-side**, connects to the real host session
+//! The in-cage portal ([`super::portal`]) serves the app its light/dark theme out of a GSettings
+//! keyfile in the cage's home. This relay is what keeps the host's preference there. It writes the
+//! one the launch read before the cage starts, the seed, so the app opens in the right scheme, and
+//! then follows the host. It runs **host-side**, connects to the real host session
 //! bus, subscribes to the desktop portal's `org.freedesktop.portal.Settings.SettingChanged` signal for
 //! the `org.freedesktop.appearance` `color-scheme` key, and on each change **rewrites the in-cage
-//! GSettings keyfile** through the home bind. The keyfile carries both surface keys
+//! GSettings keyfile** through the home bind. The preference is read once more when it subscribes, so
+//! a switch made while the launch was still being prepared is not lost between the two. The keyfile
+//! carries both surface keys
 //! ([`super::portal::keyfile_body`]):
 //! `color-scheme`, which the in-cage portal re-emits so the Chromium/Electron **app** follows the new
 //! scheme live; and `gtk-theme`, which GTK3 watches through the same keyfile backend so the **file
@@ -68,6 +71,7 @@ const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What the launch read of the host's light/dark preference: the value to seed the cage with, and
 /// whether the desktop portal gave it.
+#[derive(Debug, Clone)]
 pub(crate) struct HostTheme {
     /// The GSettings keyfile value (`prefer-dark`/`prefer-light`/`default`), or `None` when no
     /// source answered, in which case the app opens in its default theme.
@@ -326,7 +330,10 @@ const WATCH_START_DELAY: std::time::Duration = std::time::Duration::from_secs(5)
 /// waits in the kernel and costs nothing, and it returns within milliseconds of the write. It is
 /// the only Win32 call here, reached through `Add-Type` because PowerShell binds no wrapper for it.
 ///
-/// Each change is printed in the shape `reg.exe query` prints, so a watcher line and a seed read go
+/// The value is printed before each wait, the first included: the watcher starts well after the seed
+/// was read, and a switch made in between would otherwise be shown at the next one.
+///
+/// Each value is printed in the shape `reg.exe query` prints, so a watcher line and a seed read go
 /// through [`windows_scheme_name`] — the one place the inverted scales are reconciled. Printing any
 /// other shape would put that mapping in two places, which is how a cage ends up opening in one
 /// theme and being corrected into the opposite one.
@@ -341,12 +348,12 @@ $key = 'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
 $h = [IntPtr]::Zero
 if ($api::RegOpenKeyExW([IntPtr]::new(-2147483647), $key, 0, 0x10, [ref]$h) -ne 0) { exit 1 }
 while ($true) {
-  if ($api::RegNotifyChangeKeyValue($h, $false, 0x4, [IntPtr]::Zero, $false) -ne 0) { exit 1 }
   $v = (Get-ItemProperty -Path ('HKCU:\' + $key) -Name AppsUseLightTheme -EA SilentlyContinue).AppsUseLightTheme
   if ($null -ne $v) {
     [Console]::Out.WriteLine('    AppsUseLightTheme    REG_DWORD    0x' + ('{0:x}' -f [int]$v))
     [Console]::Out.Flush()
   }
+  if ($api::RegNotifyChangeKeyValue($h, $false, 0x4, [IntPtr]::Zero, $false) -ne 0) { exit 1 }
 }"#;
 
 /// Whether this relay follows Windows rather than a host bus, from the two facts that decide it.
@@ -363,29 +370,30 @@ fn relay_follows_windows(portal_answered: bool, is_wsl: bool) -> bool {
 /// shorter period would only add reads.
 const MAC_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Mirror the Mac's preference into the in-cage keyfile, until the relay is told to stop.
+/// Mirror the Mac's preference, as `read` gives it, into the in-cage keyfile, until the relay is told
+/// to stop.
 ///
 /// A poll, because a guest is told nothing when a file on a virtiofs mount changes on the Mac side:
-/// inotify sees only writes made in the guest. One read of a one-word file every [`MAC_POLL`] is
-/// the whole cost, and the keyfile is written only when the value changes.
-fn run_mac_watch(home: &Path, shutdown: &async_channel::Receiver<()>) {
-    let mut last = super::lima_mac::read_color_scheme();
+/// inotify sees only writes made in the guest. One read of a one-word file every `period`
+/// ([`MAC_POLL`]) is the whole cost, and the keyfile is written only when the value changes.
+fn run_mac_watch(
+    mirror: &mut Mirror,
+    shutdown: &async_channel::Receiver<()>,
+    period: std::time::Duration,
+    mut read: impl FnMut() -> Option<String>,
+) {
     loop {
         let ended = zbus::block_on(async {
             futures_util::select! {
                 _ = shutdown.recv().fuse() => true,
-                _ = FutureExt::fuse(async_io::Timer::after(MAC_POLL)) => false,
+                _ = FutureExt::fuse(async_io::Timer::after(period)) => false,
             }
         });
         if ended {
             return;
         }
-        let now = super::lima_mac::read_color_scheme();
-        if now != last {
-            if let Some(scheme) = now.as_deref() {
-                write_keyfile(home, scheme);
-            }
-            last = now;
+        if let Some(scheme) = read() {
+            mirror.follow(&scheme);
         }
     }
 }
@@ -427,14 +435,14 @@ fn spawn_windows_watcher() -> Option<std::process::Child> {
 /// A line that does not parse is skipped rather than ending the loop: the watcher prints one shape,
 /// but a PowerShell that wrote anything else to its output would otherwise cost the rest of the
 /// session's changes over a line that costs nothing to ignore.
-fn run_windows_watch(home: &Path, stdout: std::process::ChildStdout) {
+fn run_windows_watch(mirror: &mut Mirror, stdout: std::process::ChildStdout) {
     use std::io::BufRead;
     for line in std::io::BufReader::new(stdout)
         .lines()
         .map_while(Result::ok)
     {
         if let Some(scheme) = windows_scheme_name(&line) {
-            write_keyfile(home, scheme);
+            mirror.follow(scheme);
         }
     }
 }
@@ -460,7 +468,7 @@ fn bus_error_is_a_teardown_race(msg: &str) -> bool {
 /// sources fail differently — a bus that goes away is a teardown race worth swallowing, while a
 /// watcher that will not start is a capability this launch loses and says so once.
 fn run_relay(
-    home: PathBuf,
+    mut mirror: Mirror,
     portal_answered: bool,
     shutdown: async_channel::Receiver<()>,
     watcher: &std::sync::Mutex<WatchSlot>,
@@ -468,11 +476,16 @@ fn run_relay(
     let is_wsl = host_is_wsl();
     let mac_bridge = super::lima_mac::mounted(super::lima_mac::THEME_MOUNT);
     if theme_source(portal_answered, is_wsl, mac_bridge) == ThemeSource::Mac {
-        run_mac_watch(&home, &shutdown);
+        run_mac_watch(
+            &mut mirror,
+            &shutdown,
+            MAC_POLL,
+            super::lima_mac::read_color_scheme,
+        );
         return;
     }
     if !relay_follows_windows(portal_answered, is_wsl) {
-        if let Err(e) = zbus::block_on(run_portal(home, shutdown))
+        if let Err(e) = zbus::block_on(run_portal(mirror, shutdown))
             && !bus_error_is_a_teardown_race(&e.to_string())
         {
             // The error can quote what the environment wrote: the bus library quotes the part of
@@ -527,7 +540,7 @@ fn run_relay(
             return;
         }
     }
-    run_windows_watch(&home, stdout);
+    run_windows_watch(&mut mirror, stdout);
     // The watch ends when its pipe does: `Drop` killed the watcher, or the watcher died on its own.
     // Only the second costs the session its live updates, and it would otherwise go unsaid.
     if watcher
@@ -576,24 +589,42 @@ pub(crate) struct ThemeRelay {
 }
 
 impl ThemeRelay {
-    /// Spawn the relay thread. `home` is the **host** path of the project home bound into the cage;
-    /// the keyfile it writes is `<home>/<KEYFILE_REL>`, which the cage reads through that bind.
+    /// Write the seed, then spawn the relay thread. `home` is the **host** path of the project home
+    /// bound into the cage; the keyfile written is `<home>/<KEYFILE_REL>`, which the cage reads
+    /// through that bind. `theme` is what the launch read of the host: the seed, and the source the
+    /// relay follows, which it is told rather than asking again.
+    ///
+    /// To be called before the cage starts. The seed is on disk when this returns, so the cage opens on
+    /// it, and every later write is the relay's own: nothing that holds an older value writes the
+    /// keyfile after it. A first launch has not made the home yet, and it is made here then, with the
+    /// owner-only mode the launch makes it with.
     ///
     /// The home rather than the joined keyfile path, because the split is what [`write_keyfile`]
     /// rests on: everything below `home` is cage-writable and is walked with symlinks refused, and a
     /// caller that handed over an already-joined path would leave nothing to say where the trusted
-    /// prefix ends. Infallible — any failure inside the thread warns and leaves the app on its
-    /// at-launch theme (best-effort).
-    ///
-    /// `portal_answered` is the launch's own read ([`HostTheme::portal_answered`]): the relay
-    /// follows the source the seed came from, and is told it rather than asking again.
-    pub(crate) fn start(home: PathBuf, portal_answered: bool) -> ThemeRelay {
+    /// prefix ends. Infallible — any failure, of the seed or inside the thread, warns and leaves the
+    /// app on the theme it has (best-effort).
+    pub(crate) fn start(home: PathBuf, theme: HostTheme) -> ThemeRelay {
+        let HostTheme {
+            scheme,
+            portal_answered,
+        } = theme;
+        let mut mirror = Mirror { home, shown: None };
+        if let Some(scheme) = scheme
+            && let Err(e) = mirror.show(&scheme)
+        {
+            diag::warn(&format!(
+                "`dbus = true`: the host theme could not be written into the cage's home ({}) — the \
+                 app opens in the theme it last had there, or its default",
+                diag::visible(&e.to_string())
+            ));
+        }
         let (shutdown, rx) = async_channel::bounded::<()>(1);
         let watcher = std::sync::Arc::new(std::sync::Mutex::new(WatchSlot::default()));
         let theirs = std::sync::Arc::clone(&watcher);
         let handle = std::thread::Builder::new()
             .name("sbx-theme-relay".to_string())
-            .spawn(move || run_relay(home, portal_answered, rx, &theirs))
+            .spawn(move || run_relay(mirror, portal_answered, rx, &theirs))
             .map_err(|e| {
                 diag::warn(&format!(
                     "`dbus = true`: the live-theme relay could not start ({e}) — the app keeps its \
@@ -635,7 +666,7 @@ impl Drop for ThemeRelay {
 /// and mirror each change into the in-cage keyfile until shutdown. The source every host but WSL
 /// follows, and WSL too when a portal answers there.
 async fn run_portal(
-    home: PathBuf,
+    mut mirror: Mirror,
     shutdown: async_channel::Receiver<()>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Host session bus (ambient $DBUS_SESSION_BUS_ADDRESS) and a proxy onto its desktop portal,
@@ -647,10 +678,21 @@ async fn run_portal(
         let changes = settings.receive_setting_changed().await?;
         Ok::<_, zbus::Error>((host_conn, settings, changes))
     };
-    let (_host_conn, _settings, mut changes) = futures_util::select! {
+    let (_host_conn, settings, mut changes) = futures_util::select! {
         _ = shutdown.recv().fuse() => return Ok(()),
         subscribed = subscribe.fuse() => subscribed?,
     };
+    // The launch read the preference before it was prepared, which on a first launch is minutes of
+    // downloads ago, and a switch made since was signalled to nobody here. Read after subscribing:
+    // one made from now on is waiting in the stream, behind the value read here.
+    let current = futures_util::select! {
+        _ = shutdown.recv().fuse() => return Ok(()),
+        scheme = color_scheme_of(&settings).fuse() => scheme,
+        _ = FutureExt::fuse(async_io::Timer::after(READ_TIMEOUT)) => None,
+    };
+    if let Some(scheme) = current {
+        mirror.follow(&scheme);
+    }
     loop {
         futures_util::select! {
             _ = shutdown.recv().fuse() => break,
@@ -661,7 +703,7 @@ async fn run_portal(
                         && args.key == "color-scheme"
                         && let Some(n) = extract_u32(&args.value)
                     {
-                        write_keyfile(&home, super::portal::color_scheme_name(n));
+                        mirror.follow(super::portal::color_scheme_name(n));
                     }
                 }
                 None => break,
@@ -677,6 +719,36 @@ fn extract_u32(value: &Variant) -> Option<u32> {
         Variant::U32(n) => Some(*n),
         Variant::Variant(inner) => extract_u32(inner),
         _ => None,
+    }
+}
+
+/// The cage's copy of the host's preference: the home whose keyfile holds it, and the scheme this
+/// launch last wrote there.
+///
+/// One value for the seed and for every source that follows the host, so a source is free to say
+/// again what the cage already shows: the keyfile is rewritten, and the app told, on a change alone.
+struct Mirror {
+    /// The **host** path of the project home bound into the cage.
+    home: PathBuf,
+    /// `None` until a write succeeded.
+    shown: Option<String>,
+}
+
+impl Mirror {
+    /// Write `scheme` into the cage's keyfile, unless it is what this launch last wrote there.
+    fn show(&mut self, scheme: &str) -> std::io::Result<()> {
+        if self.shown.as_deref() == Some(scheme) {
+            return Ok(());
+        }
+        write_keyfile(&self.home, scheme)?;
+        self.shown = Some(scheme.to_string());
+        Ok(())
+    }
+
+    /// [`Mirror::show`] for a switch made while the app runs. Best-effort: one that cannot be
+    /// written leaves the app on the theme it has.
+    fn follow(&mut self, scheme: &str) {
+        let _ = self.show(scheme);
     }
 }
 
@@ -699,8 +771,7 @@ fn tmp_name() -> String {
 
 /// Rewrite the in-cage keyfile atomically (temp + rename) with `scheme`'s GSettings body. Atomic so
 /// the cage never reads a half-written file; the in-cage GSettings keyfile backend watches the parent
-/// directory, so the rename fires its reload. Best-effort — any I/O error is swallowed, leaving the
-/// previous theme in place.
+/// directory, so the rename fires its reload. A failure leaves the previous keyfile in place.
 ///
 /// **Every component below `home` is resolved with symlinks refused, and this is the security
 /// property of the function rather than a hardening detail.** This write runs host-side, on sbx's own
@@ -718,17 +789,11 @@ fn tmp_name() -> String {
 /// the cage pre-planted is refused rather than followed, and the rename stays within the same
 /// directory. A cage that plants a symlink now costs itself its own live theme updates and nothing
 /// else.
-fn write_keyfile(home: &Path, scheme: &str) {
-    let _ = write_keyfile_confined(home, scheme);
-}
-
-/// The fallible body of [`write_keyfile`], split out so every step's error can propagate with `?`
-/// while the caller stays best-effort.
-fn write_keyfile_confined(home: &Path, scheme: &str) -> std::io::Result<()> {
+fn write_keyfile(home: &Path, scheme: &str) -> std::io::Result<()> {
     write_keyfile_through(home, scheme, &tmp_name())
 }
 
-/// [`write_keyfile_confined`] through the temp `tmp`, named by the caller so a test can plant
+/// [`write_keyfile`] through the temp `tmp`, named by the caller so a test can plant
 /// something at it.
 ///
 /// A scheme outside the names [`super::portal::keyfile_body`] writes is refused before anything is
@@ -889,7 +954,13 @@ mod tests {
         crate::testutil::when_run_alone(|dir| {
             let home = Path::new(dir).join("home");
             std::fs::create_dir_all(&home)?;
-            let relay = ThemeRelay::start(home, false);
+            let relay = ThemeRelay::start(
+                home,
+                HostTheme {
+                    scheme: None,
+                    portal_answered: false,
+                },
+            );
             // Long enough for the thread to be waiting on the bus.
             std::thread::sleep(std::time::Duration::from_millis(300));
             let ending = std::time::Instant::now();
@@ -954,7 +1025,13 @@ mod tests {
         crate::testutil::when_run_alone(|dir| {
             let home = Path::new(dir).join("home");
             std::fs::create_dir_all(&home)?;
-            let relay = ThemeRelay::start(home, true);
+            let relay = ThemeRelay::start(
+                home,
+                HostTheme {
+                    scheme: None,
+                    portal_answered: true,
+                },
+            );
             let started = std::time::Instant::now();
             while !relay.handle.as_ref().is_some_and(JoinHandle::is_finished) {
                 if started.elapsed() >= std::time::Duration::from_secs(5) {
@@ -963,6 +1040,216 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             drop(relay);
+            Ok(())
+        });
+    }
+
+    /// The desktop portal a host answers from, saying `scheme` whenever it is asked and never
+    /// signalling a change.
+    struct FakePortal {
+        scheme: u32,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.Settings")]
+    impl FakePortal {
+        async fn read(&self, _namespace: String, _key: String) -> zbus::OwnedVariant {
+            zbus::OwnedVariant::from(self.scheme)
+        }
+    }
+
+    /// The scheme the keyfile under `home` holds, once it holds `expected` or five seconds have
+    /// passed.
+    fn shown_within(home: &Path, expected: &str) -> String {
+        let keyfile = home.join(super::super::portal::KEYFILE_REL);
+        let started = std::time::Instant::now();
+        loop {
+            let body = std::fs::read_to_string(&keyfile).unwrap_or_default();
+            if Some(&body) == super::super::portal::keyfile_body(expected).as_ref()
+                || started.elapsed() >= std::time::Duration::from_secs(5)
+            {
+                return body;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// A switch made between the launch's read of the host and the relay's subscription reaches the
+    /// cage: no signal says it, so the relay reads the preference again once it hears the later
+    /// ones. The desktop here is dark by the time the relay subscribes, and never says so.
+    #[test]
+    fn a_switch_made_while_the_launch_was_prepared_is_not_lost() {
+        let dir = crate::testutil::TmpDir::new();
+        let sock = dir.join("bus");
+        let Some(_bus) = crate::testutil::test_bus(&sock) else {
+            skip_incapable!("skipping: no dbus-daemon on PATH");
+            return;
+        };
+        let address = crate::testutil::bus_address(&sock);
+        let _portal = zbus::block_on(
+            zbus::connection::Builder::address(address.as_str())
+                .name("org.freedesktop.portal.Desktop")
+                .serve_at("/org/freedesktop/portal/desktop", FakePortal { scheme: 1 })
+                .build(),
+        )
+        .expect("the portal owns its name");
+        let ran = crate::testutil::run_within(
+            crate::testutil::alone(
+                concat!(module_path!(), "::a_relay_started_after_the_host_went_dark"),
+                dir.path(),
+            )
+            .env("DBUS_SESSION_BUS_ADDRESS", address)
+            .stdin(std::process::Stdio::null()),
+            "the relay of a launch whose host went dark",
+        );
+        assert!(
+            ran.ended_well(),
+            "the process ended with {}: {}{}",
+            ran.status,
+            ran.stdout,
+            ran.stderr
+        );
+    }
+
+    /// The relay run by [`a_switch_made_while_the_launch_was_prepared_is_not_lost`]; anywhere else it
+    /// does nothing. The seed is on disk when `start` returns, which is before the cage starts.
+    #[test]
+    #[ignore = "run alone, on a session bus of the test that runs it"]
+    fn a_relay_started_after_the_host_went_dark() {
+        crate::testutil::when_run_alone(|dir| {
+            let home = Path::new(dir).join("home");
+            std::fs::create_dir_all(&home)?;
+            let light = super::super::portal::keyfile_body("prefer-light");
+            let relay = ThemeRelay::start(
+                home.clone(),
+                HostTheme {
+                    scheme: Some("prefer-light".to_string()),
+                    portal_answered: true,
+                },
+            );
+            let body = shown_within(&home, "prefer-dark");
+            drop(relay);
+            if Some(&body) == super::super::portal::keyfile_body("prefer-dark").as_ref() {
+                return Ok(());
+            }
+            Err(std::io::Error::other(format!(
+                "the cage was left with {body:?}, where the seed was {light:?}"
+            )))
+        });
+    }
+
+    /// On a Mac the preference is polled, and a switch made before the first poll is a change from
+    /// the seed, not from what the poll finds first.
+    #[test]
+    fn a_mac_switch_made_before_the_first_poll_is_shown() {
+        let dir = crate::testutil::TmpDir::new();
+        let home = dir.path().to_path_buf();
+        let mut mirror = Mirror {
+            home: home.clone(),
+            shown: None,
+        };
+        mirror.show("prefer-light").unwrap();
+        let (stop, stopped) = async_channel::bounded::<()>(1);
+        let mut polls = 0;
+        run_mac_watch(
+            &mut mirror,
+            &stopped,
+            std::time::Duration::from_millis(1),
+            || {
+                polls += 1;
+                if polls == 3 {
+                    stop.close();
+                }
+                Some("prefer-dark".to_string())
+            },
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(super::super::portal::KEYFILE_REL)).ok(),
+            super::super::portal::keyfile_body("prefer-dark")
+        );
+    }
+
+    /// A source may say again what the cage shows, and the keyfile is written on a change alone: a
+    /// rewrite is what tells every app in the cage that the theme changed.
+    #[test]
+    fn a_scheme_already_shown_is_not_written_again() {
+        let dir = crate::testutil::TmpDir::new();
+        let keyfile = dir.join(super::super::portal::KEYFILE_REL);
+        let mut mirror = Mirror {
+            home: dir.path().to_path_buf(),
+            shown: None,
+        };
+        mirror.follow("prefer-dark");
+        std::fs::remove_file(&keyfile).expect("the first write made it");
+        mirror.follow("prefer-dark");
+        assert!(!keyfile.exists(), "the same scheme was written again");
+        mirror.follow("prefer-light");
+        assert!(keyfile.exists(), "a change was not written");
+    }
+
+    /// A first launch has no home when the host's theme is read: the seed is written all the same,
+    /// into a home its owner alone reaches, as the launch makes it.
+    #[test]
+    fn a_first_launchs_seed_makes_a_home_of_its_owners_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::testutil::TmpDir::new();
+        let home = dir.join("apps/demo/home");
+        let mut mirror = Mirror {
+            home: home.clone(),
+            shown: None,
+        };
+        mirror.show("prefer-dark").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join(super::super::portal::KEYFILE_REL)).ok(),
+            super::super::portal::keyfile_body("prefer-dark")
+        );
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "the home is {mode:o}");
+    }
+
+    /// A seed that cannot be written costs the app its opening theme, and that is said: nothing else
+    /// tells why the app opened in the wrong one. The place of the keyfile's directory is taken by a
+    /// link here, which the write refuses to follow.
+    #[test]
+    fn a_seed_that_cannot_be_written_is_said() {
+        let dir = crate::testutil::TmpDir::new();
+        let ran = crate::testutil::run_within(
+            crate::testutil::alone(
+                concat!(module_path!(), "::a_relay_refused_the_keyfiles_directory"),
+                dir.path(),
+            )
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+            .stdin(std::process::Stdio::null()),
+            "the relay of a launch whose keyfile cannot be written",
+        );
+        assert!(
+            ran.ended_well(),
+            "the process ended with {}: {}{}",
+            ran.status,
+            ran.stdout,
+            ran.stderr
+        );
+        assert!(
+            ran.stderr.contains("the host theme could not be written"),
+            "{}",
+            ran.stderr
+        );
+    }
+
+    /// The relay run by [`a_seed_that_cannot_be_written_is_said`]; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone, for the test that reads what it says"]
+    fn a_relay_refused_the_keyfiles_directory() {
+        crate::testutil::when_run_alone(|dir| {
+            let home = Path::new(dir).join("home");
+            std::fs::create_dir_all(&home)?;
+            std::os::unix::fs::symlink(dir, home.join(".config"))?;
+            drop(ThemeRelay::start(
+                home,
+                HostTheme {
+                    scheme: Some("prefer-dark".to_string()),
+                    portal_answered: true,
+                },
+            ));
             Ok(())
         });
     }
@@ -984,14 +1271,14 @@ mod tests {
         let keyfile = home.join(super::super::portal::KEYFILE_REL);
 
         // First write creates the nested parent dirs and the file.
-        write_keyfile(&home, super::super::portal::color_scheme_name(1));
+        write_keyfile(&home, super::super::portal::color_scheme_name(1)).unwrap();
         assert_eq!(
             std::fs::read_to_string(&keyfile).unwrap(),
             super::super::portal::keyfile_body("prefer-dark").expect("a scheme name")
         );
 
         // A second write replaces the content and leaves no temp file behind.
-        write_keyfile(&home, super::super::portal::color_scheme_name(2));
+        write_keyfile(&home, super::super::portal::color_scheme_name(2)).unwrap();
         assert_eq!(
             std::fs::read_to_string(&keyfile).unwrap(),
             super::super::portal::keyfile_body("prefer-light").expect("a scheme name")
@@ -1021,7 +1308,7 @@ mod tests {
         let theirs = settings.join("keyfile.sbx-tmp");
         std::fs::write(&theirs, "another relay's half-written keyfile").unwrap();
 
-        write_keyfile(&home, super::super::portal::color_scheme_name(1));
+        write_keyfile(&home, super::super::portal::color_scheme_name(1)).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(&theirs).ok().as_deref(),
@@ -1041,7 +1328,7 @@ mod tests {
         let tmp = crate::testutil::TmpDir::new();
         let home = tmp.path().to_path_buf();
         let keyfile = home.join(super::super::portal::KEYFILE_REL);
-        write_keyfile(&home, "prefer-dark'\ngtk-theme='Evil");
+        assert!(write_keyfile(&home, "prefer-dark'\ngtk-theme='Evil").is_err());
         assert!(
             !keyfile.exists(),
             "{}",
@@ -1102,7 +1389,7 @@ mod tests {
             std::fs::create_dir_all(plant.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(&elsewhere, &plant).unwrap();
 
-            write_keyfile(&home, super::super::portal::color_scheme_name(1));
+            assert!(write_keyfile(&home, super::super::portal::color_scheme_name(1)).is_err());
 
             assert_eq!(
                 std::fs::read_dir(&elsewhere).unwrap().count(),
@@ -1261,6 +1548,15 @@ mod tests {
             "the notify call must be synchronous (fAsynchronous = $false) and filtered on \
              REG_NOTIFY_CHANGE_LAST_SET"
         );
+        // And the value is said before the first wait, or a switch made before the watcher started
+        // is not shown until the next one.
+        let wait = super::WATCH_SCRIPT
+            .find("$api::RegNotifyChangeKeyValue($h")
+            .expect("the watcher waits");
+        let said = super::WATCH_SCRIPT
+            .find("[Console]::Out.WriteLine(")
+            .expect("the watcher says the value");
+        assert!(said < wait, "the watcher waits before it says anything");
     }
 
     /// The window the delay opens: a cage can end before the watcher is started, and then the

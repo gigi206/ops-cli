@@ -23,9 +23,9 @@
 //! is benign under sbx's same-uid model: the directory is owner-only (0700), the only host process
 //! that connects is sbx's own relay, and every portal backend on the bus is confined to the cage
 //! (the socket carries no reach the user's own uid does not already have). The host light/dark
-//! theme is seeded into the cage at launch (read host-side, best-effort) so both the app and the
-//! file dialog open in the right theme, and a later host switch is followed live by the theme relay
-//! (see [`super::theme_relay`]) rewriting the GSettings keyfile both surfaces watch.
+//! theme reaches both the app and the file dialog through a GSettings keyfile in the cage's home,
+//! which the theme relay ([`super::theme_relay`]) writes from the host: once before the cage starts,
+//! so both open in the right theme, and again at each host switch, which both surfaces watch for.
 //!
 //! Needs `gui = "wayland"`: the GTK backend renders through the compositor, so without a display it
 //! cannot start and the FileChooser interface never appears.
@@ -271,7 +271,7 @@ pub(super) const BUS_MESSAGE_MAX: usize = 4 << 20;
 /// written as XML text, with `&`, `<` and `>` escaped. XML holds UTF-8 only, so a directory whose
 /// name is not UTF-8 is written with U+FFFD in place of its invalid bytes, which names another
 /// directory. The launch passes a constant and two store paths, which hold none of these bytes.
-pub(super) fn session_conf(sock: &str, xdp_root: &Path, gtk_root: &Path) -> String {
+pub(crate) fn session_conf(sock: &str, xdp_root: &Path, gtk_root: &Path) -> String {
     use zbus::address::transport::{Transport, Unix, UnixSocket};
     let listen = Transport::Unix(Unix::new(UnixSocket::File(PathBuf::from(sock))));
     format!(
@@ -313,15 +313,14 @@ fn xml_text(text: &str) -> String {
 /// (a "last-resort" fallback it honours), rather than needing `XDG_CURRENT_DESKTOP`.
 const PORTALS_CONF: &str = "[preferred]\ndefault=gtk\n";
 
-/// The in-cage GSettings keyfile, relative to the cage's `$HOME`. The launch seed writes it in-cage;
-/// the live-theme relay rewrites it host-side through the home bind. The in-cage GSettings keyfile
-/// backend watches this file, so a rewrite makes `xdg-desktop-portal-gtk` re-emit `SettingChanged`.
+/// The in-cage GSettings keyfile, relative to the cage's `$HOME`. The theme relay writes it, from the
+/// host and through the home bind; nothing in the cage's own start-up does, since what it would write
+/// is older than what the relay may have written meanwhile. The in-cage GSettings keyfile backend
+/// watches this file, so a rewrite makes `xdg-desktop-portal-gtk` re-emit `SettingChanged`.
 pub(crate) const KEYFILE_REL: &str = ".config/glib-2.0/settings/keyfile";
 
-/// The keyfile body seeding the host theme so the app and the file dialog open in the right
-/// light/dark scheme. Maps a color-scheme name to its GSettings keyfile form. Shared by the launch
-/// seed and the theme relay so the two write byte-identical content, and rewritten live by the relay
-/// so both surfaces follow a host light/dark switch. Pure.
+/// The keyfile body that has the app and the file dialog open in the host's light/dark scheme, and
+/// follow a switch of it. Maps a color-scheme name to its GSettings keyfile form. Pure.
 ///
 /// Two keys, one for each surface. `color-scheme` drives the **app** (Chromium reads it from the
 /// portal). `gtk-theme` drives the **file dialog** rendered by `xdg-desktop-portal-gtk`: GTK3 has no
@@ -332,10 +331,8 @@ pub(crate) const KEYFILE_REL: &str = ".config/glib-2.0/settings/keyfile";
 /// watches this key live via the keyfile backend, so a relay rewrite re-themes the open dialog.
 ///
 /// `None` for anything but the three names [`color_scheme_name`] maps to. The scheme is written
-/// between quotes into this body, and the launch seed writes the body into a heredoc its preamble
-/// runs: a quote there adds a GSettings key, and a line holding the heredoc's delimiter ends it
-/// early and runs what follows as shell. Every source of a scheme yields one of the three names,
-/// so a value outside them seeds nothing rather than being written as found.
+/// between quotes into this body, where a quote and a line break add a GSettings key. Every source of
+/// a scheme yields one of the three names, so a value outside them is not written as found.
 pub(crate) fn keyfile_body(color_scheme: &str) -> Option<String> {
     let gtk = gtk_theme_for(color_scheme)?;
     Some(format!(
@@ -355,8 +352,7 @@ fn gtk_theme_for(color_scheme: &str) -> Option<&'static str> {
 }
 
 /// Wrap `cmd` so the cage stands up its private portal before the app runs: write the generated bus
-/// config and `portals.conf`, seed the host theme (when `color_scheme` is one of the names
-/// [`keyfile_body`] writes), start
+/// config and `portals.conf`, start
 /// `dbus-daemon --fork` (which blocks until the socket is ready, then returns — no race), and
 /// `exec -- "$@"`. The command rides `"$@"` positionally, so nothing from it is re-parsed by the
 /// shell; every value baked into the script is an sbx-controlled store path or a fixed literal, and
@@ -368,17 +364,9 @@ pub(crate) fn wrap_command(
     bash: &Path,
     env_bin: &Path,
     provision: &Provision,
-    color_scheme: Option<&str>,
     cmd: Vec<OsString>,
 ) -> Vec<OsString> {
-    wrap_command_at(
-        Path::new(CAGE_DIR),
-        bash,
-        env_bin,
-        provision,
-        color_scheme,
-        cmd,
-    )
+    wrap_command_at(Path::new(CAGE_DIR), bash, env_bin, provision, cmd)
 }
 
 /// [`wrap_command`] with the portal directory at `dir`. The launch passes [`CAGE_DIR`]; a test
@@ -388,7 +376,6 @@ fn wrap_command_at(
     bash: &Path,
     env_bin: &Path,
     provision: &Provision,
-    color_scheme: Option<&str>,
     cmd: Vec<OsString>,
 ) -> Vec<OsString> {
     // The coreutils this preamble does its housekeeping with, by absolute store path like the bus
@@ -413,24 +400,6 @@ fn wrap_command_at(
         ..
     } = provision;
     let session = session_conf(&dir.join("bus").display().to_string(), xdp_root, gtk_root);
-    let seed = match color_scheme.and_then(keyfile_body) {
-        Some(keyfile) => {
-            // The keyfile is shared with the theme relay via `KEYFILE_REL` (its parent is the dir to
-            // create) so the seed and the live rewrites target the same file. It carries both surface
-            // keys: `color-scheme` (the app follows it) and `gtk-theme` (the file dialog follows it),
-            // and GTK3 watches the keyfile backend so a relay rewrite re-themes an open dialog live —
-            // no static `GTK_THEME` env, which GTK reads once at start and could not follow a switch.
-            let kf_parent = KEYFILE_REL.rsplit_once('/').map_or(KEYFILE_REL, |(p, _)| p);
-            format!(
-                "{mkdir} -p \"$HOME/{kf_parent}\" 2>/dev/null\n\
-                 {{ {cat} > \"$HOME/{KEYFILE_REL}\"; }} 2>/dev/null <<'SBXPORTALKF' \
-                 || echo 'sbx: the host theme could not be seeded into the cage — the app opens in \
-                 its default theme' 1>&2\n\
-                 {keyfile}SBXPORTALKF\n"
-            )
-        }
-        None => String::new(),
-    };
     // A quoted heredoc delimiter (`'SBXPORTALCF'`) disables every shell expansion, so the config —
     // already fully substituted host-side — is written verbatim.
     // Index the app's desktop-database in the background so the portal's `OpenURI` can resolve a
@@ -460,8 +429,9 @@ fn wrap_command_at(
     // preamble: a cage whose keyring will not open, or whose name never gets an owner, still
     // launches, with the app back on whatever fallback it chooses, and a line on standard error
     // says which of the two it was: a daemon that started may still claim its name after the wait,
-    // on a loaded host, so that line does not say it failed to start. Like the bus's and the seed's, that line is the only sign: an app that will not
-    // finish rendering without the service otherwise shows nothing of why.
+    // on a loaded host, so that line does not say it failed to start. Like the bus's, that line is
+    // the only sign: an app that will not finish rendering without the service otherwise shows
+    // nothing of why.
     let keyring = format!(
         "sbx_secrets=\n\
          if printf %s {pass} | {kr} --unlock --components=secrets --daemonize \
@@ -486,7 +456,6 @@ fn wrap_command_at(
         "{mkdir} -p {portal_dir} 2>/dev/null\n\
          {cat} > {session_file} <<'SBXPORTALCF'\n{session}SBXPORTALCF\n\
          {cat} > {portals_file} <<'SBXPORTALPF'\n{portals}SBXPORTALPF\n\
-         {seed}\
          {daemon} --config-file={session_file} --fork </dev/null >/dev/null 2>&1 \
          || echo 'sbx: `dbus = true` but the in-cage session bus did not start — running without \
          an in-cage desktop portal' 1>&2\n\
@@ -608,13 +577,12 @@ mod tests {
     }
 
     #[test]
-    fn wrap_command_starts_the_daemon_positionally_and_seeds_the_theme() {
+    fn wrap_command_starts_the_daemon_positionally() {
         let cmd = vec![OsString::from("demo-app"), OsString::from("--flag")];
         let argv = wrap_command(
             Path::new("/bin/bash"),
             Path::new("/nix/store/hash-coreutils/bin/env"),
             &demo_provision(),
-            Some("prefer-dark"),
             cmd,
         );
         // bash -c <script> <label> then the command positionally
@@ -644,10 +612,9 @@ mod tests {
                 "{bare} is run by name, which the cage's PATH decides: {script}"
             );
         }
-        // the theme is seeded into the keyfile: color-scheme (the app follows it) AND a named
-        // gtk-theme (the file dialog follows it), both live-switchable via the keyfile backend
-        assert!(script.contains("color-scheme='prefer-dark'"));
-        assert!(script.contains("gtk-theme='Adwaita-dark'"));
+        // the theme is the relay's to write, from the host: what the preamble would write is the
+        // value the launch read, which a switch made since has replaced in the keyfile
+        assert!(!script.contains("keyfile") && !script.contains("color-scheme"));
         // no static GTK_THEME env — GTK reads it once at start and could not follow a live switch;
         // the dialog's dark theme comes from the live-watched gtk-theme keyfile key instead
         assert!(!script.contains("GTK_THEME"));
@@ -682,7 +649,6 @@ mod tests {
             Path::new("/bin/bash"),
             Path::new("/nix/store/hash-coreutils/bin/env"),
             &demo_provision(),
-            None,
             vec![OsString::from("x")],
         );
         let script = argv[2].to_string_lossy();
@@ -732,7 +698,6 @@ mod tests {
             Path::new("/bin/bash"),
             Path::new("/nix/store/hash-coreutils/bin/env"),
             &demo_provision(),
-            None,
             vec![OsString::from("x")],
         );
         let script = argv[2].to_string_lossy();
@@ -779,8 +744,8 @@ mod tests {
     /// stand-in under `root` that logs how it was run; `mkdir` and `cat` then do their real work,
     /// `sleep` returns at once, `dbus-send` answers that the name has an owner, and the bus daemon
     /// and the keyring exit 0. Each step named in `failing` fails instead: `dbus-daemon` and
-    /// `gnome-keyring-daemon` exit 1, `dbus-send` answers that the name has none, and `seed` finds a
-    /// file where the keyfile's directory belongs. The command is a stand-in too, `<root>/app`.
+    /// `gnome-keyring-daemon` exit 1, and `dbus-send` answers that the name has none. The command is a
+    /// stand-in too, `<root>/app`.
     ///
     /// The environment is cleared, so nothing the script does can reach the real home, and the
     /// background indexing loop is waited out before the log is read.
@@ -789,7 +754,7 @@ mod tests {
     /// another test can still hold a copy of the descriptor that wrote it, and the script sends
     /// most of its programs' errors to `/dev/null`, where a refused `exec` would go unseen. A run
     /// that succeeds proves no such copy is left, and none can come back.
-    fn run_preamble(root: &Path, scheme: Option<&str>, failing: &[&str]) -> Preamble {
+    fn run_preamble(root: &Path, failing: &[&str]) -> Preamble {
         use crate::testutil::write_script;
         let (env_bin, provision) = stand_in_provision(root);
         let log = root.join("log");
@@ -849,13 +814,9 @@ mod tests {
             Path::new("/bin/bash"),
             &env_bin,
             &provision,
-            scheme,
             vec![root.join("app").into_os_string()],
         );
         std::fs::create_dir_all(&home).unwrap();
-        if failing.contains(&"seed") {
-            std::fs::write(home.join(".config"), b"").unwrap();
-        }
         let ran = crate::testutil::run_within(
             std::process::Command::new(&argv[0])
                 .args(&argv[1..])
@@ -888,7 +849,7 @@ mod tests {
             let tmp = crate::testutil::TmpDir::new();
             let root = tmp.path().join(format!("x{shape}y"));
             std::fs::create_dir(&root).unwrap();
-            let Preamble { ran, log } = run_preamble(&root, Some("prefer-dark"), &[]);
+            let Preamble { ran, log } = run_preamble(&root, &[]);
             let (env_bin, provision) = stand_in_provision(&root);
             let dir = root.join("run");
             let expected = [
@@ -932,12 +893,6 @@ mod tests {
                 ran.stderr
             );
             assert!(
-                std::fs::read_to_string(root.join("home").join(KEYFILE_REL))
-                    .is_ok_and(|k| k.contains("color-scheme='prefer-dark'")),
-                "{shape:?}: the theme is not seeded:\n{}",
-                ran.stderr
-            );
-            assert!(
                 !root.join("pwned").exists() && !tmp.path().join("pwned").exists(),
                 "{shape:?}: a path ran a command"
             );
@@ -945,9 +900,8 @@ mod tests {
     }
 
     /// A step of the portal that fails says so on standard error, and the app still runs: without
-    /// the bus there is no file chooser, without the Secret Service an app may not finish starting,
-    /// and without the seed it opens in its default theme, and none of it should be found out by
-    /// its effect alone. A run where nothing fails says nothing, the indexer included: it fails on
+    /// the bus there is no file chooser, and without the Secret Service an app may not finish
+    /// starting, and neither should be found out by its effect alone. A run where nothing fails says nothing, the indexer included: it fails on
     /// every launch whose app has registered no handler, which is the usual one.
     #[test]
     fn a_portal_step_that_fails_says_so_and_the_app_still_runs() {
@@ -961,10 +915,9 @@ mod tests {
                 "dbus-send",
                 "the in-cage Secret Service did not answer on the private bus within five seconds",
             ),
-            ("seed", "the host theme could not be seeded"),
         ] {
             let tmp = crate::testutil::TmpDir::new();
-            let Preamble { ran, log } = run_preamble(tmp.path(), Some("prefer-dark"), &[failing]);
+            let Preamble { ran, log } = run_preamble(tmp.path(), &[failing]);
             assert!(
                 ran.stderr
                     .lines()
@@ -981,56 +934,28 @@ mod tests {
         // A daemon that started but whose name never got an owner is not said to have failed to
         // start: on a loaded host it may still claim the name after the wait.
         let tmp = crate::testutil::TmpDir::new();
-        let Preamble { ran, .. } = run_preamble(tmp.path(), Some("prefer-dark"), &["dbus-send"]);
+        let Preamble { ran, .. } = run_preamble(tmp.path(), &["dbus-send"]);
         assert!(
             !ran.stderr.contains("Secret Service did not start"),
             "{}",
             ran.stderr
         );
         let tmp = crate::testutil::TmpDir::new();
-        let Preamble { ran, .. } = run_preamble(tmp.path(), Some("prefer-dark"), &[]);
+        let Preamble { ran, .. } = run_preamble(tmp.path(), &[]);
         assert!(!ran.stderr.contains("sbx: "), "{}", ran.stderr);
     }
 
+    /// The keyfile is the theme relay's: one it wrote while the launch was prepared is what the app
+    /// opens on, so the preamble leaves it as it found it.
     #[test]
-    fn wrap_command_without_a_theme_writes_no_keyfile() {
-        let argv = wrap_command(
-            Path::new("/bin/bash"),
-            Path::new("/nix/store/hash-coreutils/bin/env"),
-            &demo_provision(),
-            None,
-            vec![OsString::from("x")],
-        );
-        let script = argv[2].to_string_lossy();
-        assert!(!script.contains("color-scheme"));
-        assert!(!script.contains("gtk-theme"));
-        assert!(!script.contains("keyfile"));
-    }
-
-    /// A color scheme is one of three names, and only those are seeded. Anything else would be
-    /// written into the keyfile between quotes and into a heredoc the preamble runs, where a quote
-    /// adds a GSettings key and a line holding the heredoc's delimiter ends it early, running what
-    /// follows as shell.
-    #[test]
-    fn a_color_scheme_outside_the_three_names_seeds_nothing() {
-        for scheme in [
-            "prefer-dark'\ngtk-theme='Evil",
-            "prefer-dark\nSBXPORTALKF\necho escaped",
-            "",
-        ] {
-            let argv = wrap_command(
-                Path::new("/bin/bash"),
-                Path::new("/nix/store/hash-coreutils/bin/env"),
-                &demo_provision(),
-                Some(scheme),
-                vec![OsString::from("x")],
-            );
-            let script = argv[2].to_string_lossy();
-            assert!(
-                !script.contains("SBXPORTALKF"),
-                "{scheme:?} is seeded: {script}"
-            );
-        }
+    fn the_preamble_leaves_the_theme_the_relay_wrote() {
+        let tmp = crate::testutil::TmpDir::new();
+        let keyfile = tmp.path().join("home").join(KEYFILE_REL);
+        std::fs::create_dir_all(keyfile.parent().unwrap()).unwrap();
+        let newer = keyfile_body("prefer-light").expect("a scheme name");
+        std::fs::write(&keyfile, &newer).unwrap();
+        run_preamble(tmp.path(), &[]);
+        assert_eq!(std::fs::read_to_string(&keyfile).unwrap(), newer);
     }
 
     #[test]
