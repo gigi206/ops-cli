@@ -22,7 +22,8 @@ See also: [Provisioning](../concepts/provisioning) · [`sbx upgrade`](../houseke
 
 Unset, the base userland and the `nix:` tools track `nixos-unstable`: current, rolling, and occasionally breaking. A project sometimes needs something else: an older branch that matches the glibc a production host still runs, a stable channel that moves less often, or an exact revision so two machines build the same base byte for byte. That is what `nixpkgs` is for: one channel (or revision) that pins the base and the `nix:` tools together, keeping their glibc aligned.
 
-If what you need is one tool on its own revision while the base stays put, that is a per-tool pin in [`[tools]`](tools), which runs through the `nix-ld` shim instead of the channel-wide base.
+If what you need is one tool on its own revision while the base stays put, that is a per-tool pin in
+[`[tools]`](tools), which brings its own glibc along.
 
 ## What it accepts
 
@@ -40,8 +41,8 @@ and ignored, keeping the default, and `sbx config set` refuses to write one.
 
 ## One channel pins the whole sandbox
 
-A per-project `nixpkgs` pin pins **both** the base userland (glibc, gcc, bash,
-coreutils, the curated base tools) **and** the `nix:` tools, from **one** effective
+A per-project `nixpkgs` pin pins **both** the base userland (glibc, the C++ runtime, bash,
+coreutils, the curated base tools; no compiler) **and** the `nix:` tools, from **one** effective
 channel:
 
 ```
@@ -56,8 +57,8 @@ the base glibc there: foreign binaries reach it through the nix-ld shim's
 `NIX_LD_LIBRARY_PATH`. Keeping base and tools on one channel keeps their glibc aligned.
 
 (An exception: `nix:` tools declared in a [`[tools]`](tools) mise file each resolve
-to their own revision and run via the [nix-ld shim](../concepts/provisioning), which
-handles the skew. The coarse `nixpkgs` field stays channel-wide by design: it is the
+to their own revision. Each names its own loader and glibc by store path, so it runs
+beside the base. The coarse `nixpkgs` field stays channel-wide by design: it is the
 OS-substrate layer.)
 
 ## Source-aware locks
@@ -165,8 +166,8 @@ pin refreshes to itself (a no-op). An app is the same shape one level down:
 ## Viewing the effective channel
 
 ```sh
-sbx config show    # the effective source: project pin / global / default
-sbx doctor         # the store's channel revision (accurate to disk)
+sbx config show    # the effective source and its locked revision: project pin / global / default
+sbx doctor         # the global channel lock alone, whatever this project pins
 ```
 
 ## One-shot override
@@ -210,7 +211,7 @@ Globally, for every project on the machine:
 ```sh
 sbx config set --global nixpkgs nixos-23.11
 sbx config show                       # which layer the effective value came from
-sbx doctor                            # the revision actually realised on disk
+sbx doctor                            # the global lock: the new source once a launch resolves it
 ```
 
 For one launch, without touching either file:
