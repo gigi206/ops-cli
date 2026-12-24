@@ -211,6 +211,42 @@ fn an_absolute_https_redirect_is_followed_and_a_rooted_one_is_resolved() {
     );
 }
 
+/// A `Location` is read as RFC 3986 reads a reference: a path is one whatever its query holds, a
+/// host named without a scheme is another host, and a scheme has no case.
+#[test]
+fn a_location_is_read_as_the_reference_it_is() {
+    for (location, target) in [
+        (
+            "/v2/x/blobs/sha256:1?next=https://cdn.example.com/b",
+            "https://registry.example.com:5000/v2/x/blobs/sha256:1?next=https://cdn.example.com/b",
+        ),
+        ("//cdn.example.com/blob", "https://cdn.example.com/blob"),
+        (
+            "HTTPS://cdn.example.com/blob",
+            "https://cdn.example.com/blob",
+        ),
+    ] {
+        let read = redirect_target(
+            307,
+            &headers(&[("Location", location)]),
+            "https://registry.example.com:5000/v2/x/blobs/sha256:0",
+        )
+        .unwrap_or_else(|e| panic!("{location}: {e}"));
+        assert_eq!(read.as_deref(), Some(target), "{location}");
+    }
+}
+
+/// The credential stays with the registry; what sbx reads goes with the request wherever it is sent.
+#[test]
+fn a_redirect_keeps_what_sbx_accepts_and_drops_the_credential() {
+    let sent = [
+        ("Accept", "application/vnd.oci.image.index.v1+json"),
+        ("Authorization", "Bearer secret"),
+        ("X-Registry-Auth", "secret"),
+    ];
+    assert_eq!(past_a_redirect(&sent), sent[..1]);
+}
+
 #[test]
 fn a_redirect_that_names_nowhere_is_an_error_not_a_body() {
     let err = redirect_target(302, &headers(&[]), "https://registry.example.com/v2/")
@@ -226,6 +262,14 @@ fn a_redirect_that_names_nowhere_is_an_error_not_a_body() {
         )
         .is_err()
     );
+    // Said to be relative, although its query names a scheme.
+    let err = redirect_target(
+        302,
+        &headers(&[("Location", "../elsewhere?next=http://a.example")]),
+        "https://registry.example.com/v2/x/",
+    )
+    .expect_err("a relative target is refused");
+    assert!(err.to_string().contains("relative redirect"), "{err}");
 }
 
 #[test]

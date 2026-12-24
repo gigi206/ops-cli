@@ -20,7 +20,8 @@
 //!
 //! **A redirect drops the credential.** Registries answer a blob request with a redirect to object
 //! storage, which is a different origin; sending the bearer token there would hand a third party a
-//! credential scoped to the repository. Only the first request carries the caller's headers.
+//! credential scoped to the repository. Past the first request only `Accept` is sent
+//! ([`past_a_redirect`]).
 //!
 //! **It runs in the supervisor, not in a caged helper.** The reasons, and what would change them,
 //! are written in [`crate::sandbox::selfcage`].
@@ -407,7 +408,7 @@ fn send<S: Read + Write>(
 
 /// Fetch `url`, following redirects, and buffer the body up to [`MAX_DOCUMENT`].
 ///
-/// `headers` are sent on the first request only; see the module note on why a redirect drops them.
+/// `headers` are sent on the first request, and [`past_a_redirect`] says which follow a redirect.
 /// `by` is when the request has to have ended, every redirect included ([`Bounded`]).
 pub(super) fn get(url: &str, headers: &[(&str, &str)], by: Instant) -> io::Result<Response> {
     request(url, headers, "GET", by)
@@ -425,10 +426,25 @@ pub(super) fn head(url: &str, headers: &[(&str, &str)], by: Instant) -> io::Resu
     request(url, headers, "HEAD", by)
 }
 
+/// The headers a request still carries once a redirect has sent it to a host the registry chose.
+///
+/// `Accept` names the document formats sbx reads. Asked without it, a host that serves manifests may
+/// answer in another format, or with one platform's manifest where the index was asked for. Named as
+/// the header that crosses rather than by the credential that does not, so a header added to a
+/// request later stays with the registry until it is listed here.
+fn past_a_redirect<'a>(headers: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    headers
+        .iter()
+        .copied()
+        .filter(|(name, _)| wire::header_name_eq(name, "accept"))
+        .collect()
+}
+
 /// The shared body of [`get`] and [`head`], parameterised by the method, so the redirect walk and
 /// the header handling are written once and the two cannot answer differently about a URL.
 fn request(url: &str, headers: &[(&str, &str)], method: &str, by: Instant) -> io::Result<Response> {
     let mut current = url.to_string();
+    let onward = past_a_redirect(headers);
     let mut carry = headers;
     let mut redirected = false;
     for _ in 0..=MAX_REDIRECTS {
@@ -441,7 +457,7 @@ fn request(url: &str, headers: &[(&str, &str)], method: &str, by: Instant) -> io
             // Past the first hop the request is to somewhere the registry chose, so the caller's
             // credential does not travel with it, and the answer is marked as having come from
             // there rather than from the registry.
-            carry = &[];
+            carry = &onward;
             redirected = true;
             continue;
         }
@@ -479,6 +495,7 @@ pub(super) fn get_to_writer<W: Write>(
     by: Instant,
 ) -> io::Result<u64> {
     let mut current = url.to_string();
+    let onward = past_a_redirect(headers);
     let mut carry = headers;
     for _ in 0..=MAX_REDIRECTS {
         let parsed = parse_url(&current)?;
@@ -487,7 +504,7 @@ pub(super) fn get_to_writer<W: Write>(
         let (status, headers, head, mut reader) = send(stream, &parsed, carry, "GET")?;
         if let Some(location) = redirect_target(status, &headers, &current)? {
             current = location;
-            carry = &[];
+            carry = &onward;
             continue;
         }
         if status != 200 {
@@ -502,9 +519,11 @@ pub(super) fn get_to_writer<W: Write>(
 
 /// Where a redirect points, absolute and checked, or `None` when the status is not one.
 ///
-/// A relative `Location` is resolved against the current URL's origin, which is what a registry
-/// sends for an in-registry hand-off. The result goes back through [`parse_url`] at the next
-/// iteration, so a redirect into `http://` is refused there rather than followed.
+/// A `Location` that is a path is resolved against the current URL's origin, which is what a
+/// registry sends for an in-registry hand-off, whatever its query holds. One that names a host and
+/// no scheme (`//host/path`) keeps the scheme, which is https on every hop. The result goes back
+/// through [`parse_url`] at the next iteration, so a redirect into `http://` is refused there rather
+/// than followed.
 fn redirect_target(
     status: u16,
     headers: &[(String, String)],
@@ -523,26 +542,31 @@ fn redirect_target(
                 crate::diag::visible(current)
             ))
         })?;
-    if location.starts_with("https://") {
-        return Ok(Some(location.to_string()));
+    if let Some(named) = location.strip_prefix("//") {
+        return Ok(Some(format!("https://{named}")));
     }
-    if location.contains("://") {
-        return Err(io::Error::other(format!(
+    if location.starts_with('/') {
+        let origin = parse_url(current)?;
+        return Ok(Some(format!("https://{}{location}", origin.authority)));
+    }
+    let is_scheme = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    };
+    match location.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => {
+            Ok(Some(format!("https://{rest}")))
+        }
+        Some((scheme, _)) if is_scheme(scheme) => Err(io::Error::other(format!(
             "refusing a redirect from {} to {}: only https is followed",
             crate::diag::visible(current),
             crate::diag::visible(location)
-        )));
-    }
-    let origin = parse_url(current)?;
-    let base = format!("https://{}", origin.authority);
-    if location.starts_with('/') {
-        Ok(Some(format!("{base}{location}")))
-    } else {
-        Err(io::Error::other(format!(
+        ))),
+        _ => Err(io::Error::other(format!(
             "refusing a relative redirect from {} to {}",
             crate::diag::visible(current),
             crate::diag::visible(location)
-        )))
+        ))),
     }
 }
 
