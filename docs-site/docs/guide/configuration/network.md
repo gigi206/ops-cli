@@ -259,6 +259,11 @@ same proxy, so the request meets the **same** policy as any other: host, path, m
 anti-fronting check, credential injection, the SSRF guard. Nothing is loosened; a name the allowlist
 does not permit is refused exactly as it would be through the proxy.
 
+One shape does not get through: a client that ignores the proxy variables **and** speaks cleartext
+`http://`. The tap opens a tunnel, where the proxy expects TLS, so the request is refused as
+`bad-request:head` and an `http://` rule is never read for it. Point the client at `https://` or at
+the proxy variables, or allow `tcp://host:80`, which is not inspected.
+
 The tap reads what the cage sends, so it runs in a cage of its own: nothing of the host but the
 read-only system userland, sbx's own binary, the proxy's socket and the socket it reports on; no
 capability; and a system-call filter that allows only the calls its work makes. The socket it
@@ -275,7 +280,7 @@ every address answers there as it does on `127.0.0.1`.
 [Architecture](../networking/architecture#why-empty-netns-fail-closed-by-construction) shows the two
 shapes side by side.
 
-Every name the cage asks for is recorded. A resolution appears in
+Every name the cage asks an IPv4 address for is recorded. A resolution appears in
 [`sbx net logs`](../cli/net) on its own line, once per name:
 
 ```
@@ -287,7 +292,8 @@ That is the one thing no other record can show: a name the cage resolved and the
 connected to** leaves the first line without the second. Nothing else in the system sees that
 question being asked, and a `resolved` line is deliberately not an `allow`: the tap answers every
 name without consulting the allowlist, because the decision belongs to the connection that may
-follow. `--net-learn` therefore never turns one into a rule.
+follow. `--net-learn` therefore never turns one into a rule. A question of another type (`AAAA`,
+`TXT`, `HTTPS`) is answered empty, never leaves the cage, and leaves no line.
 
 Two consequences worth knowing:
 
@@ -301,8 +307,9 @@ Two consequences worth knowing:
 ```
 
   The reason is deliberately not the proxy's `ip-literal`, which has a different remedy: that one is
-  lifted by a rule naming the address, and this one cannot be. Allow such a destination the ordinary
-  way (by name) or, for a protocol that cannot be inspected, with a `tcp://` rule.
+  lifted by a `tcp://` rule naming the address, and this one cannot be. Make the client use the
+  name, then allow that name the ordinary way or, for a protocol that cannot be inspected, with a
+  `tcp://name:port` rule.
 - The rules need a kernel that will take them (NAT support, and module loading not locked down),
   the `nft` command on the host, and a cage network namespace sbx may join. Joining creates nothing,
   so a host that restricts unprivileged user namespaces (Ubuntu's AppArmor restriction) is not one
@@ -384,8 +391,10 @@ resolution of the name. The address guard still runs on every request, so a name
 resolving to a disallowed address is refused before any connection is taken, and the
 certificate was validated for the name, so a reused connection still reaches a server
 authenticated for exactly it. What persists is the choice among the addresses a name
-legitimately has, for at most the ten seconds above. [`dns_cache_ttl`](#dns-resolution-dns_cache_ttl)
-already does the same for sixty by default.
+legitimately has, for as long as requests keep coming within
+[`idle_timeout`](#how-long-a-connection-is-kept-idle_timeout) of each other: the wait restarts at
+each use, and nothing bounds the total. [`dns_cache_ttl`](#dns-resolution-dns_cache_ttl) already
+does the same for sixty by default.
 
 ### The residual
 
@@ -429,9 +438,10 @@ which a server closes a kept connection before the proxy uses it. That request i
 often.
 
 The bound is also what the cage is told: a kept tunnel's response carries sbx's own
-`Keep-Alive`, so a client waits exactly as long as sbx will. Inert under `pool = false`,
-which keeps nothing on either leg. A zero or malformed value is warned and ignored, because
-`pool = false` is how reuse is turned off.
+`Keep-Alive`, so a client waits exactly as long as sbx will. Under `pool = false` it has nothing to
+bound on an HTTP/1.1 host. The tunnel of an [`http2`](#http2-and-grpc) host carries many requests
+whatever `pool` says, and still closes after this delay. A zero or malformed value is warned and
+ignored, because `pool = false` is how reuse is turned off.
 
 ### How many connections at once (`max_connections`)
 
@@ -505,9 +515,13 @@ multiple of this number, and a share of what the host machine has. On a roomy ho
 multiple decides, so raising one raises both. On a small one the share decides instead, and
 raising this number then buys a larger single upload rather than a larger sum, because the
 bytes it bounds are the ones an in-cage caller can make the host hold outside the cage's own
-limit. One body always fits, whatever this is set to. A request that meets the shared ceiling rather than its own is answered `503`
-(`body-buffer-cap`): nothing is wrong with it, and the same request is taken once one in
-flight completes. Zero is warned and ignored.
+limit. One body always fits, whatever this is set to.
+
+A chunked request declares no length, so it reserves the whole `body_max_mb` while it is held,
+however small it is. At most sixteen are held at once, and fewer when the host's share decides: on a
+host with 16 GiB of memory, `body_max_mb = 256` leaves room for four. A request that meets the
+shared ceiling rather than its own is answered `503` (`body-buffer-cap`): nothing is wrong with it,
+and the same request is taken once one in flight completes. Zero is warned and ignored.
 
 ## The cage trust anchor (`ca_roots`)
 
@@ -565,11 +579,13 @@ Notes:
   `{POST}` (or `{*}`). (`sbx run` is all-verbs, so the baseline is less strict, but be
   explicit.)
 - **`http2` selects the transport, not the verdict.** A host must still be permitted by an `allow`
-  rule; `http2` only decides HTTP/2-vs-HTTP/1.1. It is `host` or `host:port` (a bare host matches any
-  port). An entry whose host no request can carry is dropped with a warning, and that host keeps
-  HTTP/1.1: a host is an IPv4 address, or a name of ASCII letters, digits, `-`, `_` and `.` whose
-  last label is not a number. HTTP/2 is negotiated per `host:port` at the TLS handshake, so it is
-  always whole-endpoint: there is no per-path HTTP/2.
+  rule; `http2` only decides HTTP/2-vs-HTTP/1.1. It is `host` or `*.domain`, either with a `:port`
+  (without one, any port matches; `*.domain` covers the domain and its subdomains, which are then
+  all HTTP/2-only). An entry whose host no request can carry is dropped with a warning, and that
+  host keeps HTTP/1.1: a host is a name of ASCII letters, digits, `-`, `_` and `.` whose last label
+  is not a number. An IPv4 address is accepted too but has no effect, since an inspected request to
+  an address is refused before its transport is chosen. HTTP/2 is negotiated per `host:port` at the
+  TLS handshake, so it is always whole-endpoint: there is no per-path HTTP/2.
 - **Designated hosts are HTTP/2-only.** The proxy offers only `h2` to an `http2` host, so an
   HTTP/1.1-only client reaching it fails the handshake (deliberate: designate only gRPC endpoints).
   The same holds on the far side: a host designated here that turns out not to speak HTTP/2 is
@@ -612,7 +628,7 @@ A refused request is *not* a rule, so it does **not** appear in
 
 ## What the posture does not cover
 
-`[network]` governs the cage. Two things sbx does **for** a launch run outside it, on the
+`[network]` governs the cage. Several things sbx does **for** a launch run outside it, on the
 host's own network, and no rule here applies to them:
 
 - **Package resolution.** A `<backend>:resolve` command (see
@@ -625,6 +641,12 @@ host's own network, and no rule here applies to them:
 - **Fetching what a package names.** The download of a `.deb`, `.AppImage`, tarball
   or nixpkgs closure is host-side too, and is bounded by the URL validation and the
   content hash recorded in the lock file rather than by an allowlist rule.
+- **Pulling the base image of a [`distro`](distro).** sbx reads it from its registry itself. The
+  commands of a `[distro] run` do follow the project's posture.
+- **Installing the `mise:` tools of a task**, which happens before the task's cage starts (see
+  [Task execution](../tasks/execution)).
+- **A secret resolver plugin that declares `network = true`** (see [Plugins](../plugins/)), which
+  has to reach its vault.
 
 The boundary `[network]` draws is around what runs **inside** the cage. What sbx
 itself fetches on your behalf is bounded by trust: whether you trusted the layer that
@@ -716,8 +738,9 @@ it, and against every app profile; a rule added to a profile, against the projec
 `shared`, no command is named, since no rule is read there: the posture is to be changed first.
 
 Re-declare the ones you want in the table that replaced them. Three things stand outside this:
-the mode, inherited when omitted (above); `stats`, which is read outside the table and applies
-to every launch; and one table that amends instead, below.
+the mode, inherited when omitted (above); `stats`, which is read from the top-level `[network]`
+alone and applies to every launch, and is ignored with a warning in an app's own table; and one
+table that amends instead, below.
 
 ### The one table that amends: a mode-less app overlay
 
@@ -807,7 +830,7 @@ What each app ends up with:
 | The app's posture | With `[apps.network]` |
 |---|---|
 | `mode = "deny"`, `"ask"` or `"allow"` | the same mode, its own rules, and the shared ones |
-| none of its own | the posture it inherits, with the shared rules added |
+| none of its own | the posture it inherits, with the shared rules added when that posture filters; an inherited `none` or `shared` is left as it is, without a warning |
 | `network = "none"` or `"shared"` | unchanged: it carries no rules, so none is added |
 
 The rules are added after the project's `[app.<name>.network]`, so an overlay that names a
