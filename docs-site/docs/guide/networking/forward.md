@@ -35,7 +35,9 @@ allow = ["chatgpt.com"]
 ```
 
 - **`forward = [port, …]`**: a list of entries, each a TCP port number in `1-65535`
-  (`0` and out-of-range values are warned about and skipped, per entry). Each is bound on the
+  (`0` and out-of-range values are warned about and skipped, per entry). Keep them at 1024 or
+  above: the cage holds no privilege, so nothing inside it can listen on `80`, and a host port
+  below 1024 usually needs a privilege sbx does not have. Each is bound on the
   host's `127.0.0.1`, and on `[::1]` when the host has IPv6 loopback, so a `localhost` callback
   the browser sends over IPv6 is caught too. A port another process already holds on either
   address fails the launch rather than leave that process answering half of `localhost`. Each is
@@ -55,8 +57,8 @@ allow = ["chatgpt.com"]
   app profile; dropped with a warning from an untrusted project. An untrusted project may
   not open a host port.
 - **Per-app overlay folds in by cage port.** A profile (or a global app) declaring
-  `forward = [1455]` keeps that forward even under an untrusted project: the untrusted project
-  can only *add* its own, never close one the trusted set opened. A layer that names a cage port
+  `forward = [1455]` keeps that forward even under an untrusted project, whose own `forward` is
+  dropped. A trusted project can add a cage port, never close one. A layer that names a cage port
   already forwarded moves its host port rather than opening a second hole (see
   [Moving the host port](#moving-the-host-port)).
 
@@ -96,15 +98,18 @@ forward = ["9200:9119"]
   `socat` bridges the Unix socket to the cage loopback. The browser connects to the host
   port; sbx pumps each connection through the socket into the cage.
 - **Under `network = "shared"`** the cage shares the host netns, so a cage service on
-  `127.0.0.1:<port>` is already on host loopback: the forwarder is a redundant no-op and
-  sbx skips it with a note.
+  `127.0.0.1:<port>` is already on host loopback: sbx skips the forwarder with a note. A remap
+  is therefore not applied: with `"9200:9119"` the service answers on its own port, `9119`, and
+  nothing listens on `9200`.
 - **Collision = fail-closed.** A host port already in use (another login, a host service)
   aborts the launch with a message naming the port and the remap that would move it. sbx does
   not pick an ephemeral substitute: it cannot know what you published, and for an OAuth callback
   a different port would silently break the redirect. Moving off a taken host port is a thing to
-  say, not to guess, which is what `"<host>:<cage>"` is for. Two simultaneous
-  `sbx app run codex` logins collide on 1455; the second fails (login is a one-shot,
-  acceptable, and remapping it is not the fix, since the redirect is fixed at 1455).
+  say, not to guess, which is what `"<host>:<cage>"` is for. The port is held for the whole
+  session, not only for the login: a second `sbx app run codex` fails while a first one runs.
+  Once you are logged in, start it with another host port,
+  `sbx app run codex --forward 1456:1455`. For the login itself that is not the fix, since the
+  provider's redirect is fixed at 1455.
 - **At most 512 connections at once per listener.** A connection past that is closed on
   accept rather than bridged. A forward bound on both `127.0.0.1` and `[::1]` has a
   listener on each, so each admits 512.
@@ -143,8 +148,9 @@ answering nothing.
 
 ## The first consumer: codex's ChatGPT login
 
-`examples/app/codex.toml` declares `forward = [1455]` and opens the OAuth runtime hosts in its
-allowlist, so `sbx app run codex` → `codex login` completes end-to-end: codex opens the auth URL
+`examples/app/codex.toml` declares `forward = [1455]`, and the `codex` bundle it uses
+(`examples/bundle/codex.toml`, imported alongside) opens the OAuth and runtime hosts, so
+`sbx app run codex` → `codex login` completes end-to-end: codex opens the auth URL
 in your browser, you authenticate, the provider redirects to `localhost:1455`, the forwarder
 bridges it into the cage, codex receives the code, exchanges it (egress, allowlisted), and the
 token persists in the app's isolated `$HOME`. Login is a one-time step; later launches reuse
