@@ -699,7 +699,9 @@ pub(crate) struct RawLimits {
 /// for tasks — or a string (`"80%"`, `"16G"`, `"infinity"`). An untagged enum so both TOML forms
 /// parse: a natural `tasks_max = 8192` and a `memory_max = "80%"` both load, rather than a type
 /// mismatch failing the whole config. A bare number is taken verbatim (bytes for memory, a count
-/// for tasks); a percentage or a suffixed size must be quoted.
+/// for tasks); a percentage or a suffixed size must be quoted. A number with a decimal point is
+/// read too, as the text it is written as, so that `memory_max = 0.8` is one field refused by name
+/// rather than the file.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub(crate) enum RawLimit {
@@ -711,7 +713,21 @@ pub(crate) enum RawLimit {
     /// default.
     Number(i64),
     /// A string form: a percentage (`"80%"`), a suffixed byte size (`"16G"`), or `"infinity"`.
-    Text(String),
+    Text(#[serde(deserialize_with = "text_or_decimal")] String),
+}
+
+/// A string, or a number with a decimal point as the text it is written as.
+fn text_or_decimal<'de, D: serde::Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Written {
+        Text(String),
+        Decimal(f64),
+    }
+    Ok(match Written::deserialize(from)? {
+        Written::Text(text) => text,
+        Written::Decimal(number) => number.to_string(),
+    })
 }
 
 impl RawLimit {

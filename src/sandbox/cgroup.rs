@@ -98,21 +98,36 @@ fn effective(override_value: &Option<String>, default: &str) -> (String, bool) {
 }
 
 /// Whether `s` is a memory-limit value `systemd-run -p Memory{High,Max}=` accepts: `infinity`,
-/// a percentage `N%` of physical RAM (0 < N ≤ 100), or a byte quantity — a decimal number with
-/// an optional single uppercase `K`/`M`/`G`/`T`/`P`/`E` suffix (base-1024; no `B`, no `i`, no
-/// lowercase). The grammar is verified against a real `systemd-run` in the tests, so the
-/// validator can never accept a value that would later brick a launch. Stricter than systemd on
-/// whitespace (any is rejected), keeping a config value tight and the `-p` token injection-free.
+/// a percentage `N%` of physical RAM (0 < N ≤ 100, two decimals at most), or a byte quantity
+/// ([`memory_bytes`]). The tests ask a real `systemd-run` about each form, so the validator does
+/// not accept a value that would later brick a launch. It is stricter than systemd where systemd
+/// would read something other than what is written (a percentage with a leading zero is octal to
+/// it), and on whitespace (any is rejected), keeping a config value tight and the `-p` token
+/// injection-free.
 pub(crate) fn is_valid_memory_value(s: &str) -> bool {
-    if s == "infinity" {
-        return true;
-    }
-    if let Some(percent) = s.strip_suffix('%') {
-        return is_unit_percent(percent);
-    }
-    // A byte quantity: a decimal number with at most one base-1024 suffix. `strip_suffix` only
-    // strips when the last char is a suffix letter, so a bare integer (last char a digit) is left
-    // whole and validated as a plain decimal.
+    s == "infinity"
+        || match s.strip_suffix('%') {
+            Some(percent) => is_unit_percent(percent),
+            None => memory_bytes(s).is_some(),
+        }
+}
+
+/// The bytes the quantity `s` stands for: a decimal number with an optional single uppercase
+/// `K`/`M`/`G`/`T`/`P`/`E` suffix (base-1024; no `B`, no `i`, no lowercase). `None` when systemd
+/// refuses it.
+///
+/// The shape is not the whole grammar. `99E` is well formed and does not fit the `u64` of bytes
+/// systemd counts in; written into the unit, it is refused when the scope is created, so every
+/// launch of that project fails, at a point where the config value that caused it is no longer in
+/// view. Checked here instead, where the value is still named and the refusal can point at it.
+///
+/// The arithmetic is systemd's: the digits on each side of the point are an integer of their own,
+/// a fraction counts for a whole unit against the ceiling (`15.5E` is refused, under 2^64 as it
+/// is), and what is left must be a byte at least and less than `u64::MAX`, which it keeps for
+/// `infinity`.
+fn memory_bytes(s: &str) -> Option<u64> {
+    // `strip_suffix` only strips when the last char is a suffix letter, so a bare integer (last
+    // char a digit) is left whole and read as a plain decimal.
     let (number, shift) = match s.as_bytes().last() {
         Some(b'K') => (&s[..s.len() - 1], 10),
         Some(b'M') => (&s[..s.len() - 1], 20),
@@ -123,22 +138,19 @@ pub(crate) fn is_valid_memory_value(s: &str) -> bool {
         _ => (s, 0),
     };
     if !is_decimal(number) {
-        return false;
+        return None;
     }
-    // The shape is not the whole grammar. `99E` is well formed and means 99 exbibytes, which does
-    // not fit the `u64` of bytes systemd counts in: it is accepted here, written into the unit, and
-    // refused when the scope is created — so *every* launch of that project fails, at a point where
-    // the config value that caused it is no longer in view. Checked here instead, where the value
-    // is still named and the refusal can point at it. `f64` is enough for a bound this far from
-    // any precision it would lose.
-    // Compared against 2^64 and strictly, not against `u64::MAX as f64`: that conversion rounds
-    // *up* to 2^64, so the largest value a `u64` cannot hold would have compared equal and passed.
-    // 2^64 is exactly representable in `f64`, and every quantity here is far from the precision a
-    // `f64` would lose.
-    const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
-    number
-        .parse::<f64>()
-        .is_ok_and(|n| n * ((1u64 << shift) as f64) < TWO_POW_64)
+    let unit = 1u64 << shift;
+    let (whole, decimals) = number.split_once('.').unwrap_or((number, "0"));
+    let whole: u64 = whole.parse().ok()?;
+    let fraction = decimals
+        .bytes()
+        .fold(decimals.parse::<u64>().ok()? as f64, |left, _| left / 10.0);
+    if whole.checked_add(u64::from(fraction > 0.0))? > u64::MAX / unit {
+        return None;
+    }
+    let bytes = whole * unit + (fraction * unit as f64) as u64;
+    (1..u64::MAX).contains(&bytes).then_some(bytes)
 }
 
 /// Whether `s` is a `TasksMax=` value systemd accepts: `infinity` or a positive integer (systemd
@@ -147,8 +159,9 @@ pub(crate) fn is_valid_memory_value(s: &str) -> bool {
 /// while accepting `MemoryMax=100%`), an asymmetric and surprising boundary for an esoteric
 /// feature — a task cap is naturally a count or `infinity`. Verified live against `systemd-run`.
 pub(crate) fn is_valid_tasks_value(s: &str) -> bool {
-    // `u64::parse` rejects a sign, whitespace, or any non-digit, so a positive integer is the
-    // only accepted numeric form. `0` is excluded — systemd refuses `TasksMax=0`.
+    // `u64::parse` rejects a minus sign, whitespace, or any other non-digit but a leading `+`,
+    // which systemd takes too, so a positive integer is the only accepted numeric form. `0` is
+    // excluded — systemd refuses `TasksMax=0`.
     s == "infinity" || matches!(s.parse::<u64>(), Ok(n) if n >= 1)
 }
 
@@ -164,9 +177,15 @@ fn is_decimal(s: &str) -> bool {
 }
 
 /// Whether `s` (the part before a `%`) is a percentage in (0, 100]: a decimal systemd accepts as
-/// a fraction of a resource. `0%` and anything over `100%` are rejected, matching systemd.
+/// a fraction of a resource. `0%` and anything over `100%` are rejected, matching systemd, and so
+/// are a third decimal, which it does not count, and a zero before another digit, which has it
+/// read the number as octal (`010%` is 8% to it, and `08%` an error).
 fn is_unit_percent(s: &str) -> bool {
-    is_decimal(s) && matches!(s.parse::<f64>(), Ok(x) if x > 0.0 && x <= 100.0)
+    let (whole, decimals) = s.split_once('.').unwrap_or((s, ""));
+    is_decimal(s)
+        && decimals.len() <= 2
+        && (whole == "0" || !whole.starts_with('0'))
+        && matches!(s.parse::<f64>(), Ok(x) if x > 0.0 && x <= 100.0)
 }
 
 /// The smallest byte count a memory limit may sensibly carry. The kernel rejects a `MemoryMax`
@@ -176,13 +195,14 @@ fn is_unit_percent(s: &str) -> bool {
 /// (if unusual) tiny value.
 const MIN_MEMORY_BYTES: u64 = 1024 * 1024;
 
-/// Whether `token` is a **bare byte count** (a plain integer — no `%`, no unit suffix) below the
-/// usable floor [`MIN_MEMORY_BYTES`]. A percentage, a unit-suffixed size, or `infinity` parses as
-/// a non-integer and is never flagged — only an unadorned small integer is, so the config layer
+/// Whether `token` is a **bare byte count** (a plain number — no `%`, no unit suffix) below the
+/// usable floor [`MIN_MEMORY_BYTES`]. A percentage, a unit-suffixed size, or `infinity` is not a
+/// plain number and is never flagged — only an unadorned small one is, so the config layer
 /// can turn the most likely memory typo into a warning-and-default rather than a bricked launch.
-/// Syntactic validity is a separate check ([`is_valid_memory_value`]); this only judges magnitude.
+/// Validity is a separate check ([`is_valid_memory_value`]), and one this comes before: `0.8` is
+/// not a value systemd takes either, and what it is missing is still its unit.
 pub(crate) fn is_bare_byte_count_below_floor(token: &str) -> bool {
-    matches!(token.parse::<u64>(), Ok(n) if n < MIN_MEMORY_BYTES)
+    is_decimal(token) && matches!(token.parse::<f64>(), Ok(n) if n < MIN_MEMORY_BYTES as f64)
 }
 
 /// The limit profile expressed as systemd unit properties, in `KEY=VALUE` form,
@@ -1026,7 +1046,8 @@ fn expansion_can_be_disabled(systemd_run: &Path) -> Option<bool> {
 /// `deadline`.
 ///
 /// Bounded, because the probe runs on the launch path and a launcher that does not answer its own
-/// `--help` would otherwise hold the launch with it. A launcher that did not answer is `None`, not
+/// `--help` would otherwise hold the launch with it. A launcher that did not answer, or whose
+/// `--help` failed, is `None`, not
 /// an old one: reading it as old would leave the flag off, and a launcher that substitutes then
 /// writes the host's environment into the cage's arguments. [`limiter`] declines to wrap instead.
 fn help_offers_expansion(systemd_run: &Path, deadline: std::time::Duration) -> Option<bool> {
@@ -1035,7 +1056,8 @@ fn help_offers_expansion(systemd_run: &Path, deadline: std::time::Duration) -> O
         deadline,
         "`systemd-run --help`",
     )
-    .ok()?;
+    .ok()
+    .filter(|out| out.status.success())?;
     Some(
         String::from_utf8_lossy(&out.stdout).contains("--expand-environment")
             || String::from_utf8_lossy(&out.stderr).contains("--expand-environment"),
@@ -1362,6 +1384,14 @@ mod tests {
             "1024K",
             "2.5G",
             "2147483648",
+            "33.33%",
+            "0.5%",
+            "1.5",
+            "0.001K",
+            "15E",
+            "14.5E",
+            "15.0E",
+            "09G",
         ] {
             assert!(is_valid_memory_value(ok), "memory should accept `{ok}`");
         }
@@ -1384,6 +1414,23 @@ mod tests {
             "infinity ",
             "-5",
             "2.",
+            // More decimals than systemd counts, and a leading zero it reads as octal.
+            "33.333%",
+            "0.001%",
+            "08%",
+            "010%",
+            // Less than a byte.
+            "0",
+            "0K",
+            "0.0G",
+            "0.5",
+            "0.0001K",
+            // Past what a `u64` of bytes holds, the fraction counted for a whole unit.
+            "15.5E",
+            "16E",
+            "16383.5P",
+            "18446744073709551615",
+            "0.50000000000000000000G",
         ] {
             assert!(!is_valid_memory_value(bad), "memory should reject `{bad}`");
         }
@@ -1402,14 +1449,14 @@ mod tests {
     fn a_bare_small_memory_integer_is_flagged_but_units_and_percentages_are_not() {
         // The `memory_max = 90` footgun: a bare integer below 1 MiB is almost certainly a
         // percentage missing its `%`, so it is flagged for the config layer to drop.
-        for flagged in ["90", "0", "1", "1048575"] {
+        for flagged in ["90", "0", "1", "1048575", "0.8", "1.5", "80.0"] {
             assert!(
                 is_bare_byte_count_below_floor(flagged),
                 "`{flagged}` should be flagged as a likely typo"
             );
         }
         // A deliberate unit, a percentage, `infinity`, or a byte count at/above the floor is never
-        // flagged — only a bare small integer is.
+        // flagged — only a bare small number is.
         for ok in [
             "1048576", "2097152", "64K", "16G", "90%", "infinity", "2.5G",
         ] {
@@ -2108,6 +2155,13 @@ mod tests {
             ),
             None
         );
+        // One whose `--help` fails has not answered either. Asked more than once, since a first
+        // spawn the kernel refused for a file just written reads the same.
+        let fails = tmp.join("fails");
+        crate::testutil::write_script(&fails, "echo '  --scope'; exit 1");
+        for _ in 0..20 {
+            assert_eq!(help_offers_expansion(&fails, long), None);
+        }
     }
 
     /// A link in the tree is not walked into: a scope reached only through one is not this tree's,
@@ -2339,12 +2393,38 @@ mod tests {
             "1024K",
             "2.5G",
             "2147483648",
+            "33.33%",
+            "0.5%",
+            "15E",
+            "14.5E",
+            "15.0E",
+            "09G",
         ];
         for v in memory {
             assert!(is_valid_memory_value(v), "validator should accept `{v}`");
             assert!(
                 launches(Some(&format!("MemoryHigh={v}"))),
                 "systemd-run rejected `MemoryHigh={v}` the validator accepted"
+            );
+        }
+        // A quantity of a few bytes is left out of the list above: the kernel throttles such a scope
+        // until starting `true` takes most of a minute.
+        //
+        // The other direction, for the forms the validator refuses on systemd's account: were one
+        // of them accepted, refusing it would be a rule of sbx's own.
+        for v in [
+            "33.333%",
+            "08%",
+            "0K",
+            "0.5",
+            "15.5E",
+            "16383.5P",
+            "0.50000000000000000000G",
+        ] {
+            assert!(!is_valid_memory_value(v), "validator should reject `{v}`");
+            assert!(
+                !launches(Some(&format!("MemoryHigh={v}"))),
+                "systemd-run accepted `MemoryHigh={v}` the validator refuses"
             );
         }
 

@@ -6017,6 +6017,31 @@ mod bad_fields_cost_a_field {
         assert_eq!(ok.limits.tasks_max.as_deref(), Some("8192"));
     }
 
+    /// A number with a decimal point is one field's mistake too, and is told what it lacks.
+    #[test]
+    fn a_limit_with_a_decimal_point_costs_the_limit_and_not_the_file() {
+        for (field, written, says) in [
+            ("memory_max", "0.8", "did you mean \"0.8%\""),
+            ("memory_high", "2.5", "did you mean \"2.5%\""),
+            ("tasks_max", "1.5", "invalid"),
+        ] {
+            let r = global(&format!(
+                "[env]\nFOO = \"bar\"\n\n[limits]\n{field} = {written}\n"
+            ));
+            assert!(
+                r.env.iter().any(|(k, v)| k == "FOO" && v == "bar"),
+                "{field}: {:?}",
+                r.warnings
+            );
+            assert_eq!(r.limits, Default::default(), "{field}");
+            assert!(
+                warned(&r, &[&format!("limits.{field}"), written, says]),
+                "{field}: {:?}",
+                r.warnings
+            );
+        }
+    }
+
     #[test]
     fn a_negative_scan_ceiling_costs_the_ceiling_and_not_the_file() {
         // Same trade as the limits above, on the field that decides how much of a file the content

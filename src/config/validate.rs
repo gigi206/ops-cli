@@ -153,10 +153,11 @@ pub(super) fn validate_forward(
     out
 }
 
-/// Validate one memory limit (`memory_high`/`memory_max`): reject a value systemd would not
-/// accept, and — the likely-typo guard — reject a *bare small byte count*, which is almost always
-/// a percentage written without its `%` (`memory_max = 90` meaning 90 bytes, below the kernel
-/// floor, which would brick the launch). Either rejection falls back to the field's default.
+/// Validate one memory limit (`memory_high`/`memory_max`): reject — the likely-typo guard — a *bare
+/// small byte count*, which is almost always a percentage written without its `%` (`memory_max =
+/// 90` meaning 90 bytes, below the kernel floor, which would brick the launch), and a value systemd
+/// would not accept. Either rejection falls back to the field's default. The guard comes first: a
+/// bare `0.8` is both, and the unit it lacks is what its author can act on.
 pub(super) fn validate_memory_limit(
     warnings: &mut Vec<String>,
     source: &str,
@@ -165,17 +166,17 @@ pub(super) fn validate_memory_limit(
 ) -> Option<String> {
     use crate::sandbox::cgroup;
     let token = value?.as_token();
-    if !cgroup::is_valid_memory_value(&token) {
-        warnings.push(format!(
-            "{source}: ignoring invalid `limits.{field}` value `{token}`"
-        ));
-        return None;
-    }
     if cgroup::is_bare_byte_count_below_floor(&token) {
         warnings.push(format!(
             "{source}: ignoring `limits.{field} = {token}` — a bare number is bytes, so this is \
              {token} bytes (below the usable minimum); did you mean \"{token}%\" or e.g. \
              \"{token}G\"?"
+        ));
+        return None;
+    }
+    if !cgroup::is_valid_memory_value(&token) {
+        warnings.push(format!(
+            "{source}: ignoring invalid `limits.{field}` value `{token}`"
         ));
         return None;
     }
