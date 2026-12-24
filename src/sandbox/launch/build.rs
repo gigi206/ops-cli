@@ -3213,6 +3213,22 @@ pub(super) fn build(
     if refused {
         return Err(ExitCode::FAILURE);
     }
+    // Fail closed: what follows would leave the control plane open, so abort the launch rather than
+    // run with a gap.
+    let unprotected = |why: &dyn std::fmt::Display| {
+        crate::diag::error(&format!(
+            "sbx: cannot protect sbx's control plane ({why}) — a bind or the project contains it"
+        ));
+    };
+    // A link cannot be mounted over, so no pin holds one.
+    if let Some(why) = crate::config::replaceable_control_plane(&sources, closed) {
+        unprotected(&why);
+        crate::diag::hint(
+            "       launch from another directory, narrow the bind, or put what the link leads to \
+             in its place.",
+        );
+        return Err(ExitCode::FAILURE);
+    }
     let data_dir = prep.layout.data_dir();
     let laid =
         control_plane_binds(data_dir, fs.decoys.as_ref(), &sources).and_then(|(pins, decoys)| {
@@ -3232,12 +3248,9 @@ pub(super) fn build(
     let (pins, task_pins) = match laid {
         Ok((pins, of_tasks)) => (pins_clear_of_masks(pins, &fs.masks, &fs.binds), of_tasks),
         Err(e) => {
-            // Fail closed: if a pin cannot be established the containing bind would leave the root
-            // open, so abort the launch rather than run with a gap. An extreme case — a mkdir
-            // failing in sbx's own data/config tree.
-            crate::diag::error(&format!(
-                "sbx: cannot protect sbx's control plane ({e}) — a bind or the project contains it"
-            ));
+            // A pin that cannot be established: an extreme case, a mkdir failing in sbx's own
+            // data/config tree.
+            unprotected(&e);
             return Err(ExitCode::FAILURE);
         }
     };

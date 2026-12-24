@@ -516,16 +516,22 @@ pub(super) fn place_bind(binds: &mut Vec<Bind>, bind: Bind) {
 ///
 /// Every root is a directory but a volume's image, which is a regular file.
 pub(crate) fn sbx_control_plane_roots() -> Vec<PathBuf> {
-    control_plane_roots_with(
+    resolved_roots(&named_control_plane())
+}
+
+/// The control-plane paths as the environment, the volume's pointer and the mount table name them,
+/// before any symbolic link on the way is followed.
+fn named_control_plane() -> Vec<PathBuf> {
+    named_control_plane_with(
         &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
         crate::store::Layout::default_data_dir().as_deref(),
     )
 }
 
-/// [`sbx_control_plane_roots`], with the host's mount table given as the text of
+/// [`named_control_plane`], with the host's mount table given as the text of
 /// `/proc/self/mountinfo`, so that which channels count is testable on a host that mounts none, and
 /// the default data directory, so that a storage volume's are on a host that adopted one or not.
-fn control_plane_roots_with(mountinfo: &str, default_data_dir: Option<&Path>) -> Vec<PathBuf> {
+fn named_control_plane_with(mountinfo: &str, default_data_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(layout) = crate::store::Layout::from_env() {
         roots.push(layout.data_dir().to_path_buf());
@@ -544,6 +550,11 @@ fn control_plane_roots_with(mountinfo: &str, default_data_dir: Option<&Path>) ->
             .into_iter()
             .map(PathBuf::from),
     );
+    roots
+}
+
+/// The roots the `named` paths lead to, each once.
+fn resolved_roots(named: &[PathBuf]) -> Vec<PathBuf> {
     // A config bind is compared canonicalized (symlinks resolved), so the roots must be too, or a
     // symlinked `$HOME` component would let a bind slip past the guard. `canonicalize` is
     // all-or-nothing and these roots are routinely absent — the trust store is created by the first
@@ -553,9 +564,9 @@ fn control_plane_roots_with(mountinfo: &str, default_data_dir: Option<&Path>) ->
     // alone and `control_plane_pins` would emit no pin, handing the cage a writable, unpinned trust
     // store to plant a marker in.
     let mut seen = std::collections::BTreeSet::new();
-    roots
-        .into_iter()
-        .map(|r| trust::canonicalize_existing_prefix(&r))
+    named
+        .iter()
+        .map(|r| trust::canonicalize_existing_prefix(r))
         // Without a volume, the default data directory is the data directory.
         .filter(|r| seen.insert(r.clone()))
         .collect()
@@ -752,6 +763,79 @@ fn control_plane_pins_for(binds: &[Bind], roots: &[PathBuf]) -> Vec<Bind> {
     // directories above it, which then covered the root's pin. A path sorts after its ancestors.
     pins.sort_by(|a, b| a.path.cmp(&b.path));
     pins
+}
+
+/// Why this launch cannot protect sbx's control plane: a symbolic link leads sbx to it, and the
+/// cage decides what sbx finds at its end. `None` when nothing does.
+///
+/// A pin holds a directory in place at its real path. A link on the way to one of sbx's roots
+/// cannot be mounted over, so where the cage writes the directory that holds it, it can put a
+/// directory of its own there, which the next command reads as sbx's data, trust store or
+/// configuration. A link inside the global-config directory is safe itself, since the root is
+/// pinned, but what it leads to is not when it lies in a tree the cage writes: a profile kept among
+/// the user's own files is one the cage could edit, and sbx trusts it by location.
+///
+/// `binds` and `closed` are taken as [`repointable_binds`] takes them.
+pub(crate) fn replaceable_control_plane(
+    binds: &[Bind],
+    closed: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    let mut paths = named_control_plane();
+    let roots = resolved_roots(&paths);
+    if let Some(dir) = global_path().as_deref().and_then(Path::parent) {
+        paths.extend(links_under(dir));
+    }
+    replaceable_among(&paths, &roots, binds, closed)
+}
+
+/// The pure core of [`replaceable_control_plane`]: the first of `paths` the cage has a hand in, with
+/// the `roots` given.
+fn replaceable_among(
+    paths: &[PathBuf],
+    roots: &[PathBuf],
+    binds: &[Bind],
+    closed: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    use crate::diag::visible_path;
+    use crate::trust::ResolutionStop;
+    let written = |at: &Path| writable_through(binds, at) && root_at_or_above(at, roots).is_none();
+    paths.iter().find_map(|path| {
+        let walk = crate::trust::resolution_walk(path, |at, link| {
+            link && written(at) && !at.parent().is_some_and(&closed)
+        });
+        match walk {
+            Err(ResolutionStop::At(link)) => Some(format!(
+                "the cage can replace the symbolic link `{}`, which leads to `{}`",
+                visible_path(&link),
+                visible_path(&trust::canonicalize_existing_prefix(path))
+            )),
+            Ok(end) if written(&end) && !closed(&end) => Some(format!(
+                "the cage can write `{}`, which the symbolic link `{}` leads to",
+                visible_path(&end),
+                visible_path(path)
+            )),
+            // Past as many links as the kernel follows, sbx reads nothing through the path either.
+            _ => None,
+        }
+    })
+}
+
+/// The symbolic links in the tree at `dir`, in the order of their paths. The walk follows none of
+/// them, and passes over a directory that cannot be read, where sbx reads nothing either.
+fn links_under(dir: &Path) -> Vec<PathBuf> {
+    let mut links = Vec::new();
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(dir) = left.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => links.push(entry.path()),
+                Ok(kind) if kind.is_dir() => left.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    links.sort();
+    links
 }
 
 /// A bind declared at a path that is not the one it is mounted at.
@@ -5650,7 +5734,7 @@ mod tests {
 42 24 0:38 / /mnt/sbx-mac/theme ro,relatime shared:21 - virtiofs lima-1 ro
 43 24 0:39 / /mnt/sbx-mac/notify rw,relatime shared:22 - virtiofs lima-2 rw
 ";
-        let roots = control_plane_roots_with(mountinfo, None);
+        let roots = resolved_roots(&named_control_plane_with(mountinfo, None));
         for channel in [
             crate::sandbox::lima_mac::THEME_MOUNT,
             crate::sandbox::lima_mac::NOTIFY_MOUNT,
@@ -5661,7 +5745,7 @@ mod tests {
             );
         }
         assert!(
-            !control_plane_roots_with("", None)
+            !resolved_roots(&named_control_plane_with("", None))
                 .iter()
                 .any(|r| r.starts_with("/mnt/sbx-mac")),
             "a channel that is not mounted is no root"
@@ -5729,7 +5813,7 @@ mod tests {
 
         // The usual volume, named by the pointer and beside the directory: one root, not two.
         point_at(&format!("image = \"{}\"\n", beside.display())).unwrap();
-        let all = control_plane_roots_with("", Some(&dir));
+        let all = resolved_roots(&named_control_plane_with("", Some(&dir)));
         for root in [&dir, &beside] {
             assert_eq!(all.iter().filter(|r| *r == root).count(), 1, "{all:?}");
         }
@@ -5748,6 +5832,77 @@ mod tests {
                 .collect();
             assert_eq!(pinned, [dir.clone(), beside.clone()], "rw: {writable}");
         }
+    }
+
+    /// A link on the way to one of sbx's roots, or out of its global-config directory, stops the
+    /// launch where the cage writes the directory that holds the link or what the link leads to,
+    /// and nowhere else.
+    #[test]
+    fn a_link_to_the_control_plane_the_cage_decides_is_named() {
+        use std::os::unix::fs::symlink;
+        let tmp = TmpDir::new();
+        let top = tmp.path().canonicalize().unwrap();
+        let (home, away) = (top.join("home"), top.join("away"));
+        let config = home.join(".config/sbx");
+        for dir in [
+            config.join("app"),
+            home.join("dot/sbx"),
+            home.join(".local/share/sbx"),
+            away.join("sbx"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(away.join("sbx.toml"), "").unwrap();
+        std::fs::write(home.join("dot/demo.toml"), "").unwrap();
+        // The home as the user names it, through a link no bind holds.
+        symlink(&home, top.join("h")).unwrap();
+        // Two links to a root, one held in the home and one beside it.
+        symlink("../dot/sbx", home.join(".config/linked")).unwrap();
+        symlink(home.join("dot/sbx"), away.join("linked")).unwrap();
+
+        let bind = |path: &Path, writable| Bind {
+            path: path.to_path_buf(),
+            writable,
+        };
+        let whole = [bind(&home, true)];
+        let found = |named: &Path, binds: &[Bind], shut: Option<&Path>| {
+            let roots = resolved_roots(&[named.to_path_buf()]);
+            let mut paths = vec![named.to_path_buf()];
+            paths.extend(links_under(named));
+            replaceable_among(&paths, &roots, binds, |at| {
+                shut.is_some_and(|shut| at.starts_with(shut))
+            })
+        };
+
+        // Nothing in the cage's hands: no link where it writes, or a link it cannot reach.
+        assert_eq!(found(&config, &whole, None), None);
+        assert_eq!(found(&top.join("h/.config/sbx"), &whole, None), None);
+        assert_eq!(found(&away.join("linked"), &whole, None), None);
+
+        // The link to the root, in a directory the cage writes.
+        let linked = home.join(".config/linked");
+        let said = found(&linked, &whole, None).expect("the cage replaces the link");
+        assert!(
+            said.contains(&format!("replace the symbolic link `{}`", linked.display())),
+            "{said}"
+        );
+        assert_eq!(found(&linked, &[bind(&home, false)], None), None);
+        assert_eq!(found(&linked, &[bind(&home.join("dot"), true)], None), None);
+        assert_eq!(found(&linked, &whole, Some(&home.join(".config"))), None);
+
+        // A link inside the root, to a file beyond the cage's reach, then to one it writes.
+        symlink(away.join("sbx.toml"), config.join("sbx.toml")).unwrap();
+        assert_eq!(found(&config, &whole, None), None);
+        let demo = home.join("dot/demo.toml");
+        symlink("../../../dot/demo.toml", config.join("app/demo.toml")).unwrap();
+        let said = found(&config, &whole, None).expect("the cage writes the profile");
+        assert!(
+            said.contains(&format!("the cage can write `{}`", demo.display())),
+            "{said}"
+        );
+        assert_eq!(found(&config, &whole, Some(&demo)), None);
+        assert!(found(&config, &[bind(&away, true)], None).is_some());
+        assert_eq!(found(&config, &[bind(&home, false)], None), None);
     }
 
     #[test]

@@ -877,6 +877,60 @@ fn control_plane_home(tag: &str) -> (TmpDir, PathBuf) {
     (home, h)
 }
 
+/// A launch from the home refuses while sbx's configuration is reached through a symbolic link the
+/// cage could replace, or is a file kept where the cage writes: no pin holds either, and what the
+/// cage left there would be the configuration every later launch trusts. A launch from a project
+/// beside them writes neither, and runs.
+#[test]
+fn a_configuration_linked_into_the_home_refuses_a_launch_from_it() {
+    use std::os::unix::fs::symlink;
+    let (_home, h) = control_plane_home("cpl");
+    let roots = [h.join(DATA_REL), h.join(STATE_REL), h.join(CONFIG_REL)];
+    let homes = [&*roots[0], &*roots[1], &*roots[2]];
+    let config = roots[2].join("sbx");
+    let (project, dot) = (h.join("project"), h.join("dot"));
+    for dir in [&project, &dot, &roots[2]] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    probe_or_skip!(
+        "linked control-plane e2e",
+        probe_without_pins(&project, homes[0])
+    );
+
+    const KEPT: &str = "timezone = \"UTC\"\n";
+    let kept = dot.join("sbx.toml");
+    std::fs::write(&kept, KEPT).unwrap();
+    let forge =
+        "rm -rf \"$1\"; mkdir -p \"$1\"; echo forged > \"$1/sbx.toml\"; echo forged > \"$2\"";
+    let shapes: [(&str, &dyn Fn()); 2] = [
+        ("the directory is a link", &|| {
+            symlink(&dot, &config).unwrap()
+        }),
+        ("a file in it is a link", &|| {
+            std::fs::remove_file(&config).unwrap();
+            std::fs::create_dir(&config).unwrap();
+            symlink(&kept, config.join("sbx.toml")).unwrap();
+        }),
+    ];
+    for (shape, set_up) in shapes {
+        set_up();
+        let out = sh_with_roots(&h, homes, forge, &[&config, &kept]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{shape}: the launch ran: {said}");
+        assert!(
+            said.contains("cannot protect sbx's control plane (the cage can"),
+            "{shape}: {said}"
+        );
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), KEPT, "{shape}");
+        let beside = sh_with_roots(&project, homes, "true", &[]);
+        assert!(
+            beside.status.success(),
+            "{shape}: from a project beside it: {}",
+            String::from_utf8_lossy(&beside.stderr)
+        );
+    }
+}
+
 #[test]
 fn a_path_reaches_a_hand_written_config_as_the_string_it_is() {
     // Without a `'` the crate answers with a literal string, and with one with a multi-line literal;
