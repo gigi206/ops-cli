@@ -191,15 +191,16 @@ pub(super) const PAGES: &[Page] = &[
             The whole-schema `--config` takes inline TOML (or `@<file>`) shaped exactly like an\n\
             `sbx.toml`, so it can set almost any field; the typed flags\n\
             `--env`/`--net`/`--gui`/`--proc`/`--notify`/`--nixpkgs`/`--bind`/`--forward`/`--limit`/\n\
-            `--package`/`--seccomp`/`--device`/`--gpu`/`--audio`/`--dbus` are ergonomic shorthands\n\
-            for one field\n\
+            `--package`/`--seccomp`/`--device`/`--fs`/`--gpu`/`--audio`/`--dbus` are ergonomic\n\
+            shorthands for one field\n\
             each. The\n\
             booleans `--gpu`/`--audio`/`--dbus` are optional-value (bare means `true`, or\n\
             `=true`/`=false`); the rest take a\n\
             value. `--net` takes the five bare postures the config's `network = \"…\"` string\n\
             takes (`none`, `shared`, `ask`, `allow`, `deny`), plus two list shorthands that read\n\
             like two of them and mean the reverse: `allow=host1,host2` restricts egress to those\n\
-            hosts (a deny-by-default allowlist) where bare `allow` opens by default with an empty\n\
+            hosts and the read-only built-in set sbx equips itself from (a deny-by-default\n\
+            allowlist) where bare `allow` opens by default with an empty\n\
             deny list, and `deny=host1,host2` mirrors it. An entry in either list may be an\n\
             `@<group>` reference, resolved against the egress groups the global config declares\n\
             (`sbx net groups`), so a launch names the set the policy already names instead of\n\
@@ -231,8 +232,8 @@ pub(super) const PAGES: &[Page] = &[
             replace;\n\
             collections (`env`/`bind`/`forward`/`limit`/`package`/`seccomp`/`device`/`fs`) union —\n\
             `forward` keyed by its cage port, so naming one already forwarded moves it rather than\n\
-            opening a second hole, and `fs` alone accumulates with its own `SBX_FS` rather than\n\
-            beating it, because a mask only ever takes access away. An override\n\
+            opening a second hole, while `seccomp`/`device`/`fs` keep what their own `SBX_*` names\n\
+            beside what the flag does, so no spelling of `--fs` lifts a mask. An override\n\
             is the final word: it beats a trusted project config and an app's own posture — including\n\
             `--seccomp`/`--device`, which relax the denylist and grant a device a config file gates\n\
             trusted-only (the invoker outranks any config layer, so it may set exactly what a trusted\n\
