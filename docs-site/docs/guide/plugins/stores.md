@@ -38,7 +38,9 @@ one step, no in-place `git pull`, so no merge/dirty-tree/partial-write state. A
 failed or unverifiable fetch leaves any prior cache untouched. The verified cache
 lives under the owner-only `<data>/stores/<name>/`. An accepted catalogue
 revision is recorded, and a re-fetch **refuses a rollback**: a store cannot be
-downgraded to an older, superseded catalogue (anti-rollback). The two bookkeeping
+downgraded to an older, superseded catalogue (anti-rollback). A store another command
+changed during the fetch is left as that command left it, and the fetch says to run it
+again. The two bookkeeping
 files degrade oppositely: an unreadable `store.toml` (the pinned key) is a hard
 failure, while an unreadable `catalogue.lock` (the rollback floor) degrades to `0`.
 A control character, a character that reorders a line (a directional mark, an
@@ -289,4 +291,3 @@ step still to come. Until then, a store you add today uses **trust-on-first-use*
   subcommand.
 - [Security model](../concepts/security-model) /
   [The trust gate](../concepts/trust): the TCB and trust gates a store rests on.
-  plugin model, the typed registry, and the store design.

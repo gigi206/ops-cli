@@ -2661,6 +2661,26 @@ pub(super) fn ensure_owner_only(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The lock file [`hold`] takes in a directory. A dot-name, which no listing of plugins or stores
+/// reads as an entry and no install name can spell.
+const TREE_LOCK: &str = ".lock";
+
+/// Hold `dir`, the plugins directory or the stores', against every other command that changes it,
+/// until the returned file is dropped.
+///
+/// Taken around the step that decides and places, never around a clone, a copy or a deletion: what
+/// it orders is a few file operations, so a command that waits here waits for that long.
+pub(super) fn hold(dir: &Path) -> Result<std::fs::File, String> {
+    let shown = crate::diag::visible_path(dir);
+    let waiting = |_: &Path| {
+        crate::diag::note(&format!(
+            "sbx: waiting for another sbx command to finish with {shown}"
+        ));
+    };
+    crate::sandbox::flock_at(&dir.join(TREE_LOCK), true, Some(&waiting))
+        .map_err(|e| format!("cannot lock {shown}: {e}"))
+}
+
 /// Write `bytes` to a file created fresh and readable only by its owner.
 ///
 /// What [`stores`] writes with it is a cache's `store.toml` and `catalogue.lock`, and the signing

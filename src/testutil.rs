@@ -538,6 +538,35 @@ pub(crate) fn returns_within<T: Send + 'static>(
         .unwrap_or_else(|_| panic!("{what} did not return within {limit:?}"))
 }
 
+/// Run `verb` while `held` holds a lock file with `flock`, and answer whether it waited for that
+/// lock, which is let go either way so that it ends. The kernel is asked, `/proc/locks` naming each
+/// lock a caller is blocked on: a span the verb is expected to outlast would be one a loaded machine
+/// outlasts on its own.
+pub(crate) fn waits_for_the_lock(held: std::fs::File, verb: impl FnOnce() + Send) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let inode = format!(":{} ", held.metadata().expect("the lock file").ino());
+    let blocked_on_it = || {
+        std::fs::read_to_string("/proc/locks")
+            .expect("the kernel's locks")
+            .lines()
+            .any(|line| line.contains("-> FLOCK") && line.contains(&inode))
+    };
+    std::thread::scope(|threads| {
+        let running = threads.spawn(verb);
+        let waited = loop {
+            if running.is_finished() {
+                break false;
+            }
+            if blocked_on_it() {
+                break true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        drop(held);
+        waited
+    })
+}
+
 /// Best-effort TCP reach of the binary cache every base package comes from.
 pub(crate) fn cache_reachable() -> bool {
     use std::net::ToSocketAddrs;

@@ -129,7 +129,7 @@ fn add_inner(
     // The name becomes a directory under the data dir, so it is held to the same safe
     // single-component rule as an installed plugin's name.
     crate::plugins::validate_install_name(name)?;
-    validate_url(url)?;
+    let url = &recorded_url(url)?;
 
     let dest = layout.store_path(name);
     if dest.exists() {
@@ -162,6 +162,7 @@ fn add_inner(
     seal_stage(&stage, url, &pubkey, tofu, catalogue.rev)?;
 
     ensure_owner_only(&layout.stores_dir())?;
+    let _held = super::hold(&layout.stores_dir())?;
     match std::fs::rename(&stage.0, &dest) {
         Ok(()) => Ok(Added {
             name: name.to_string(),
@@ -245,6 +246,9 @@ pub(crate) fn verify_key(
     name: &str,
     supplied: [u8; 32],
 ) -> Result<Verified, String> {
+    // Asked before the lock as well as under it, so a name no store has creates no lock file.
+    read_configured(layout, name)?;
+    let _held = super::hold(&layout.stores_dir())?;
     let cfg = read_configured(layout, name)?;
     if cfg.pubkey != supplied {
         return Err(format!(
@@ -295,7 +299,7 @@ pub(crate) fn shipped_pubkey(
     url: &str,
     git: &Path,
 ) -> Result<[u8; 32], String> {
-    validate_url(url)?;
+    let url = &recorded_url(url)?;
     let (_stage, checkout) = staged_clone(layout, PROBE_PREFIX, url, git)?;
     read_repo_pubkey(&checkout)
 }
@@ -1087,16 +1091,9 @@ pub(crate) fn rekey(
             .map_err(|why| {
                 format!("{why} — the key you supplied does not sign this store's catalogue")
             })?;
-    if catalogue.rev < cfg.locked_rev {
-        return Err(format!(
-            "refusing to roll back store `{name}`: the fetched catalogue is revision {} but \
-             revision {} was already accepted",
-            catalogue.rev, cfg.locked_rev
-        ));
-    }
 
     seal_stage(&stage, &cfg.url, &pubkey, tofu, catalogue.rev)?;
-    swap_into_place(&stage.0, &layout.store_path(name))?;
+    replace_store(layout, &stage, &cfg, catalogue.rev)?;
 
     Ok(Rekeyed {
         name: name.to_string(),
@@ -1168,20 +1165,8 @@ pub(crate) fn update(
         }
     })?;
 
-    if catalogue.rev < cfg.locked_rev {
-        return Err(format!(
-            "refusing to roll back store `{name}`: the fetched catalogue is revision {} but \
-             revision {} was already accepted",
-            catalogue.rev, cfg.locked_rev
-        ));
-    }
-
     seal_stage(&stage, &cfg.url, &cfg.pubkey, cfg.tofu, catalogue.rev)?;
-
-    // The store is already configured, so the cache directory exists: exchange the staged tree
-    // with it atomically. After the swap the old tree sits at the stage path, where the guard
-    // removes it.
-    swap_into_place(&stage.0, &layout.store_path(name))?;
+    replace_store(layout, &stage, &cfg, catalogue.rev)?;
 
     Ok(Updated {
         name: name.to_string(),
@@ -1189,6 +1174,42 @@ pub(crate) fn update(
         new_rev: catalogue.rev,
         catalogue,
     })
+}
+
+/// Put the sealed `stage`, holding revision `rev`, in the place of the store `judged` describes,
+/// refusing a revision below the highest one accepted.
+///
+/// `judged` is what the caller read before its clone, which may take minutes, and what it verified
+/// the clone against. The store's configuration is read again here, where no other command can
+/// change it: one that has since taken another key, another URL or a confirmation is left as it is,
+/// and the floor is the one it holds now. Exchanged on the first reading alone, a slow `update`
+/// would put back the key a `rekey` had just replaced, or a revision below one accepted meanwhile.
+///
+/// The store is already configured, so the cache directory exists: the staged tree is exchanged
+/// with it atomically, and the old tree is then at the stage's path, where its guard removes it.
+fn replace_store(
+    layout: &crate::store::Layout,
+    stage: &Stage,
+    judged: &Configured,
+    rev: u64,
+) -> Result<(), String> {
+    let name = &judged.name;
+    let _held = super::hold(&layout.stores_dir())?;
+    let now = read_configured(layout, name)?;
+    if (&now.url, now.pubkey, now.tofu) != (&judged.url, judged.pubkey, judged.tofu) {
+        return Err(format!(
+            "store `{name}` was changed by another command during the fetch, so it is left as it \
+             is — run this again"
+        ));
+    }
+    if rev < now.locked_rev {
+        return Err(format!(
+            "refusing to roll back store `{name}`: the fetched catalogue is revision {rev} but \
+             revision {} was already accepted",
+            now.locked_rev
+        ));
+    }
+    swap_into_place(&stage.0, &layout.store_path(name))
 }
 
 /// Remove a configured store from the cache, deleting its whole directory. A name that is not
@@ -1209,6 +1230,7 @@ pub(crate) fn remove(layout: &crate::store::Layout, name: &str) -> Result<(), St
     if !dir.exists() {
         return Err(format!("no store named `{name}` is configured"));
     }
+    let held = super::hold(&layout.stores_dir())?;
     let mut set_aside = None;
     for attempt in 0..TOMB_ATTEMPTS {
         let candidate = tomb_for(&dir, name, attempt);
@@ -1225,6 +1247,7 @@ pub(crate) fn remove(layout: &crate::store::Layout, name: &str) -> Result<(), St
             Err(e) => return Err(format!("cannot remove store `{name}`: {e}")),
         }
     }
+    drop(held);
     let Some(tomb) = set_aside else {
         return Err(format!(
             "cannot remove store `{name}`: the {TOMB_ATTEMPTS} names it can be set aside to are \
@@ -1536,6 +1559,29 @@ fn validate_url(url: &str) -> Result<(), String> {
         return Err("the store URL is empty".to_string());
     }
     crate::diag::kept_to_its_line(url).map_err(|why| format!("the store URL {why}"))
+}
+
+/// The URL a store given as `url` is fetched from and recorded under: `url` itself, or the absolute
+/// path of a repository on this machine named by a relative one.
+///
+/// git reads a relative path from the directory it runs in, so recorded as given it would name
+/// another repository, or none, for a `store update` run from elsewhere. A path is told from a URL
+/// as git tells it, by its being there.
+fn recorded_url(url: &str) -> Result<String, String> {
+    validate_url(url)?;
+    let path = Path::new(url);
+    if path.is_absolute() || !path.exists() {
+        return Ok(url.to_string());
+    }
+    let absolute = std::path::absolute(path)
+        .map_err(|e| format!("the store path `{url}` cannot be made absolute: {e}"))?;
+    let absolute = absolute.to_str().ok_or_else(|| {
+        format!(
+            "the store path `{url}` is not valid UTF-8 once made absolute, so it cannot be recorded"
+        )
+    })?;
+    validate_url(absolute)?;
+    Ok(absolute.to_string())
 }
 
 /// The `store.toml` recording a configured store's origin and trust anchor: the git URL it is
@@ -2327,6 +2373,158 @@ mod tests {
         // the cache is untouched: still the accepted revision
         assert_eq!(read_lock(&layout, "default"), 5);
         assert!(!leaked_stage(data.path()));
+    }
+
+    /// A `git` that clones as the real one does, then runs `after`: what another command did to the
+    /// store while the fetch was running.
+    fn git_then(git: &Path, dir: &Path, after: &str) -> PathBuf {
+        let script = dir.join("git-then");
+        crate::testutil::write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n{} \"$@\" || exit 1\n{after}\n",
+                crate::testutil::sh_word(git)
+            ),
+        );
+        script
+    }
+
+    /// A fetch takes as long as its clone does, and another command may change the store meanwhile.
+    /// What it left is kept: a higher floor is not lowered, and a key, a URL or a confirmation it
+    /// recorded is not replaced by the ones read before the clone.
+    #[test]
+    fn a_store_changed_during_a_fetch_is_left_as_the_other_command_left_it() {
+        let Some(git) = git_or_skip() else { return };
+        let other = to_hex(&pubkey_of(&keypair()));
+        type Edit<'a> = (&'a str, String, &'a str);
+        let edits: [Edit; 4] = [
+            (
+                "a floor raised",
+                "echo 9 > catalogue.lock".into(),
+                "refusing to roll back",
+            ),
+            (
+                "a key rotated",
+                format!("sed -i 's/^pubkey = .*/pubkey = \"{other}\"/' store.toml"),
+                "changed by another command",
+            ),
+            (
+                "a URL replaced",
+                "sed -i 's#^url = .*#url = \"https://other.example/s\"#' store.toml".into(),
+                "changed by another command",
+            ),
+            (
+                "a key confirmed",
+                "sed -i 's/^trust = .*/trust = \"pinned\"/' store.toml".into(),
+                "changed by another command",
+            ),
+        ];
+        for (what, edit, said) in edits {
+            for rekeyed in [false, true] {
+                let repo = crate::testutil::TmpDir::new();
+                let data = crate::testutil::TmpDir::new();
+                let tools = crate::testutil::TmpDir::new();
+                let first = keypair();
+                sign_store(repo.path(), 2, &first);
+                ship_pubkey(repo.path(), &pubkey_of(&first));
+                let url = commit_repo(&git, repo.path());
+                let layout = crate::store::Layout::under(data.path());
+                add_tofu(&layout, "mine", &url, &git).expect("add at rev 2");
+
+                let signer = if rekeyed { keypair() } else { first };
+                sign_store(repo.path(), 3, &signer);
+                ship_pubkey(repo.path(), &pubkey_of(&signer));
+                commit_all(&git, repo.path(), "rev 3");
+                let store = layout.store_path("mine");
+                let meanwhile = git_then(
+                    &git,
+                    tools.path(),
+                    &format!("cd {} && {edit}", crate::testutil::sh_word(&store)),
+                );
+                let refused = if rekeyed {
+                    rekey(&layout, "mine", &TrustChoice::Tofu, &meanwhile).map(|_| ())
+                } else {
+                    update(&layout, "mine", &meanwhile).map(|_| ())
+                };
+                let why = refused.expect_err(what);
+                assert!(why.contains(said), "{what}, rekeyed {rekeyed}: {why}");
+                let kept = read_configured(&layout, "mine").expect("still configured");
+                assert_eq!(
+                    kept.locked_rev,
+                    if what == "a floor raised" { 9 } else { 2 }
+                );
+                assert_eq!(cached_catalogue(&layout, "mine").expect("cached").rev, 2);
+                assert_eq!(kept.tofu, what != "a key confirmed", "{what}");
+                assert_eq!(
+                    to_hex(&kept.pubkey) == other,
+                    what == "a key rotated",
+                    "{what}"
+                );
+                assert!(!leaked_stage(data.path()), "{what}");
+            }
+        }
+    }
+
+    /// Every verb that places, rewrites or removes a store waits for the one doing so.
+    #[test]
+    fn a_verb_that_changes_a_store_waits_for_the_one_that_holds_them() {
+        let Some(git) = git_or_skip() else { return };
+        type Verb = fn(&crate::store::Layout, &str, [u8; 32], &Path);
+        let verbs: [(&str, Verb); 4] = [
+            ("add", |layout, url, key, git| {
+                add(layout, "other", url, key, git).expect("add");
+            }),
+            ("update", |layout, _, _, git| {
+                update(layout, "mine", git).expect("update");
+            }),
+            ("verify", |layout, _, key, _| {
+                verify_key(layout, "mine", key).expect("verify");
+            }),
+            ("rm", |layout, _, _, _| {
+                remove(layout, "mine").expect("remove")
+            }),
+        ];
+        for (name, verb) in verbs {
+            let repo = crate::testutil::TmpDir::new();
+            let data = crate::testutil::TmpDir::new();
+            let pubkey = build_signed_store(repo.path(), 1);
+            let url = commit_repo(&git, repo.path());
+            let layout = crate::store::Layout::under(data.path());
+            add(&layout, "mine", &url, pubkey, &git).expect("add the store");
+            let held = super::super::hold(&layout.stores_dir()).expect("hold the stores");
+            let waited =
+                crate::testutil::waits_for_the_lock(held, || verb(&layout, &url, pubkey, &git));
+            assert!(waited, "`{name}` did not wait");
+        }
+    }
+
+    /// A store on this machine named by a relative path is recorded under its absolute one, so an
+    /// update from another directory fetches the same repository.
+    #[test]
+    fn a_relative_store_path_is_recorded_as_an_absolute_one() {
+        let here = std::env::current_dir().expect("a current directory");
+        assert_eq!(
+            recorded_url("src"),
+            Ok(here.join("src").display().to_string())
+        );
+        for kept in ["https://example.com/src", "no-such-directory", "/tmp"] {
+            assert_eq!(recorded_url(kept), Ok(kept.to_string()));
+        }
+        let Some(git) = git_or_skip() else { return };
+        let repo = crate::testutil::TmpDir::new();
+        let data = crate::testutil::TmpDir::new();
+        let pubkey = build_signed_store(repo.path(), 1);
+        commit_repo(&git, repo.path());
+        let up = "../".repeat(here.components().count() - 1);
+        let relative = format!(
+            "{up}{}",
+            repo.path().strip_prefix("/").expect("rooted").display()
+        );
+        let layout = crate::store::Layout::under(data.path());
+        add(&layout, "mine", &relative, pubkey, &git).expect("add by a relative path");
+        let recorded = read_configured(&layout, "mine").expect("configured").url;
+        assert!(Path::new(&recorded).is_absolute(), "{recorded}");
+        update(&layout, "mine", &git).expect("update from it");
     }
 
     #[test]
