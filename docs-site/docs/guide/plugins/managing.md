@@ -80,7 +80,7 @@ Every install records the **digest of the tree it placed** (in
 against it:
 
 ```
-sbx plugins verify [name]     # re-hash one plugin, or every one; non-zero if a tree changed
+sbx plugins verify [name]     # re-hash one plugin, or every one; non-zero if a tree changed or cannot be read
 sbx plugins list              # a changed plugin is marked [modified since install]
 sbx plugins info <scheme>     # an `integrity:` line, in all four states
 ```

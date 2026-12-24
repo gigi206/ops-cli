@@ -3873,9 +3873,10 @@ pub(super) const PAGES: &[Page] = &[
             "the plugin's install name (the token `rm` takes); every one when omitted",
         )],
         details: "Re-hashes each plugin's tree and compares it against the digest its origin\n\
-            record holds. Exit 1 means a tree changed — and only that; a name that names no\n\
-            installed plugin is a usage error (2), and a plugin with no recorded digest is\n\
-            reported plainly without failing the command.\n\
+            record holds. Exit 1 means a tree changed, or that one or the directory it is\n\
+            in could not be read, and only that; a name that names no installed plugin is a\n\
+            usage error (2), and a plugin with no recorded digest is reported plainly without\n\
+            failing the command.\n\
             \n\
             This detects drift — a plugin edited in place and forgotten, a careless third\n\
             party — not an attacker: the record lives in the same owner-only directory as\n\

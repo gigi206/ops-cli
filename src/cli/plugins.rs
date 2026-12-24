@@ -223,6 +223,9 @@ struct InstalledIndex {
     /// which discovery names and skips rather than follows, or a file. Neither is a plugin, so no
     /// other index holds it, and yet the install refuses the name it sits under.
     strays: std::collections::BTreeMap<String, &'static str>,
+    /// Whether every plugin directory was read. What was not is named by a warning, and an answer
+    /// built on the others does not hold of all of them.
+    whole: bool,
 }
 
 /// How to phrase an installed build the store no longer lists. The *fact* is always the digest
@@ -413,10 +416,12 @@ impl InstalledIndex {
         // directory is the data directory's, whose path its variable chose, so a line break in it is
         // written out in both warnings that name it.
         let shown_dir = diag::visible_path(&plugins_dir);
+        let mut whole = true;
         let entries = match std::fs::read_dir(&plugins_dir) {
             Ok(entries) => Some(entries),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
+                whole = false;
                 diag::warn(&format!(
                     "plugins: cannot read {shown_dir} ({e}) — what is installed cannot be told"
                 ));
@@ -428,6 +433,7 @@ impl InstalledIndex {
                 let e = match entry {
                     Ok(e) => e,
                     Err(why) => {
+                        whole = false;
                         diag::warn(&format!(
                             "plugins: cannot read an entry of {shown_dir} ({why}) — it is left out"
                         ));
@@ -437,6 +443,7 @@ impl InstalledIndex {
                 let ft = match e.file_type() {
                     Ok(ft) => ft,
                     Err(why) => {
+                        whole = false;
                         diag::warn(&format!(
                             "plugins: `{}` is left out — its type cannot be read ({why})",
                             plugins::shown_name(&e.file_name())
@@ -454,6 +461,7 @@ impl InstalledIndex {
                     Ok(name) => name,
                     Err(raw) => {
                         if ft.is_dir() {
+                            whole = false;
                             diag::warn(&format!(
                                 "plugins: {raw:?} is left out — its name is not UTF-8: rename it"
                             ));
@@ -498,7 +506,22 @@ impl InstalledIndex {
             by_plugin_name,
             name_conflicts,
             strays,
+            whole,
         }
+    }
+
+    /// Say that no installed plugin is named `name`, the usage exit, or that it cannot be told.
+    fn refuse_unknown(&self, name: &str) -> ExitCode {
+        let name = diag::visible(name);
+        if self.whole {
+            diag::error(&format!("sbx: no installed plugin named `{name}`"));
+            return ExitCode::from(2);
+        }
+        diag::error(&format!(
+            "sbx: whether a plugin named `{name}` is installed cannot be told: not every plugin \
+             directory could be read"
+        ));
+        ExitCode::FAILURE
     }
 
     /// Whether the installed plugin of this name came from *this* store — the single fact behind
@@ -2178,6 +2201,14 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
     // Without a data directory nothing is installed as far as this listing can tell, so every entry
     // renders unmarked rather than the command failing on an inspection verb.
     let installed = layout.as_ref().map(InstalledIndex::scan);
+    // What is installed is the whole of what `--installed` asks, so the command fails when that
+    // could not all be read. Without the flag the listing still answers what the stores offer.
+    let untold = installed.as_ref().is_some_and(|i| !i.whole);
+    let code = if untold && only_installed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    };
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     let (h, n, dim, r) = (pal.head, pal.name, pal.dim, pal.reset);
 
@@ -2252,9 +2283,12 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                     .iter()
                     .filter(|e| !only_installed || e.in_place_from(name, installed.as_ref()))
                     .map(|e| {
+                        // An entry nothing known stands in the way of may still be held by a plugin
+                        // that could not be read.
                         let standing = installed
                             .as_ref()
-                            .map(|i| i.standing(e.name, e.scheme, e.version, e.sha256, name));
+                            .map(|i| i.standing(e.name, e.scheme, e.version, e.sha256, name))
+                            .filter(|standing| !(untold && matches!(standing, Standing::Free)));
                         let told = standing.as_ref().map(Standing::told);
                         serde_json::json!({
                             "name": e.name,
@@ -2289,7 +2323,7 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
         ) {
             return code;
         }
-        return ExitCode::SUCCESS;
+        return code;
     }
     outln!("{h}configured plugin stores{r} (update with: sbx plugins store update <name>):");
     for name in &names {
@@ -2339,12 +2373,14 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                     "    ",
                     &pal,
                 );
-                print_store_footer(shown, only_installed, "    ", name, &pal);
+                if shown > 0 || code == ExitCode::SUCCESS {
+                    print_store_footer(shown, only_installed, "    ", name, &pal);
+                }
             }
             Err(why) => diag::warn(&format!("store '{name}': {why}")),
         }
     }
-    ExitCode::SUCCESS
+    code
 }
 
 /// The plugins the arguments of `rm` name, each once, or the usage exit having said what they do
@@ -2562,11 +2598,7 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
     let targets: Vec<String> = match name {
         Some(one) => {
             if !index.by_name.contains_key(one) {
-                diag::error(&format!(
-                    "sbx: no installed plugin named `{}`",
-                    diag::visible(one)
-                ));
-                return ExitCode::from(2);
+                return index.refuse_unknown(one);
             }
             vec![one.to_string()]
         }
@@ -2574,6 +2606,10 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
     };
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     let (n, dim, ok, warn, r) = (pal.name, pal.dim, pal.ok, pal.warn, pal.reset);
+    let unread = name.is_none() && !index.whole;
+    if unread {
+        diag::error("sbx: not every installed plugin could be read, so not every one is upgraded");
+    }
 
     let mut stale: Vec<(String, StoreVerdict)> = Vec::new();
     for dir_name in &targets {
@@ -2623,7 +2659,7 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
         outln!(
             "{dim}(compared against the cached catalogues — `sbx plugins store update` re-fetches them){r}"
         );
-        return if built {
+        return if built && !unread {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -2675,7 +2711,7 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
     if dry_run {
         outln!("{dim}(run without --dry-run to apply; compared against the cached catalogues){r}");
     }
-    if failed > 0 {
+    if failed > 0 || unread {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -2687,9 +2723,10 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
 /// `info` line that read the same digest are: it reads every file of every plugin, which is why it
 /// never runs on the launch path. What sets it apart is its exit, which a script can branch on.
 ///
-/// Exit is non-zero when a tree **changed**. A plugin with no recorded digest is reported plainly
-/// and does not fail the command: nothing was attested, which is a different answer from "this was
-/// tampered with" and calls for a different action (reinstall, which records one).
+/// Exit is non-zero when a tree **changed**, or could not be checked. A plugin with no recorded
+/// digest is reported plainly and does not fail the command: nothing was attested, which is a
+/// different answer from "this was tampered with" and calls for a different action (reinstall,
+/// which records one).
 fn plugins_verify(name: Option<&str>) -> ExitCode {
     let layout = match layout_or_fail() {
         Ok(l) => l,
@@ -2700,13 +2737,9 @@ fn plugins_verify(name: Option<&str>) -> ExitCode {
         Some(one) => {
             if !index.by_name.contains_key(one) {
                 // A usage exit, not a verification failure: this command promises that non-zero
-                // *one* means "a tree changed", so a name that names nothing must not be able to
-                // impersonate that answer for a script branching on the status.
-                diag::error(&format!(
-                    "sbx: no installed plugin named `{}`",
-                    diag::visible(one)
-                ));
-                return ExitCode::from(2);
+                // *one* means a tree changed or could not be checked, so a name that names nothing
+                // must not be able to impersonate that answer for a script branching on the status.
+                return index.refuse_unknown(one);
             }
             vec![one.to_string()]
         }
@@ -2714,9 +2747,11 @@ fn plugins_verify(name: Option<&str>) -> ExitCode {
     };
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     let (n, dim, ok, warn, err, r) = (pal.name, pal.dim, pal.ok, pal.warn, pal.err, pal.reset);
-    if names.is_empty() {
-        outln!("no installed resolver plugins to verify");
-        return ExitCode::SUCCESS;
+    let unchecked = name.is_none() && !index.whole;
+    if unchecked {
+        diag::error("sbx: not every installed plugin could be read, so not every one is checked");
+    } else if names.is_empty() {
+        outln!("no installed plugins to verify");
     }
     let mut changed = 0usize;
     for dir_name in &names {
@@ -2750,7 +2785,11 @@ fn plugins_verify(name: Option<&str>) -> ExitCode {
         }
     }
     if changed == 0 {
-        return ExitCode::SUCCESS;
+        return if unchecked {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
     }
     // What this does and does not mean, stated where the user reads the bad news — an integrity
     // indicator mistaken for a boundary is worse than none.
@@ -2854,7 +2893,11 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
         // full), or the one that does is malformed (that reason lives in the load warnings,
         // re-emitted here).
         if let Some(claimants) = registry.conflict(key) {
-            print_conflicts(&layout, &registry, Some(key), &pal);
+            if !json {
+                print_conflicts(&layout, &registry, Some(key), &pal);
+            } else if let Err(code) = print_conflict_json("scheme", key, claimants) {
+                return code;
+            }
             diag::error(&format!(
                 "sbx: the scheme '{key}' is claimed by {} installed plugins and resolves to \
                  nothing until exactly one remains",
@@ -2863,7 +2906,11 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
         if let Some(claimants) = registry.name_conflict(key) {
-            print_conflicts(&layout, &registry, Some(key), &pal);
+            if !json {
+                print_conflicts(&layout, &registry, Some(key), &pal);
+            } else if let Err(code) = print_conflict_json("name", key, claimants) {
+                return code;
+            }
             diag::error(&format!(
                 "sbx: the name '{key}' is claimed by {} installed plugins and reaches none of \
                  them until exactly one remains",
@@ -2911,6 +2958,13 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
     );
     print_plugin_host_config(&p.name, &p.sandbox, here.as_ref(), err, r);
     ExitCode::SUCCESS
+}
+
+/// Print the document of a key that several plugins claim as their scheme or their name, which
+/// `claimed` says: `claimants` are the directories they are installed in, as `list` gives them.
+fn print_conflict_json(claimed: &str, key: &str, claimants: &[String]) -> Result<(), ExitCode> {
+    let doc = serde_json::json!({ "kind": "conflict", claimed: key, "plugins": claimants });
+    crate::print_json("plugins info", &doc)
 }
 
 /// `doc` with what the data directory holds of the plugin it is about: the name `rm` takes, where it
@@ -3680,6 +3734,7 @@ mod tests {
             by_plugin_name: BTreeMap::new(),
             name_conflicts: BTreeMap::new(),
             strays: BTreeMap::new(),
+            whole: true,
         }
     }
 
@@ -3709,6 +3764,7 @@ mod tests {
             by_plugin_name: BTreeMap::new(),
             name_conflicts: BTreeMap::new(),
             strays: BTreeMap::new(),
+            whole: true,
         }
     }
 
@@ -3731,6 +3787,7 @@ mod tests {
             by_plugin_name: BTreeMap::from([(manifest_name.to_string(), dir_name.to_string())]),
             name_conflicts: BTreeMap::new(),
             strays: BTreeMap::new(),
+            whole: true,
         }
     }
 

@@ -39,7 +39,10 @@ fails makes the exit code non-zero, with the plugin already in place.
 `info` on a built-in scheme (`env`, `file`, `sops`) answers
 `<scheme>: a built-in resolver (compiled into sbx, not a plugin)` and exits 0.
 `verify` exits 1 when a tree changed or cannot be hashed, and 2 for a name no installed plugin
-has; a plugin with no recorded digest is reported as `no digest recorded` without failing.
+has; a plugin with no recorded digest is reported as `no digest recorded` without failing. When a
+plugin directory cannot be read, what is installed is not known: `verify` and `upgrade` without a
+name, and `store list --installed`, answer for the others, say so and exit 1. A name that `verify`
+or `upgrade` does not find among the others is then not called unknown, and exits 1 too.
 
 `info` and `verify` write what a manifest and the host's config chose as text, as
 [`sbx config show`](config) writes a config: a control character, a character that reorders a
@@ -53,7 +56,8 @@ one array per kind rather than flattening them, because the distinction is load-
 the reason that verb exists, and for a broker or a signer what its own page adds, under `broker` or
 `signer`. Both say of each plugin the directory it is installed in (`dir`, the name `rm` takes), its
 `origin`, and its `integrity`: `unchanged` or `modified` since the install, `unrecorded` when no
-digest was kept, `unreadable` when the tree cannot be hashed.
+digest was kept, `unreadable` when the tree cannot be hashed. For a scheme or a name several
+plugins claim, `info` emits `"kind": "conflict"` with their directories under `plugins`, and exits 1.
 
 `store list` gives each store's `url` and pinned `key`, and marks an unconfirmed key as a field
 rather than as the `[key not confirmed elsewhere]` bracket. As in every listing, the `url` leaves out
@@ -230,7 +234,7 @@ a program configured after the install gets built.
 
 ```sh
 sbx plugins verify                     # every plugin, against the digest recorded at install
-sbx plugins verify kp                  # one; exit 1 means its tree changed
+sbx plugins verify kp                  # one; exit 1 means its tree changed or cannot be read
 sbx plugins rm kp                      # remove the plugin
 sbx plugins rm kp pass-old             # several in one call, each removed on its own
 sbx plugins store rm mine              # remove the store (installed plugins stay)

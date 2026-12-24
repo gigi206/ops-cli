@@ -47,7 +47,11 @@ another one's removal fails, it exits 1.
 Some answers about a name stay at 1, because they are about what is there rather than about
 a typo. `sbx app rm <name> --purge` exits 1 when nothing came off disk, which covers a name
 with nothing under it and an app whose live session refused the purge alike. `sbx plugins
-info <name>` exits 1 when several installed plugins claim the name. `sbx task stop <operation>`
+info <name>` exits 1 when several installed plugins claim the name. `sbx plugins verify <name>` and
+`sbx plugins upgrade <name>` exit 1 for a name they do not find while a plugin directory cannot be
+read, since whether it is installed is then not known. `sbx plugins store install <store> <plugin>`
+exits 1 for a plugin the store's cached catalogue does not list, which the next `sbx plugins store
+update` may change. `sbx task stop <operation>`
 exits 1 when the operation is declared and not running, and every `sbx task` verb exits 1 when no
 session offers operations at all. `sbx task secrets`, `status`, `logs` and `stop` also exit 1
 rather than 2 for an operation the sessions that answered do not declare, while a session that
