@@ -71,11 +71,15 @@ Each tree's **state**:
 | State | Meaning |
 |---|---|
 | `live` | a running session holds it |
-| `idle` | its project directory still exists, just not active |
-| `dead` | the project directory is gone: removable with `rm --dead` |
+| `idle` | its project directory still exists, just not active, or it went together with the directory that held it |
+| `dead` | the project directory is gone, and the directory that held it is still there: removable with `rm --dead` |
 | `markerless` | a legacy tree pre-dating marker recording (its project path is unknown) |
 | `unknown` | the session registry could not be read, so no tree's liveness was established |
 | `unreadable` | its marker is there and cannot be read, or names no usable path (empty, relative, holding a NUL byte), so its project is unknown; or its project cannot be looked at (under a directory closed to you, on a mount that does not answer), so whether it is gone is: no sweep removes it |
+
+A project on a disk that is not mounted reads `dead` too when it sat right under the mount point and
+that directory is still there. Its homes go with the tree, so mount the disk, or read the preview,
+before `rm --dead --yes`.
 
 `--json` emits the trees as a JSON array for scripting. `unreadable` on each counts the entries
 its sizes leave out.
@@ -126,11 +130,11 @@ than a tree, see [`sbx app show`](app).
 | Option | Meaning |
 |---|---|
 | `<id>...` | remove one or more named trees (the id `sbx projects list` shows) |
-| `--dead` | sweep every tree whose project directory is gone |
+| `--dead` | sweep every `dead` tree; one whose project was removed together with its parent directory reads `idle`, and goes by its id |
 | `--markerless` | also sweep markerless legacy trees (no deadness proof) |
 | `--dry-run`, `-n` | preview a targeted removal instead of removing |
 | `--yes`, `-y` | apply a `--dead` / `--markerless` sweep (they preview by default) |
-| `--gc` | after a real removal, collect the shared store's now-orphaned closures |
+| `--gc` | collect the shared store's orphaned closures once the removal is applied, whether or not a tree went; a collection that fails is named on stderr and leaves the exit code as it is |
 | `--force`, `-f` | allow removing the current project's own tree |
 
 A named `rm <id>` removes **immediately**: you named it, so it is not an accident; pass
@@ -176,7 +180,8 @@ sbx projects show 1a2b3c4d5e6f7a8b   # one tree's realized detail (store roots, 
 sbx projects rm 1a2b3c4d5e6f7a8b     # remove one named tree now
 sbx projects rm 1a2b… --dry-run      # preview it first
 
-sbx projects rm --dead --yes         # reap every tree whose project is gone
+sbx projects rm --dead               # preview the trees whose project is gone
+sbx projects rm --dead --yes         # reap them
 sbx projects rm --dead --yes --gc    # + collect the freed shared-store closures
 ```
 
