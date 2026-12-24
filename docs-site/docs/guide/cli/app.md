@@ -26,7 +26,7 @@ See also: [The app framework](../apps/) · [`[app.<name>]`](../configuration/app
 | Option | Meaning |
 |---|---|
 | `--detach` | launch in the background as a session [`sbx session`](session) can see |
-| `--observe` | record what the app does, its processes ([`sbx proc logs`](proc#logs), also streamed inline to stderr on a non-interactive foreground run under a non-enforcing `[proc]` mode) and its file writes ([`sbx fs logs`](fs#logs)); works for interactive and detached launches too, see [`sbx run`](run#observing-a-run---observe) |
+| `--observe` | record what the app does, its processes ([`sbx proc logs`](proc#logs), also streamed inline to stderr on a non-interactive foreground run under a non-enforcing `[proc]` mode and with no `[fs] scan`) and its file writes ([`sbx fs logs`](fs#logs)); works for interactive and detached launches too, see [`sbx run`](run#observing-a-run---observe) |
 | `--net-learn[=domain\|path\|exact]` | run under the app's real posture, then add the egress rules it was refused for lack of one to the app's profile (default level `domain`); see [Learning an app's egress](#learning-an-apps-egress---net-learn) |
 | `--proc-learn[=name\|path]` | run under the app's real posture, then add the programs it ran to the app's `[proc] allow` list and set `mode = "ask"` (default level `name`); see [Learning what an app runs](#learning-what-an-app-runs---proc-learn) |
 | `-g, --global` / `-l, --local` | with `--net-learn`/`--proc-learn`: write the learned rules to the global app profile / the project config (default local); refused without a learning flag |

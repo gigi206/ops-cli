@@ -100,8 +100,9 @@ pub(super) const PAGES: &[Page] = &[
                 "--observe",
                 "record what the command does: its processes (`sbx proc logs`) and its file writes in \
                  the project (`sbx fs logs`). A non-interactive run under a non-enforcing `[proc]` \
-                 mode also streams the processes on stderr, as `[sbx:exec]` lines. Such a mode \
-                 samples them, so a command shorter than a poll tick may not appear",
+                 mode and with no `[fs] scan` also streams the processes on stderr, as \
+                 `[sbx:exec]` lines. Such a run samples them, so a command shorter than a poll \
+                 tick may not appear",
             ),
             (
                 "--config <toml|@file>",
@@ -280,8 +281,9 @@ pub(super) const PAGES: &[Page] = &[
                 "--observe",
                 "record what the app does: its processes (`sbx proc logs`) and its file writes in the \
                  project (`sbx fs logs`). A non-interactive run under a non-enforcing `[proc]` mode \
-                 also streams the processes on stderr, as `[sbx:exec]` lines. Such a mode samples \
-                 them, so a command shorter than a poll tick may not appear",
+                 and with no `[fs] scan` also streams the processes on stderr, as `[sbx:exec]` \
+                 lines. Such a run samples them, so a command shorter than a poll tick may not \
+                 appear",
             ),
             (
                 "--net-learn[=domain|path|exact]",

@@ -126,7 +126,8 @@ with the time it was first seen. Where `ls`/`live` snapshot the *current* tree o
 [`[proc]`](../configuration/proc) mode. `--observe` and `mode = "observe"` poll; a mode of `enforce`
 or `ask` reads every exec exactly through the seccomp supervisor. An
 [`[fs] scan`](../configuration/fs#scan-closing-a-file-by-what-it-holds) brings the same supervisor
-up, so its session has the feed too. A session with none of these is reported as *unobserved*, not
+up, so its session has the feed too, read by the supervisor and not by the poll even where one of
+those two asks for it. A session with none of these is reported as *unobserved*, not
 shown empty. `sbx proc log` is an accepted alias.
 
 | Operand / option | Meaning |
@@ -161,10 +162,11 @@ then reports nothing rather than stalling the prompt).
 
 Under `--observe` or `mode = "observe"` the feed is populated by a short-interval `/proc` poll, so a
 process that starts and exits within one tick can be missed, and each line's verdict reads
-`observe` (it records what ran, not a decision). Under [`[proc] mode = enforce`/`ask`](../configuration/proc)
-the feed comes from the seccomp user-notification supervisor instead: **every** `execve` is captured
-exactly, and each carries its real verdict: `allow`, `deny`, `ask`, or `absent`. `ask` records that
-the `execve` was parked; the answer it got, or its timeout, is not added to the feed. What a
+`observe` (it records what ran, not a decision). Under
+[`[proc] mode = enforce`/`ask`](../configuration/proc) or an `[fs] scan` the feed comes from the
+seccomp user-notification supervisor instead: **every** `execve` is captured exactly, and each
+carries its real verdict: `allow`, `deny`, `ask`, or `absent`. `ask` records that the `execve` was
+parked; the answer it got, or its timeout, is not added to the feed. What a
 [declared operation](../configuration/task) runs in its own cage is not in this feed either:
 [`sbx task logs`](task#logs) records the invocation.
 

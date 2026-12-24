@@ -203,7 +203,7 @@ fn detached_child(
     // like a guard, the observer needs a live parent, so it forces the supervised path below even
     // with no guard (a would-be exec-replace becomes fork+wait). `inline` is false: nothing streams
     // to the redirected stderr (the session log).
-    let (exec_poll, fs) = observation_flags(&prep.cfg.proc, observe);
+    let (exec_poll, fs) = observation_flags(&prep.cfg, observe);
     let observer = (exec_poll || fs).then(|| {
         crate::sandbox::observe_feed::Observation::start(
             prep.layout.data_dir(),
@@ -219,7 +219,7 @@ fn detached_child(
     let git_watch = start_git_watch(&prep);
 
     match guard {
-        None if may_exec_replace(&prep.cfg.proc, observe, git_watch.is_some()) => {
+        None if may_exec_replace(&prep.cfg, observe, git_watch.is_some()) => {
             // exec-replace: bwrap (pid 1 of the cage's namespace) inherits the redirected stdio.
             //
             // This is the one launch that must not carry `--die-with-parent`. Replacing the daemon

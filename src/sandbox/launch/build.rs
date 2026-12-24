@@ -1321,7 +1321,7 @@ fn proc_lens<'a>(
             }
         }
     };
-    if prep.cfg.proc.enforcing() || content_lens.is_some() || prep.learn_exec {
+    if execs_supervised(&prep.cfg) || prep.learn_exec {
         // The shim is sbx's own embedded binary, laid down under the data directory. Refusing when
         // it cannot be placed is the point: the alternative would be binding some other executable
         // into the cage, which is the exposure the dedicated shim exists to remove.

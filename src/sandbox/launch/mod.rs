@@ -214,7 +214,7 @@ pub(crate) fn run(
     // Observation runs on any path where a parent sbx survives the cage. Its inline stderr feed rides
     // only the non-tty foreground path under a non-enforcing `[proc]` mode; the launches that take it
     // away are told so, and pointed at `sbx proc logs`/`sbx proc live` for the same events.
-    warn_observe_feed_absent(observe, interactive, false, &prep.cfg.proc);
+    warn_observe_feed_absent(observe, interactive, false, &prep.cfg);
 
     if cmd.is_empty() {
         // No command: open the project shell. Interactive gets the full pty shell (mise activation
@@ -257,14 +257,26 @@ pub(crate) fn run(
     }
 }
 
-/// Which observation lenses a launch runs, from its resolved `[proc]` policy and the `--observe` flag.
-/// The poll exec lens runs when observation is asked for but enforcement is **not** in effect — an
-/// enforcing launch (`enforce`/`ask`) uses the seccomp user-notification supervisor as its exec source
-/// instead, and that supervisor already owns the proc control socket, so the poll observer must not
-/// also bind it. The inotify fs lens follows the `--observe` flag. Returns `(exec_poll, fs)`.
-fn observation_flags(proc: &crate::proc_policy::ProcPolicy, observe: bool) -> (bool, bool) {
-    let exec_poll = !proc.enforcing()
-        && (observe || matches!(proc.mode, crate::proc_policy::ProcMode::Observe));
+/// Whether the configuration stands the seccomp user-notification supervisor up, which then reads
+/// every exec of the cage: an enforcing `[proc]` mode decides them there, and an `[fs] scan` reads
+/// the opens through the same listener. The build starts it on this answer and
+/// [`observation_flags`] leaves the exec feed to it on the same one, so the two never both serve
+/// the session's proc socket.
+///
+/// A learning run stands it up too, for the programs it records, and starts no observation of its
+/// own.
+fn execs_supervised(cfg: &crate::config::Resolved) -> bool {
+    cfg.proc.enforcing() || !cfg.fs.scan.is_empty()
+}
+
+/// Which observation lenses a launch runs, from its resolved configuration and the `--observe`
+/// flag. The poll exec lens runs when observation is asked for and no supervisor reads the execs
+/// ([`execs_supervised`]): that supervisor sees every exec where the poll samples them, and it owns
+/// the proc control socket, so the poll observer must not also bind it. The inotify fs lens follows
+/// the `--observe` flag. Returns `(exec_poll, fs)`.
+fn observation_flags(cfg: &crate::config::Resolved, observe: bool) -> (bool, bool) {
+    let exec_poll = !execs_supervised(cfg)
+        && (observe || matches!(cfg.proc.mode, crate::proc_policy::ProcMode::Observe));
     (exec_poll, observe)
 }
 
@@ -282,8 +294,8 @@ fn observation_flags(proc: &crate::proc_policy::ProcPolicy, observe: bool) -> (b
 /// `git_watch` is whether the launch looks at the project's git again once the cage has exited
 /// ([`crate::sandbox::fsmask::GitWatch`]), which needs this process alive at that moment just as
 /// an observer does.
-fn may_exec_replace(proc: &crate::proc_policy::ProcPolicy, observe: bool, git_watch: bool) -> bool {
-    let (exec_poll, fs) = observation_flags(proc, observe);
+fn may_exec_replace(cfg: &crate::config::Resolved, observe: bool, git_watch: bool) -> bool {
+    let (exec_poll, fs) = observation_flags(cfg, observe);
     !(exec_poll || fs || git_watch)
 }
 
@@ -315,13 +327,13 @@ fn report_git_watch(watch: Option<&crate::sandbox::fsmask::GitWatch>) {
 /// accepts it, prints nothing, and streams nothing:
 ///
 /// - an interactive terminal, where the feed would fight the command's own screen;
-/// - an enforcing `[proc]` mode, where the exec lens is the seccomp supervisor rather than the
-///   poller ([`observation_flags`] clears `exec_poll` for exactly this set of modes), so nothing
-///   feeds the inline stream;
+/// - an enforcing `[proc]` mode or an `[fs] scan`, where the exec lens is the seccomp supervisor
+///   rather than the poller ([`observation_flags`] clears `exec_poll` for exactly these launches),
+///   so nothing feeds the inline stream;
 /// - a learning run, which starts no observation of its own at all: what it records, it records for
 ///   the rules it is about to synthesize, and hands to the caller rather than to a feed.
 ///
-/// The enforcing case is worth stating plainly rather than implying a loss: the lens then sees
+/// The supervised case is worth stating plainly rather than implying a loss: the lens then sees
 /// *more* than the poller ever does, intercepting every `execve` including processes far too
 /// short-lived to appear in a sampled snapshot of `/proc`. The events exist; only the inline path is
 /// missing. Both cases therefore point at the same place to read them.
@@ -332,7 +344,7 @@ fn observe_feed_absent_reason(
     observe: bool,
     interactive: bool,
     learning: bool,
-    proc: &crate::proc_policy::ProcPolicy,
+    cfg: &crate::config::Resolved,
 ) -> Option<&'static str> {
     if !observe {
         return None;
@@ -344,10 +356,15 @@ fn observe_feed_absent_reason(
             "a `--net-learn`/`--proc-learn` run records for its own rules and starts no feed",
         );
     }
-    if proc.enforcing() {
+    if cfg.proc.enforcing() {
         return Some(
             "an enforcing `[proc]` mode watches every exec through the seccomp lens instead of the \
              inline feed",
+        );
+    }
+    if execs_supervised(cfg) {
+        return Some(
+            "an `[fs] scan` watches every exec through the seccomp lens instead of the inline feed",
         );
     }
     interactive.then_some("the inline feed is not shown for an interactive terminal")
@@ -367,9 +384,9 @@ fn warn_observe_feed_absent(
     observe: bool,
     interactive: bool,
     learning: bool,
-    proc: &crate::proc_policy::ProcPolicy,
+    cfg: &crate::config::Resolved,
 ) {
-    if let Some(reason) = observe_feed_absent_reason(observe, interactive, learning, proc) {
+    if let Some(reason) = observe_feed_absent_reason(observe, interactive, learning, cfg) {
         let where_to_look = if learning {
             "run it again without the learning flag to watch it with `sbx proc logs`/`sbx proc live`"
         } else {
@@ -476,7 +493,7 @@ fn launch_foreground(
     // Decided before the match: the same pair drives both the exec/supervise choice and the
     // observer below, so a config-declared `[proc] mode = "observe"` cannot be seen by one and
     // missed by the other.
-    let (exec_poll, fs) = observation_flags(&prep.cfg.proc, observe);
+    let (exec_poll, fs) = observation_flags(&prep.cfg, observe);
     let git_watch = start_git_watch(prep);
 
     match guard {
@@ -484,7 +501,7 @@ fn launch_foreground(
         // command's exit status becomes sbx's. The pid and its start time survive the exec, so the
         // registry record keeps matching the sandbox and is reclaimed by liveness pruning once it
         // exits.
-        None if may_exec_replace(&prep.cfg.proc, observe, git_watch.is_some()) => {
+        None if may_exec_replace(&prep.cfg, observe, git_watch.is_some()) => {
             // On success this never returns; reaching past it means exec itself failed.
             let err = exec(&prep.bwrap, &spec, &prep.cfg.limits);
             crate::diag::error(&format!("sbx: failed to launch the sandbox: {err}"));
@@ -702,7 +719,7 @@ pub(crate) fn app(
         observe,
         interactive,
         net_learn.is_some() || proc_learn.is_some(),
-        &prep.cfg.proc,
+        &prep.cfg,
     );
 
     // A learning run: launch the app under its real (unchanged) posture, capture what it was not
@@ -1019,7 +1036,7 @@ fn launch_pty_supervised(
     // With observation on, populate the exec ring + control socket so `sbx proc logs`/`sbx proc live`
     // can watch this interactive session from another terminal; held for the whole pty session and
     // torn down on exit. Never inline — this terminal belongs to the agent's TUI.
-    let (exec_poll, fs) = observation_flags(&prep.cfg.proc, observe);
+    let (exec_poll, fs) = observation_flags(&prep.cfg, observe);
     let observer = (exec_poll || fs).then(|| {
         super::observe_feed::Observation::start(
             prep.layout.data_dir(),

@@ -82,7 +82,7 @@ Both are enabled for the lifetime of a single supervised launch:
   every 300 ms and pushes each new entry (excluding `bwrap` / `systemd-run` /
   `socat` plumbing) into a per-session **exec ring**. A process chooses its own name, so one that
   takes one of those three is missing from the feed: `sbx proc ls` still shows it, and
-  `[proc] mode = enforce`/`ask` records it.
+  the seccomp supervisor described below records it.
 - **the filesystem lens**: inotify-watches the project tree and pushes every write
   into a per-session **fs ring**.
 
@@ -110,7 +110,8 @@ An interactive `sbx run` (a shell or an interactive command) already supervises;
 flag has the same effect.
 
 A launch that is **enforcing** exec policy (`[proc] mode = "enforce"` or
-`"ask"`) does not enable the exec poll: the seccomp user-notification supervisor is
+`"ask"`), or one with an [`[fs] scan`](../configuration/fs#scan-closing-a-file-by-what-it-holds),
+does not enable the exec poll: the seccomp user-notification supervisor is
 the exec source then, and it owns the proc control socket. The filesystem lens still
 runs.
 
@@ -120,9 +121,9 @@ runs.
 
 Every newly-seen cage process under the cage's root is recorded with its pid and argv.
 Under `--observe` it is a **polling** view, which catches what lives at least one tick
-(~300 ms) past spawn. Under `[proc] mode = enforce`/`ask` the seccomp supervisor records every
-`execve` instead. In a polling view, very-short-lived commands (one-shot probes that exit before the next tick) are
-missed.
+(~300 ms) past spawn. Under `[proc] mode = enforce`/`ask` or an `[fs] scan` the seccomp supervisor
+records every `execve` instead. In a polling view, very-short-lived commands (one-shot probes that
+exit before the next tick) are missed.
 
 The command's argv is **sanitised** before it leaves the lens: ASCII/Unicode control
 characters (`\n`, `\r`, `\t`, …) are replaced with spaces, and the value is capped at
@@ -179,7 +180,7 @@ lens uses.
 
 ## Honest limits
 
-- **The exec lens has two capture paths.** Under `[proc] mode = enforce|ask` the
+- **The exec lens has two capture paths.** Under `[proc] mode = enforce|ask` or an `[fs] scan` the
   seccomp user-notification supervisor captures *every* `execve` as it happens, so
   nothing short-lived is missed. The cheap `/proc` poll (used by a non-enforcing
   `observe` run) only sees a process that outlives a tick, so a command that exits in

@@ -178,6 +178,14 @@ fn an_app_argv_defers_a_text_contract_to_the_position_after_cmd() {
 
 const REV: &str = "9ae611a455b90cf061d8f332b977e387bda8e1ca";
 
+/// The configuration of a launch whose `[proc]` mode is `mode` and whose `[fs] scan` holds `scan`.
+fn launched_under(mode: crate::proc_policy::ProcMode, scan: &[&str]) -> crate::config::Resolved {
+    let mut cfg = crate::testutil::resolved_channels(None, None);
+    cfg.proc.mode = mode;
+    cfg.fs.scan = scan.iter().map(|shape| shape.to_string()).collect();
+    cfg
+}
+
 /// `--observe` is accepted on every launch, but its inline feed is emitted on one path only.
 ///
 /// Every launch that takes the feed away has to say so, because a flag that prints nothing and
@@ -189,12 +197,9 @@ const REV: &str = "9ae611a455b90cf061d8f332b977e387bda8e1ca";
 /// when the poller that feeds the stream is off, or the two drift apart.
 #[test]
 fn a_launch_that_cannot_show_the_observe_feed_says_so() {
-    use crate::proc_policy::{ProcMode, ProcPolicy};
+    use crate::proc_policy::ProcMode;
 
-    let with = |mode| ProcPolicy {
-        mode,
-        ..ProcPolicy::default()
-    };
+    let with = |mode| launched_under(mode, &[]);
 
     // The path the feed rides: asked for, no terminal to fight, a mode that leaves the poller on.
     for mode in [ProcMode::Off, ProcMode::Observe] {
@@ -225,6 +230,26 @@ fn a_launch_that_cannot_show_the_observe_feed_says_so() {
         );
     }
 
+    // An `[fs] scan` takes the poller away under every mode, the ones that leave it on by
+    // themselves included, and is named where the mode is not the reason.
+    for mode in [ProcMode::Off, ProcMode::Observe] {
+        let cfg = launched_under(mode, &["ghp_[a-z]+"]);
+        let reason = observe_feed_absent_reason(true, false, false, &cfg)
+            .unwrap_or_else(|| panic!("{mode:?}: no feed and no warning is the silent case"));
+        assert!(
+            reason.contains("an `[fs] scan`") && !reason.contains("[proc]"),
+            "{mode:?}: {reason}"
+        );
+        assert_eq!(
+            (
+                observation_flags(&cfg, true),
+                observation_flags(&cfg, false)
+            ),
+            ((false, true), (false, false)),
+            "{mode:?}: the supervisor holds the proc socket, so no poller takes it"
+        );
+    }
+
     // A terminal takes the inline feed away too, and keeps its own reason.
     let interactive = observe_feed_absent_reason(true, true, false, &with(ProcMode::Observe))
         .expect("an interactive terminal has no inline feed either");
@@ -248,12 +273,9 @@ fn a_launch_that_cannot_show_the_observe_feed_says_so() {
 
 #[test]
 fn a_learning_run_says_it_starts_no_feed_whatever_the_posture() {
-    use crate::proc_policy::{ProcMode, ProcPolicy};
+    use crate::proc_policy::ProcMode;
 
-    let with = |mode| ProcPolicy {
-        mode,
-        ..ProcPolicy::default()
-    };
+    let with = |mode| launched_under(mode, &[]);
 
     // A learning launch supervises the cage itself and starts neither lens, so `--observe` on one
     // would otherwise be accepted, print nothing and stream nothing — the exact failure
@@ -291,12 +313,9 @@ fn a_learning_run_says_it_starts_no_feed_whatever_the_posture() {
 /// can go back to reading the flag while every assertion below still holds.
 #[test]
 fn config_declared_observation_blocks_the_exec_replace_shortcut() {
-    use crate::proc_policy::{ProcMode, ProcPolicy};
+    use crate::proc_policy::ProcMode;
 
-    let with = |mode| ProcPolicy {
-        mode,
-        ..ProcPolicy::default()
-    };
+    let with = |mode| launched_under(mode, &[]);
 
     // The regression: no flag, but the policy alone turns the poll exec lens on.
     let declared = with(ProcMode::Observe);
@@ -392,7 +411,7 @@ fn the_guardless_launch_paths_ask_the_predicate_and_not_the_observe_flag() {
 
         // The pair that decides whether an observer is started at all.
         assert!(
-            body.contains("observation_flags(&prep.cfg.proc, observe)"),
+            body.contains("observation_flags(&prep.cfg, observe)"),
             "`{name}` no longer reads the resolved policy to decide observation"
         );
         // And the git watch the supervised arm exists to report: supervising for it and then
@@ -417,7 +436,7 @@ fn the_guardless_launch_paths_ask_the_predicate_and_not_the_observe_flag() {
             arms.len()
         );
         assert_eq!(
-            arms[0], "may_exec_replace(&prep.cfg.proc, observe, git_watch.is_some())",
+            arms[0], "may_exec_replace(&prep.cfg, observe, git_watch.is_some())",
             "`{name}` decides the exec-replace shortcut with `{}` instead of asking \
              `may_exec_replace`, so a config-declared `[proc] mode = \"observe\"` — which sets \
              no flag — takes the shortcut again and its observation is lost with no error",
