@@ -643,6 +643,8 @@ function wordList(field, id, get, set) {
   if (get() !== undefined && !(Array.isArray(get()) && get().every(isPlain))) return elsewhere();
   const names = field.suggest === "bundles" ? overview.bundles : null;
   const options = names && freshId();
+  // Taking the last word out may open what the list held to a few, which it then says.
+  const none = h("p", { class: "hint", role: "status", hidden: true }, field.none);
   // A line stands where its word does in the list, so each finds its word by where it is.
   const lines = h("ul", {});
   const at = (li) => [...lines.children].indexOf(li);
@@ -679,6 +681,7 @@ function wordList(field, id, get, set) {
       for (const button of buttons) button.setAttribute("aria-label", visible(button.matches(".up") ? `Move ${word.value} up` : `Remove ${word.value}`));
     });
     add.placeholder = lines.children.length ? "Add another" : field.placeholder ? `Add, for example ${field.placeholder}` : "Add";
+    none.hidden = lines.children.length > 0;
   };
   const put = (words) => {
     set([...list(), ...words]);
@@ -703,7 +706,7 @@ function wordList(field, id, get, set) {
   });
   lines.append(...list().map(line));
   number();
-  return h("div", { class: "list" }, lines, h("div", { class: "add" }, add), names && h("datalist", { id: options }, names.map((name) => h("option", { value: name }))));
+  return h("div", { class: "list" }, lines, h("div", { class: "add" }, add), field.none && none, names && h("datalist", { id: options }, names.map((name) => h("option", { value: name }))));
 }
 
 // ---------------------------------------------------------------- rules, to read

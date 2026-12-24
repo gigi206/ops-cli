@@ -1076,6 +1076,41 @@ fn a_project_is_approved_and_the_approval_taken_back() {
     assert_eq!(stage.desk.trust_word(), "untrusted");
 }
 
+/// The last program taken out of the list a credential is held to gives it to every one: the list
+/// says so where it is emptied, and the file is left with no list, which a launch reads that way.
+#[test]
+fn a_credential_held_to_no_program_says_who_is_given_it() {
+    let Some(mut stage) = Stage::open(|desk| {
+        let secret =
+            "[secret.\"api.test\"]\nfrom = \"env://TOKEN\"\nheader = \"X-Key\"\nby = [\"gh\"]\n";
+        desk.approved(secret);
+    }) else {
+        return;
+    };
+    let said = "[...document.querySelectorAll('.list > .hint')].some((line) => line.checkVisibility() && line.innerText === 'None is named: every program of the sandbox is given it.')";
+    stage.browser.goes("#/edit/project/-/credentials");
+    stage
+        .browser
+        .until("sbx.text('.page').includes('api.test')");
+    stage.browser.clicks("[...document.querySelectorAll('.entry > summary')].find((entry) => entry.innerText.includes('api.test'))");
+    stage.browser.until("sbx.named('Remove gh')");
+    assert_eq!(stage.browser.tells(said), false);
+    stage.browser.presses("Remove gh");
+    stage.browser.until(said);
+    stage.browser.presses("Save and trust");
+    stage
+        .browser
+        .until("sbx.text('body').includes('Saved and trusted')");
+    let kept = std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert!(kept.contains("X-Key") && !kept.contains("by ="), "{kept}");
+    stage
+        .browser
+        .fills("Add to Only for these programs", "curl");
+    stage.browser.press("Enter");
+    stage.browser.until(&format!("!{said}"));
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
 /// An app, a bundle and a group are each a file of their own, made from the page and deleted there.
 #[test]
 fn what_the_library_holds_is_created_and_deleted_from_the_page() {
