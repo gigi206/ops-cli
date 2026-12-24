@@ -100,9 +100,10 @@ brokers     = []                   # broker plugins whose fenced socket replaces
   dies. Give the application a placeholder before its first run.
 - `programs` names the host tools the plugin runs, **by name, never by path**: a bare
   name of letters, digits, `.`, `_`, `-` or `+`, never starting with a dot, never a
-  path. For each one sbx searches its own `PATH` (the one your shell gives it), so a
-  tool you can run is a tool the plugin can run, whatever installed it: a
-  package manager, Homebrew, a nix profile, `~/.local/bin`. The binary is bound
+  path. For each one sbx searches its own `PATH` (the one your shell gives it), so a published
+  plugin works whatever installed the tool. Its shared libraries must be ones the sandbox holds:
+  those of the host's `/usr`, or of a nix build. A Homebrew or `/opt` build is bound as one file, so
+  sbx prefers a later match on `PATH` that can load, and warns when there is none. The binary is bound
   read-only under `/run/sbx-programs/`, which leads the cage's `PATH`, so the
   script simply calls it by name.
   - Where a tool lives is a property of the machine, not of the plugin. Listing
@@ -115,7 +116,7 @@ brokers     = []                   # broker plugins whose fenced socket replaces
     scanned, so a world-writable early entry is skipped with a warning rather
     than shadowing a legitimate one further down.
   - A declared program that resolves to nothing **fails the launch**, naming it.
-    `sbx plugins info <name>` shows where each one resolves right now, so the
+    `sbx plugins info <scheme|name>` shows where each one resolves right now, so the
     answer comes before the first secret rather than during it.
   - A program that resolves **under `/nix/store`** is not a self-contained file:
     its interpreter line, its libraries and the helpers it runs are other store
@@ -193,7 +194,7 @@ brokers     = []                   # broker plugins whose fenced socket replaces
     it must not climb with `..`. A value that breaks either rule is dropped with
     a warning, and the variable with it. An unset
     variable simply leaves the manifest's own `allow_paths` in force.
-  - `sbx plugins info <name>` prints what each variable currently names, so a
+  - `sbx plugins info <scheme|name>` prints what each variable currently names, so a
     relocated store can be confirmed reachable before the first secret.
 - `brokers` names [broker plugins](../configuration/broker) whose **filtered**
   socket the resolver is given, in place of the host resource behind it. It is

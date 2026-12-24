@@ -26,6 +26,9 @@ exit status and the output streams:
 | absent | `0` | empty | a clean fall-through to the next source in the `from` chain |
 | failed | non-zero | ignored | a hard, fail-closed error: the launch aborts, and the next source is **not** tried |
 
+The plaintext must be UTF-8: anything else is a hard error, as a non-zero exit is. Encode a binary
+value.
+
 `stdin` is closed, so a resolver can never prompt for anything: everything it
 needs must come from its `[sandbox]` grant.
 
@@ -92,9 +95,13 @@ repository. A plugin is trusted by *location*, so none is installed by default:
 it only counts once it sits in `<data>/plugins/<name>/`.
 
 ```sh
+sbx plugins store add --name sbx-plugins --url https://github.com/sbx-labs/sbx-plugins --trust
 sbx plugins store install sbx-plugins pass    # then: from = "pass://github/token"
 sbx plugins store install sbx-plugins vault   # then: from = "vault://secret/myapp#password"
 ```
+
+The store is added once. `--trust` accepts the key it serves the first time;
+[Managing stores](stores#managing-stores) says how to pin one you obtained elsewhere.
 
 | Plugin | Reference form | Resolves to | Sandbox grant |
 |---|---|---|---|
@@ -116,9 +123,9 @@ each is the only party allowed to refresh its account.
 
 | Plugin | Reference form | Holds | Sandbox grant |
 |---|---|---|---|
-| `anthropic` | `anthropic://<account>` | a Claude.ai session, as `claude-code` obtains it | `programs = ["curl", "jq"]`; `network = true`; `state = true` |
-| `openai` | `openai://<account>` | an OpenAI session, as `codex` obtains it | `programs = ["curl", "jq"]`; `network = true`; `state = true` |
-| `nous` | `nous://<account>` | a Nous Portal session | `programs = ["curl", "jq"]`; `network = true`; `state = true` |
+| `anthropic-oauth` | `anthropic://<account>` | a Claude.ai session, as `claude-code` obtains it | `programs = ["curl", "jq"]`; `network = true`; `state = true` |
+| `openai-oauth` | `openai://<account>` | an OpenAI session, as `codex` obtains it | `programs = ["curl", "jq"]`; `network = true`; `state = true` |
+| `nous-oauth` | `nous://<account>` | a Nous Portal session | `programs = ["curl", "jq"]`; `network = true`; `state = true` |
 
 They are the only published plugins that declare `state = true`, because a
 rotated refresh token that is not kept costs an interactive re-login. Setting one up takes two steps a

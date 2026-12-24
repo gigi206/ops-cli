@@ -70,7 +70,7 @@ provider with a plugin.
 ### 1. Install the plugin
 
 ```sh
-sbx plugins store update sbx-plugins
+sbx plugins store add --name sbx-plugins --url https://github.com/sbx-labs/sbx-plugins --trust
 sbx plugins store install sbx-plugins openai-oauth
 sbx plugins info openai        # the scheme, the grant, and where its state lives
 ```
