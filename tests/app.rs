@@ -1742,6 +1742,61 @@ fn prune_stale_keeps_what_a_neighbour_with_nothing_installed_asks_for() {
     );
 }
 
+/// A launch looks for the tools of its project's mise file in the app's home: a per-project home
+/// holds them, and a global app takes one from its home before it installs its own. A version that
+/// file asks for is kept in either, though the home's own record names another; without the file, the
+/// record alone answers.
+#[test]
+fn prune_stale_keeps_in_a_home_what_a_projects_mise_file_asks_for() {
+    for global in [true, false] {
+        let fx = Project::new("app");
+        fx.write_profile(
+            "demo-app",
+            "cmd = \"demo\"\n\n[packages]\nkeep = \"mise:aqua:demo/keep\"\n",
+        );
+        let tree = fx.data_home.path().join("sbx/projects/testproj");
+        let home = if global {
+            // What says the app was launched in the project: its pool there.
+            std::fs::create_dir_all(tree.join("apps/demo-app/mise/plugins")).unwrap();
+            fx.app_home("demo-app")
+        } else {
+            std::fs::create_dir_all(&tree).unwrap();
+            tree.join("apps/demo-app/home")
+        };
+        std::fs::write(tree.join("project"), fx.proj.path().as_os_str().as_bytes()).unwrap();
+        let tool = home.join(".local/share/mise/installs/aqua-demo-keep");
+        for version in ["1.0.0", "2.0.0"] {
+            std::fs::create_dir_all(tool.join(version)).unwrap();
+            std::fs::write(tool.join(version).join("bin"), "x").unwrap();
+        }
+        std::fs::create_dir_all(home.join(".config/mise")).unwrap();
+        std::fs::write(
+            home.join(".config/mise/config.toml"),
+            "[tools]\n\"aqua:demo/keep\" = \"2.0.0\"\n",
+        )
+        .unwrap();
+        let asks = fx.proj.path().join("mise.toml");
+        std::fs::write(&asks, "[tools]\n\"aqua:demo/keep\" = \"1.0.0\"\n").unwrap();
+
+        let prune = || fx.run(&["app", "prune", "demo-app", "--stale", "--yes"]);
+        let out = prune();
+        assert!(out.status.success(), "global {global}: {}", text(&out));
+        assert!(
+            tool.join("1.0.0").is_dir(),
+            "global {global}: the version the project asks for was deleted: {}",
+            text(&out)
+        );
+        std::fs::remove_file(&asks).unwrap();
+        let out = prune();
+        assert!(out.status.success(), "global {global}: {}", text(&out));
+        assert!(
+            !tool.join("1.0.0").exists() && tool.join("2.0.0").is_dir(),
+            "global {global}: {}",
+            text(&out)
+        );
+    }
+}
+
 /// The project's apps are listed to find those neighbours. A listing that cannot be read leaves the
 /// pool alone and says so: read as no neighbours, it would delete what one of them asks to keep.
 #[test]
@@ -1842,6 +1897,18 @@ fn prune_stale_lists_a_version_under_the_project_home_it_is_in() {
         "[tools]\n\"aqua:demo/keep\" = \"2.0.0\"\n",
     )
     .unwrap();
+    // What the project asks for is part of the answer. A tree that does not name its project cannot
+    // be asked, so its version is left alone, and the run says that it was.
+    let out = fx.run(&["app", "prune", "demo-app", "--stale", "--yes"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(version.is_dir(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("project testproj home: the project"),
+        "{}",
+        text(&out)
+    );
+    let marker = fx.data_home.path().join("sbx/projects/testproj/project");
+    std::fs::write(&marker, fx.proj.path().as_os_str().as_bytes()).unwrap();
 
     let out = fx.run(&["app", "prune", "demo-app", "--stale"]);
     assert!(out.status.success(), "{}", text(&out));

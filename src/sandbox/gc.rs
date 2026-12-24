@@ -1926,39 +1926,99 @@ pub(crate) fn prune_app_tools(home: &Path, declared: &[&str], apply: bool) -> Ve
     pruned
 }
 
-/// The version specs a mise config's `[tools]` table carries, keyed by the tool's
-/// [`mise_key`](super::inspect::mise_key) so a caller can look one up from the directory name on
-/// disk, which reduces to the same key.
+/// What the mise files that govern a pool ask for: the version specs of each tool, by its
+/// [`mise_key`](super::inspect::mise_key), so one is looked up from the directory name on disk,
+/// which reduces to the same key.
 ///
 /// `"aqua:anthropics/claude-code" = "2.1.266"` yields `aquaanthropicsclaudecode -> ["2.1.266"]`.
 /// A spec may name a version, or an alias (`latest`, `2`) the pool resolves; both are kept verbatim,
-/// since resolving one needs the pool this is matched against. A table entry whose value is not a
-/// string (mise accepts an inline table for options) contributes its `version` field when it has
-/// one, and nothing otherwise: a spec that cannot be read must not narrow what is considered wanted.
+/// since resolving one needs the pool this is matched against.
+///
+/// A tool asked for in a form that names no entry of the pool ([`entry_named`]) is **unknown**, and
+/// stays so whatever the other files say of it: the version that form resolves to cannot be told
+/// from the ones nothing asks for.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct ToolSpecs(std::collections::BTreeMap<String, Option<Vec<String>>>);
+
+impl ToolSpecs {
+    /// Adds what a file asks of `tool`, `None` when it cannot be told.
+    fn ask(&mut self, tool: &str, versions: Option<Vec<String>>) {
+        self.add(super::inspect::mise_key(tool), versions);
+    }
+
+    fn add(&mut self, key: String, versions: Option<Vec<String>>) {
+        let known = self.0.entry(key).or_insert_with(|| Some(Vec::new()));
+        match (known.as_mut(), versions) {
+            (Some(known), Some(more)) => known.extend(more),
+            _ => *known = None,
+        }
+    }
+
+    /// Adds what another file asks for.
+    pub(crate) fn extend(&mut self, other: Self) {
+        for (key, versions) in other.0 {
+            self.add(key, versions);
+        }
+    }
+
+    /// The specs of the tool `key`, or `None` when no file asks for it or it is unknown.
+    fn known(&self, key: &str) -> Option<&[String]> {
+        self.0.get(key)?.as_deref()
+    }
+}
+
+/// The entry of a tool's install directory that a version written `text` names: `text` itself, a
+/// version or one of the links mise writes beside it, or what follows `prefix:`, which mise links
+/// there too. `None` for a form that names none by its own text: a commit (`ref:main`), a version
+/// counted back from another (`sub-1:27`), a path, a template, a range.
+fn entry_named(text: &str) -> Option<String> {
+    let name = text.strip_prefix("prefix:").unwrap_or(text);
+    let plain = name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'));
+    plain.then(|| name.to_string())
+}
+
+/// The entries a value of the `[tools]` table names: a string, a table of options with the version
+/// under `version` or `prefix`, or a list of either. `None` when it is anything else, holds
+/// anything else, or names nothing.
+fn entries_named(value: &toml::Value) -> Option<Vec<String>> {
+    match value {
+        toml::Value::String(text) => Some(vec![entry_named(text)?]),
+        toml::Value::Table(options) => {
+            let version = options.get("version").or_else(|| options.get("prefix"))?;
+            Some(vec![entry_named(version.as_str()?)?])
+        }
+        toml::Value::Array(values) if !values.is_empty() => {
+            let each: Option<Vec<_>> = values.iter().map(entries_named).collect();
+            Some(each?.concat())
+        }
+        _ => None,
+    }
+}
+
+/// The [`ToolSpecs`] of a home's mise config, its `[tools]` table.
 ///
 /// The file sits in the cage's writable home, so it is read through
 /// [`super::inspect::read_cage_file`]. An absent file yields nothing. Anything else that is not a
 /// readable TOML file within [`super::inspect::CAGE_MISE_CONFIG_CAP`] is an error, not an empty
 /// answer: what it asks for is unknown, and a sweep that read it as nothing would delete what it
 /// asks to keep.
-pub(crate) fn mise_tool_specs(
-    path: &Path,
-) -> io::Result<std::collections::BTreeMap<String, Vec<String>>> {
+pub(crate) fn mise_tool_specs(path: &Path) -> io::Result<ToolSpecs> {
     match super::inspect::read_cage_file(path, super::inspect::CAGE_MISE_CONFIG_CAP)? {
         Some(body) => tool_specs_of(path, &body),
-        None => Ok(std::collections::BTreeMap::new()),
+        None => Ok(ToolSpecs::default()),
     }
 }
 
 /// [`mise_tool_specs`] for a mise file of the project, read through the gate the trust hash reads
 /// it with ([`crate::config::safety::read_safe_bytes`]): a regular file of ours, bounded, a link
 /// followed as it would be for the `.sbx.toml` beside it. The same answers otherwise.
-pub(crate) fn project_mise_tool_specs(
-    path: &Path,
-) -> io::Result<std::collections::BTreeMap<String, Vec<String>>> {
+pub(crate) fn project_mise_tool_specs(path: &Path) -> io::Result<ToolSpecs> {
     match crate::config::safety::read_safe_bytes(path) {
         Ok(body) => tool_specs_of(path, &body),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(std::collections::BTreeMap::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ToolSpecs::default()),
         Err(e) => Err(e),
     }
 }
@@ -1966,12 +2026,8 @@ pub(crate) fn project_mise_tool_specs(
 /// The `[tools]` specs of a mise config's bytes, as [`mise_tool_specs`] describes them, or the
 /// lines of a `.tool-versions`, the one mise file that is not TOML. A body that does not parse is
 /// an error naming `path` and not its content, which the cage wrote.
-fn tool_specs_of(
-    path: &Path,
-    body: &[u8],
-) -> io::Result<std::collections::BTreeMap<String, Vec<String>>> {
-    let mut specs: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
+fn tool_specs_of(path: &Path, body: &[u8]) -> io::Result<ToolSpecs> {
+    let mut specs = ToolSpecs::default();
     let unparsable = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1991,10 +2047,8 @@ fn tool_specs_of(
                 .unwrap_or_default()
                 .split_whitespace();
             if let Some(tool) = words.next() {
-                specs
-                    .entry(super::inspect::mise_key(tool))
-                    .or_default()
-                    .extend(words.map(str::to_string));
+                let versions: Option<Vec<_>> = words.map(entry_named).collect();
+                specs.ask(tool, versions.filter(|named| !named.is_empty()));
             }
         }
         return Ok(specs);
@@ -2004,19 +2058,7 @@ fn tool_specs_of(
         return Ok(specs);
     };
     for (key, value) in tools {
-        let entry = specs.entry(super::inspect::mise_key(key)).or_default();
-        match value {
-            toml::Value::String(v) => entry.push(v.clone()),
-            toml::Value::Array(vs) => {
-                entry.extend(vs.iter().filter_map(|v| v.as_str().map(str::to_string)));
-            }
-            toml::Value::Table(t) => {
-                if let Some(v) = t.get("version").and_then(toml::Value::as_str) {
-                    entry.push(v.to_string());
-                }
-            }
-            _ => {}
-        }
+        specs.ask(key, entries_named(value));
     }
     Ok(specs)
 }
@@ -2035,13 +2077,12 @@ pub(crate) struct PrunedVersion {
 /// Remove, from a mise `installs/` directory, the versions no activation asks for — `sbx app prune
 /// --stale`.
 ///
-/// `wanted` maps a tool's [`mise_key`](super::inspect::mise_key) to the version specs the
-/// activations that govern this pool carry for it. A spec is resolved *against the pool*: mise
+/// `wanted` holds the version specs the activations that govern this pool carry. A spec is resolved *against the pool*: mise
 /// writes `latest`, `2` and `2.1` as symlinks beside the version directory they name, so a spec is
 /// matched by following the entry it names rather than by comparing strings, and a pool whose
 /// `latest` points elsewhere does not keep a version alive under that name.
 ///
-/// A tool with **no** spec is left entirely alone. Having no spec does not mean nothing wants it: it
+/// A tool with **no** spec, or one that is unknown ([`ToolSpecs`]), is left entirely alone. Having no spec does not mean nothing wants it: it
 /// equally means the activation that does was not among the files read, and deleting on that
 /// reading would take a tool a project still asks for. What an app does not declare at all is
 /// [`prune_app_tools`]'s question, answered from the app's config rather than from this pool.
@@ -2058,7 +2099,7 @@ pub(crate) struct PrunedVersion {
 pub(crate) fn prune_stale_versions(
     anchor: &Path,
     rel: &Path,
-    wanted: &std::collections::BTreeMap<String, Vec<String>>,
+    wanted: &ToolSpecs,
     apply: bool,
 ) -> Vec<PrunedVersion> {
     use std::os::unix::ffi::OsStrExt;
@@ -2069,7 +2110,7 @@ pub(crate) fn prune_stale_versions(
     };
     let listing = PathBuf::from(format!("/proc/self/fd/{}", root.as_raw_fd()));
     for tool in super::inspect::mise_installed_in(&listing) {
-        let Some(specs) = wanted.get(&super::inspect::mise_key(&tool.name)) else {
+        let Some(specs) = wanted.known(&super::inspect::mise_key(&tool.name)) else {
             continue;
         };
         let Ok(name) = std::ffi::CString::new(tool.dir_name.as_bytes()) else {
@@ -2080,10 +2121,7 @@ pub(crate) fn prune_stale_versions(
         };
         let tool_dir = PathBuf::from(format!("/proc/self/fd/{}", tool_fd.as_raw_fd()));
         // Each spec names an entry in the tool's directory: the version itself, or an alias link to
-        // it. Reading the link is what makes `latest` mean the version it currently points at. A spec
-        // is the cage's text too, and one that is absolute or climbs with `..` is joined somewhere
-        // else; what it finds only ever adds to the versions kept, so it can keep one, never remove
-        // one.
+        // it. Reading the link is what makes `latest` mean the version it currently points at.
         let mut live: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for spec in specs {
             let named = tool_dir.join(spec);
@@ -3680,6 +3718,78 @@ mod tests {
         }
     }
 
+    /// What an activation that names `versions` of `tool` asks for.
+    fn asking(tool: &str, versions: &[&str]) -> ToolSpecs {
+        let mut specs = ToolSpecs::default();
+        let versions = versions.iter().map(|v| v.to_string()).collect();
+        specs.ask(tool, Some(versions));
+        specs
+    }
+
+    /// Every way a mise file asks for a version keeps that version, or the whole tool where its text
+    /// does not say which entry of the pool it means: none is read as asking for nothing. Another
+    /// file naming a version of the same tool does not make the first one's known.
+    #[test]
+    fn stale_prune_never_drops_what_a_file_asks_for_in_a_form_of_its_own() {
+        let known = [
+            ("node = \"2\"", vec!["1.0.0"]),
+            ("node = \"prefix:2\"", vec!["1.0.0"]),
+            ("node = { prefix = \"2\" }", vec!["1.0.0"]),
+            (
+                "node = { version = \"2\", os = [\"linux\"] }",
+                vec!["1.0.0"],
+            ),
+            ("node = [{ version = \"2\" }]", vec!["1.0.0"]),
+            ("node = [\"1.0.0\", { version = \"2\" }]", vec![]),
+            ("node = [\"1.0.0\", \"prefix:2\"]", vec![]),
+        ];
+        let unknown = [
+            "node = \"ref:main\"",
+            "node = { ref = \"main\" }",
+            "node = \"sub-1:3\"",
+            "node = \"path:/usr\"",
+            "node = { path = \"/usr\" }",
+            "node = \"{{ env.NODE }}\"",
+            "node = \"..\"",
+            "node = []",
+            "node = [\"1.0.0\", { path = \"/usr\" }]",
+            "node = 2",
+        ];
+        let dropped = |wanted: &ToolSpecs| -> Vec<String> {
+            let tmp = TmpDir::new();
+            pool_with(
+                &tmp.path().join("installs"),
+                "node",
+                &["1.0.0", "2.1.0"],
+                &[("1", "1.0.0"), ("2", "2.1.0"), ("latest", "2.1.0")],
+            );
+            prune_stale_versions(tmp.path(), Path::new("installs"), wanted, true)
+                .into_iter()
+                .map(|p| p.version)
+                .collect()
+        };
+        let read =
+            |name: &str, body: &str| tool_specs_of(Path::new(name), body.as_bytes()).unwrap();
+        for (line, stale) in known {
+            let specs = read("mise.toml", &format!("[tools]\n{line}\n"));
+            assert_eq!(dropped(&specs), stale, "{line}");
+        }
+        for line in unknown {
+            let mut specs = read("mise.toml", &format!("[tools]\n{line}\n"));
+            assert!(dropped(&specs).is_empty(), "{line}");
+            specs.extend(asking("node", &["2.1.0"]));
+            assert!(dropped(&specs).is_empty(), "{line}, then a version");
+            let mut specs = asking("node", &["2.1.0"]);
+            specs.extend(read("mise.toml", &format!("[tools]\n{line}\n")));
+            assert!(dropped(&specs).is_empty(), "a version, then {line}");
+        }
+        for line in ["node", "node ref:main", "node 1.0.0 path:/usr"] {
+            let specs = read(".tool-versions", line);
+            assert!(dropped(&specs).is_empty(), "{line}");
+        }
+        assert_eq!(dropped(&read(".tool-versions", "node 2")), ["1.0.0"]);
+    }
+
     /// The version an activation names stays and the others go. This is the whole verb: a pool
     /// carrying a version nothing asks for is holding it for no reader.
     #[test]
@@ -3687,10 +3797,7 @@ mod tests {
         let tmp = TmpDir::new();
         let installs = tmp.path().join("installs");
         pool_with(&installs, "demo-tool", &["1.0.0", "2.0.0"], &[]);
-        let wanted = std::collections::BTreeMap::from([(
-            crate::sandbox::inspect::mise_key("demo-tool"),
-            vec!["2.0.0".to_string()],
-        )]);
+        let wanted = asking("demo-tool", &["2.0.0"]);
 
         let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true);
 
@@ -3716,10 +3823,7 @@ mod tests {
         let installs = tmp.path().join("installs");
         let raw = "1.0\rfake";
         pool_with(&installs, "demo-tool", &[raw, "2.0.0"], &[]);
-        let wanted = std::collections::BTreeMap::from([(
-            crate::sandbox::inspect::mise_key("demo-tool"),
-            vec!["2.0.0".to_string()],
-        )]);
+        let wanted = asking("demo-tool", &["2.0.0"]);
 
         let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true);
 
@@ -3746,10 +3850,7 @@ mod tests {
         let installs = tmp.path().join("installs");
         let raw = "1.0\rfake";
         pool_with(&installs, "demo-tool", &[raw], &[("latest", raw)]);
-        let wanted = std::collections::BTreeMap::from([(
-            crate::sandbox::inspect::mise_key("demo-tool"),
-            vec!["latest".to_string()],
-        )]);
+        let wanted = asking("demo-tool", &["latest"]);
 
         let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true);
 
@@ -3769,10 +3870,7 @@ mod tests {
         let tmp = TmpDir::new();
         let installs = tmp.path().join("installs");
         pool_with(&installs, "demo-tool", &["3.1.4"], &[("latest", "3.1.4")]);
-        let wanted = std::collections::BTreeMap::from([(
-            crate::sandbox::inspect::mise_key("demo-tool"),
-            vec!["latest".to_string()],
-        )]);
+        let wanted = asking("demo-tool", &["latest"]);
 
         let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true);
 
@@ -3792,10 +3890,7 @@ mod tests {
         let tmp = TmpDir::new();
         let installs = tmp.path().join("installs");
         pool_with(&installs, "unmentioned", &["1.0.0"], &[]);
-        let wanted = std::collections::BTreeMap::from([(
-            "other-tool".to_string(),
-            vec!["9.9.9".to_string()],
-        )]);
+        let wanted = asking("other-tool", &["9.9.9"]);
 
         let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true);
 
@@ -3818,10 +3913,7 @@ mod tests {
             &["1.0.0", "2.0.0"],
             &[("latest", "1.0.0"), ("2", "2.0.0")],
         );
-        let wanted = std::collections::BTreeMap::from([(
-            crate::sandbox::inspect::mise_key("demo-tool"),
-            vec!["2.0.0".to_string()],
-        )]);
+        let wanted = asking("demo-tool", &["2.0.0"]);
 
         let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true);
 
@@ -3839,10 +3931,10 @@ mod tests {
     /// A directory `victim` outside every pool, holding a version-shaped `v1` with a file in it: what a
     /// link planted in a pool points the sweep at. An activation naming `victim` at a version that
     /// does not exist makes every directory under it stale.
-    fn victim_under(outside: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
+    fn victim_under(outside: &Path) -> ToolSpecs {
         std::fs::create_dir_all(outside.join("victim/v1")).unwrap();
         std::fs::write(outside.join("victim/v1/keep.txt"), b"mine").unwrap();
-        std::collections::BTreeMap::from([("victim".to_string(), vec!["none".to_string()])])
+        asking("victim", &["none"])
     }
 
     /// Neither a preview nor an applied sweep of the pool `rel` names under `anchor` reaches
@@ -3905,7 +3997,7 @@ mod tests {
 
         // What reads as nothing, and what reads as specs, through either reader.
         for read in [mise_tool_specs, project_mise_tool_specs] {
-            assert!(read(&at("absent")).unwrap().is_empty());
+            assert_eq!(read(&at("absent")).unwrap(), ToolSpecs::default());
         }
         std::fs::write(
             at("config.toml"),
@@ -3916,8 +4008,8 @@ mod tests {
             assert_eq!(
                 read(&at("config.toml"))
                     .unwrap()
-                    .get(&crate::sandbox::inspect::mise_key("aqua-demo-keep")),
-                Some(&vec!["1.0.0".to_string()])
+                    .known(&crate::sandbox::inspect::mise_key("aqua-demo-keep")),
+                Some(&["1.0.0".to_string()][..])
             );
         }
         // The one mise file of a project that is not TOML is read in its own format.
@@ -3928,13 +4020,13 @@ mod tests {
         .unwrap();
         let specs = project_mise_tool_specs(&at(".tool-versions")).unwrap();
         assert_eq!(
-            specs.get(&crate::sandbox::inspect::mise_key("node")),
-            Some(&vec!["20.1.0".to_string(), "18.0.0".to_string()])
+            specs.known(&crate::sandbox::inspect::mise_key("node")),
+            Some(&["20.1.0".to_string(), "18.0.0".to_string()][..])
         );
         // Found under the directory mise installs it in, as the sweep looks it up.
         assert_eq!(
-            specs.get(&crate::sandbox::inspect::mise_key("github-vinhnx-vt-code")),
-            Some(&vec!["1.0.0".to_string()])
+            specs.known(&crate::sandbox::inspect::mise_key("github-vinhnx-vt-code")),
+            Some(&["1.0.0".to_string()][..])
         );
 
         std::fs::write(at("broken.toml"), "[tools\n").unwrap();

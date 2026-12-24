@@ -2697,6 +2697,35 @@ fn app_pools_or_say(
     }
 }
 
+/// What the mise files of the project the tree `id` belongs to ask for, or `None` when there is no
+/// such project to ask.
+///
+/// A tree with no marker, or one that cannot be read, belongs to a project this cannot name. One
+/// whose project directory is gone is removed whole by `sbx projects rm --dead`, which is the verb
+/// for it. Neither says what a pool in the tree is asked to keep, so such a pool is left alone: to
+/// guess would be to delete on a reading that was never made.
+fn project_tool_specs(
+    layout: &store::Layout,
+    id: &str,
+) -> std::io::Result<Option<sandbox::ToolSpecs>> {
+    let tree = layout.data_dir().join("projects").join(id);
+    let Ok(Some(project)) = sandbox::read_marker(&tree) else {
+        return Ok(None);
+    };
+    if !sandbox::directory_at(&project)? {
+        return Ok(None);
+    }
+    // The files the config adds are read whatever its verdict: a version kept for a file no launch
+    // reads is the side a sweep that deletes errs on.
+    let config = project.join(crate::config::PROJECT_CONFIG);
+    let config_bytes = crate::config::safety::read_safe_bytes(&config).unwrap_or_default();
+    let mut specs = sandbox::ToolSpecs::default();
+    for file in crate::trust::mise_files_for(&config, &config_bytes) {
+        specs.extend(sandbox::project_mise_tool_specs(&file)?);
+    }
+    Ok(Some(specs))
+}
+
 /// `sbx app prune <name>|--all [--stale] [--drop <entry>]... [--reset] [--yes]`: remove the mise
 /// tools an app's home(s) carry that the app's config does **not** declare — the `installed
 /// (undeclared)` leftovers `sbx app show` surfaces (a former profile's tool, or one added by hand).
@@ -2760,6 +2789,8 @@ fn app_prune(args: &[OsString]) -> ExitCode {
     // The `--stale` sweeps left alone because a file that says what to keep was there but could
     // not be read, each with the reason.
     let mut unread: Vec<String> = Vec::new();
+    // Those left alone because the project whose files would say it is gone, or not named.
+    let mut unasked: Vec<String> = Vec::new();
     // The apps whose undeclared tools are left alone because the configuration that declares them
     // cannot be read whole as it stands.
     let mut held: Vec<String> = Vec::new();
@@ -2971,11 +3002,45 @@ fn app_prune(args: &[OsString]) -> ExitCode {
         if !stale {
             continue;
         }
-        // A home's own activation record governs its own pool, and nothing else reaches it. One that
-        // is there but cannot be read leaves the pool alone: an unknown answer is not an empty one.
+        let pools = match sandbox::inspect::app_per_project_mise_pools(layout.data_dir(), app_name)
+        {
+            Ok(pools) => pools,
+            Err(e) => {
+                unread.push(format!("{shown}: {e}"));
+                continue;
+            }
+        };
+        // A home's pool is governed by its own activation record, and by the mise file of each project
+        // whose tools a launch looks for there: the project of a per-project home, which installs
+        // them in it, and every project a global app was launched in, whose cages take a tool from
+        // the app's home before they install it. One that is there but cannot be read leaves the pool
+        // alone: an unknown answer is not an empty one.
         for home in &homes {
-            let specs = match sandbox::mise_tool_specs(&home.dir.join(".config/mise/config.toml")) {
-                Ok(specs) => specs,
+            let wanted = || -> std::io::Result<Option<sandbox::ToolSpecs>> {
+                let mut specs =
+                    sandbox::mise_tool_specs(&home.dir.join(".config/mise/config.toml"))?;
+                if let Some(id) = &home.project_id {
+                    let Some(asked) = project_tool_specs(&layout, id)? else {
+                        return Ok(None);
+                    };
+                    specs.extend(asked);
+                } else {
+                    // A project that is gone, or that its tree does not name, launches nothing that
+                    // would miss a version, so it does not hold back the pool the others share.
+                    for pool in &pools {
+                        if let Some(asked) = project_tool_specs(&layout, &pool.project_id)? {
+                            specs.extend(asked);
+                        }
+                    }
+                }
+                Ok(Some(specs))
+            };
+            let specs = match wanted() {
+                Ok(Some(specs)) => specs,
+                Ok(None) => {
+                    unasked.push(format!("{shown} {}", home_location(home)));
+                    continue;
+                }
                 Err(e) => {
                     unread.push(format!("{shown} {}: {e}", home_location(home)));
                     continue;
@@ -2999,19 +3064,7 @@ fn app_prune(args: &[OsString]) -> ExitCode {
         // A per-project pool is governed by two files: the app's own activation record, which is
         // app-global and stays in its home, and the project's mise file, where a `mise use` without
         // `-g` writes. Reading only the first would call stale a version the project asks for.
-        for pool in app_pools_or_say(layout.data_dir(), app_name, &mut had_error) {
-            let tree = layout.data_dir().join("projects").join(&pool.project_id);
-            // A tree with no marker, or one that cannot be read, belongs to a project this cannot
-            // name: its pool is left alone, the safe side for a sweep that deletes.
-            let Ok(Some(project)) = sandbox::read_marker(&tree) else {
-                continue;
-            };
-            // The project directory is gone, so its mise file cannot be read and what it asked for
-            // is unknown. A tree in that state is removed whole by `sbx projects rm --dead`, which
-            // is the verb for it; guessing here would delete on a reading that was never made.
-            if !project.is_dir() {
-                continue;
-            }
+        for pool in &pools {
             let activation_of = |app: &str| {
                 layout
                     .data_dir()
@@ -3022,18 +3075,11 @@ fn app_prune(args: &[OsString]) -> ExitCode {
             // Every file below is read or the pool is left alone: the specs are a union, so one file
             // that was there and not read would narrow it, and the sweep would delete a version
             // that file asks to keep.
-            let wanted = || -> std::io::Result<std::collections::BTreeMap<String, Vec<String>>> {
-                let mut specs = sandbox::mise_tool_specs(&activation_of(app_name))?;
-                // The files the config adds are read whatever its verdict: a version kept for a
-                // file no launch reads is the side a sweep that deletes errs on.
-                let config = project.join(crate::config::PROJECT_CONFIG);
-                let config_bytes =
-                    crate::config::safety::read_safe_bytes(&config).unwrap_or_default();
-                for file in crate::trust::mise_files_for(&config, &config_bytes) {
-                    for (tool, versions) in sandbox::project_mise_tool_specs(&file)? {
-                        specs.entry(tool).or_default().extend(versions);
-                    }
-                }
+            let wanted = || -> std::io::Result<Option<sandbox::ToolSpecs>> {
+                let Some(mut specs) = project_tool_specs(&layout, &pool.project_id)? else {
+                    return Ok(None);
+                };
+                specs.extend(sandbox::mise_tool_specs(&activation_of(app_name))?);
                 // And the other apps of this project, because `[apps] share_install_pools` lets one
                 // resolve out of another's pool: a tool this app equipped once and no longer asks
                 // for may be the one a neighbour found here and therefore never installed itself,
@@ -3046,14 +3092,16 @@ fn app_prune(args: &[OsString]) -> ExitCode {
                 for neighbour in
                     sandbox::inspect::project_apps(layout.data_dir(), &pool.project_id, app_name)?
                 {
-                    for (tool, versions) in sandbox::mise_tool_specs(&activation_of(&neighbour))? {
-                        specs.entry(tool).or_default().extend(versions);
-                    }
+                    specs.extend(sandbox::mise_tool_specs(&activation_of(&neighbour))?);
                 }
-                Ok(specs)
+                Ok(Some(specs))
             };
             let specs = match wanted() {
-                Ok(specs) => specs,
+                Ok(Some(specs)) => specs,
+                Ok(None) => {
+                    unasked.push(format!("{shown} {}", pool_location(&pool.project_id)));
+                    continue;
+                }
                 Err(e) => {
                     unread.push(format!("{shown} {}: {e}", pool_location(&pool.project_id)));
                     continue;
@@ -3071,6 +3119,13 @@ fn app_prune(args: &[OsString]) -> ExitCode {
             "app prune: skipped {line} — a live session holds that home"
         ));
         had_error = true;
+    }
+    // Not a failure: such a tree is `sbx projects rm`'s to remove, whole.
+    for line in &unasked {
+        diag::note(&format!(
+            "app prune: {line}: the project it belongs to is gone or unknown, so its stale versions \
+             are left alone"
+        ));
     }
     for line in &unread {
         diag::note(&format!(

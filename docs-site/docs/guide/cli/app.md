@@ -665,10 +665,14 @@ because a global app's install pool is scoped per project (see
 version equipped there stays behind when the app's own record moves on.
 
 Two files are read to decide: the app's activation record, which is app-global and lives in its
-home, and the project's mise file, where a `mise use` without `-g` writes. An alias such as
+home, and the project's mise file, where a `mise use` without `-g` writes. The pool in the app's
+home answers for more than one project: a cage takes a tool from it before installing its own, so
+the mise file of every project the app has a pool in is read for it too. An alias such as
 `latest` or `2` is resolved **against the pool**, by following the link mise wrote beside the
 version, rather than compared as text: a pool whose `latest` points at the version an activation
-names is asking for it.
+names is asking for it. `prefix:2` is read as `2`. A version written in a form that does not say
+which entry of the pool it means (`ref:main`, `sub-1:27`, a `path`, a template) keeps every version
+of that tool.
 
 A third source joins them for a per-project pool: the activation record of every other app that
 has run in the same project, whether or not it installed anything there. Where the project sets
@@ -684,8 +688,9 @@ list of apps cannot be read leaves the pool alone, as an unreadable file below d
 
 What it deliberately leaves alone: a tool no activation mentions at all (that may mean the file
 asking for it was not among those read, and a tool the app does not declare is what plain
-`prune` is for), and a pool whose project directory is gone (its tree is removed whole by
-[`sbx projects rm --dead`](projects#rm)).
+`prune` is for), and a pool or a per-project home whose project directory is gone, or whose tree
+does not name its project. Each of those is named in a note; its tree is removed whole by
+[`sbx projects rm`](projects#rm).
 
 A pool is read below the home or the pool directory without following any symlink. The agent
 writes both the pool and the activation record that decides what is stale, so a link there would
