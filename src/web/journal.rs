@@ -86,12 +86,15 @@ fn ended(data_dir: &Path, args: &Since) -> Answer {
     // A project whose folder is gone has no key left to look under.
     let key = args.project.as_deref().map(project_key);
     let kept = key.and_then(Result::ok).and_then(|key| {
-        let session = finished::recorded(data_dir, &key, pid, ticks)?;
+        let session = finished::known(data_dir, &key, pid, ticks)?;
         Some((key, session))
     });
     let mut rows = Vec::new();
     let mut stand = Vec::new();
-    if let Some((key, _)) = kept.as_ref().filter(|_| args.after.is_empty()) {
+    // One that left only what it printed recorded nothing of what it did.
+    let recorded = |(_, session): &&(String, Json)| session["did"] == true;
+    let recorded = kept.as_ref().filter(recorded);
+    if let Some((key, _)) = recorded.filter(|_| args.after.is_empty()) {
         for feed in feeds_for(data_dir, pid) {
             stand.push(match feed.recorded(data_dir, key, pid, ticks) {
                 Recorded::Rows(held, cut) => {

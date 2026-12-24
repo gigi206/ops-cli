@@ -329,10 +329,15 @@ the search keeps the lines that hold a text.
 - When the session ends, the lines stay until you leave the page. When it kept a record, **Read all
   it did** reads the whole of it in their place.
 
-A session that has ended is listed under **Finished**, on the Sessions page, when it ran with
-[`[observe] record`](../configuration/observe) and in the project the page is on. **What it did**
-reads its record, in the same lines, with what it did not record and why. The page keeps the latest
-2000 lines there too, and [`sbx logs`](logs) reads all of them.
+The sessions of the project that have ended are listed under **Finished**, on the Sessions page,
+with what each left:
+
+- **What it did**, when it ran with [`[observe] record`](../configuration/observe). Its record is
+  read in the same lines, with what it did not record and why. The page keeps the latest 2000 lines
+  there too, and [`sbx logs`](logs) reads all of them.
+- **What it printed**, when it ran in the background. Its [log](session#logs) outlives it, and the
+  hundred most recent are kept. When the kernel gave one PID to two sessions, the log is the first
+  one's: the second is listed for its record alone.
 
 ### Output
 
@@ -343,7 +348,7 @@ earlier output is not shown. A session that has a terminal prints on it, and has
 The page shows text. Colours, cursor moves and window titles are left out, and a line the program
 writes again, such as a progress bar, is shown as it was written last. The screen of a full-screen
 program does not read well this way: [`sbx session logs`](session#logs) replays it in a terminal,
-with every byte as it was printed, and still reads the output of a session that has ended.
+with every byte as it was printed.
 
 ## Connections
 

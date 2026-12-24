@@ -1609,9 +1609,9 @@ pub(super) const PAGES: &[Page] = &[
             stops. It can be given settings of its own for that launch, and learn what its app\n\
             needs. The sessions of the machine are listed, with what each runs, and can be\n\
             stopped or given a rule, and a shell is opened in one as `sbx session attach` does\n\
-            it. What one does is followed as it happens, in the lines `sbx logs` shows, or read\n\
-            once it has ended when it kept a record, and so is what a detached one prints as it\n\
-            comes, without its colours and cursor moves.\n\n\
+            it. What one does is followed as it happens, in the lines `sbx logs` shows, and so\n\
+            is what a detached one prints, without its colours and cursor moves. Both are read\n\
+            once it has ended too: what it did when it kept a record, and what it printed.\n\n\
             `sbx upgrade` is run there too, for the project or for one app, or as a dry run\n\
             first. What it says is shown as it goes, and it can be stopped. `self` is left to\n\
             the terminal.\n\n\

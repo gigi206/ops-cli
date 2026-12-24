@@ -230,6 +230,7 @@ fn every_page_can_be_read() {
             ticks: 1,
         };
         was.execs(&desk.data_dir()).push(1, "git status");
+        printed(&desk.data_dir(), &desk.project(), (4321, 1), "built\n");
     }) else {
         return;
     };
@@ -828,7 +829,7 @@ fn what_the_library_holds_is_created_and_deleted_from_the_page() {
 }
 
 /// A session in the background, which is `sleep`, and what it is said to have printed.
-fn asleep(data: &std::path::Path, project: PathBuf, printed: &str) -> std::process::Child {
+fn asleep(data: &std::path::Path, project: PathBuf, text: &str) -> std::process::Child {
     let child = Command::new("sleep").arg("120").spawn().expect("sleep");
     let session = Session {
         project,
@@ -839,11 +840,28 @@ fn asleep(data: &std::path::Path, project: PathBuf, printed: &str) -> std::proce
         detached: true,
     };
     Registry::at(data).register(&session).unwrap();
-    let log = sandbox::detach_log_path(data, child.id());
-    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
-    let header = format!("=== sbx session {} started=2 ===\n", child.id());
-    std::fs::write(log, header + printed).unwrap();
+    let named = (session.pid, session.start_ticks);
+    printed(data, &session.project, named, text);
     child
+}
+
+/// The log of the session a pid and a start time name, which ran in the background and printed
+/// `text`.
+fn printed(
+    data: &std::path::Path,
+    project: &std::path::Path,
+    (pid, ticks): (u32, u64),
+    text: &str,
+) {
+    let launched = sandbox::Launched {
+        ticks,
+        app: None,
+        project: project.to_str().unwrap().to_string(),
+    };
+    let log = sandbox::detach_log_path(data, pid);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let header = sandbox::session_header(pid, 2, Some(&launched));
+    std::fs::write(log, format!("{header}\n{text}")).unwrap();
 }
 
 /// The card of the session `pid` among the ones of the page.
@@ -947,8 +965,12 @@ fn what_a_session_does_and_prints_is_read_then_it_is_stopped() {
     assert!(!child.wait().unwrap().success());
     stage.browser.until(&format!("!{}", card(child.id())));
 
-    // Neither kept a record, and the page leads to what has the next ones keep one.
-    stage.browser.reads("None of this project left a record.");
+    // What it printed is still read, and the page leads to what has the next ones keep a record.
+    stage
+        .browser
+        .clicks("document.querySelector('.ended a[href$=\"/output\"]')");
+    stage.browser.reads("listening on 3000");
+    stage.browser.presses("Activity");
     stage.browser.presses("the setting for it");
     stage
         .browser
@@ -1047,12 +1069,19 @@ fn a_session_that_ended_is_found_again_and_read_whole() {
             pid,
             ticks,
         };
+        // One that ran in the background and recorded nothing.
+        printed(
+            data,
+            &project,
+            (4321, 1),
+            "\u{1b}[1mbuilt\u{1b}[0m in 3 s\n",
+        );
         let gone = was(std::process::id(), 1);
         gone.execs(data).push(1, "git status");
         let unread = record_path(&fs_control_dir(data), gone.pid, gone.ticks);
         std::fs::create_dir_all(unread).unwrap();
         // The ones that run keep a record too.
-        let child = child.insert(asleep(data, project.clone(), ""));
+        let child = child.insert(asleep(data, project.clone(), "all green\n"));
         let ticks = |pid| read_start_ticks(pid).unwrap();
         let brief = was(child.id(), ticks(child.id())).execs(data);
         brief.push(1, "npm test");
@@ -1074,7 +1103,7 @@ fn a_session_that_ended_is_found_again_and_read_whole() {
         stage
             .browser
             .tells("document.querySelectorAll('.ended').length"),
-        1
+        2
     );
     stage.browser.clicks("sbx.named('What it did')");
     stage.browser.reads("git status");
@@ -1102,6 +1131,42 @@ fn a_session_that_ended_is_found_again_and_read_whole() {
     stage.browser.until(&format!("!{running} && {ended}"));
     stage.browser.clicks(&ended);
     stage.browser.reads("npm test");
+    // It left both, and each of the two pages leads to the other.
+    stage.browser.presses("Output");
+    stage.browser.reads("all green");
+    stage.browser.reads("This session has ended.");
+    stage.browser.presses("Activity");
+    stage.browser.reads("npm test");
+
+    // One left what it printed alone, and one what it did alone.
+    stage.browser.goes("#/sessions");
+    let only = |pid: u32| {
+        format!(
+            "[...document.querySelectorAll('.ended')].find((row) => row.querySelector('a[href*=\"/{pid}/\"]'))?.innerText"
+        )
+    };
+    stage
+        .browser
+        .until(&format!("!{}.includes('What it did')", only(4321)));
+    stage.browser.until(&format!(
+        "!{}.includes('What it printed')",
+        only(std::process::id())
+    ));
+    stage
+        .browser
+        .clicks("document.querySelector('.ended a[href*=\"/4321/\"]')");
+    stage.browser.reads("built in 3 s");
+    stage.browser.presses("Activity");
+    stage
+        .browser
+        .reads("This project has no record of what it did.");
+    stage
+        .browser
+        .goes(&format!("#/activity/{}/1/output", std::process::id()));
+    stage
+        .browser
+        .reads("What it printed is not on this machine any more.");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 
     // One that ends while it is read has lines here already: the whole of it takes their place.
     machine.execs.push(1, "cargo build");

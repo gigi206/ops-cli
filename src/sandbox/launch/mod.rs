@@ -90,8 +90,11 @@ use session::{launch_display_name, render_gui_stop_hint};
 
 pub(crate) use build::{RUNTIME_DIR_ENV, WAYLAND_DISPLAY_ENV};
 pub(crate) use credentials::{Brokered, CredentialProbe};
+#[cfg(test)]
+pub(crate) use detach::{Launched, session_header};
 pub(crate) use detach::{
-    SessionHeader, announced_session, away_from_the_terminal, detach_log_path, parse_session_header,
+    SessionHeader, announced_session, away_from_the_terminal, detach_log_path, logged_sessions,
+    parse_session_header,
 };
 pub(crate) use reclaim::{gc, superseded_reclaimable_hint};
 pub(crate) use roll::{

@@ -1528,10 +1528,11 @@ let lost;
 let listening;
 let turnOfLive = 0;
 
-/** Ask the sessions what they run and hold, now and again after a while. */
 /** The project of each session seen running, which what it leaves behind is filed under. */
 const projects = new Map();
+const projectOf = (pid, start) => projects.get(`${pid}/${start}`) ?? project;
 
+/** Ask the sessions what they run and hold, now and again after a while. */
 async function listen() {
   clearTimeout(listening);
   const turn = ++turnOfLive;
@@ -1823,16 +1824,17 @@ let readFinished = () => {};
 /** The sessions of the project that ended and left something to read. */
 function drawFinished() {
   const box = h("section", { "aria-label": "Finished sessions" });
-  const row = ({ pid, start, name, age }) => h("div", { class: "ended" },
+  const row = ({ pid, start, name, age, did, printed }) => h("div", { class: "ended" },
     h("b", {}, name), h("span", { class: "about" }, `process ${pid}, ${ago(age)}`),
-    h("a", { href: `#/activity/${pid}/${enc(start)}` }, "What it did"));
+    did && h("a", { href: `#/activity/${pid}/${enc(start)}` }, "What it did"),
+    printed && h("a", { href: `#/activity/${pid}/${enc(start)}/output` }, "What it printed"));
   const read = async () => {
     let list;
     try {
       const { sessions } = await call("finished", { project });
       list = sessions.length
-        ? [h("p", { class: "help" }, "The ones of this project, with when each last did something."), ...firstOf(sessions.map(row), "session")]
-        : [h("p", { class: "help" }, "None of this project left a record. One is kept of each session when ", h("a", { href: RECORDS }, "the setting for it"), " is on.")];
+        ? [h("p", { class: "help" }, "The ones of this project, with when each last did or printed something."), ...firstOf(sessions.map(row), "session")]
+        : [h("p", { class: "help" }, "None of this project left anything to read. What a session prints is kept when it runs in the background, and what it does when ", h("a", { href: RECORDS }, "the setting for it"), " is on.")];
     } catch (error) {
       list = [unread(error.message)];
     }
@@ -1998,7 +2000,7 @@ function sessionHead(here, lead, past) {
     if (session ?? was) title.textContent = visible((session ?? was).name);
     if (was) about.textContent = past;
     // What a session prints is read here only when it has no terminal of its own.
-    views.hidden = here === "Activity" && !session?.detached;
+    views.hidden = here === "Activity" && !(session?.detached || was?.printed);
   };
   update();
   return { update, el: [h("div", { class: "titled" }, title, views), h("p", { class: "lead" }, about, " ", h("a", { href: "#/sessions" }, "All sessions"))] };
@@ -2196,10 +2198,9 @@ function drawActivity() {
     which.replaceChildren(...["all", ...read].map((feed) => h("button", { type: "button", "aria-pressed": String(only === feed), onclick: () => { only = feed; drawWhich(); box.filter(); $(`[aria-pressed="true"]`, which).focus(); } }, FEEDS[feed] ?? "All")));
   };
 
-  const of = () => projects.get(`${pid}/${start}`) ?? project;
-  keepAsking("journal", log, () => ({ pid, start, project: of(), after }), (answer) => {
+  keepAsking("journal", log, () => ({ pid, start, project: projectOf(pid, start), after }), (answer) => {
     ({ ended, left } = answer);
-    kept = Boolean(answer.session);
+    kept = Boolean(answer.session?.did);
     whole = kept && answer.feeds.length > 0;
     if (whole) box.empty = "Nothing it did is in it.";
     for (const feed of answer.feeds) {
@@ -2261,7 +2262,7 @@ function lineWriter(log) {
 /** What a detached session prints, as text: a page has no terminal to act on the rest. */
 function drawOutput() {
   const { pid, start } = route;
-  const head = sessionHead("Output", "What it prints, as it comes.");
+  const head = sessionHead("Output", "What it prints, as it comes.", "What it printed.");
   const box = lineBox(`What ${nameOf(pid, start)} prints`, () => true, "Nothing yet. What it prints shows here as it comes.");
   const { log } = box;
   const tools = h("div", { class: "tools" }, box.find);
@@ -2270,27 +2271,34 @@ function drawOutput() {
   let from = null;
   let ended = false;
   let refused = false;
+  /** Whether what it printed is on disk, and whether some of it is not on this page. */
+  let kept = true;
+  let cut = false;
   let lost;
   const lines = lineWriter(log);
 
   box.tell = () => {
-    box.el.hidden = tools.hidden = (ended || refused) && !log.children.length;
+    box.el.hidden = tools.hidden = (!kept || refused) && !log.children.length;
     tally.replaceChildren(box.count());
     say(state,
       unread(lost),
       ended && h("div", { class: "notice" }, h("p", {}, "This session has ended."),
-        h("p", { class: "help" }, h("code", {}, `sbx session logs ${pid}`), " still reads what it printed.")));
+        !kept && h("p", { class: "help" }, "What it printed is not on this machine any more. Only a session that runs in the background leaves it there, and the latest hundred of them are kept."),
+        cut && h("p", { class: "help" }, "All of it is read with ", h("code", {}, `sbx session logs ${pid} --all`), ".")));
   };
 
-  keepAsking("output", log, () => ({ pid, start, from }), (answer) => {
+  keepAsking("output", log, () => ({ pid, start, project: projectOf(pid, start), from }), (answer) => {
+    ({ ended } = answer);
+    kept = answer.text !== null;
+    cut ||= answer.cut;
+    if (ended) box.empty = "It printed nothing.";
     box.add(() => {
       if (answer.cut) lines.skip();
-      return lines.write(answer.text);
+      return lines.write(answer.text ?? "");
     });
     from = answer.next;
-    ({ ended } = answer);
     lost = undefined;
-    head.update();
+    head.update(answer.session);
     box.tell();
     return ended;
   }, (why, no) => { lost = why; refused = no; box.tell(); });

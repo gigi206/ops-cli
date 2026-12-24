@@ -510,6 +510,37 @@ pub(crate) fn parse_session_header(line: &[u8]) -> Option<SessionHeader> {
     })
 }
 
+/// The most of a log read for its first line: a header with the longest path there is.
+const SESSION_LOG_HEAD_MAX: u64 = 8 * 1024;
+
+/// The session each log under `data_dir` was opened for, by the header it starts with, and when the
+/// log was last written to.
+///
+/// No other header of a log is read. The first one is there before anything the session prints; a
+/// later one, in the log of a pid that was given again, may be a line some session printed, and a
+/// cage could then have itself listed in a project it never ran in. A log that cannot be read, that
+/// starts with no header, or whose name is not that session's is left out.
+pub(crate) fn logged_sessions(data_dir: &Path) -> Vec<(SessionHeader, std::time::SystemTime)> {
+    use std::io::Read as _;
+    // Only the directory is wanted of it, which every pid shares.
+    let any = detach_log_path(data_dir, 0);
+    let Some(logs) = any.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return Vec::new();
+    };
+    let opened_for = |path: PathBuf| {
+        let log = File::open(&path).ok()?;
+        let written = log.metadata().ok()?.modified().ok()?;
+        let mut head = Vec::new();
+        log.take(SESSION_LOG_HEAD_MAX).read_to_end(&mut head).ok()?;
+        let line = &head[..head.iter().position(|b| *b == b'\n')?];
+        let header = parse_session_header(line)?;
+        (path == detach_log_path(data_dir, header.pid)).then_some((header, written))
+    };
+    logs.flatten()
+        .filter_map(|log| opened_for(log.path()))
+        .collect()
+}
+
 /// The most detached-session logs kept in `<data>/logs`, counting the one a launch is opening.
 ///
 /// A session's log outlives its session on purpose, so `sbx session logs <id>` can still read it
