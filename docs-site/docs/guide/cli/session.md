@@ -50,7 +50,7 @@ Three rules, and each verb follows the one that fits it:
 |---|---|---|
 | resolves **one** session ([`sbx logs`](logs) and its per-lens siblings, [`sbx proc ls`](proc), [`sbx proc live`](proc)) | this project's sole live session, or (the `logs` views) its records | that live session, whatever project it belongs to |
 | loads a **live rule** ([`sbx net allow`](net), [`sbx proc deny`](proc), [`sbx proc rules`](proc)) | this project's sessions; `--all` widens to every project | not taken |
-| lists **many** sessions at once ([`sbx net logs`](net), [`sbx net live`](net), [`sbx net pending`](net), [`sbx proc pending`](proc), [`sbx task logs`](task)) | every live session; `-a <app>` narrows where offered | not taken |
+| lists **many** sessions at once ([`sbx net logs`](net), [`sbx net live`](net), [`sbx net pending`](net), [`sbx proc pending`](proc), [`sbx task logs`](task)) | every live session; `-a <app>` narrows where offered | not taken, except by `sbx task logs --session <id>`, which reads that one |
 
 The split is what each command can *show you*. A view of one session has to pick, so it picks in the
 project you are standing in; a listing of many is already an inventory, and an inventory that hid
@@ -70,7 +70,7 @@ killed session self-heals rather than lingering. An app session shows its app na
 can tell which sessions are agents. `sbx session list` is an accepted alias.
 
 Sessions are created by [`sbx run --detach`](run), [`sbx app run --detach`](app), and
-interactive [`sbx run`](run) / [`sbx app`](app) launches. The [web console](web#start-a-session)
+every foreground [`sbx run`](run) / [`sbx app run`](app) launch, on a terminal or not. The [web console](web#start-a-session)
 starts detached ones. The registry is
 liveness-validated by `(pid, start_time)` to defeat pid reuse. See
 [Sessions](../housekeeping/sessions).
@@ -95,9 +95,9 @@ path as it is.
 
 `--json` emits the same listing as a document, which is what a script wants: it carries the
 registry's own values rather than this table's, so the age is a number of seconds instead of `2m`
-and an unknowable one is `null` instead of `?`. With no live session it is an empty array, never
-the "no active sandbox sessions" line, so a caller does not have to tell that apart from a parse
-failure.
+and an unknowable one is `null` instead of `?`. With no live session its `sessions` array is empty,
+and the "no active sandbox sessions" line is never printed, so a caller does not have to tell that
+apart from a parse failure.
 
 ```sh
 sbx session ls --json | jq -r '.sessions[] | select(.detached) | .pid'
@@ -119,7 +119,9 @@ sbx session logs <id> [-f|--follow] [-n|--lines <N>] [--all]
 Show a **detached** session's output. A session started with `--detach` has no terminal, so
 its stdout and stderr are redirected to `<data>/logs/<id>.log`; this reads that file back. A
 foreground session has no log, its output is on the terminal that started it, and the
-[`MODE` column](#ls) says which is which. `sbx session log` is an accepted alias.
+[`MODE` column](#ls) says which is which. Asked for a live foreground session, `logs` says so and
+exits 1; an id with neither a log nor a live session exits 2. `sbx session log` is an accepted
+alias.
 
 A log outlives the session that wrote it, so it can still be read once the session is gone.
 The **hundred most recent** are kept: opening a new one removes the oldest beyond that, which
@@ -170,8 +172,8 @@ for the whole file.
 
 ### The two lines sbx writes itself
 
-Everything in the file is the agent's, except two kinds of line. Both are marked `=== … ===`
-and both are written before the agent's first byte:
+Everything in the file is the agent's, except what sbx says about the run. Two kinds of line are
+marked `=== … ===`, and both are written before the agent's first byte:
 
 ```
 === sbx session 12345 started=1786539487 ===
@@ -190,13 +192,20 @@ Both are written before the agent's first byte, so `-n <N>` will not show them o
 agent has printed more than N lines: it is a tail, and the notes are at the head. Read
 without `-n` when you want them.
 
+What sbx has to say once the agent runs is an ordinary `sbx: warning:` line among the agent's
+output: a refusal, where [no desktop notification can be
+shown](../configuration/notify#where-the-notification-goes), and what sbx finds [changed in the
+project's git](../configuration/fs#read-only-without-an-entry-the-project-config-and-git) once the
+cage has exited.
+
 The honest limit: the agent writes into this same file and can print a line that looks like
 either marker. That hides its own earlier output from the default view, which `--all` still
 shows; it is not a boundary the agent can cross.
 
 > **Note.** The hundred-log ceiling is the only pruning: neither [`sbx gc`](gc) nor session
 > teardown removes a log. The ceiling never counts out the log of a session still running, so
-> the directory holds more than a hundred while more sessions than that run at once.
+> the directory holds more than a hundred while more sessions than that run at once. A session whose
+> launch said it could not be recorded is not known to be running, so its log can be trimmed.
 
 If you lose the id, the launch message is the only place it is reported: `sbx session ls` can
 only show sessions that are still alive. Failing that, list the directory:
@@ -235,8 +244,10 @@ in-cage rc, so it does not re-run `mise activate`; declared tools and the base t
 launch `PATH` and resolve, but a tool the agent activated purely at runtime may not be.
 
 `attach` provisions nothing and reads no config: it enters namespaces the cage already built.
-The joined shell or command **re-applies the cage's confinement**: the same seccomp denylist,
-`no_new_privs`, and dropped capabilities (none of that is inherited across `setns`). It enters
+The joined shell or command **re-applies the cage's confinement**: the full seccomp denylist,
+`no_new_privs`, and dropped capabilities (none of that is inherited across `setns`). A syscall the
+project re-permits with [`[seccomp] allow`](../configuration/seccomp) stays refused here, so a
+debugger that works for the agent does not work in an attach. It enters
 the cage's mounts and network too, so `[fs] deny` and the egress rules hold for it. The process that
 enters is also
 made non-dumpable before it joins: until the command starts it is still `sbx`, holding your
@@ -248,8 +259,9 @@ environment and its own descriptors, and the cage's processes cannot read either
   around the command the session runs, which a joined process is not under: what you run here is
   neither refused, asked about nor logged by them, and a program the agent left on its `PATH` runs
   outside them if you call it. `attach` warns when the session has such rules;
-- the cage's cgroup resource limits (memory/task caps): an inspection shell runs in
-  its own scope, so it is not bounded by the agent's OOM ceiling.
+- the cage's cgroup resource limits (memory/task caps): an inspection shell stays in the cgroup of
+  the terminal you attach from, so it is not bounded by the agent's OOM ceiling, nor by one of its
+  own.
 
 It needs a live session; if
 the session has exited, `attach` says so (run `sbx session ls` to list live ones). Type
@@ -345,8 +357,8 @@ sbx session attach 12345 -- ps aux           # …or just ask it one question
 sbx session stop 12345                       # SIGTERM, then SIGKILL after 10s
 ```
 
-Two things worth separating: `logs` reads what the agent *printed* (plus [the two lines sbx
-writes itself](#the-two-lines-sbx-writes-itself)), which survives on disk for a detached
+Two things worth separating: `logs` reads what the agent *printed* (plus [what sbx says
+about the run](#the-two-lines-sbx-writes-itself)), which survives on disk for a detached
 session; `fs`/`proc`/`net logs` read what it *did*, which lives in the supervisor's memory
 and is gone when the session exits, unless [`[observe] record`](../configuration/observe) keeps
 it on disk. If a run needs a durable record of its actions, set that before the launch, or pipe
