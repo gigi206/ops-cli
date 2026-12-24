@@ -4502,13 +4502,10 @@ mod tests {
         // The marker's path reaches the stub through its environment, so the script names no
         // fixture path, whatever the fixture root holds.
         let marker = base.path().join("forked.pid");
-        std::fs::write(
+        crate::testutil::write_executable(
             &git,
             "#!/bin/sh\nsleep 600 &\necho $! > \"$SBX_TEST_MARKER\"\nexec sleep 600\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         // The bound under test is `CLONE_DEADLINE`; waiting five minutes to see it is not a test,
         // so the deadline is exercised through the same call with a short one and the constant is

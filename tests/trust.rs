@@ -1332,7 +1332,6 @@ fn a_trust_that_could_not_be_recorded_names_the_file_to_trust() {
 #[test]
 fn a_file_no_launch_reads_a_marker_for_has_no_trust_recorded() {
     use std::ffi::OsStr;
-    use std::os::unix::fs::PermissionsExt;
     let (state, config, proj) = (
         TmpDir::new("trust"),
         TmpDir::new("trust"),
@@ -1464,8 +1463,7 @@ fn a_file_no_launch_reads_a_marker_for_has_no_trust_recorded() {
         std::fs::copy(&from, &to).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
     }
     let editor = config.path().join("append");
-    std::fs::write(&editor, "#!/bin/sh\nprintf '# edited\\n' >> \"$1\"\n").unwrap();
-    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(&editor, "#!/bin/sh\nprintf '# edited\\n' >> \"$1\"\n");
     let out = sbx()
         .args(["config", "edit", "-c", "other.toml"])
         .current_dir(proj.path())
@@ -1496,7 +1494,6 @@ fn a_file_no_launch_reads_a_marker_for_has_no_trust_recorded() {
 /// from anywhere else.
 #[test]
 fn a_file_the_projects_config_links_to_is_written_under_the_links_gate() {
-    use std::os::unix::fs::PermissionsExt;
     const STOP: &str = "app `my`: uses a bundle whose `deny` entries (`evil.example`)";
     let (state, config, proj, away) = (
         TmpDir::new("trust"),
@@ -1517,12 +1514,10 @@ fn a_file_the_projects_config_links_to_is_written_under_the_links_gate() {
     std::os::unix::fs::symlink("shared/x.toml", &link).unwrap();
     // An editor that saves an app folding in a bundle with `deny` entries, which a launch stops on.
     let editor = config.path().join("save");
-    std::fs::write(
+    common::write_executable(
         &editor,
         "#!/bin/sh\nprintf '[app.my]\\ncmd = \"true\"\\nuse = [\"b\"]\\n' >> \"$1\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let run_in = |dir: &std::path::Path, args: &[&str]| {
         let out = sbx()
             .args(args)

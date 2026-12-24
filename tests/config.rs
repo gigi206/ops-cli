@@ -75,10 +75,8 @@ impl Project {
     /// the two the characters of the fixture root decide, and a root holding a space or a quote
     /// would hand the shell a command it cannot read.
     fn stage_editor(&self, script: &str) -> &'static str {
-        use std::os::unix::fs::PermissionsExt;
         let editor = self.proj.path().join("fake-editor.sh");
-        std::fs::write(&editor, script).unwrap();
-        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&editor, script);
         "./fake-editor.sh"
     }
 }

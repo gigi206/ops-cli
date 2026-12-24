@@ -2152,12 +2152,10 @@ fn the_project_lane_installs_what_is_missing_and_the_app_lane_pins() {
     }
     let dir = TmpDir::new();
     let mise = dir.path().join("mise");
-    std::fs::write(
+    crate::testutil::write_executable(
         &mise,
         "#!/bin/sh\necho \"mise $*\" >> \"$SBX_TEST_RECORD\"\n[ \"$1\" != where ]\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&mise, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
 
     let mut cfg = crate::testutil::resolved_channels(None, None);
     cfg.mise = Some(crate::config::MiseConfig {

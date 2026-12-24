@@ -292,16 +292,14 @@ fn the_project_lane_installs_only_the_tokens_mise_where_does_not_resolve() {
     let mise = dir.path().join("mise");
     // `where -- <token>`: resolved when the token is listed, an error past the one exit code mise
     // uses for a token it cannot resolve when the token says so, and unresolved otherwise.
-    std::fs::write(
+    crate::testutil::write_executable(
         &mise,
         "#!/bin/sh\necho \"mise $*\" >> \"$SBX_TEST_RECORD\"\n\
          if [ \"$1\" = where ]; then\n\
          case \" $SBX_TEST_PRESENT \" in *\" $3 \"*) exit 0;; esac\n\
          case \"$3\" in *broken*) exit 7;; esac\n\
          exit 1\nfi\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&mise, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
     let tokens = vec![
         "core:demo-runtime@2".to_string(),
         "aqua:example/demo-tool@latest".to_string(),
@@ -408,12 +406,10 @@ fn a_failed_project_install_names_the_project_pool_grant_when_asked() {
     let dir = crate::testutil::TmpDir::new();
     let mise = dir.path().join("mise");
     // `where` resolves nothing, so every token is missing; `install` exits with the code asked for.
-    std::fs::write(
+    crate::testutil::write_executable(
         &mise,
         "#!/bin/sh\ncase \"$1\" in where) exit 1;; install) exit \"$SBX_TEST_INSTALL_RC\";; esac\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&mise, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
     for (suggest, install_rc, printed) in
         [(true, "1", true), (true, "0", false), (false, "1", false)]
     {
@@ -596,14 +592,12 @@ fn wrap_mise_equip_pins_the_app_global_data_dir_for_the_global_lane() {
 /// with to `$SBX_TEST_RECORD`, so a run of the generated script reports the value each half
 /// actually saw rather than the value the script text appears to set.
 fn recording_stub(path: &std::path::Path, tag: &str) {
-    std::fs::write(
+    crate::testutil::write_executable(
         path,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '{tag}=%s\\n' \"${{MISE_DATA_DIR-unset}}\" >> \"$SBX_TEST_RECORD\"\n"
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
 }
 
 #[test]
@@ -671,12 +665,10 @@ fn running_the_equip_script_gives_mise_the_pinned_dir_and_the_command_the_ambien
 
 /// A stand-in `mise` that appends its whole argv, one line per call, to `$SBX_TEST_RECORD`.
 fn argv_recording_stub(path: &std::path::Path) {
-    std::fs::write(
+    crate::testutil::write_executable(
         path,
         "#!/bin/sh\necho \"mise $*\" >> \"$SBX_TEST_RECORD\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
 }
 
 #[test]
@@ -1180,16 +1172,6 @@ fn host_env_bin() -> PathBuf {
         .expect("a coreutils bin directory on PATH")
 }
 
-/// Write `body` to `path` as an executable file (a stub used to drive the flake-equip script).
-#[cfg(test)]
-fn write_exec(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, body).unwrap();
-    let mut perms = std::fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(path, perms).unwrap();
-}
-
 #[test]
 fn wrap_flake_equip_falls_back_to_the_last_good_build_when_a_pinned_build_fails() {
     // The headline of the fallback feature, run for real: when the content-keyed build
@@ -1203,7 +1185,7 @@ fn wrap_flake_equip_falls_back_to_the_last_good_build_when_a_pinned_build_fails(
     // stops the second attempt.
     let calls = tmp.path().join("nixcalls");
     let fake_nix = tmp.path().join("nix");
-    write_exec(
+    crate::testutil::write_executable(
         &fake_nix,
         &format!(
             "#!/bin/sh\necho call >> {}\nexit 1\n",
@@ -1294,8 +1276,8 @@ fn the_equip_preambles_change_nothing_of_the_commands_environment() {
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink("/nonexistent/python", bin.join("python")).unwrap();
     std::fs::create_dir_all(tmp.path().join("built/bin")).unwrap();
-    write_exec(&tmp.path().join("mise"), "#!/bin/sh\n[ \"$1\" != where ]\n");
-    write_exec(
+    crate::testutil::write_executable(&tmp.path().join("mise"), "#!/bin/sh\n[ \"$1\" != where ]\n");
+    crate::testutil::write_executable(
         &tmp.path().join("nix"),
         "#!/bin/sh\nfor last; do :; done\nln -s \"$PWD/built\" \"$last\"\n",
     );
@@ -1356,7 +1338,7 @@ fn wrap_flake_equip_builds_again_after_a_failure_with_no_good_build() {
     std::fs::create_dir_all(tmp.path().join("built/bin")).unwrap();
     // Fails until `online` exists, then leaves the out-link a build does.
     let fake_nix = tmp.path().join("nix");
-    write_exec(
+    crate::testutil::write_executable(
         &fake_nix,
         "#!/bin/sh\n[ -e online ] || exit 1\nfor last; do :; done\nln -s \"$PWD/built\" \"$last\"\n",
     );
@@ -1407,7 +1389,7 @@ fn wrap_flake_equip_hard_fails_when_a_build_fails_and_no_good_build_exists() {
     let flake = tmp.path().join("flake");
     std::fs::create_dir_all(&flake).unwrap();
     let fake_nix = tmp.path().join("nix");
-    write_exec(&fake_nix, "#!/bin/sh\nexit 1\n");
+    crate::testutil::write_executable(&fake_nix, "#!/bin/sh\nexit 1\n");
 
     let good = flake.join("tool"); // does NOT exist
     let target = flake.join("tool-deadbeef");

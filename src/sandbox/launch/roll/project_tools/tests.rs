@@ -103,13 +103,11 @@ fn the_project_tools_roll_walks_each_home_that_keeps_its_own_copy() {
 /// A stand-in `mise` that appends its argv and the two variables the roll sets to
 /// `$SBX_TEST_RECORD`, one line per call.
 fn recording_mise(path: &Path) {
-    std::fs::write(
+    crate::testutil::write_executable(
         path,
         "#!/bin/sh\necho \"trusted=${MISE_TRUSTED_CONFIG_PATHS-unset} \
          prune=${MISE_UPGRADE_AUTO_PRUNE-unset} mise $*\" >> \"$SBX_TEST_RECORD\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
 }
 
 /// The roll's command trusts the project's mise file, which mise otherwise ignores and then reports

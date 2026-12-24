@@ -764,12 +764,8 @@ fn plane_and_client_inner(
     let engine = match launcher {
         None => super::super::task::TaskEngine::inventory_only(tasks),
         Some(body) => {
-            use std::os::unix::fs::PermissionsExt as _;
             let path = data.path().join("launcher");
-            std::fs::write(&path, format!("#!{}\n{body}\n", bash.display()))
-                .expect("write the launcher");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .expect("make the launcher executable");
+            crate::testutil::write_executable(&path, &format!("#!{}\n{body}\n", bash.display()));
             super::super::task::TaskEngine::inventory_with_launcher(tasks, path)
         }
     };
@@ -1069,7 +1065,6 @@ fn plane_with_launcher(body: &str) -> Option<(TmpDir, TaskPlane, PathBuf)> {
 /// The tree has to be real: the directory's path is derived from the project's canonical
 /// location, so an engine pointed at a path that does not exist cannot claim one at all.
 fn plane_with_output(body: &str) -> Option<(TmpDir, TmpDir, TaskPlane)> {
-    use std::os::unix::fs::PermissionsExt;
     let bash = crate::pathfind::find_on_path("bash")?;
     let socat = crate::pathfind::find_on_path("socat")?;
     let head = crate::pathfind::find_on_path("head")?;
@@ -1077,9 +1072,7 @@ fn plane_with_output(body: &str) -> Option<(TmpDir, TmpDir, TaskPlane)> {
     let project = TmpDir::new();
 
     let launcher = data.path().join("launcher");
-    std::fs::write(&launcher, format!("#!{}\n{body}", bash.display())).expect("the launcher");
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
-        .expect("make the launcher executable");
+    crate::testutil::write_executable(&launcher, &format!("#!{}\n{body}", bash.display()));
 
     let mut task = probe_task();
     task.output = true;
