@@ -12,12 +12,12 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// `program` in a project of `home`, which holds the directories of its user too, under the terminal
-/// `pty`.
+/// `pty`. What else it inherits is held as [`common::pin_inherited_environment`] says.
 fn in_terminal(program: &str, home: &Path, pty: &Pty) -> Command {
     let project = home.join("shop");
     std::fs::create_dir_all(&project).unwrap();
     let mut command = Command::new(program);
-    command
+    common::pin_inherited_environment(&mut command)
         .current_dir(project)
         .stdin(pty.stdio())
         .stdout(pty.stdio())
