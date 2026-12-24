@@ -2220,7 +2220,8 @@ pub(super) const PAGES: &[Page] = &[
             (
                 "--all",
                 "also collect the shared store across every project (orphaned closures), and\n\
-                 sweep the runtime files of launches that are gone",
+                 sweep the unpacked distribution images nothing names any more and the runtime\n\
+                 files of launches that are gone",
             ),
             ("--prune", "actually reclaim (default is a dry run)"),
             (
@@ -2235,14 +2236,16 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             `--all` additionally collects the shared store — the closures no live project or\n\
             locked channel revision still roots — under an exclusive lock. It also removes the\n\
-            per-launch runtime files (the egress CA and its sockets, the forwarder and portal\n\
-            runtime directories) left behind when a cage ended on a signal rather than exiting\n\
-            cleanly. Every launch already sweeps those, so this matters for a data directory\n\
-            nothing launches from any more. Per-session egress statistics are never swept — they\n\
-            are what `sbx net stats` reads; `sbx net stats --reset` is their purge.\n\
+            unpacked distribution images nothing names any more, and the per-launch runtime files\n\
+            (the egress CA and its sockets, the forwarder and portal runtime directories) left\n\
+            behind when a cage ended on a signal rather than exiting cleanly. Every launch already\n\
+            sweeps those files, so this matters for a data directory nothing launches from any more.\n\
+            Per-session egress statistics are never swept — they are what `sbx net stats` reads;\n\
+            `sbx net stats --reset` is their purge.\n\
             \n\
             With `--all`, a run that collected the shared store succeeds even where this project's\n\
-            store could not be; one that collected neither fails.\n\
+            store could not be; one that collected neither fails. A directory with no store of its\n\
+            own counts as collected.\n\
             \n\
             Removing whole per-project runtime *trees* (a project whose directory is gone, or a\n\
             markerless legacy tree) is `sbx projects rm` — see `sbx help projects`. After a tree\n\
@@ -2411,8 +2414,9 @@ pub(super) const PAGES: &[Page] = &[
         ],
         details: "Freed space returns to the host in the background rather than the instant a\n\
             file is deleted, so the host figure `status` reports can lag a deletion by a moment.\n\
-            `status` reports that queue as `reclaiming` while it lasts; it drains on its own, and\n\
-            there is nothing to run.",
+            `status` reports as `reclaimable` what the image still carries beyond live data. The\n\
+            part the kernel has queued returns on its own; the rest waits for a `sudo fstrim` on the\n\
+            mount point, which `status` names once the figure reaches a gigabyte.",
     },
     Page {
         path: &["storage", "up"],
@@ -2470,13 +2474,13 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             Sizes count the blocks the filesystem allocates, and count a hardlinked file once —\n\
             a nix store deduplicates identical files, so counting each name would roughly double\n\
-            the figure. Whether a size is exact depends on the filesystem, so the last line says\n\
-            which case this one is. A filesystem that shares storage between files (copy-on-write)\n\
-            reports a store's full size even though a store seeded by a clone shares most of its\n\
-            storage with the store it came from — and the real footprint is smaller still where\n\
-            the filesystem compresses. A block count sees neither saving, so the sizes are stated\n\
-            as upper bounds rather than guessed at; where the filesystem shares nothing, they are\n\
-            exact.\n\
+            the figure. Whether a size is exact depends on the filesystem, so the sentence under the\n\
+            figures says which case this one is. A filesystem that shares storage between files\n\
+            (copy-on-write) reports a store's full size even though a store seeded by a clone shares\n\
+            most of its storage with the store it came from — and the real footprint is smaller\n\
+            still where the filesystem compresses. A block count sees neither saving, so the sizes\n\
+            are stated as upper bounds rather than guessed at; where the filesystem shares nothing,\n\
+            they are exact.\n\
             \n\
             `--shared` asks the filesystem instead. It reads every file's extents (FIEMAP, which\n\
             needs no privilege), adds an `exclusive` column — the file data no other subtree\n\
@@ -2493,9 +2497,10 @@ pub(super) const PAGES: &[Page] = &[
             real on-host cost — after btrfs compression and sharing, the concrete number those\n\
             upper bounds only allude to.\n\
             \n\
-            Read-only: a filesystem walk, no nix, no network, no sandbox. Nothing is\n\
-            reclaimed here — that is `sbx gc --all --prune` for store closures, `sbx projects rm\n\
-            <id>` for a runtime tree, and `sbx app rm <name> --purge` for an app's home.",
+            All but read-only: a filesystem walk and a pair of probe files removed again, no nix, no\n\
+            network, no sandbox. Nothing is reclaimed here — that is `sbx gc --all --prune` for\n\
+            store closures, `sbx projects rm <id>` for a runtime tree, and `sbx app rm <name>\n\
+            --purge` for an app's home.",
     },
     Page {
         path: &["projects"],
@@ -2539,7 +2544,8 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--dead",
-                "sweep every tree whose project directory is gone (dry run unless --yes)",
+                "sweep every `dead` tree: its project directory is gone, the directory that held it is \
+                 not (dry run unless --yes)",
             ),
             (
                 "--markerless",
@@ -2577,8 +2583,9 @@ pub(super) const PAGES: &[Page] = &[
             marks which exist, so it is clear where sbx puts things even before any file is\n\
             created. Under `projects/` it enumerates each project's runtime tree and annotates it\n\
             with a liveness state — `live` (a running session holds it), `idle` (the project\n\
-            directory still exists, just not active), `dead` (the project is gone — removable\n\
-            by `sbx projects rm --dead`), `markerless` (a legacy tree pre-dating marker\n\
+            directory still exists, just not active, or went together with the one that held it),\n\
+            `dead` (the project is gone, the directory that held it is not — removable by `sbx\n\
+            projects rm --dead`), `markerless` (a legacy tree pre-dating marker\n\
             recording), `unknown` (the session registry could not be read, so no tree's\n\
             liveness was established), or `unreadable` (its marker is there and cannot be read,\n\
             or names no usable path, so its project is unknown) — plus the last-used date, and (via `sbx projects list`) its size. Under `apps/`\n\
