@@ -291,8 +291,9 @@ sbx upgrade mise         # the mise engine + this project's mise-managed tools
 sbx upgrade distro       # re-resolve the declared image's tag
 ```
 
-After a `flake:` upgrade, run [`sbx gc`](gc) to reclaim the build the roll superseded
-(the old build its name-keyed out-link no longer points at).
+After a `flake:` upgrade, launch once, then run [`sbx gc --prune`](gc) to reclaim the build the
+roll superseded: it is the new build, made at that launch, that moves the name-keyed out-link off
+the old one.
 
 ## Reclaiming superseded builds
 

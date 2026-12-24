@@ -80,8 +80,9 @@ reference: [`sbx upgrade`](../cli/upgrade).
 Rolling leaves the previous builds in the store until you ask:
 
 ```sh
-sbx gc            # reclaim what nothing references any more
 sbx store         # see what sbx occupies before deciding
+sbx gc            # preview what nothing references any more
+sbx gc --prune    # reclaim it
 ```
 
 Reference: [`sbx gc`](../cli/gc), [`sbx store`](../cli/store).
