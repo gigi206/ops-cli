@@ -644,7 +644,7 @@ opens it only to the programs its `by` list names, and refuses it to any other, 
 wider `allow` entry covers it:
 
 ```toml
-[network.reserve."github.com"]
+[network.reserve."git.example.com"]
 by = ["git-remote-http"]           # the program git runs to speak HTTPS
 ```
 
