@@ -61,7 +61,7 @@ nix.
 
 ```toml
 [packages]
-node = "nix:nodejs_20"
+node = "nix:nodejs"
 jq   = "nix:jq"
 ```
 

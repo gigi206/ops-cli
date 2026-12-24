@@ -229,10 +229,12 @@ A bundle is inert until an app names it, and the naming is what grants its egres
 credentials:
 
 ```toml
-# ~/.config/sbx/sbx.toml
-[app.my-agent]
+# ~/.config/sbx/apps/my-agent.toml
 cmd = ["claude"]
 use = ["claude-code"]                  # folds in its packages, env, egress rules, secret
+
+[network]
+mode = "deny"                          # the table the bundle's egress rules land in
 ```
 
 ```sh

@@ -222,7 +222,7 @@ RUST_LOG = "info"
 # tools from nixpkgs (security: needs trust)
 [packages]
 jq   = "nix:jq"
-node = "nix:nodejs_20"
+node = "nix:nodejs"
 
 # egress: deny-by-default, only these hosts reach (security)
 [network]

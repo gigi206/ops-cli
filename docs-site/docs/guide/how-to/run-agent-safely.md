@@ -7,8 +7,9 @@ description: "Launch first, declare tools, shape the egress posture, keep creden
 
 The goal: an AI agent works inside this project with the tools it needs, reaches only
 what you approved, never holds your credentials, and everything it does is visible.
-Nothing below requires trusting the project first; trusting is the last step, taken
-when the evidence says so.
+None of it requires trusting the project: what you grant is written in your **global**
+config, which is yours, and trusting the project's own file is the last step, taken when the
+evidence says so.
 
 Prerequisites: `sbx` installed and `sbx doctor` clean
 ([installation](../getting-started/installation),
@@ -29,19 +30,27 @@ posture you have not written yet. See [the trust gate](../concepts/trust).
 
 ## 2. Give the project its tools
 
-Declare what the agent needs in `.sbx.toml`; sbx installs it into the sandbox store,
-not the host OS:
+Declare what the agent needs; sbx installs it into the sandbox store, not the host OS.
+`[packages]` is a security field, ignored from a project you have not trusted, so it goes in
+your global config:
 
 ```toml
+# ~/.config/sbx/sbx.toml
 [packages]
 jq       = "nix:jq"
 ripgrep  = "nix:ripgrep"
-node     = "mise:node"
+node     = "nix:nodejs"
 ```
 
 ```sh
-sbx run -- jq --version    # proves the declaration resolved
+sbx run -- node --version  # proves the declaration resolved
 ```
+
+To keep the tools of one agent out of every other cage, declare them in an
+[app profile](../apps/) instead, which is yours in the same way.
+
+A `mise:` tool is installed from inside the cage, so the hosts it downloads from have to be
+admitted first, as in the next step.
 
 Backends and pins: [`packages`](../configuration/packages). A shared mise toolchain is
 declared under [`[tools]`](../configuration/tools).
@@ -52,10 +61,13 @@ Filtering modes route every egress through a host-side proxy that decides per
 request. Start narrow and admit what the agent genuinely needs:
 
 ```sh
-sbx net rules                      # what the current policy admits
-sbx net allow api.anthropic.com    # admit a host for this project
-sbx run --net none -- ./offline.sh # any launch can override the posture
+sbx net rules                               # what the current policy admits
+sbx net allow --global api.anthropic.com    # admit a host, in your global config
+sbx run --net none -- ./offline.sh          # any launch can override the posture
 ```
+
+Without `--global`, `sbx net allow` writes to the project's `.sbx.toml`, and refuses while that
+file is not trusted.
 
 Unknown destinations either fail or park for a decision, depending on the mode;
 [Network modes](../networking/modes) explains each, [Ask mode](../networking/ask)

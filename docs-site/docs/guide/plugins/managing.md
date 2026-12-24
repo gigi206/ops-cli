@@ -188,8 +188,11 @@ with it and are checked with it: what you run is the copy you installed, not a
 checkout you would have to trust separately.
 
 ```sh
-"$(sbx plugins info <name> | sed -n 's/^  exec: *//p' | xargs dirname)/tests/run"
+~/.local/share/sbx/plugins/<name>/tests/run
 ```
+
+`<name>` is the plugin's name, the one `sbx plugins rm` takes, and [`sbx path`](../cli/path) prints
+where `plugins/` is when the data directory has been moved.
 
 sbx neither runs them nor requires them, and a plugin without a `tests/` directory
 installs and resolves exactly the same. What they are worth is evidence: a resolver
