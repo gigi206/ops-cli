@@ -1226,7 +1226,8 @@ function drawMap() {
       link("#/storage", "Storage", route.page === "storage", h("span", { class: "count", "data-live": "cleaning" }))),
     h("section", {}, h("h2", {}, "Running"),
       link("#/sessions", "Sessions", ["sessions", "activity", "start", "terminal"].includes(route.page), h("span", { class: "count", "data-live": "sessions" })),
-      link("#/requests", "Requests", route.page === "requests", h("span", { class: "count", "data-live": "requests" }))),
+      link("#/requests", "Requests", route.page === "requests", h("span", { class: "count", "data-live": "requests" })),
+      link("#/connections", "Connections", route.page === "connections")),
     ...[...groups].map(([group, sections]) => h("section", {}, h("h2", {}, group),
       sections.map((section) => link(linkTo(scope, section.id), section.title, route.page === "edit" && route.section === section.id)))),
     h("section", {}, h("h2", {}, "Library"),
@@ -1301,7 +1302,7 @@ async function drawPage(stays = false) {
   marks = [];
   const page = $(".page");
   if (!page) return;
-  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), terminal: drawTerminal, requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), terminal: drawTerminal, requests: drawRequests, connections: drawConnections, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
   const turn = drawing;
   const content = await draw();
   // The person has gone to another page since, which this one must not take the place of.
@@ -2227,6 +2228,93 @@ function drawOutput() {
   }, (why, no) => { lost = why; refused = no; box.tell(); });
 
   return h("section", { class: "activity" }, head.el, tools, box.el, tally, state);
+}
+
+// ---------------------------------------------------------------- where the project connected
+
+/** What became of a request, by the name its count has, in the order they are drawn. */
+const DECIDED = { allow: "Allowed", deny: "Refused", blocked: "Stopped" };
+const requestsOf = (row) => Object.keys(DECIDED).reduce((sum, what) => sum + row[what], 0);
+
+/** Every address the sandboxes of the project asked for, with how often each was let through. */
+function drawConnections() {
+  const shown = h("div", {});
+  const status = h("div", { role: "status" });
+  const apps = h("select", { "aria-label": "Whose connections", onchange: () => { app = apps.value; read(); } });
+  const words = h("input", { type: "search", placeholder: "Find an address", "aria-label": "Find an address", oninput: () => draw() });
+  const refused = h("input", { type: "checkbox", onchange: () => draw() });
+  const tools = h("div", { class: "tools", hidden: true }, apps, h("label", { class: "switch" }, refused, "Refused or stopped only"), words);
+  const again = h("button", { class: "button", type: "button", onclick: () => read() }, "Read again");
+  const clear = h("button", { class: "button danger", type: "button", hidden: true, onclick: () => forget() }, "Clear the counters");
+  let app = "";
+  let told;
+  let turn = 0;
+
+  const line = (name, row, most) => {
+    const bar = h("span", { class: "parts", "aria-hidden": "true" }, Object.keys(DECIDED).filter((what) => row[what]).map((what) => h("i", { class: what })));
+    bar.style.setProperty("--part", `${(100 * requestsOf(row)) / most}%`);
+    [...bar.children].forEach((part) => part.style.setProperty("--of", row[part.className]));
+    return h("tr", {}, h("th", { scope: "row" }, name), h("td", {}, bar), Object.keys(DECIDED).map((what) => h("td", { "data-of": what, "data-none": row[what] === 0 }, row[what].toLocaleString())));
+  };
+  const draw = () => {
+    const text = words.value.trim().toLowerCase();
+    const rows = told.hosts.filter((row) => row.host.toLowerCase().includes(text) && (!refused.checked || row.deny + row.blocked > 0));
+    const most = Math.max(1, ...told.hosts.map(requestsOf), told.others ? requestsOf(told.others) : 0);
+    const others = told.others && !text && (!refused.checked || told.others.deny + told.others.blocked > 0);
+    say(status, h("p", { class: "hint" }, rows.length === told.hosts.length ? count(told.hosts.length, "address", "addresses") : `${rows.length} of ${count(told.hosts.length, "address", "addresses")}`,
+      `, ${count([...told.hosts, told.others].filter(Boolean).reduce((sum, row) => sum + requestsOf(row), 0), "request")} in all.`));
+    shown.replaceChildren(...[
+      rows.length + Boolean(others) > 0 && h("table", { class: "counts" },
+        h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Address"), h("td", {}), Object.values(DECIDED).map((label) => h("th", { scope: "col" }, label)))),
+        h("tbody", {}, rows.map((row) => line(row.host, row, most)), others && line("Other addresses", told.others, most))),
+      others && h("p", { class: "hint" }, "Past a number of addresses, the ones that follow are counted together."),
+      h("p", { class: "hint" }, "Refused is by a rule, or by you. Stopped is by a guard of sbx, whatever the rules allow: an address of a private network, a secret on its way out, a request made for another host than the one it was sent to."),
+      told.resolutions > 0 && h("p", { class: "hint" }, `${count(told.resolutions, "name was", "names were")} looked up beside them, which is no connection.`),
+    ].filter(Boolean));
+  };
+  const read = async () => {
+    const mine = ++turn;
+    try {
+      const answer = await call("counts", { project, app: app || undefined });
+      if (mine !== turn) return;
+      told = answer;
+    } catch (error) {
+      if (mine !== turn) return;
+      tools.hidden = clear.hidden = true;
+      shown.replaceChildren(unread(error.message));
+      return;
+    }
+    // The app the list is on stays the one chosen when nothing is counted for it any more.
+    const names = new Set(["", ...told.apps, app]);
+    apps.replaceChildren(...[...names].map((name) => h("option", { value: name, selected: name === app }, name || "Every session")));
+    apps.hidden = names.size === 1;
+    const none = !told.hosts.length && !told.others && !told.resolutions;
+    tools.hidden = none && !app;
+    clear.hidden = none;
+    if (!none) return draw();
+    status.replaceChildren();
+    shown.replaceChildren(h("div", { class: "notice" },
+      h("p", {}, app ? `Nothing is counted for ${app}.` : "Nothing is counted for this project yet."),
+      h("p", { class: "help" }, "A session is counted when rules decide where it connects, unless ", h("a", { href: `${linkTo({ kind: "project" }, "network")}/network.stats` }, "the count is turned off"), ".")));
+  };
+  const forget = async () => {
+    const sure = await ask(app ? `Clear what is counted for ${app}?` : "Clear what is counted for this project?",
+      ["The counts of the sessions that ended go for good. A session that runs keeps its own, and they show here again at its next request."], "Clear them");
+    if (!sure) return;
+    try {
+      const { done } = await call("clear", { project, app: app || undefined });
+      await read();
+      toast(done ? "The counters are cleared" : "They are being written by a launch, and are cleared once it is done", !done);
+    } catch (error) {
+      inform("The counters were not cleared", [error.message]);
+    }
+  };
+  read();
+  return [
+    h("div", { class: "titled" }, h("h1", {}, "Connections"), h("div", { class: "row" }, again, clear)),
+    h("p", { class: "lead" }, "Every address the sandboxes of this project asked for, and how often each was let through."),
+    tools, status, shown,
+  ];
 }
 
 // ---------------------------------------------------------------- a command run here

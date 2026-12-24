@@ -439,6 +439,21 @@ a.trust { text-decoration: none; }
 .bars b { color: var(--ink); font-weight: 500; overflow-wrap: anywhere; }
 .bars small { display: block; color: var(--muted); font-size: 0.87rem; }
 .bars i { height: 0.6rem; width: var(--part); min-width: 2px; border-radius: 0 4px 4px 0; background: var(--muted); }
+.counts { width: 100%; border-collapse: collapse; margin-top: 0.6rem; }
+.counts :is(th, td) { padding: 0.45rem 0.2rem 0.45rem 0.9rem; border-bottom: 1px solid var(--line); text-align: right; font-weight: 400; font-variant-numeric: tabular-nums; }
+.counts :is(th, td):first-child { padding-left: 0.2rem; text-align: left; overflow-wrap: anywhere; }
+.counts tbody th { color: var(--ink); font-weight: 500; }
+.counts thead th { color: var(--muted); font-size: 0.87rem; }
+.counts td:nth-child(2) { width: 26%; min-width: 6rem; }
+.counts [data-none] { color: var(--muted); }
+.counts [data-of="deny"]:not([data-none]) { color: var(--deny); font-weight: 600; }
+.counts [data-of="blocked"]:not([data-none]) { color: var(--warn); font-weight: 600; }
+.parts { display: flex; gap: 2px; width: var(--part); min-width: 3px; height: 0.6rem; }
+.parts i { flex: var(--of) 0 2px; background: var(--line-strong); }
+.parts i.deny { background: var(--deny); }
+.parts i.blocked { background: var(--warn); }
+.parts i:last-child { border-radius: 0 4px 4px 0; }
+.tools select { width: auto; }
 .size { color: var(--ink); text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .entry > summary .size { min-width: 5.5rem; }
 .section-title + .help, .help + .entries { margin-top: 0.4rem; }
@@ -593,6 +608,7 @@ html[data-full] .shell { grid-template: "page" 1fr / minmax(0, 1fr); }
   .sums a { grid-template-columns: 1fr; gap: 0; }
   .bars li { grid-template-columns: minmax(0, 1fr) auto; }
   .bars i { grid-area: 2 / 1 / auto / span 2; margin-top: 0.35rem; }
+  .counts td:nth-child(2) { display: none; }
   .journal > [data-feed], .journal.days > [data-feed] { grid-template-columns: max-content max-content minmax(0, 1fr); padding: 0.15rem 0.8rem; }
   .journal .what { grid-column: 1 / -1; }
   .tools input[type="search"] { max-width: none; }

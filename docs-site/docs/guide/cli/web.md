@@ -341,6 +341,22 @@ writes again, such as a progress bar, is shown as it was written last. The scree
 program does not read well this way: [`sbx session logs`](session#logs) replays it in a terminal,
 with every byte as it was printed, and still reads the output of a session that has ended.
 
+## Connections
+
+The **Connections** page counts what [`sbx net stats`](net#sbx-net-stats) counts: for each address
+the sessions of the project asked for, how many requests were allowed, refused by a rule or by you,
+or stopped by one of the [guards](../networking/observability#sbx-net-stats) that hold whatever the
+rules say. The most asked for comes first. The list is kept to one app, to what was refused or
+stopped, or to the addresses that hold a text.
+
+- The counts outlive the sessions. **Clear the counters** forgets them, for the project or for the
+  app the list is on, after a confirmation. A session that still runs keeps its own, which show
+  again at its next request.
+- A session is counted when rules decide where it connects. One with the network of the machine, or
+  with none, has nothing to count.
+- Past a [number of addresses](../networking/observability#sbx-net-stats), the others are counted
+  together in one line, so the total is still every request.
+
 ## Checks
 
 **Checks** answers before you start anything, for the project of the top bar or for one of its apps.

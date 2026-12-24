@@ -17,10 +17,12 @@ use serde_json::Value as Json;
 
 use self::browser::Browser;
 use super::api::tests::Desk;
+use super::counts::tests::counted;
 use super::live::tests::Machine;
 use super::*;
 use crate::sandbox;
 use crate::sandbox::control::{HttpVer, LogVerdict, Plane, Proto, RpcKind, Verdict};
+use crate::sandbox::egress_stats::StatKind;
 use crate::session::{Kind, Registry, Session, SessionRuntime, read_start_ticks};
 use crate::testutil::TmpDir;
 
@@ -211,6 +213,9 @@ fn every_page_can_be_read() {
         desk.write_global("bundles/tools.toml", BUNDLE);
         desk.write_global("net-groups/hosts.toml", GROUP);
         desk.approved(PROJECT);
+        let asked =
+            [StatKind::Allow, StatKind::Deny, StatKind::Blocked].map(|kind| ("api.test", kind));
+        counted(&desk.data_dir(), &desk.project(), Some("agent"), &asked);
     }) else {
         return;
     };
@@ -915,6 +920,85 @@ fn what_a_session_does_and_prints_is_read_then_it_is_stopped() {
     stage.browser.agrees("Stop it");
     assert!(!child.wait().unwrap().success());
     stage.browser.until(&format!("!{}", card(child.id())));
+}
+
+/// Narrowed to an app, to an address and to what was refused, then forgotten.
+#[test]
+fn where_the_project_connected_is_read_and_cleared_from_the_page() {
+    let Some(mut stage) = Stage::open(|desk| {
+        let count = |app, asked: &[(&str, StatKind)]| {
+            counted(&desk.data_dir(), &desk.project(), app, asked);
+        };
+        count(None, &[("shell.test", StatKind::Allow)]);
+        let both = [("api.test", StatKind::Allow), ("ads.test", StatKind::Deny)];
+        count(Some("agent"), &both);
+    }) else {
+        return;
+    };
+    let rows = "[...document.querySelectorAll('.counts tbody tr')].map((row) => row.innerText.trim().split(/\\s+/).join(' '))";
+    let reads = |browser: &mut Browser, wanted: &[&str]| {
+        let wanted = serde_json::json!(wanted).to_string();
+        browser.until(&format!("JSON.stringify({rows}) === {wanted:?}"));
+    };
+    stage.browser.goes("#/connections");
+    let whole = ["ads.test 0 1 0", "api.test 1 0 0", "shell.test 1 0 0"];
+    reads(&mut stage.browser, &whole);
+    stage.browser.reads("3 addresses, 3 requests in all.");
+    // Only what was refused stands out, and a zero is no refusal.
+    let stands_out = "[...document.querySelectorAll('.counts td')].filter((cell) => getComputedStyle(cell).fontWeight > 500).map((cell) => cell.parentElement.firstChild.innerText)";
+    assert_eq!(
+        stage.browser.tells(stands_out),
+        serde_json::json!(["ads.test"])
+    );
+    stage.browser.picks("Whose connections", "agent");
+    reads(&mut stage.browser, &whole[..2]);
+    stage.browser.clicks("sbx.field('Refused or stopped only')");
+    reads(&mut stage.browser, &whole[..1]);
+    stage.browser.clicks("sbx.field('Refused or stopped only')");
+    stage.browser.fills("Find an address", "API");
+    reads(&mut stage.browser, &whole[1..2]);
+
+    stage.browser.presses("Clear the counters");
+    stage.browser.agrees("Clear them");
+    stage.browser.reads("Nothing is counted for agent.");
+    let chosen = stage.browser.tells("sbx.field('Whose connections').value");
+    assert_eq!(chosen, "agent");
+    stage.browser.picks("Whose connections", "");
+    stage.browser.fills("Find an address", "");
+    reads(&mut stage.browser, &whole[2..]);
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+
+    // Nothing left says how a session comes to be counted, and leads to the setting.
+    stage.browser.presses("Clear the counters");
+    stage.browser.agrees("Clear them");
+    stage
+        .browser
+        .reads("Nothing is counted for this project yet.");
+    stage.browser.presses("the count is turned off");
+    stage
+        .browser
+        .until("document.getElementById('s-network.stats')?.checkVisibility()");
+}
+
+/// The total is every request, whatever the number of addresses.
+#[test]
+fn the_connections_past_those_listed_are_in_the_total() {
+    let Some(mut stage) = Stage::open(|desk| {
+        let names: Vec<String> = (0..300).map(|n| format!("h{n}.test")).collect();
+        let asked: Vec<_> = names.iter().map(|name| (&**name, StatKind::Deny)).collect();
+        counted(&desk.data_dir(), &desk.project(), None, &asked);
+    }) else {
+        return;
+    };
+    stage.browser.goes("#/connections");
+    stage.browser.reads("Other addresses");
+    stage.browser.reads(", 300 requests in all.");
+    stage.browser.reads("1 name was looked up beside them");
+    stage.browser.fills("Find an address", "h299");
+    stage
+        .browser
+        .until("!sbx.text('.page').includes('Other addresses')");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
 /// Looked at first, then done, with what it says on the page all along, and stopped when asked.

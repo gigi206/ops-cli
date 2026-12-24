@@ -21,7 +21,7 @@ use super::http::Response;
 use super::reports::Reports;
 use super::runs::{Kind, Runs};
 use super::terminal::Terminals;
-use super::{clean, plugins, roll, start, storage};
+use super::{clean, counts, plugins, roll, start, storage};
 use super::{journal, live, output, reconcile, rules};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, Shown, line_diff};
@@ -420,6 +420,8 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "stop" => on_data(body, data_dir, live::stop),
         "give" => on_data(body, data_dir, live::give),
         "answer" => on_data(body, data_dir, live::answer),
+        "counts" => on_data(body, data_dir, counts::counts),
+        "clear" => on_data(body, data_dir, counts::clear),
         "start" => read(body).and_then(|args| start::start(runs, terminals, &args)),
         "starting" => on_data(body, data_dir, |at, seen| start::progress(at, runs, seen)),
         "attach" => on_data(body, data_dir, |at, args| {

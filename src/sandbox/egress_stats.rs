@@ -925,6 +925,15 @@ pub(crate) fn aggregate(egress_dir: &Path, project: &str, app: Option<&str>) -> 
     total
 }
 
+/// The apps `project` holds counters of, in the order of their names.
+pub(crate) fn apps(egress_dir: &Path, project: &str) -> std::collections::BTreeSet<String> {
+    session_files(egress_dir)
+        .into_iter()
+        .filter(|session| session.project == project)
+        .filter_map(|session| session.app)
+        .collect()
+}
+
 /// Delete every session file matching `project` (and `app`, when given), returning how many were
 /// removed — `sbx net stats --reset`. Best-effort per file: a removal error is skipped, so a
 /// partially-removable set still clears what it can.

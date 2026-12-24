@@ -1613,6 +1613,9 @@ pub(super) const PAGES: &[Page] = &[
             `sbx upgrade` is run there too, for the project or for one app, or as a dry run\n\
             first. What it says is shown as it goes, and it can be stopped. `self` is left to\n\
             the terminal.\n\n\
+            Every address the project's sessions asked for is listed with how often it was\n\
+            allowed, denied and blocked, and the counters are cleared, as `sbx net stats` does\n\
+            it.\n\n\
             What the data directory holds is measured on request, by project and by app. What\n\
             nothing uses any more is looked for, then removed when you agree, as `sbx gc`,\n\
             `sbx projects rm` and `sbx app prune` do it. Moving the data or its volume is left\n\

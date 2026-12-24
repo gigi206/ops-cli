@@ -10,6 +10,7 @@ mod api;
 mod auth;
 mod checks;
 mod clean;
+mod counts;
 mod http;
 mod journal;
 mod live;
