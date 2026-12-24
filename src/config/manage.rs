@@ -1503,9 +1503,8 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
     append_entry(list, scalar_value(entry));
     if let Err(natural) = admit_edit(&before, &doc, key, shape) {
         let natural = Refused::of(&before, &doc, shape, natural);
-        // Replace the slot rather than take it out and append again: it already carries the decor
-        // [`append_entry`] gave it, and a second append would move the trailing comment a second
-        // time. `Array::replace` keeps the existing element's decor, which is exactly that slot's.
+        // Replaced rather than taken out and appended again: `Array::replace` keeps the decor
+        // [`append_entry`] gave the slot.
         let list = list_at(&mut doc, key)?;
         let last = list.len() - 1;
         list.replace(last, entry);
@@ -1758,93 +1757,166 @@ fn render_value(v: &Value) -> String {
     v.to_string().trim().to_string()
 }
 
-/// [`append_entry`], for a writer of whole documents, whose lists keep their shape and comments by
-/// the same rule as those a key-writing verb edits.
-pub(crate) fn push_into(list: &mut Array, entry: Value) {
-    append_entry(list, entry);
+/// A list of a config file as a person reads it: each entry with what is written about it.
+///
+/// In `toml_edit` what stands between two entries hangs off the second one, and what follows the
+/// last hangs off the list. It holds two things, told apart by the end of the line: what is beside
+/// an entry, then the lines above the next. An entry that goes, comes or moves would take the
+/// comment of its neighbour with it, so the list is taken apart here, changed, and written back.
+pub(crate) struct ListText {
+    /// What follows the opening bracket on its line.
+    opens: String,
+    pub(crate) entries: Vec<ListEntry>,
+    /// The lines between the last entry and the closing bracket, its own indent included.
+    closes: String,
+    /// The blank before the first entry, and the one between two entries of a line. They belong to
+    /// the place: an entry that takes it takes them.
+    first: String,
+    between: String,
+    /// What stands before an entry that is added, and before one that has to be on a line of its own.
+    added: String,
+    line: String,
 }
 
-/// [`remove_entry`], for the same writer as [`push_into`].
-pub(crate) fn take_out(list: &mut Array, idx: usize) {
-    remove_entry(list, idx);
+/// One entry of a [`ListText`].
+pub(crate) struct ListEntry {
+    /// The lines above the entry, from the end of the one before it, and its own indent. Holds no
+    /// line end when the entry stands on the line of the one before it.
+    above: String,
+    pub(crate) value: Value,
+    /// What is written after it on its line.
+    beside: String,
 }
 
-/// Append `entry` to `list`, keeping the shape the list already has.
-///
-/// In `toml_edit` an array element's decor prefix holds the whitespace **and the comments** written
-/// after the *previous* entry's comma, and the array's trailing decor holds those written after the
-/// last one. Rewriting every prefix to `""`/`" "` — the shape this replaced, which existed only to
-/// space out a list built by repeated `add` — therefore deleted every annotation in a hand-written
-/// list and folded it onto one line, against this module's promise to preserve comments and
-/// formatting.
-///
-/// So only the appended entry is decorated, and a single-line list needs no decoration at all: an
-/// element whose decor is unset is rendered by `toml_edit` with its own `, ` separator, which is
-/// that shape exactly. A multi-line list gets the entry on a line of its own at the indent of the
-/// line above it, and the trailing decor moves ahead of it — so a comment written beside what used
-/// to be the last entry stays beside *that* entry instead of sliding onto the new one.
-fn append_entry(list: &mut Array, mut entry: Value) {
-    let trailing = list.trailing().as_str().unwrap_or_default().to_string();
-    let last_prefix = list
-        .len()
-        .checked_sub(1)
-        .and_then(|i| list.get(i))
-        .and_then(|v| v.decor().prefix())
-        .and_then(RawString::as_str)
-        .unwrap_or_default()
-        .to_string();
-    if !trailing.contains('\n') && !last_prefix.contains('\n') {
-        list.push_formatted(entry);
-        return;
+impl ListText {
+    /// `list`, taken apart.
+    pub(crate) fn of(list: &Array) -> Self {
+        let decor = |raw: Option<&RawString>| raw.and_then(RawString::as_str).map(str::to_string);
+        // The part on the line of what comes before, and the lines after it.
+        let split = |text: String| match text.find('\n') {
+            Some(end) => (text[..end].to_string(), text[end..].to_string()),
+            None => (String::new(), text),
+        };
+        let mut text = ListText {
+            opens: String::new(),
+            entries: Vec::new(),
+            closes: String::new(),
+            first: String::new(),
+            between: " ".to_string(),
+            added: String::new(),
+            line: "\n  ".to_string(),
+        };
+        let mut held = String::new();
+        for value in list {
+            let place = text.entries.len();
+            // An unset prefix is written as the default of its place.
+            let blank = if place == 0 { "" } else { " " };
+            let prefix = decor(value.decor().prefix()).unwrap_or_else(|| blank.to_string());
+            let (beside, above) = split(held + &prefix);
+            *text.after_the_last() = beside;
+            if place < 2 && !above.contains('\n') {
+                *[&mut text.first, &mut text.between][place] = above.clone();
+            }
+            if above.contains('\n') {
+                text.line = own_line(&above).to_string();
+            }
+            // Before a comma stands a comment and the end of its line, or a blank that says nothing.
+            let comma = place + 1 < list.len() || list.trailing_comma();
+            held = decor(value.decor().suffix())
+                .filter(|suffix| !comma || suffix.contains('\n'))
+                .unwrap_or_default();
+            let mut value = value.clone();
+            value.decor_mut().clear();
+            text.entries.push(ListEntry {
+                above,
+                value,
+                beside: String::new(),
+            });
+        }
+        let (beside, closes) = split(held + list.trailing().as_str().unwrap_or_default());
+        *text.after_the_last() = beside;
+        text.closes = closes;
+        let between = text.between.clone();
+        if let Some(entry) = text.entries.first_mut() {
+            match entry.above.contains('\n') {
+                true => text.first = own_line(&entry.above).to_string(),
+                false => entry.above = between,
+            }
+        }
+        // On a line of its own, at the indent of the others, where they have theirs.
+        text.added = match text.entries.last() {
+            Some(last) if last.above.contains('\n') => text.line.clone(),
+            None if text.closes.contains('\n') => format!("{}  ", own_line(&text.closes)),
+            _ => text.between.clone(),
+        };
+        text
     }
-    // Split the trailing decor at its last newline: what precedes it was written beside the entry
-    // that is currently last and moves ahead of the new one, what follows it is the closing
-    // bracket's own indent and stays behind it.
-    let (kept, closing_indent) = match trailing.rfind('\n') {
-        Some(i) => trailing.split_at(i + 1),
-        None => ("", trailing.as_str()),
-    };
-    let mut prefix = kept.to_string();
-    if !prefix.ends_with('\n') {
-        prefix.push('\n');
+
+    /// What is written on the line of the last entry after it, or after the opening bracket.
+    fn after_the_last(&mut self) -> &mut String {
+        match self.entries.last_mut() {
+            Some(entry) => &mut entry.beside,
+            None => &mut self.opens,
+        }
     }
-    // The entries' own indent, read off the last line of the entry above so a comment on the lines
-    // before it is not copied along with it.
-    prefix.push_str(last_prefix.rsplit('\n').next().unwrap_or_default());
-    entry.decor_mut().set_prefix(prefix);
-    list.push_formatted(entry);
-    list.set_trailing(format!("\n{closing_indent}"));
+
+    /// `value` as an entry added to this list.
+    pub(crate) fn entry(&self, value: Value) -> ListEntry {
+        ListEntry {
+            above: self.added.clone(),
+            value,
+            beside: String::new(),
+        }
+    }
+
+    /// Write the entries back into `list`.
+    pub(crate) fn write(self, list: &mut Array) {
+        list.clear();
+        let mut beside = self.opens;
+        for ListEntry {
+            mut above,
+            mut value,
+            beside: after,
+        } in self.entries
+        {
+            if !above.contains('\n') {
+                // A comment runs to the end of its line, and would take in what follows it there.
+                match (beside.contains('#'), list.is_empty()) {
+                    (true, _) => above.clone_from(&self.line),
+                    (false, true) => above.clone_from(&self.first),
+                    (false, false) => {}
+                }
+            }
+            value.decor_mut().set_prefix(beside + &above);
+            list.push_formatted(value);
+            beside = after;
+        }
+        let ends = match beside.contains('#') && !self.closes.contains('\n') {
+            true => "\n",
+            false => "",
+        };
+        list.set_trailing(beside + ends + &self.closes);
+    }
 }
 
-/// Remove the entry at `idx` from `list` together with the decor that belongs to it, leaving every
-/// other entry — and every comment written beside it — exactly as it was.
-///
-/// The prefix belongs to the *position*, not to the value: it holds what was written after the
-/// previous entry's comma, so it documents the entry before it rather than the one it hangs off,
-/// and the array's trailing decor plays that role for the last entry. A removal therefore keeps the
-/// prefix of the slot it empties — the entry that shifts up inherits it — and drops the decor of
-/// the slot after it, which is where the removed entry's own comment lived.
+/// The end of `above`, what stands before an entry, that puts it on its line: the comments on the
+/// lines before it left out.
+fn own_line(above: &str) -> &str {
+    &above[above.rfind('\n').unwrap_or(0)..]
+}
+
+/// Append `value` to `list`, in the shape the list has. The comments stay where they are.
+fn append_entry(list: &mut Array, value: Value) {
+    let mut text = ListText::of(list);
+    text.entries.push(text.entry(value));
+    text.write(list);
+}
+
+/// Take the entry at `idx` out of `list`, with what is written about it and nothing else.
 fn remove_entry(list: &mut Array, idx: usize) {
-    let prefix = list
-        .get(idx)
-        .and_then(|v| v.decor().prefix())
-        .cloned()
-        // An unset prefix renders as `toml_edit`'s default for the position, so the entry taking
-        // that position must render the same way.
-        .unwrap_or_else(|| RawString::from(if idx == 0 { "" } else { " " }));
-    list.remove(idx);
-    if let Some(next) = list.get_mut(idx) {
-        next.decor_mut().set_prefix(prefix);
-        return;
-    }
-    // The last entry is gone, and with it the comment that documented it. What is left of the
-    // trailing decor is the line the closing bracket sits on.
-    let trailing = list.trailing().as_str().unwrap_or_default();
-    let stripped = match trailing.rfind('\n') {
-        Some(i) => format!("\n{}", &trailing[i + 1..]),
-        None => String::new(),
-    };
-    list.set_trailing(stripped);
+    let mut text = ListText::of(list);
+    text.entries.remove(idx);
+    text.write(list);
 }
 
 /// Parse a command-line value that is written as a TOML array (`'["a", "b"]'`), for `set` on a list
@@ -5001,7 +5073,7 @@ fn remove_from_array(arr: &mut Array, rule: &str) -> bool {
     let idx = arr.iter().position(|v| v.as_str() == Some(rule));
     match idx {
         Some(i) => {
-            arr.remove(i);
+            remove_entry(arr, i);
             true
         }
         None => false,
@@ -5096,7 +5168,7 @@ fn push_outcome(arr: &mut Array, rule: &str) -> AddOutcome {
     if arr.iter().any(|v| v.as_str() == Some(rule)) {
         return AddOutcome::AlreadyPresent;
     }
-    arr.push(rule);
+    append_entry(arr, Value::from(rule));
     AddOutcome::Added { created_mode: None }
 }
 
@@ -5725,6 +5797,15 @@ pub(crate) struct DocumentVerdict {
 /// gate the key-writing verbs put an edit through ([`admit_edit`]), over a document rather than
 /// over a key.
 pub(crate) fn judge_document(path: &Path, before: &str, text: &str) -> DocumentVerdict {
+    if text.len() as u64 > super::safety::MAX_CONFIG_BYTES {
+        return DocumentVerdict {
+            brought: vec![format!(
+                "it is larger than {} bytes, the most sbx reads of a config file",
+                super::safety::MAX_CONFIG_BYTES
+            )],
+            ..DocumentVerdict::default()
+        };
+    }
     let shape = super::load::config_shape(path);
     let doc = match text.parse::<DocumentMut>() {
         Ok(doc) => doc,
@@ -15182,6 +15263,89 @@ mod tests {
             !after.contains("local secrets"),
             "the removed entry's comment goes with it, rather than re-anchoring:\n{after}"
         );
+    }
+
+    /// A comment is written beside an entry or on the lines above it, and either way it speaks of
+    /// that entry: it goes with it, and stays with it when a neighbour goes or comes. Every verb
+    /// that takes an entry out of a list or adds one answers alike, whichever place the entry has.
+    #[test]
+    fn each_comment_of_a_list_stays_with_the_entry_it_speaks_of() {
+        const BOTH: &str = "# all of them\n  # above a\n  \"a.example\", # beside a\n  # above b\n  \
+                            \"b.example\", # beside b\n  # above c\n  \"c.example\", # beside c\n";
+        let listed = |entries: &str| format!("[network]\nmode = \"deny\"\nallow = [ {entries}]\n");
+        let entry =
+            |name: &str| format!("  # above {name}\n  \"{name}.example\", # beside {name}\n");
+        let of = |names: &[&str]| {
+            let entries: String = names.iter().map(|name| entry(name)).collect();
+            listed(&format!("# all of them\n{entries}"))
+        };
+        assert_eq!(listed(BOTH), of(&["a", "b", "c"]));
+        for (gone, left) in [("a", ["b", "c"]), ("b", ["a", "c"]), ("c", ["a", "b"])] {
+            let tmp = crate::testutil::TmpDir::new();
+            let p = doc_at(tmp.path(), &listed(BOTH));
+            let rule = format!("{gone}.example");
+            remove_egress_rule(&p, None, EgressList::Allow, &rule).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&p).unwrap(),
+                of(&left),
+                "{gone} taken out"
+            );
+            let p = doc_at(tmp.path(), &listed(BOTH).replace("allow", "deny"));
+            assert!(remove(&p, "network.deny", &rule).unwrap().outcome);
+            let left = of(&left).replace("allow", "deny");
+            assert_eq!(
+                std::fs::read_to_string(&p).unwrap(),
+                left,
+                "{gone} taken out by key"
+            );
+        }
+
+        let tmp = crate::testutil::TmpDir::new();
+        let p = doc_at(tmp.path(), &listed(BOTH));
+        add_egress_rule(&p, None, EgressList::Allow, "d.example", Inherited::Nothing).unwrap();
+        let held = format!(
+            "{}  \"d.example\",\n]\n",
+            of(&["a", "b", "c"]).trim_end_matches("]\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            held,
+            "one added after them"
+        );
+    }
+
+    /// A list written over several lines without a comma after its last entry, or with several
+    /// entries on a line, keeps its shape, and no comment ends up before the bracket that closes it.
+    #[test]
+    fn a_list_of_any_shape_loses_an_entry_and_nothing_else() {
+        for (before, gone, after) in [
+            ("[\n  \"a\", # a\n  \"b\" # b\n]", "b", "[\n  \"a\" # a\n]"),
+            ("[\n  \"a\", # a\n  \"b\" # b\n]", "a", "[\n  \"b\" # b\n]"),
+            ("[\n  \"a\", # a\n  \"b\"]", "b", "[\n  \"a\" # a\n]"),
+            ("[\"a\", # a\n  \"b\", \"c\"]", "b", "[\"a\", # a\n  \"c\"]"),
+            (
+                "[\n  \"a\", \"b\",\n  \"c\", # c\n]",
+                "a",
+                "[\n  \"b\",\n  \"c\", # c\n]",
+            ),
+            ("[ \"a\", \"b\" ]", "a", "[ \"b\" ]"),
+            ("[\n  \"a\", # a\n]", "a", "[\n]"),
+            (
+                "[\n  \"a\", # a\n  # none yet\n]",
+                "a",
+                "[\n  # none yet\n]",
+            ),
+        ] {
+            let tmp = crate::testutil::TmpDir::new();
+            let p = doc_at(tmp.path(), &format!("[fs]\ndeny = {before}\n"));
+            assert!(remove(&p, "fs.deny", gone).unwrap().outcome);
+            let held = std::fs::read_to_string(&p).unwrap();
+            assert_eq!(
+                held,
+                format!("[fs]\ndeny = {after}\n"),
+                "{gone} of {before}"
+            );
+        }
     }
 
     /// The single-line shape is the one `add` builds from nothing, and it must not change:

@@ -8,6 +8,8 @@
 use serde_json::{Map, Value as Json};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
+use crate::config::manage::{ListEntry, ListText};
+
 /// The keys an object of the form holds.
 type Object = Map<String, Json>;
 
@@ -54,38 +56,53 @@ fn value_json(value: &Value) -> Json {
 /// `before`, a config file, brought to hold exactly `want`. An error names what the form holds that
 /// a config file cannot, or why the file does not read.
 pub(super) fn reconcile(before: &str, want: &Object) -> Result<String, String> {
-    let mut doc = before
-        .parse::<DocumentMut>()
-        .map_err(|e| crate::diag::visible_lines(&e.to_string()))?;
-    let opening = opening_comment(before);
+    let read = |text: &str| {
+        text.parse::<DocumentMut>()
+            .map_err(|e| crate::diag::visible_lines(&e.to_string()))
+    };
+    // As the document is written back, whose lines end one way whatever the file's did.
+    let held = read(before)?.to_string();
+    // The comment a file opens with hangs, to `toml_edit`, off its first key, and goes where that
+    // key goes. Written apart from it by a blank line, it speaks of the file.
+    let (opening, rest) = held.split_at(opening_comment(&held));
+    let mut doc = read(rest)?;
     into_table(doc.as_table_mut(), want, &mut Vec::new())?;
     let text = doc.to_string();
-    // The comment a file opens with hangs, to `toml_edit`, off its first key, and goes with it.
-    // Written apart from that key by a blank line, it speaks of the file.
-    Ok(match opening {
-        Some(opening) if !text.starts_with(opening) => {
-            format!("{opening}{}", text.trim_start_matches('\n'))
+    // The key that opened the file may have left the blank line after it.
+    let text = match opening {
+        "" => text.as_str(),
+        _ => text.trim_start_matches('\n'),
+    };
+    let apart = match opening.lines().last() {
+        Some(line) if !line.trim().is_empty() && !text.is_empty() => {
+            if opening.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            }
         }
-        _ => text,
-    })
+        _ => "",
+    };
+    Ok(format!("{opening}{apart}{text}"))
 }
 
-/// The comment `text` opens with, the blank line that sets it apart from the first key included.
-fn opening_comment(text: &str) -> Option<&str> {
-    let mut at = 0;
-    let mut end = None;
+/// Where the comment `text` opens with ends, the blank line that sets it apart from the first key
+/// included, or 0 when it opens with none. One that nothing follows is all of the text.
+fn opening_comment(text: &str) -> usize {
+    let (mut at, mut end) = (0, 0);
+    let mut speaks = false;
     for line in text.split_inclusive('\n') {
         let held = line.trim();
         if !held.is_empty() && !held.starts_with('#') {
-            break;
+            return end;
         }
         at += line.len();
-        if held.is_empty() {
-            end = Some(at);
+        speaks |= !held.is_empty();
+        if speaks && held.is_empty() {
+            end = at;
         }
     }
-    end.map(|end| &text[..end])
-        .filter(|opening| opening.contains('#'))
+    if speaks { at } else { 0 }
 }
 
 /// Where an object of the form lands in the file, which decides how a new one is written.
@@ -218,41 +235,49 @@ fn into_inline(table: &mut InlineTable, want: &Object, at: &mut At) -> Result<()
     Ok(())
 }
 
-/// Bring `list` to `want`: the entries it no longer has are taken out, each with the comment
-/// written beside it, and those it gains are written after the ones it keeps. A list put in another
-/// order is written again in that order, each entry it kept as it was written.
+/// Bring `list` to `want`: an entry it still holds stays as it is written, wherever it goes, with
+/// what is written about it. One that is changed where it stands keeps that too, and one that is
+/// gone takes it with it.
 fn into_list(list: &mut Array, want: &[Json], at: &mut At) -> Result<(), String> {
-    let mut idx = 0;
-    let mut left: Vec<&Json> = want.iter().collect();
-    while idx < list.len() {
-        let held = list.get(idx).map(value_json);
-        match left.iter().position(|want| Some(*want) == held.as_ref()) {
-            Some(found) => {
-                left.remove(found);
-                idx += 1;
+    let mut text = ListText::of(list);
+    let mut held: Vec<(Json, Option<ListEntry>)> = std::mem::take(&mut text.entries)
+        .into_iter()
+        .map(|entry| (value_json(&entry.value), Some(entry)))
+        .collect();
+    // Which of them each wanted one is, if any.
+    let mut taken = vec![false; held.len()];
+    let mut from: Vec<Option<usize>> = Vec::new();
+    for value in want {
+        let is = |idx: &usize| !taken[*idx] && held[*idx].0 == *value;
+        let found = (0..held.len()).find(is);
+        if let Some(idx) = found {
+            taken[idx] = true;
+        }
+        from.push(found);
+    }
+    // One that is none of them is the entry that stood after the one before it, said otherwise,
+    // when nothing else is.
+    let mut next = 0;
+    for found in &mut from {
+        if found.is_none() && taken.get(next) == Some(&false) {
+            taken[next] = true;
+            *found = Some(next);
+        }
+        next = found.map_or(next, |idx| idx + 1);
+    }
+    for (value, found) in want.iter().zip(from) {
+        let entry = found.and_then(|idx| held[idx].1.take());
+        text.entries.push(match entry {
+            Some(mut entry) => {
+                if value_json(&entry.value) != *value {
+                    change_value(&mut entry.value, value, at)?;
+                }
+                entry
             }
-            None => crate::config::manage::take_out(list, idx),
-        }
+            None => text.entry(new_value(value, at)?),
+        });
     }
-    for value in left {
-        crate::config::manage::push_into(list, new_value(value, at)?);
-    }
-    let now: Vec<Json> = list.iter().map(value_json).collect();
-    if now == want {
-        return Ok(());
-    }
-    // What is written before an entry belongs to its place in the list, and stays there.
-    let mut held: Vec<(Json, Value)> = now.into_iter().zip(list.iter().cloned()).collect();
-    for (idx, value) in want.iter().enumerate() {
-        let Some(from) = held.iter().position(|(json, _)| json == value) else {
-            continue;
-        };
-        let (_, mut entry) = held.remove(from);
-        if let Some(place) = list.get_mut(idx) {
-            *entry.decor_mut() = place.decor().clone();
-            *place = entry;
-        }
-    }
+    text.write(list);
     Ok(())
 }
 
@@ -435,6 +460,78 @@ type = "bearer"
         });
         assert!(text.starts_with("# My project.\n\n[network]\n"), "{text}");
         assert!(!text.contains("Keep in step"), "{text}");
+    }
+
+    /// Whatever the first key becomes: one written before it, one where there was none, or one in a
+    /// file whose lines end as another system ends them.
+    #[test]
+    fn the_comment_a_file_opens_with_is_written_once() {
+        let opens = "# My project.\n# Ask before changing it.\n";
+        for before in [
+            format!("{opens}\n[network]\nmode = \"deny\"\n"),
+            format!("{opens}\ntimezone = \"UTC\"\n"),
+            format!("{opens}\n"),
+            opens.to_string(),
+            opens.trim_end().to_string(),
+            format!("{opens}\n[network]\nmode = \"deny\"\n").replace('\n', "\r\n"),
+        ] {
+            let text = edited(&before, |v| v["gpu"] = json!(true));
+            assert!(
+                text.starts_with(&format!("{opens}\n")),
+                "{before:?}: {text:?}"
+            );
+            assert_eq!(
+                text.matches("# My project.").count(),
+                1,
+                "{before:?}: {text:?}"
+            );
+            assert!(text.contains("gpu = true\n"), "{before:?}: {text:?}");
+            assert!(!text.contains('\r'), "{before:?}: {text:?}");
+        }
+    }
+
+    #[test]
+    fn each_entry_of_a_list_keeps_the_comments_written_about_it() {
+        let entry = |host: &str, about: &str| format!("  # {about}\n  \"{host}\", # {about} too\n");
+        let of = |entries: &[(&str, &str)]| {
+            let entries: String = entries
+                .iter()
+                .map(|(host, about)| entry(host, about))
+                .collect();
+            format!("[network]\nallow = [\n{entries}]\n")
+        };
+        let (npm, pay, docs) = (
+            ("npmjs.org", "npm"),
+            ("pay.example", "pay"),
+            ("docs.rs", "docs"),
+        );
+        let before = of(&[npm, pay, docs]);
+        for (now, want) in [
+            (json!(["pay.example", "docs.rs"]), of(&[pay, docs])),
+            (json!(["npmjs.org", "docs.rs"]), of(&[npm, docs])),
+            (json!(["npmjs.org", "pay.example"]), of(&[npm, pay])),
+            // A changed entry is the same one said otherwise: what is written about it stays.
+            (
+                json!(["npmjs.com", "pay.example", "docs.rs"]),
+                of(&[("npmjs.com", "npm"), pay, docs]),
+            ),
+            (
+                json!(["npmjs.org", "pay.test", "docs.rs"]),
+                of(&[npm, ("pay.test", "pay"), docs]),
+            ),
+            // Two edits before a save are told apart as one is.
+            (
+                json!(["npmjs.com", "docs.rs"]),
+                of(&[("npmjs.com", "npm"), docs]),
+            ),
+            (
+                json!(["docs.rs", "npmjs.org", "pay.example"]),
+                of(&[docs, npm, pay]),
+            ),
+        ] {
+            let text = edited(&before, |v| v["network"]["allow"] = now.clone());
+            assert_eq!(text, want, "{now}");
+        }
     }
 
     #[test]
