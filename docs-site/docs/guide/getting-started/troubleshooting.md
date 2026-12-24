@@ -128,7 +128,8 @@ and adjust `[proc]` (see [proc policy](../configuration/proc)).
 
 ## The sandbox launches but the GUI app shows no text / no window
 
-A graphical app under `gui = "wayland"` needs fonts and (often) a GPU. A hermetic cage
-carries neither `/etc/fonts` nor a font set, so text renders as boxes; without a GPU grant
-the app falls back to software rendering or fails to start. See
+A graphical app needs `gui = "wayland"` and, often, a GPU grant. The first gives it a font set
+that covers Latin, Greek, Cyrillic and emoji: text in another script, such as Chinese or Japanese,
+renders as boxes. Without the second the app falls back to software rendering or fails to start.
+See
 [gui](../configuration/gui) and [gpu](../configuration/gpu).
