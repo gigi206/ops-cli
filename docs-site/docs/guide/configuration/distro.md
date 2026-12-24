@@ -133,7 +133,7 @@ sbx upgrade — distribution image
 ### What the build sees
 
 The tree, writable, and the minimum around it: a `/proc`, a `/dev`, a `/tmp`, the host's
-resolver configuration and certificate roots. An image that has no
+resolver configuration and `sbx`'s own certificate roots. An image that has no
 `/etc/ssl/certs/ca-certificates.crt` is given one, a file of the tree that the distribution's own
 `ca-certificates` package replaces when a command installs it. `/etc/resolv.conf` is mounted, so a
 command that replaces that file fails. Not a home, and above all **not the

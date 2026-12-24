@@ -239,8 +239,9 @@ leaf, so the session CA is the only anchor a client ever exercises. Add a `tcp:/
 and the answer changes: a spliced stream reaches the real server, the client
 authenticates it, and the ordinary public roots are what lets it.
 
-By default the file carries the session CA followed by the host's root bundle in both
-cases. Under an all-inspected policy those roots verify nothing, and they are kept for a
+By default the file carries the session CA followed by sbx's own bundle of public roots in both
+cases. That bundle is nixpkgs' `cacert`, not the host's, so an authority you added to the host is
+not in it. Under an all-inspected policy those roots verify nothing, and they are kept for a
 different reason: a trust store holding a single certificate is an unusual file, and a
 client that sanity-checks its shape rejects it outright. That failure is cryptic, since
 the client blames the bundle rather than the sandbox, and it takes the whole tool down

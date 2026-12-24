@@ -512,8 +512,9 @@ flight completes. Zero is warned and ignored.
 ## The cage trust anchor (`ca_roots`)
 
 The cage trusts one file, `/opt/sbx/egress-ca.pem`. It always opens with the per-session
-CA, which is what verifies every inspected byte, and by default the host's public root
-bundle follows it. **This is on by default.**
+CA, which is what verifies every inspected byte, and by default sbx's own bundle of public
+roots follows it. **This is on by default.** The bundle is nixpkgs' `cacert`, not the host's, so
+an authority you added to the host is not in it.
 
 Under an all-inspected policy those roots verify nothing: the proxy presents its own leaf
 for every connection, so the session CA alone would do. They are there for a different
