@@ -28,6 +28,7 @@
 //! — a launch must not break because a notification could not be delivered.
 
 use futures_util::FutureExt;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, RwLock};
@@ -597,6 +598,18 @@ struct DesktopSink {
     /// The name this sink announces under, session included. Fixed for the session: which sandbox
     /// is speaking cannot change under a running launch.
     app_name: String,
+    /// The bus itself, on the same connection, asked who the daemon is before each announcement.
+    bus: zbus::fdo::DBusProxy<'static>,
+    /// The daemon that gave the ids in `given`, by the name the bus gave its connection, which no
+    /// other connection to that bus ever has. `None` before the first announcement, and when nothing
+    /// owned the name at the last one: a daemon the bus starts on demand may not be running.
+    daemon: Option<zbus::names::OwnedUniqueName>,
+    /// The notifications of this sink that `daemon` still answers for: what a repeat may revise.
+    ///
+    /// A daemon that is restarted counts its ids from the start again, so one an earlier daemon gave
+    /// names whatever the new one has shown under it, another application's notification included.
+    /// The connection does not end with the daemon, so nothing else says it was replaced.
+    given: HashSet<u32>,
     /// The bus this sink is bound to, so a reconnect goes back to the **same** bus rather than to
     /// whatever the ambient environment names. `None` is the session bus, which is the production
     /// case; a test binds a private one and must not have its retry escape onto the user's desktop.
@@ -625,6 +638,15 @@ fn bounded_notify_within(
             _ = futures_util::FutureExt::fuse(async_io::Timer::after(deadline)) => Err(()),
         }
     })
+}
+
+/// Whether the daemon `now` serving the notifications name is the one that was serving it `before`.
+///
+/// Nobody is never the same as nobody: between two moments when nothing owned the name a daemon may
+/// have been started, counted, and gone. Generic over how a daemon is named, so the rule is tested
+/// without a bus.
+fn same_daemon<T: PartialEq>(before: Option<T>, now: Option<T>) -> bool {
+    now.is_some() && before == now
 }
 
 /// One notification call over already-bound proxies. Separated from [`DesktopSink::deliver`] so the
@@ -820,11 +842,49 @@ impl DesktopSink {
         // connection, rather than leaving a proxy pointing at a connection that has gone.
         let settings = crate::sandbox::theme_relay::bind_host_settings(&conn).await;
         Some(DesktopSink {
+            bus: zbus::fdo::DBusProxy::new(&conn).await.ok()?,
+            daemon: None,
+            given: HashSet::new(),
             proxy,
             settings,
             app_name,
             address: address.map(str::to_string),
         })
+    }
+
+    /// Announce once over the connection held, revising `replaces` only when it names a notification
+    /// the daemon now serving the bus gave this sink.
+    async fn announce(
+        &mut self,
+        summary: &str,
+        body: &str,
+        replaces: Option<u32>,
+    ) -> Result<u32, ()> {
+        let name = zbus::names::BusName::try_from("org.freedesktop.Notifications");
+        let daemon = match name {
+            Ok(name) => self.bus.get_name_owner(name).await.ok(),
+            Err(_) => None,
+        };
+        if !same_daemon(self.daemon.as_ref(), daemon.as_ref()) {
+            self.given.clear();
+        }
+        self.daemon = daemon;
+        let replaces = replaces.filter(|id| self.given.contains(id));
+        let id = notify_over(
+            &self.proxy,
+            self.settings.as_ref(),
+            &self.app_name,
+            summary,
+            body,
+            replaces,
+        )
+        .await?;
+        // A daemon that had already let go of the notification answers with a new one.
+        if let Some(revised) = replaces {
+            self.given.remove(&revised);
+        }
+        self.given.insert(id);
+        Ok(id)
     }
 }
 
@@ -842,34 +902,15 @@ impl Sink for DesktopSink {
         body: &str,
         replaces: Option<u32>,
     ) -> Result<Option<u32>, ()> {
-        let sent = bounded_notify(notify_over(
-            &self.proxy,
-            self.settings.as_ref(),
-            &self.app_name,
-            summary,
-            body,
-            replaces,
-        ));
+        let sent = bounded_notify(self.announce(summary, body, replaces));
         if let Ok(id) = sent {
             return Ok(Some(id));
         }
-        let fresh =
-            DesktopSink::connect_to(self.address.as_deref(), self.app_name.clone()).ok_or(())?;
-        self.proxy = fresh.proxy;
-        // The portal proxy rides the connection that just went away, so it is replaced along with
-        // the notifications one rather than left pointing at a dead connection.
-        self.settings = fresh.settings;
-        // The id the old daemon handed out means nothing to a new one, so a retry after a reconnect
-        // posts a fresh notification rather than trying to revise one that no longer exists.
-        bounded_notify(notify_over(
-            &self.proxy,
-            self.settings.as_ref(),
-            &self.app_name,
-            summary,
-            body,
-            None,
-        ))
-        .map(Some)
+        // Every proxy rides the connection that just went away, so all of them are replaced, and
+        // with them what was known of the daemon behind it: the retry posts a fresh notification
+        // rather than trying to revise one that may no longer exist.
+        *self = DesktopSink::connect_to(self.address.as_deref(), self.app_name.clone()).ok_or(())?;
+        bounded_notify(self.announce(summary, body, None)).map(Some)
     }
 }
 
@@ -1982,8 +2023,8 @@ mod tests {
     }
 
     /// One served `Notify`, in the parts a test asserts on: the application name, the icon
-    /// argument, the hint keys, and the `image-path` hint's value.
-    type Served = (String, String, Vec<String>, Option<String>);
+    /// argument, the hint keys, the `image-path` hint's value, and the id it asked to replace.
+    type Served = (String, String, Vec<String>, Option<String>, u32);
 
     #[zbus::interface(name = "org.freedesktop.Notifications")]
     impl FakeDaemon {
@@ -2006,7 +2047,7 @@ mod tests {
                 .get("image-path")
                 .and_then(|v| String::try_from(v.clone()).ok());
             if let Ok(mut seen) = self.seen.write() {
-                seen.push((app_name, app_icon, keys, image_path));
+                seen.push((app_name, app_icon, keys, image_path, replaces_id));
             }
             if replaces_id != 0 { replaces_id } else { 77 }
         }
@@ -2113,7 +2154,7 @@ mod tests {
         // same file a launch would write, so the test leaves nothing a run would not have left.
         {
             let seen = seen.read().expect("the recording survives the call");
-            let (name, icon, hints, image_path) = seen.first().expect("the call was served");
+            let (name, icon, hints, image_path, _) = seen.first().expect("the call was served");
             // Which sandbox spoke rides the application name, on the line a desktop shows whole.
             assert_eq!(
                 name, "sbx · kiro@demo-app[4242]",
@@ -2174,6 +2215,67 @@ mod tests {
             2,
             "one call served by each daemon"
         );
+    }
+
+    /// A daemon nobody could name is not taken for the one before it, however the one before it was
+    /// known: what may have run in between has counted ids of its own.
+    #[test]
+    fn only_a_daemon_seen_twice_is_the_same_one() {
+        assert!(same_daemon(Some(":1.7"), Some(":1.7")));
+        for (before, now) in [
+            (Some(":1.7"), Some(":1.9")),
+            (Some(":1.7"), None),
+            (None, Some(":1.7")),
+            (None, None),
+        ] {
+            assert!(!same_daemon(before, now), "{before:?} then {now:?}");
+        }
+    }
+
+    /// A repeat revises the notification the daemon gave, and once another daemon serves the bus it
+    /// revises nothing: the id then names whatever the new daemon has shown under it, which may be
+    /// another application's notification.
+    ///
+    /// The new daemon is up before the next announcement, so no call ever fails: the sink's own
+    /// connection to the bus outlives the daemon, and only the bus says that it was replaced.
+    #[test]
+    fn a_repeat_revises_nothing_once_the_daemon_was_replaced() {
+        let _lock = crate::testutil::env_lock();
+        let Ok(bus) = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--print-address", "--nofork"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        else {
+            skip_incapable!("skipping: no dbus-daemon on PATH");
+            return;
+        };
+        let mut bus = ChildGuard(bus);
+        let address = {
+            use std::io::BufRead as _;
+            let out = bus.0.stdout.take().expect("piped stdout");
+            let mut line = String::new();
+            std::io::BufReader::new(out)
+                .read_line(&mut line)
+                .expect("the bus prints its address");
+            line.trim().to_string()
+        };
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen: Arc<RwLock<Vec<Served>>> = Arc::new(RwLock::new(Vec::new()));
+        let first = serve_fake(&address, Arc::clone(&calls), Arc::clone(&seen));
+        let mut sink = DesktopSink::connect_to(Some(&address), app_name("kiro@demo-app[4242]"))
+            .expect("the fake daemon is reachable");
+        assert_eq!(sink.deliver("s", "b", None), Ok(Some(77)));
+        assert_eq!(sink.deliver("s", "b", Some(77)), Ok(Some(77)));
+
+        drop(first);
+        wait_until_unowned(&address);
+        let _second = serve_fake(&address, Arc::clone(&calls), Arc::clone(&seen));
+        assert_eq!(sink.deliver("s", "b", Some(77)), Ok(Some(77)));
+        // The new daemon gave that id in its turn, so from here it is this sink's again.
+        assert_eq!(sink.deliver("s", "b", Some(77)), Ok(Some(77)));
+
+        let asked: Vec<u32> = seen.read().unwrap().iter().map(|call| call.4).collect();
+        assert_eq!(asked, [0, 77, 0, 77]);
     }
 
     /// A stand-in desktop portal, answering the appearance `color-scheme` read with whatever the
@@ -2270,7 +2372,7 @@ mod tests {
         let seen = seen.read().expect("the recording survives the calls");
         let names: Vec<Option<&str>> = seen
             .iter()
-            .map(|(_, icon, _, _)| {
+            .map(|(_, icon, ..)| {
                 std::path::Path::new(icon)
                     .file_name()
                     .and_then(|n| n.to_str())

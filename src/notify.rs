@@ -463,7 +463,13 @@ impl Coalescer {
 
     /// Record the id the daemon returned for `block`'s notification, so the next repeat of that problem
     /// replaces this toast rather than adding one. A no-op for a sink with no ids (stderr).
+    ///
+    /// An id names one notification, so another problem recorded under it no longer has one: a
+    /// daemon that was restarted counts from the start again, and has just given it to this problem.
     pub(crate) fn record_id(&mut self, block: &Block, id: u32) {
+        for other in self.seen.values_mut().filter(|other| other.id == Some(id)) {
+            other.id = None;
+        }
         let key = block.key();
         if let Some(entry) = self.seen.get_mut(&key) {
             entry.id = Some(id);
@@ -705,6 +711,18 @@ mod tests {
         assert_eq!(
             c.decide(policy, &b, Instant::now()),
             Speak::Say { replaces: Some(42) }
+        );
+        // Given again, to another problem, the id is no longer this one's to revise.
+        let later = block(
+            NotifyEvent::Network,
+            "later.example.com:443",
+            "denied-default",
+        );
+        c.decide(policy, &later, Instant::now());
+        c.record_id(&later, 42);
+        assert_eq!(
+            [&b, &later].map(|b| c.decide(policy, b, Instant::now())),
+            [None, Some(42)].map(|replaces| Speak::Say { replaces })
         );
         // A *different* problem is its own notification, never a replacement of this one.
         assert_eq!(
