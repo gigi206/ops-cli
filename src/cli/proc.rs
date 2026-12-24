@@ -829,12 +829,12 @@ fn proc_live(args: &[OsString]) -> ExitCode {
                 writeln!(out, "{obj}").and_then(|_| out.flush())
             }
             Some(tree) => {
-                let body = observe::render_human(tree);
-                write!(
-                    out,
-                    "\x1b[H{dim}live process tree · session {pid} [{label}] · refresh {secs}s · Ctrl-C to quit{r}\n{shown}\n{body}\x1b[J"
-                )
-                .and_then(|_| out.flush())
+                let header = format!(
+                    "{dim}live process tree · session {pid} [{label}] · refresh {secs}s · Ctrl-C \
+                     to quit{r}"
+                );
+                let body = format!("{shown}\n{}", observe::render_human(tree));
+                crate::cli::draw_frame(&mut out, &header, &body)
             }
             None => {
                 // The session ended: stop cleanly rather than spin on an empty tree.

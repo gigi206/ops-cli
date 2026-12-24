@@ -1650,14 +1650,17 @@ fn net_pending_answer_an_absent_session_is_refused() {
 #[test]
 fn net_pending_answer_rejects_a_scope_without_save() {
     let fx = Project::new("net");
-    // A scope flag (here --global) is meaningless without --save — flagged, not silently ignored.
-    let out = fx.run(&["net", "pending", "allow", "123.1", "--global"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("only applies with --save"),
-        "{:?}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    // A typed scope is meaningless without --save, the default one included: flagged, not silently
+    // ignored, and before the session is asked anything.
+    for scope in ["--global", "--local"] {
+        let out = fx.run(&["net", "pending", "allow", "123.1", scope]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains(&format!("{scope} only applies with --save")),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -2237,6 +2240,40 @@ fn net_pending_watch_ends_once_its_terminal_is_gone() {
         Some(1),
         "a frame that could not be written exits as an answer that could not be: {status:?}"
     );
+}
+
+/// Every view that redraws in place erases what the screen held between its header and its body, so
+/// no row keeps the end of a longer one it replaces.
+#[test]
+fn a_view_that_redraws_erases_the_screen_below_its_header() {
+    use std::time::{Duration, Instant};
+    let fx = Project::new("net");
+    let pid = std::process::id();
+    common::write_session_record(fx.data_home.path(), pid, "project", fx.proj.path());
+    let mut kept = Vec::new();
+    for view in [
+        &["net", "live"][..],
+        &["net", "pending", "watch"],
+        &["proc", "live", &pid.to_string()],
+    ] {
+        let mut pty = common::pty::Pty::open(Some((24, 200)));
+        let mut cmd = fx.cmd(view);
+        cmd.stdin(pty.stdio())
+            .stdout(pty.stdio())
+            .stderr(pty.stdio());
+        let _view = common::pty::Reaped(cmd.spawn().expect("spawn sbx"));
+        pty.release_slave();
+        let mut drawn = Vec::new();
+        let whole = pty.read_until(&mut drawn, Instant::now() + Duration::from_secs(20), |o| {
+            o.windows(8).any(|w| w == b"\x1b[?2026l")
+        });
+        let drawn = String::from_utf8_lossy(&drawn).into_owned();
+        let header = drawn.lines().next().unwrap_or_default().trim_end();
+        if !whole || !header.contains("Ctrl-C to quit") || !header.ends_with("\x1b[J") {
+            kept.push(format!("sbx {}: {drawn:?}", view.join(" ")));
+        }
+    }
+    assert!(kept.is_empty(), "{}", kept.join("\n"));
 }
 
 /// The session header every cross-session listing writes shows the project as text: a directory

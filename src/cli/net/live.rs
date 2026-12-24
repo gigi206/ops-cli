@@ -220,7 +220,6 @@ fn flush_live_json(
 /// Requires a terminal (the frame redraws in place); `--json` emits one snapshot object per tick and
 /// works in a pipe. No launch / nix / network — it just polls the live control sockets.
 pub(super) fn net_live(args: &[OsString]) -> ExitCode {
-    use std::io::Write as _;
     let parsed = match parse_live_args(args) {
         Ok(p) => p,
         Err(e) => {
@@ -262,8 +261,6 @@ pub(super) fn net_live(args: &[OsString]) -> ExitCode {
             // One snapshot object per tick (NDJSON) — a live state, not a per-flow event stream.
             flush_live_json(&mut out, &swept.read, &swept.unread, &context, now_ms)
         } else {
-            // `top`-style in-place redraw: home the cursor, paint the frame, then clear to end of
-            // screen (keeps scrollback intact and erases a shorter frame's trailing lines).
             let body = render_live(
                 &swept.read,
                 &swept.unread,
@@ -272,11 +269,8 @@ pub(super) fn net_live(args: &[OsString]) -> ExitCode {
                 now_ms,
                 &pal,
             );
-            write!(
-                out,
-                "\x1b[H{dim}live egress · refresh {secs}s · Ctrl-C to quit{r}\n{body}\x1b[J"
-            )
-            .and_then(|_| out.flush())
+            let header = format!("{dim}live egress · refresh {secs}s · Ctrl-C to quit{r}");
+            crate::cli::draw_frame(&mut out, &header, &body)
         };
         drop(out);
         // What the failure makes of the exit code is decided where every verb's output failure is

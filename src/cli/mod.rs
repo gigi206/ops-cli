@@ -65,6 +65,26 @@ pub(crate) fn print_bytes(bytes: &[u8]) {
     }
 }
 
+/// Draw one frame of a view that redraws in place: `header`, its first line, then `body`. The error
+/// is the caller's to act on: a frame that cannot be written ends the view.
+///
+/// What the screen held is erased once the header is drawn, before the body is. Erased after the
+/// body instead, a line longer than the one drawn over it would keep its end, and one row would
+/// read as the tail of another. Erasing the rest of each line as it is drawn can take the last
+/// character of a line exactly as wide as the terminal, whose cursor still waits on that cell. And
+/// erasing from the first cell has tmux move the whole screen into its history at every frame.
+///
+/// The frame is written once, between the marks of a synchronized update (DEC private mode 2026):
+/// a terminal that knows them never shows the body half drawn, and the others ignore them.
+pub(crate) fn draw_frame(
+    out: &mut dyn std::io::Write,
+    header: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    out.write_all(format!("\x1b[?2026h\x1b[H{header}\x1b[J\n{body}\x1b[?2026l").as_bytes())?;
+    out.flush()
+}
+
 /// Set once a write to standard output has failed for a reason other than its reader leaving.
 static OUTPUT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1225,10 +1245,72 @@ fn unknown_command(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        OneName, dedupe_names, keep_replaced_file, one_name, parse_one_name, parse_run_launch,
+        OneName, dedupe_names, draw_frame, keep_replaced_file, one_name, parse_one_name,
+        parse_run_launch,
     };
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    /// The rows a terminal `columns` wide shows once it has read `drawn`: the sequences a frame is
+    /// made of, and nothing else.
+    fn screen(drawn: &str, columns: usize) -> Vec<String> {
+        let mut cells = vec![vec![' '; columns]; 12];
+        let (mut row, mut column) = (0, 0);
+        let mut rest = drawn;
+        while let Some(c) = rest.chars().next() {
+            if let Some(after) = rest
+                .strip_prefix("\x1b[?2026h")
+                .or_else(|| rest.strip_prefix("\x1b[?2026l"))
+            {
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("\x1b[H") {
+                (row, column) = (0, 0);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("\x1b[J") {
+                cells[row][column..].fill(' ');
+                cells[row + 1..].iter_mut().for_each(|r| r.fill(' '));
+                rest = after;
+            } else {
+                assert_ne!(c, '\x1b', "not a sequence of a frame: {rest:?}");
+                rest = &rest[c.len_utf8()..];
+                if c == '\n' || column == columns {
+                    (row, column) = (row + 1, 0);
+                }
+                if c != '\n' {
+                    cells[row][column] = c;
+                    column += 1;
+                }
+            }
+        }
+        cells
+            .iter()
+            .map(|r| r.iter().collect::<String>().trim_end().to_string())
+            .collect()
+    }
+
+    /// A frame shows its own rows and nothing of the one before, whose lines were longer, folded
+    /// over more rows, and more numerous.
+    #[test]
+    fn a_frame_leaves_nothing_of_the_one_it_replaces() {
+        let frame = |body: &str| {
+            let mut out = Vec::new();
+            draw_frame(&mut out, "header", body).expect("a frame drawn in memory");
+            String::from_utf8(out).expect("a frame is text")
+        };
+        let before = frame(&format!(
+            "{}\nGET https://b.test/archive\nmore\n",
+            "o".repeat(50)
+        ));
+        let after = frame(&format!("{}\nGET https://a.test/x\n", "w".repeat(35)));
+        assert_eq!(
+            screen(&format!("{before}{after}"), 30),
+            screen(&after, 30),
+            "the second frame alone is on the screen"
+        );
+        assert_eq!(screen(&after, 30)[3], "GET https://a.test/x");
+        // From the first cell, an erasure is what tmux files the whole screen away for.
+        assert!(!after.contains("\x1b[H\x1b[J"), "{after:?}");
+    }
 
     /// A refused token is named by its debug form on the refusal's line, one that is not UTF-8 and
     /// one holding a line separator included, and the verb's usage line follows.
