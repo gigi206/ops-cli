@@ -268,7 +268,8 @@ interface and a default route through it. The route is what makes the redirect r
 (the kernel resolves a route *before* the rules run), and it opens nothing: TCP and DNS are bent to
 the tap on loopback, and everything the tap does not carry, meaning UDP to any port but 53 and every
 other protocol, is rejected with `net-unreachable`, exactly the error a cage without the route
-already gave.
+already gave. The address `dummy0` carries, `10.11.12.13`, is the cage's own: a service it runs on
+every address answers there as it does on `127.0.0.1`.
 [Architecture](../networking/architecture#why-empty-netns-fail-closed-by-construction) shows the two
 shapes side by side.
 

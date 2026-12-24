@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 /// installs only a connected route for its own subnet (no default route), so it can never become an
 /// egress path — a cage connect to any real host still finds no route and fails closed, exactly as in
 /// a loopback-only namespace.
-const DUMMY_OCTETS: [u8; 4] = [10, 11, 12, 13];
+pub(super) const DUMMY_OCTETS: [u8; 4] = [10, 11, 12, 13];
 const DUMMY_PREFIX: u8 = 24;
 
 /// `cage` behind the netns holder `dummy` describes ([`holder_wrap`]), and unchanged without one.
@@ -526,8 +526,13 @@ fn configure(holder: libc::pid_t, info: OwnedFd, block: OwnedFd, tap: Option<&Ta
 
     // Best-effort: loopback up + the black-hole dummy. A failure here (e.g. the `dummy` kernel
     // module is unavailable) leaves a loopback-only namespace — the cage still launches, just
-    // without the online signal — so it is never fatal.
-    configure_dummy();
+    // without the online signal — so it is never fatal. It is said here only without a tap: with
+    // one, the route that cannot be installed through a missing interface says it.
+    if let Err(e) = configure_dummy()
+        && tap.is_none()
+    {
+        unconfigured(false, &e.to_string());
+    }
 
     // Stand the transparent-capture tap up, if the launcher wired one. Best-effort by design: the
     // tap is not a containment layer, so every failure here degrades to the environment-variable
@@ -537,9 +542,31 @@ fn configure(holder: libc::pid_t, info: OwnedFd, block: OwnedFd, tap: Option<&Ta
     let _ = write_byte(&block);
     drop(block);
     if let Some(mut tap) = tap {
-        let _ = tap.wait();
+        let ended = tap.wait();
+        // A session that ends takes this process with it, so what is still here after a moment is a
+        // session that lost its tap.
+        std::thread::sleep(TAP_ENDED_GRACE);
+        crate::diag::warn(&tap_ended(ended));
     }
     end(info)
+}
+
+/// How long after its tap ended the configurer takes the session to be going on without it, rather
+/// than ending too. Whatever ends the cage ends both, in no particular order.
+const TAP_ENDED_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What is said when the tap ended while the cage runs. The rules that bend traffic to it stay in
+/// place with nothing behind them, so what went through it is refused for the rest of the session.
+fn tap_ended(ended: io::Result<std::process::ExitStatus>) -> String {
+    let how = match ended {
+        Ok(status) => status.to_string(),
+        Err(e) => e.to_string(),
+    };
+    format!(
+        "the capture tap ended while the session runs ({how}): names no longer resolve in the \
+         sandbox, and a client that ignores the proxy variables fails to connect, until the session \
+         is started again"
+    )
 }
 
 /// Release the cage unconfigured and end the configurer ([`end`]). Closing the block pipe is enough
@@ -1353,10 +1380,7 @@ fn with_netlink(op: impl Fn(libc::c_int, u32) -> io::Result<()>) -> io::Result<(
     let fd = nl_open()?;
     let index =
         if_index("dummy0").ok_or_else(|| io::Error::other("the cage has no `dummy0` interface"))?;
-    let out = op(fd, index);
-    // SAFETY: `fd` is this function's own netlink socket, opened above and used nowhere else.
-    unsafe { libc::close(fd) };
-    out
+    op(fd.as_raw_fd(), index)
 }
 
 /// Wait for the tap's readiness line, bounded so a tap that hangs cannot hold the launch.
@@ -1389,7 +1413,7 @@ fn tap_is_ready(child: &mut std::process::Child) -> std::io::Result<()> {
 /// ([`put_down`]). Read once the child has been stopped, and for [`SAID_WAIT`] at most, since a
 /// process it started that outlived it would hold the pipe open; whatever arrived by then is what
 /// is said, one line after another with the characters that could rewrite the message taken out.
-fn stopped_said(child: &mut std::process::Child) -> String {
+pub(super) fn stopped_said(child: &mut std::process::Child) -> String {
     use std::io::Read;
     use std::sync::{Arc, Mutex};
     let Some(mut stderr) = child.stderr.take() else {
@@ -1511,30 +1535,39 @@ const RTA_HDR_LEN: usize = 4;
 /// throughout: the configurer runs in the cage's network namespace, through the user namespace
 /// that owns it, where it holds `CAP_NET_ADMIN`, and
 /// any single failure (no netlink socket, the `dummy` kernel module absent) simply leaves a
-/// loopback-only namespace — exactly what `--unshare-net` alone would have produced.
-fn configure_dummy() {
-    let fd = match nl_open() {
-        Ok(fd) => fd,
-        Err(_) => return,
-    };
+/// loopback-only namespace — exactly what `--unshare-net` alone would have produced. `Err` is that
+/// there is no `dummy0` at the end, with the reason.
+fn configure_dummy() -> io::Result<()> {
+    let socket = nl_open()?;
+    let fd = socket.as_raw_fd();
     // Four independent operations, each ignored on failure (mirrors the degrade-per-step behaviour of
     // the equivalent `ip` commands: lo up, create dummy0, give it the address, dummy0 up).
     if let Some(lo) = if_index("lo") {
         let _ = set_link_up(fd, lo);
     }
-    let _ = create_dummy(fd);
-    if let Some(idx) = if_index("dummy0") {
-        let _ = add_dummy_addr(fd, idx);
-        let _ = set_link_up(fd, idx);
+    let created = create_dummy(fd);
+    let Some(idx) = if_index("dummy0") else {
+        return Err(no_dummy(created));
+    };
+    let _ = add_dummy_addr(fd, idx);
+    let _ = set_link_up(fd, idx);
+    Ok(())
+}
+
+/// Why there is no `dummy0`, from what the kernel answered to its creation.
+fn no_dummy(created: io::Result<()>) -> io::Error {
+    match created {
+        Ok(()) => io::Error::other("the kernel created no network interface"),
+        Err(e) => io::Error::new(
+            e.kind(),
+            format!("the kernel created no network interface ({e})"),
+        ),
     }
-    // SAFETY: `fd` is the netlink socket `nl_open` handed this function, which is its only owner
-    // and has not closed it — every use above is done.
-    unsafe { libc::close(fd) };
 }
 
 /// Open a `NETLINK_ROUTE` socket. `SOCK_CLOEXEC` so it can never leak into the tap the configurer
-/// starts (it is also closed explicitly once configuration is done).
-fn nl_open() -> io::Result<libc::c_int> {
+/// starts.
+fn nl_open() -> io::Result<OwnedFd> {
     // SAFETY: `socket` takes three integer arguments and returns a descriptor or `-1`; no pointer
     // is involved.
     let fd = unsafe {
@@ -1547,7 +1580,8 @@ fn nl_open() -> io::Result<libc::c_int> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(fd)
+    // SAFETY: `fd` is the descriptor just returned, which nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// The kernel index of an interface by name, or `None` if it does not exist in this namespace.
@@ -2453,6 +2487,46 @@ mod tests {
             other => failures.push(format!("install_redirect: {other:?}")),
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// `nft` ends within its budget or is killed, and what it said comes before the write it cut
+    /// short: a launch waits for it, and one that ended without reading the rules has said why.
+    #[test]
+    fn an_nft_that_hangs_or_reads_nothing_is_an_error_that_says_so() {
+        use crate::sandbox::nettap::install_redirect_within;
+        let tmp = crate::testutil::TmpDir::new();
+        let ask = |nft: &Path, budget| {
+            crate::testutil::result_past_etxtbsy("nft", || install_redirect_within(nft, budget))
+        };
+        let hangs = stand_in(&tmp, "hangs", "exec sleep 60");
+        let started = std::time::Instant::now();
+        let e = ask(&hangs, std::time::Duration::from_secs(1)).expect_err("it does not end");
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        assert!(e.to_string().contains("within 1 s"), "{e}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+
+        // It closes its standard input, so the rules may or may not be written before that.
+        let reads_nothing = stand_in(
+            &tmp,
+            "reads-nothing",
+            "exec <&-; echo 'Error: no such chain type' >&2; exit 1",
+        );
+        for _ in 0..20 {
+            let e = ask(&reads_nothing, std::time::Duration::from_secs(30)).expect_err("refused");
+            assert!(e.to_string().contains("no such chain type"), "{e}");
+        }
+    }
+
+    /// The reason there is no `dummy0` carries what the kernel answered.
+    #[test]
+    fn a_missing_dummy_interface_says_what_the_kernel_answered() {
+        let refused = no_dummy(Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
+        assert!(refused.to_string().contains("os error 95"), "{refused}");
+        assert!(
+            no_dummy(Ok(()))
+                .to_string()
+                .contains("no network interface")
+        );
     }
 
     /// bwrap's report is read only as far as its bound while waiting for the child's pid: a report

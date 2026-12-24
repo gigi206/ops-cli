@@ -175,12 +175,14 @@ pub(crate) fn resolv_conf() -> String {
 /// The nftables program that bends the cage's traffic to the tap, in its own table so it can be
 /// read and removed as a unit and never touches a chain something else shares.
 ///
-/// The `nat` chain holds three rules, in an order that is load-bearing (a nat statement is
+/// The `nat` chain holds four rules, in an order that is load-bearing (a nat statement is
 /// terminal, so the first match decides):
 ///
 /// 1. `udp dport 53` and 2. `tcp dport 53` reach the resolver — **before** the general rule, or a
 ///    DNS query to a public resolver would be captured as ordinary traffic and never answered.
-/// 3. everything else TCP, except to loopback, reaches the tap. The exclusion is what keeps the
+/// 3. the cage's own address, `dummy0`'s, is left alone: what is sent there comes back to the cage,
+///    so a service it runs answers at that address as it does on loopback.
+/// 4. everything else TCP, except to loopback, reaches the tap. The exclusion is what keeps the
 ///    egress forwarder's own `127.0.0.1` connections (and a workload's intra-cage loopback service)
 ///    out of the capture: they are not egress and have no name to recover.
 ///
@@ -197,7 +199,8 @@ pub(crate) fn resolv_conf() -> String {
 /// 1. every packet of a flow the `nat` chain bent to the tap, its answers included. The tap answers
 ///    a UDP query at the address and port it came from, `dummy0`'s address when the resolver is
 ///    off loopback, which none of the rules below would let through;
-/// 2. loopback, which carries the egress forwarder and any intra-cage service;
+/// 2. loopback, which carries the egress forwarder and any intra-cage service, and the cage's own
+///    address;
 /// 3. the DNS transports the tap answers;
 /// 4. TCP, whose non-loopback destinations the `nat` chain has already redirected;
 /// 5. everything else, rejected with the same `net-unreachable` the route lookup used to raise.
@@ -210,12 +213,14 @@ pub(crate) fn redirect_ruleset() -> String {
          type nat hook output priority dstnat; policy accept;\n    \
          udp dport 53 redirect to :{dns}\n    \
          tcp dport 53 redirect to :{dns}\n    \
+         ip daddr {own} accept\n    \
          meta l4proto tcp ip daddr != 127.0.0.0/8 redirect to :{tap}\n  \
          }}\n  \
          chain refuse {{\n    \
          type filter hook output priority filter; policy accept;\n    \
          ct status dnat accept\n    \
          ip daddr 127.0.0.0/8 accept\n    \
+         ip daddr {own} accept\n    \
          udp dport 53 accept\n    \
          meta l4proto tcp accept\n    \
          reject with icmp type net-unreachable\n  \
@@ -223,6 +228,7 @@ pub(crate) fn redirect_ruleset() -> String {
          }}\n",
         TABLE = NFT_TABLE,
         dns = TAP_DNS_PORT,
+        own = Ipv4Addr::from(super::netns::DUMMY_OCTETS),
         tap = TAP_PORT,
     )
 }
@@ -244,7 +250,21 @@ const NFT_TABLE: &str = "sbx";
 ///
 /// `Err` quotes what `nft` said on one line: it reaches the warning a launch gives on its terminal
 /// when the capture cannot stand up, where a line break would start a line that reads as sbx's own.
+///
+/// The cage waits for this, so an `nft` that does not end is killed past [`NFT_TIMEOUT`].
 pub(crate) fn install_redirect(nft: &Path) -> io::Result<()> {
+    install_redirect_within(nft, NFT_TIMEOUT)
+}
+
+/// How long `nft` may take to install the rules. Far above what that costs, the load of the modules
+/// they need included.
+const NFT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often [`install_redirect`] looks whether `nft` has ended.
+const NFT_POLL: Duration = Duration::from_millis(2);
+
+/// [`install_redirect`] given `budget` for `nft` to end in.
+pub(super) fn install_redirect_within(nft: &Path, budget: Duration) -> io::Result<()> {
     let mut child = std::process::Command::new(nft)
         .arg("-f")
         .arg("-")
@@ -252,19 +272,36 @@ pub(crate) fn install_redirect(nft: &Path) -> io::Result<()> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
-    child
+    // The rules fit in the pipe, so this waits for no reader. An `nft` that ended before reading
+    // them has its reason on its standard error, which says more than the write that failed.
+    let fed = child
         .stdin
         .take()
-        .ok_or_else(|| io::Error::other("nft: no stdin"))?
-        .write_all(redirect_ruleset().as_bytes())?;
-    let out = child.wait_with_output()?;
-    if out.status.success() {
-        return Ok(());
+        .ok_or_else(|| io::Error::other("nft: no stdin"))
+        .and_then(|mut stdin| stdin.write_all(redirect_ruleset().as_bytes()));
+    let deadline = std::time::Instant::now() + budget;
+    let (status, cut_off) = super::cagewait::wait_capped(&mut child, deadline, NFT_POLL)?;
+    if cut_off {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "nft did not install the redirect rules within {} s",
+                budget.as_secs()
+            ),
+        ));
     }
-    Err(io::Error::other(format!(
-        "nft refused the redirect rules: {}",
-        super::resolver::one_line(&out.stderr)
-    )))
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "nft refused the redirect rules: {}",
+            super::netns::stopped_said(&mut child)
+        )));
+    }
+    fed.map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("nft did not read the redirect rules: {e}"),
+        )
+    })
 }
 
 /// What `doctor` found when it asked whether this host can capture transparently. The question is
@@ -1202,11 +1239,11 @@ fn serve_captured(
         super::conncap::spawn_conn("net-tap", move || {
             let _slot = slot;
             let outcome = serve_capture(stream, dest, source, &table, &uds);
-            // Two audiences. The session's stderr gets everything the proxy cannot see, in the
-            // tap's own words — a proxied capture is left out because the synthesized `CONNECT` is
-            // an ordinary request in the egress record and repeating it here would show every
-            // connection of a proxy-blind client twice. The record itself gets only what
-            // [`Capture::report`] judges it is owed.
+            // Two audiences. The egress record gets what [`Capture::report`] judges it is owed, and
+            // is the only one a launch has: the configurer stops reading this process's standard
+            // error once the tap serves, so that no line of it lands on the session's terminal. A
+            // tap started by hand says there everything the proxy cannot see. A proxied capture is
+            // left out, being an ordinary request in the record already.
             if !matches!(outcome, Capture::Proxied { .. }) {
                 errln!("__net-tap: {}", outcome.describe());
             }

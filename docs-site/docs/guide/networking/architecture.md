@@ -102,7 +102,8 @@ fails closed, and all real traffic still goes through the proxy on loopback. So:
   time a **default route** `via 10.11.12.1 dev dummy0`. The kernel looks a route up *before* the
   redirect rules run, so without one those rules would never be consulted and the tap would listen
   to silence. The route opens nothing: TCP and DNS are bent to the tap on loopback before a packet
-  can reach the dummy, and everything the tap does not carry (UDP to any port but 53, and every
+  can reach the dummy, what the cage sends to `dummy0`'s own address comes back to the cage like
+  its loopback traffic, and everything the tap does not carry (UDP to any port but 53, and every
   other protocol) is refused by a filter rule with `net-unreachable`, the same error the routeless
   cage raised. A DNS resolver *is* present here, and it is the tap itself (see
   [`network`](../configuration/network#clients-that-ignore-the-proxy-variables)).

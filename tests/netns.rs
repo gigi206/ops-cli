@@ -570,6 +570,28 @@ for fd in os.listdir("/proc/self/fd"):
     except OSError:
         pass
 print("report fd", "held" if held else "closed")
+# A service of this command's own, on every address, reached at the one `dummy0` carries.
+with socket.create_server(("0.0.0.0", 0)) as served:
+    try:
+        # Accepted by this server, since a captured connection is accepted too, by the tap.
+        served.settimeout(3)
+        with socket.create_connection(("10.11.12.13", served.getsockname()[1]), 3):
+            served.accept()[0].close()
+        print("own tcp reached")
+    except OSError as e:
+        print("own tcp", e)
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as served:
+    served.bind(("0.0.0.0", 0))
+    served.settimeout(3)
+    try:
+        s.sendto(b"x", ("10.11.12.13", served.getsockname()[1]))
+        served.recv(8)
+        print("own udp reached")
+    except OSError as e:
+        print("own udp", e)
+if tap is not None:
+    os.kill(int(tap), 9)
+    time.sleep(4)
 "#;
     let mut holder = Command::new(env!("CARGO_BIN_EXE_sbx"));
     holder
@@ -716,6 +738,16 @@ print("report fd", "held" if held else "closed")
     assert!(
         stdout.lines().any(|l| l == "tap mount own"),
         "the tap must see its cage's mounts, not the holder's: {stdout}"
+    );
+    for own in ["own tcp reached", "own udp reached"] {
+        assert!(
+            stdout.lines().any(|l| l == own),
+            "a service of the cage's answers at the cage's own address: {stdout}"
+        );
+    }
+    assert!(
+        stderr.contains("the capture tap ended while the session runs"),
+        "a session that lost its tap is told so: {stderr}"
     );
 }
 

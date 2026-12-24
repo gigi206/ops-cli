@@ -716,6 +716,26 @@ fn the_ruleset_reaches_the_resolver_before_the_general_capture() {
     assert!(dns_udp < general && dns_tcp < general, "{rules}");
 }
 
+/// The cage's own address is neither captured nor refused: a service it runs answers there as it
+/// does on loopback. A query to that address stays the resolver's, whose rules come first.
+#[test]
+fn the_ruleset_leaves_the_cages_own_address_alone() {
+    let rules = redirect_ruleset();
+    let own = "ip daddr 10.11.12.13 accept";
+    let (nat, refuse) = rules.split_once("chain refuse").expect("two chains");
+    let at = |chain: &str, needle: &str| {
+        chain
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?}: {rules}"))
+    };
+    assert!(at(nat, "tcp dport 53") < at(nat, own), "{rules}");
+    assert!(
+        at(nat, own) < at(nat, &format!("redirect to :{TAP_PORT}")),
+        "{rules}"
+    );
+    assert!(at(refuse, own) < at(refuse, "reject"), "{rules}");
+}
+
 /// Two properties nftables itself enforces, and one the egress path depends on. They are asserted
 /// on the text because the kernel is what proves them and a unit test cannot install a rule: the
 /// ruleset was measured against a live namespace, and this pins the spelling that passed.
