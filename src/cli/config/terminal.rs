@@ -8,8 +8,8 @@
 //! writes it: nothing is cut, and what was escaped stays visible to the reader. The JSON documents
 //! serialize the views themselves and keep their bytes.
 //!
-//! Two kinds of value are left as they are, because the renderers already fold them where they
-//! print them, through [`crate::sandbox::sanitize`]: an environment variable's key and value, and
+//! Two kinds of value are left as they are, because the renderers write them that way themselves
+//! where they print them: an environment variable's key and value, and
 //! the three `[fs]` lists.
 //!
 //! Every struct is taken apart field by field with no `..`, so a field added to a view does not
@@ -31,6 +31,7 @@ pub(super) fn config_view(view: &ConfigView) -> ConfigView {
         open,
         service,
         packages,
+        accepts_fresh_releases,
         mise,
         tools,
         nixpkgs,
@@ -52,6 +53,7 @@ pub(super) fn config_view(view: &ConfigView) -> ConfigView {
         distro,
         distro_origin,
         distro_auth,
+        distro_run,
         timezone,
         timezone_origin,
         gpu,
@@ -99,6 +101,7 @@ pub(super) fn config_view(view: &ConfigView) -> ConfigView {
         open: open.iter().map(open_handler).collect(),
         service: service.iter().map(service_entry).collect(),
         packages: packages.iter().map(package).collect(),
+        accepts_fresh_releases: texts(accepts_fresh_releases),
         mise: mise.as_ref().map(mise_file),
         tools: tools_view(tools),
         nixpkgs: channel(nixpkgs),
@@ -120,6 +123,7 @@ pub(super) fn config_view(view: &ConfigView) -> ConfigView {
         distro: optional(distro),
         distro_origin: *distro_origin,
         distro_auth: optional(distro_auth),
+        distro_run: texts(distro_run),
         timezone: text(timezone),
         timezone_origin: *timezone_origin,
         gpu: *gpu,
@@ -211,6 +215,9 @@ pub(super) fn app_detail_view(view: &AppDetailView) -> AppDetailView {
         binds_inherited,
         packages,
         packages_inherited,
+        accepts_fresh_releases,
+        tasks,
+        tasks_inherited,
         nixpkgs,
         secrets,
         secrets_inherited,
@@ -266,6 +273,9 @@ pub(super) fn app_detail_view(view: &AppDetailView) -> AppDetailView {
         binds_inherited: *binds_inherited,
         packages: packages.iter().map(package).collect(),
         packages_inherited: *packages_inherited,
+        accepts_fresh_releases: texts(accepts_fresh_releases),
+        tasks: tasks.iter().map(task).collect(),
+        tasks_inherited: *tasks_inherited,
         nixpkgs: channel(nixpkgs),
         secrets: secrets.iter().map(secret).collect(),
         secrets_inherited: *secrets_inherited,
@@ -292,7 +302,7 @@ fn texts(values: &[String]) -> Vec<String> {
 }
 
 /// A baseline environment variable, left as it is: the renderer folds its key and value where it
-/// prints them.
+/// prints them, each written as [`crate::diag::visible`] writes it.
 fn env_var(var: &EnvVar) -> EnvVar {
     let EnvVar { key, value, layer } = var;
     EnvVar {
@@ -304,10 +314,11 @@ fn env_var(var: &EnvVar) -> EnvVar {
 
 /// An app's environment variable, left as it is for the reason [`env_var`] gives.
 fn app_env_var(var: &AppEnvVar) -> AppEnvVar {
-    let AppEnvVar { key, value } = var;
+    let AppEnvVar { key, value, layer } = var;
     AppEnvVar {
         key: key.clone(),
         value: value.clone(),
+        layer: *layer,
     }
 }
 
@@ -327,9 +338,15 @@ fn bind(bind: &BindView) -> BindView {
 
 /// An `[open]` handler: the scheme it routes, the command and the mode.
 fn open_handler(handler: &OpenView) -> OpenView {
-    let OpenView { scheme, cmd, mode } = handler;
+    let OpenView {
+        scheme,
+        cmd,
+        mode,
+        layer,
+    } = handler;
     OpenView {
         scheme: text(scheme),
+        layer: *layer,
         cmd: text(cmd),
         mode: text(mode),
     }
@@ -343,12 +360,14 @@ fn service_entry(service: &ServiceView) -> ServiceView {
         cmd,
         enable,
         ready,
+        layer,
     } = service;
     ServiceView {
         name: text(name),
         cmd: text(cmd),
         enable: optional(enable),
         ready: *ready,
+        layer: *layer,
     }
 }
 
@@ -363,6 +382,7 @@ fn package(package: &PackageView) -> PackageView {
         trusted,
         withheld_reason,
         pinned_rev,
+        layer,
     } = package;
     PackageView {
         name: text(name),
@@ -372,6 +392,7 @@ fn package(package: &PackageView) -> PackageView {
         trusted: *trusted,
         withheld_reason: optional(withheld_reason),
         pinned_rev: optional(pinned_rev),
+        layer: *layer,
     }
 }
 
@@ -620,6 +641,9 @@ fn secret(secret: &SecretView) -> SecretView {
         shape,
         sources,
         optional,
+        by,
+        by_other,
+        layer,
     } = secret;
     SecretView {
         header: text(header),
@@ -627,6 +651,9 @@ fn secret(secret: &SecretView) -> SecretView {
         shape: text(shape),
         sources: text(sources),
         optional: *optional,
+        by: texts(by),
+        by_other,
+        layer: *layer,
     }
 }
 
@@ -666,8 +693,12 @@ fn app(app: &AppView) -> AppView {
         binds,
         open,
         service,
+        tasks,
         packages,
+        accepts_fresh_releases,
         network,
+        proc,
+        notify,
         gui,
         gpu,
         allow_insecure_http,
@@ -679,7 +710,10 @@ fn app(app: &AppView) -> AppView {
         fs_deny,
         fs_readonly,
         fs_scan,
+        fs_scan_max_kb,
+        fs_git_writable,
         ssh_agent,
+        ssh_agent_confirm,
         limits,
         secrets,
         notes,
@@ -694,8 +728,12 @@ fn app(app: &AppView) -> AppView {
         binds: binds.iter().map(bind).collect(),
         open: open.iter().map(open_handler).collect(),
         service: service.iter().map(service_entry).collect(),
+        tasks: tasks.iter().map(task).collect(),
         packages: packages.iter().map(package).collect(),
+        accepts_fresh_releases: texts(accepts_fresh_releases),
         network: network.as_ref().map(network_view),
+        proc: proc.as_ref().map(proc_view),
+        notify: notify.as_ref().map(notify_view),
         gui: gui.as_ref().map(gui_view),
         gpu: *gpu,
         allow_insecure_http: *allow_insecure_http,
@@ -707,7 +745,10 @@ fn app(app: &AppView) -> AppView {
         fs_deny: fs_deny.clone(),
         fs_readonly: fs_readonly.clone(),
         fs_scan: fs_scan.clone(),
+        fs_scan_max_kb: *fs_scan_max_kb,
+        fs_git_writable: *fs_git_writable,
         ssh_agent: texts(ssh_agent),
+        ssh_agent_confirm: *ssh_agent_confirm,
         limits: limits.as_ref().map(app_limits_view),
         secrets: secrets.iter().map(secret).collect(),
         notes: texts(notes),

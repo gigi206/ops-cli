@@ -97,16 +97,18 @@ layout.
 
 What happens depends on what is already there:
 
-- **A fresh install (empty data directory)**: sbx creates and mounts a volume on the spot (there is
-  nothing to copy) and uses it from that launch on. It says where the volume is mounted, that after
-  a reboot your desktop session should be open before the first sbx command (see
-  [Mounting is automatic](#mounting-is-automatic)), and that `sbx storage unuse` goes back to a
-  plain directory, whose store is then downloaded again. When the volume cannot be set up, sbx says
-  why, removes the image it had just created, and carries on with the plain directory. The
-  directory is checked again right before the volume is recorded, so a launch from another terminal
-  that filled it in the meantime makes sbx stop short of adopting.
-- **An existing data directory**: a single, non-blocking line pointing at `sbx storage migrate`,
-  never an inline copy: migrating is slow and can fail its own checks, and it should not hijack
+- **A fresh install (a data directory with no store, project, app home or plugin)**: sbx creates and
+  mounts a volume on the spot (there is nothing to copy) and uses it from that launch on. It says
+  where the volume is mounted, that after a reboot your desktop session should be open before the
+  first sbx command (see [Mounting is automatic](#mounting-is-automatic)), and that
+  `sbx storage unuse` goes back to a plain directory, whose store is then downloaded again. When the
+  volume cannot be set up, sbx says why, removes the image it had just created, and carries on with
+  the plain directory. The directory is checked again right before the volume is recorded, so a
+  launch from another terminal that filled it in the meantime makes sbx stop short of adopting. An
+  image already at the default path is adopted with what it holds, rather than created again:
+  removing the data directory alone does not start over, the image beside it has to go too.
+- **An existing data directory**: a single, non-blocking line pointing at `sbx storage migrate`
+  (which copies into the volume `sbx storage init` creates), never an inline copy: migrating is slow and can fail its own checks, and it should not hijack
   the command you actually ran.
 
 A volume is adopted only where it is genuinely worth it: a mountable host (btrfs, loop devices
@@ -155,7 +157,7 @@ volume and its contents untouched.
 ### `use` will not strand your data
 
 Adopting a volume does not move what is already in the data directory: it hides it. So `use`
-**refuses** when it finds a store, projects or app homes there:
+**refuses** when it finds a store, projects, app homes or plugins there:
 
 ```console
 $ sbx storage use
@@ -192,27 +194,35 @@ on the volume sbx uses, and on the image beside the data directory while it uses
 The image is owner-only, as the directories `init` creates on the way to it are: it is the whole
 data directory, readable byte for byte by anyone who can read it. One that other accounts can
 read is narrowed to owner-only the next time sbx uses it, and sbx says so.
-`init` formats the volume from an empty directory it creates beside the image under the same
-name, `x.seed` for `x.btrfs`, and removes it afterwards. A directory already at that name is
-refused rather than emptied or reused, since it may be yours; one a format that did not finish
-left behind is yours to remove. Two `init`s of one image take turns: the second waits for the
+An agent does not reach it either: a bind or a project that contains it shows it as a file that
+cannot be opened, as it shows sbx's directories empty. A bind of the image itself shows it,
+read-only. See
+[Security model](../concepts/security-model#the-control-plane-is-pinned).
+`init` formats the volume in a directory it creates beside the image under the same name,
+`x.seed` for `x.btrfs`, and the image gets its own name once it is formatted: an `init` interrupted
+on the way leaves that directory, and no image. A directory already at that name is refused rather
+than emptied or reused, since it may be yours; one a format that did not finish left behind is yours
+to remove. Two `init`s of one image take turns: the second waits for the
 first, then refuses the image it finds.
 
 Adopting a volume records its path as one quoted line in `storage.toml`, which is read back
-without unescaping. So the path may be anything absolute that carries no quote, no backslash and
-no control character; spaces and accents are fine. A path that carries one is refused the moment
-you pass it, with a message saying which character, rather than being written and read back later
+without unescaping. So the path may be anything absolute that is valid UTF-8 and carries no quote,
+no backslash and no control character; spaces and accents are fine. Any other path is refused the
+moment you pass it, with a message saying why, rather than being written and read back later
 as a different path, or not at all. Edited by hand, the line may end with a `#` comment; any other
-text after the closing quote, a value that is not one double-quoted path, or a relative path, makes
-every launch refuse until the line is fixed. A line removed, commented out or emptied names no volume at all:
+text after the closing quote, a value that is not one double-quoted path, a relative path, or a
+second `image` line, makes every launch refuse until the file is fixed. A line removed, commented out or emptied names no volume at all:
 sbx stops following it, as `sbx storage unuse` does, and moves nothing back.
 
 ## Choosing the size
 
-`--size` is **optional**: `init` defaults to **200 GiB**. Whatever you pass, it is a *logical
-ceiling, not a reservation*: the image is sparse, so it occupies only the bytes actually written.
+`--size` is **optional**: `init` defaults to **200 GiB**, and takes no less than 2 GiB. Whatever you
+pass, it is a *logical ceiling, not a reservation*: the image is sparse, so it occupies only the bytes actually written.
 A fresh 200 GiB volume is a few megabytes on the host and grows as the store does. Set it
 generously and forget it: the number costs nothing until you fill it.
+
+Nothing is reserved on the disk either. The room a volume shows is its own ceiling: when the disk
+under the image fills up first, writes into the volume fail, and its filesystem turns read-only.
 
 ```console
 $ sbx storage init --size 500G     # or 1T, or a plain byte count
@@ -304,7 +314,10 @@ volume, since none was read: it names the pointer to repair, or to remove, which
 
 The mount point is read back rather than assumed: `udisks` decides it, and it varies by version
 (`/run/media` or `/media`) and gains a suffix if the label collides: so always take it from
-`use` or `status`. sbx reads it from the mount table once `udisks` has mounted the volume. If
+`use` or `status`. The label is `sbx-storage` unless `init` was given another with `--label`:
+letters, digits, `-` and `_`, 32 at most. A volume your host mounts `noexec` is refused, since a
+store there could run nothing. sbx reads the mount point from the mount table once `udisks` has
+mounted the volume. If
 that table does not show the mount, because sbx runs in a mount namespace `udisks`' mounts do not
 reach, the mount is undone and refused rather than written beside, on the tmpfs beneath it.
 
@@ -328,7 +341,14 @@ sbx storage — /home/you/.local/share/sbx-storage.btrfs
 
 **type** says what the data directory is backed by right now: `volume (<fs>)` for an sbx-managed
 encapsulated volume, or `local (<fs>)` when it sits directly on a host filesystem (the same line
-[`sbx doctor`](doctor) leads with). A filesystem that cannot be identified reads `unknown`.
+[`sbx doctor`](doctor) leads with). A filesystem that cannot be identified reads `unknown`. `status`
+mounts nothing, so an adopted volume that is not mounted yet, after a reboot for instance, reads
+`local` until another command mounts it, and the closing line says it is adopted.
+
+`$SBX_DATA_DIR` is read in place of the pointer, and `--json` carries the directory it names as
+`overridden_by` whenever it is set. A volume holding that directory is the one in use, adopted or
+not. When the directory is outside the volume, `status` says so instead of the last line above, and
+**type** describes that directory.
 
 `status`, `up` and `down` warn on stderr when the volume pointer (`storage.toml`) exists but cannot
 be read, rather than reporting the volume as not adopted: every launch refuses on such a pointer,
@@ -379,9 +399,12 @@ unmounted and detached /home/you/.local/share/sbx-storage.btrfs
 ```
 
 `down` **refuses while a sandbox is still running** from the volume, since its store lives
-there, and when the session registry cannot be read to tell. Stop them first with [`sbx session stop --all`](session). While the volume is
-adopted, `down` is temporary, the next sbx command mounts it again. Use `sbx storage unuse`
-to stop using it for good.
+there, and when the session registry cannot be read to tell. Stop them first with
+[`sbx session stop --all`](session), with `SBX_DATA_DIR` naming the mount point as the refusal
+writes it: `sbx session` alone reads the directory sbx follows, which need not be this volume. When
+the registry cannot be read, because the volume's disk failed or filled up, the refusal gives the
+`udisksctl` commands that take it down without reading it. While the volume is adopted, `down` is
+temporary, the next sbx command mounts it again. Use `sbx storage unuse` to stop using it for good.
 
 Freed space does not leave the image the instant a file is deleted, so the `on host` figure sits
 above what the data now occupies, after a large [`sbx gc`](gc), well above. It is not lost, and
@@ -440,6 +463,7 @@ Starting with an installation that already has a store, projects, or app homes: 
 refuses, and `migrate` is the command that moves them:
 
 ```sh
+sbx storage init                  # create the image migrate copies into
 sbx session stop --all            # nothing may be running from the data directory
 sbx storage migrate               # copy, verify, then switch over
 ```
@@ -449,15 +473,32 @@ dated name rather than deleting it, so an interruption before the switch leaves 
 installation exactly as it was. A sandbox running from the volume counts as much as one running
 from the data directory: one can still run there after `sbx storage unuse`, and it would write
 into the copy. `sbx session` does not see it then, so the refusal names the command that does.
-It asks again for running sandboxes once the copy is verified,
-right before the switch, since one may have started during a long copy; if one has, nothing is
-switched and the volume is cleared as after a failed copy. A volume whose free space cannot be
-read is refused before the copy starts, rather than risking a copy that fails half-way. The
-dated name is always a new directory: should it be taken, a `-1`, `-2`… suffix follows. Migrating into a volume that already holds a data
-directory (`store`, `projects`, `apps`) is refused, unless `--force` overrides it. Even then, the
+It asks again for running sandboxes right before the switch, since one may have started during a long
+copy; if one has, nothing is switched. The dated name is always a new directory: should it be taken,
+a `-1`, `-2`… suffix follows.
+
+The copy needs room in two places, and is refused before it starts when either is short of the data's
+size, or cannot be read: in the volume, and on the disk its image is on. The image is
+[sparse](#choosing-the-size), so the room the volume shows says nothing of what that disk has left,
+and the original stays there beside the copy. Compression makes the copy smaller than the data, about
+half for a typical store, so `--force` waives the second check.
+
+Once copied, everything is written to the disk and counted again in the volume, against the original,
+before anything is switched. A disk that filled up on the way, or an entry that did not land, stops
+the migration there. The message names the file or the directory in the way when there is one.
+
+A migration that stops leaves the original in use and clears the volume, so it can be run again.
+It leaves the copy there, and says so, when the volume already held something, when a sandbox was
+started from it while the copy ran, or when it could not be cleared. A disk that filled up leaves a
+filesystem that takes no more writes: the volume is then released, and the message says to remove
+its image and create it again.
+
+Migrating into a volume that already holds a data directory (`store`, `projects`, `apps`) is refused,
+unless `--force` overrides it. Even then, the
 copy merges into what is there, a file replacing the one of its name, but never through a symbolic
 link: a sandbox writes its home, so the volume's old tree may hold links to anywhere, and one that
-does not match the original's stops the copy.
+does not match the original's stops the copy. What lands there cannot be told from what was there, so
+it is not counted again.
 
 Living with it:
 
@@ -478,6 +519,12 @@ sbx storage unuse                 # go back to the ordinary data directory, volu
 
 `down` is temporary while the volume is adopted: the next sbx command mounts it again.
 `unuse` is the deliberate reversal, and it deletes nothing.
+
+To get rid of a volume, `down` comes first, then the image can be deleted. Deleted while it is still
+mounted, the image goes on living in the loop device, and what the volume holds is still under its
+mount point, and nowhere else. Every sbx command that meets such a path refuses, whether or not
+another image has been created there since, and names the device, the mount point and the
+`udisksctl` commands that release them. Copy out what you want to keep before you run those.
 
 For a one-off run somewhere else entirely, bypass the whole mechanism:
 

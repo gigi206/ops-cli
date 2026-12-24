@@ -65,6 +65,10 @@ the anonymous ceiling of 60 an hour per IP unless nix's own configuration gives 
 `all` carries on past a channel that fails. Each one reports its own outcome, what the others
 moved stays moved, and the command exits 1, so running it again retries what failed.
 
+Two things are left out with a warning and no failure: an app whose launch is refused, and, on a
+host that cannot run a cage, everything a roll does in one (`mise:` packages, the project's own mise
+tools, the install steps).
+
 A roll resolves what the configuration declares, so it leaves alone what it cannot tell. When the
 global config or the project's `.sbx.toml` cannot be read, or the project changed since it was
 trusted, a launch refuses; `sbx upgrade` names the parts that layer decides, leaves their locks as
@@ -177,7 +181,8 @@ steps](../configuration/bundles#the-install-step) build against those paths, and
 those: the three do not repoint the same paths. A replaced `flake:` pin reaches the apps
 riding one; the project's `nix:` tools are equipped in every cage, so they reach all of
 them; a base revision reaches an app only through [the lock that app
-resolves](#an-apps-base-channel), which is not the one an unscoped roll refreshes.
+resolves](#an-apps-base-channel): its own, which an unscoped roll leaves alone, or the project's
+when the project pins `nixpkgs`.
 
 ```
 sbx upgrade — flake packages
@@ -237,7 +242,9 @@ What a narrowed roll reaches is the app's own layer (its `[packages]` and the
 [bundles](../configuration/bundles) folded under it), plus its install steps and the
 `mise:` set its cage equips. What it leaves alone is everything project-wide: the mise
 engine, the project's `nix:` tools, the task tool pool, the project baseline's packages,
-and the distribution image, which no app can declare.
+and the distribution image, which no app can declare. A `mise:` package of the baseline is the
+exception: the app's cage equips it too, so the copy in the app's home rolls, and the one `sbx run`
+uses does not.
 
 It also **prunes nothing**. Dropping a lock entry that no layer declares any more is a
 statement about the project, and a roll narrowed to one app never makes one, so another
@@ -245,7 +252,9 @@ app's pin is never touched.
 
 An app name that selects no work is refused with the reason: unknown, unlaunchable,
 declaring nothing of its own, or not riding the channel you typed. None of them reports
-a clean roll of nothing.
+a clean roll of nothing. Without a name, a roll installs nothing in the home of an app whose
+launch is refused: a warning names the app and gives the reason, and the exit code answers for
+the rest. What the app's packages are pinned to is in the project's locks, and rolls with them.
 
 Naming one app also **forces** the install step, exactly as `sbx upgrade provision` does:
 a user who typed the name is asking for that app to be re-installed, not polled. Only an
@@ -257,7 +266,8 @@ cage and a download for every app in the project.
 An app does not follow the global nixpkgs channel. Its base userland and its `nix:`
 packages resolve against a lock of the app's own, so:
 
-- `sbx upgrade nix` rolls the channel for the project and leaves every app where it is.
+- `sbx upgrade nix` rolls the channel for the project and leaves every app where it is, unless the
+  project pins `nixpkgs`: the apps launched there follow that pin.
 - `sbx upgrade nix --app <name>` rolls that one app, and nothing else.
 
 The first time an app runs, its lock is seeded from the global channel's, so an app that
@@ -283,15 +293,15 @@ outranks an app's own lock, because an app launch also builds the project's decl
 packages and those must come from the pinned revision. There is no app-only revision to
 roll there, and rolling the pin under a per-app flag would be project-wide work. Run
 `sbx upgrade nix` to roll the pin for the whole project, or launch the app from a
-directory that does not pin.
+directory that does not pin. `sbx upgrade --app <name>` and `sbx app upgrade <name>`, which
+ask for everything the app rides, say in a note that the pin stays and roll the rest, which is
+nothing for an app that has `nix:` packages alone.
 
 `sbx config show --app <name>` prints the revision that app is on, which is how you see
 whether it has drifted from the project's.
 
-An app name that selects no work is refused, with which of the three ways it selected
-none: no app carries that name, the app declares no command so it never launches, or it
-rides a `[packages]` backend and `sbx upgrade all` is what advances it. A clean roll of
-nothing would read as success.
+An app name that selects no work is refused with the reason and, where another command does the
+work, that command, as [above](#rolling-one-app).
 
 ### Targeting another project
 

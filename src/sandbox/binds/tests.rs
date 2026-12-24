@@ -4101,6 +4101,29 @@ fn a_pin_lands_after_its_cover_and_under_what_was_mounted_beneath_it() {
     assert_nothing_covers_a_pin(&mounts, &pins);
 }
 
+/// A storage volume's image is pinned beside the data directory, from the closed file. The two sit
+/// in one directory and neither path is above the other, so each keeps its own mount, and a bind of
+/// something else beside them stays on top.
+#[test]
+fn an_image_is_pinned_beside_the_directory_it_stands_behind() {
+    let decoy = |kind: &str, dest: &str| ExtraBind {
+        src: Path::new("/data/fs/mask-1").join(kind),
+        dest: PathBuf::from(dest),
+        writable: false,
+    };
+    let other = host("/h/share/other", false);
+    let mut mounts = vec![host("/h", true).mount(), other.mount()];
+    let pins = [
+        host("/h/share", true),
+        decoy("dir", "/h/share/sbx"),
+        decoy("file", "/h/share/sbx-storage.btrfs"),
+    ];
+    assert_eq!(lay_pins(&mut mounts, &pins), Vec::new());
+    assert_eq!(mounts.len(), 5, "{mounts:#?}");
+    assert_eq!(mounts[4], other.mount(), "{mounts:#?}");
+    assert_nothing_covers_a_pin(&mounts, &pins);
+}
+
 /// A pin lands only on a host bind of its own path, and a read-write pin only on a read-write one:
 /// over a tmpfs, over a decoy, or read-write over a read-only bind it would show the cage host
 /// content or a mode nothing there grants.

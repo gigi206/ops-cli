@@ -50,7 +50,11 @@ The registry is written out. A bare `debian:10` is refused, because a reference 
 registry resolves against whatever default the client that reads it happens to carry, and
 which host served your userland is not a detail to leave implicit. A reference is required
 too: an image named with no tag and no digest floats, and this one names the ground every
-process in the cage stands on.
+process in the cage stands on. A tag and a digest together (`debian:12@sha256:…`) are refused as
+well: write one or the other.
+
+A refused locator does not stop the launch. `sbx` warns, and the cage runs on the global `distro`
+if there is one, on `sbx`'s own userland otherwise.
 
 The image has to be published for your host's architecture. A multi-platform reference resolves
 to its `linux/amd64` entry on an x86_64 host and to its `linux/arm64` one on aarch64, and one
@@ -73,7 +77,7 @@ run  = [
 ]
 
 [network]
-mode  = "allow"
+mode  = "deny"
 allow = ["http://deb.debian.org", "http://security.debian.org"]
 ```
 
@@ -96,17 +100,25 @@ be a lie about the one thing it is checking.
 
 The allowlist entries name the **scheme** for the reason [the recipe
 below](#adding-a-package-anyway) explains: Debian fetches over plain `http`, which the egress
-proxy refuses unless the entry says so.
+proxy refuses unless the entry says so. The table is the project's own, so it governs its launches
+as well as the build. `mode = "deny"` opens these two hosts and the read-only
+[built-in set](../networking/modes#the-built-in-self-equip-set), and nothing else; `allow` would
+open every public HTTPS host to both.
 
 `sbx` understands **none** of those commands. Each is a line handed to the image's own
 `/bin/sh`, so what a command means is what that distribution means by it: there is no
 package-manager knowledge here and no name translation. That is the same property the
 consuming path has, and it is why both work on a distribution nobody here has heard of.
 
+Each command runs in a cage of its own. Only what it writes to the tree reaches the next one:
+`/tmp`, the working directory, exported variables and background processes do not. Chain with `&&`
+inside one entry when a step needs them. The project's [`env`](env) does not reach a command either.
+
 `image` and `from` say different things about the same field, so declaring both is refused
 by name rather than resolved by precedence. `run` beside `image` is refused too: it would
 read as "and also run this every launch", which is neither what it does nor something `sbx`
-offers. `from` with no `run` derives nothing, so it is simply taken as the image.
+offers. Here too the launch warns and goes on without the table. `from` with no `run` derives
+nothing, so it is simply taken as the image.
 
 `sbx config set` refuses to write a locator that is malformed. It writes a table whose keys do not
 go together, since they are set one at a time, and says that the load ignores the table until they
@@ -133,7 +145,7 @@ sbx upgrade — distribution image
 ### What the build sees
 
 The tree, writable, and the minimum around it: a `/proc`, a `/dev`, a `/tmp`, the host's
-resolver configuration and certificate roots. An image that has no
+resolver configuration and `sbx`'s own certificate roots. An image that has no
 `/etc/ssl/certs/ca-certificates.crt` is given one, a file of the tree that the distribution's own
 `ca-certificates` package replaces when a command installs it. `/etc/resolv.conf` is mounted, so a
 command that replaces that file fails. Not a home, and above all **not the
@@ -186,16 +198,24 @@ plugin's own scheme), resolved by the same resolver. A password written in a con
 password in the shell history, the backup and the diff.
 
 It resolves to `<username>:<password>`, which is what a registry's token service exchanges
-for a token. Three properties are worth stating, because they are what the code is shaped
+for a token. Four properties are worth stating, because they are what the code is shaped
 around:
 
 - **Host-side.** It is resolved before the cage exists and never bound into it. A credential
   the cage could read is a credential every program in the cage has.
+- **Only to ask the registry.** It is resolved when a launch has an image to fetch, or a tag no
+  lock pins yet, and at each `sbx upgrade` of the image. A launch on an image already unpacked needs
+  no variable set and unlocks no vault. One that does have to ask stops when the credential does not
+  resolve, and never asks without it.
 - **On the token request only.** Once the registry has issued a token, that token is what
   every later request carries. The credential itself never reaches the registry's blob
   storage or its CDN.
 - **Never through a redirect.** A blob hand-off names a URL nobody here reviewed, and a
   credential that followed one would be handed to whoever the registry named.
+
+The registry has to answer over TLS, with a certificate from a public authority. `sbx` checks it
+against a list built into it, so a company CA installed on your host is not trusted here, and plain
+`http://` is never tried. The fetch connects directly and does not read `https_proxy`.
 
 A registry that answers with a `Basic` challenge instead of pointing at a token service, as
 a self-hosted one often does, gets the credential on the request itself. That is the only
@@ -241,9 +261,11 @@ make a valid image fail. The last component may itself be a link, wherever it po
 a kernel that resolves a path beneath a root (`openat2`, Linux 5.6); on an older one the image is
 refused with that reason.
 
-The criterion is a glibc userland that ships `bash`: `debian:10-slim` satisfies it, and a
-bare `alpine` does not, shipping neither `bash` nor a glibc loader. An image of your own
-that adds what is missing is the answer there, and the refusal names exactly what to add.
+In practice that is a glibc userland that ships `bash` and an `/etc/localtime`: `debian:10-slim`
+satisfies it, and a bare `alpine` does not, shipping neither `bash` nor a glibc loader. An image of
+your own that adds what is missing is the answer there, and the refusal names exactly what to add. A
+base image without `tzdata` may lack only `/etc/localtime`, which a
+[`[distro] run`](#building-your-own-userland) step can add.
 
 ## What `sbx` adds to the unpacked tree
 
@@ -278,7 +300,7 @@ run  = ["rm /etc/ssl/certs && mkdir /etc/ssl/certs"]
 An image's layers together may write at most **64 GiB** and create at most **one million
 entries**, an entry being a member or a directory made on the way to one. Past either,
 the provision stops and names what it was writing. The fetch of each blob is bounded
-separately, but a compressed layer expands, so a blob inside that bound can inflate to
+separately, at 8 GiB, but a compressed layer expands, so a blob inside that bound can inflate to
 orders of magnitude more, and a layer of a million empty files exhausts a filesystem's
 inodes without approaching any size bound at all. A directory counts because a member
 names as many as its path has components: a single member whose path is a few kilobytes
@@ -335,6 +357,9 @@ minutes there, inside the image's hour.
 
 ### What a layer may contain
 
+Layers are read as tar, plain or gzip-compressed. An image pushed with `zstd` layers is refused by
+its media type: use a tag built with gzip, or rebuild it with gzip compression.
+
 A layer's members are applied as the image declares them: regular files (including the
 contiguous and GNU sparse spellings, a sparse file's holes left as holes on disk),
 directories, symlinks, hard links, and the whiteout markers that delete a path a lower
@@ -345,17 +370,18 @@ layer's own: markers repeated over one directory cost one read of it, not one ea
 member keeps the
 modification time the image gives it, so a cache checked against its source's date, such
 as Python's `.pyc`, stays valid on the read-only root rather than being recompiled on
-every import. A whiteout that names no entry beside it
-(`.wh.`, `.wh..`) is refused rather than taking its own directory with it. A device node,
-block or character, and a fifo are skipped: the cage mounts its own `/dev` over whatever
-the image carries, and creating either unprivileged would fail anyway. So is a PAX global
-header, which describes the archive rather than a member (`git archive` writes one). Any
-**other** member type stops the unpack and is named, by the type flag its header carries
-(a `Z`, say), rather than being dropped in silence: a member the image declares and the
-cage never sees is a difference between the published image and the tree it runs on, and
-it would surface much later as a missing file nobody can account for. For the same reason a
-sparse file in the PAX form (GNU tar's `--sparse --format=posix`) stops it: its record names
-the file, and the member itself is another name holding a map of the holes.
+every import. Its permissions change in two ways: the `setuid`, `setgid` and sticky bits are
+dropped, and the owner can always read and write it, so `sbx` can replace and remove what it
+unpacked. A whiteout that names no entry beside it (`.wh.`, `.wh..`) is refused rather than taking
+its own directory with it. A device node, block or character, and a fifo are skipped: the cage
+mounts its own `/dev` over whatever the image carries, and creating either unprivileged would fail
+anyway. So is a PAX global header, which describes the archive rather than a member (`git archive`
+writes one). Any **other** member type stops the unpack and is named, by the type flag its header
+carries (a `Z`, say), rather than being dropped in silence: a member the image declares and the cage
+never sees is a difference between the published image and the tree it runs on, and it would surface
+much later as a missing file nobody can account for. For the same reason a sparse file in the PAX
+form (GNU tar's `--sparse --format=posix`) stops it: its record names the file, and the member
+itself is another name holding a map of the holes.
 
 ### Where a layer is unpacked
 
@@ -440,16 +466,20 @@ answering, not the archive. Name the scheme:
 
 ```toml
 [network]
-mode  = "allow"
+mode  = "deny"
 allow = ["http://deb.debian.org", "http://security.debian.org"]
 ```
+
+`mode = "allow"` would not spare you these entries: it opens every public HTTPS host and still
+refuses plain `http://` to one that is not listed.
 
 Apt is not less safe for it: it verifies the archive by GPG signature rather than by
 transport, which is why Debian publishes over `http` in the first place.
 
 A release that has left security support is on a different host. `debian:10` is archived, so
-its entries are `http://archive.debian.org` and its `sources.list` needs rewriting to match;
-a supported release needs neither.
+its entries are `http://archive.debian.org` and its `sources.list` needs rewriting to match, in a
+[`[distro] run`](#building-your-own-userland) step, since the cage's own root is read-only. A
+supported release needs neither.
 
 Because it lands in the project, it survives across sessions and stays out of the shared
 image, which is where a dependency belonging to one project should be.
@@ -509,9 +539,11 @@ and the distribution's C library, which is the whole reason to declare one.
 ## Pinning and rolling forward
 
 A tag is resolved once to the image's digest, and that digest is recorded in a lock. Later
-launches reuse it: the launch path never queries a registry, and the same digest is what a
-second machine gets from the same configuration. The digest is also checked against the bytes
-the registry serves, so a pin proves what it names rather than trusting the registry's word.
+launches on this machine reuse it and do not ask the registry what the tag names now. The lock is
+not part of the project: a second machine resolves the tag for itself, at its own first launch.
+Write `@sha256:…` in the locator when two machines must run the same image. The digest is also
+checked against the bytes the registry serves, so a pin proves what it names rather than trusting
+the registry's word.
 
 [`sbx upgrade distro`](../cli/upgrade) is what moves it. A tag is re-resolved to whatever
 the registry serves now, and the lock is rewritten when it differs, which is how a moving
@@ -543,8 +575,8 @@ at risk, and the tree it left behind is freed by the first reclaim after it ends
 ## Viewing the effective value
 
 ```sh
-sbx config show    # the locator in effect, and which layer named it
+sbx config show    # the locator in effect, which layer named it, and each `run` command
 ```
 
 The line appears only when a layer named a userland, so a cage on the hermetic nix userland
-reads as it always did.
+shows none.

@@ -81,8 +81,8 @@ pub(crate) enum Backend {
     /// (see [`RawResolve`]) carrying a `resolve` **command** that prints the newest release's
     /// download URL. sbx runs the command **sandboxed** (a hermetic bubblewrap cage with sbx's base
     /// tools + the app's own `nix:` `[packages]` on `PATH`), validates the printed URL, prefetches
-    /// its hash, and pins it — so it seeds/pins/builds exactly like the direct form, but `sbx upgrade
-    /// tarball` can re-run the command and roll the pin forward. The command is arbitrary code, so it
+    /// its hash, and pins it — so it seeds/pins/builds exactly like the direct form, but `sbx upgrade`
+    /// can re-run the command and roll the pin forward. The command is arbitrary code, so it
     /// comes only from a trusted layer and never runs for an untrusted one; its printed URL is
     /// re-validated by `is_valid_tarball_url` before any fetch.
     TarballResolve { command: Vec<String> },
@@ -367,6 +367,16 @@ pub(crate) enum ByOther {
     /// Refused with a `403` (`by-mismatch`), so a program that was not meant to reach the host with
     /// a credential does not reach it at all.
     Deny,
+}
+
+impl ByOther {
+    /// The value as a configuration file spells it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ByOther::Bare => "bare",
+            ByOther::Deny => "deny",
+        }
+    }
 }
 
 impl HeaderSecret {
@@ -865,8 +875,8 @@ pub(crate) struct TaskSpec {
 /// own block plus whatever `[task.defaults]` it inherits — and naming only the block would let a
 /// reader go and edit a file that does not contain the value they are looking at.
 ///
-/// Only the two ceilings shown by `sbx task show` carry one. `nonce` is inherited the same way but
-/// is not displayed, and provenance nothing reads is provenance that rots.
+/// Only the two ceilings carry one. `nonce` is inherited the same way, and `sbx task show` says that
+/// it is on without saying which layer turned it on.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) enum Ceiling {
     /// The task's own `[task.<name>]` block set it. The ordinary case, and the one a reader assumes.
@@ -972,6 +982,19 @@ pub(crate) enum ParamBound {
     Pattern(String),
     /// The value must be one of these.
     Choices(Vec<String>),
+}
+
+impl ParamBound {
+    /// The bound as a reader is told it, each text the declaration chose written by `shown`.
+    pub(crate) fn describe(&self, shown: impl Fn(&str) -> String) -> String {
+        match self {
+            ParamBound::Pattern(pattern) => format!("matching {}", shown(pattern)),
+            ParamBound::Choices(choices) => {
+                let choices: Vec<String> = choices.iter().map(|c| shown(c)).collect();
+                format!("one of {}", choices.join(", "))
+            }
+        }
+    }
 }
 
 /// One credential a task's command reads from its environment. The variable name **is** the

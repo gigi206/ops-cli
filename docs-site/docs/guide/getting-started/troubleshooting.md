@@ -73,8 +73,9 @@ sbx: warning: .sbx.toml: ignoring `network` policy (untrusted — run `sbx trust
 network: deny (allowlist — only listed and built-in hosts reach)
 ```
 
-Nothing is broken: the sandbox dropped the project's own posture and fell back to the
-built-in default, which filters and carries no rules, so only the
+Nothing is broken: the sandbox dropped the project's own posture and kept the one below it,
+your global config's or, when it sets none, the built-in default. That default filters and
+carries no rules, so only the
 [self-equip set](../networking/modes#the-built-in-self-equip-set) reaches. This is why
 your `allow` list appears to have no effect. Run `sbx trust` and the policy takes effect:
 
@@ -108,13 +109,15 @@ DENIED   https://example.com
 
 ## A secret is not injected
 
-If a `from` reference points at a scheme `sbx` does not know, the launch fails with:
+If a `from` reference points at a scheme `sbx` does not know, the launch goes on **without** the
+credential, and says so in a warning:
 
 ```text
-unknown secret resolver scheme
+sbx: warning: .sbx.toml: ignoring secret for `api.github.com` — unknown secret resolver scheme `nope://` (built-in: env, file, sops; or install a resolver plugin that claims it)
 ```
 
-Either the built-in scheme is mistyped (`env://`, `file://`, `sops://`) or a resolver
+[`sbx secret check`](../cli/secret#check) prints the same warning without launching anything, and
+says of every other credential whether it resolves. Either the built-in scheme is mistyped (`env://`, `file://`, `sops://`) or a resolver
 plugin that provides the scheme is not installed. See
 [Resolvers](../secrets/resolvers) and [Plugins](../plugins/).
 
@@ -127,7 +130,8 @@ and adjust `[proc]` (see [proc policy](../configuration/proc)).
 
 ## The sandbox launches but the GUI app shows no text / no window
 
-A graphical app under `gui = "wayland"` needs fonts and (often) a GPU. A hermetic cage
-carries neither `/etc/fonts` nor a font set, so text renders as boxes; without a GPU grant
-the app falls back to software rendering or fails to start. See
+A graphical app needs `gui = "wayland"` and, often, a GPU grant. The first gives it a font set
+that covers Latin, Greek, Cyrillic and emoji: text in another script, such as Chinese or Japanese,
+renders as boxes. Without the second the app falls back to software rendering or fails to start.
+See
 [gui](../configuration/gui) and [gpu](../configuration/gpu).

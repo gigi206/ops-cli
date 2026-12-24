@@ -383,7 +383,7 @@ impl Expanded {
 }
 
 /// The two staged sources every mask in a cage is bound from.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Decoys {
     /// An empty, mode-000 regular file: bound over a denied file, it keeps the name in a listing
     /// and answers `EACCES` on open. Mode 000 rather than an empty readable file because "there is
@@ -5488,10 +5488,14 @@ fn pointed_repo(reach: &Reach) -> Option<GitRepo> {
 /// This is the one interaction that turns a mask into a broken workflow: git compares the worktree
 /// against its index, a masked file reads as modified and unreadable, and `git commit` then fails
 /// **wholesale** — the agent cannot commit anything at all. Nothing is corrupted (the content and
-/// the history are intact), but the session is unusable until the mask goes away.
+/// the history are intact), but the session is unusable until the mask goes away. A masked
+/// directory reads as empty instead: a commit succeeds, and the files git tracks under it read as
+/// deleted, so an `add -A` stages a removal the agent never made.
 ///
 /// `git update-index --skip-worktree` is the cure, and it composes exactly: the mask still closes
-/// the file, `git status` reads clean, and a commit of everything else succeeds. sbx never runs it
+/// the file, `git status` reads clean, and a commit of everything else succeeds. The index holds
+/// files alone and git refuses the flag on a directory, so for one the command names every file
+/// tracked under it. sbx never runs it
 /// — it is a local flag on the user's own clone, and a launcher that silently reconfigured a
 /// repository would be a worse surprise than the warning.
 ///
@@ -5515,21 +5519,29 @@ fn guard_git_tracked(root: &Path, repo: &GitRepo, denied: &[Masked], warnings: &
             continue;
         };
         let Some(rel) = rel.to_str() else { continue };
-        let hit = if m.is_dir {
+        let path = crate::config::view::shell_word(rel);
+        if m.is_dir {
             let prefix = format!("{rel}/");
-            tracked
+            let holds_tracked = tracked
                 .range(prefix.clone()..)
                 .next()
-                .is_some_and(|t| t.starts_with(&prefix))
-        } else {
-            tracked.contains(rel)
-        };
-        if hit {
+                .is_some_and(|t| t.starts_with(&prefix));
+            if holds_tracked {
+                warnings.push(format!(
+                    "`[fs] deny` closes a directory git tracks files in, not what is committed of it, \
+                     which `git show` reads from git's objects: `{}`. And git in the cage reads \
+                     those files as deleted, so a `git add -A` there stages their removal, until \
+                     you run `git --literal-pathspecs ls-files -z -- {path} | xargs -0 git update-index \
+                     --skip-worktree` in this project: they stay closed and git leaves them alone",
+                    m.pattern
+                ));
+            }
+        } else if tracked.contains(rel) {
             warnings.push(format!(
                 "`[fs] deny` closes a file git tracks, not what is committed of it, which \
                  `git show` reads from git's objects: `{}`. And every `git commit` in the cage \
                  fails, not just one touching it, until you run `git update-index \
-                 --skip-worktree {rel}` in this project: the file stays closed and commits succeed",
+                 --skip-worktree {path}` in this project: the file stays closed and commits succeed",
                 m.pattern
             ));
         }
@@ -6349,7 +6361,11 @@ pub(crate) fn task_mounts(
 /// what is actually masked. The intersection is the rule — `unmask` lifts a mask, it never exposes
 /// anything the `[fs] deny` list did not already close, which is what keeps it from being a second
 /// `binds` without that field's gate.
-fn lift_paths(expanded: &Expanded, project: &Path, unmask: &[String]) -> BTreeSet<PathBuf> {
+pub(crate) fn lift_paths(
+    expanded: &Expanded,
+    project: &Path,
+    unmask: &[String],
+) -> BTreeSet<PathBuf> {
     let mut out = BTreeSet::new();
     for entry in unmask {
         for m in &expanded.denied {
@@ -13556,11 +13572,56 @@ mod tests {
             assert_eq!(
                 warned
                     .iter()
-                    .any(|w| w.contains("update-index --skip-worktree certs`")),
+                    .any(|w| w.contains("ls-files -z -- certs | xargs -0 git")),
                 named,
                 "{tracked:?}: {warned:?}"
             );
         }
+    }
+
+    /// The command a masked directory is warned about with is one git takes: run in the project as
+    /// it is printed, it flags every file tracked under the directory, whatever its name, and the
+    /// warning is gone.
+    #[test]
+    fn the_command_a_masked_directory_is_warned_with_ends_the_warning() {
+        let tmp = TmpDir::new();
+        let root = tmp.path().canonicalize().unwrap().join("p");
+        if !git_repo_at(&root, &[]) {
+            skip_incapable!("skipping: no git to run the command with");
+            return;
+        }
+        // The second directory is one the first's name matches as a pattern, and is not masked.
+        for (dir, name) in [("my *", "client.pem"), ("my certs", "public.pem")] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(name), b"SECRET").unwrap();
+        }
+        std::fs::write(root.join("my */it's a key"), b"SECRET").unwrap();
+        let add = crate::testutil::git()
+            .args(["add", "-A"])
+            .current_dir(&root)
+            .status();
+        assert!(add.unwrap().success());
+        let said = || {
+            let warnings = expand(&root, &policy(&["my ?/"], &[]), &[], None).warnings;
+            warnings.into_iter().find(|w| w.contains("update-index"))
+        };
+        let warning = said().expect("tracked files under a masked directory");
+        let (_, rest) = warning.split_once("until you run `").expect("a command");
+        let (command, _) = rest.split_once("` in this project").expect("its end");
+        let mut shell = std::process::Command::new("sh");
+        crate::testutil::pin_host_git(&mut shell);
+        let ran = shell.args(["-c", command]).current_dir(&root).status();
+        assert!(ran.unwrap().success(), "{command}");
+        assert_eq!(said(), None, "{command}");
+        let flags = crate::testutil::git()
+            .args(["ls-files", "-v"])
+            .current_dir(&root)
+            .output();
+        let flags = String::from_utf8(flags.unwrap().stdout).unwrap();
+        assert!(
+            flags.contains("H my certs/public.pem"),
+            "{command}:\n{flags}"
+        );
     }
 
     /// A linked worktree's index is in its own directory under the main repository's `worktrees/`,

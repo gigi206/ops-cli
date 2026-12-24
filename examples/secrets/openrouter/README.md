@@ -26,7 +26,9 @@ export OPENROUTER_API_KEY=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS https://openrouter.ai/api/v1/models
+sbx run -- curl -sS https://openrouter.ai/api/v1/key
 ```
 
-A `200` with the model listing means the header arrived; a `401` means it did not — check the filtering posture and that the allowlist reaches the host (see the shared page).
+A `200` describing the key means the header arrived; a `401` means it did not, or that the key is not
+a valid one: check the filtering posture and that the allowlist reaches the host (see the shared
+page). The model listing proves nothing here, since this service answers it without a key.

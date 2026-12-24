@@ -202,8 +202,9 @@ pub(crate) fn climbs(path: &Path) -> bool {
 /// no denylist while the sibling surface — a project config's `binds` — has one and is held to it.
 /// This traverses that same list, [`crate::config::sbx_control_plane_roots`], so the two answer one
 /// question once: the data directory (plugin trees and store caches, and every plugin's state
-/// beneath it), the trust-marker store, and the global-config directory, whose `[plugin.<name>]
-/// env` carries other plugins' credentials in the clear because that is what the table is for.
+/// beneath it), what stands behind a storage volume, the trust-marker store, and the global-config
+/// directory, whose `[plugin.<name>] env` carries other plugins' credentials in the clear because
+/// that is what the table is for.
 ///
 /// **Refused, not degraded.** A `binds` entry is forced read-only because a project config is a
 /// file the user may not have written; a manifest is a fixed file its author can correct, so the

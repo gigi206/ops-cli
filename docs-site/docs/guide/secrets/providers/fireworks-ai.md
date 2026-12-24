@@ -32,7 +32,7 @@ export FIREWORKS_API_KEY=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS https://api.fireworks.ai/inference/v1//models
+sbx run -- curl -sS https://api.fireworks.ai/inference/v1/models
 ```
 
 A `200` with the model listing means the header arrived; a `401` means it did not: check the filtering posture and that the allowlist reaches the host (see [Secrets](../)).

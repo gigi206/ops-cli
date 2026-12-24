@@ -1840,6 +1840,31 @@ impl<T> Taken<T> {
     }
 }
 
+/// What the earlier steps of a prune took from one home, as paths relative to it that no link leads
+/// through.
+///
+/// Each step reads the home as the ones before it leave it. A preview removes nothing, so it leaves
+/// the home as it was, and what a step finds under one of these paths is what `--yes` would no
+/// longer find: a preview without them names an entry twice, and counts its size twice.
+#[derive(Default)]
+pub(crate) struct Swept(Vec<PathBuf>);
+
+impl Swept {
+    /// Whether `rel`, or a directory it is in, was taken.
+    fn covers(&self, rel: &Path) -> bool {
+        self.0.iter().any(|taken| rel.starts_with(taken))
+    }
+
+    /// What was taken from inside `rel`, as the paths a walk meets that reads `rel` at `at`.
+    fn inside(&self, rel: &Path, at: &Path) -> Vec<PathBuf> {
+        let within = self
+            .0
+            .iter()
+            .filter_map(|taken| taken.strip_prefix(rel).ok());
+        within.map(|below| at.join(below)).collect()
+    }
+}
+
 /// `e`, met removing `name`, as an error that names it.
 fn unremoved(name: &str, e: io::Error) -> io::Error {
     let name = crate::diag::visible(name);
@@ -1883,7 +1908,13 @@ pub(crate) struct PrunedTool {
 /// (so it does not re-equip at the next launch) its entry is dropped from the home's
 /// `<home>/.config/mise/config.toml` `[tools]`. With `apply = false` nothing is removed — the return
 /// is the preview of what would go. Read-only when previewing; a targeted cleanup when applying.
-pub(crate) fn prune_app_tools(home: &Path, declared: &[&str], apply: bool) -> Taken<PrunedTool> {
+/// What went, or would, is added to `swept`.
+pub(crate) fn prune_app_tools(
+    home: &Path,
+    declared: &[&str],
+    apply: bool,
+    swept: &mut Swept,
+) -> Taken<PrunedTool> {
     // `home` is the cage's own `$HOME` (a plain writable `Mount::Bind`), so `.local`, `.local/share`,
     // `.local/share/mise` and `installs` are ordinary directories untrusted in-cage code owns and can
     // replace with a symlink. [`force_remove_dir_all`]'s guard is about the root it is *handed* — it
@@ -1896,8 +1927,9 @@ pub(crate) fn prune_app_tools(home: &Path, declared: &[&str], apply: bool) -> Ta
     // be true only at the instant of the answer: `tree_size` walks each candidate before it goes, and
     // a name re-resolved after that walk is a name the cage has had a walk's worth of time to move.
     let mut taken = Taken::nothing();
-    let installs = home.join(".local/share/mise/installs");
-    let opened = open_beneath(home, Path::new(".local/share/mise/installs"));
+    let rel = Path::new(".local/share/mise/installs");
+    let installs = home.join(rel);
+    let opened = open_beneath(home, rel);
     let Some(root) = swept_dir(opened, &installs, &mut taken.failed) else {
         return taken;
     };
@@ -1924,6 +1956,7 @@ pub(crate) fn prune_app_tools(home: &Path, declared: &[&str], apply: bool) -> Ta
             }
             removed_any = true;
         }
+        swept.0.push(rel.join(&tool.dir_name));
         taken.gone.push(PrunedTool {
             token: tool.label().to_string(),
             bytes,
@@ -1956,7 +1989,7 @@ pub(crate) fn prune_app_tools(home: &Path, declared: &[&str], apply: bool) -> Ta
 /// A tool asked for in a form that names no entry of the pool ([`entry_named`]) is **unknown**, and
 /// stays so whatever the other files say of it: the version that form resolves to cannot be told
 /// from the ones nothing asks for.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ToolSpecs(std::collections::BTreeMap<String, Option<Vec<String>>>);
 
 impl ToolSpecs {
@@ -2115,11 +2148,14 @@ pub(crate) struct PrunedVersion {
 /// [`open_beneath`], following nothing, and the listings, the sizes and the removals go through those
 /// descriptors. A link planted at `installs`, at an ancestor of it or at a tool, is refused where it
 /// is met, rather than turning somebody else's directories into versions to delete.
+///
+/// `swept` is what the same prune took under `anchor` before.
 pub(crate) fn prune_stale_versions(
     anchor: &Path,
     rel: &Path,
     wanted: &ToolSpecs,
     apply: bool,
+    swept: &Swept,
 ) -> Taken<PrunedVersion> {
     use std::os::unix::ffi::OsStrExt;
 
@@ -2133,6 +2169,10 @@ pub(crate) fn prune_stale_versions(
         let Some(specs) = wanted.known(&super::inspect::mise_key(&tool.name)) else {
             continue;
         };
+        let tool_rel = rel.join(&tool.dir_name);
+        if swept.covers(&tool_rel) {
+            continue;
+        }
         let Ok(name) = std::ffi::CString::new(tool.dir_name.as_bytes()) else {
             continue;
         };
@@ -2146,6 +2186,9 @@ pub(crate) fn prune_stale_versions(
         // it. Reading the link is what makes `latest` mean the version it currently points at.
         let mut live: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for spec in specs {
+            if swept.covers(&tool_rel.join(spec)) {
+                continue;
+            }
             let named = tool_dir.join(spec);
             match std::fs::read_link(&named) {
                 Ok(target) => {
@@ -2180,10 +2223,13 @@ pub(crate) fn prune_stale_versions(
         versions.sort();
         for version in versions {
             let name = version.to_string_lossy();
-            if live.contains(name.as_ref()) {
+            let version_rel = tool_rel.join(&version);
+            if live.contains(name.as_ref()) || swept.covers(&version_rel) {
                 continue;
             }
-            let bytes = tree_size(&tool_dir.join(&version));
+            let version_dir = tool_dir.join(&version);
+            let already = swept.inside(&version_rel, &version_dir);
+            let bytes = tree_usage_without(&version_dir, &already).bytes;
             if apply {
                 if let Err(e) = remove_child(&tool_fd, &version) {
                     let version = format!("{}@{name}", tool.label());
@@ -2252,8 +2298,14 @@ pub(crate) struct DroppedEntry {
 ///
 /// A name nested inside another named entry is dropped from the list, because the sizes come from
 /// one walk and a part inside a part would be counted by neither correctly. The outer one removes
-/// it anyway.
-pub(crate) fn drop_home_entries(home: &Path, rels: &[String], apply: bool) -> Taken<DroppedEntry> {
+/// it anyway. So is one inside what `swept` holds, and what `swept` holds inside a named entry is
+/// left out of its size: an earlier step reported both. What went, or would, is added to it.
+pub(crate) fn drop_home_entries(
+    home: &Path,
+    rels: &[String],
+    apply: bool,
+    swept: &mut Swept,
+) -> Taken<DroppedEntry> {
     let mut failed = Vec::new();
     // What is not there is nothing to take; anything else that stops the look is said.
     let mut there = |looked: io::Result<PathBuf>, at: &Path| match looked {
@@ -2291,6 +2343,12 @@ pub(crate) fn drop_home_entries(home: &Path, rels: &[String], apply: bool) -> Ta
         if !at.starts_with(&real_home) || leads_out {
             continue;
         }
+        if path
+            .strip_prefix(&real_home)
+            .is_ok_and(|rel| swept.covers(rel))
+        {
+            continue;
+        }
         if there(path.symlink_metadata().map(|_| path.clone()), &path).is_some() {
             admitted.push((rel, parent, path, name));
         }
@@ -2317,7 +2375,7 @@ pub(crate) fn drop_home_entries(home: &Path, rels: &[String], apply: bool) -> Ta
         }
         kept.push(entry);
     }
-    remove_named(&real_home, kept, apply, failed)
+    remove_named(&real_home, kept, apply, failed, swept)
 }
 
 /// Remove everything a home holds, leaving the home itself — `sbx app prune --reset`.
@@ -2369,7 +2427,13 @@ pub(crate) fn reset_home(home: &Path, apply: bool) -> Taken<DroppedEntry> {
             name,
         })
         .collect();
-    remove_named(&real_home, named, apply, taken.failed)
+    remove_named(
+        &real_home,
+        named,
+        apply,
+        taken.failed,
+        &mut Swept::default(),
+    )
 }
 
 /// One entry a removal was asked for, resolved both ways it has to be.
@@ -2394,19 +2458,26 @@ struct Named {
 /// entries of a home may share a file, and sizing them apart would report those bytes twice. That
 /// walk is also the window this is written around — it is why each entry arrives holding a
 /// descriptor rather than a name to be resolved again once the walk is done.
+///
+/// What `swept` holds is left out of the sizes, and what went, or would, is added to it.
 fn remove_named(
     root: &Path,
     named: Vec<Named>,
     apply: bool,
     mut failed: Vec<io::Error>,
+    swept: &mut Swept,
 ) -> Taken<DroppedEntry> {
     let paths: Vec<PathBuf> = named.iter().map(|entry| entry.path.clone()).collect();
-    let (_, sizes) = tree_usage_parts(root, &paths);
+    let already = swept.inside(Path::new(""), root);
+    let (_, sizes) = tree_usage_parts_without(root, &paths, &already);
     let mut gone = Vec::new();
     for (entry, size) in named.into_iter().zip(sizes) {
         if apply && let Err(e) = remove_child(&entry.dir, &entry.name) {
             failed.push(unremoved(&entry.rel, e));
             continue;
+        }
+        if let Ok(rel) = entry.path.strip_prefix(root) {
+            swept.0.push(rel.to_path_buf());
         }
         gone.push(DroppedEntry {
             rel: entry.rel,
@@ -2761,6 +2832,11 @@ pub(crate) struct TreeUsage {
 /// these figures carries [`SIZE_CAVEAT`] rather than adjusting them. [`super::extents`] reads what
 /// a block count cannot, for the reports that ask for it.
 pub(crate) fn tree_usage(path: &Path) -> TreeUsage {
+    tree_usage_without(path, &[])
+}
+
+/// [`tree_usage`] with the subtrees `without` names, by the paths the walk meets them at, left out.
+fn tree_usage_without(path: &Path, without: &[PathBuf]) -> TreeUsage {
     use std::os::unix::fs::MetadataExt;
     let mut usage = TreeUsage::default();
     // The root counts as part of what the tree occupies — removing the tree removes it too.
@@ -2781,7 +2857,7 @@ pub(crate) fn tree_usage(path: &Path) -> TreeUsage {
         return usage;
     }
     let mut seen = std::collections::HashSet::new();
-    accumulate_usage(path, &[], &mut seen, &mut usage);
+    accumulate_usage(path, without, &mut seen, &mut usage);
     usage
 }
 
@@ -2800,6 +2876,15 @@ pub(crate) fn tree_usage(path: &Path) -> TreeUsage {
 /// inside another part is not supported: the two would each count the shared entries once, and the
 /// total would count them once.
 pub(crate) fn tree_usage_parts(root: &Path, parts: &[PathBuf]) -> (TreeUsage, Vec<TreeUsage>) {
+    tree_usage_parts_without(root, parts, &[])
+}
+
+/// [`tree_usage_parts`] with the subtrees `without` names left out, of the parts and of the total.
+fn tree_usage_parts_without(
+    root: &Path,
+    parts: &[PathBuf],
+    without: &[PathBuf],
+) -> (TreeUsage, Vec<TreeUsage>) {
     use std::os::unix::fs::MetadataExt;
     let mut total = TreeUsage::default();
     let mut split = vec![TreeUsage::default(); parts.len()];
@@ -2816,7 +2901,7 @@ pub(crate) fn tree_usage_parts(root: &Path, parts: &[PathBuf]) -> (TreeUsage, Ve
     let mut seen = std::collections::HashSet::new();
     // The named subtrees first, each into its own figures, so a part reports exactly what it would
     // have on its own; the walk of the rest then skips them rather than visiting them again.
-    let mut walked = Vec::with_capacity(parts.len());
+    let mut walked = without.to_vec();
     for (usage, part) in split.iter_mut().zip(parts) {
         let part_meta = match part.symlink_metadata() {
             Ok(part_meta) => part_meta,
@@ -2830,7 +2915,7 @@ pub(crate) fn tree_usage_parts(root: &Path, parts: &[PathBuf]) -> (TreeUsage, Ve
         // Descended into only when the part is a directory in its own right — a part that is a
         // symlink is sized as the link, for the reason [`tree_usage`] gives for its root.
         if part_meta.is_dir() {
-            accumulate_usage(part, &[], &mut seen, usage);
+            accumulate_usage(part, without, &mut seen, usage);
         }
         total.bytes += usage.bytes;
         total.inodes += usage.inodes;
@@ -3608,7 +3693,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, home.join(".local/share/mise/installs")).unwrap();
 
         // Nothing under `outside` is declared, so every entry would have been pruned.
-        let pruned = prune_app_tools(&home, &[], true).gone;
+        let pruned = prune_app_tools(&home, &[], true, &mut Swept::default()).gone;
 
         assert!(
             pruned.is_empty(),
@@ -3649,7 +3734,7 @@ mod tests {
         std::fs::create_dir_all(installs.join(planted).join("1.0")).unwrap();
         std::fs::write(installs.join(planted).join("1.0").join("bin"), b"x").unwrap();
 
-        let pruned = prune_app_tools(&home, &[], true).gone;
+        let pruned = prune_app_tools(&home, &[], true, &mut Swept::default()).gone;
 
         assert_eq!(pruned.len(), 1, "the planted tool is prunable");
         assert!(
@@ -3671,7 +3756,7 @@ mod tests {
             std::fs::write(installs.join(tool).join("1.0").join("bin"), b"x").unwrap();
         }
 
-        let pruned = prune_app_tools(&home, &["keep-me"], true).gone;
+        let pruned = prune_app_tools(&home, &["keep-me"], true, &mut Swept::default()).gone;
 
         assert_eq!(
             pruned.iter().map(|p| p.token.clone()).collect::<Vec<_>>(),
@@ -3701,7 +3786,7 @@ mod tests {
         )
         .unwrap();
 
-        prune_app_tools(&home, &["keep-me"], true);
+        prune_app_tools(&home, &["keep-me"], true, &mut Swept::default());
 
         let doc: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
         let tools = doc["tools"].as_table().unwrap();
@@ -3762,7 +3847,7 @@ mod tests {
                         }
                     }
                 });
-                prune_app_tools(&home, &["keep-me"], true);
+                prune_app_tools(&home, &["keep-me"], true, &mut Swept::default());
                 stop.store(true, Ordering::Relaxed);
             });
 
@@ -3844,11 +3929,17 @@ mod tests {
                 &["1.0.0", "2.1.0"],
                 &[("1", "1.0.0"), ("2", "2.1.0"), ("latest", "2.1.0")],
             );
-            prune_stale_versions(tmp.path(), Path::new("installs"), wanted, true)
-                .gone
-                .into_iter()
-                .map(|p| p.version)
-                .collect()
+            prune_stale_versions(
+                tmp.path(),
+                Path::new("installs"),
+                wanted,
+                true,
+                &Swept::default(),
+            )
+            .gone
+            .into_iter()
+            .map(|p| p.version)
+            .collect()
         };
         let read =
             |name: &str, body: &str| tool_specs_of(Path::new(name), body.as_bytes()).unwrap();
@@ -3881,7 +3972,14 @@ mod tests {
         pool_with(&installs, "demo-tool", &["1.0.0", "2.0.0"], &[]);
         let wanted = asking("demo-tool", &["2.0.0"]);
 
-        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true).gone;
+        let pruned = prune_stale_versions(
+            tmp.path(),
+            Path::new("installs"),
+            &wanted,
+            true,
+            &Swept::default(),
+        )
+        .gone;
 
         assert_eq!(
             pruned.iter().map(|p| p.version.clone()).collect::<Vec<_>>(),
@@ -3907,7 +4005,14 @@ mod tests {
         pool_with(&installs, "demo-tool", &[raw, "2.0.0"], &[]);
         let wanted = asking("demo-tool", &["2.0.0"]);
 
-        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true).gone;
+        let pruned = prune_stale_versions(
+            tmp.path(),
+            Path::new("installs"),
+            &wanted,
+            true,
+            &Swept::default(),
+        )
+        .gone;
 
         assert_eq!(
             pruned.iter().map(|p| p.version.clone()).collect::<Vec<_>>(),
@@ -3934,7 +4039,14 @@ mod tests {
         pool_with(&installs, "demo-tool", &[raw], &[("latest", raw)]);
         let wanted = asking("demo-tool", &["latest"]);
 
-        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true).gone;
+        let pruned = prune_stale_versions(
+            tmp.path(),
+            Path::new("installs"),
+            &wanted,
+            true,
+            &Swept::default(),
+        )
+        .gone;
 
         assert!(
             pruned.is_empty(),
@@ -3954,7 +4066,14 @@ mod tests {
         pool_with(&installs, "demo-tool", &["3.1.4"], &[("latest", "3.1.4")]);
         let wanted = asking("demo-tool", &["latest"]);
 
-        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true).gone;
+        let pruned = prune_stale_versions(
+            tmp.path(),
+            Path::new("installs"),
+            &wanted,
+            true,
+            &Swept::default(),
+        )
+        .gone;
 
         assert!(
             pruned.is_empty(),
@@ -3974,7 +4093,14 @@ mod tests {
         pool_with(&installs, "unmentioned", &["1.0.0"], &[]);
         let wanted = asking("other-tool", &["9.9.9"]);
 
-        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true).gone;
+        let pruned = prune_stale_versions(
+            tmp.path(),
+            Path::new("installs"),
+            &wanted,
+            true,
+            &Swept::default(),
+        )
+        .gone;
 
         assert!(
             pruned.is_empty(),
@@ -3997,7 +4123,14 @@ mod tests {
         );
         let wanted = asking("demo-tool", &["2.0.0"]);
 
-        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true).gone;
+        let pruned = prune_stale_versions(
+            tmp.path(),
+            Path::new("installs"),
+            &wanted,
+            true,
+            &Swept::default(),
+        )
+        .gone;
 
         assert_eq!(pruned.len(), 1);
         assert!(
@@ -4024,7 +4157,9 @@ mod tests {
     fn assert_the_sweep_stays_in(anchor: &Path, rel: &str, link: &Path, outside: &Path) {
         let wanted = victim_under(outside);
         for apply in [false, true] {
-            let pruned = prune_stale_versions(anchor, Path::new(rel), &wanted, apply).gone;
+            let pruned =
+                prune_stale_versions(anchor, Path::new(rel), &wanted, apply, &Swept::default())
+                    .gone;
             assert!(
                 pruned.is_empty(),
                 "a pool reached through a link must yield nothing (apply = {apply}), got {:?}",
@@ -4189,8 +4324,13 @@ mod tests {
             &[(".rustup", 4096), (".npm", 2048), (".config", 128)],
         );
 
-        let taken =
-            drop_home_entries(&home, &[".rustup".to_string(), ".npm".to_string()], true).gone;
+        let taken = drop_home_entries(
+            &home,
+            &[".rustup".to_string(), ".npm".to_string()],
+            true,
+            &mut Swept::default(),
+        )
+        .gone;
 
         let named: Vec<&str> = taken.iter().map(|e| e.rel.as_str()).collect();
         assert_eq!(named, [".npm", ".rustup"]);
@@ -4212,7 +4352,13 @@ mod tests {
             &[(".local/share/pnpm", 4096), (".local/share/ours", 2048)],
         );
 
-        let taken = drop_home_entries(&home, &[".local/share/pnpm".to_string()], true).gone;
+        let taken = drop_home_entries(
+            &home,
+            &[".local/share/pnpm".to_string()],
+            true,
+            &mut Swept::default(),
+        )
+        .gone;
 
         assert_eq!(
             taken.len(),
@@ -4237,6 +4383,7 @@ mod tests {
             &home,
             &["../outside".to_string(), ".escape".to_string()],
             true,
+            &mut Swept::default(),
         )
         .gone;
 
@@ -4318,7 +4465,8 @@ mod tests {
         let tmp = TmpDir::new();
         let home = home_with(tmp.path(), &[(".npm", 2048), (".config", 128)]);
 
-        let taken = drop_home_entries(&home, &["./.npm".to_string()], true).gone;
+        let taken =
+            drop_home_entries(&home, &["./.npm".to_string()], true, &mut Swept::default()).gone;
 
         let named: Vec<&str> = taken.iter().map(|e| e.rel.as_str()).collect();
         assert_eq!(named, ["./.npm"]);
@@ -4358,6 +4506,7 @@ mod tests {
             &home,
             &[".local/share/pnpm".to_string(), ".local".to_string()],
             false,
+            &mut Swept::default(),
         )
         .gone;
 
@@ -4371,7 +4520,13 @@ mod tests {
         let tmp = TmpDir::new();
         let home = home_with(tmp.path(), &[(".rustup", 4096)]);
 
-        let taken = drop_home_entries(&home, &[".rustup".to_string()], false).gone;
+        let taken = drop_home_entries(
+            &home,
+            &[".rustup".to_string()],
+            false,
+            &mut Swept::default(),
+        )
+        .gone;
 
         assert_eq!(taken.len(), 1);
         assert!(home.join(".rustup/f").exists(), "a preview removed a tree");
@@ -4413,17 +4568,17 @@ mod tests {
         };
         let drop = || {
             let rels = [".npm".to_string(), ".cache/deep".to_string()];
-            let taken = drop_home_entries(&home, &rels, true);
+            let taken = drop_home_entries(&home, &rels, true, &mut Swept::default());
             (taken.gone.len(), taken.failed)
         };
         let tools = || {
-            let taken = prune_app_tools(&home, &[], true);
+            let taken = prune_app_tools(&home, &[], true, &mut Swept::default());
             (taken.gone.len(), taken.failed)
         };
         let versions = || {
             let wanted = asking("demo-tool", &["2.0.0"]);
             let at = Path::new(".local/share/mise/installs");
-            let taken = prune_stale_versions(&home, at, &wanted, true);
+            let taken = prune_stale_versions(&home, at, &wanted, true, &Swept::default());
             (taken.gone.len(), taken.failed)
         };
         for (what, at, m, sweep, gone, says) in [
@@ -4512,7 +4667,7 @@ mod tests {
         }
         let drop = |names: &[&str], apply| {
             let rels: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-            let taken = drop_home_entries(&home, &rels, apply);
+            let taken = drop_home_entries(&home, &rels, apply, &mut Swept::default());
             assert!(taken.failed.is_empty(), "{:?}", taken.failed);
             taken.gone
         };
@@ -8641,5 +8796,33 @@ done"#,
             .filter(|text| text.is_empty() || text.lines().any(|line| line.starts_with(forged)))
             .collect();
         assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// A version is kept through the alias a file asks for, so an earlier step that takes the alias
+    /// leaves the version to the stale sweep, in the preview as in the run that applies it.
+    #[test]
+    fn a_version_kept_by_an_alias_the_same_prune_drops_goes_with_it() {
+        let swept_by = |apply: bool| {
+            let tmp = TmpDir::new();
+            let tool = tmp.path().join(".local/share/mise/installs/demo");
+            std::fs::create_dir_all(tool.join("1.0.0")).unwrap();
+            std::os::unix::fs::symlink("1.0.0", tool.join("latest")).unwrap();
+            let mut wanted = ToolSpecs::default();
+            wanted.ask("demo", Some(vec!["latest".to_string()]));
+            let stale = |swept: &Swept| {
+                let pool = Path::new(".local/share/mise/installs");
+                let gone = prune_stale_versions(tmp.path(), pool, &wanted, apply, swept).gone;
+                gone.into_iter().map(|v| v.version).collect::<Vec<_>>()
+            };
+            let mut swept = Swept::default();
+            let kept = stale(&swept);
+            let alias = ".local/share/mise/installs/demo/latest".to_string();
+            let dropped = drop_home_entries(tmp.path(), &[alias], apply, &mut swept);
+            (kept.len(), dropped.gone.len(), stale(&swept))
+        };
+        for apply in [false, true] {
+            let version = vec!["1.0.0".to_string()];
+            assert_eq!(swept_by(apply), (0, 1, version), "applying: {apply}");
+        }
     }
 }

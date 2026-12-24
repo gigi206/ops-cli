@@ -22,14 +22,15 @@ The config schema is split by the trust gate, not by two schemas:
 | From a trusted project | applied | applied | applied¹ |
 | From a project changed since it was trusted | a launch **stops** until it is re-approved² | | |
 
-¹ Two are **global-only** rather than merely trusted-only: egress groups and tool
-bundles are ignored from *any* project, trusted or not. Each is declared once in a file
+¹ Four are **global-only** rather than merely trusted-only: egress groups, tool bundles,
+`[mise]`, and the `socket` and `secret` of a `[broker.<name>]` are ignored from *any* project,
+trusted or not. A group and a bundle are each declared once in a file
 of its own beside the global config, where the user owns it, and referenced (`@group`,
 `use`) from anywhere.
 
 ² A project you approved and that changed since, its `.sbx.toml` or a mise or sops file
 its trust covers, is not treated as one never approved. The `.sbx.toml` or a covered file
-the [safety gate](#the-safety-gate) now refuses (made world-writable, turned into a link,
+the [safety gate](#the-safety-gate) now refuses (made world-writable, turned into a link to nothing,
 grown past the size ceiling) counts as such a change, and `sbx trust` reports it changed: it cannot be hashed, so nothing
 confirms it is what you approved. Its security fields are held
 back, and what would run in their place is the layers below, which are not what it
@@ -166,7 +167,7 @@ mise/config.toml  .mise/config.toml  .config/mise.toml  .config/mise/config.toml
 .tool-versions
 ```
 
-Three of them sit in a subdirectory of the project, which mise reads exactly as it
+Four of them sit in a subdirectory of the project, which mise reads exactly as it
 reads the top-level ones. mise on its own looks for more: the files of a `conf.d`
 directory under `mise`, `.mise` or `.config/mise`, a `config.local.toml` beside a
 `config.toml`, a few other names under `.config`, and the `mise.<env>.toml` of the
@@ -194,8 +195,8 @@ mise_files = ["mise.dev.toml", "mise/conf.d/tools.toml"]
 Each file listed is then treated as the fixed names are: hashed with `.sbx.toml`, so
 `sbx trust` shows it and editing it re-arms the gate; read-only in the cage when it is
 there at launch; and read by the cage's mise, under that name and no other. A file in a
-`conf.d` directory ranks below the fixed names, as mise ranks such a file below the
-configuration beside it; any other ranks above them, and of two such files the later in
+`conf.d` directory ranks below the fixed names, `.tool-versions` excepted, as mise ranks such a file
+below the configuration beside it; any other ranks above them, and of two such files the later in
 the list wins. A file listed that is not there at launch is not read, even if it appears
 during the session: there was nothing to approve.
 

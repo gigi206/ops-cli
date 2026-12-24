@@ -45,7 +45,8 @@ What the host-side proxy does with each request:
 - injects a `[secret]` header, and redacts secret bytes.
 
 The cage has an **empty network namespace**: loopback and nothing else (with one
-nuanced exception, the GUI `dummy0` black-hole interface, described below). The one
+nuanced exception, the black-hole `dummy0` interface of a graphical app or of the capture tap,
+described below). The one
 path out is a Unix-domain socket bound into the cage's tmpfs; an in-cage `socat`
 listens on `127.0.0.1:18043` and forwards to that socket, so tools set the standard
 `http_proxy`/`https_proxy` env vars to `127.0.0.1:18043` and comply unchanged. On
@@ -128,7 +129,9 @@ uncaptured packet is rejected, so every cage-side `connect()` fails as before. T
 Chromium's `navigator.onLine` API, which keys on interface presence, **not** a real reachability
 check that Model P would satisfy.
 
-Nothing leaves the cage unless it goes through the one bound socket. A
+Nothing leaves the cage unless it goes through a socket sbx bound into it: this one, and one more
+for each [`tcp://` broker](../configuration/broker#the-honest-limits) you declare, which the same
+allowlist admits and the proxy does not inspect. A
 misconfiguration, a missing socket, a crashed proxy, fails **closed**: no egress at
 all, never accidental open access. This "deny-by-construction, then allow one path"
 posture is the opposite of trying to lock down a working general-purpose uplink, and
@@ -153,7 +156,8 @@ filters. Three properties rule it out:
 Model B, by contrast, gets all of that isolation: no route, no DNS, no metadata, no
 host-loopback, **for free**, and a misconfiguration fails closed. The failure mode it rules out is
 not hypothetical: CVE-2026-47128 is a sandbox without namespaces escaping through
-`systemd-run --user`, which an empty network namespace makes unreachable.
+`systemd-run --user`. That socket is a file under the host's runtime directory, so what keeps it
+out of reach here is the bind layout, which never mounts that directory, not the network namespace.
 
 ---
 
@@ -188,7 +192,8 @@ The host-side MITM CONNECT proxy is where the policy is enforced. On each connec
 
 ### Host-side DNS (no DNS exfil)
 
-The cage cannot resolve names: it has no resolver. A `CONNECT host:port` carries the
+The cage has no way to a real resolver. Where the capture tap is wired, one does answer inside
+it, with a placeholder address for every name and without asking anyone. A `CONNECT host:port` carries the
 **hostname**, and the *proxy* resolves it, host-side. Two things follow. The policy
 matches on the name the tool asked for and not on a resolved IP, so a server that
 answers with one address and connects to another decides nothing: DNS rebinding is
@@ -239,8 +244,9 @@ leaf, so the session CA is the only anchor a client ever exercises. Add a `tcp:/
 and the answer changes: a spliced stream reaches the real server, the client
 authenticates it, and the ordinary public roots are what lets it.
 
-By default the file carries the session CA followed by the host's root bundle in both
-cases. Under an all-inspected policy those roots verify nothing, and they are kept for a
+By default the file carries the session CA followed by sbx's own bundle of public roots in both
+cases. That bundle is nixpkgs' `cacert`, not the host's, so an authority you added to the host is
+not in it. Under an all-inspected policy those roots verify nothing, and they are kept for a
 different reason: a trust store holding a single certificate is an unusual file, and a
 client that sanity-checks its shape rejects it outright. That failure is cryptic, since
 the client blames the bundle rather than the sandbox, and it takes the whole tool down
@@ -326,7 +332,8 @@ request-smuggling vector, so a request that carries a duplicated `Content-Length
 framing stated twice is an ambiguity whichever coding it names, so counting the header
 is what refuses it rather than reading the first of the two. A well-formed `chunked`
 request is not refused: it is de-chunked into a bounded buffer and re-framed with a
-synthesized `Content-Length`, so exactly one unambiguous framing reaches the upstream.
+synthesized `Content-Length`, so exactly one unambiguous framing reaches the upstream. A cleartext
+`http://` request is the exception: it takes no `Transfer-Encoding` at all.
 Well-formed runs to the last line: a body that stops after its zero chunk, or inside a
 trailer line, is `bad-request:chunked`, as a registry's response that does so is refused
 by `sbx`'s image client.
@@ -381,7 +388,8 @@ nothing behind.
 
 Inside a CONNECT tunnel, the first read is also what completes the interception
 handshake. A client that never completes it is recorded the same way, against the host
-the CONNECT named: one that refuses the minted certificate with an alert, one that
+the CONNECT named: one that refuses the minted certificate with an alert, one that names no server
+(no SNI), for which there is no certificate to mint, one that
 closes instead, and one that sends nothing at all until the socket times out, which is
 what a protocol whose server speaks first does through a CONNECT that no `tcp://` rule
 splices. Nothing is written back to such a client, since no TLS session exists to carry
@@ -484,8 +492,9 @@ more than the handshake saves. A `chunked` body is already read this way, to be 
 with a length the upstream can trust, so it has always been eligible.
 
 The residual is a server closing a waiting connection in the microseconds between the
-proxy's check and its write. That request gets a `502 upstream-closed`, never a silent
-empty response.
+proxy's check and its write. A `GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS` or `TRACE` that loses that
+race is sent once more, on a fresh connection. Any other method gets a `502 upstream-closed`, never
+a silent empty response, and whether to repeat it is the client's to decide.
 
 #### The client leg
 
@@ -702,7 +711,10 @@ same proxy the egress policy runs on, which is why they are inert on a `tcp://` 
 
 Every refusal the proxy issues carries a stable reason category (an
 `X-Sbx-Egress-Reason` header plus a short body), so an agent can tell an explicit
-policy refusal from a host that does not respond from a name that does not resolve.
+policy refusal from a host that does not respond from a name that does not resolve. On an
+[`http2`](../configuration/network#http2-and-grpc) host most refusals carry the header and the
+status alone, with no body, and one made before any stream exists (`http2-handshake`,
+`http2-required`) closes the connection: `sbx net logs` is where it shows.
 The categories surface in [`sbx net logs`](observability#sbx-net-logs) as the
 per-event reason: `denied-default`, `denied-by-rule` (categorical: the rule text is
 never disclosed, so a global-config rule the cage cannot read does not leak),
@@ -741,7 +753,7 @@ when a client connects to an address no name was handed out for. It carries no h
 no status, because that connection is closed before the proxy is dialed.
 
 The statuses behind them: policy and guard refusals are `403` (`denied-*`,
-`outbound-secret`, `ssrf-blocked`, `supervisor-denied`, `ip-literal`,
+`asked-denied`, `http2-ask-unsupported`, `outbound-secret`, `ssrf-blocked`, `supervisor-denied`, `ip-literal`,
 `ws-injection-refused`, `signer-refused`, `by-mismatch`), a too-large signer body is `413`, the shared
 ceilings are `503` (`splice-cap`, `connection-cap`, `supervisor-busy`,
 `body-buffer-cap`), a fronting mismatch is `421`,
@@ -749,7 +761,8 @@ a malformed request is `400`, a destination-less one `405`, and transport failur
 `502`. `bad-request` is sub-categorized (`:transfer-encoding`, `:dup-content-length`,
 `:dup-host`, `:dup-transfer-encoding`, `:invalid-content-length`, `:control-char`,
 `:chunked`, `:head`); a well-formed `chunked` body is de-chunked with a synthesized
-`Content-Length`, not refused.
+`Content-Length`, not refused, except on a cleartext `http://` request, where any
+`Transfer-Encoding` is `400 bad-request:transfer-encoding`: send a `Content-Length` there.
 
 Three ceilings bound the proxy's own memory: at most 256 parked `ask` requests (past
 that, immediate `asked-denied`), 128 concurrent raw `tcp://` splices (`503 splice-cap`),
@@ -854,8 +867,9 @@ went away without answering. Saying so is deliberate: an empty relay would be
 indistinguishable from a genuine zero-byte response, and it is also where the one
 residual of [connection reuse](#reusing-a-connection-pool) would surface.
 
-Every one of these is a **request-side** category: they describe requests the proxy
-declined to make. No response is ever refused for how it is framed, per the inbound
+Most of these describe requests the proxy declined to make. Four describe an answer it could not
+relay (`upstream-closed`, `interim-head-cap`, `upstream-head-too-large`, `upstream-not-websocket`):
+there the request had left, and the server may have acted on it. No response is ever refused for how it is framed, per the inbound
 rule above.
 
 ---

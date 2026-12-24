@@ -55,6 +55,10 @@
 # rather than replacing them, and `/etc` and `/` are the cage's own tmpfs, so nothing reaches the
 # host. Measured by running `claude -p` in this cage with `claude-code` added to `use`; the Codex and
 # Pi routes are the ones their own profiles measure. Another agent you add takes nothing from here.
+#
+# `--password-store=gnome-libsecret` (on both the app and Chromium) names the in-cage keyring a
+# `dbus = true` portal starts (Chromium picks its backend from `XDG_CURRENT_DESKTOP`, which a cage
+# does not set).
 cmd = [
     "bash",
     "-c",
@@ -73,7 +77,7 @@ if [ -r "$s" ]; then
   ln -sf "$s" /AGENTS.md 2>/dev/null
 fi
 exec traycer-desktop --no-sandbox --ozone-platform=wayland --disable-dev-shm-usage \
-  --use-system-ca "$@"
+  --use-system-ca --password-store=gnome-libsecret "$@"
 ''',
     # `$0` placeholder: the arguments after `--` arrive as `$1 $2 …`.
     "traycer-desktop",
@@ -118,8 +122,8 @@ cmd = [
 # in the cage rather than nowhere. Must stay below every top-level key: written above one, TOML
 # would fold that key into this table.
 [open]
-http = ["chromium", "--no-sandbox", "--ozone-platform=wayland", "--no-first-run", "--no-default-browser-check"]
-https = ["chromium", "--no-sandbox", "--ozone-platform=wayland", "--no-first-run", "--no-default-browser-check"]
+http = ["chromium", "--no-sandbox", "--ozone-platform=wayland", "--password-store=gnome-libsecret", "--no-first-run", "--no-default-browser-check"]
+https = ["chromium", "--no-sandbox", "--ozone-platform=wayland", "--password-store=gnome-libsecret", "--no-first-run", "--no-default-browser-check"]
 
 [network]
 mode = "deny"

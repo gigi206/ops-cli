@@ -25,9 +25,9 @@ See also: [`sbx run`](../cli/run) · [One-shot overrides](../configuration/overr
 An answer that cannot be written to standard output turns a success into `1`, said once on
 standard error: what reached a full disk under `> file` is not what the verb produced. A reader
 that has gone away, the end of `sbx … | head`, is not a failure and changes nothing. A view that
-redraws or streams on its own, `sbx net live`, `sbx net pending watch`, `sbx proc live`, `sbx
-session logs --follow`, or `sbx logs` and `sbx fs|proc|ssh-agent logs` with or without `--follow`,
-ends at the first write that fails, on the same terms.
+redraws or streams on its own, `sbx net live`, `sbx net pending watch`, `sbx net logs --follow`,
+`sbx proc live`, `sbx session logs --follow`, or `sbx logs` and `sbx fs|proc|ssh-agent logs` with or
+without `--follow`, ends at the first write that fails, on the same terms.
 
 A diagnostic that cannot be written to standard error changes nothing either, whatever the
 cause: standard error is where a failure would be reported, and the exit code is the answer.
@@ -47,15 +47,22 @@ another one's removal fails, it exits 1.
 Some answers about a name stay at 1, because they are about what is there rather than about
 a typo. `sbx app rm <name> --purge` exits 1 when nothing came off disk, which covers a name
 with nothing under it and an app whose live session refused the purge alike. `sbx plugins
-info <name>` exits 1 when several installed plugins claim the name. `sbx task stop <operation>`
+info <name>` exits 1 when several installed plugins claim the name. `sbx plugins verify <name>` and
+`sbx plugins upgrade <name>` exit 1 for a name they do not find while a plugin directory cannot be
+read, since whether it is installed is then not known. `sbx plugins store install <store> <plugin>`
+exits 1 for a plugin the store's cached catalogue does not list, which the next `sbx plugins store
+update` may change. `sbx task stop <operation>`
 exits 1 when the operation is declared and not running, and every `sbx task` verb exits 1 when no
-session offers operations at all. `sbx task secrets`, `status`, `logs` and `stop` also exit 1
-rather than 2 for an operation the sessions that answered do not declare, while a session that
-could not list its operations may. `sbx session logs <id>` exits 1 rather than 2 for a log that is
+session offers operations at all. `sbx task list`, `secrets`, `status`, `logs` and `stop` also exit
+1 rather than 2 for an operation the sessions that answered do not declare, while a session that
+could not list its operations may. An invocation id is not a name of this kind for `sbx task
+status` and `sbx task logs`: one they do not find may be over, or have left the log, so they say so
+and exit 0, or exit 1 while a session did not answer. `sbx session logs <id>` exits 1 rather than 2 for a log that is
 not there when the session registry cannot be read, since whether the id names a session is then
 not known. [`sbx task run`](../cli/task#run) and `sbx task result` are
 the exception the other way: they answer an unknown operation or invocation with 125, the code
-every refusal of theirs gets, because 2 is a code the command they wrap can return itself.
+every refusal of theirs gets, because 2 is a code the command they wrap can return itself. An
+argument to `result` that is not an invocation id at all exits 2.
 
 An `--app` that filters live sessions is not a name to look up. `sbx net pending`, `sbx net
 logs`, `sbx net stats`, `sbx proc rules` and `sbx net rules --source session` show what the
@@ -87,7 +94,9 @@ frame can then say which sessions are the app's. A listing that is not narrowed 
 sessions from the registry, so it warns and goes on.
 
 `sbx task ls` names such a session too and still exits 0: what it lists, the declared operations,
-was read in full, and only the running count beside them is missing. The views that run until
+was read in full, and only the running count beside them is missing. When it is the listing itself
+that a session did not answer, `sbx task ls`, `secrets`, `status` and `logs` name it and, given no
+operation, exit 0 too. The views that run until
 stopped name such a session without an exit code. `sbx net live` and `sbx net pending watch` name it
 in their frame for as long as it does not answer, and every `sbx net live --json` snapshot lists it
 under `unanswered`. A `--follow` names it on standard error each time it stops answering, once for

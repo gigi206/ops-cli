@@ -65,6 +65,26 @@ pub(crate) fn print_bytes(bytes: &[u8]) {
     }
 }
 
+/// Draw one frame of a view that redraws in place: `header`, its first line, then `body`. The error
+/// is the caller's to act on: a frame that cannot be written ends the view.
+///
+/// What the screen held is erased once the header is drawn, before the body is. Erased after the
+/// body instead, a line longer than the one drawn over it would keep its end, and one row would
+/// read as the tail of another. Erasing the rest of each line as it is drawn can take the last
+/// character of a line exactly as wide as the terminal, whose cursor still waits on that cell. And
+/// erasing from the first cell has tmux move the whole screen into its history at every frame.
+///
+/// The frame is written once, between the marks of a synchronized update (DEC private mode 2026):
+/// a terminal that knows them never shows the body half drawn, and the others ignore them.
+pub(crate) fn draw_frame(
+    out: &mut dyn std::io::Write,
+    header: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    out.write_all(format!("\x1b[?2026h\x1b[H{header}\x1b[J\n{body}\x1b[?2026l").as_bytes())?;
+    out.flush()
+}
+
 /// Set once a write to standard output has failed for a reason other than its reader leaving.
 static OUTPUT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -77,10 +97,10 @@ static OUTPUT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// `println!` raised there had at least ended the process non-zero, and a script testing the exit
 /// code must still learn that its file is incomplete.
 ///
-/// A view that redraws or streams on its own (`sbx net live`, `sbx net pending watch`, `sbx proc
-/// live`, `sbx session logs`, `sbx logs` and the lens views `sbx fs|proc|ssh-agent logs`) writes
-/// its frames itself, and hands the first write that fails here before it ends, so its exit code is
-/// decided on the same terms as a document's.
+/// A view that redraws or streams on its own (`sbx net live`, `sbx net pending watch`, `sbx net
+/// logs --follow`, `sbx proc live`, `sbx session logs`, `sbx logs` and the lens views `sbx
+/// fs|proc|ssh-agent logs`) writes its frames itself, and hands the first write that fails here
+/// before it ends, so its exit code is decided on the same terms as a document's.
 pub(crate) fn note_output_failure(e: &std::io::Error) {
     use std::sync::atomic::Ordering;
     if e.kind() == std::io::ErrorKind::BrokenPipe {
@@ -504,13 +524,19 @@ pub(crate) fn import_args(
     }
 }
 
-/// The name an imported file is filed under: `--as`, else the source file's stem. It keys an
+/// The name an imported file is filed under: `--as`, else the source file's stem, or for the copy a
+/// forced import kept the name it was kept from, so that importing the copy puts it back. It keys an
 /// on-disk file, so a stem that is not usable UTF-8 is refused rather than guessed at.
 pub(crate) fn imported_name(args: &ImportArgs, path: &[&str]) -> Result<String, ExitCode> {
     if let Some(name) = &args.as_name {
         return Ok(name.clone());
     }
-    match args.file.file_stem().and_then(|s| s.to_str()) {
+    let kept_from = args
+        .file
+        .file_name()
+        .and_then(|name| name.to_str()?.strip_suffix(KEPT_SUFFIX))
+        .filter(|name| !name.is_empty());
+    match kept_from.or_else(|| args.file.file_stem().and_then(|s| s.to_str())) {
         Some(s) => Ok(s.to_string()),
         None => {
             diag::error(&format!(
@@ -551,6 +577,18 @@ pub(crate) fn hint_at_as_name(args: &ImportArgs) {
 /// permissions, because `rename` replaces the entry rather than the inode's bits.
 pub(crate) fn keep_replaced_file(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     crate::sandbox::atomicfile::write_atomic_mode(dest, bytes, Some(0o600))
+}
+
+/// What follows the name of an imported config file in the name of the copy that a forced import
+/// keeps of it, beside it. Only a `*.toml` file is read as configuration, so the copy never is.
+const KEPT_SUFFIX: &str = ".toml.replaced";
+
+/// Remove the copy a forced import kept of the file `name` in `dir`, if there is one. Called from
+/// every path that removes such a file: the copy belongs to it, not to the directory, and one left
+/// behind would outlive it and read as one that is still there. Best-effort: a missing copy is the
+/// common case, and a removal that fails must not fail the removal of the file.
+pub(crate) fn drop_replaced_copy(dir: &Path, name: &str) {
+    let _ = std::fs::remove_file(dir.join(format!("{name}{KEPT_SUFFIX}")));
 }
 
 /// One imported config file that a forced import replaced: the bytes that were there, and where
@@ -696,7 +734,7 @@ pub(crate) fn install_named_file(
     }
     let replaced = match std::fs::read(&dest) {
         Ok(previous) if previous != bytes => {
-            let kept = dir.join(format!("{name}.toml.replaced"));
+            let kept = dir.join(format!("{name}{KEPT_SUFFIX}"));
             match keep_replaced_file(&kept, &previous) {
                 Ok(()) => Some(ReplacedFile { previous, kept }),
                 Err(e) => {
@@ -903,9 +941,9 @@ pub(crate) struct MissingRef {
     pub(crate) file: Option<PathBuf>,
 }
 
-/// The entries of `referenced` that `declared` does not carry, each paired with the sibling file
-/// that declares it. Caller order is preserved: a profile's `use` is authored order, and group
-/// references arrive sorted and deduplicated from `config::group_refs`.
+/// The entries of `referenced` that `declared` does not carry, each once and paired with the
+/// sibling file that declares it. Caller order is preserved: a profile's `use` is authored order,
+/// and may name a bundle twice.
 pub(crate) fn missing_refs<D, T>(
     referenced: &[String],
     declared: &std::collections::BTreeMap<String, D>,
@@ -913,9 +951,10 @@ pub(crate) fn missing_refs<D, T>(
     dir: &str,
     read: impl Fn(&std::path::Path) -> Result<std::collections::BTreeMap<String, T>, String>,
 ) -> Vec<MissingRef> {
+    let mut seen = std::collections::BTreeSet::new();
     referenced
         .iter()
-        .filter(|name| !declared.contains_key(*name))
+        .filter(|name| !declared.contains_key(*name) && seen.insert(*name))
         .map(|name| MissingRef {
             name: name.clone(),
             file: fragment_beside(src, dir, name, &read),
@@ -950,7 +989,7 @@ pub(crate) fn import_remedy(verb: &str, missing: &[MissingRef]) -> String {
     missing
         .iter()
         .filter_map(|m| m.file.as_ref())
-        .map(|p| format!("`sbx {verb} {}`", crate::diag::visible_path(p)))
+        .map(|p| format!("`sbx {verb} {}`", crate::config::manage::path_word(p)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -1206,10 +1245,72 @@ fn unknown_command(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        OneName, dedupe_names, keep_replaced_file, one_name, parse_one_name, parse_run_launch,
+        OneName, dedupe_names, draw_frame, keep_replaced_file, one_name, parse_one_name,
+        parse_run_launch,
     };
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    /// The rows a terminal `columns` wide shows once it has read `drawn`: the sequences a frame is
+    /// made of, and nothing else.
+    fn screen(drawn: &str, columns: usize) -> Vec<String> {
+        let mut cells = vec![vec![' '; columns]; 12];
+        let (mut row, mut column) = (0, 0);
+        let mut rest = drawn;
+        while let Some(c) = rest.chars().next() {
+            if let Some(after) = rest
+                .strip_prefix("\x1b[?2026h")
+                .or_else(|| rest.strip_prefix("\x1b[?2026l"))
+            {
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("\x1b[H") {
+                (row, column) = (0, 0);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("\x1b[J") {
+                cells[row][column..].fill(' ');
+                cells[row + 1..].iter_mut().for_each(|r| r.fill(' '));
+                rest = after;
+            } else {
+                assert_ne!(c, '\x1b', "not a sequence of a frame: {rest:?}");
+                rest = &rest[c.len_utf8()..];
+                if c == '\n' || column == columns {
+                    (row, column) = (row + 1, 0);
+                }
+                if c != '\n' {
+                    cells[row][column] = c;
+                    column += 1;
+                }
+            }
+        }
+        cells
+            .iter()
+            .map(|r| r.iter().collect::<String>().trim_end().to_string())
+            .collect()
+    }
+
+    /// A frame shows its own rows and nothing of the one before, whose lines were longer, folded
+    /// over more rows, and more numerous.
+    #[test]
+    fn a_frame_leaves_nothing_of_the_one_it_replaces() {
+        let frame = |body: &str| {
+            let mut out = Vec::new();
+            draw_frame(&mut out, "header", body).expect("a frame drawn in memory");
+            String::from_utf8(out).expect("a frame is text")
+        };
+        let before = frame(&format!(
+            "{}\nGET https://b.test/archive\nmore\n",
+            "o".repeat(50)
+        ));
+        let after = frame(&format!("{}\nGET https://a.test/x\n", "w".repeat(35)));
+        assert_eq!(
+            screen(&format!("{before}{after}"), 30),
+            screen(&after, 30),
+            "the second frame alone is on the screen"
+        );
+        assert_eq!(screen(&after, 30)[3], "GET https://a.test/x");
+        // From the first cell, an erasure is what tmux files the whole screen away for.
+        assert!(!after.contains("\x1b[H\x1b[J"), "{after:?}");
+    }
 
     /// A refused token is named by its debug form on the refusal's line, one that is not UTF-8 and
     /// one holding a line separator included, and the verb's usage line follows.
@@ -1583,6 +1684,11 @@ mod tests {
                 &[missing("a", Some("examples/bundle/a.toml")), b]
             ),
             "`sbx bundle import examples/bundle/a.toml`, `sbx bundle import examples/bundle/b.toml`",
+        );
+        // The path is one word of the shell the command is pasted in.
+        assert_eq!(
+            super::import_remedy("bundle import", &[missing("a", Some("/my files/a.toml"))]),
+            "`sbx bundle import '/my files/a.toml'`",
         );
         // One unresolved name returns the WHOLE clause to the placeholder. Naming the subset would
         // read as the complete remedy and leave the unnamed reference undeclared and unmentioned.

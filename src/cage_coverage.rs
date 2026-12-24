@@ -114,13 +114,37 @@ fn test_paths_named_by_ci() -> Vec<(String, String)> {
             .unwrap_or(&file)
             .to_string_lossy()
             .into_owned();
-        for token in text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')) {
-            if token.contains("::tests::") {
-                found.push((name.clone(), token.to_string()));
-            }
+        for token in test_paths_in(&text) {
+            found.push((name.clone(), token.to_string()));
         }
     }
     found
+}
+
+/// The test paths written in `text`: each path that goes through a test module ([`holds_tests`])
+/// and on to a name.
+fn test_paths_in(text: &str) -> Vec<&str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+        .filter(|token| {
+            let mut segments: Vec<&str> = token.split("::").collect();
+            let leaf = segments.pop();
+            leaf.is_some_and(|leaf| !leaf.is_empty()) && segments.into_iter().any(holds_tests)
+        })
+        .collect()
+}
+
+/// Whether a module of this name holds tests: `tests`, or a name that says which ones, such as
+/// `smoke_tests`.
+fn holds_tests(segment: &str) -> bool {
+    segment == "tests" || segment.ends_with("_tests")
+}
+
+/// A filter names a test through the module that holds it, whichever name that module has.
+#[test]
+fn a_test_path_is_read_through_any_test_module() {
+    let text =
+        "run: cargo test -- --skip a::tests::b\nt=c::smoke_tests::d # not a::b, nor e::tests";
+    assert_eq!(test_paths_in(text), ["a::tests::b", "c::smoke_tests::d"]);
 }
 
 /// A CI filter that names a test which does not exist silences nothing, and says so to no one.
@@ -142,9 +166,10 @@ fn test_paths_named_by_ci() -> Vec<(String, String)> {
 /// the whole of it: a test that keeps its name and moves to another module leaves the filter
 /// excluding nothing, which is the same silence this guard exists for. The module a source file
 /// declares is derived from its path under `src/` — the crate is a binary, so that path *is* the
-/// module path — and a `tests` segment is dropped from both sides before the comparison, from the
-/// filter because a test module's own nesting is not visible from the file tree, and from the
-/// declared path because a module written as `<name>/tests.rs` spells that segment in the tree.
+/// module path — and the segment of a test module ([`holds_tests`]) is dropped from both sides
+/// before the comparison, from the filter because a test module's own nesting is not visible from
+/// the file tree, and from the declared path because a module written as `<name>/tests.rs` spells
+/// that segment in the tree.
 #[test]
 fn every_test_a_ci_file_names_exists() {
     // Every test a source declares, with the module its file spells. `mod.rs` names the directory
@@ -162,17 +187,17 @@ fn every_test_a_ci_file_names_exists() {
     let mut missing = Vec::new();
     for (file, path) in test_paths_named_by_ci() {
         let leaf = path.rsplit("::").next().unwrap_or_default();
-        // The filter's module half: everything before the leaf, with `tests` segments dropped.
+        // The filter's module half: everything before the leaf, without the test modules.
         let named: Vec<&str> = path
             .split("::")
             .take(path.split("::").count().saturating_sub(1))
-            .filter(|seg| *seg != "tests")
+            .filter(|seg| !holds_tests(seg))
             .collect();
         let hit = declared.iter().any(|(module, name)| {
             name == leaf && {
                 let have: Vec<&str> = module
                     .split("::")
-                    .filter(|s| !s.is_empty() && *s != "tests")
+                    .filter(|s| !s.is_empty() && !holds_tests(s))
                     .collect();
                 // The filter may name the module from any depth (`cgroup::tests::x` and
                 // `sandbox::cgroup::tests::x` both reach it), so a suffix match is the question.

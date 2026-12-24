@@ -40,9 +40,11 @@ What bounds a signer is not a new argument, it is an inherited one:
   socket, no network descriptor, no host resource. It speaks to `sbx` alone, over
   stdin and stdout, from a host-side cage with an empty network namespace.
 
-Together those are the ceiling: **a signer plugin can never see or place more than
+Together those are the ceiling: **a signer plugin can never place more than
 the `[[secret]]` naming it already puts on the wire.** It is meant to place it far
-better, bound to one request instead of replayable on any.
+better, bound to one request instead of replayable on any. What it may *see* is bounded by its
+manifest instead: `sees_headers` can name a header the cage set for itself, so read that list
+before installing one.
 
 The rules a signer manifest is held to, each refused at load rather than at launch:
 
@@ -103,7 +105,7 @@ sign = "aws-sigv4"
 ```
 
 The plugin is started once for the launch and asked once per request. It is told the
-destination the config named, the method, the target and the headers it declared in
+destination the config named, the port, the method, the target and the headers it declared in
 `sees_headers`, and it answers with headers. **Any failure refuses the request** with a
 `403` and the reason `signer-refused`: a request that could not be signed is never sent
 unsigned.
@@ -112,6 +114,49 @@ The plugin's own reason travels in that `403`, so the caller learns what to chan
 is **scrubbed of every declared credential on the way**. That body is the one refusal sbx
 writes that repeats a third party's words rather than its own, and it is answered into the
 sandbox, which is the one reader that must never see a key.
+
+## The conversation
+
+`sbx` talks to the plugin in JSON, one object per line: what `sbx` writes arrives on the plugin's
+stdin, and each answer is one line on its stdout. Flush after every line, and write nothing that
+was not asked for: a line too many ends the plugin. A field `sbx` does not know refuses the answer.
+
+The handshake comes once, at launch:
+
+```json
+{"v": 1, "signer": "aws-sigv4", "host": "s3.eu-west-1.amazonaws.com",
+ "sets": ["Authorization", "X-Amz-Date"], "sees": ["Content-Type"],
+ "credential": {"kind": "plaintext", "value": "<the key>"}}
+```
+
+| Field | Meaning |
+|---|---|
+| `v` | the protocol version. A plugin that does not speak it declines |
+| `signer` | the plugin's own name |
+| `host` | the destination the config named |
+| `sets`, `sees` | the manifest's `sets_headers` and `sees_headers` |
+| `credential` | `kind` is `plaintext` where the manifest declares `reads_secret`, and `value` is then the credential. Otherwise `kind` is `marker`, and `value` is the text to write where the credential belongs |
+
+The plugin accepts with `{"ok": true}`, or declines with `{"ok": false, "error": "<why>"}`, which
+fails the launch.
+
+Then `sbx` asks once per request:
+
+```json
+{"seq": 1, "method": "GET", "host": "s3.eu-west-1.amazonaws.com", "port": 443,
+ "target": "/bucket/key", "headers": {"Content-Type": "text/plain"}}
+```
+
+The answer repeats `seq` and gives the headers to set, each one declared in `sets_headers`, spelled
+once, and holding at most 8 KiB with no control character:
+
+```json
+{"seq": 1, "headers": {"Authorization": "<value>", "X-Amz-Date": "20260101T000000Z"},
+ "label": "eu-west-1/s3"}
+```
+
+`label` is optional. A plugin that cannot sign answers `{"seq": 1, "error": "<why>"}` instead, and
+the request is refused.
 
 ## What a signer is told about the body
 
@@ -127,7 +172,7 @@ the result in the question:
 
 ```json
 {"seq": 1, "method": "POST", "host": "dynamodb.eu-west-1.amazonaws.com",
- "target": "/", "headers": {},
+ "port": 443, "target": "/", "headers": {},
  "body": {"held": true, "bytes": 42, "sha256": "9f86d0…"}}
 ```
 
@@ -143,7 +188,7 @@ themselves never leave sbx.
 inferred from a missing field:
 
 ```json
-{"seq": 1, "method": "POST", "host": "…", "target": "/", "headers": {},
+{"seq": 1, "method": "POST", "host": "…", "port": 443, "target": "/", "headers": {},
  "body": {"held": false, "why": "this request's body arrives as HTTP/2 DATA frames, …"}}
 ```
 

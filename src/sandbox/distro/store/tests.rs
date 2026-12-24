@@ -159,7 +159,7 @@ fn a_tree_already_unpacked_is_given_the_mountpoints_it_lacks() {
         &locator,
         &lock,
         "proj0001",
-        None,
+        &|| Ok(None),
         None,
     )
     .expect("the tree is there, and nothing is fetched");
@@ -173,6 +173,48 @@ fn a_tree_already_unpacked_is_given_the_mountpoints_it_lacks() {
         };
         assert!(as_listed, "`{path}` is not the mountpoint it is listed as");
     }
+}
+
+/// The registry's credential is resolved when the registry has to be asked, and at no other launch:
+/// one on an image already unpacked stands without it, and one that has to fetch stops on it rather
+/// than asking as nobody.
+#[test]
+fn the_registry_credential_is_resolved_only_to_ask_the_registry() {
+    let tmp = crate::testutil::TmpDir::new();
+    let layout = layout_under(&tmp.join("data"));
+    let asked = std::cell::Cell::new(0);
+    let unset = || {
+        asked.set(asked.get() + 1);
+        Err(io::Error::other("the variable is not set"))
+    };
+    let launch = |locator: &str, lock: &str| {
+        let lock = tmp.join(lock);
+        provision(
+            &layout,
+            Path::new("bwrap"),
+            locator,
+            &lock,
+            "proj0001",
+            &unset,
+            None,
+        )
+    };
+    let there = format!("sha256:{}", "a".repeat(64));
+    supply_dangling(&image_dir(&layout, &there).join("rootfs"));
+
+    let pinned = format!("oci:registry.example.test/base@{there}");
+    launch(&pinned, "pinned.lock").expect("a digest whose tree is unpacked");
+    let tag = "oci:registry.example.test/base:1";
+    crate::store::write_lock(&tmp.join("tag.lock"), tag, &there).unwrap();
+    launch(tag, "tag.lock").expect("a tag the lock pins, whose tree is unpacked");
+    assert_eq!(asked.get(), 0);
+
+    let absent = format!("oci:registry.example.test/base@sha256:{}", "b".repeat(64));
+    for locator in [tag, &absent] {
+        let e = launch(locator, "none.lock").expect_err("the registry has to be asked");
+        assert_eq!(e.to_string(), "the variable is not set", "{locator}");
+    }
+    assert_eq!(asked.get(), 2);
 }
 
 #[test]
@@ -189,7 +231,15 @@ fn a_provisioned_image_lands_with_its_lock_and_its_mountpoints() {
 
     // Only the network's failures are skipped: a registry that answered, or a step of `provision`
     // that failed here, is what this test exists to catch.
-    let rootfs = match provision(&layout, bwrap, locator, &lock, "proj0001", None, None) {
+    let rootfs = match provision(
+        &layout,
+        bwrap,
+        locator,
+        &lock,
+        "proj0001",
+        &|| Ok(None),
+        None,
+    ) {
         Ok(r) => r,
         Err(e) if super::super::registry::tests::transient(&e) => {
             skip_unreachable!("skipping the provision: no verdict came back: {e}");
@@ -236,8 +286,16 @@ fn a_provisioned_image_lands_with_its_lock_and_its_mountpoints() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
 
     // A second call is a lock read and a `stat`: same tree, and nothing fetched again.
-    let again = provision(&layout, bwrap, locator, &lock, "proj0002", None, None)
-        .expect("the second call reuses the tree");
+    let again = provision(
+        &layout,
+        bwrap,
+        locator,
+        &lock,
+        "proj0002",
+        &|| Ok(None),
+        None,
+    )
+    .expect("the second call reuses the tree");
     assert_eq!(again, rootfs);
 
     // Each launch records its own holder, and a tree already unpacked records it too: the marker is

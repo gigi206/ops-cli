@@ -927,13 +927,17 @@ function drawDiff(lines) {
   const runs = [];
   for (const line of lines) {
     if (line.at) runs.push({ at: line.at, removed: [], added: [] });
-    runs.at(-1)[line.added ? "added" : "removed"].push(line.text);
+    runs.at(-1)[line.added ? "added" : "removed"].push(line);
   }
+  const drawn = (lines, name) => lines.map((line) => [
+    h("div", { class: name }, line.text),
+    line.unended && h("div", { class: "unended" }, line.unended),
+  ]);
   return runs.flatMap(({ at, removed, added }) => [
     h("div", { class: "at" }, `line ${removed.length ? at[0] : at[1]}`),
-    removed.map((text) => h("div", { class: "removed" }, text)),
-    added.map((text) => h("div", { class: "added" }, text)),
-  ]).flat();
+    drawn(removed, "removed"),
+    drawn(added, "added"),
+  ]);
 }
 
 const RISKS = { high: "High", notable: "Notable", info: "Plain" };
@@ -1428,8 +1432,8 @@ function drawSums(view, scope) {
     ["Credentials", "credentials", [all("secrets") && count(all("secrets"), "credential") + " added to requests", view.ssh_agent.length && count(view.ssh_agent.length, "SSH key")].filter(Boolean).join(", ") || "None"],
     ["Packages", "packages", all("packages") ? count(all("packages"), "package") : "None of its own"],
     ["Desktop", "desktop", desktop.length ? desktop.join(", ").replace(/^./, (c) => c.toUpperCase()) : "None"],
-    view.tasks && ["Tasks", "tasks", view.tasks.length ? count(view.tasks.length, "task") : "None"],
-  ].filter(Boolean);
+    ["Tasks", "tasks", all("tasks") ? count(all("tasks"), "task") : "None"],
+  ];
   return h("div", { class: "sums" }, sums.map(([label, section, text]) => h("a", { href: linkTo(scope, section) }, h("b", {}, label), h("span", {}, text))));
 }
 
@@ -1728,7 +1732,7 @@ async function drawTrust() {
     review.files.map((file) => h("div", { class: "end" }, h("h3", { class: "mono" }, file.name),
       file.diff.length
         ? h("pre", { class: "toml diff" }, file.known ? drawDiff(file.diff) : file.text.replace(/\n$/, "").split("\n").map(tomlLine))
-        : h("p", { class: "help" }, "The same as when you approved it."))),
+        : h("p", { class: "help" }, file.same ? "The same as when you approved it." : file.known ? "An empty file you approved, and it is no longer there." : "An empty file."))),
     unsaved && h("p", { class: "hint end" }, "The changes you have not saved are not part of this."),
     h("div", { class: "row end" }, h("button", { class: "button primary", type: "button", onclick: approve }, "Trust these contents")),
   ];
@@ -2914,6 +2918,11 @@ function drawConnections() {
   let told;
   let turn = 0;
 
+  // The project a file counts for is told in the file, so one that cannot be read may be of this one.
+  const missed = () => told.unread.length > 0 && h("div", { class: "notice bad missed" },
+    h("p", {}, "These files could not be read. What they count may be of this project, and is not shown."),
+    h("ul", {}, told.unread.map((file) => h("li", {}, file))));
+
   const line = (name, row, most) => {
     const bar = h("span", { class: "parts", "aria-hidden": "true" }, Object.keys(DECIDED).filter((what) => row[what]).map((what) => h("i", { class: what })));
     bar.style.setProperty("--part", `${(100 * requestsOf(row)) / most}%`);
@@ -2928,6 +2937,7 @@ function drawConnections() {
     say(status, h("p", { class: "hint" }, rows.length === told.hosts.length ? count(told.hosts.length, "address", "addresses") : `${rows.length} of ${count(told.hosts.length, "address", "addresses")}`,
       `, ${count([...told.hosts, told.others].filter(Boolean).reduce((sum, row) => sum + requestsOf(row), 0), "request")} in all.`));
     shown.replaceChildren(...[
+      missed(),
       rows.length + Boolean(others) > 0 && h("table", { class: "counts" },
         h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Address"), h("td", {}), Object.values(DECIDED).map((label) => h("th", { scope: "col" }, label)))),
         h("tbody", {}, rows.map((row) => line(row.host, row, most)), others && line("Other addresses", told.others, most))),
@@ -2957,7 +2967,7 @@ function drawConnections() {
     clear.hidden = none;
     if (!none) return draw();
     status.replaceChildren();
-    shown.replaceChildren(h("div", { class: "notice" },
+    shown.replaceChildren(missed() || "", h("div", { class: "notice" },
       h("p", {}, app ? `Nothing is counted for ${app}.` : "Nothing is counted for this project yet."),
       h("p", { class: "help" }, "A session is counted when rules decide where it connects, unless ", h("a", { href: `${linkTo({ kind: "project" }, "network")}/network.stats` }, "the count is turned off"), ".")));
   };
@@ -2966,8 +2976,9 @@ function drawConnections() {
       ["The counts of the sessions that ended go for good. A session that runs keeps its own, and they show here again at its next request."], "Clear them");
     if (!sure) return;
     try {
-      const { done } = await call("clear", { project, app: app || undefined });
+      const { done, kept } = await call("clear", { project, app: app || undefined });
       await read();
+      if (kept.length) return inform("These files could not be cleared", kept);
       toast(done ? "The counters are cleared" : "They are being written by a launch, and are cleared once it is done", !done);
     } catch (error) {
       inform("The counters were not cleared", [error.message]);

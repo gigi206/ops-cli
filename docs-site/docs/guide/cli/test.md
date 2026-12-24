@@ -13,6 +13,9 @@ sbx test proc [--app <name>] [--caller <path>]... <program>
 A diagnostic surface that reports whether an access would be allowed, and why. No
 launch, no nix, no network: it reports a verdict against the resolved policy.
 
+The verdict is in the output, never in the exit code: a DENIED exits 0 like an ALLOWED, for all
+three kinds. A non-zero code means that no verdict was given.
+
 Each kind answers by calling the **same** decision the enforcing path calls, rather than
 re-deriving a verdict of its own. A tester carrying its own copy of the rule would eventually
 disagree with what the cage does, and it would disagree silently.
@@ -170,8 +173,10 @@ DENIED   https://api.example.com/admin//../users
 A permitted request meets one more check on the wire: the proxy resolves the host and
 runs its [SSRF guard](../networking/architecture#the-ssrf-guard) on the address, which
 admits a private or loopback one only when the deciding rule names **that exact host**.
-`sbx test net` replays that guard, so a target it reports as allowed is one the proxy
-would really connect to:
+`sbx test net` replays that guard, so a target it reports as allowed is not stopped there. It answers
+for the destination and not for the program: [what can still decide
+otherwise](../networking/observability#sbx-test-net) is listed with
+the verdicts.
 
 ```
 $ sbx test net https://127.0.0.1/
@@ -180,8 +185,10 @@ DENIED   https://127.0.0.1/
   the policy allows it (allow rule: re:.*), but the proxy refuses the address at connect time: an address that is not the public Internet's (loopback, private, or a range IANA set aside) is reachable only when the deciding rule names that exact host and the operator wrote it: a built-in rule never opens one
 ```
 
-Naming the host exactly (`allow = ["192.168.1.10"]`, `allow = ["db.internal"]`) is the
-deliberate act the guard admits, and the verdict is then a plain ALLOWED.
+Naming the host exactly (`allow = ["db.internal"]`) is the deliberate act the guard admits, and
+the verdict is then a plain ALLOWED. A bare address other than the loopback is different over
+`https://`: the proxy refuses its `CONNECT` with `ip-literal` before any rule is read, so the
+verdict is DENIED whatever `allow` says. Reach it with `tcp://192.168.1.10:<port>`.
 
 The guard needs an address, and this command resolves nothing (no network). So on an
 **IP literal** the verdict is exact, while on a **name** under a rule that does not

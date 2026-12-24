@@ -133,10 +133,12 @@ an empty extension string with no error at all.
 
 ### Vulkan
 
-`gpu = true` gives a cage a working Vulkan loader with mesa's drivers behind it and, where the
-host has an NVIDIA driver, that driver's ICD beside them. Both halves are needed for a cage to
-see any device at all: the loader searches host directories a hermetic cage does not have, so
-without `VK_DRIVER_FILES` it enumerates nothing, not even a software device.
+`gpu = true` gives the Vulkan loader an app carries something to load: mesa's drivers and, where the
+host has an NVIDIA driver, that driver's ICD beside them. It does not provide the loader itself: a
+program that opens `libvulkan.so.1` without shipping it finds none. For a prebuilt package, name
+`vulkan-loader` in its [`libs`](packages). The drivers have to be named for a cage to see any device
+at all: the loader searches host directories a hermetic cage does not have, so without
+`VK_DRIVER_FILES` it enumerates nothing, not even a software device.
 
 The NVIDIA half carries one more piece, and it is the reason a bare cage could not use it:
 NVIDIA's vendor library links **GLVND's** `libEGL.so.1`, which it resolves through the ordinary

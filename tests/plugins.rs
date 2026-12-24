@@ -996,7 +996,7 @@ fn a_verb_given_without_its_argument_prints_usage_instead_of_crashing() {
     // installed, that is a clean success, not a usage error.
     let (code, out, err) = run_both(&["plugins", "verify"], home.path());
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("no installed resolver plugins"), "{out}");
+    assert!(out.contains("no installed plugins"), "{out}");
 }
 
 #[test]
@@ -1635,9 +1635,9 @@ fn a_plugin_edited_after_install_is_reported_by_every_inspection_path() {
     assert!(err.contains("no installed plugin named"), "{err}");
 }
 
-/// A plugins directory `verify` cannot read is said, rather than answered as nothing installed:
-/// the index every plugin verb builds on left an unreadable directory out without a word, and the
-/// report then covered nothing while reading as complete.
+/// A plugins directory that cannot be read is said, and fails `verify` and `upgrade`, named plugin
+/// or not: an answer that nothing is installed, or that nothing changed, would be about plugins
+/// nobody read.
 #[test]
 fn verify_says_when_the_plugins_directory_cannot_be_read() {
     use std::os::unix::fs::PermissionsExt;
@@ -1652,12 +1652,23 @@ fn verify_says_when_the_plugins_directory_cannot_be_read() {
         skip_incapable!("skipping: this process reads a directory without a read bit");
         return;
     }
-    let (_code, out, err) = run_both(&["plugins", "verify"], home.path());
+    let mut wrong = Vec::new();
+    for args in [
+        &["plugins", "verify"][..],
+        &["plugins", "verify", "handmade"],
+        &["plugins", "upgrade"],
+        &["plugins", "upgrade", "handmade"],
+    ] {
+        let (code, out, err) = run_both(args, home.path());
+        if code != 1
+            || !err.contains("what is installed cannot be told")
+            || format!("{out}{err}").contains("no installed")
+        {
+            wrong.push(format!("{args:?}: {code}\nstdout:\n{out}stderr:\n{err}"));
+        }
+    }
     std::fs::set_permissions(&plugins, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(
-        err.contains("cannot read") && err.contains("what is installed cannot be told"),
-        "the unreadable directory is said:\nstdout:\n{out}stderr:\n{err}"
-    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A plugin is managed by its directory name, so a tree whose name is not UTF-8 is neither loaded
@@ -1683,9 +1694,9 @@ fn a_plugin_directory_whose_name_is_not_utf8_is_said_and_not_loaded() {
         !out.contains("hm://") && err.contains(r#""latin\xE9""#) && err.contains("not UTF-8"),
         "the plugin is named and not loaded:\nstdout:\n{out}stderr:\n{err}"
     );
-    let (_code, out, err) = run_both(&["plugins", "verify"], home.path());
+    let (code, out, err) = run_both(&["plugins", "verify"], home.path());
     assert!(
-        err.contains(r#""latin\xE9""#) && err.contains("is left out"),
+        code == 1 && err.contains(r#""latin\xE9""#) && err.contains("is left out"),
         "verify says what it left out:\nstdout:\n{out}stderr:\n{err}"
     );
     assert!(
@@ -1766,6 +1777,48 @@ fn an_unreadable_current_directory_is_said_rather_than_read_as_no_config() {
         !out.contains("no `[broker.agent]` binds it") && out.contains("cannot be told"),
         "the page does not answer for a config it did not read:\n{out}"
     );
+}
+
+/// `plugins info` answers "why is my setting not applying" for the whole `[plugin.<name>]` table:
+/// the path a configured variable names, which a launch takes over the environment's, and a
+/// `programs` entry a launch ignores, with its reason.
+#[test]
+fn the_page_of_a_plugin_shows_the_host_config_as_a_launch_takes_it() {
+    let home = TmpDir::new("plugins");
+    let src = TmpDir::new("plugins");
+    let grant = "[sandbox]\nprograms=[\"sh\"]\nallow_env_paths=[\"DEMO_STORE\", \"DEMO_HOME\"]\n";
+    install(
+        &local_signer(src.path(), "demo-signer", "Authorization", grant),
+        home.path(),
+    );
+    let store = src.path().display();
+    std::fs::write(
+        home.path().join("sbx/sbx.toml"),
+        format!(
+            "[plugin.demo-signer]\nenv = {{ DEMO_STORE = \"{store}\" }}\n\
+             programs = {{ sh = \"mise:bash\", other = \"nix:other\" }}\n"
+        ),
+    )
+    .unwrap();
+    let mut cmd = sbx(&["plugins", "info", "demo-signer"], home.path());
+    cmd.env("DEMO_STORE", "/ambient/store")
+        .env("DEMO_HOME", "/ambient/home");
+    let (code, out, err) = both(&mut cmd);
+    assert_eq!(code, 0, "{err}");
+    for line in [
+        format!(
+            "    allow_env_paths: DEMO_STORE -> {store} (from `[plugin.demo-signer]`), \
+             DEMO_HOME -> /ambient/home (nothing is there)\n"
+        ),
+        "    programs.sh=mise:bash  [ignored: only a `nix:<attribute>` value can be provisioned \
+         for a plugin]\n"
+            .to_string(),
+        "    programs.other=nix:other  [ignored: the plugin's manifest does not run it (it \
+         declares: sh)]\n"
+            .to_string(),
+    ] {
+        assert!(out.contains(&line), "{line:?} in:\n{out}");
+    }
 }
 
 /// What `plugins list` and `plugins info` print from a source they do not vouch for is written as
@@ -2805,6 +2858,41 @@ fn info_answers_a_document_for_every_kind_of_plugin() {
         builtin,
         serde_json::json!({ "name": "env", "kind": "built-in", "scheme": "env" })
     );
+
+    // A scheme or a name two plugins placed by hand claim: a document too, and the exit of a key
+    // that reaches nothing.
+    let placed = home.path().join("sbx/plugins");
+    for (dir, manifest) in [
+        (
+            "one",
+            "name=\"one\"\ntype=\"resolver\"\nscheme=\"twice\"\nexec=\"resolve\"\n",
+        ),
+        (
+            "two",
+            "name=\"two\"\ntype=\"resolver\"\nscheme=\"twice\"\nexec=\"resolve\"\n",
+        ),
+    ] {
+        local_plugin(&placed, dir, dir);
+        std::fs::write(placed.join(dir).join("plugin.toml"), manifest).unwrap();
+    }
+    std::fs::rename(local_broker(&placed, "same", ""), placed.join("three")).unwrap();
+    local_broker(&placed, "same", "");
+    for (key, claimed, plugins) in [
+        ("twice", "scheme", ["one", "two"]),
+        ("same", "name", ["same", "three"]),
+    ] {
+        let (code, out, err) = run_both(&["plugins", "info", key, "--json"], home.path());
+        let told: serde_json::Value = serde_json::from_str(&out)
+            .unwrap_or_else(|e| panic!("no document for `{key}` ({e}):\n{out}{err}"));
+        assert_eq!(
+            (code, told),
+            (
+                1,
+                serde_json::json!({ "kind": "conflict", claimed: key, "plugins": plugins })
+            ),
+            "{err}"
+        );
+    }
 }
 
 /// What opens the repository of a store stands in its address, and no listing hands it on.
@@ -2968,4 +3056,36 @@ fn the_json_listings_say_what_the_human_ones_mark() {
     std::fs::write(&torn, manifest.replace("\"torn-b\"", "\"rent\"")).unwrap();
     let list = document(&["plugins", "list", "--json"], home.path());
     assert_eq!(list["conflicts"][0]["plugins"][1], "torn-b", "{list:#}");
+
+    // A plugins directory that cannot be read: `--installed` has no answer, and an entry nothing
+    // known stands in the way of is not said to be free.
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&placed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&placed).is_ok() {
+        std::fs::set_permissions(&placed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        skip_incapable!("skipping: this process reads a directory without a read bit");
+        return;
+    }
+    let installed = run_both(&["plugins", "store", "list", "--installed"], home.path());
+    let as_json = run_both(
+        &["plugins", "store", "list", "--installed", "--json"],
+        home.path(),
+    );
+    let offered = run_both(&["plugins", "store", "list", "--json"], home.path());
+    std::fs::set_permissions(&placed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        installed.0 == 1 && !installed.1.contains("nothing from this store is installed"),
+        "{installed:?}"
+    );
+    assert_eq!(as_json.0, 1, "{as_json:?}");
+    let offered_doc: serde_json::Value = serde_json::from_str(&offered.1).expect("a document");
+    assert_eq!(offered.0, 0, "{offered:?}");
+    assert!(
+        offered_doc["stores"][0]["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["state"].is_null()),
+        "{offered_doc:#}"
+    );
 }

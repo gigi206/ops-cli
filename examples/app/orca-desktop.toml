@@ -67,7 +67,9 @@
 # `xdg-desktop-portal` with the reference GTK backend, all in-cage), so the app's FILE CHOOSER
 # opens IN-CAGE and lists the cage filesystem (the project bind + the app's isolated home). It
 # also relays desktop notifications and host light/dark theme. Requires `gui = "wayland"`. The
-# login keyring is never exposed.
+# login keyring is never exposed: `--password-store=gnome-libsecret` names the in-cage keyring a
+# `dbus = true` portal starts (Chromium picks its backend from `XDG_CURRENT_DESKTOP`, which a cage
+# does not set).
 #
 # SIGN-IN. Where the tool's sign-in opens an external browser, the profile wires an in-cage
 # Chromium as the handler for web links so the whole login closes inside the cage (see the `[open]`
@@ -95,6 +97,7 @@ cmd = [
     "--ozone-platform=wayland",
     "--disable-dev-shm-usage",
     "--use-system-ca",
+    "--password-store=gnome-libsecret",
 ]
 
 gui = "wayland"

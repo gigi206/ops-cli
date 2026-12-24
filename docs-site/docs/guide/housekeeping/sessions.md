@@ -35,12 +35,13 @@ derives its runtime id from: so the registry and the runtime never disagree.
 |---|---|
 | [`sbx run --detach`](../cli/run) | a background session |
 | [`sbx app run --detach`](../cli/app) | a background agent session |
-| [`sbx run`](../cli/run) | while the shell runs (unlinked on exit) |
-| interactive [`sbx app`](../cli/app) | while the app runs |
+| [`sbx run`](../cli/run) or [`sbx app run`](../cli/app) on a terminal | while the shell or the app runs (unlinked on exit) |
+| the same with no terminal on stdin (a script, CI, a pipe) | while the command runs; the next `sbx session ls`, `sbx session stop` or `sbx gc` prunes its record |
 
 A launch whose record cannot be written still runs, and says so on its terminal: sbx then takes
 the session for one that is not running. `sbx session` does not list, attach to or stop it, and a
-detached one's log is still read by id with `sbx session logs <id>`, but not followed. The verbs
+detached one's log is still read by id with `sbx session logs <id>`, but not followed, and a later
+detached launch may delete it once a hundred newer ones exist. The verbs
 that refuse to act under a running sandbox do not refuse for it: [`sbx gc`](../cli/gc),
 [`sbx projects rm`](../cli/projects), [`sbx app rm --purge` and `sbx app prune`](../cli/app),
 [`sbx storage use` and `sbx storage migrate`](../cli/storage). A detached launch's announcement then
@@ -56,9 +57,11 @@ sbx session stop --all  # every session
 ```
 
 - [`sbx session attach <id>`](../cli/session#attach) joins the running cage and opens a shell **inside**
-  it (the agent's live processes, its real `/tmp`, its network): a host-side join of the cage's namespaces,
-  and the shell re-applies the cage's confinement (seccomp denylist, `no_new_privs`, dropped
-  capabilities), so it is never a wider hole than the agent.
+  it (the agent's live processes, its real `/tmp`, its network): a host-side join of the cage's
+  namespaces, and the shell re-applies the cage's syscall and privilege confinement (seccomp
+  denylist, `no_new_privs`, dropped capabilities). The session's [`[proc]`](../configuration/proc)
+  and [`[fs] scan`](../configuration/fs#scan-closing-a-file-by-what-it-holds) rules and its resource
+  limits do **not** cover it: `attach` warns when the session has such rules.
 - [`sbx session stop`](../cli/session#stop) tears down the whole cage subtree (SIGTERM → SIGKILL after
   `--delay`, default 10s).
 
@@ -88,7 +91,7 @@ running:
 
 | View | Reads | Lives in | After the session exits |
 |---|---|---|---|
-| [`sbx session logs`](../cli/session#logs) | what the agent **printed** | on disk, under the session's runtime tree | still there, for a detached session |
+| [`sbx session logs`](../cli/session#logs) | what the agent **printed** | on disk, in `<data>/logs/<pid>.log` | still there, for a detached session |
 | [`sbx proc logs`](../cli/proc) | what it **executed** | the supervisor's memory (needs `--observe`, or a [`[proc]`](../configuration/proc) mode of `observe`, `enforce` or `ask`) | gone, unless [`[observe] record`](../configuration/observe) kept it |
 | [`sbx fs logs`](../cli/fs) | what it **wrote** | the supervisor's memory (needs `--observe`) | gone, unless `[observe] record` kept it |
 | [`sbx net logs`](../cli/net) | where it **went** | the supervisor's memory | gone from this view; what `[observe] record` kept is read with [`sbx logs <id>`](../cli/logs) |
@@ -100,8 +103,9 @@ a `--json` feed piped to a file while it runs. What persists on its own is the p
 plus the aggregate egress counters [`sbx net stats`](../cli/net) keeps per host.
 
 Observation is the other thing that cannot be added later: `--observe` puts the launch on
-a supervised path, so the two lenses are switched on when the cage starts, cost nothing
-while nobody reads them, and are simply absent from a session that started without them.
+a supervised path, so the two lenses are switched on when the cage starts, cost little (a `/proc`
+poll, and one inotify watch per project directory) whether or not anybody reads them, and are
+simply absent from a session that started without them.
 The exec lens has a second door, a [`[proc]`](../configuration/proc) mode, which is also
 read at launch. See [Observability](../concepts/observability).
 

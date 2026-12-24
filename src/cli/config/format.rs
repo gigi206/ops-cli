@@ -209,15 +209,18 @@ fn write_net_transport(o: &mut String, t: &NetTransport, details: bool, pal: &st
 /// `pad` is the caller's spacing after the label and `tag` its rendered provenance, because the two
 /// views align their columns differently and tag them from different vocabularies
 /// ([`provenance_tag`] vs [`app_provenance_tag`]).
+///
+/// `head` is what the line opens with, its indent and its label; `indent` is that of the events
+/// under it.
 pub(super) fn write_notify(
     o: &mut String,
     n: &config::view::NotifyView,
-    pad: &str,
+    (head, indent): (&str, &str),
     tag: &str,
     pal: &style::Palette,
 ) {
     use std::fmt::Write as _;
-    let (h, dim, r) = (pal.head, pal.dim, pal.reset);
+    let (dim, r) = (pal.dim, pal.reset);
     let uniform = n
         .events
         .first()
@@ -230,15 +233,54 @@ pub(super) fn write_notify(
     };
     match uniform {
         Some(mode) => {
-            let _ = writeln!(o, "  {h}notify:{r}{pad}{mode}{every}{tag}");
+            let _ = writeln!(o, "{head}{mode}{every}{tag}");
         }
         None => {
-            let _ = writeln!(o, "  {h}notify:{r}{pad}{dim}per event{r}{every}{tag}");
+            let _ = writeln!(o, "{head}{dim}per event{r}{every}{tag}");
             for (event, mode) in &n.events {
-                let _ = writeln!(o, "      {dim}{event}{r} {mode}");
+                let _ = writeln!(o, "{indent}{dim}{event}{r} {mode}");
             }
         }
     }
+}
+
+/// Declared operations, a line each: the name, what it says it does, and which layer declared it.
+/// Not the command, which is the whole contract `sbx task show` prints. Shared by the baseline
+/// section and both views of an app, so an operation reads the same wherever it is declared.
+pub(super) fn write_tasks(
+    o: &mut String,
+    tasks: &[config::view::TaskView],
+    indent: &str,
+    pal: &style::Palette,
+) {
+    use std::fmt::Write as _;
+    let (n, dim, r) = (pal.name, pal.dim, pal.reset);
+    let width = tasks.iter().map(|t| t.name.len()).max().unwrap_or(0);
+    for t in tasks {
+        let described = match &t.description {
+            Some(d) => format!("  {d}"),
+            None => String::new(),
+        };
+        let _ = writeln!(
+            o,
+            "{indent}{n}{:<width$}{r}{described}  {dim}({}){r}",
+            t.name,
+            t.origin,
+            width = width
+        );
+    }
+}
+
+/// The line naming the packages whose new releases are installed with no cooling-off period, or
+/// `None` when every package waits for it.
+pub(super) fn fresh_releases_line(names: &[String], pal: &style::Palette) -> Option<String> {
+    let (dim, r) = (pal.dim, pal.reset);
+    (!names.is_empty()).then(|| {
+        format!(
+            "{} {dim}(a new release is installed with no cooling-off period){r}",
+            names.join(", ")
+        )
+    })
 }
 
 /// The line naming a traffic capture, or `None` when the posture captures nothing. A capture
@@ -443,18 +485,17 @@ pub(super) fn channel_text(c: &config::view::ChannelView, pal: &style::Palette) 
     }
 }
 
-/// A comma-joined list whose entries pass through [`crate::sandbox::sanitize`], for a field a
-/// project supplies without a trust gate.
+/// A comma-joined list whose entries are written as [`crate::diag::visible`] writes them, for a field
+/// a project supplies without a trust gate.
 ///
 /// `[fs]` is honored from any source, so its lists reach this document from a repository nobody
 /// approved. Each entry is screened where it is read — a control character is refused at load —
-/// and this is the second wall on the surface itself: filtering per entry rather than over the
-/// joined line keeps [`crate::sandbox::sanitize`]'s length ceiling from truncating a long but
-/// well-formed list.
-pub(super) fn sanitized_list(entries: &[String]) -> String {
+/// and this is the second wall on the surface itself. Nothing is cut: a path shown short would read
+/// as another path.
+pub(super) fn visible_list(entries: &[String]) -> String {
     entries
         .iter()
-        .map(|e| crate::sandbox::sanitize(e))
+        .map(|e| crate::diag::visible(e))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -470,6 +511,7 @@ fn channel_origin_kind(label: &str) -> config::view::ProvenanceView {
     match label {
         "global" => ProvenanceView::Global,
         "project pin" => ProvenanceView::Project,
+        "override" => ProvenanceView::Override,
         _ => ProvenanceView::Default,
     }
 }
@@ -528,6 +570,10 @@ mod tests {
         assert_eq!(
             channel_origin_kind(store::Origin::ProjectPin.label()),
             ProvenanceView::Project
+        );
+        assert_eq!(
+            channel_origin_kind(store::Origin::Override.label()),
+            ProvenanceView::Override
         );
     }
 }

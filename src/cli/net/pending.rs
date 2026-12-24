@@ -237,7 +237,6 @@ fn parse_watch_args(args: &[OsString]) -> Result<WatchArgs, String> {
 /// open between ticks. Requires a terminal (the frame is redrawn in place); the one-shot listing
 /// (optionally `--json`) is the path for a pipe or a script.
 pub(super) fn net_pending_watch(args: &[OsString]) -> ExitCode {
-    use std::io::Write as _;
     let parsed = match parse_watch_args(args) {
         Ok(p) => p,
         Err(e) => {
@@ -275,16 +274,10 @@ pub(super) fn net_pending_watch(args: &[OsString]) -> ExitCode {
             parsed.app.as_deref(),
             &pal,
         );
-        // `top`-style in-place redraw: home the cursor, paint the frame, then clear from the cursor to
-        // the end of the screen. This keeps the terminal scrollback intact (unlike `\x1b[3J`) and
-        // erases any trailing lines a shorter frame leaves behind, with no full-screen blank flicker.
         // Interrupting mid-watch just leaves the last frame on screen — no cleanup is owed.
+        let header = format!("{dim}watching · refresh {secs}s · Ctrl-C to quit{r}");
         let mut out = std::io::stdout().lock();
-        let wrote = write!(
-            out,
-            "\x1b[H{dim}watching · refresh {secs}s · Ctrl-C to quit{r}\n{body}\x1b[J"
-        )
-        .and_then(|()| out.flush());
+        let wrote = crate::cli::draw_frame(&mut out, &header, &body);
         drop(out);
         // A frame that cannot be written ends the watch. A terminal that closes hangs up the
         // processes it controls, but a watch the hangup does not reach, or that ignores it, learns
@@ -680,13 +673,18 @@ pub(super) fn net_pending_answer(
         ));
         return ExitCode::from(2);
     };
-    // A *config* scope (--global) without `--save` is meaningless — there is no rule to write, so
-    // flag it rather than silently ignore it. `--local` is the `split_scope` default, so a bare oneshot
-    // does not trip it. `--app` is deliberately *not* here: it doubles as a session scope, so it is
-    // honored without `--save` too (a natural carry-over from `sbx net pending -a <app>`) and validated
-    // against the id below.
-    if !save && !matches!(parsed.scope, config::manage::Scope::Local) {
-        diag::error("sbx: --global only applies with --save (it names where to persist the rule)");
+    // A *config* scope typed without `--save` is meaningless — there is no rule to write, so flag it
+    // rather than answer the request and leave the reader to believe a rule was saved. `--app` is
+    // deliberately *not* here: it doubles as a session scope, so it is honored without `--save` too
+    // (a natural carry-over from `sbx net pending -a <app>`) and validated against the id below.
+    if !save && parsed.scope_explicit {
+        let scope = match parsed.scope {
+            config::manage::Scope::Local => "--local",
+            _ => "--global",
+        };
+        diag::error(&format!(
+            "sbx: {scope} only applies with --save (it names where to persist the rule)"
+        ));
         return ExitCode::from(2);
     }
 

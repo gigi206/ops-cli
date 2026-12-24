@@ -345,6 +345,44 @@ fn every_shipped_shell_profile_forwards_its_trailing_arguments() {
     );
 }
 
+/// Every shipped Electron profile that gives its cage a bus names the keyring the bus carries.
+///
+/// Chromium picks its credential store from `XDG_CURRENT_DESKTOP`, which a cage does not set, so a
+/// command that names none leaves the app on the plaintext store, with no word of it. Without a bus
+/// there is no keyring to name, and naming it leaves the app with no store at all.
+///
+/// An Electron profile is told by the Wayland flag its command passes, which no other one takes.
+#[test]
+fn every_shipped_electron_profile_names_the_keyring_of_its_bus_and_no_other_one_does() {
+    const KEYRING: &str = "--password-store=gnome-libsecret";
+    let mut electron = 0;
+    let mut wrong = Vec::new();
+    for path in shipped_files("examples/app") {
+        let name = path.file_stem().unwrap().to_str().unwrap().to_string();
+        let raw = schema::parse_app(&std::fs::read(&path).expect("read the profile")).unwrap();
+        let Some(cmd) = raw.cmd else { continue };
+        let script = cmd.into_argv().join("\n");
+        let passes = |flag: &str| code_lines(&script).any(|line| line.contains(flag));
+        if !passes("--ozone-platform=") {
+            continue;
+        }
+        electron += 1;
+        let bus = raw.dbus == Some(true);
+        if passes(KEYRING) != bus {
+            wrong.push(format!("examples/app/{name}.toml: dbus = {bus}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a command names `{KEYRING}` exactly where its profile sets `dbus = true`: {wrong:#?}"
+    );
+    // A catalogue whose commands no longer passed the flag would pass over every profile.
+    assert!(
+        electron >= 10,
+        "only {electron} Electron profiles were read"
+    );
+}
+
 #[test]
 fn a_runtime_staged_out_of_the_store_is_restaged_once_it_stops_running() {
     // `aionui` is the one shipped profile whose wrapper copies a tree OUT of the nix store into the

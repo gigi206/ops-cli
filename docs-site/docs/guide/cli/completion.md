@@ -83,8 +83,8 @@ Where the help table says a word is a **value** rather than a command, the oracl
 the value. Two kinds:
 
 - **Read from this machine**, fresh on every request: the live sessions' ids, the configured
-  stores and their catalogue plugins, the installed plugins, the app profiles, the
-  per-project trees, the `[task.<name>]` sections of the config files in front of you, and the
+  stores and their catalogue plugins, the installed plugins, the app profiles and the apps the
+  project's own config declares, the per-project trees, the `[task.<name>]` sections of the config files in front of you, and the
   keys of a config file (see below). An installed plugin is offered by the word its page takes: `sbx plugins info`
   a resolver's scheme or a broker's or a signer's name, and `sbx plugins rm|upgrade|verify`
   the name of the directory it is installed in. A parked request's id is offered on the page
@@ -99,12 +99,15 @@ completes like the first, while nothing is offered once a verb has all it takes:
 `sbx projects list` takes no operand, and `sbx proc pending allow` takes a single id.
 
 A **removal verb completes what it can remove**. `sbx net unallow <TAB>` offers the allow
-rules already written, `undeny` the deny rules, `unmute` the mute rules, and
-`sbx proc unallow`/`undeny` their `[proc]` twins. `--app <name>` moves the offer to that
+rules already written, `undeny` the deny rules, `unmute` the mute rules,
+`sbx proc unallow`/`undeny` their `[proc]` twins, and `sbx fs undeny`/`unreadonly` the path masks
+of `[fs]`. `--app <name>` moves the offer to that
 app's own profile, the file the removal would edit. The add verbs deliberately offer none
 of them: `sbx net allow` takes precisely a rule that is *not* in the list yet. A rule is
 inserted quoted, so `*.example.com` and `{GET,HEAD}api.test` reach the command as the rules
-they are, not as the files a glob matches or as two words.
+they are, not as the files a glob matches or as two words. A rule that holds a space, such as
+`{GET} https://example.com`, or a character a shell acts on, as a `re:` pattern often does, is not
+offered: type it in full, in quotes.
 
 A **`config` verb completes the keys it takes**, each written in full as a dotted key.
 `sbx config get <TAB>` offers the single values the file holds, `set` those and the lists,
@@ -123,7 +126,12 @@ only the words before the cursor.
 Only a value sbx cannot enumerate is left to the shell: a filesystem path, and the line a
 launched program receives past a `--`. There the oracle answers with a reserved marker
 instead of a candidate, and the script turns it into the shell's own file completion, so a
-name holding a space stays one candidate.
+name holding a space stays one candidate. A value that may be written out or read from a file,
+the `<toml|@file>` of `--config`, completes to `@` first, then to the files behind it.
+
+A flag may be written with its value in one word where its verb reads that form, as a launch does:
+`--net=<TAB>` and `--config=@<TAB>` complete as `--net <TAB>` and `--config @<TAB>` do. Where the
+verb does not read it, nothing is offered.
 
 A few positions complete nothing on purpose, because the set they name is not one this
 machine holds: a number, free text being composed, a URL or flake ref, an HTTP method, a

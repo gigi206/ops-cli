@@ -354,6 +354,33 @@ fn a_credential_spelled_into_an_exec_path_comes_back_substituted() {
     assert_eq!(out[1].target, "/nix/store/demo/bin/curl");
 }
 
+/// The paths of a refusal are read off the supervisor's feed, which makes the caller one token of a
+/// line: a credential it respelled is still substituted. The beginning of one, left before the cut
+/// of a long target, is not named. A refusal is read inside a cage, and `${NAME}` in place of a
+/// guess at the end of a path that long would say the guess is right.
+#[test]
+fn a_credential_the_feed_respelled_is_substituted_out_of_a_refusal_and_a_guess_is_not_confirmed() {
+    use crate::sandbox::lens::head_field;
+    let needles = vec![SecretNeedle::named(
+        "DEMO_API_KEY",
+        b"s3cr3t value==".to_vec(),
+    )];
+    let long = format!(
+        "/{}s3cr3t value==",
+        "x".repeat(crate::sandbox::SANITIZED_CHARS - 8)
+    );
+    let out = TaskEngine::substituted_refusals(
+        vec![crate::sandbox::proc_enforce::Refusal {
+            caller: head_field("/tmp/s3cr3t value=="),
+            target: crate::sandbox::sanitize(&long),
+        }],
+        &needles,
+        &Placeholder::Plain,
+    );
+    assert_eq!(out[0].caller, "/tmp/${DEMO_API_KEY}");
+    assert!(out[0].target.ends_with("xs3cr3t…"), "{:?}", out[0].target);
+}
+
 // An empty caller is the policy deciding by target alone; scanning must not invent a value for
 // it, because the wire writes `-` for empty and a fabricated one would change the field count.
 #[test]
@@ -875,6 +902,8 @@ fn a_networked_task_carries_the_egress_forwarder_and_a_local_one_does_not() {
 fn engine_with_pool(pool: &Path, tasks: Vec<TaskSpec>) -> TaskEngine {
     TaskEngine {
         fs_masks: None,
+        fs_scan: None,
+        control_plane_pins: Vec::new(),
         notify: None,
         brokers: Vec::new(),
         egress_log: None,
@@ -1652,6 +1681,120 @@ fn a_task_declaring_output_gets_one_writable_directory() {
         "the output directory must be the only writable bind: {:?}",
         spec.mounts()
     );
+}
+
+/// The directories of sbx that the project contains are closed in a task's cage, over the project
+/// and whatever the masks say of them: a mask the task keeps closes a root beneath it by itself,
+/// and one its `unmask` lifts leaves the root closed.
+#[test]
+fn a_task_cage_closes_the_control_plane_the_project_contains() {
+    let root = crate::testutil::TmpDir::new();
+    let engine = engine_with_project(root.path(), vec![task()]);
+    let project = engine.project.clone();
+    let state = project.join(".local/state");
+    std::fs::create_dir_all(&state).expect("a directory to mask");
+    let decoys = crate::sandbox::fsmask::stage_decoys(&root.path().join("mask")).unwrap();
+    let pin = |dest: PathBuf| super::super::binds::ExtraBind {
+        src: decoys.dir.clone(),
+        dest,
+        writable: false,
+    };
+    let (config, trusted) = (project.join(".config/sbx"), state.join("sbx/trusted"));
+    let engine = engine.with_control_plane_pins(vec![pin(config.clone()), pin(trusted.clone())]);
+    let expanded = crate::sandbox::fsmask::Expanded {
+        denied: vec![crate::sandbox::fsmask::Masked {
+            path: state.clone(),
+            is_dir: true,
+            pattern: String::from(".local/state/"),
+            builtin: false,
+        }],
+        ..Default::default()
+    };
+    let masked = engine.clone().with_fs_masks(expanded, decoys.clone());
+
+    // What a cage closes of the project, and that the project is mounted before any of it.
+    let closed = |engine: &TaskEngine, unmask: &[&str]| -> Result<Vec<PathBuf>, String> {
+        let mut task = task();
+        task.unmask = unmask.iter().map(|entry| entry.to_string()).collect();
+        let nothing = Invocation {
+            number: 1,
+            proxy_binds: &[],
+            tcp: &Default::default(),
+            output: None,
+        };
+        let spec = engine.build_spec(vec![OsString::from("cat")], &[], &task, &nothing)?;
+        let at = spec.mounts().iter().position(|m| m.dest() == project);
+        let mut closed = Vec::new();
+        for (i, m) in spec.mounts().iter().enumerate() {
+            if let Mount::RoBind { src, dest } = m
+                && *src == decoys.dir
+            {
+                assert!(at.is_some_and(|at| at < i), "{:?}", spec.mounts());
+                closed.push(dest.clone());
+            }
+        }
+        closed.sort();
+        Ok(closed)
+    };
+    assert_eq!(
+        closed(&engine, &[]).unwrap(),
+        [config.clone(), trusted.clone()]
+    );
+    assert_eq!(
+        closed(&masked, &[]).unwrap(),
+        [config.clone(), state.clone()]
+    );
+    assert_eq!(
+        closed(&masked, &[".local/state"]).unwrap(),
+        [config, trusted]
+    );
+
+    // One with nothing of the project to land on is not left open: the task does not run.
+    let stray = engine.with_control_plane_pins(vec![pin(root.path().join("elsewhere"))]);
+    let why = closed(&stray, &[]).expect_err("a root that cannot be closed");
+    assert!(why.contains("elsewhere"), "{why}");
+}
+
+/// A session with an `[fs] scan` runs every task's command under the supervisor that applies it,
+/// whether or not the task declares `spawn`, and names no program refused where it does not. One
+/// without a scan runs a task that declares no `spawn` as it is written.
+#[test]
+fn a_session_scan_supervises_a_task_that_declares_no_spawn() {
+    let root = crate::testutil::TmpDir::new();
+    // Stands in for bubblewrap: what it prints is what the cage would have been given to run.
+    let launcher = crate::pathfind::find_on_path("echo").expect("`echo` is on the path");
+    let mut bare = task();
+    (bare.network, bare.secrets, bare.injections) = (Vec::new(), Vec::new(), Vec::new());
+    (bare.params, bare.cmd) = (Vec::new(), vec!["psql".to_string()]);
+    let engine = engine_with_store(root.path(), &["psql"], vec![bare.clone()])
+        .with_launcher(launcher)
+        .with_tree(root.path(), root.path().to_path_buf());
+    let policy = crate::open_policy::OpenPolicy::compile(&["sk-[0-9]+".to_string()], 1024);
+    let scan = super::super::proc_enforce::ContentScan::new(
+        policy.expect("the pattern compiles").expect("a policy"),
+        root.path().to_path_buf(),
+    );
+    let ran = |engine: &TaskEngine| {
+        let nothing = BTreeMap::new();
+        let outcome = engine
+            .run(&bare.name, &nothing, &nothing, next_invocation())
+            .expect("the stand-in runs");
+        assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
+        let args = String::from_utf8(outcome.stdout.expect("a shown stream")).unwrap();
+        let args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+        assert_eq!(args.last().map(String::as_str), Some("psql"), "{args:?}");
+        args
+    };
+    let shim = super::super::proc_enforce::SHIM_CAGE_PATH;
+    let supervised = ran(&engine.clone().with_fs_scan(Some(scan)));
+    let command = super::super::proc_enforce::wrap_command(vec!["psql".into()], true);
+    let command: Vec<String> = command
+        .into_iter()
+        .map(|arg| arg.into_string().unwrap())
+        .collect();
+    assert!(supervised.ends_with(&command), "{supervised:?}");
+    let plain = ran(&engine.with_fs_scan(None));
+    assert!(!plain.iter().any(|arg| arg == shim), "{plain:?}");
 }
 
 /// And a task that declares none gets no writable path at all — the property the whole task cage
@@ -2540,4 +2683,53 @@ fn a_task_cage_names_the_project_to_its_mise_as_ignored() {
             "{project:?}: {env:?}"
         );
     }
+}
+
+/// `sbx task show` holds a declaration in full: what each parameter's value must satisfy, whether
+/// the command may run anything beside itself, the masks lifted for it, and the names of its fixed
+/// variables, whose values stay out.
+#[test]
+fn a_declaration_is_shown_with_its_bounds_and_its_confinement() {
+    use crate::config::{ParamBound, TaskParam};
+    let mut spec = task();
+    spec.params = vec![
+        TaskParam {
+            name: "table".into(),
+            bound: ParamBound::Pattern("^[a-z]+$".into()),
+            default: None,
+        },
+        TaskParam {
+            name: "at".into(),
+            bound: ParamBound::Choices(vec!["staging".into(), "prod".into()]),
+            default: Some("staging".into()),
+        },
+    ];
+    spec.unmask = vec![".pgpass".into()];
+    spec.env = [("PGAPPNAME".to_string(), "not-for-show".to_string())].into();
+    spec.nonce = true;
+    spec.spawn = Some(Vec::new());
+    let fields = declared_fields(&spec);
+    let field = |key: &str| {
+        let found = fields.iter().find(|(k, _)| k == key);
+        found.map(|(_, v)| v.as_str())
+    };
+    assert_eq!(field("parameters"), Some("table, at"));
+    assert_eq!(field("{table}"), Some("matching ^[a-z]+$; required"));
+    assert_eq!(field("{at}"), Some("one of staging, prod; default staging"));
+    assert_eq!(field("spawn"), Some(NOTHING_ELSE));
+    assert_eq!(field("unmask"), Some(".pgpass"));
+    assert_eq!(field("env names"), Some("PGAPPNAME"));
+    assert_eq!(field("nonce"), Some("yes"));
+    assert!(
+        fields.iter().all(|(_, v)| !v.contains("not-for-show")),
+        "{fields:?}"
+    );
+
+    spec.spawn = None;
+    spec.nonce = false;
+    let absent = declared_fields(&spec);
+    assert!(
+        absent.iter().all(|(k, _)| k != "spawn" && k != "nonce"),
+        "no supervision and no nonce are not said as one: {absent:?}"
+    );
 }

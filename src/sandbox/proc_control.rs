@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::lens::head_field;
 use super::proc_enforce::ProcOverlay;
 use crate::proc_policy::{self, ProcMode, Verdict};
 
@@ -55,42 +56,6 @@ pub(crate) struct ExecEvent {
     /// was declared, just not for whoever reached for it.
     pub(crate) caller: String,
     pub(crate) command: String,
-}
-
-/// Make `value` safe to occupy one whitespace-split `key=value` token of an event line's **head**.
-///
-/// `ExecEvent` is the only lens whose head carries a free-form field: every other one
-/// (`fs_control`, `broker_control`, `signer_control`, `sshagent_control`) puts its free text in the
-/// *tail*, after the marker, where `lens::read_event_line` takes it verbatim. `by=<caller>` sits
-/// among the head tokens instead, and the head is parsed as `split_whitespace()` then
-/// `split_once('=')` with the field closure called **in order**, later tokens overwriting earlier
-/// ones.
-///
-/// The caller is the target of `/proc/<pid>/exe`, so a cage names it by naming its own binary. A
-/// path holding ` pid=1 verdict=allow ` therefore rewrote the event's own pid and verdict on the way
-/// back in, and one holding a space but no `=` made `split_once` return `None`, which fails the
-/// whole parse and *erases* the event. `observe_feed::sanitize` does not close either: it maps
-/// control characters to **spaces**, so it turns a newline into exactly the separator that breaks
-/// the head.
-///
-/// Whitespace and `=` cannot appear in a head token, so they are replaced. It costs fidelity on a
-/// legitimate path containing a space — which the head parse could not carry either way, and which
-/// would drop the event, left as it is, rather than render it oddly. Every other control character
-/// is replaced too: a head token is printed as well as parsed, and an escape kept here would drive
-/// the terminal that reads `sbx proc logs`. What reaches this through [`ExecRing::push_verdict`] is
-/// sanitised first, so on that path nothing is left for it to catch; it is what makes the token
-/// safe on its own, whatever is handed to it.
-fn head_token(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| {
-            if c.is_whitespace() || c == '=' || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect()
 }
 
 impl super::lens::Event for ExecEvent {
@@ -187,11 +152,11 @@ impl ExecRing {
     /// The verdict is one of a few fixed words today, and it is still made a head token here: it
     /// sits among the whitespace-split head fields, and nothing in a `&str` says it is one of those
     /// words. A verdict spelling `deny pid=1` would rewrite the pid beside it on the way back in, the
-    /// way a caller path could ([`head_token`]).
+    /// way a caller path could ([`head_field`]).
     pub(crate) fn push_verdict(&self, pid: u32, caller: &str, command: &str, verdict: &str) -> u64 {
-        let caller = head_token(&super::observe_feed::sanitize(caller));
+        let caller = head_field(&super::observe_feed::sanitize(caller));
         let command = super::observe_feed::sanitize(command);
-        let verdict = head_token(&super::observe_feed::sanitize(verdict));
+        let verdict = head_field(&super::observe_feed::sanitize(verdict));
         // Sanitised above rather than in here: `push_with` runs its closure under the ring's lock,
         // which is for building the event and nothing else.
         self.0.push_with(move |seq, at_epoch_ms| ExecEvent {
@@ -638,7 +603,7 @@ mod tests {
     /// a *command* spelling an event line is simply part of that command and never a second event.
     /// A caller spelling one used to be a different matter — `by=` sits among the whitespace-split
     /// head tokens, so the sanitiser's newline-to-space left a token the head parse either read as
-    /// another field or choked on, costing the event its readability. [`head_token`] closes that, so
+    /// another field or choked on, costing the event its readability. [`head_field`] closes that, so
     /// the assertion is now that the event survives *and stays readable*, not merely that nothing
     /// was forged.
     #[test]
@@ -683,7 +648,7 @@ mod tests {
     /// The caller takes one step more than the command, and the difference is where each sits on the
     /// wire. `cmd` is the verbatim tail, so a space in it is just a space; `by=` is a head token, and
     /// the sanitiser *produces* spaces (it maps every control character to one), so on the caller it
-    /// would hand the head parse the separator that breaks it. See [`head_token`].
+    /// would hand the head parse the separator that breaks it. See [`head_field`].
     #[test]
     fn control_characters_are_stripped_whichever_producer_pushed() {
         let ring = ExecRing::new(10);
@@ -696,18 +661,6 @@ mod tests {
             "a control character in the caller must not become a head separator"
         );
         assert_eq!(snap.events[1].command, "/usr/bin/gi t");
-    }
-
-    /// A head token is safe on its own, not only after the sanitiser: a control character that is
-    /// not whitespace (an escape, a bell, DEL) breaks no parse, so only this rule keeps it from the
-    /// terminal that prints the token.
-    #[test]
-    fn a_head_token_carries_no_control_character() {
-        assert_eq!(
-            head_token("/bin/\u{1b}[2Jba\u{7}sh\u{7f}"),
-            "/bin/_[2Jba_sh_"
-        );
-        assert_eq!(head_token("a b=c\nd"), "a_b_c_d");
     }
 
     /// The head is parsed as `split_whitespace()` then `split_once('=')`, with the field closure
@@ -1226,7 +1179,7 @@ mod tests {
             "ok\n"
         );
     }
-    /// The record is written through [`super::redact::redact_string`], so a credential that reached
+    /// The record is written through [`super::redact::redact_cut_string`], so a credential that reached
     /// a lens becomes `${NAME}` on the way to disk. That substitution happens on the **whole**
     /// formatted line, fixed fields included, so the round trip has to survive it: a reader that
     /// could not parse a redacted line would present a session with a secret in it as a session with
@@ -1248,7 +1201,7 @@ mod tests {
             "API_TOKEN",
             b"zzsecretvalue0123".to_vec(),
         )];
-        let (line, n) = crate::sandbox::redact::redact_string(
+        let (line, n) = crate::sandbox::redact::redact_cut_string(
             &ev.format_line(),
             &needles,
             &crate::sandbox::redact::Placeholder::Plain,

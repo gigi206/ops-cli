@@ -6,7 +6,7 @@ scoping are in [the shared page](../README.md); this page only adds what is
 specific to Cloudflare.
 
 ```toml
-[secret."api.cloudflare.com/client/v4/accounts/*/ai/v1/*"]
+[secret."api.cloudflare.com/client/v4/accounts/YOUR_ACCOUNT_ID/ai/v1/*"]
 from   = "env://CLOUDFLARE_API_TOKEN"
 header = "Authorization"
 type   = "bearer"
@@ -22,12 +22,12 @@ export CLOUDFLARE_API_TOKEN=…
 
 - **Host:** `api.cloudflare.com`, OpenAI-compatible surface at
   `/client/v4/accounts/{account_id}/ai/v1` — the **account ID lives in the
-  URL**, so the destination wildcard pins it to the path the client uses, not
-  to the credential.
+  URL**, so write yours in the key, in place of `YOUR_ACCOUNT_ID`. A `*` there
+  is refused: a path rule takes one only at its end.
 - **Variable:** `CLOUDFLARE_API_TOKEN` — an API token (never your Global API
   key) with **Account › Workers AI › Read** permission; a token holding only
   AI Gateway permission is refused (`401`, error `10000`).
-- **Routing:** the outer `*` absorbs the account ID segment; requests to
+- **Routing:** requests to
   `gateway.ai.cloudflare.com` (provider-native endpoints) are a different host
   — separate block, and there the credential travels as `cf-aig-authorization`
   (`header = "cf-aig-authorization"`, `type = "bearer"`) rather than
@@ -39,9 +39,11 @@ export CLOUDFLARE_API_TOKEN=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS https://api.cloudflare.com/client/v4/accounts/YOUR_ACCOUNT_ID/ai/v1/models
+sbx run -- curl -sS -X POST \
+  https://api.cloudflare.com/client/v4/accounts/YOUR_ACCOUNT_ID/ai/v1/chat/completions \
+  -H 'Content-Type: application/json' -d '{}'
 ```
 
-A `200` with the model listing means the header arrived; a `401` (error
-`10000`) means it did not — check the filtering posture and that the
-allowlist reaches the host (see the shared page).
+A `401` (error `10000`) means the header did not arrive, or that the token is refused: check the
+filtering posture and that the allowlist admits `POST` to the host (see the shared page). Any other
+answer, here a complaint about the empty body, means the token was accepted.

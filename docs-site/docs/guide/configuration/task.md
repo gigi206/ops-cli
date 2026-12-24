@@ -39,7 +39,7 @@ See also: [Declared operations](../tasks/) · [`sbx task`](../cli/task) · [`[se
 | `description` | one line, listed to the caller: this is the operation's documentation |
 | `cmd` | the argv list; `{param}` substitutes **inside** one element, never into extra elements; `cmd[0]`, the program, is neither blank nor a placeholder, and no element may carry a NUL byte; braces have no escape, so a text that needs its own goes in a script |
 | `params` | the caller-supplied values, each [bounded](../tasks/parameters) (`match` / `enum` / `default` per parameter) |
-| `env` | fixed environment for the command; a value carrying a NUL byte is refused, since no environment entry can hold one |
+| `env` | fixed environment for the command; a value carrying a NUL byte is refused, since no environment entry can hold one, and so is [a name that steers how a program loads or connects](../tasks/parameters#caller-set-variables): either costs the task |
 | `env_allow` | the variable **names** a caller may set for one invocation, names only, [values are not bounded](../tasks/parameters#caller-set-variables) |
 | `stdout` / `stderr` | `"show"` (default) or `"hide"`; any other value costs the task |
 | `timeout` | this task's wall-clock ceiling (`"20s"`), overriding `[task.defaults]` |
@@ -81,14 +81,19 @@ nonce      = false     # unforgeable substitution placeholders, see Output
 
 Declared as a `[task.defaults]` sub-table rather than bare keys beside the entries, so a setting can
 never be swallowed by whichever task table happens to precede it in the file. A task can therefore
-not be named `defaults`. Nor can its name begin with `-`: every `sbx task` verb reads such an
-argument as an option, so the operation could never be named on the command line. A `timeout` takes `"30s"`, `"5m"`, `"2h"` or bare seconds, and may never
-be zero. A `max_output` takes bytes with an optional `B` / `KiB` / `MiB` / `K` / `M` suffix
-(`"64KiB"`, `"1MiB"`, `"4096"`), and must be positive.
+not be named `defaults`. A name is 1 to 64 letters, digits, `.`, `_` or `-`, and is neither `.` nor
+`..`. Nor can it begin with `-`: every `sbx task` verb reads such an argument as an option, so the
+operation could never be named on the command line. A `timeout` takes `"30s"`, `"5m"`, `"2h"` or
+bare seconds, and may never be zero. A `max_output` takes bytes with an optional `B` / `KiB` / `MiB`
+/ `K` / `M` suffix (`"64KiB"`, `"1MiB"`, `"4096"`), and must be positive.
 
 The table is read at the top level of the global config and of a trusted project's `.sbx.toml`. Under
 an app, in its profile or in a bundle it changes nothing, and the configuration that holds one says
 so: set `timeout` and `max_output` on the task itself there.
+
+A task takes the defaults in force where it is declared. A project's table changes the project's own
+tasks and those of the apps launched in it, not the ones the global config declares: a `nonce` for
+those goes in the global table.
 
 The per-session invocation quota (500) and the 512-invocation log ring behind
 [`sbx task logs`](../cli/task#logs) are **fixed**, unlike the ceilings above: they are not
@@ -208,10 +213,11 @@ cmd = ["cargo", "fmt", "--check"]
 cmd = ["cargo", "fmt", "--check"]
 ```
 
-Then, from the host:
+`sbx config show` lists what this configuration declares, and needs no session. Then, from the host,
+while a session runs:
 
 ```sh
-sbx task list                 # what this configuration declares
+sbx task list                 # what the running sessions offer
 sbx task show db-query        # one operation in full, with where it was declared
 sbx task secrets              # the credentials the plane would hand out
 sbx task run gh-issue -p repo=demo-org/demo-app

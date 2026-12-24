@@ -25,7 +25,7 @@ use super::volume::{self, Kept};
 use super::{carry, clean, counts, finished, plugins, roll, start, storage};
 use super::{journal, live, output, reconcile, rules, tasks};
 use crate::cli::config::LaunchRefusals;
-use crate::cli::trust::{Review, Shown, line_diff};
+use crate::cli::trust::{Review, UNENDED, line_diff};
 use crate::config::manage::{self, ManageError};
 use crate::sandbox::egress_stats;
 use crate::sandbox::inspect::app_home_dirs;
@@ -232,15 +232,17 @@ pub(super) fn visible(lines: &[String]) -> Vec<String> {
 }
 
 /// The lines `new` changes of `old`, for the page to draw. They are shown for approval, so a
-/// character that would make one read as something else is written out, as the terminal does.
-fn diff_json(old: &str, new: &str) -> Json {
+/// character that would make one read as something else is written out, as the terminal does, and a
+/// last line with no break carries what the terminal says under it.
+fn diff_json(old: &[u8], new: &[u8]) -> Json {
     line_diff(old, new)
         .iter()
         .map(|line| {
             json!({
                 "at": line.opens.map(|(was, now)| [was, now]),
                 "added": line.added,
-                "text": diag::visible(line.text),
+                "text": line.shown(),
+                "unended": line.unended().then_some(UNENDED),
             })
         })
         .collect()
@@ -589,28 +591,12 @@ fn overview(args: &OnProject, data_dir: Option<&Path>) -> Answer {
             .map(|store| state_word(trust::state(&store, &entry))),
         "projects": launched_projects(data_dir, &project),
         "apps": names.apps,
-        "here": apps_declared_in(&entry),
+        // An app that no file of the apps directory holds has its settings there alone.
+        "here": config::manage::tables_in(&entry, "app"),
         "bundles": names.bundles,
         "groups": names.groups,
         "warnings": visible(&warnings),
     }))
-}
-
-/// The apps the project config at `entry` has a table for: one that no file of the apps directory
-/// holds has its settings there alone.
-fn apps_declared_in(entry: &Path) -> Vec<String> {
-    let doc = config::safety::read_safe_bytes(entry)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok());
-    let apps = doc
-        .as_ref()
-        .and_then(|doc| doc.get("app"))
-        .and_then(toml_edit::Item::as_table_like);
-    apps.into_iter()
-        .flat_map(|apps| apps.iter())
-        .map(|(name, _)| name.to_string())
-        .collect()
 }
 
 /// The projects sbx has launched whose directory is still there, and `current`, in path order. A
@@ -703,7 +689,7 @@ pub(super) fn outcome_of(
     json!({
         "text": text,
         "value": parsed.as_ref().map(reconcile::to_json),
-        "diff": diff_json(&found.text, text),
+        "diff": diff_json(found.text.as_bytes(), text.as_bytes()),
         "changed": text != found.text,
         "refused": verdict.brought,
         "faults": verdict.held,
@@ -842,24 +828,23 @@ fn review(args: &OnProject) -> Answer {
     let review = Review::of(&store, &entry).map_err(|e| Response::refusal(422, &e.to_string()))?;
     let about = review.shown(&store, &entry);
     let was = |name: &str| {
-        let text = |files: &Vec<Shown>| {
-            files
-                .iter()
-                .find(|(held, _)| held == name)
-                .map(|(_, text)| text.clone())
-        };
-        about.was.as_ref().and_then(text)
+        let files = about.was.iter().flatten();
+        files
+            .filter(|(held, _)| held == name)
+            .map(|(_, bytes)| bytes.as_slice())
+            .next()
     };
     let mut files: Vec<Json> = about
         .now
         .iter()
-        .map(|(name, text)| {
+        .map(|(name, bytes)| {
             let before = was(name);
             json!({
                 "name": diag::visible(name),
-                "text": diag::visible_lines(text),
+                "text": diag::visible_lines(&diag::spelled_out(bytes)),
                 "known": before.is_some(),
-                "diff": diff_json(before.as_deref().unwrap_or_default(), text),
+                "same": before == Some(bytes.as_slice()),
+                "diff": diff_json(before.unwrap_or_default(), bytes),
             })
         })
         .collect();
@@ -869,9 +854,10 @@ fn review(args: &OnProject) -> Answer {
         .iter()
         .flatten()
         .filter(|(name, _)| !about.now.iter().any(|(now, _)| now == name));
-    files.extend(gone.map(|(name, text)| {
+    files.extend(gone.map(|(name, bytes)| {
         json!({
-            "name": diag::visible(name), "text": "", "known": true, "diff": diff_json(text, ""),
+            "name": diag::visible(name), "text": "", "known": true, "same": false,
+            "diff": diff_json(bytes, b""),
         })
     }));
     let (grants, stops, fault) = match &about.approval {
@@ -1443,6 +1429,56 @@ pub(super) mod tests {
 
         assert_eq!(desk.get("revoke", json!({}))["had"], true);
         assert_eq!(desk.trust_word(), "untrusted");
+    }
+
+    /// A file is the one approved when its bytes are: a change its lines do not show by their text,
+    /// and an empty file that came or went, are not called the same.
+    #[test]
+    fn a_review_calls_a_file_the_same_only_when_its_bytes_are() {
+        let desk = Desk::new();
+        std::fs::write(desk.config(), "gpu = true\n").unwrap();
+        let mise = desk.project().join("mise.toml");
+        let approve = || {
+            let shown = desk.get("review", json!({}));
+            desk.get("approve", json!({ "digest": shown["digest"] }));
+        };
+        let of_mise = || {
+            let files = desk.get("review", json!({}))["files"].clone();
+            let mut files = files.as_array().unwrap().clone();
+            files.retain(|file| file["name"] == "mise.toml");
+            files.pop().expect("the mise file is listed")
+        };
+        approve();
+        std::fs::write(&mise, "").unwrap();
+        let empty = of_mise();
+        assert_eq!(
+            (&empty["same"], &empty["known"]),
+            (&json!(false), &json!(false))
+        );
+        approve();
+        assert_eq!(of_mise()["same"], true);
+        std::fs::remove_file(&mise).unwrap();
+        let gone = of_mise();
+        assert_eq!(
+            (&gone["same"], &gone["known"]),
+            (&json!(false), &json!(true))
+        );
+
+        std::fs::write(&mise, "[tools]\n").unwrap();
+        approve();
+        std::fs::write(&mise, b"[tools]\r\n# \xff").unwrap();
+        let changed = of_mise();
+        assert_eq!(changed["same"], false);
+        let drawn = changed["diff"].as_array().unwrap();
+        let texts: Vec<_> = drawn.iter().map(|l| (&l["text"], &l["unended"])).collect();
+        assert_eq!(
+            texts,
+            [
+                (&json!("[tools]\\x0d"), &Json::Null),
+                (&json!("# \\xff"), &json!(UNENDED)),
+                (&json!("[tools]"), &Json::Null),
+            ]
+        );
     }
 
     #[test]

@@ -1714,8 +1714,8 @@ pub(crate) struct RawHostSecret {
     /// The programs this credential is injected for, when only some may carry it. Each entry names
     /// the program holding the connection: a bare name (`gh`) matches the file name of the
     /// executable it runs, an entry with a `/` matches that path inside the cage exactly, and
-    /// `sha256:<hex>` matches the executable's content. Absent or empty, every program of the cage
-    /// receives the credential, as before this field existed.
+    /// `sha256:<hex>` matches the executable's content. Absent, every program of the cage receives
+    /// the credential. An empty list names no program, and costs the entry.
     ///
     /// A request from any other program is forwarded without the header. This narrows who is handed
     /// the credential; it is not a boundary: a program the cage can run can be made to act for

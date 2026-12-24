@@ -78,16 +78,16 @@ pub(super) fn net_stats(args: &[OsString]) -> ExitCode {
     };
 
     if reset {
-        let n = sandbox::egress_stats::reset(&egress_dir, project, app.as_deref());
+        let (n, missed) = sandbox::egress_stats::reset(&egress_dir, project, app.as_deref());
         let scope = app
             .as_ref()
             .map(|a| format!(" for app {}", diag::visible(a)))
             .unwrap_or_default();
         outln!("reset {n} egress stat file(s){scope}");
-        return ExitCode::SUCCESS;
+        return name_missed(&missed, "not reset");
     }
 
-    let tally = sandbox::egress_stats::aggregate(&egress_dir, project, app.as_deref());
+    let (tally, missed) = sandbox::egress_stats::aggregate(&egress_dir, project, app.as_deref());
     if json {
         let rows: Vec<_> = tally
             .hosts
@@ -123,11 +123,31 @@ pub(super) fn net_stats(args: &[OsString]) -> ExitCode {
                 "resolutions": resolutions,
             })
         ));
-        return ExitCode::SUCCESS;
+        return name_missed(&missed, NOT_COUNTED);
     }
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     crate::cli::print_document(&render_stats(project, app.as_deref(), &tally, &pal));
-    ExitCode::SUCCESS
+    name_missed(&missed, NOT_COUNTED)
+}
+
+/// What [`name_missed`] says of a file a total lacks: which project it counts for is in the file.
+const NOT_COUNTED: &str = "whatever it counts for this project is not shown";
+
+/// Name on standard error each stat file the pass could not get through, with `outcome`, what that
+/// did to the answer. The exit code of the verb: a failure (1) when there is one, since the answer
+/// given beside it is not whole.
+fn name_missed(missed: &sandbox::egress_stats::Missed, outcome: &str) -> ExitCode {
+    for (path, e) in missed {
+        diag::warn(&format!(
+            "net stats: {}: {e}; {outcome}",
+            diag::visible_path(path)
+        ));
+    }
+    if missed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 /// The host-column label for the destinations folded past the per-session cap in `sbx net stats`.

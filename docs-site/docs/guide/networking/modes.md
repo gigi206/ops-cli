@@ -41,15 +41,16 @@ Those same five words are what `--net` and `SBX_NET` take for a single launch
 
 ## `none`
 
-An empty network namespace: the cage has loopback and nothing else: no route, no
-DNS, no way out. A direct connection fails immediately (`Could not resolve host` /
+An empty network namespace: the cage has loopback and, for a graphical app, a black-hole
+interface, with no route, no DNS and no way out. A direct connection fails immediately (`Could not resolve host` /
 `Could not connect`). Use it for fully offline work, or to be certain a tool cannot
 phone home.
 
 Because there is no proxy, there are no rules, no [stats](observability), and no
-[live log](observability#sbx-net-logs). Note that a project's *first* provision
-of a tool needs the network: an offline `none` cage can only run what is already
-in the per-project store.
+[live log](observability#sbx-net-logs). A tool sbx fetches host-side (`nix:`, `deb:`,
+`appimage:`, `tarball:`, `binary:`) still arrives under `none`. A `mise:` tool or an inline
+flake, fetched from inside the cage, is absent unless it was installed before, and a warning
+names it.
 
 ## `shared`
 
@@ -63,8 +64,9 @@ rule that names that exact host (see [the SSRF guard](architecture#the-ssrf-guar
 
 `shared` is the documented **escape hatch** from the filtering default: set
 `network = "shared"` in your global config to make open networking the baseline for
-every project. An untrusted project still cannot reach this posture (see [the security
-gate](#security-gated)). For how it compares with the two filtering ways to let
+every project, the untrusted ones included. An untrusted project cannot choose this posture
+itself (see [the security gate](#security-gated)), but it does run under it once your global
+config sets it. For how it compares with the two filtering ways to let
 everything through, see [Opening the network wide](#opening-the-network-wide).
 
 ## `deny`
@@ -77,7 +79,7 @@ whatever else it legitimately needs, and nothing else leaves.
 ```toml
 [network]
 mode  = "deny"
-allow = ["api.anthropic.com"]
+allow = ["{*} api.anthropic.com"]   # {*}: an app reads by default, and a model call is a POST
 ```
 
 Under `deny`, the [built-in self-equip set](#the-built-in-self-equip-set) is
@@ -93,10 +95,11 @@ With no `network` anywhere, this is the posture you get, carrying no rules of it
 A cage nobody configured therefore reaches the built-in self-equip set and nothing
 else. Two consequences are worth stating outright:
 
-- **An untrusted project lands here.** Its own `network` is dropped whichever way it
-  points (see [the security gate](#security-gated)), so this default is what a
-  repository sbx knows nothing about actually runs under. It reaches neither your host
-  loopback nor your LAN.
+- **An untrusted project lands here, as long as your global config sets no posture.** Its own
+  `network` is dropped whichever way it points (see [the security gate](#security-gated)), so
+  a repository sbx knows nothing about runs under your global config's posture, or under this
+  default when it sets none. Under this default it reaches neither your host loopback nor
+  your LAN.
 - **A tool you never named will not fetch.** A `mise:` package whose backend downloads
   from a host outside the self-equip set (npm, PyPI, crates.io) cannot install until
   you allow that host. The refusal names it and prints the `sbx net allow` line that
@@ -104,7 +107,7 @@ else. Two consequences are worth stating outright:
   those rules for you. The launch itself is not blocked: the tool is simply absent.
 
 Set `network = "shared"` in your global config if you would rather have the open host
-network as your baseline.
+network as your baseline. An untrusted project then runs on it too.
 
 ## `allow`
 
@@ -119,10 +122,10 @@ mode = "allow"
 deny = ["telemetry.example.com", "*.doubleclick.net"]
 ```
 
-Under `allow`, the `allow` list has almost no remaining effect (every public host
-is already permitted); its one job is the [SSRF exception](architecture#the-ssrf-guard), a private or internal address is refused unless an allow rule names that exact
-host. In other words, `allow` opens the *public* internet, not your internal
-network.
+Under `allow`, an `allow` rule is only needed for what the posture never opens by itself: a
+private or internal address (the [SSRF exception](architecture#the-ssrf-guard), by its exact
+name), cleartext `http://`, a raw `tcp://` splice, and a WebSocket (`{WS}`). In other words,
+`allow` opens the *public* internet over HTTPS, not your internal network.
 
 ## `ask`
 
@@ -136,7 +139,7 @@ agent and watch, in real time, what it tries to reach, deciding as you go.
 ```toml
 [network]
 mode  = "ask"
-allow = ["api.anthropic.com"]   # never asked: always allowed
+allow = ["{*} api.anthropic.com"] # never asked: always allowed, whatever the verb
 deny  = ["telemetry.example.com"] # never asked: always denied
 # everything else parks until you answer
 ```
@@ -174,14 +177,15 @@ sbx run --net allow -- ./x.sh           # allow-by-default, an empty denylist
 | public `https://`, any port | direct | allowed | allowed |
 | cleartext `http://` | works | **refused (403)** | **refused (403)** |
 | raw `tcp://` (ssh, a database) | works | never spliced | never spliced |
+| a WebSocket | works | **refused (403)** | **refused (403)** |
 | host loopback and LAN | **reachable** | out of reach | out of reach |
 | DNS and any other non-HTTP traffic | direct, like on the host | nothing leaves the namespace | nothing leaves the namespace |
 | `[secret]` header injection | **dropped, with a warning** | injected | injected |
 | `sbx net rules` / `logs` / `stats` / `capture` | nothing to show | full | full |
-| [`--net-learn`](../cli/app#learning-an-apps-egress---net-learn) | refused (needs a filtering posture) | accepted, learns nothing | accepted, learns nothing |
+| [`--net-learn`](../cli/app#learning-an-apps-egress---net-learn) | refused (needs a filtering posture) | accepted, learns only cleartext and WebSocket refusals | accepted, learns only cleartext and WebSocket refusals |
 
-`--net-learn` turns each refusal into a rule, so under a posture where nothing is
-refused it has nothing to write: learn an app's egress under its **own** posture, not
+`--net-learn` turns each refusal into a rule, so under a posture where almost nothing is
+refused it has almost nothing to write: learn an app's egress under its **own** posture, not
 under one of these.
 
 ### Why only `shared` is a real bypass
@@ -205,7 +209,7 @@ Three consequences are worth knowing before reaching for it:
 ### What the two filtering spellings still refuse
 
 A catch-all rule and an allow-by-default posture only move the *verdict*; the
-proxy's structural guards are untouched, so three refusals survive both:
+proxy's structural guards are untouched, so four refusals survive both:
 
 - **Cleartext is opt-in.** `http://` needs an explicit `http://host` allow rule; the
   default action is never consulted for it, and a regex never opens it. A plain
@@ -216,11 +220,14 @@ proxy's structural guards are untouched, so three refusals survive both:
   blocked. See [rules](rules), and
   [what a `deny` reaches on a spliced host](#what-a-deny-reaches-on-a-spliced-host)
   for how a `deny` interacts with one.
+- **A WebSocket is opt-in.** An upgrade needs a rule that names [`WS`](rules#method-scoping),
+  such as `{WS} api.example.com`: neither the default action nor `re:.*` opens one.
 - **Private addresses stay out of reach.** The [SSRF guard](architecture#the-ssrf-guard)
   admits a private or loopback address only when the *deciding rule names that exact
   host*: a regex never does, and an allow-by-default verdict has no deciding rule at
   all. Under a filtering posture the cage cannot even route to them (its namespace is
-  empty), and the host-side proxy answers `403` at CONNECT time.
+  empty), and the host-side proxy answers `403`: to the `CONNECT` itself for an IP literal, to
+  the request inside the tunnel for a name.
   [`sbx test net`](../cli/test#private-and-internal-addresses) replays that guard: it
   reports the refusal outright for an IP literal, and, since it resolves nothing, notes
   the condition for a name no rule covers exactly.
@@ -250,19 +257,21 @@ host to be reachable at all, and that rule is opt-in.
 
 The posture is the readable one: `network = "allow"` in a file, `--net allow` for one
 launch. It reads as "everything except my `deny` list", and a `deny` entry keeps working
-on top of it. The catch-all `re:.*` is a `deny` posture wearing a disguise; prefer it
-only when you want each allowed request to carry a *visible deciding rule* in
-[`sbx net logs`](observability) rather than an `allowed-by-default` verdict.
+on top of it. The catch-all `re:.*` is a `deny` posture wearing a disguise, and
+[`sbx net logs`](observability) records the two alike: a line never names the rule that decided.
+[`sbx test net`](../cli/test) is what names it.
 
-So there is no reason to write `--net 'allow=re:.*'` (or `--net 'allow=re:'`) just to
+So there is no reason to write `--net 'allow=re:.*'` (or `--net 'allow=re:'`) to
 open the network for a run: `--net allow` reaches the same hosts, spelled as the posture
-it is. The catch-all remains available for the logging difference above.
+it is.
 
 Two practical notes on the catch-all form:
 
 - `--net allow=…` splits its value on **commas**, so a regex containing one (a
   `{n,m}` quantifier, an alternation list) must go through
-  `--config 'network.allow = ["re:…"]'` instead. You do not have to remember it:
+  `--config 'network = { mode = "deny", allow = ["re:…"] }'` instead. Name the `mode`: a
+  table without one adds to the configured policy rather than replacing it. You do not have
+  to remember it:
   a value whose split would break a `re:` pattern is refused whole, naming the cure.
   A comma-free regex (`--net 'allow=re:.*'`) and a list mixing hosts with an intact
   pattern (`--net 'allow=github.com,re:^https://api\.'`) are unaffected.
@@ -290,15 +299,16 @@ allowed, trusted project or not, so a cage can always equip a toolchain:
 - `*.nixos.org`: channels, releases, tarballs
 - `github.com`, `api.github.com`, `codeload.github.com`: nixpkgs GitHub sources
 - `*.githubusercontent.com`: raw content and release assets
-- `search.devbox.sh`: the Nixhub metadata endpoint the nix resolver queries (overridable via the per-toolkit resolver plugin)
+- `search.devbox.sh`: the Nixhub metadata endpoint that resolves a `nix:` tool's version
 - `mise-versions.jdx.dev`: mise's version index
 - `tuf-repo-cdn.sigstore.dev`: Sigstore's trust root, which mise verifies a release's
   artifact attestations against before it installs an `aqua:` or `github:` tool that
   publishes them
 
 These are the *version-resolution, verification and nix-source* hosts both self-equip
-front-ends (in-cage nix and the `mise:` backends) need, whatever the tool. The per-tool *artifact* hosts (npm, a
-release host) are **not** in this set: a profile that fetches from them must list
+front-ends (in-cage nix and the `mise:` backends) need, whatever the tool. GitHub's
+release downloads come with them. The other per-tool *artifact* hosts (npm, a vendor's
+own download host) are **not** in this set: a profile that fetches from them must list
 them explicitly. The whole set is shown in `sbx config` (and in
 [`sbx net rules --source builtin`](observability)), so it is never a silent
 allowance, and a `deny` rule can carve any of it back out.
@@ -330,18 +340,20 @@ mode-less table falls back to the safe **`deny`** rather than inheriting an open
 posture. That is the rule for a table that **replaces** the layer below, which is
 every table but one: the mode-less app overlay
 ([the one table that amends](../configuration/network#the-one-table-that-amends-a-mode-less-app-overlay))
-keeps the posture it amends, `allow` included, because it adds to that layer rather
-than standing in for it and a `deny` written there is the gesture that tightens a
-denylist. So a mode-less table can never silently widen the network: a `mode`
-typo is refused, and a launch stops rather than run under the layer below. Over
-`none`, the fallback to `deny` does open a filtered network where there was none:
-the `sbx config` verb that writes the table says so, and so does the review
+keeps the posture it amends, `allow` and `none` included, because it adds to that layer
+rather than standing in for it and a `deny` written there is the gesture that tightens a
+denylist. Only over `shared`, which reads no rule, does it fall back to `deny` too.
+So a mode-less table can never silently widen the network: a `mode`
+typo is refused, and a launch stops rather than run under the layer below. In a table
+that replaces `none`, the fallback to `deny` does open a filtered network where there was
+none: the `sbx config` verb that writes the table says so, and so does the review
 [`sbx trust`](../cli/trust) shows before the project's table applies. Inheritance
 follows the layer chain: an app takes the baseline's mode, a project takes the
 global's.
 
-The `stats` field inherits the same way: a layer that does not mention it leaves the
-inherited value unchanged. `ask_notice` does not: a `[network]` table that replaces the
+The `stats` field passes from the global config to a project the same way: a layer that does
+not mention it leaves the inherited value unchanged. An app's table cannot set it. `ask_notice`
+does not: a `[network]` table that replaces the
 layer below resets it to its default (see
 [what a table does not inherit](../configuration/network#what-a-table-does-not-inherit)).
 
@@ -376,16 +388,22 @@ this app default.
 
 `network` is a **security field**. Narrowing or widening the network is a
 confidentiality choice an untrusted project may not make, so the posture (and its
-rules, groups, `ask_timeout`, `stats`, and `default_methods`) is honored **only**
+rules, `ask_timeout`, `stats`, and `default_methods`) is honored **only**
 from:
 
 - the **global** config (trusted by its location), or
 - a **trusted** project `.sbx.toml` (blessed with [`sbx trust`](../concepts/trust)).
 
-An untrusted (or edited-since-trusted) project's `network` is **dropped with a
-warning**, and the cage falls back to the built-in default. This holds both
+An egress [group](groups) is global only: it is a file beside the global config, and no project,
+trusted or not, can define one.
+
+An untrusted project's `network` is **dropped with a warning**, and the cage keeps the
+posture of the layer below: your global config's, or the built-in default when it sets
+none. With `network = "shared"` in your global config, an untrusted project therefore runs
+on the open host network too. The drop holds both
 directions: an untrusted project can neither *cut* the network (to hide what it
-does) nor *reopen* one that a trusted layer restricted. A globally-declared app
+does) nor *reopen* one that a trusted layer restricted. A project edited since you trusted it
+does not launch at all until you re-approve it with `sbx trust`. A globally-declared app
 keeps its posture even under an untrusted project: which is the whole point of
 running an agent *on* untrusted code.
 

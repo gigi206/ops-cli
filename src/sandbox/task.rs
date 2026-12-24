@@ -262,6 +262,11 @@ pub(crate) struct TaskEngine {
     /// The session's `[fs]` masks and the decoys they mount, when the config declared any. Every
     /// task cage re-emits them over its own project bind, minus what that task's `unmask` lifts.
     fs_masks: Option<(super::fsmask::Expanded, super::fsmask::Decoys)>,
+    /// The session's `[fs] scan`, when the config declared one. See [`TaskEngine::with_fs_scan`].
+    fs_scan: Option<super::proc_enforce::ContentScan>,
+    /// The pins that close sbx's own directories where the project contains one, laid over every
+    /// task cage's project bind. See [`TaskEngine::with_control_plane_pins`].
+    control_plane_pins: Vec<super::binds::ExtraBind>,
     /// The session's `[redact] min_len`: the shortest credential an invocation builds a needle for.
     /// Held by the engine rather than read per invocation so a task's output and the session's own
     /// egress are watched to the same depth — they are the two renderings of one floor.
@@ -509,6 +514,8 @@ impl TaskEngine {
             running: Arc::new(Mutex::new(BTreeMap::new())),
             notify: None,
             fs_masks: None,
+            fs_scan: None,
+            control_plane_pins: Vec::new(),
             redact_min_len,
             brokers: Vec::new(),
             egress_log: None,
@@ -562,6 +569,36 @@ impl TaskEngine {
         decoys: super::fsmask::Decoys,
     ) -> Self {
         self.fs_masks = Some((masks, decoys));
+        self
+    }
+
+    /// Hold every task cage this engine builds to the session's `[fs] scan`, so a file whose content
+    /// closes it to the agent does not reach it through a task that reads it back.
+    pub(crate) fn with_fs_scan(mut self, scan: Option<super::proc_enforce::ContentScan>) -> Self {
+        self.fs_scan = scan;
+        self
+    }
+
+    /// The scan `task`'s cage runs under: the session's, minus the masked paths its `unmask` lifts.
+    /// Those are the files this task is declared to read, and a key looks like what a scan closes.
+    fn content_scan(&self, task: &TaskSpec) -> Option<super::proc_enforce::ContentScan> {
+        let scan = self.fs_scan.as_ref()?;
+        let lifted = self
+            .fs_masks
+            .as_ref()
+            .map(|(masks, _)| super::fsmask::lift_paths(masks, &self.project, &task.unmask));
+        Some(scan.for_task(&task.name, lifted.unwrap_or_default()))
+    }
+
+    /// Close sbx's own directories in every task cage this engine builds, where the project
+    /// contains them: launched from the home, the project is the home. An operation that takes a
+    /// path would otherwise read to the agent what the agent's own cage closes.
+    ///
+    /// `pins` are the ones of the project mounted alone and read-only, which is what a task cage
+    /// mounts of the host: not the agent's, which also answer for the config's binds. No `unmask`
+    /// lifts one.
+    pub(crate) fn with_control_plane_pins(mut self, pins: Vec<super::binds::ExtraBind>) -> Self {
+        self.control_plane_pins = pins;
         self
     }
 
@@ -845,21 +882,23 @@ impl TaskEngine {
         let mut tcp_plan = super::egress::TcpPlan::default();
         let mut argv = argv;
 
-        // Exec confinement, when the task declares `spawn`: a supervisor of this invocation's own,
-        // and the command wrapped in the shim **innermost** — before the egress wrap below, so the
-        // filter covers the command and its descendants and not the forwarder the cage needs to
-        // reach its proxy. Fail-closed: a supervisor that cannot be stood up refuses the invocation
-        // rather than running the command unconfined.
+        // Exec confinement, when the task declares `spawn`, and the content scan, when the session
+        // has one: a supervisor of this invocation's own for either, and the command wrapped in the
+        // shim **innermost** — before the egress wrap below, so the filter covers the command and
+        // its descendants and not the forwarder the cage needs to reach its proxy. Fail-closed: a
+        // supervisor that cannot be stood up refuses the invocation rather than running the command
+        // unconfined.
         let mut proc_binds = Vec::new();
-        let enforce = match spawn {
-            None => None,
-            Some(policy) => {
+        let enforce = match (spawn, self.content_scan(task)) {
+            (None, None) => None,
+            (spawn, scan) => {
+                let policy = spawn.unwrap_or_else(crate::proc_policy::ProcPolicy::no_rule);
                 let shim = crate::store::ensure_proc_shim(&self.layout).map_err(TaskError::Io)?;
                 let (guard, wiring) = super::proc_enforce::start_for_task(
                     self.layout.data_dir(),
                     &shim,
                     policy,
-                    None,
+                    scan,
                     invocation,
                     self.notify
                         .as_ref()
@@ -1048,16 +1087,23 @@ impl TaskEngine {
     /// reported as values substituted out of the *output*, and a path is not output; the caller can
     /// see the substitution in the refusal line it is already reading, so a number would restate what
     /// it is looking at.
+    ///
+    /// The paths come from the supervisor's own feed, which cleaned them, so a value is also looked
+    /// for as a line of it spells one. The feed cuts a long path too, and the beginning of a value
+    /// left before that cut stays as it is ([`super::redact::redact_cut_string`] would name it): this
+    /// text goes back into a cage, where naming a beginning would confirm a guessed one.
     fn substituted_refusals(
         refusals: Vec<super::proc_enforce::Refusal>,
         needles: &[super::proxy::SecretNeedle],
         placeholder: &Placeholder,
     ) -> Vec<super::proc_enforce::Refusal> {
+        let needles = super::redact::as_lines_spell(needles);
+        let shown = |path: &str| super::redact::redact_string(path, &needles, placeholder).0;
         refusals
             .into_iter()
             .map(|r| super::proc_enforce::Refusal {
-                caller: super::redact::redact_string(&r.caller, needles, placeholder).0,
-                target: super::redact::redact_string(&r.target, needles, placeholder).0,
+                caller: shown(&r.caller),
+                target: shown(&r.target),
             })
             .collect()
     }
@@ -1230,6 +1276,7 @@ impl TaskEngine {
         // `unmask` names it, so declaring a mask does not quietly open it to whatever operations
         // the session happens to offer. Only `deny` is carried; the project is already read-only
         // here, so a `readonly` entry would restate what this cage's shape says.
+        let mut pins = self.control_plane_pins.clone();
         if let Some((masks, decoys)) = &self.fs_masks {
             let (mask_mounts, unused) =
                 super::fsmask::task_mounts(masks, decoys, &self.project, &task.unmask);
@@ -1239,6 +1286,9 @@ impl TaskEngine {
                 // the same answer rather than the only one.
                 crate::diag::warn_config(&format!("task `{}`: {warning}", task.name));
             }
+            // A mask this task keeps closes what lies beneath it already, and a pin has nothing to
+            // land on there. One its `unmask` lifts leaves the pin to do it.
+            pins.retain(|pin| !mask_mounts.iter().any(|m| pin.dest.starts_with(m.dest())));
             mounts.extend(mask_mounts);
         }
         SandboxSpec::new(
@@ -1252,7 +1302,19 @@ impl TaskEngine {
         // is the one number naming this invocation everywhere else it is named, and a cage shown in
         // `systemctl --user` or `systemd-cgls` reads back to the invocation that stood it up.
         .map(|s| s.with_cage_slug(format!("{}-task{invocation}", self.slug)))
-        .map_err(|e| format!("cannot build the task cage: {e:?}"))
+        .map_err(|e| format!("cannot build the task cage: {e:?}"))?
+        .with_pins(&pins)
+        .map_err(|unlaid| {
+            let paths: Vec<String> = unlaid
+                .iter()
+                .map(|pin| crate::diag::visible_path(&pin.dest))
+                .collect();
+            format!(
+                "cannot build the task cage: the project contains sbx's own {}, which cannot be \
+                 closed there",
+                paths.join(", ")
+            )
+        })
     }
 
     /// Run the assembled cage, capturing both streams up to the task's ceiling and killing it at the
@@ -2353,6 +2415,9 @@ fn shell_line(argv: &[String]) -> String {
         .join(" ")
 }
 
+/// How `sbx task show` reads `spawn = []`, which confines the command to itself.
+const NOTHING_ELSE: &str = "(nothing beside the command)";
+
 /// The declaration an invocation runs under, as ordered fields. Credential **names** only — a value
 /// is resolved per invocation and never kept, and the name is what a substituted value is reported
 /// as if it ever reaches the output.
@@ -2371,15 +2436,7 @@ fn declared_fields(task: &TaskSpec) -> Vec<(String, String)> {
         ("declared in".to_string(), task.origin.label()),
         (
             "parameters".to_string(),
-            list(
-                task.params
-                    .iter()
-                    .map(|p| match &p.default {
-                        Some(d) => format!("{} (default {d})", p.name),
-                        None => p.name.clone(),
-                    })
-                    .collect(),
-            ),
+            list(task.params.iter().map(|p| p.name.clone()).collect()),
         ),
         ("timeout_s".to_string(), task.timeout.as_secs().to_string()),
         // A ceiling the task did not set itself says which `[task.defaults]` it came from. Its own
@@ -2424,12 +2481,29 @@ fn declared_fields(task: &TaskSpec) -> Vec<(String, String)> {
         ("packages".to_string(), list(task.packages.clone())),
         (
             "spawn".to_string(),
+            // An empty list is the strictest form and an absent one is no supervision at all, so
+            // only the second may leave no line.
             match &task.spawn {
+                Some(names) if names.is_empty() => NOTHING_ELSE.to_string(),
                 Some(names) => list(names.clone()),
                 None => String::new(),
             },
         ),
+        ("unmask".to_string(), list(task.unmask.clone())),
+        // The names alone, and the key says so: a value is the declaration's to show, and may be
+        // one its author would not read out.
+        (
+            "env names".to_string(),
+            list(task.env.keys().cloned().collect()),
+        ),
         ("env_allow".to_string(), list(task.env_allow.clone())),
+        (
+            "nonce".to_string(),
+            match task.nonce {
+                true => "yes".to_string(),
+                false => String::new(),
+            },
+        ),
     ];
     // One row per program that has a node, keyed by the program so the rows read as the chain they
     // are — `spawn` says what the command may run, `git spawns` what git may run in turn. Placed
@@ -2441,6 +2515,19 @@ fn declared_fields(task: &TaskSpec) -> Vec<(String, String)> {
             .iter()
             .map(|(program, entries)| (format!("{program} spawns"), list(entries.clone())));
         out.splice(at + 1..at + 1, nodes);
+    }
+    // One row per parameter too, for what its value must satisfy: a pattern or a list of choices
+    // carries the comma the names are joined by.
+    if let Some(at) = out.iter().position(|(k, _)| k == "parameters") {
+        let bounds = task.params.iter().map(|p| {
+            let bound = p.bound.describe(str::to_string);
+            let says = match &p.default {
+                Some(d) => format!("{bound}; default {d}"),
+                None => format!("{bound}; required"),
+            };
+            (format!("{{{}}}", p.name), says)
+        });
+        out.splice(at + 1..at + 1, bounds);
     }
     // An empty field is left out rather than shown as a blank: this is read as prose, and a page of
     // "network:" with nothing after it says less than its absence does.
@@ -2863,6 +2950,8 @@ impl TaskEngine {
     pub(crate) fn inventory_only(tasks: Vec<crate::config::TaskSpec>) -> Self {
         Self {
             fs_masks: None,
+            fs_scan: None,
+            control_plane_pins: Vec::new(),
             notify: None,
             brokers: Vec::new(),
             egress_log: None,

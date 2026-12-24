@@ -16,6 +16,10 @@ Neither prints a value. `list` reads none either, and resolves no source: an inv
 decrypt a sops file to print a name would be a way to make sbx decrypt on demand. What it prints is
 the *declaration*.
 
+Under a `network` posture that does not filter (`shared`, `none`) nothing is injected, so both verbs
+leave the `[secret]` entries out. A warning gives their number, and the line below it can still say
+that no credentials are declared.
+
 See also: [`[secret]`](../configuration/secret) · [`[task]`](../configuration/task) ·
 [`sbx task secrets`](task#secrets) (the same inventory as an in-cage caller sees it) ·
 [Secrets](../secrets/).
@@ -44,12 +48,12 @@ the bytes the configuration holds.
 
 ```
 $ sbx secret list
-gh_token    wire -> api.github.com (Authorization)  — read-only GitHub API token
-PGPASSWORD  env of task `db-query` (raw)            — staging database password
+gh_token  wire -> https://api.github.com (Authorization)  — read-only GitHub API token
+PGPASSWORD  env of task `db-query` (raw)  — staging database password
 
 $ sbx secret list --sources
-gh_token    wire -> api.github.com (Authorization)  from sops secrets.enc.yaml#github.token  — read-only GitHub API token
-PGPASSWORD  env of task `db-query` (raw)            from env DEMO_DB_PASSWORD                — staging database password
+gh_token  wire -> https://api.github.com (Authorization)  from sops secrets.enc.yaml#github.token  — read-only GitHub API token
+PGPASSWORD  env of task `db-query` (raw)  from env DEMO_DB_PASSWORD  — staging database password
 ```
 
 Two kinds appear:
@@ -185,7 +189,9 @@ PGPASSWORD = { from = "env://DEMO_DB_PASSWORD", description = "staging database 
 
 Which is why the listing is worth reading before a launch: it is the answer to
 "what will this configuration hand out, and to whom", derived from the same
-declarations the launch uses, without resolving a single value.
+declarations the launch uses, without resolving a single value. It does not show a
+[`by`](../configuration/secret#a-secret-entrys-fields): [`sbx test net <url>`](test#sbx-test-net)
+names the programs a credential is held for.
 
 ## Examples
 

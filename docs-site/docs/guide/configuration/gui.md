@@ -68,7 +68,9 @@ chromium = "nix:chromium"
 `sbx` binds the host's Wayland compositor socket **read-only** into the cage (the
 socket *file*, `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`: never `$XDG_RUNTIME_DIR` itself,
 which holds other agents' sockets), sets `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`, and
-provisions fonts + a fontconfig so text renders. A graphical app can then map a window
+provisions a font set (DejaVu, Noto Color Emoji, Adwaita) and a fontconfig that reads that set
+alone. Latin, Greek and Cyrillic text and emoji render; a script outside it, such as Chinese,
+Japanese or Korean, shows as boxes. A graphical app can then map a window
 on the host compositor. A `WAYLAND_DISPLAY` that names anything but a socket, such as `.`
 (the runtime directory itself), gets no display and a warning.
 

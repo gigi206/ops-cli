@@ -12,11 +12,17 @@
       service:
         api demo-api --port 9119 (waits for :9119 up to 20s) [only when DEMO_API is set]
         watcher demo-watch
+      tasks: 2
       packages: jq, demo-tool @ abcdef0, demo-agent (withheld)
+      accepts_fresh_releases: demo-agent (a new release is installed with no cooling-off period)
       network: ask (2 allow, 1 deny)
+      proc: enforce (2 allow, 1 deny)
+      notify: per event (a repeat waits 5m)
+        net-refusal once
+        fs-refusal off
       gui: wayland (exposure depends on your compositor)
       allow_insecure_http: enabled
-      gpu: enabled (mesa)
+      gpu: enabled (mesa: Intel/AMD/nouveau; NVIDIA through the host's own driver)
       audio: enabled (microphone + playback)
       dbus: in-cage portal (file chooser + theme + notifications)
       limits: MemoryHigh=4G, MemoryMax=8G, TasksMax=512
@@ -24,21 +30,26 @@
       seccomp allow: userfaultfd, perf_event_open
       devices: /dev/kvm, /dev/net/tun
       fs deny: /home/demo/.gnupg, /home/demo/.aws
-      fs scan: /home/demo/.config
+      fs scan: /home/demo/.config (first 128 KiB of each file)
       fs readonly: /home/demo/src
-      ssh-agent: id_ed25519, id_rsa
+      fs git: writable (`.git/hooks/` and `.git/config`)
+      ssh-agent: id_ed25519, id_rsa (each signature confirmed on your desktop)
       secrets: 2 injected host-side
       note: the project is untrusted, so its `binds` were dropped
       note: `caps` is not a field sbx accepts
     gamma: gamma
       home: global (shared across projects)
       network: shared (host network)
+      proc: off (0 allow, 0 deny)
       gui: none
       allow_insecure_http: disabled
       gpu: disabled
       audio: disabled
       dbus: disabled
       limits: TasksMax=256
+      fs scan: (first 64 KiB of each file)
+      fs git: read-only (`.git/hooks/` and `.git/config`)
+      ssh-agent: (each signature confirmed on your desktop)
     delta: delta
       home: global (shared across projects)
       network: none (isolated — no network)

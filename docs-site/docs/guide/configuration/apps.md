@@ -21,7 +21,7 @@ The same agent command tends to be relaunched across projects with the same pack
 
 ## Two ways to declare an app
 
-- **Inline** in a project `.sbx.toml` (or the global `sbx.toml`) as `[app.<name>]`.
+- **Inline** in a project `.sbx.toml` as `[app.<name>]`.
 - **As a profile file** under [`~/.config/sbx/apps/<name>.toml`](../concepts/directory-layout),
   a standalone top-level app definition (its fields directly, no `[app.<name>]`
   wrapper), the filename being the app name. Imported with
@@ -62,7 +62,7 @@ tasks_max = 4096
 | `contract` | integrity-gated | `{ arg = "<option>" }`: the option `cmd` takes the cage's summary with, appended with the summary's path, or with `toml_key = "<key>"` its text as `<key>=<text>`; bound to the `cmd` of the same declaration (see [below](#the-contract-field-handing-the-agent-its-sandbox)) |
 | `use` | security | tool [bundles](bundles) folded into this app, in the order written (a later one wins on a key, the app always wins); must sit above the first `[table]` header |
 | `env` | free | overlaid on the baseline `env`, app wins on collision |
-| `binds` | security | added to the baseline binds |
+| `binds` | security | added to the baseline binds; one on a path the baseline already binds replaces it, mode included |
 | `packages` | security | overrides a baseline tool of the same name |
 | `flakes`, `tarball`, `deb`, `appimage`, `binary` | security | the resolver tables pairing with this app's packages, `[app.<name>.flakes.<tool>]` etc. (see [packages](packages)) |
 | `accepts_fresh_releases` | security | package names exempted from the new-release cooling-off period, unioned onto the baseline's |
@@ -229,8 +229,8 @@ they write their own: the `ante`, `cortex`, `freebuff`, `freebuff-desktop`, `jco
 **What the summary says.** The network posture and the hosts the cage may reach (hosts only, never
 their paths), the destinations a credential is attached to, the [services of the
 host](broker#what-the-agent-is-told) behind a socket of sbx's by name, the files sbx protects by
-name and a count of every other masked or read-only path, the families of refused system calls, the
-resource ceilings, and the [declared operations](../cli/task#how-an-agent-finds-them) by name. Its
+name, the read-only [binds](binds) by path and a count of every other masked or read-only path, how
+[programs](proc) are mediated, the families of refused system calls, the resource ceilings, and the [declared operations](../cli/task#how-an-agent-finds-them) by name. Its
 wording is sbx's own and fixed; the values in it are ones a trusted layer set, never a file name or
 a note the project chose, because an agent reads its instruction channel with more authority than it
 reads a file. Whatever the summary leaves out, it sends the agent to the full contract for.
@@ -274,10 +274,10 @@ code. These integrity gates enforce it:
 - **`contract`** follows `cmd`: an untrusted project may set it on *its own* app, never
   on a trusted one, since an argument appended to a trusted app's command rewrites that
   command.
-- **`home_scope`**, an untrusted project may set the scope of *its own* app but may
-  not flip a trusted app from `"project"` to `"global"` (which would route an untrusted
-  run into the home a trusted run shares). The safe direction (`"global"` → `"project"`,
-  more isolation) is allowed.
+- **`home_scope`**, an untrusted project may set the scope of *its own* app but none on an app a
+  trusted layer defines, in either direction: `"global"` would route an untrusted run into the home
+  a trusted run shares, and a profile that names no scope keeps the default rather than the
+  project's word for it. The line is dropped with a warning.
 
 `packages` is similarly protected: an untrusted project cannot override (or DoS) a
 trusted app's package.
@@ -320,7 +320,7 @@ An app name is 1–64 characters of `[A-Za-z0-9._-]`, does not begin with `-`, a
 not `.`/`..`: because the name keys an on-disk home directory and profile file, an unsafe
 name is dropped (fail-closed). A leading `-` is refused because every `sbx app` verb reads
 such an argument as an option, so the app could never be named on the command line, not
-even to remove it; `sbx app import` of a file whose name begins with `-` takes `--as <name>`.
+even to remove it; `sbx app import` of a file whose name begins with `-` takes\n`--as <new-name>`.
 A name that coincides with a `sbx app` verb (`run`, `show`, `import`, `rm`, …) is usable:
 launching always goes through `sbx app run <name>`, so the app is never confused with the
 subcommand.

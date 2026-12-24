@@ -83,6 +83,7 @@ impl CredentialProbe {
                 cwd: project_root,
                 bwrap: &probe.bwrap,
                 quiet: true,
+                needles: None,
             };
             probe.brokers = broker_plugins(&host, None).ok();
         }

@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use crate::notify::{Block, Coalescer, NotifyPolicy, Speak};
 use crate::sandbox::proxy::SecretNeedle;
-use crate::sandbox::redact::{Placeholder, redact_string};
+use crate::sandbox::redact::{Placeholder, redact_cut_string};
 
 /// How many pending announcements the queue holds before it starts dropping.
 ///
@@ -139,7 +139,8 @@ const URGENCY_NORMAL: u8 = 1;
 /// Shared and interior-mutable because the notifier is stood up **before** the egress proxy resolves
 /// the launch's credentials — the exec supervisor needs it earlier — so the set is filled in once,
 /// after the fact, rather than making the notifier's construction wait on a resolution it does not
-/// otherwise depend on. Read only on the delivery thread.
+/// otherwise depend on. The session record, the portal's relay and the header of a detached session's
+/// log redact against the same set.
 pub(crate) type Needles = Arc<RwLock<Vec<SecretNeedle>>>;
 
 /// Add `needles` to the set the notifier redacts its announcements against, skipping any it already
@@ -151,23 +152,28 @@ pub(crate) type Needles = Arc<RwLock<Vec<SecretNeedle>>>;
 /// unredacted. The union is bounded by the number of *distinct* credentials declared rather than by
 /// the number of invocations, because an identical needle is recognised and skipped.
 ///
-/// One definition, because two callers publish: the launch, once the credentials first resolve, and
-/// a refresh, when an upstream refusal produces a new value. A set seeded once and never added to is
-/// a notifier redacting against a superseded value.
+/// One definition, because three callers publish: a broker, as its own credential resolves, the
+/// egress proxy, once its credentials first do, and a refresh, when an upstream refusal produces a
+/// new value. A set seeded once and never added to is a notifier redacting against a superseded
+/// value.
 ///
 /// A poisoned lock publishes nothing rather than failing the caller. The alternative would be to end
 /// a launch, or a refresh, over an announcement's redaction: the notifier still holds every needle
 /// published before the poisoning, and what is lost is a value no announcement may yet carry.
+///
+/// Each is added with the spellings a line shows it under ([`super::redact::as_lines_spell`]): what
+/// redacts against this set reads lines, and a line is cleaned as its event is made, ahead of the
+/// redaction.
 pub(crate) fn publish_needles(shared: &Needles, needles: &[SecretNeedle]) {
     let Ok(mut held) = shared.write() else {
         return;
     };
-    for needle in needles {
+    for needle in super::redact::as_lines_spell(needles) {
         let known = held
             .iter()
             .any(|n| n.name() == needle.name() && n.as_bytes() == needle.as_bytes());
         if !known {
-            held.push(needle.clone());
+            held.push(needle);
         }
     }
 }
@@ -1073,8 +1079,8 @@ impl Notifier {
                 // refused. The set is filled once, when the proxy resolves the launch's credentials.
                 let (summary, body) = match needles.read() {
                     Ok(n) => (
-                        redact_string(&summary, &n, &Placeholder::Plain).0,
-                        redact_string(&body, &n, &Placeholder::Plain).0,
+                        redact_cut_string(&summary, &n, &Placeholder::Plain).0,
+                        redact_cut_string(&body, &n, &Placeholder::Plain).0,
                     ),
                     // A poisoned lock means a writer panicked mid-update. The needle set is then of
                     // unknown completeness, so the only safe move is to say nothing rather than emit
@@ -1143,13 +1149,20 @@ impl Notifier {
     }
 }
 
+/// Where a refusal nobody was told about is still to be read. These advisories are the last thing a
+/// session says, and its own logs end with it, so what they name is the copy a launch keeps on disk
+/// when it is asked to.
+const WHERE_TO_READ: &str = "`[observe] record = true` keeps a session's refusals on disk, where \
+                             `sbx logs` reads them once it is over";
+
 /// The teardown advisory for `n` announcements the queue could not hold, or `None` when none were.
 /// Pure, so the wording is pinned without provoking a real overflow.
 fn drop_report(n: u64) -> Option<String> {
     (n > 0).then(|| {
         format!(
             "{n} blocked-request notification(s) were dropped: they arrived faster than the \
-             desktop could show them (the logs — `sbx net logs`, `sbx proc logs` — are complete)"
+             desktop could show them ({})",
+            WHERE_TO_READ
         )
     })
 }
@@ -1178,8 +1191,9 @@ fn forget_report(n: u64) -> Option<String> {
         format!(
             "{n} further distinct blocked-request notification(s) were not announced: this \
              session had already announced {} different problems, which is as many as it \
-             remembers (the logs — `sbx net logs`, `sbx proc logs` — are complete)",
+             remembers ({})",
             crate::notify::SEEN_MAX,
+            WHERE_TO_READ
         )
     })
 }
@@ -1229,10 +1243,11 @@ impl Drop for Notifier {
         if let Some(h) = self.handle.take()
             && h.join().is_err()
         {
-            crate::diag::warn(
+            crate::diag::warn(&format!(
                 "the notification thread ended in a panic — refusals it had not yet shown were \
-                 not announced (the logs — `sbx net logs`, `sbx proc logs` — are complete)",
-            );
+                 not announced ({})",
+                WHERE_TO_READ
+            ));
         }
         // A safety net for a path that never called `finish`; `swap` makes the pair idempotent, so
         // whichever runs second reports nothing rather than repeating the advisory.
@@ -1684,6 +1699,26 @@ mod tests {
         assert!(summary.contains("${gh_token}"), "{summary:?}");
     }
 
+    /// A subject comes from a feed that already cut it to a length. A credential the cut fell inside
+    /// has left its beginning there, which is withheld as the whole would be.
+    #[test]
+    fn the_beginning_of_a_credential_a_feed_cut_is_withheld() {
+        let token = "super-secret-token-value";
+        let needles = vec![SecretNeedle::named("gh_token", token.as_bytes().to_vec())];
+        let subject = crate::sandbox::lens::cut(&format!("host/{token}"), 18);
+        assert_eq!(subject, "host/super-secret…");
+        let out = deliveries(
+            NotifyPolicy::uniform(NotifyMode::Once),
+            needles,
+            true,
+            vec![net_block(&subject, "denied-default")],
+        );
+        assert_eq!(out.len(), 1);
+        let (summary, body, _) = &out[0];
+        assert!(summary.contains("host/${gh_token}…"), "{summary:?}");
+        assert!(!body.contains("super"), "{body:?}");
+    }
+
     /// The session label rides the application name, which a desktop shows on a line of its own,
     /// and its project half is the launch directory's name: the project's to choose.
     #[test]
@@ -1769,14 +1804,13 @@ mod tests {
             "the advisory must send its reader to the cause it actually has: {msg}"
         );
         assert!(
-            msg.contains("the logs"),
-            "and say the record is still complete: {msg}"
+            msg.contains("`[observe] record = true`") && !msg.contains("sbx net logs"),
+            "and to a copy that outlives the session, not to a log that ends with it: {msg}"
         );
         assert_eq!(drop_report(0), None, "nothing dropped, nothing said");
         let msg = drop_report(7).expect("a drop is reported");
         assert!(msg.starts_with("7 blocked-request notification(s) were dropped"));
-        // It points at the record that *is* complete, so the reader knows nothing was actually lost.
-        assert!(msg.contains("sbx net logs"));
+        assert!(msg.contains(WHERE_TO_READ), "{msg}");
     }
 
     #[test]

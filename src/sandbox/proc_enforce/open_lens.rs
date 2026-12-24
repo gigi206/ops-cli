@@ -35,13 +35,12 @@ pub(super) enum OpenName {
     /// whose undecidable opens all failed would not run.
     Unreadable,
     /// The path was read but is not a name this supervisor can carry (see
-    /// [`super::target::read_exec_path`]), so it is refused rather than allowed — the one place the
-    /// lens departs from "unreadable means allowed", because unlike a read that did not work this
-    /// one is the cage's own choosing: a `rename` to a name with one non-UTF-8 byte costs it
-    /// nothing and needs no read of the content, so allowing these would be a documented way around
-    /// the scan rather than a hole in the supervisor's reach. Refusing is also what the cage
-    /// already met — the substituted name resolved to nothing and the open was answered `ENOENT` —
-    /// with the errno now saying which side refused it.
+    /// [`super::target::read_exec_path`]), so it is refused rather than allowed, because unlike a
+    /// read that did not work this one is the cage's own choosing: a `rename` to a name with one
+    /// non-UTF-8 byte costs it nothing and needs no read of the content, so allowing these would be
+    /// a documented way around the scan rather than a hole in the supervisor's reach. Refusing is
+    /// also what the cage already met — the substituted name resolved to nothing and the open was
+    /// answered `ENOENT` — with the errno now saying which side refused it.
     Unusable,
     /// Bytes with no NUL in reach, which are not a path, or memory this supervisor opened and
     /// could not read at all ([`super::target::read_path_bytes`]), and the errno the kernel fails
@@ -151,18 +150,18 @@ pub(super) fn handle_open(
             _ => OpenOutcome::ALLOWED,
         };
         if let Some(report) = &outcome.report {
+            let cage = lens.map_or("the cage", |lens| &lens.cage);
             if let Some(uncovered) = report.uncovered {
                 match uncovered {
                     Uncovered::Truncated => crate::diag::warn(&format!(
                         "`{}` is longer than the {} bytes the content scan reads, so it is open to \
-                         the cage on the strength of its start alone — anything past that was not \
+                         {cage} on the strength of its start alone — anything past that was not \
                          examined",
                         report.path,
                         policy_scan_ceiling(lens)
                     )),
                     Uncovered::Unread => crate::diag::warn(&format!(
-                        "`{}` could not be read for the content scan, so it is open to the cage \
-                         with nothing examined at all",
+                        "closed `{}` to {cage}: its content could not be read for the content scan",
                         report.path
                     )),
                 }
@@ -171,7 +170,7 @@ pub(super) fn handle_open(
                 // is one they will turn the lens off to escape.
                 let shapes = report.shapes.join("`, `");
                 crate::diag::warn(&format!(
-                    "closed `{}` to the cage: its content matches `{shapes}`",
+                    "closed `{}` to {cage}: its content matches `{shapes}`",
                     report.path
                 ));
             }
@@ -603,6 +602,44 @@ fn policy_scan_ceiling(open: Option<&OpenLens>) -> usize {
     open.map(|l| l.policy.max_scan()).unwrap_or(0)
 }
 
+/// What a cage's content lens is armed with: the launch's compiled patterns, where they are looked
+/// for, and what this one cage reads without them.
+#[derive(Debug, Clone)]
+pub(crate) struct ContentScan {
+    policy: crate::open_policy::OpenPolicy,
+    root: PathBuf,
+    lifted: BTreeSet<PathBuf>,
+    /// How a message names the cage the scan answers for.
+    cage: String,
+}
+
+impl ContentScan {
+    /// The scan of the agent's cage. `root` is the project, canonical: the bound is applied to
+    /// paths the kernel has resolved.
+    pub(crate) fn new(policy: crate::open_policy::OpenPolicy, root: PathBuf) -> ContentScan {
+        ContentScan {
+            policy,
+            root,
+            lifted: BTreeSet::new(),
+            cage: "the cage".to_string(),
+        }
+    }
+
+    /// The same scan for the cage of the task `name`, which reads `lifted` without it.
+    ///
+    /// `lifted` are the paths an `[fs] deny` closes to the agent and this task's `unmask` opens to
+    /// it. Nothing else may be put there. A name the agent can write is one it can move a file
+    /// onto, and a rename opens nothing: the scan would then pass over whatever file it closes to
+    /// the agent.
+    pub(crate) fn for_task(&self, name: &str, lifted: BTreeSet<PathBuf>) -> ContentScan {
+        ContentScan {
+            lifted,
+            cage: format!("the cage of task `{name}`"),
+            ..self.clone()
+        }
+    }
+}
+
 /// The content lens a launch runs with: the compiled patterns, and what this launch already decided.
 ///
 /// Held together because neither is useful alone — and because the cache is per launch, so two
@@ -621,6 +658,11 @@ pub(super) struct OpenLens {
     /// a symlink pointing out of the tree cannot smuggle a scan-worthy file past it — nor one
     /// pointing in be scanned twice under two names.
     root: PathBuf,
+    /// The paths under the root read without a scan, whole for a directory
+    /// ([`ContentScan::for_task`]).
+    lifted: BTreeSet<PathBuf>,
+    /// How a message names the cage ([`ContentScan`]).
+    cage: String,
     /// The mounts each cage namespace can see, which is what tells a walk that stayed inside from
     /// one that left through an absolute symlink.
     mounts: CageMounts,
@@ -635,13 +677,25 @@ impl OpenLens {
         &self.mounts
     }
 
-    pub(super) fn new(policy: crate::open_policy::OpenPolicy, root: PathBuf) -> OpenLens {
+    pub(super) fn new(scan: ContentScan) -> OpenLens {
         OpenLens {
-            policy,
+            policy: scan.policy,
             cache: ScanCache::default(),
-            root,
+            root: scan.root,
+            lifted: scan.lifted,
+            cage: scan.cage,
             mounts: CageMounts::default(),
         }
+    }
+
+    /// Whether the file at `resolved` is one this lens decides about by its content: inside the
+    /// project, and not at or under a path the task's `unmask` opens to it.
+    ///
+    /// Asked of the path the **kernel resolved**, so another name of a lifted file is no exemption
+    /// of its own, and a link that leads to one is.
+    fn judges(&self, resolved: &Path) -> bool {
+        resolved.starts_with(&self.root)
+            && !self.lifted.iter().any(|path| resolved.starts_with(path))
     }
 }
 
@@ -863,8 +917,7 @@ pub(super) fn open_is_refused(
     use std::os::unix::io::AsRawFd;
     // What the kernel actually resolved, which is what the project bound is applied to, and what
     // the file is. Both are taken from the probe the supervisor already holds, and a failure of
-    // either leaves the open allowed with nothing examined — which is the lens's posture, but was
-    // the one shape of it that said nothing.
+    // either leaves the file unexamined ([`OpenOutcome::unexamined`]).
     let (resolved, meta) = match probe_facts(
         path,
         std::fs::read_link(format!("/proc/self/fd/{}", probe.as_raw_fd())),
@@ -885,7 +938,7 @@ pub(super) fn open_is_refused(
     // descriptor too. Nothing outside is *scanned* — that is what the bound is for — but a
     // `CONTINUE` there would re-resolve a path the cage can point back *into* the tree after the
     // fact, which would leave the whole lens walkable by naming `/etc/hostname` first.
-    if !meta.is_file() || !resolved.starts_with(&lens.root) {
+    if !meta.is_file() || !lens.judges(&resolved) {
         return OpenOutcome::allowed_from(probe);
     }
     let id = FileId::of(&meta);
@@ -904,28 +957,23 @@ pub(super) fn open_is_refused(
     // Re-opened for reading through the descriptor already resolved, so the bytes scanned belong to
     // the file just inspected rather than to whatever the path names a moment later.
     //
-    // A failure here allows, like every other undecidable open — but it is *reported*, which it was
-    // not. The rule the truncation case states applies with more force to this one: presenting a
-    // prefix as a whole-file result is a false negative, and presenting nothing at all as one is
-    // the same error with less read. The file is regular, already resolved and inside the scanned
-    // root, so this is not the ordinary "no content to examine" path; something went wrong with
-    // reading a file the lens meant to scan.
-    let Ok(mut file) = std::fs::File::open(format!("/proc/self/fd/{}", probe.as_raw_fd())) else {
-        return OpenOutcome::unread(path);
+    // The file is regular, already resolved and inside the scanned root, so a failure here is not
+    // the ordinary "no content to examine" path, and it is answered as one: the open does not run.
+    let mut file = match std::fs::File::open(format!("/proc/self/fd/{}", probe.as_raw_fd())) {
+        Ok(file) => file,
+        Err(e) => return OpenOutcome::unexamined(path, &e),
     };
     // Bounded in *size*, not in time. `S_ISREG` is true of a file on a FUSE mount, an NFS path or
     // any other backing store that can stall, and this read is on the one thread every other open in
     // the cage is queued behind — the same failure shape the `O_PATH` probe closes for a FIFO, left
     // open here because bounding it needs a reader that can be abandoned rather than a ceiling.
     let mut buf = Vec::with_capacity(policy.max_scan().min(meta.len() as usize + 1));
-    if file
+    if let Err(e) = file
         .by_ref()
         .take(policy.max_scan() as u64)
         .read_to_end(&mut buf)
-        .is_err()
     {
-        // Reported for the reason the re-open above is: the scan was meant to happen and did not.
-        return OpenOutcome::unread(path);
+        return OpenOutcome::unexamined(path, &e);
     }
     let verdict = policy.verdict(&buf);
     cache.put(id, verdict.matched);
@@ -968,11 +1016,8 @@ pub(super) fn open_is_refused(
 /// file's own metadata. `Err` carries the outcome owed when either read did not answer.
 ///
 /// Both reads act on an `O_PATH` descriptor this process already holds, so neither fails in the
-/// ordinary course -- which is exactly why they were answered with a bare allow and no report. A
-/// bare allow is indistinguishable from an open the lens examined and cleared, and the lens has one
-/// rule about that: a file it meant to scan and did not is *reported*, because presenting nothing at
-/// all as a whole-file result is the same error as presenting a prefix. Written as a function taking
-/// the two results rather than performing them, so the failing arm is reachable from a test.
+/// ordinary course. Written as a function taking the two results rather than performing them, so the
+/// failing arm is reachable from a test.
 pub(super) fn probe_facts(
     path: &str,
     resolved: io::Result<PathBuf>,
@@ -980,7 +1025,7 @@ pub(super) fn probe_facts(
 ) -> Result<(PathBuf, std::fs::Metadata), OpenOutcome> {
     match (resolved, meta) {
         (Ok(resolved), Ok(meta)) => Ok((resolved, meta)),
-        _ => Err(OpenOutcome::unread(path)),
+        (Err(e), _) | (_, Err(e)) => Err(OpenOutcome::unexamined(path, &e)),
     }
 }
 
@@ -1036,24 +1081,24 @@ impl OpenOutcome {
         }
     }
 
-    /// Allowed, and **reported**: the lens meant to examine this file and could not.
+    /// Answered with `why`, the failure met on a file the lens meant to examine and could not.
     ///
-    /// Every step between resolving a path and scanning its bytes can fail on a file the lens had
-    /// every intention of reading, and each one allows -- the lens takes away what it can prove,
-    /// and a cage whose undecidable opens all failed would not run. What none of them may do is
-    /// pass in silence: an allow with no report reads exactly like a file that was scanned and came
-    /// back clean. The scan is bounded in size and says so ([`Uncovered::Truncated`]); a scan that
-    /// did not happen at all is strictly less than that, and gets its own word.
-    fn unread(path: &str) -> OpenOutcome {
+    /// Neither of the ways an open is let through holds here. Run again by the kernel, or served by
+    /// reopening the probe, it would read a file whose mode the cage has put back since: the cage
+    /// owns its project, so it chooses the moment the scan fails.
+    ///
+    /// An errno about the file is what the cage's own open would have met, a masked file's among
+    /// them, so there is nothing to say of it. Any other is this process's failure, which the
+    /// reader is told.
+    fn unexamined(path: &str, why: &io::Error) -> OpenOutcome {
+        let errno = why.raw_os_error().unwrap_or(libc::EIO);
         OpenOutcome {
-            refused: false,
-            report: Some(OpenReport {
+            report: (!errno_describes_the_file(errno)).then(|| OpenReport {
                 path: crate::sandbox::sanitize(path),
                 shapes: Vec::new(),
                 uncovered: Some(Uncovered::Unread),
             }),
-            probe: None,
-            errno: None,
+            ..OpenOutcome::failed(errno)
         }
     }
 
@@ -1082,23 +1127,21 @@ pub(super) struct OpenReport {
     pub(super) path: String,
     /// The patterns that matched. Empty when the report is about coverage rather than a refusal.
     shapes: Vec<String>,
-    /// Why this report is about **coverage** rather than a refusal, or `None` when it is a refusal.
+    /// Why this report is about **coverage** rather than a pattern, or `None` when one matched.
     pub(super) uncovered: Option<Uncovered>,
 }
 
-/// What kept a scan from covering the whole file, for a report that carries no refusal.
+/// What kept a scan from covering the whole file, for a report that names no pattern.
 ///
-/// Both mean the same thing to a reader: the file is open to the cage and its content did not
-/// decide that. They are told apart because the remedy differs, and because presenting the second
-/// as the first would name a ceiling that had nothing to do with it.
+/// The first leaves the file open and the second closes it, and in neither did its whole content
+/// decide that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Uncovered {
     /// The scan reached [`super::super::super::open_policy::OpenPolicy::max_scan`] before the end
     /// of the file, so the rest was never examined.
     Truncated,
-    /// The content could not be read at all: the re-open through the resolved descriptor failed, or
-    /// the read did. Nothing was examined, which is strictly less than a truncated scan, and it was
-    /// the only one of the two that said nothing.
+    /// The content could not be read at all, for a reason that is this process's own
+    /// ([`OpenOutcome::unexamined`]).
     Unread,
 }
 

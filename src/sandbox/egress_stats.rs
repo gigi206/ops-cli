@@ -885,58 +885,87 @@ fn write_stats_file(target: &Path, tmp_suffix: &str, body: &str, durable: bool) 
     result
 }
 
+/// The stat files, or the directory holding them, that a pass could not get through, each with why.
+/// What such a file counts, and for which project, is not known, so a caller names it rather than
+/// give a total, or a reset, as whole.
+pub(crate) type Missed = Vec<(PathBuf, io::Error)>;
+
 /// The session-stat files under an egress directory (`stats-*`, excluding the `.tmp.*` flush
-/// intermediates), each parsed. A file that cannot be read or has no header is skipped.
-fn session_files(egress_dir: &Path) -> Vec<SessionStats> {
-    let Ok(entries) = std::fs::read_dir(egress_dir) else {
-        return Vec::new();
+/// intermediates) that are for `project` (and `app`, when given), each parsed, and what could not
+/// be read. An absent directory holds none, a file gone since it was listed was folded or reset
+/// beside this read, and one with no header is not a stat file.
+fn session_files(
+    egress_dir: &Path,
+    project: &str,
+    app: Option<&str>,
+) -> (Vec<(PathBuf, SessionStats)>, Missed) {
+    let (mut found, mut missed) = (Vec::new(), Missed::new());
+    let mut miss = |path: PathBuf, e: io::Error| {
+        if e.kind() != io::ErrorKind::NotFound {
+            missed.push((path, e));
+        }
     };
-    entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            // `stats-<pid>` only — never a `stats-<pid>.tmp.<n>` flush intermediate.
-            if !name.starts_with("stats-") || name.contains(".tmp.") {
-                return None;
+    let entries = match std::fs::read_dir(egress_dir) {
+        Ok(entries) => Some(entries),
+        Err(e) => {
+            miss(egress_dir.to_path_buf(), e);
+            None
+        }
+    };
+    for entry in entries.into_iter().flatten() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                miss(egress_dir.to_path_buf(), e);
+                continue;
             }
-            let contents = std::fs::read_to_string(e.path()).ok()?;
-            parse(&contents)
-        })
-        .collect()
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // `stats-<pid>` only — never a `stats-<pid>.tmp.<n>` flush intermediate.
+        if !name.starts_with("stats-") || name.contains(".tmp.") {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::read_to_string(&path) {
+            Ok(contents) => found.extend(
+                parse(&contents)
+                    .filter(|s| s.project == project)
+                    .filter(|s| app.is_none_or(|want| s.app.as_deref() == Some(want)))
+                    .map(|session| (path, session)),
+            ),
+            Err(e) => miss(path, e),
+        }
+    }
+    (found, missed)
 }
 
 /// Aggregate every session file for `project` (and `app`, when given) into one host→counts map,
-/// summing across sessions. An absent directory or no matching file is an empty map (a clean
-/// "nothing recorded yet").
-pub(crate) fn aggregate(egress_dir: &Path, project: &str, app: Option<&str>) -> Tally {
+/// summing across sessions, with what could not be read. An absent directory or no matching file is
+/// an empty map (a clean "nothing recorded yet").
+pub(crate) fn aggregate(egress_dir: &Path, project: &str, app: Option<&str>) -> (Tally, Missed) {
+    let (sessions, missed) = session_files(egress_dir, project, app);
     let mut total = Tally::default();
-    for session in session_files(egress_dir) {
-        if session.project != project {
-            continue;
-        }
-        if let Some(want) = app
-            && session.app.as_deref() != Some(want)
-        {
-            continue;
-        }
+    for (_, session) in &sessions {
         total.merge(&session.tally);
     }
-    total
+    (total, missed)
 }
 
-/// The apps `project` holds counters of, in the order of their names.
+/// The apps `project` holds counters of, in the order of their names, as far as they can be read:
+/// [`aggregate`] tells what cannot.
 pub(crate) fn apps(egress_dir: &Path, project: &str) -> std::collections::BTreeSet<String> {
-    session_files(egress_dir)
+    let (sessions, _) = session_files(egress_dir, project, None);
+    sessions
         .into_iter()
-        .filter(|session| session.project == project)
-        .filter_map(|session| session.app)
+        .filter_map(|(_, session)| session.app)
         .collect()
 }
 
 /// Delete every session file matching `project` (and `app`, when given), returning how many were
-/// removed — `sbx net stats --reset`. Best-effort per file: a removal error is skipped, so a
-/// partially-removable set still clears what it can.
+/// removed and what could not be read or removed — `sbx net stats --reset`. One file's failure does
+/// not stop the pass, so a partially-removable set still clears what it can. A file already gone
+/// when it is removed holds nothing any more, and is neither.
 ///
 /// This clears the persisted counters of *ended* sessions. A still-**live** session keeps its
 /// counters in memory and rewrites its file on the next decision, so its lifetime totals reappear —
@@ -947,37 +976,18 @@ pub(crate) fn apps(egress_dir: &Path, project: &str) -> std::collections::BTreeS
 /// sessions, writes their rollup, then unlinks them: a reset between its read and its write would
 /// have the rollup put back every counter it had just removed. A directory that cannot carry the
 /// lock cannot carry a fold either, so the reset then runs without it.
-pub(crate) fn reset(egress_dir: &Path, project: &str, app: Option<&str>) -> usize {
+pub(crate) fn reset(egress_dir: &Path, project: &str, app: Option<&str>) -> (usize, Missed) {
     let _lock = wait_for_compact_lock(egress_dir);
-    let Ok(entries) = std::fs::read_dir(egress_dir) else {
-        return 0;
-    };
+    let (sessions, mut missed) = session_files(egress_dir, project, app);
     let mut removed = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("stats-") || name.contains(".tmp.") {
-            continue;
-        }
-        let Ok(contents) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Some(session) = parse(&contents) else {
-            continue;
-        };
-        if session.project != project {
-            continue;
-        }
-        if let Some(want) = app
-            && session.app.as_deref() != Some(want)
-        {
-            continue;
-        }
-        if std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
+    for (path, _) in sessions {
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => missed.push((path, e)),
         }
     }
-    removed
+    (removed, missed)
 }
 
 #[cfg(test)]
@@ -1541,6 +1551,43 @@ mod tests {
         assert_eq!(parsed.tally.hosts["good.test"].allow, 3);
     }
 
+    /// What was summed, for a test whose directory is read whole.
+    fn aggregate(egress_dir: &Path, project: &str, app: Option<&str>) -> Tally {
+        let (tally, missed) = super::aggregate(egress_dir, project, app);
+        assert!(missed.is_empty(), "{missed:?}");
+        tally
+    }
+
+    /// A stat file that cannot be read is named, on a sum as on a reset, and what the others hold is
+    /// still summed and cleared. It is not taken for another project's or for an empty one.
+    #[test]
+    fn a_stat_file_that_cannot_be_read_is_named() {
+        let dir = TmpDir::new();
+        let write = || {
+            EgressStats::new(dir.path().join("stats-1"), std::path::Path::new("/p"), None)
+                .record_n("h.test", StatKind::Allow, 2);
+        };
+        write();
+        let unreadable = dir.path().join("stats-2");
+        std::fs::create_dir(&unreadable).unwrap();
+        let named = |missed: Missed| missed.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
+
+        let (tally, missed) = super::aggregate(dir.path(), "/p", None);
+        assert_eq!(tally.hosts["h.test"].allow, 2);
+        assert_eq!(named(missed), std::slice::from_ref(&unreadable));
+        let (removed, missed) = reset(dir.path(), "/p", None);
+        assert_eq!((removed, named(missed)), (1, vec![unreadable]));
+
+        // The directory itself is named when it cannot be listed, and an absent one is empty.
+        let (tally, missed) = super::aggregate(&dir.path().join("stats-3"), "/p", None);
+        assert!(tally.is_empty() && missed.is_empty(), "{missed:?}");
+        write();
+        let not_a_directory = dir.path().join("stats-1");
+        let (tally, missed) = super::aggregate(&not_a_directory, "/p", None);
+        assert!(tally.is_empty());
+        assert_eq!(named(missed), [not_a_directory]);
+    }
+
     #[test]
     fn aggregate_sums_matching_sessions_and_filters_by_project_and_app() {
         let dir = TmpDir::new();
@@ -1953,7 +2000,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let theirs = egress.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(reset(&theirs, "/p", None));
+            let _ = tx.send(reset(&theirs, "/p", None).0);
         });
         assert!(
             rx.recv_timeout(std::time::Duration::from_millis(300))
@@ -1982,7 +2029,8 @@ mod tests {
         )
         .record_n("h.test", StatKind::Allow, 1);
 
-        assert_eq!(reset(dir.path(), "/p", None), 1);
+        let (removed, missed) = reset(dir.path(), "/p", None);
+        assert_eq!((removed, missed.len()), (1, 0));
         assert!(!dir.path().join("stats-1").exists());
         assert!(
             dir.path().join("stats-2").exists(),

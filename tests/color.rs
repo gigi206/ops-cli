@@ -17,18 +17,19 @@ use std::process::Command;
 /// `sbx <args>` with a throwaway home (data, state, config all redirected) and a clean cwd.
 ///
 /// `NO_COLOR` and `TERM`, which the palette reads besides the stream itself, are removed so the
-/// result does not depend on the host's environment leaking in. So is `SBX_DATA_DIR`, which
-/// outranks `XDG_DATA_HOME`: inherited, it would hand these verbs the host's own data directory,
-/// its plugins and its sessions, and `session stop --all` would stop every session running there.
+/// result does not depend on the host's environment leaking in. What else would is held as
+/// [`common::pin_inherited_environment`] says, `SBX_DATA_DIR` among it: inherited, it would hand
+/// these verbs the host's own data directory, its plugins and its sessions, and
+/// `session stop --all` would stop every session running there.
 fn command(args: &[&str], home: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sbx"));
-    cmd.args(args)
+    common::pin_inherited_environment(&mut cmd)
+        .args(args)
         .current_dir(cwd)
         .env("HOME", home)
         .env("XDG_DATA_HOME", home)
         .env("XDG_STATE_HOME", home)
         .env("XDG_CONFIG_HOME", home)
-        .env_remove("SBX_DATA_DIR")
         .env_remove("NO_COLOR")
         .env_remove("TERM");
     cmd

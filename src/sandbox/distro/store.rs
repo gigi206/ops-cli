@@ -120,6 +120,11 @@ fn already_unpacked(layout: &Layout, rootfs: &Path) -> io::Result<bool> {
 ///
 /// `bwrap` starts the cage each layer is unpacked in ([`super::unpack`]).
 ///
+/// `credential` resolves what the registry is asked with, and is called the first time it has to be
+/// asked: a launch on an image already unpacked asks it nothing, so it needs no variable set and
+/// unlocks no vault. One that does not resolve fails the call, and is never taken for a public
+/// image's.
+///
 /// `holder` is the runtime id of the project this launch is for, recorded as an empty file under
 /// [`ROOTS_DIR`]. It is a garbage-collection root, in the sense nix uses the word: a lock says which
 /// tree the *next* launch wants, and that is not the same question as which tree a *running* cage is
@@ -137,10 +142,18 @@ pub(crate) fn provision(
     locator: &str,
     lock_path: &Path,
     holder: &str,
-    credential: Option<&str>,
+    credential: &dyn Fn() -> io::Result<Option<String>>,
     build: Option<&super::build::Context<'_>>,
 ) -> io::Result<PathBuf> {
-    let credential = credential.map(registry::Credential::basic);
+    // Resolved once however many times it is asked for: a resolver may prompt.
+    let resolved = std::cell::OnceCell::new();
+    let credential = || -> io::Result<Option<&registry::Credential>> {
+        if resolved.get().is_none() {
+            let value = credential()?;
+            let _ = resolved.set(value.as_deref().map(registry::Credential::basic));
+        }
+        Ok(resolved.get().and_then(Option::as_ref))
+    };
     let run: &[String] = build.map(|b| b.commands).unwrap_or_default();
     let image = reference::parse(locator).ok_or_else(|| {
         io::Error::other(format!(
@@ -158,7 +171,7 @@ pub(crate) fn provision(
             Some(digest) => digest,
             None => {
                 let mut fetch_left = registry::FETCH_TIME_PER_IMAGE;
-                registry::resolve(&image, credential.as_ref(), &mut fetch_left)?.digest
+                registry::resolve(&image, credential()?, &mut fetch_left)?.digest
             }
         },
     };
@@ -178,7 +191,7 @@ pub(crate) fn provision(
             &image.pinned(&digest),
             &digest,
             &dir,
-            credential.as_ref(),
+            credential()?,
             build,
         )?;
     }

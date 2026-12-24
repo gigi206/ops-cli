@@ -38,7 +38,7 @@ fn run_env<S: AsRef<std::ffi::OsStr> + std::fmt::Debug>(
     env: &[(&str, &str)],
 ) -> (i32, String) {
     let out = common::procs::output_within(
-        Command::new(env!("CARGO_BIN_EXE_sbx"))
+        common::pin_inherited_environment(&mut Command::new(env!("CARGO_BIN_EXE_sbx")))
             .args(args)
             .current_dir(home)
             .env("HOME", home)
@@ -415,8 +415,12 @@ fn an_option_is_never_taken_as_another_options_value() {
         &["net", "stats", "--app", "--reset"],
         &["net", "live", "--app", "--json"],
         &["net", "logs", "--app", "--json"],
+        &["net", "logs", "--host", "--json"],
+        &["logs", "--feed", "--json"],
         &["test", "net", "--app", "--json", "example.com"],
+        &["test", "net", "-X", "--app", "example.com"],
         &["test", "proc", "--app", "--json", "/bin/true"],
+        &["test", "proc", "--caller", "--app", "curl"],
         &["test", "fs", "--app", "--json", "src"],
         &["upgrade", "--app", "--json"],
         &["upgrade", "--project", "--dry-run"],

@@ -1624,6 +1624,44 @@ fn split_kv(items: &[String], label: &str) -> Result<Vec<(String, String)>, Stri
 mod tests {
     use super::*;
 
+    /// The `run` page says which flags are shorthands for one field of the whole-schema `--config`,
+    /// and names each of them, so one added here is not left to be found by its row alone.
+    #[test]
+    fn the_run_page_names_every_typed_flag_among_the_shorthands() {
+        let TypedLabels {
+            net,
+            fs,
+            bind,
+            limit,
+            package,
+            env,
+            forward,
+            gpu,
+            audio,
+            dbus,
+        } = CLI_LABELS;
+        let labelled = [
+            net, fs, bind, limit, package, env, forward, gpu, audio, dbus,
+        ];
+        let passed_through = [
+            "--gui",
+            "--proc",
+            "--notify",
+            "--nixpkgs",
+            "--seccomp",
+            "--device",
+        ];
+        let page = crate::help::page_usage(&["run"]).expect("the `run` page");
+        let (_, list) = page.split_once("typed flags").expect("the sentence");
+        let (list, _) = list.split_once("shorthands").expect("its end");
+        let named: Vec<&str> = list
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .collect();
+        for flag in labelled.into_iter().chain(passed_through) {
+            assert!(named.contains(&flag), "{flag} is missing from: {list}");
+        }
+    }
+
     /// Build a `CliOverrides` from borrowed slices, for terse test call sites.
     #[derive(Default)]
     struct Cli<'a> {

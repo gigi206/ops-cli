@@ -634,7 +634,6 @@ fn resolve_app(
             app.appimage,
             app.binary,
             TrustState::Trusted,
-            false,
             allow_insecure_http,
         );
         apply_fresh_releases(
@@ -887,7 +886,6 @@ fn resolve_app(
             app.appimage,
             app.binary,
             state,
-            !trusted,
             allow_insecure_http,
         );
         apply_fresh_releases(

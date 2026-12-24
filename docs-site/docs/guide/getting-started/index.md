@@ -18,6 +18,6 @@ end on a machine that already has the prerequisites.
 - [Troubleshooting](troubleshooting): the symptoms you are most likely to meet first,
   each pointing at the page that owns the fix.
 
-Once something runs: the [how-to recipes](../how-to/) walk the three paths people
+Once something runs: the [how-to recipes](../how-to/) walk the paths people
 actually take, and [What sbx is (and is not)](../concepts/) states the reference class
 the rest of the guide argues from.

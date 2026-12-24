@@ -544,7 +544,7 @@ fn find_head_end(bytes: &[u8]) -> Option<(usize, usize)> {
 mod tests {
     use super::*;
     use crate::sandbox::control::{
-        CaptureLevel, CaptureRing, LOG_RING_CAP, LogRing, LogSnapshot, LogVerdict,
+        Amended, CaptureLevel, CaptureRing, LOG_RING_CAP, LogRing, LogSnapshot, LogVerdict,
     };
 
     fn ring(level: CaptureLevel, kb: u64) -> Arc<CaptureRing> {
@@ -570,7 +570,7 @@ mod tests {
         fn snapshot(
             &self,
             after: Option<u64>,
-            after_amend: Option<u64>,
+            after_amend: Option<Amended>,
             include_muted: bool,
         ) -> LogSnapshot {
             self.events.flush();
@@ -1055,13 +1055,13 @@ mod tests {
         // A status arriving before the capture is filed must not amend on its own — the capture is
         // what completes the record, and one amendment is what keeps `--follow` from reprinting.
         log.set_status(seq, 200);
-        let snap = log.snapshot(Some(seq), Some(0), false);
+        let snap = log.snapshot(Some(seq), Some(Amended::Any(0)), false);
         assert!(
             snap.events.is_empty(),
             "the status alone does not re-emit an event whose capture is still pending"
         );
         drop(g);
-        let snap = log.snapshot(Some(seq), Some(0), false);
+        let snap = log.snapshot(Some(seq), Some(Amended::Any(0)), false);
         assert_eq!(snap.events.len(), 1, "exactly one re-emission, at filing");
         assert_eq!(snap.events[0].status, Some(200), "carrying the status too");
         assert_eq!(ring.get(&[seq]).0.len(), 1);
@@ -1074,7 +1074,7 @@ mod tests {
         log.set_status(seq, 502);
         drop(g);
         assert!(ring.get(&[seq]).0.is_empty(), "nothing to store");
-        let snap = log.snapshot(Some(seq), Some(0), false);
+        let snap = log.snapshot(Some(seq), Some(Amended::Any(0)), false);
         assert_eq!(
             snap.events.len(),
             1,
@@ -1102,7 +1102,7 @@ mod tests {
             found[0].ws_up.truncated,
             "the tunnel is still open, so what is shown is a prefix and says so"
         );
-        let after_first = log.snapshot(Some(seq), Some(0), false);
+        let after_first = log.snapshot(Some(seq), Some(Amended::Any(0)), false);
         assert_eq!(
             after_first.events.len(),
             1,
@@ -1124,7 +1124,8 @@ mod tests {
             "the tunnel ended, so nothing more was coming"
         );
         assert_eq!(found.len(), 1, "one entry for the exchange, not two");
-        let after_second = log.snapshot(Some(seq), Some(after_first.amend_head), false);
+        let after_second =
+            log.snapshot(Some(seq), Some(Amended::Any(after_first.amend_head)), false);
         assert_eq!(
             after_second.events.len(),
             1,
@@ -1154,7 +1155,7 @@ mod tests {
         // 1. The handshake, at the `101`.
         log.set_status(seq, 101);
         g.file_now();
-        let s = log.snapshot(Some(seq), Some(cursor), false);
+        let s = log.snapshot(Some(seq), Some(Amended::Any(cursor)), false);
         assert_eq!(s.events.len(), 1, "the handshake is shown");
         cursor = s.amend_head;
         lines += 1;
@@ -1162,7 +1163,7 @@ mod tests {
         // 2. The upstream direction fills first — a server-push-heavy stream.
         down.push(&vec![b'd'; 4096]);
         g.file_frames_snapshot();
-        let s = log.snapshot(Some(seq), Some(cursor), false);
+        let s = log.snapshot(Some(seq), Some(Amended::Any(cursor)), false);
         assert_eq!(s.events.len(), 1, "the filled direction is shown");
         cursor = s.amend_head;
         lines += 1;
@@ -1171,7 +1172,7 @@ mod tests {
         //    case a single shared trigger would have swallowed.
         up.push(&vec![b'u'; 4096]);
         g.file_frames_snapshot();
-        let s = log.snapshot(Some(seq), Some(cursor), false);
+        let s = log.snapshot(Some(seq), Some(Amended::Any(cursor)), false);
         assert_eq!(
             s.events.len(),
             1,
@@ -1183,7 +1184,7 @@ mod tests {
         // 4. A filing with nothing new must not cost a line.
         g.file_frames_snapshot();
         assert!(
-            log.snapshot(Some(seq), Some(cursor), false)
+            log.snapshot(Some(seq), Some(Amended::Any(cursor)), false)
                 .events
                 .is_empty(),
             "a transcript that has not changed is not shown again"
@@ -1192,7 +1193,7 @@ mod tests {
         // 5. The tunnel closes. Both directions were already cut at their cap, so nothing changed.
         drop(g);
         assert!(
-            log.snapshot(Some(seq), Some(cursor), false)
+            log.snapshot(Some(seq), Some(Amended::Any(cursor)), false)
                 .events
                 .is_empty(),
             "the tunnel's end adds nothing when it changed nothing"
@@ -1209,7 +1210,7 @@ mod tests {
         let (up, _down) = g.ws_sinks();
         up.push(b"a few frames");
         g.file_frames_snapshot();
-        let s = log.snapshot(Some(seq), Some(0), false);
+        let s = log.snapshot(Some(seq), Some(Amended::Any(0)), false);
         assert_eq!(s.events.len(), 1);
         assert!(
             ring.get(&[seq]).0[0].ws_up.truncated,
@@ -1218,7 +1219,7 @@ mod tests {
 
         drop(g);
         assert_eq!(
-            log.snapshot(Some(seq), Some(s.amend_head), false)
+            log.snapshot(Some(seq), Some(Amended::Any(s.amend_head)), false)
                 .events
                 .len(),
             1,
@@ -1239,7 +1240,7 @@ mod tests {
         g.set_request(b"GET /chat HTTP/1.1\r\n\r\n", &[]);
         let _ = g.ws_sinks();
         g.file_now(); // the handshake, at the `101`
-        let after_handshake = log.snapshot(Some(seq), Some(0), false);
+        let after_handshake = log.snapshot(Some(seq), Some(Amended::Any(0)), false);
         assert_eq!(after_handshake.events.len(), 1);
         drop(g);
         assert!(
@@ -1247,9 +1248,13 @@ mod tests {
             "no frame, no transcript"
         );
         assert!(
-            log.snapshot(Some(seq), Some(after_handshake.amend_head), false)
-                .events
-                .is_empty(),
+            log.snapshot(
+                Some(seq),
+                Some(Amended::Any(after_handshake.amend_head)),
+                false
+            )
+            .events
+            .is_empty(),
             "and no second re-emission"
         );
     }
@@ -1259,7 +1264,7 @@ mod tests {
         let (g, _ring, log) = guard(CaptureLevel::Bodies, 8);
         let seq = g.id;
         drop(g);
-        let snap = log.snapshot(Some(seq), Some(0), false);
+        let snap = log.snapshot(Some(seq), Some(Amended::Any(0)), false);
         assert!(
             snap.events.is_empty(),
             "nothing to show means nothing to re-emit"

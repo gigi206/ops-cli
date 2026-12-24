@@ -205,7 +205,8 @@ fn build_domain(
     widened: &mut BTreeSet<String>,
 ) {
     for (e, host) in events {
-        if is_ws(e) {
+        // A WebSocket is a capability of its own, which `{*}` does not grant.
+        if e.is_ws() {
             rules.insert(format!("{{WS}} {host}"));
         } else {
             rules.insert(format!("{{*}} {host}"));
@@ -230,7 +231,7 @@ fn build_path(
     notes: &mut Vec<String>,
 ) {
     for (e, host) in events {
-        let ws = is_ws(e);
+        let ws = e.is_ws();
         let verb = if ws { "WS" } else { "*" };
         let segs = canonical_segments(e.path.as_deref().unwrap_or(""));
         match segs.first() {
@@ -387,12 +388,6 @@ fn would_ask(policy: &EgressPolicy, e: &LogEvent) -> bool {
     matches!(verdict_for(policy, e), Decision::Ask)
 }
 
-/// Whether this refusal was a WebSocket (evaluated under the `WS` pseudo-verb). A WebSocket is a
-/// distinct capability `{*}` does not grant, so it always yields a `{WS}` rule at the chosen level.
-fn is_ws(e: &LogEvent) -> bool {
-    e.method.as_deref() == Some("WS")
-}
-
 /// The host part of a rule, shaped from the plane that refused the request and its port. The scheme
 /// comes from the event's [`Proto`], never from the port: a cleartext refusal on `:8080` was shaped
 /// `https://h:8080`, a rule that names the inspected plane and so can never admit the cleartext
@@ -508,6 +503,7 @@ mod tests {
             muted: false,
             status: None,
             amend_seq: None,
+            noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
         }
@@ -1407,6 +1403,7 @@ mod tests {
             status: None,
             plane: crate::sandbox::control::Plane::Agent,
             amend_seq: None,
+            noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
         };

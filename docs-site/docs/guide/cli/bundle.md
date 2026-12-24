@@ -7,16 +7,20 @@ description: "List, export, import and remove the reusable tool bundles an app n
 ```
 sbx bundle [<name>...] [--json]
 sbx bundle export [<name>...] [-o|--out <file>] [--out-dir <dir>]
-sbx bundle import <file> [--as <name>] [-f|--force]
+sbx bundle import <file> [--as <new-name>] [-f|--force]
 sbx bundle rm <name>...
 ```
 
-The reusable-tool-bundle surface. Host-side: no launch, no nix, and read-only except
-`import`.
+The reusable-tool-bundle surface. Host-side: no launch, no nix. `import` and `rm` change the global
+config; the listing and `export` only read it.
 
 A bundle is everything one tool needs to be installed and to reach its own
 services: its `packages`, the `env` it reads, its `allow`/`deny`/`mute` egress rules and
-its `[secret]` credential. An app names one with `use = ["<name>"]`. Bundles are
+its `[secret]` credential. It may also carry what **runs**: a `provision` command that finishes the
+install and a `service` run beside the app, both in the cage of an app that names it, and
+`[task.<name>]` operations. Read a bundle file before importing it
+([what a bundle may carry](../configuration/bundles#what-a-bundle-may-carry-and-what-it-may-not)).
+An app names one with `use = ["<name>"]`. Bundles are
 **global-only**, so these commands have no scope flag: they always read the global
 config.
 
@@ -44,11 +48,14 @@ environment entries, egress rules, credentials: so the listing answers "how much
 this bring?" without printing everything.
 
 With names, each bundle's contents print in full: its packages, the **keys** of its
-environment, each egress rule, and each credential's destination host. They print as
+environment, each egress rule, each credential's destination host, and what its
+[`[secret.defaults]`](../configuration/secret#secretdefaults) sets, since its order and resolver
+bindings also say where an app that has none reads its own credentials. They print as
 text: an imported bundle is a file someone else wrote, so a control character, a
 character that reorders a line or a line separator, in any value, is written out as an
 escape (`\x1b`, `\u{202e}`, `\u{2028}`, a line break as `\x0a`) on the line it belongs to.
-`--json` keeps the bytes.
+`--json` keeps the bytes, but gives the credentials as a count and the install step as a boolean:
+read the text form for their hosts and its command.
 
 Environment **values** are not printed here: the listing answers "what does using this
 bring in?", not "what is in it". That is not redaction: `sbx bundle export` writes the
@@ -85,14 +92,14 @@ sbx bundle import frag.toml --as claude-code
 sbx bundle import claude-code.toml --force
 ```
 
-`--as <name>` may be written `--as=<name>`, and a `--` ends the flags, so a file whose name
+`--as <new-name>` may be written `--as=<new-name>`, and a `--` ends the flags, so a file whose name
 begins with `-` can still be read. Its bundle is named with `--as`: a bundle name is 1–64
 characters of `[A-Za-z0-9._-]`, is not `.`/`..`, and does not begin with `-`, which every
 `sbx bundle` verb reads as an option. Nor is it `.sbx`: a `.sbx.toml` is a project's config
 wherever it sits, and no bundle is read from it.
 
 Copies the file into `bundles/<name>.toml`, where the loader reads it. The name comes
-from the file: its own stem, or `--as <name>`. The bytes are copied verbatim, so the
+from the file: its own stem, or `--as <new-name>`. The bytes are copied verbatim, so the
 author's comments survive. Bundles are global-only, and that directory is trusted by its
 location: the deliberate command **is** the consent (an agent inside the cage cannot run
 it), so there is no prompt.
@@ -116,8 +123,10 @@ sbx: warning: replaced bundle `demo`, which declared 1 line the new one does not
      per-machine entry can be read back and re-imported
 ```
 
-Putting the entry back is `sbx bundle import --force ~/.config/sbx/bundles/demo.toml.replaced`.
-A re-import that changes nothing keeps no copy and reports no loss.
+Putting the entry back is `sbx bundle import --force ~/.config/sbx/bundles/demo.toml.replaced`:
+the copy is filed under the name it was kept from, and keeps in its turn the bundle it replaces.
+It goes away with `sbx bundle rm demo`. A re-import that changes nothing keeps no copy and reports
+no loss.
 
 Because an import is the one moment you consciously take in another author's data, a
 bundle that would grant anything beyond the tools it installs and their environment
@@ -136,11 +145,13 @@ in `use`.
 The file is copied as its author wrote it, so the import also warns of what a launch will not
 read in it: an egress rule that does not parse, a `deny` rule or a reservation that names an
 [egress group](net#sbx-net-groups) not there yet, a credential with no source, a declared
-operation the launch would drop, a key sbx does not know. Any of these but an unknown key outside
+operation the launch would drop, a key sbx does not know inside one of its tables. (A key it does
+not know at the top level is refused outright, and nothing is written.) Any of these but an unknown key outside
 a `[secret]` entry makes `sbx config` refuse a write to the file that repairs nothing in it; importing the missing group
 repairs it too. The warning names the first one and the commands to repair it with. A file that
 holds several is repaired one at a time, in any order: each write that takes one out is made, and
-names what is left.
+names what is left. Another warning lists every egress group the bundle references that is not there
+yet, an `allow` or a `mute` entry's included, with the command that imports it.
 
 ```
 sbx: warning: ~/.config/sbx/bundles/demo.toml is refused as it stands (`task.build.stdout`:
@@ -225,10 +236,12 @@ A bundle is inert until an app names it, and the naming is what grants its egres
 credentials:
 
 ```toml
-# ~/.config/sbx/sbx.toml
-[app.my-agent]
+# ~/.config/sbx/apps/my-agent.toml
 cmd = ["claude"]
 use = ["claude-code"]                  # folds in its packages, env, egress rules, secret
+
+[network]
+mode = "deny"                          # the table the bundle's egress rules land in
 ```
 
 ```sh
@@ -254,5 +267,5 @@ is the moment to run `sbx bundle <name>` before wiring it into an app.
 | Code | Meaning |
 |---|---|
 | 0 | success |
-| 1 | the write or the removal failed, or there was nothing to export |
+| 1 | the source file cannot be read, the name exists already and `--force` is not given, the bundle file in place is a link, the write or the removal failed, or there was nothing to export |
 | 2 | usage error, an unknown bundle name, an invalid name, or a file that is not a bundle |

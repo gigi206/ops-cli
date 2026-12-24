@@ -98,15 +98,17 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--observe",
-                "stream a `[sbx:exec]` feed of the processes the command spawns, on stderr — \
-                 sampled, so a command shorter than a poll tick may not appear (non-interactive \
-                 runs under a non-enforcing `[proc]` mode only; watch anything else with `sbx proc \
-                 logs`/`sbx proc live`)",
+                "record what the command does: its processes (`sbx proc logs`) and its file writes in \
+                 the project (`sbx fs logs`). A non-interactive run under a non-enforcing `[proc]` \
+                 mode and with no `[fs] scan` also streams the processes on stderr, as \
+                 `[sbx:exec]` lines. Such a run samples them, so a command shorter than a poll \
+                 tick may not appear",
             ),
             (
                 "--config <toml|@file>",
                 "one-shot config override: inline TOML (or @file) shaped like an sbx.toml, setting \
-                 any field; repeatable, later wins",
+                 almost any field (a declaration such as `distro` or `[task]` is ignored with a \
+                 notice); repeatable, later wins",
             ),
             (
                 "--env KEY=VALUE",
@@ -182,21 +184,24 @@ pub(super) const PAGES: &[Page] = &[
             host filesystem are absent — confidentiality by absence); on a pipe, a\n\
             non-interactive shell reading its script from stdin. An interactive command (a real\n\
             terminal on stdin, not `--detach`) runs under a private controlling terminal too, so\n\
-            a TUI gets job control; a non-tty or detached launch keeps inherited stdio. No other\n\
-            descriptor sbx was started with reaches the cage: it closes them before the launch.\n\n\
-            One-shot overrides let you change any configuration field for a single launch without\n\
-            editing a file. The whole-schema `--config` takes inline TOML (or `@<file>`) shaped\n\
-            exactly like an `sbx.toml`, so it can set any field; the typed flags\n\
+            a TUI gets job control; a non-tty launch keeps inherited stdio, and a detached one reads\n\
+            nothing, writes to its session's log (`sbx session logs`) and exits 0 once the session\n\
+            has started. No other descriptor sbx was started with reaches the cage: it closes them\n\
+            before the launch.\n\n\
+            One-shot overrides change the configuration for a single launch without editing a file.\n\
+            The whole-schema `--config` takes inline TOML (or `@<file>`) shaped exactly like an\n\
+            `sbx.toml`, so it can set almost any field; the typed flags\n\
             `--env`/`--net`/`--gui`/`--proc`/`--notify`/`--nixpkgs`/`--bind`/`--forward`/`--limit`/\n\
-            `--package`/`--seccomp`/`--device`/`--gpu`/`--audio`/`--dbus` are ergonomic shorthands\n\
-            for one field\n\
+            `--package`/`--seccomp`/`--device`/`--fs`/`--gpu`/`--audio`/`--dbus` are ergonomic\n\
+            shorthands for one field\n\
             each. The\n\
             booleans `--gpu`/`--audio`/`--dbus` are optional-value (bare means `true`, or\n\
             `=true`/`=false`); the rest take a\n\
             value. `--net` takes the five bare postures the config's `network = \"…\"` string\n\
             takes (`none`, `shared`, `ask`, `allow`, `deny`), plus two list shorthands that read\n\
             like two of them and mean the reverse: `allow=host1,host2` restricts egress to those\n\
-            hosts (a deny-by-default allowlist) where bare `allow` opens by default with an empty\n\
+            hosts and the read-only built-in set sbx equips itself from (a deny-by-default\n\
+            allowlist) where bare `allow` opens by default with an empty\n\
             deny list, and `deny=host1,host2` mirrors it. An entry in either list may be an\n\
             `@<group>` reference, resolved against the egress groups the global config declares\n\
             (`sbx net groups`), so a launch names the set the policy already names instead of\n\
@@ -204,8 +209,7 @@ pub(super) const PAGES: &[Page] = &[
             warning, and refuses the launch from `deny=` (exit 2), since leaving it out would\n\
             open what it names. So `--net allow` is the posture to reach\n\
             for — the catch-all `--net 'allow=re:.*'` opens the same doors the long way round, and\n\
-            differs only in that each request then carries a visible deciding rule in\n\
-            `sbx net logs` instead of an `allowed-by-default` verdict. A bare posture replaces the\n\
+            `sbx net logs` records the two alike. A bare posture replaces the\n\
             whole `network` field, lists included (so `--net deny` discards a project's allowlist\n\
             rather than tightening it, and bare `ask` waits indefinitely, carrying no\n\
             `ask_timeout`): keep a mode and its rules together in a `--config` blob's `[network]`\n\
@@ -228,8 +232,8 @@ pub(super) const PAGES: &[Page] = &[
             replace;\n\
             collections (`env`/`bind`/`forward`/`limit`/`package`/`seccomp`/`device`/`fs`) union —\n\
             `forward` keyed by its cage port, so naming one already forwarded moves it rather than\n\
-            opening a second hole, and `fs` alone accumulates with its own `SBX_FS` rather than\n\
-            beating it, because a mask only ever takes access away. An override\n\
+            opening a second hole, while `seccomp`/`device`/`fs` keep what their own `SBX_*` names\n\
+            beside what the flag does, so no spelling of `--fs` lifts a mask. An override\n\
             is the final word: it beats a trusted project config and an app's own posture — including\n\
             `--seccomp`/`--device`, which relax the denylist and grant a device a config file gates\n\
             trusted-only (the invoker outranks any config layer, so it may set exactly what a trusted\n\
@@ -275,10 +279,11 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--observe",
-                "stream a `[sbx:exec]` feed of the processes the app spawns, on stderr — sampled, \
-                 so a command shorter than a poll tick may not appear (non-interactive runs under a \
-                 non-enforcing `[proc]` mode only; watch anything else with `sbx proc logs`/`sbx \
-                 proc live`)",
+                "record what the app does: its processes (`sbx proc logs`) and its file writes in the \
+                 project (`sbx fs logs`). A non-interactive run under a non-enforcing `[proc]` mode \
+                 and with no `[fs] scan` also streams the processes on stderr, as `[sbx:exec]` \
+                 lines. Such a run samples them, so a command shorter than a poll tick may not \
+                 appear",
             ),
             (
                 "--net-learn[=domain|path|exact]",
@@ -417,10 +422,16 @@ pub(super) const PAGES: &[Page] = &[
         path: &["search"],
         synopsis: "sbx search <query> [--json]",
         summary: "discover the nix: tools a project can declare, via nixhub",
-        options: &[(
-            "--json",
-            "emit every match, and the versions of the package the query names, as a document",
-        )],
+        options: &[
+            (
+                "<query>",
+                "a package name, which leads with its versions, or a word to look for",
+            ),
+            (
+                "--json",
+                "emit every match, and the versions of the package the query names, as a document",
+            ),
+        ],
         details: "Queries nixhub for tools to declare. A fuzzy query lists matches; a query that\n\
             names a package exactly leads with that package's versions and the lines to\n\
             declare it in `[tools]` or `[packages]`. Host-side and read-only — it resolves\n\
@@ -551,9 +562,9 @@ pub(super) const PAGES: &[Page] = &[
         ],
         details: "The exec-event feed — the processes an agent spawns inside its cage, in order, with the\n\
             time each was first seen. Unlike `sbx proc ls`/`live` (which snapshot the tree of any\n\
-            session), this reads a recorded event stream, so the session must have been launched with\n\
-            observation on: `sbx run --observe` (or `sbx app run <name> --observe`). A session without\n\
-            it is reported as unobserved, not empty.\n\
+            session), this reads a recorded event stream, so the session must have been launched\n\
+            with observation on: `--observe`, a `[proc] mode` other than `off`, or an `[fs] scan`. A\n\
+            session with none of them is reported as unobserved, not empty.\n\
             \n\
             It is the way to watch an observed session from another terminal — and the only way to\n\
             watch a detached (`--detach`) one, which has no terminal for the inline feed. With no id\n\
@@ -563,9 +574,10 @@ pub(super) const PAGES: &[Page] = &[
             events are on disk rather than in the supervisor's memory. With none of this project's\n\
             sessions live, this lists the ones it recorded so that one can be named.\n\
             \n\
-            Each line carries a verdict: `observe` for a non-enforcing `--observe` run (a `/proc`\n\
-            poll, so a process shorter than one tick can be missed), or the real `allow`/`deny`/`ask`\n\
-            under `[proc] mode = enforce`/`ask` (the seccomp supervisor captures every exec exactly).",
+            Each line carries a verdict: `observe` for a non-enforcing run (a `/proc` poll, so a\n\
+            process shorter than one tick can be missed), or, under `[proc] mode = enforce`/`ask` or\n\
+            an `[fs] scan`, the real `allow`/`deny`/`ask`, and `absent` for a refused file that was\n\
+            not there (the seccomp supervisor captures every exec exactly).",
     },
     Page {
         path: &["proc", "pending"],
@@ -580,8 +592,9 @@ pub(super) const PAGES: &[Page] = &[
             verb, lists the parked execs across the live sessions, each with its\n\
             `<session-pid>.<notif-id>` id, the cage pid, how long it has waited, and its path;\n\
             `allow <id>` lets one run, `deny <id>` refuses it (EPERM, never running). A parked\n\
-            exec not decided within the ask timeout is auto-denied (fail-closed), so a process\n\
-            tree never hangs on a stalled decision.",
+            exec not decided within two minutes is auto-denied (fail-closed), so a process tree\n\
+            never hangs on a stalled decision. A session holds at most 256 of them, and refuses the\n\
+            next one at once.",
     },
     Page {
         path: &["proc", "pending", "allow"],
@@ -594,7 +607,7 @@ pub(super) const PAGES: &[Page] = &[
         )],
         details: "The parked exec continues as if no rule had stopped it. The answer is for that\n\
             exec alone and writes nothing: `sbx proc allow` writes a rule. An id the session no\n\
-            longer holds, decided already or auto-denied at the ask timeout, is refused.",
+            longer holds, decided already or auto-denied after two minutes, is refused.",
     },
     Page {
         path: &["proc", "pending", "deny"],
@@ -607,7 +620,7 @@ pub(super) const PAGES: &[Page] = &[
         )],
         details: "The parked exec fails with EPERM and never runs. The answer is for that exec\n\
             alone and writes nothing: `sbx proc deny` writes a rule. An id the session no longer\n\
-            holds, decided already or auto-denied at the ask timeout, is refused.",
+            holds, decided already or auto-denied after two minutes, is refused.",
     },
     Page {
         path: &["proc", "allow"],
@@ -806,9 +819,10 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             A feed that is not recording is **named, with the reason**, before the events. That is\n\
             the point: a feed nothing stood up and a feed with nothing to say both come back empty,\n\
-            and only that line tells them apart. Most sessions record two or three — `proc` and `fs`\n\
-            need `--observe`, `net` a filtering `[network] mode`, `ssh` an `[ssh_agent] allow`,\n\
-            `broker` a `[broker.<name>]`, `signer` a `[[secret]]` with `sign`, `task` a `[task]`\n\
+            and only that line tells them apart. Most sessions record two or three — `proc` needs\n\
+            `--observe`, a `[proc] mode` other than `off` or an `[fs] scan`; `fs` needs `--observe`,\n\
+            `net` a filtering `[network] mode`, `ssh` an `[ssh_agent] allow`, `broker` a\n\
+            `[broker.<name>]`, `signer` a `[[secret]]` with `sign`, `task` a `[task]`\n\
             table.\n\
             \n\
             Rows are ordered by when each event **happened**. A task invocation is therefore placed\n\
@@ -839,12 +853,12 @@ pub(super) const PAGES: &[Page] = &[
             mask by mounting over the path inside the cage, so the host file is never modified,\n\
             moved, or copied.\n\
             \n\
-            `[fs]` is the one security table honored from an untrusted project too: it can only\n\
-            close a path of the project that declares it, and there is no syntax for reopening one.\n\
-            Layers union, so `sbx fs undeny` widens only within the layer it edits, and\n\
-            `sbx config show` prints the effective masks with the layer each came from. A single\n\
-            launch takes one in a `--config` blob, and one declared operation may read through a\n\
-            mask with `[task.<name>] unmask`.\n\
+            These masks are honored from an untrusted project too: they can only close a path of the\n\
+            project that declares them. The two keys of `[fs]` that widen, `git_writable` and\n\
+            `scan_max_kb`, need a trusted layer. Layers union, so `sbx fs undeny` widens only within\n\
+            the layer it edits, and `sbx config show` prints the effective masks, `--global` and\n\
+            `--local` those of one file. A single launch takes one with `--fs deny=<path>`, and one\n\
+            declared operation may read through a mask with `[task.<name>] unmask`.\n\
             \n\
             Unlike its two siblings this family has no `rules` verb and no `--session` form. A mask\n\
             is a mount and a cage's mounts are fixed when it is built, so there is no live overlay to\n\
@@ -880,8 +894,8 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             Layers union and no layer can undo one below it, so this only ever adds. Writing the\n\
             project config re-trusts it (it must be absent or already trusted first) — the gate is\n\
-            about the re-trust, which covers the whole file, not about the mask: `[fs]` is the one\n\
-            security table honored from an untrusted project, because it can only take access away.",
+            about the re-trust, which covers the whole file, not about the mask: a mask is honored\n\
+            from an untrusted project, because it can only take access away.",
     },
     Page {
         path: &["fs", "undeny"],
@@ -890,7 +904,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<path>",
-                "the deny entry to remove — an exact-string match of what was written, as `sbx config show` lists it",
+                "the deny entry to remove — an exact-string match of what the file holds (`sbx config show` lists the normalized form, `prod.key` for `./prod.key`)",
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
@@ -902,8 +916,8 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             This removal **widens what the cage can read**, and it widens only within the layer it\n\
             edits. Masks union across layers, so taking an entry out of the project config leaves a\n\
-            global or app entry for the same path in force; `sbx config show` says which layer set\n\
-            what still stands.",
+            global or app entry for the same path in force; `sbx config show` lists what still\n\
+            stands, and `--global` or `--local` what one file sets.",
     },
     Page {
         path: &["fs", "readonly"],
@@ -940,7 +954,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<path>",
-                "the readonly entry to remove — an exact-string match of what was written, as `sbx config show` lists it",
+                "the readonly entry to remove — an exact-string match of what the file holds (`sbx config show` lists the normalized form, `prod.key` for `./prod.key`)",
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
@@ -980,10 +994,13 @@ pub(super) const PAGES: &[Page] = &[
             watch a detached (`--detach`) one. With no id this project's sole live session is used;\n\
             otherwise name one by its NAME or PID.\n\
             \n\
+            A session that has **ended** is read too, when it ran under `[observe] record`, which\n\
+            keeps its events on disk; without it they go with the session.\n\
+            \n\
             Scope: only the project tree is watched. The per-project nix store and the app home are\n\
             excluded as provisioning/state noise, build/VCS/vendor trees (`.git`, `node_modules`,\n\
-            `target`, `.venv`) are filtered out, and the cage's `/tmp` is a private tmpfs invisible to\n\
-            the host. Precise per-syscall capture (and blocking) is a later increment.",
+            `target`, `.venv`) are filtered out, and the cage's `/tmp` is a private tmpfs invisible\n\
+            to the host.",
     },
     Page {
         path: &["ssh-agent"],
@@ -1027,9 +1044,9 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             Read host-side over a socket under the data directory that is never bound into the\n\
             cage, so the agent can neither read the record of what it asked for nor amend it. The\n\
-            ring lives in the launcher's memory for the life of the session and is never written to\n\
-            disk. A session whose config grants no key has no broker, and is reported as such —\n\
-            distinct from a broker nothing has asked anything of.",
+            ring lives in the launcher's memory for the life of the session, and nothing is written\n\
+            to disk unless `[observe] record` is on. A session whose config grants no key has no\n\
+            broker, and is reported as such — distinct from a broker nothing has asked anything of.",
     },
     Page {
         path: &["secret"],
@@ -1076,6 +1093,10 @@ pub(super) const PAGES: &[Page] = &[
         synopsis: "sbx secret check [<ref>] [-a|--app <name>] [--json]",
         summary: "resolve the credentials without launching, and say which do not",
         options: &[
+            (
+                "<ref>",
+                "a `scheme://locator` to resolve alone, whether an entry names it or not (default: every credential)",
+            ),
             (
                 "--json",
                 "print what came of each credential as a JSON document (never a value)",
@@ -1126,16 +1147,17 @@ pub(super) const PAGES: &[Page] = &[
             `match` pattern or an `enum`) and the variable names in `env_allow`. The program, the\n\
             environment, the credential and the ceilings are the declaration's.\n\
             \n\
-            Every verb takes the thing it is about as its argument — an operation, or an invocation\n\
-            for `stop` and `result` — and `--session <id>` names which session, for the case where more than one\n\
-            is offering operations. An **invocation id** is the number `status` shows while it runs\n\
-            and the one its line in `logs` carries afterwards; it is not a session id.\n\
+            Every verb takes the thing it is about as its argument — an operation, an invocation for\n\
+            `result`, either one for `status`, `show`, `stop` and `logs` — and `--session <id>` names\n\
+            which session, for the case where more than one is offering operations. An **invocation\n\
+            id** is the number `status` shows while it runs and the one its line in `logs` carries\n\
+            afterwards; it is not a session id.\n\
             \n\
             `list`, `secrets` and `run` work both inside the cage (where the agent uses them) and on\n\
-            the host, so an operation is testable exactly as the agent sees it. `status`, `stop`,\n\
-            `result`, `logs` and `run --detach` are **host-only**, and by construction: they live on\n\
-            a socket that is never bound into a cage. The record is not for the recorded party to\n\
-            read, and an invocation id is per session — a cage that could stop one could stop the\n\
+            the host, so an operation is testable exactly as the agent sees it. `status`, `show`,\n\
+            `stop`, `result`, `logs` and `run --detach` are **host-only**, and by construction: they\n\
+            live on a socket that is never bound into a cage. The record is not for the recorded party\n\
+            to read, and an invocation id is per session — a cage that could stop one could stop the\n\
             invocation *you* started. `--detach` is there too because a detached invocation is only\n\
             reachable through those verbs: a caller that could start one without being able to watch\n\
             or end it would be creating invocations nobody owns, several at once.\n\
@@ -1388,22 +1410,25 @@ pub(super) const PAGES: &[Page] = &[
             the timeout fired or a stop ended it, and how long it took. A refusal is recorded too,\n\
             with its reason.\n\
             \n\
-            `seq=` is the invocation's own id — the one `sbx task status` showed while it ran. It is\n\
+            `ID` is the invocation's own id — the one `sbx task status` showed while it ran. It is\n\
             drawn when the invocation starts and the line is written when it ends, so two overlapping\n\
-            invocations appear in the order they finished and their ids can read out of order. A\n\
-            `seq=0` marks a request refused before it was admitted at all.\n\
+            invocations appear in the order they finished and their ids can read out of order. An id\n\
+            of `-` marks a request refused before it was admitted at all.\n\
             \n\
             Neither the command nor any parameter value is recorded: the command is fixed by the\n\
             declaration, and a value can carry a secret. The log is in-RAM, bounded, and dies with\n\
-            the session — and it is not readable from inside the cage, because the recorded party\n\
-            does not get to read the record.",
+            the session unless `[observe] record` keeps it on disk, where `sbx logs <id>` reads it\n\
+            once the session is over. It is not readable from inside the cage, because the recorded\n\
+            party does not get to read the record.",
     },
     Page {
         path: &["plugins"],
         synopsis: "sbx plugins <subcommand> [args...]",
         summary: "inspect and manage plugins and plugin stores",
         options: &[],
-        details: "Host-level — reads the data directory, not a project's config. A resolver plugin\n\
+        details: "Host-level — installed plugins are read from the data directory. `info`,\n\
+            `install`, `store install` and `upgrade` also read the config of the current directory\n\
+            for `[plugin.<name>]`: run them from the project that declares it. A resolver plugin\n\
             declares a `scheme://` sbx can route a secret `from` reference to; a broker and a\n\
             signer are named by their own name, the first fencing a host resource and the second\n\
             forming the credential that authenticates one request.",
@@ -1468,16 +1493,17 @@ pub(super) const PAGES: &[Page] = &[
             The log's bytes go to stdout unchanged, so redirecting captures the agent's output as\n\
             it wrote it; the context line goes to stderr. Unchanged means unescaped: a control\n\
             sequence the agent printed reaches your terminal as it would have in the foreground,\n\
-            and `| cat -v` shows it as text. Two lines are sbx's own, both marked\n\
-            `=== … ===` and both written before the agent's first byte: a header naming the\n\
-            session, its app and its project, which only --all shows, and one\n\
-            `=== sbx trust-drop: … ===` per security field the trust gate dropped from this\n\
-            launch. That note is here because a detached session states its dropped fields on the\n\
-            terminal it is about to lose — this is the only record that outlives it.\n\
-            Logs are keyed by PID and appended to, so a PID the kernel later reuses writes into\n\
-            the same file — the header line separates them and only the most recent session is\n\
-            shown unless you pass --all. Host-side: reads a file, launches nothing. The hundred\n\
-            most recent logs are kept, and a running session's log is never removed.",
+            and `| cat -v` shows it as text. Two kinds of line are sbx's own, marked `=== … ===` and\n\
+            written before the agent's first byte: a header naming the session, its app and its\n\
+            project, which only --all shows, and one `=== sbx trust-drop: … ===` per security field\n\
+            the trust gate dropped from this launch. That note is here because a detached session\n\
+            states its dropped fields on the terminal it is about to lose — this is the only record\n\
+            that outlives it. What sbx says once the agent runs is an ordinary `sbx: warning:` line\n\
+            among the agent's output. Logs are keyed by PID and appended to, so a PID the kernel\n\
+            later reuses writes into the same file — the header line separates them and only the\n\
+            most recent session is shown unless you pass --all.\n\
+            Host-side: reads a file, launches nothing. The hundred most recent logs are kept, and a\n\
+            running session's log is never removed.",
     },
     Page {
         path: &["session", "attach"],
@@ -1498,9 +1524,10 @@ pub(super) const PAGES: &[Page] = &[
             terminal); with `-- command` it runs that command: through a pty when stdin is a\n\
             terminal (interactive, job control), through inherited stdio when it is a pipe or\n\
             script (clean bytes, so it composes with pipes and redirection). The command's exit\n\
-            status becomes sbx's. Either way it re-applies the cage's confinement — the same\n\
-            seccomp denylist, no_new_privs, and dropped capabilities — so it is never a wider\n\
-            hole than the agent. Provisions nothing and reads no config; needs a live session\n\
+            status becomes sbx's. Either way it re-applies the cage's confinement — the full seccomp\n\
+            denylist (what `[seccomp] allow` re-permits stays refused), no_new_privs, and dropped\n\
+            capabilities. The session's `[proc]` and `[fs] scan` rules and its resource limits do\n\
+            not cover it. Provisions nothing and reads no config; needs a live session\n\
             (run `sbx session ls`). A bare shell keeps running until you type `exit`; the agent\n\
             keeps running either way.",
     },
@@ -1678,8 +1705,7 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             --app <name> addresses an app's config: inline (a project .sbx.toml) it reads\n\
             app.<name>.<key>; with -g it reads the top-level key from the app's profile file\n\
-            (apps/<name>.toml). An app name containing a `.` is edited with `sbx config edit`\n\
-            instead.",
+            (apps/<name>.toml).",
     },
     Page {
         path: &["config", "set"],
@@ -1719,8 +1745,7 @@ pub(super) const PAGES: &[Page] = &[
             --app <name> addresses an app's config: inline (a project .sbx.toml) it writes\n\
             app.<name>.<key>; with -g it writes the top-level key into the app's profile file\n\
             (apps/<name>.toml, created if absent). So `set network ask --app demo -g` sets a\n\
-            global app's posture, and `set network.mode ask --app demo -g` tunes its table. An\n\
-            app name containing a `.` is edited with `sbx config edit` instead.\n\
+            global app's posture, and `set network.mode ask --app demo -g` tunes its table.\n\
             \n\
             The trust gate hashes the whole file, so any edit re-arms it: after writing a project\n\
             file you had trusted, a launch stops until you run `sbx trust`. Pass --trust to\n\
@@ -1733,8 +1758,8 @@ pub(super) const PAGES: &[Page] = &[
             file the .sbx.toml here links to is written under the trust of that .sbx.toml. No\n\
             trust is recorded for any other -c file not named .sbx.toml, since a launch reads a\n\
             marker only for a project's .sbx.toml: a write there says so, and --trust records\n\
-            nothing. A timezone and a mask of [fs] need no trust. Array and table fields\n\
-            (binds, an allowlist, secrets, apps) are edited with `sbx config edit`.",
+            nothing. A timezone and a mask of [fs] need no trust. A record with several fields, or a\n\
+            multi-line flake, is easier to write in `sbx config edit`.",
     },
     Page {
         path: &["config", "add"],
@@ -1847,8 +1872,7 @@ pub(super) const PAGES: &[Page] = &[
             --app <name> addresses an app's config: inline (a project .sbx.toml) it removes\n\
             app.<name>.<key>; with -g it removes the top-level key from the app's profile file\n\
             (apps/<name>.toml). So `unset network.mode --app demo -g` drops a global app's mode,\n\
-            leaving a table that inherits it from the parent layer. An app name containing a `.`\n\
-            is edited with `sbx config edit` instead.",
+            leaving a table that inherits it from the parent layer.",
     },
     Page {
         path: &["config", "path"],
@@ -2012,7 +2036,7 @@ pub(super) const PAGES: &[Page] = &[
             flag.)\n\
             \n\
             A posture left entirely at its default is not printed: it says the same thing for\n\
-            every app on the machine, and ten such lines crowd out the few fields that tell this\n\
+            every app on the machine, and eleven such lines crowd out the few fields that tell this\n\
             app from another. They are named together on one line — at their default: proc, gui,\n\
             … — so nothing is hidden without being listed, and --details prints them all in\n\
             place.\n\
@@ -2026,7 +2050,8 @@ pub(super) const PAGES: &[Page] = &[
             reads it host-side at launch), a package's full backend line, a credential's shape and\n\
             sources. --details also carries the allowlist machinery the compact view counts\n\
             instead: the muted hosts, the HTTP/2 designations and the always-allowed built-in set,\n\
-            none of which change what the app can reach.\n\
+            none of which change what the app can reach. The [proc] rules are counted in the\n\
+            compact view and listed one per line with --details.\n\
             \n\
             The nixpkgs line beside the packages is the channel the app's nix: packages and its\n\
             base userland are built from. It is the one field of this view the *directory*\n\
@@ -2034,6 +2059,7 @@ pub(super) const PAGES: &[Page] = &[
             directory, so the same app run from a project with a trusted nixpkgs pin builds\n\
             against that pin, and run from anywhere else against the global channel. Its origin\n\
             tag — (project pin), (global) or (default) — is what says which of the two you got.\n\
+            It reads (override) when SBX_NIXPKGS names the channel instead.\n\
             \n\
             With --json, the same resolved model is printed as a JSON document (warnings\n\
             included as a field) — the machine-readable form the human output renders, already\n\
@@ -2133,11 +2159,12 @@ pub(super) const PAGES: &[Page] = &[
             bundles folded under it — plus its bundles' install steps and the `mise:` set its\n\
             cage equips. What it leaves alone is everything project-wide: the mise engine, the\n\
             project's `nix:` tools, the task tool pool, the project baseline's packages and the\n\
-            distribution image. It also prunes nothing — dropping a lock entry no layer declares\n\
-            any more is a statement about the project, which a roll narrowed to one app never\n\
-            makes. An app name that selects no work is refused with the reason — unknown,\n\
-            unlaunchable, declaring nothing of its own, or not riding the channel you typed —\n\
-            rather than reported as a clean roll of nothing.\n\
+            distribution image. A `mise:` package of the baseline is the exception: the app's cage\n\
+            equips it too, so the copy in the app's home rolls. The roll also prunes nothing —\n\
+            dropping a lock entry no layer declares any more is a statement about the project, which\n\
+            a roll narrowed to one app never makes. An app name that selects no work is refused with\n\
+            the reason — unknown, unlaunchable, declaring nothing of its own, or not riding the\n\
+            channel you typed — rather than reported as a clean roll of nothing.\n\
             \n\
             Naming ONE app also FORCES the install step, exactly as the `provision` verb does: a\n\
             user who typed the name is asking for that app to be re-installed, not polled. Only\n\
@@ -2183,18 +2210,18 @@ pub(super) const PAGES: &[Page] = &[
             until they end. `all` never includes `self`, and `self` takes neither `--app` nor\n\
             `--project`.\n\
             \n\
-            `-n, --dry-run` RESOLVES EVERY CHANNEL THE ROLL WOULD AND WRITES NO LOCK, and nothing\n\
-            is installed or downloaded. It takes the same target, `--app` and\n\
-            `--project`, so it answers for exactly the roll it precedes, and it reports in that\n\
-            roll's words: `from → to`, what is already current, what would be pinned or pruned.\n\
-            What a version means differs by channel. The nixpkgs channel and the mise engine report\n\
-            a nixpkgs revision, not the version of each package built from it; the `nix:` tools and\n\
-            the `mise:` packages report versions; a `flake:` package reports a revision; the image\n\
-            reports a digest.\n\
+            `-n, --dry-run` RESOLVES EVERY CHANNEL THE ROLL WOULD AND WRITES NO LOCK, and nothing is\n\
+            installed. Resolving a channel or a `flake:` still downloads that repository's source.\n\
+            It takes the same target, `--app` and `--project`, so it answers for exactly the roll it\n\
+            precedes, and it reports in that roll's words: `from → to`, what is already current,\n\
+            what would be pinned or pruned. What a version means differs by channel. The nixpkgs\n\
+            channel and the mise engine report a nixpkgs revision, not the version of each package\n\
+            built from it; the `nix:` tools and the `mise:` packages report versions; a `flake:`\n\
+            package reports a revision; the image reports a digest.\n\
             \n\
             The prebuilt backends (`deb`, `appimage`, `tarball`, `binary`) pin a content hash, and\n\
-            only a download computes one, so a dry run downloads nothing and compares URLs: a source\n\
-            that now names another URL is reported with both, and a URL that did not move is\n\
+            only a download computes one, so a dry run downloads none of them and compares URLs: a\n\
+            source that now names another URL is reported with both, and a URL that did not move is\n\
             reported as unverified, since the bytes behind it may still have changed. A resolve\n\
             command that prints the URL already pinned is reported as unchanged, which is the roll's\n\
             own decision there. It runs with the base tools only, without the project's packages,\n\
@@ -2228,7 +2255,8 @@ pub(super) const PAGES: &[Page] = &[
             (
                 "--all",
                 "also collect the shared store across every project (orphaned closures), and\n\
-                 sweep the runtime files of launches that are gone",
+                 sweep the unpacked distribution images nothing names any more and the runtime\n\
+                 files of launches that are gone",
             ),
             ("--prune", "actually reclaim (default is a dry run)"),
             (
@@ -2243,14 +2271,16 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             `--all` additionally collects the shared store — the closures no live project or\n\
             locked channel revision still roots — under an exclusive lock. It also removes the\n\
-            per-launch runtime files (the egress CA and its sockets, the forwarder and portal\n\
-            runtime directories) left behind when a cage ended on a signal rather than exiting\n\
-            cleanly. Every launch already sweeps those, so this matters for a data directory\n\
-            nothing launches from any more. Per-session egress statistics are never swept — they\n\
-            are what `sbx net stats` reads; `sbx net stats --reset` is their purge.\n\
+            unpacked distribution images nothing names any more, and the per-launch runtime files\n\
+            (the egress CA and its sockets, the forwarder and portal runtime directories) left\n\
+            behind when a cage ended on a signal rather than exiting cleanly. Every launch already\n\
+            sweeps those files, so this matters for a data directory nothing launches from any more.\n\
+            Per-session egress statistics are never swept — they are what `sbx net stats` reads;\n\
+            `sbx net stats --reset` is their purge.\n\
             \n\
             With `--all`, a run that collected the shared store succeeds even where this project's\n\
-            store could not be; one that collected neither fails.\n\
+            store could not be; one that collected neither fails. A directory with no store of its\n\
+            own counts as collected.\n\
             \n\
             Removing whole per-project runtime *trees* (a project whose directory is gone, or a\n\
             markerless legacy tree) is `sbx projects rm` — see `sbx help projects`. After a tree\n\
@@ -2359,16 +2389,21 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--force",
-                "proceed although the volume already holds data (never while a sandbox runs)",
+                "proceed although the volume already holds data, or the disk its image is on has less \
+                 room than the data takes (never while a sandbox runs)",
             ),
         ],
         details: "`migrate` is the command that moves a data directory's store, projects and app\n\
-            homes: it copies everything into the volume, checks the copy against the original,\n\
-            and only then switches over, setting the old directory aside under a dated name\n\
-            rather than deleting it. The original stays authoritative for the whole copy, so an\n\
-            interruption before the switch leaves the installation exactly as it was; it asks\n\
-            again for a running sandbox right before the switch, and refuses a volume whose free\n\
-            space it cannot read.\n\
+            homes: it copies everything into the volume, writes it to the disk, checks what landed\n\
+            against the original, and only then switches over, setting the old directory aside\n\
+            under a dated name rather than deleting it. The original stays authoritative for the\n\
+            whole copy, so an interruption before the switch leaves the installation exactly as\n\
+            it was; it asks again for a running sandbox right before the switch.\n\
+            \n\
+            The copy needs room twice: in the volume, and on the disk its image is on, which\n\
+            grows as the copy fills it. It refuses to start short of either, or when it cannot\n\
+            read one; compression makes the copy smaller than the data, so `--force` waives the\n\
+            second.\n\
             \n\
             It refuses while a sandbox is still running from the data directory or from the\n\
             volume, and when the session registry cannot be read to tell; `--force` does not\n\
@@ -2389,8 +2424,8 @@ pub(super) const PAGES: &[Page] = &[
                  (never while a sandbox runs)",
             ),
         ],
-        details: "`use` refuses when the data directory already holds a store, projects or app\n\
-            homes: adopting a volume does not move them, it hides them. It refuses for the same\n\
+        details: "`use` refuses when the data directory already holds a store, projects, app homes\n\
+            or plugins: adopting a volume does not move them, it hides them. It refuses for the same\n\
             reason when sbx already follows another volume — there the data directory holds only\n\
             the pointer, so nothing looks at risk, yet the adopted volume's store would be hidden\n\
             just as silently and `unuse` would return to the plain directory rather than to it.\n\
@@ -2414,8 +2449,9 @@ pub(super) const PAGES: &[Page] = &[
         ],
         details: "Freed space returns to the host in the background rather than the instant a\n\
             file is deleted, so the host figure `status` reports can lag a deletion by a moment.\n\
-            `status` reports that queue as `reclaiming` while it lasts; it drains on its own, and\n\
-            there is nothing to run.",
+            `status` reports as `reclaimable` what the image still carries beyond live data. The\n\
+            part the kernel has queued returns on its own; the rest waits for a `sudo fstrim` on the\n\
+            mount point, which `status` names once the figure reaches a gigabyte.",
     },
     Page {
         path: &["storage", "up"],
@@ -2473,13 +2509,13 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             Sizes count the blocks the filesystem allocates, and count a hardlinked file once —\n\
             a nix store deduplicates identical files, so counting each name would roughly double\n\
-            the figure. Whether a size is exact depends on the filesystem, so the last line says\n\
-            which case this one is. A filesystem that shares storage between files (copy-on-write)\n\
-            reports a store's full size even though a store seeded by a clone shares most of its\n\
-            storage with the store it came from — and the real footprint is smaller still where\n\
-            the filesystem compresses. A block count sees neither saving, so the sizes are stated\n\
-            as upper bounds rather than guessed at; where the filesystem shares nothing, they are\n\
-            exact.\n\
+            the figure. Whether a size is exact depends on the filesystem, so the sentence under the\n\
+            figures says which case this one is. A filesystem that shares storage between files\n\
+            (copy-on-write) reports a store's full size even though a store seeded by a clone shares\n\
+            most of its storage with the store it came from — and the real footprint is smaller\n\
+            still where the filesystem compresses. A block count sees neither saving, so the sizes\n\
+            are stated as upper bounds rather than guessed at; where the filesystem shares nothing,\n\
+            they are exact.\n\
             \n\
             `--shared` asks the filesystem instead. It reads every file's extents (FIEMAP, which\n\
             needs no privilege), adds an `exclusive` column — the file data no other subtree\n\
@@ -2496,9 +2532,10 @@ pub(super) const PAGES: &[Page] = &[
             real on-host cost — after btrfs compression and sharing, the concrete number those\n\
             upper bounds only allude to.\n\
             \n\
-            Read-only: a filesystem walk, no nix, no network, no sandbox. Nothing is\n\
-            reclaimed here — that is `sbx gc --all --prune` for store closures, `sbx projects rm\n\
-            <id>` for a runtime tree, and `sbx app rm <name> --purge` for an app's home.",
+            All but read-only: a filesystem walk and a pair of probe files removed again, no nix, no\n\
+            network, no sandbox. Nothing is reclaimed here — that is `sbx gc --all --prune` for\n\
+            store closures, `sbx projects rm <id>` for a runtime tree, and `sbx app rm <name>\n\
+            --purge` for an app's home.",
     },
     Page {
         path: &["projects"],
@@ -2542,7 +2579,8 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--dead",
-                "sweep every tree whose project directory is gone (dry run unless --yes)",
+                "sweep every `dead` tree: its project directory is gone, the directory that held it is \
+                 not (dry run unless --yes)",
             ),
             (
                 "--markerless",
@@ -2580,13 +2618,14 @@ pub(super) const PAGES: &[Page] = &[
             marks which exist, so it is clear where sbx puts things even before any file is\n\
             created. Under `projects/` it enumerates each project's runtime tree and annotates it\n\
             with a liveness state — `live` (a running session holds it), `idle` (the project\n\
-            directory still exists, just not active), `dead` (the project is gone — removable\n\
-            by `sbx projects rm --dead`), `markerless` (a legacy tree pre-dating marker\n\
+            directory still exists, just not active, or went together with the one that held it),\n\
+            `dead` (the project is gone, the directory that held it is not — removable by `sbx\n\
+            projects rm --dead`), `markerless` (a legacy tree pre-dating marker\n\
             recording), `unknown` (the session registry could not be read, so no tree's\n\
             liveness was established), or `unreadable` (its marker is there and cannot be read,\n\
             or names no usable path, so its project is unknown) — plus the last-used date, and (via `sbx projects list`) its size. Under `apps/`\n\
-            it lists each global app home, and under the config\n\
-            `apps/` each imported profile. Read-only: no trust gate, no network. For the config\n\
+            it lists each global app home, and under the config root each imported profile,\n\
+            bundle and host group. Read-only: no trust gate, no network. For the config\n\
             files in resolution order, see `sbx config path`.",
     },
     // ---- app subcommands ----------------------------------------------------------
@@ -2615,10 +2654,11 @@ pub(super) const PAGES: &[Page] = &[
             app reads the pool `sbx run` fills, whose copy the project's roll moves.\n\n\
             What it leaves alone is everything that belongs to the project rather than to this\n\
             app: the mise engine, the project's `nix:` tools, the task tool pool, the baseline's\n\
-            packages, and the distribution image, which no app can declare. It also prunes\n\
-            nothing — dropping a lock entry no layer declares any more is a statement about the\n\
-            project, and a roll narrowed to one app never makes one, so another app's pin is never\n\
-            touched.\n\n\
+            packages, and the distribution image, which no app can declare. A `mise:` package of the\n\
+            baseline is the exception: this app's cage equips it too, so the copy in its home rolls.\n\
+            The roll also prunes nothing — dropping a lock entry no layer declares any more is a\n\
+            statement about the project, and a roll narrowed to one app never makes one, so another\n\
+            app's pin is never touched.\n\n\
             The install step runs without a further flag and is FORCED past its own guard: naming\n\
             one app is a request to re-install it, not to poll it. Only an unscoped `sbx upgrade`\n\
             leaves each guard in charge, where forcing would mean a cage and a download for every\n\
@@ -2630,7 +2670,7 @@ pub(super) const PAGES: &[Page] = &[
             clean roll of nothing: unknown, never launchable, or declaring no packages and no\n\
             install step of its own.\n\n\
             `-n, --dry-run` reports what this roll would move and does none of it, exactly as\n\
-            `sbx upgrade --app <name> --dry-run`: no lock is written, nothing is downloaded, and the\n\
+            `sbx upgrade --app <name> --dry-run`: no lock is written, nothing is installed, and the\n\
             install step is named rather than run. `sbx upgrade` describes what each channel can and\n\
             cannot report without applying.",
     },
@@ -2806,7 +2846,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--drop <entry>",
-                "take this entry of each home, named as `sbx app show` lists it (repeatable)",
+                "also take this entry of each home, named as `sbx app show` lists it (repeatable)",
             ),
             (
                 "--reset",
@@ -2823,8 +2863,8 @@ pub(super) const PAGES: &[Page] = &[
             covered. Declared tools, the app's login/session state, and any `nix:`/`deb:`/`flake:`\n\
             build are left untouched. To remove the whole home instead, see `sbx app rm --purge`.\n\
             \n\
-            `--drop <entry>` takes one entry of each home, named relative to the home exactly as\n\
-            `sbx app show` lists it (`.rustup`, `.local/share/pnpm`). Nothing about the name is\n\
+            `--drop <entry>` also takes one entry of each home, named relative to the home exactly\n\
+            as `sbx app show` lists it (`.rustup`, `.local/share/pnpm`). Nothing about the name is\n\
             interpreted: what a directory holds is yours to judge, which is why `show` lists a home\n\
             rather than sorting it — an app's own data and a package manager's downloads sit side by\n\
             side and their names do not tell them apart. A name that resolves outside the home is\n\
@@ -2886,21 +2926,21 @@ pub(super) const PAGES: &[Page] = &[
             ("--json", "emit the detail as a JSON document for scripting"),
         ],
         details: "The realized-on-disk detail for one app: its profile source, its isolated home(s) with\n\
-            on-disk size (and the mise-tools share broken out), and each declared package annotated\n\
-            with whether it is actually installed. A `mise:` tool is read from the app's home; a\n\
-            `deb:`/`appimage:`/`tarball:`/`binary:` build lives in the per-project nix store, so it\n\
-            is reported as pinned in N project tree(s) (see `sbx projects show`); a `nix:` or remote\n\
-            `flake:` package as built in the N tree(s) where this app's own launch built it; an\n\
-            inline `[flakes.<name>]` one by the out-link its build leaves in the home. A place\n\
-            those trees are read from that cannot be read is an error naming it, not a package\n\
-            reported `not installed`. A package a launch would not provision because an untrusted\n\
-            layer declared it reads `withheld`, distinct from `not installed`. Every size in the\n\
-            disk breakdown is the size of the **data** held, not the space removing it returns: a\n\
-            compressing volume stored those bytes smaller, and a block shared with another tree\n\
-            survives until its last reference goes; `sbx storage status` reports what the volume\n\
-            holds. Read-only: no trust gate, no launch, no network. For the app's *declared*\n\
-            configuration with provenance, see `sbx config show --app <name>`; for the full\n\
-            realized state of a project tree, `sbx projects show <id>`.",
+            on-disk size (and what each one holds, largest first), and each declared package\n\
+            annotated with whether it is actually installed. A `mise:` tool is read from the app's\n\
+            home; a `deb:`/`appimage:`/`tarball:`/`binary:` build lives in the per-project nix\n\
+            store, so it is reported as pinned in N project tree(s) (see `sbx projects show`); a\n\
+            `nix:` or remote `flake:` package as built in the N tree(s) where this app's own launch\n\
+            built it; an inline `[flakes.<name>]` one by the out-link its build leaves in the home.\n\
+            A place those trees are read from that cannot be read is an error naming it, not a\n\
+            package reported `not installed`. A package a launch would not provision because an\n\
+            untrusted layer declared it reads `withheld`, distinct from `not installed`. Every size\n\
+            in the disk breakdown is the size of the **data** held, not the space removing it\n\
+            returns: a compressing volume stored those bytes smaller, and a block shared with\n\
+            another tree survives until its last reference goes; `sbx storage status` reports what\n\
+            the volume holds. Read-only: no trust gate, no launch, no network. For the app's\n\
+            *declared* configuration with provenance, see `sbx config show --app <name>`; for the\n\
+            full realized state of a project tree, `sbx projects show <id>`.",
     },
     // ---- test subcommands ---------------------------------------------------------
     Page {
@@ -2961,8 +3001,9 @@ pub(super) const PAGES: &[Page] = &[
             so `deny` and `readonly` apply from an untrusted project too. The two gated keys are\n\
             `scan_max_kb`, which raises how much of a file the content lens reads past, and\n\
             `git_writable`, which lifts the read-only default on what git reads in the project\n\
-            (`.git/hooks/`, `.git/config`, a `.git` file). Those defaults, and the project config\n\
-            and its mise files, are reported as protected by sbx itself. No launch, no nix.",
+            (`.git/hooks/`, `.git/config`, a `.git` file, `.git/modules/`). Those defaults, and the\n\
+            project config and its mise files, are reported as protected by sbx itself. No launch,\n\
+            no nix.",
     },
     Page {
         path: &["test", "proc"],
@@ -3035,7 +3076,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["bundle"],
-        synopsis: "sbx bundle [<name>…] [--json] | sbx bundle export|import …",
+        synopsis: "sbx bundle [<name>…] [--json] | sbx bundle export|import|rm …",
         summary: "list reusable tool bundles, or show one in full",
         options: &[
             (
@@ -3049,14 +3090,17 @@ pub(super) const PAGES: &[Page] = &[
             and its `[secret]` credential. An app names one with `use = [\"<name>\"]` and it is folded\n\
             in before resolution — so an orchestrator that drives another agent's CLI states that\n\
             agent's requirements once instead of copying them, and the copies cannot drift apart.\n\
+            It may also carry what RUNS: a `provision` command that finishes the install and a\n\
+            `service` run beside the app, both in the cage of an app that names it, and\n\
+            `[task.<name>]` operations. Read a bundle file before importing it.\n\
             A bundle carries NOTHING about the shape of the cage: no `cmd`, no `binds`, `forward`,\n\
             `devices`, `ssh_agent`, `seccomp` or `limits`, and none of the postures (`network` mode,\n\
             `gui`, `gpu`,\n\
             `audio`, `dbus`, `proc`, `home_scope`) — using one can add a tool, its environment, its\n\
             egress and its credential, never widen what the cage exposes of the host. Bundles are\n\
             global-only (like egress groups), so this command has no scope flag: each bundle is a file\n\
-            under `bundles/<name>.toml` beside the global config, named by that file. Read-only\n\
-            (except `import`), no launch, no nix.",
+            under `bundles/<name>.toml` beside the global config, named by that file. `import` and\n\
+            `rm` change it; the listing and `export` only read it. No launch, no nix.",
     },
     Page {
         path: &["bundle", "export"],
@@ -3109,12 +3153,12 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["bundle", "import"],
-        synopsis: "sbx bundle import <file> [--as <name>] [-f|--force]",
+        synopsis: "sbx bundle import <file> [--as <new-name>] [-f|--force]",
         summary: "file a bundle under bundles/<name>.toml",
         options: &[
             ("<file>", "a bundle file (e.g. from `sbx bundle export`)"),
             (
-                "--as <name>",
+                "--as <new-name>",
                 "file it under <name> instead of the source file's name",
             ),
             (
@@ -3123,7 +3167,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
         ],
         details: "Copies the file into `bundles/<name>.toml` beside the global config, where the loader\n\
-            reads it. The name comes from the file — its own stem, or `--as <name>` — so one name\n\
+            reads it. The name comes from the file — its own stem, or `--as <new-name>` — so one name\n\
             lives in one place; the bytes are copied verbatim, so the author's comments survive.\n\
             Bundles are global-only, and that directory is trusted by location — the deliberate\n\
             command is the consent (an agent in the cage cannot run it), so there is no prompt.\n\
@@ -3185,12 +3229,12 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["net", "groups", "import"],
-        synopsis: "sbx net groups import <file> [--as <name>] [-f|--force]",
+        synopsis: "sbx net groups import <file> [--as <new-name>] [-f|--force]",
         summary: "file an egress group under net-groups/<name>.toml",
         options: &[
             ("<file>", "a group file (e.g. from `sbx net groups export`)"),
             (
-                "--as <name>",
+                "--as <new-name>",
                 "file it under <name> instead of the source file's name",
             ),
             (
@@ -3199,7 +3243,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
         ],
         details: "Copies the file into `net-groups/<name>.toml` beside the global config, where the loader\n\
-            reads it. The name comes from the file — its own stem, or `--as <name>` — and the bytes\n\
+            reads it. The name comes from the file — its own stem, or `--as <new-name>` — and the bytes\n\
             are copied verbatim, so the author's comments survive. Groups are global-only, and that\n\
             directory is trusted by location — the deliberate command is the consent (an agent in the\n\
             cage cannot run it), so there is no prompt. A name that already exists is refused\n\
@@ -3561,10 +3605,12 @@ pub(super) const PAGES: &[Page] = &[
             ("--json", "emit the counters as JSON"),
         ],
         details: "Reports, per destination host, how many requests this project's launches allowed,\n\
-            denied by a rule (or an `ask` decision), or had blocked by a security guard — SSRF, an\n\
-            outbound-secret tripwire, or a domain-fronting host mismatch. Each request is counted\n\
-            once. Counters accrue while a filtering posture (deny / allow / ask) runs and persist after\n\
-            the session; they are owner-only under the data dir. Transport/protocol failures (DNS, an\n\
+            denied by a rule (or an `ask` decision), or had blocked by a guard or a ceiling of the\n\
+            proxy's — SSRF, the outbound-secret tripwire, a domain-fronting host mismatch, a\n\
+            destination or a credential held for other programs, a signer that refused, or a limit\n\
+            reached. Each request is counted once. Counters accrue while a filtering posture (deny /\n\
+            allow / ask) runs and persist after the session; they are owner-only under the data dir.\n\
+            Transport/protocol failures (DNS, an\n\
             unreachable upstream, a malformed request) are not a policy verdict and are not counted.\n\
             Recording is on by default; a trusted `[network] stats = false` turns it off. Host-side\n\
             and read-only — no launch, no nix, no network.",
@@ -3578,7 +3624,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "-a, --app <name>",
-                "scope to the sessions of that app, not the whole project",
+                "only the sessions of that app; without it, every running session, whatever its project",
             ),
             (
                 "--host <h>",
@@ -3634,17 +3680,17 @@ pub(super) const PAGES: &[Page] = &[
             method, path, verdict, and the reason category. It is read from the same control sockets\n\
             `sbx net pending` uses, and `sbx net log` is an accepted alias.\n\
             \n\
-            LIVE-ONLY: the log lives in the running session's memory and is NEVER written to disk;\n\
-            once the session exits, nothing remains. It shows a session while it runs (watch it\n\
-            from another terminal), not after. Only a filtering posture (`deny`/`allow`/`ask`) has a\n\
-            proxy, so only those sessions have a log. Under `--follow`, a session that ends\n\
-            waits for the follow's next read, at most two seconds, before its log goes, so what\n\
-            arrived since the last read (often the status and traffic of the last exchange) is\n\
-            shown. A session that starts and ends between two polls is never read, and a follow\n\
-            whose next read would come later than that is not waited for. A session that takes\n\
-            the PID of one that ended between two polls shows as that one ending, then is read\n\
-            from the start of its log. A session the opening listing could not read is held to\n\
-            `-n` when a poll first reads it.\n\
+            LIVE-ONLY: the log lives in the running session's memory and goes with it. Nothing is\n\
+            written to disk unless `[observe] record` asked for it, and `sbx logs <id>` reads that\n\
+            record back. This verb shows a session while it runs (watch it from another terminal),\n\
+            not after. Only a filtering posture (`deny`/`allow`/`ask`) has a proxy, so only those\n\
+            sessions have a log. Under `--follow`, a session that ends waits for the follow's next\n\
+            read, at most two seconds, before its log goes, so what arrived since the last read\n\
+            (often the status and traffic of the last exchange) is shown. A session that starts and\n\
+            ends between two polls is never read, and a follow whose next read would come later than\n\
+            that is not waited for. A session that takes the PID of one that ended between two polls\n\
+            shows as that one ending, then is read from the start of its log. A session the opening\n\
+            listing could not read is held to `-n` when a poll first reads it.\n\
             \n\
             Verdicts are a superset of `sbx net stats`: allow, deny, blocked (a security/protocol\n\
             guard), and `error` — a request that was allowed but did not complete (DNS failure, an\n\
@@ -3652,15 +3698,16 @@ pub(super) const PAGES: &[Page] = &[
             stats counters, so the log's lines do not reconcile with `sbx net stats` totals.\n\
             \n\
             `--with-status` adds the upstream HTTP status (200/404/5xx) the server answered — for a\n\
-            completed L7 (inspected `https://`) request only; an L4 (`tcp://`) splice, a refusal, or\n\
-            an error shows `-` (no HTTP response to read). This is the server's answer to a delivered\n\
-            request, distinct from the egress verdict: an allowed request can still get a 404. Under\n\
-            `--follow --with-status`, an event whose response has not yet returned first appears with\n\
-            no status, then reappears once, carrying its status and tagged `update`, when the response\n\
-            lands (a live `tail` cannot un-print a line, so the status arrives as a follow-up); the\n\
-            one-shot listing shows each event's status directly. Under `--json`, each object carries\n\
-            `seq`, the event's number in its session, and under `--follow` also `update`, true on an\n\
-            event shown again: leaving those out counts each request once.\n\
+            completed L7 (inspected `https://` or `http://`) request only; an L4 (`tcp://`) splice,\n\
+            a refusal, or an error shows `-` (no HTTP response to read). This is the server's answer\n\
+            to a delivered request, distinct from the egress verdict: an allowed request can still\n\
+            get a 404. Under `--follow --with-status`, an event whose response has not yet returned\n\
+            first appears with no status, then reappears once, carrying its status and tagged\n\
+            `update`, when the response lands (a live `tail` cannot un-print a line, so the status\n\
+            arrives as a follow-up); the one-shot listing shows each event's status directly. Under\n\
+            `--json`, each object carries `seq`, the event's number in its session, and under\n\
+            `--follow` also `update`, true on an event shown again: leaving those out leaves one\n\
+            object per event.\n\
             \n\
             A WebSocket is flagged `ws` on its line (it opens with a `101` status, which only an\n\
             upgrade produces) — shown even without `--with-status`, since a long-lived bidirectional\n\
@@ -3716,17 +3763,17 @@ pub(super) const PAGES: &[Page] = &[
             per exchange count, and by a total byte budget past which the OLDEST captures are\n\
             dropped — the drop is reported, and a body that was cut is marked, never trimmed in\n\
             silence (at its cap, or because the exchange was filed while more was still arriving —\n\
-            a prefix is never shown as if it were whole). Like the log itself it lives only in the\n\
-            running session\'s memory: never written to disk, never bound into the cage, gone when\n\
-            the session exits.\n\
+            a prefix is never shown as if it were whole). Unlike the log, which `[observe] record`\n\
+            can keep, it lives only in the running session\'s memory: never written to disk, never\n\
+            bound into the cage, gone when the session exits.\n\
             \n\
             `--follow` prints the current listing, then appends new events as they happen (a\n\
             `tail -f`) until Ctrl-C, polling every `--interval` seconds (default 1). If the ring\n\
             overflowed between polls the dropped count is announced, never silently skipped; a\n\
             session that ends is noted. The append shape is pipe-friendly, and `--json` streams one\n\
             event object per line. An exchange whose traffic is still being captured appears first\n\
-            as a bare line, then once more — complete, with its status and its traffic — when it\n\
-            finishes, so a followed exchange is never printed piecemeal.\n\
+            as a bare line, then once more — complete, with its traffic, and its status under\n\
+            `--with-status` — when it finishes, so a followed exchange is never printed piecemeal.\n\
             Host-side and read-only — no launch, no nix, no network.",
     },
     Page {
@@ -3736,7 +3783,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "-a, --app <name>",
-                "scope to the sessions of that app, not the whole project",
+                "only the sessions of that app; without it, every running session, whatever its project",
             ),
             (
                 "-i, --interval <secs>",
@@ -3882,9 +3929,10 @@ pub(super) const PAGES: &[Page] = &[
             "the plugin's install name (the token `rm` takes); every one when omitted",
         )],
         details: "Re-hashes each plugin's tree and compares it against the digest its origin\n\
-            record holds. Exit 1 means a tree changed — and only that; a name that names no\n\
-            installed plugin is a usage error (2), and a plugin with no recorded digest is\n\
-            reported plainly without failing the command.\n\
+            record holds. Exit 1 means a tree changed, or that one or the directory it is\n\
+            in could not be read, and only that; a name that names no installed plugin is a\n\
+            usage error (2), and a plugin with no recorded digest is reported plainly without\n\
+            failing the command.\n\
             \n\
             This detects drift — a plugin edited in place and forgotten, a careless third\n\
             party — not an attacker: the record lives in the same owner-only directory as\n\
@@ -3946,9 +3994,12 @@ pub(super) const PAGES: &[Page] = &[
     Page {
         path: &["plugins", "store", "publish"],
         synopsis: "sbx plugins store publish <dir> --key <key-file> [--rev <n>]",
-        summary: "sign a directory of plugins into a store",
+        summary: "sign a store repository's plugins into its catalogue",
         options: &[
-            ("<dir>", "a directory of resolver plugins to sign"),
+            (
+                "<dir>",
+                "the store repository, holding its plugins of every kind under `plugins/`",
+            ),
             (
                 "--key <key-file>",
                 "the signing key (reused if it exists, else generated owner-only)",

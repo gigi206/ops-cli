@@ -74,7 +74,8 @@ live session with its project beside it, so that is one you were shown and chose
 `--follow` on a finished session says there is nothing writing the record any more and shows it
 once. A record that hit the size cap says its last events are missing, the way a live view says how
 many events fell off the ring. A PID the kernel wrapped round onto names more than one record; the
-newest is shown, and the view says that a choice was made.
+newest is shown, and the view says that a choice was made. Under `--json` both are said on standard
+error.
 
 `sbx logs` looks a session up across **every** feed's records, not just one: a launch with a broker
 and no `--observe` writes a broker record and no exec record, and resolving on a single feed would
@@ -85,8 +86,8 @@ make that session unnameable.
 The **egress plane** is the one feed that revises what it already said: a request's upstream status
 arrives after the decision was recorded, and an append-only file cannot rewrite the line it landed
 on. It writes a second `amend` line instead, which the reader replays onto the event it names; a
-credential noticed crossing an open tunnel is written the same way, the moment it is noticed. The
-traffic capture is not in the record: it lives in its own store and stays there.
+credential noticed crossing an open tunnel is written the same way, the moment it is noticed, and
+reads back as a [`secret` line](../cli/logs#what-it-shows). The traffic capture is not in the record: it lives in its own store and stays there.
 
 A **muted** refusal (`mute`, the `dontaudit` rule) is counted and never written. In memory a muted
 flood is kept in a ring of its own so it cannot evict a real event; on disk it would evict nothing
@@ -102,12 +103,12 @@ running session, so a finished one's invocations are read through `sbx logs <id>
 
 ## Discarding one
 
-There is no verb for it. A record lives at `<data>/<dir>/record-<pid>-<incarnation>.log` (`sbx
-storage status` prints where `<data>` is), and `rm` on that path is the way. The directory is the
-feed's own, and two of them are not named after the feed: `proc/`, `fs/`, `ssh-agent/`, `broker/`,
-`signer/`, then `egress/` for `net` and `tasks/` for `task`. `sbx gc` deliberately
-leaves records alone: a sweep keyed on liveness would delete one at the moment it became the only
-answer left.
+There is no verb for it. A record lives at `<data>/<dir>/record-<pid>-<incarnation>.log`
+([`sbx path`](../cli/path) prints where `<data>` is), and `rm` on that path is the way. The
+directory is the feed's own, and two of them are not named after the feed: `proc/`, `fs/`,
+`ssh-agent/`, `broker/`, `signer/`, then `egress/` for `net` and `tasks/` for `task`. `sbx gc`
+deliberately leaves records alone: a sweep keyed on liveness would delete one at the moment it
+became the only answer left.
 
 ## Why it is off by default
 
@@ -115,8 +116,11 @@ Two reasons, and the first is about credentials.
 
 The process lens records the cage's own command lines. A secret passed as an argument is in one,
 and in memory that secret died when the session did. On disk it does not, so every line is
-substituted against the credentials this launch knows before it is written: a value the launch
-resolved appears as `${NAME}`, never as itself.
+substituted against the credentials this launch knows before it is written: a header credential
+the launch resolved, or the secret of a [`[broker.<name>]`](broker), appears as `${NAME}`. A value
+that the length cap on a line cuts in two is named the same way when four bytes of it or more are
+left. A value shorter than the [`[redact] min_len`](../secrets/redaction#the-length-floor) floor
+(8 bytes by default) is not covered.
 
 That substitution is against what is known **at the moment of the write**. A credential the launch
 resolves later cannot reach back into a line already on disk. The window is small (secrets are

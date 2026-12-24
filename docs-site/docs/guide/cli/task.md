@@ -27,10 +27,12 @@ any [name that names nothing](../reference/exit-codes#a-name-that-names-nothing-
 a `--session` no live session answers to. A session that could not be asked is not such a name:
 `sbx task show <name>` exits 1 when no session answered and one could not be read, its socket
 gone, its answer cut off before its end, or nothing heard from it for ten seconds. Nor is a session that could not say what it declares:
-`sbx task secrets`, `status`, `logs` and `stop` name it and exit 1 rather than refuse an operation
-it may declare, and pass over a session that has ended since. `--session` is host-only, since a cage reaches exactly
-one plane, its own (the plane address travels as `SBX_TASK_SOCKET`, which is also how `--session` is refused inside a cage rather than
-silently dropped). `status`, `stop`, `result`, `logs` and `run --detach` are **host-only**, by
+`sbx task list`, `secrets`, `status`, `logs` and `stop` name it and exit 1 rather than refuse an
+operation it may declare, and pass over a session that has ended since. Across several sessions,
+`list`, `secrets`, `status` and `logs` name one that did not answer on standard error and show what
+the others hold; they do not say that nothing is there while one is missing. `--session` is host-only, since a cage reaches exactly
+one plane, its own (the plane address travels as `SBX_TASK_SOCKET`): inside a cage `list` and
+`secrets` refuse it, and `run` accepts it and ignores it. `status`, `show`, `stop`, `result`, `logs` and `run --detach` are **host-only**, by
 construction first: they live on a second socket that is never bound into a cage, and that socket
 also refuses a caller outside `sbx`'s own PID namespace, should a mount show it to a cage. The record is not
 for the recorded party to read, and an invocation id is per session: a cage able to stop one could
@@ -63,10 +65,11 @@ credential is attached host-side, so an operation succeeds where a direct attemp
 It is the same file rather than a second one on purpose: another file would only be read by a
 process that already knew to look for it, which is the problem being solved.
 
-This discloses nothing new. Every line of it is what [`list`](#list) and [`secrets`](#secrets)
-already answer to anyone in the cage: names, descriptions, parameter bounds, and the **names** of
-the credentials an operation carries. Never a value, and never a source locator: a `sops://` path
-would be a disclosure the socket itself refuses to make.
+The names, the descriptions and the **names** of the credentials an operation carries are what
+[`list`](#list) and [`secrets`](#secrets) already answer to anyone in the cage. The parameter bounds
+are written here alone, so that a caller can form a value that will be accepted. Never the value of
+a credential, and never a source locator: a `sops://` path would be a disclosure the socket itself
+refuses to make.
 
 The listing is written at launch; `sbx task list` stays the live view (it is where a
 `missing-tools=` warning appears, since the tool pool is filled after the file is written).
@@ -119,7 +122,7 @@ $ sbx task list
 session 318106 — /home/you/work/api
 NAME       PARAMS  TIMEOUT  STDOUT  STDERR  OUTPUT  DESCRIPTION
 db-query   sql         20s  show    show    -       Read-only SQL against staging
-nightly    -           1h   show    hide    yes     Dump the reporting tables
+nightly    -         3600s  show    hide    yes     Dump the reporting tables
 sbx: note: an operation marked OUTPUT writes into /opt/sbx/task-out/<operation>
 ```
 
@@ -151,7 +154,7 @@ session 318106 — /home/you/work/api
 NAME       PARAMS  TIMEOUT  DECLARED IN  DESCRIPTION
 db-query   sql         20s  project      Read-only SQL against staging
 gh-issue   repo        30s  bundle:gh    List a repository's issues
-deploy     env         5m   app:agent    Roll the staging deployment
+deploy     env        300s  app:agent    Roll the staging deployment
 ```
 
 The values are `global`, `project`, `app:<name>` and `bundle:<name>`: the `kind:name` spelling
@@ -203,11 +206,11 @@ $ sbx task secrets
 session 318106 — /home/you/work/api
 NAME        OPERATION  DELIVERY               DESCRIPTION
 PGPASSWORD  db-query   env (raw)              staging database password
-gh_token    gh-issue   wire -> api.github.com
+gh_token    gh-issue   wire -> https://api.github.com
 ```
 
 `DELIVERY` is the field to read: `env (…)` means the command's own environment carries the value,
-while `wire -> <host>` means sbx attaches it to the request and the command never holds it at all.
+while `wire -> <destination>` means sbx attaches it to the request and the command never holds it at all.
 
 A credential's name is what a substituted value is reported as (`${PGPASSWORD}`) if it ever reaches
 the output, so keep names non-sensitive.
@@ -226,7 +229,7 @@ Invoke one operation.
 | `-e`, `--env KEY=VALUE` | a variable the declaration's `env_allow` permits; repeatable |
 | `--detach` | start it and print its invocation id instead of waiting (host-side only) |
 | `--session <id>` | which session to run in (host-side, when several offer operations) |
-| `--json` | print the whole result as one JSON document on stdout, streams included |
+| `--json` | print the whole result as one JSON document on stdout, streams included (host-side only) |
 
 ```
 $ sbx task run db-query --param sql="SELECT id FROM users"
@@ -295,12 +298,14 @@ are substituted exactly as the output is, so a credential a command spelled into
 back named rather than in the clear, and `output` is
 `{"path": …, "bytes": …}` when the operation declares one. A refusal is a document too: `error` says
 why and `exit` is `null`, because nothing ran; the exit code is still 125. `id` is `null` only when
-the plane declined before admitting the request (an exhausted quota), where no invocation exists to
-name. `task` is `null` only from [`result`](#result), when the session no longer knows which operation
+the plane declined before admitting the request (an exhausted quota, or an operation the session
+does not declare), where no invocation exists to name. From [`result`](#result), `error` says why
+there is no result to give, which does not mean that nothing ran: the invocation may be running
+still. `id` is then the one you asked for. `task` is `null` only from [`result`](#result), when the session no longer knows which operation
 the invocation ran.
 
-Inside a cage the client stays as it is: it prints the same raw fields it always has, one per line.
-An agent parses that; a person reads this.
+Inside a cage `--json` is refused, as `--detach` is. `run` prints the streams there, and what sbx
+says goes to stderr, as on the host; `list` and `secrets` print the raw fields, one entry per line.
 
 **A caller that leaves ends its invocation.** Ctrl-C, a closed terminal or a `timeout` around
 `sbx task run` stops the operation on the same terms as [`stop`](#stop), from inside a cage as from
@@ -435,14 +440,15 @@ session 4081336 — /home/you/work/api
 id           7
 operation    nightly-dump
 state        running
-elapsed_ms   42310
+elapsed      42.3s
 pid          318204
 command      /nix/store/…/pg_dump --schema-only reporting
 description  Dump the reporting tables
 declared     /nix/store/…/pg_dump --schema-only {schema}
 declared in  project
 parameters   schema
-timeout      1h
+{schema}     matching ^[a-z_]+$; required
+timeout      60m00s
 max_output   65536  (sbx default)
 stdout       show
 stderr       hide
@@ -455,6 +461,11 @@ For an invocation that is over it reports what the log kept, how it ended, when,
 then the same declaration, because an invocation *is* its declaration plus what one run of it did.
 Naming an operation rather than an id gives the declaration alone.
 
+A field the declaration leaves out has no line, and neither has an empty one, but for `spawn = []`:
+it confines the command to itself, so it reads `(nothing beside the command)`. A line per parameter
+says what its value must satisfy. The variables the declaration fixes in `env` are shown by name
+(`env names`), never with their value.
+
 A [detached](#--detach) invocation reads as `state detached` while it runs, and once it is over its
 state is how it *ended* (`finished`, `stopped`, `timed out`) with a separate `detached yes` line, detaching is orthogonal to how an invocation ends, and that line is what says its result went to
 [`result`](#result) rather than to a caller.
@@ -462,7 +473,7 @@ state is how it *ended* (`finished`, `stopped`, `timed out`) with a separate `de
 **`declared in` is always here**, unlike the [listing's column](#list) which appears only when the
 rows disagree: a reader asking about *one* operation is often asking exactly that.
 
-**A value the operation did not set itself says where it came from**, in parentheses beside it. An
+**A ceiling the operation did not set itself says where it came from**, in parentheses beside it. An
 operation is composed of its own `[task.<name>]` block plus whatever
 [`[task.defaults]`](../configuration/task) it inherits, and those can live in different files, `declared in project` with a ceiling from your global `sbx.toml` is an ordinary situation, and being
 told only the block would send you to edit a file that does not contain the value you are reading:
@@ -534,7 +545,7 @@ session 318106 — /home/you/work/api
 ID  TIME      OPERATION  EXIT   TOOK  NOTE
  1  17:00:00  db-query      0  214ms  1 credential value(s) substituted
  2  17:00:15  db-query      -    0ms  refused: parameter `sql` does not match its declared pattern
- 3  17:04:49  nightly       -   3.0s  stopped
+ 3  17:04:49  nightly     137   3.0s  stopped
 ```
 
 | Column | Meaning |
@@ -547,12 +558,14 @@ ID  TIME      OPERATION  EXIT   TOOK  NOTE
 | `NOTE` | the refusal reason, or what happened to it: detached, stopped, timed out, output truncated, credential values substituted |
 
 The id is drawn when an invocation **starts** and its line is written when it **ends**, so two
-overlapping invocations appear in the order they finished and their ids can read out of order. A
-blank id marks a request refused before it was admitted at all: the session's quota was exhausted,
-so no invocation exists for an id to name.
+overlapping invocations appear in the order they finished and their ids can read out of order. An id
+of `-` marks a request refused before it was admitted at all, so no invocation exists for an id to
+name: the session's quota was exhausted, or the request named an operation the session does not
+declare. A repeat of either is not recorded again while its first line is still in the log.
 
 Name an operation to see only its invocations, or an invocation id to see just that one.
 
 Neither the command nor any parameter value is recorded: the command is fixed by the declaration, and
 a value can carry a secret. The log is in-RAM, bounded (512 invocations, and it says how many older
-ones fell out), and dies with the session.
+ones fell out), and dies with the session, unless [`[observe] record`](../configuration/observe)
+keeps it on disk, where [`sbx logs <id>`](logs) reads it once the session is over.

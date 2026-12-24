@@ -162,7 +162,9 @@ empty at launch** and then protected, which is what `git init` makes: otherwise 
 create it and fill it. It is made one component at a time, and a symbolic link found on the
 way refuses the launch rather than being followed. A `core.hooksPath` that names a **file**
 the cage writes refuses the launch instead: the file runs no hook, but the cage could replace
-it with a directory of hooks, and sbx cannot hold a directory in place of a file.
+it with a directory of hooks, and sbx cannot hold a directory in place of a file. One that names
+the top of the project itself, or of a read-write bind, cannot be held without making the whole tree
+read-only: sbx warns, and those hooks stay writable to the cage.
 
 A file the configuration **includes** is configuration too: an `include.path` or
 `includeIf.<condition>.path` that names a file the cage writes (from `.git/config`, from your
@@ -361,14 +363,14 @@ from the cage was already refused, since it writes `.git/config`. The same holds
 Each submodule adds a few mounts to the ceiling `[fs]` counts, so a superproject with many of
 them can reach it; the refusal says so. sbx also looks at no more than 256 submodules whose
 directory holds a `.git`, nested ones included, and refuses the launch past that, even where a
-directory `[fs]` closes already covers their files and they cost no mount. Finding them
-costs a look at every submodule the indexes name, checked out or not, and past 20,000 of those,
-all the indexes counted together, the launch is refused as well. What no mount can hold is a repository that appears
-during the session in a gitlink's directory: one the cage creates there, or adds to the index,
-is read by your next `git status` in the superproject. sbx names it once the cage has exited,
-as it names a `.git/commondir`, and so does an index the cage leaves in a form sbx cannot read
-in full, since the repositories it names can then not be listed; the next launch refuses on
-that index.
+directory `[fs]` closes already covers their files and they cost no mount, and it refuses a
+submodule nested eight deep. Finding them costs a look at every submodule the indexes name, checked
+out or not, and past 20,000 of those, all the indexes counted together, the launch is refused as
+well. What no mount can hold is a repository that appears during the session in a gitlink's
+directory: one the cage creates there, or adds to the index, is read by your next `git status` in
+the superproject. sbx names it once the cage has exited, as it names a `.git/commondir`, and so does
+an index the cage leaves in a form sbx cannot read in full, since the repositories it names can then
+not be listed; the next launch refuses on that index.
 
 A **rebase that stopped**, on a conflict or an `edit`, keeps the commands it has left in
 `.git/rebase-merge/git-rebase-todo`, and `git rebase --continue` runs each `exec` line there in
@@ -533,20 +535,27 @@ The rules, and why each one is there:
 - **A wildcard may appear only in the last component.** `certs/*.pem` is fine, `*/prod.key`
   is not. Every component above the last being a literal name is what lets a match read one
   directory instead of walking the project.
+- **The wildcards are `*`, `?` and `[...]`.** `?` is one byte, and `[...]` one of a set, with ranges
+  (`[a-z]`), negated by a leading `!` or `^`. A name that really holds a bracket is therefore read
+  as a set: `[id].key` names `i.key` and `d.key`. Write `[[]id].key` for the file `[id].key`, and
+  close a directory above it when the bracket is in a directory's name.
 - **`**` is refused.** A recursive match walks the whole tree: on a large repository that is
   9 to 23 seconds of launch time, against hundredths of a second for an anchored pattern.
   Name the directory instead, which is also the stronger answer (see below).
 - **An absolute path is refused.** What the cage sees of the host outside the project is
   [`binds`](binds), a trusted field with its own gate. An `[fs]` mask is honored from any source, so
   letting it name a path outside the project would make it a second way to reach one.
-- **A `..` component is refused**, and so is a path that resolves outside the project through
-  a symlink.
+- **A `..` component is refused.**
+- **An entry that resolves outside the project through a symlink is warned about, not
+  refused.** The launch goes on and that path stays open to the cage, so read the warning and
+  fix the entry.
 - **A control character, or a character that reorders a line, is refused.** An entry is printed
   back by `sbx config show` and by the launch warnings, and such a character there rewrites what
   the terminal shows: a newline forges a line, an escape sequence erases one, and a right-to-left
   override lays the entry out as another path.
 - **A trailing `/` means "this is a directory"**, and an entry that ends in one but names a
-  file is refused rather than guessed at.
+  file closes nothing. It is warned about in the same way, and the file stays open until the
+  entry drops its `/`.
 - **An entry matching nothing is a warning**, never a failed launch: a profile may name a
   file only some checkouts carry.
 - **An entry that cannot be looked at stops the launch**, which is a different answer from
@@ -611,10 +620,21 @@ A file whose content matches is refused with `EACCES`, and the refusal happens *
 open returns**, so not one byte of it reaches the cage. The launch says which pattern closed
 which file, so a refusal can be told apart from a broken build.
 
+The same patterns hold in the cage of each [declared operation](../tasks/), so a file closed to the
+agent does not come back to it in the output of a task that reads it. That refusal names the task.
+The one exception is a path the task's own `unmask` lifts, which it reads whatever the file holds
+([below](#opening-a-path-for-one-operation)).
+
 The difference from `deny` is *when* the question is asked. A mask is resolved once, at launch;
 `scan` is asked at every open, so a file that acquires a secret in the middle of a session is
 closed from the next open onwards, with no relaunch. This is what closes the second hole listed
 below, for content it recognises.
+
+A file the scan cannot read is closed too, since a cage that owns its project could otherwise take
+its own read permission away for the length of a scan. Where the file's mode is what refuses, the
+open fails with the error the cage would have met, and the launch says nothing of it. An open that
+only writes to such a file, or asks only for its place in the tree (`O_PATH`), fails with it as
+well. Where `sbx` itself could not read the file, the launch names it.
 
 Because the check happens at the open rather than at the read, it also covers a file the cage
 maps into memory: there is no descriptor to map without an open, and the open is what was
@@ -631,20 +651,20 @@ leave it denied wherever `scan` is meant to hold.
 system libraries and `/proc` are where the volume is and where your secrets are not.
 `scan_max_kb` bounds how much of one file is read, and a file longer than that is judged on its
 start. The launch says so when it happens, rather than presenting a prefix as a whole-file
-result. Leave it unset for the built-in ceiling; `0` is refused, since a scan that reads nothing
-would pass everything while still looking like a scan, and so is a negative number, which is no
-ceiling at all. Where two layers both set it, the **larger** window is the one that applies: a
+result. Leave it unset for the built-in ceiling, 1 MiB (`1024`): a smaller number, like the one
+above, closes fewer files. `0`, a scan that would read nothing and pass everything, and a negative
+number are ignored with a warning, as if the layer left it unset; `sbx config set` refuses to write
+either. Where two layers both set it, the **larger** window is the one that applies: a
 bigger number closes more files.
 
 A pattern that can match an **empty** text is refused for the mirror-image reason: it matches
 where no byte of a shape is present. The empty pattern and most of the others (`.*`, `a*`, `^`,
 `(?:)`) match every file, and `\b` every file that holds a word, so a list holding one would close
-nearly everything under `enforce` and report nearly every open under `observe`, while the shapes
-beside it stopped deciding anything; an anchored one such as `^$` names a file with nothing in it,
-which is no shape either. A pattern that does not compile is refused the same way, for its own
-reason. In both cases the launch stops and names the pattern, rather than run without the shape it
-was written to catch; `sbx config show` still lists
-the patterns beside it.
+nearly every file, while the shapes beside it stopped deciding anything; an anchored one such as
+`^$` names a file with nothing in it, which is no shape either. A pattern that does not compile is
+refused the same way, for its own reason. In both cases the launch stops and names the pattern,
+rather than run without the shape it was written to catch; `sbx config show` still lists the
+patterns beside it.
 
 A pattern carrying a **control character**, or a character that reorders a line, is refused for a
 reason about the terminal rather than about the scan. `[fs]` is honoured from an untrusted project,
@@ -685,7 +705,8 @@ without one.
 
 **What it costs you.** Every open of a project file goes through the supervisor, so a build is
 slower than it is without a scan. `scan` also brings that supervisor up on its own, without
-`[proc]`, because it is the same notification listener read for a different syscall.
+`[proc]`, and in a task's cage without `spawn`, because it is the same notification listener read
+for a different syscall.
 
 **What an allow hands over.** When a scan comes back clean, `sbx` gives the cage a descriptor for
 the file it just read, rather than letting the open run a second time from the path the cage wrote.
@@ -750,7 +771,7 @@ is not affected.
 
 `[fs] deny` is **a reduction of exposure**, not a boundary of the same class as
 [`[network] deny`](network). Egress is fail-closed: what is not allowed does not pass.
-This is different, and it has four named holes:
+This is different, and it has five named holes:
 
 1. **A second hard link.** A mask covers a *path*, not an inode. If another name in the
    project points at the same file, the content is readable through it. `sbx` warns at
@@ -768,6 +789,8 @@ This is different, and it has four named holes:
    `sbx` warns at launch when git tracks a masked path, until that path has the `skip-worktree` flag
    ([below](#git)). A path committed once and removed since is not tracked any more, and is not
    warned about. Rotating the secret is what closes this one.
+5. **A name that is not UTF-8.** A wildcard is compared as text, so it matches no such name: `sbx`
+   warns at launch, and the path stays open. Close the directory it is in instead.
 
 The cage cannot open any of these itself: it cannot create a hard link across a mask, and
 it cannot write a file into a denied directory. They are ways the *host side* can leave a
@@ -811,11 +834,20 @@ If you do need to mask a tracked file, run this once in the project:
 git update-index --skip-worktree prod.key
 ```
 
-git then stops comparing that path against the worktree. The mask still closes the file,
-`git status` reads clean, and commits succeed. `sbx` warns with this exact command when it
-sees a masked path in the index, and stops warning once the flag is set. It never runs it
-for you: it is a local flag on your own clone, and a launcher that silently reconfigured a
-repository would be the worse surprise.
+For a masked **directory**, flag every tracked file under it, since git's index holds files and not
+directories:
+
+```bash
+git --literal-pathspecs ls-files -z -- secrets | xargs -0 git update-index --skip-worktree
+```
+
+Until then they read as deleted in the cage, and a `git add -A` there would stage the deletion.
+
+git then stops comparing those paths against the worktree. The mask still closes them, `git status`
+reads clean, and commits succeed. When it sees a masked path in the index, `sbx` warns with the
+command to run, and stops warning once the flag is set. It never runs it for you: it is a local flag
+on your own clone, and a launcher that silently reconfigured a repository would be the worse
+surprise.
 
 The flag is per-clone and is not committed, and a `checkout` or `pull` touching that file
 can drop it.
@@ -859,6 +891,10 @@ An `unmask` entry may only name a path `[fs] deny` already closed. One naming an
 lifts nothing and is reported: it is an unmask, never a second `binds`. Like the rest of
 `[task]`, it is honored only from a trusted source.
 
+A lifted path is out of reach of [`scan`](#scan-closing-a-file-by-what-it-holds) for that task too:
+a key is just what a scan looks for. A file that only `scan` closes is closed to every task. To open
+one to an operation, name it in `deny` and lift it with that task's `unmask`.
+
 One rule to know: an `unmask` lifts a mask **whole**. A wildcard entry closes each matching file
 separately, so one of them can be lifted on its own; a `deny` on a *directory* closes the directory
 itself, so `unmask` has to name that directory to lift it, and naming a file inside lifts nothing.
@@ -887,9 +923,9 @@ sbx fs readonly Cargo.lock
 
 They write the project `.sbx.toml` by default, the global config with `-g`, and an app's table
 with `-a <name>`; a project write re-trusts the file, on the terms
-[`sbx fs deny`](../cli/fs#deny--readonly) states. Entries are lists, so the generic
-`sbx config set` does not reach them: before these verbs the only way in was
-[`sbx config edit`](../cli/config#sbx-config-edit), which is still how you rewrite several at once.
+[`sbx fs deny`](../cli/fs#deny--readonly) states. The generic verbs reach the same lists:
+`sbx config add fs.deny .env` appends one entry, and
+`sbx config set fs.deny '[".env", "secrets/"]'` rewrites the whole list.
 
 There is no `--session` form and no `sbx fs rules`, and both absences are the same fact: a mask is
 a mount, resolved at launch, so there is no live overlay to load into or to list. The effective
@@ -907,10 +943,10 @@ sbx run --fs deny=.env --fs readonly=Cargo.lock -- pytest
 The side has to be named (`deny=` or `readonly=`) because the table holds two lists, and a bare
 path could only be guessed into one of them. A value naming neither is refused rather than guessed.
 
-`--fs` is the one typed flag that **accumulates** instead of last-wins: every other names a single
-setting, while this one names an entry in a list that unions across every layer. So the flag adds
-to whatever the config files already closed, `SBX_FS` carries one mask from the environment and the
-two accumulate as well, and no spelling of any of them lifts a mask.
+`--fs` **accumulates** instead of last-wins, like the other flags that fill a list (`--bind`,
+`--seccomp`, `--device`): it names an entry in a list that unions across every layer. So the flag
+adds to whatever the config files already closed, `SBX_FS` carries one mask from the environment and
+the two accumulate as well, and no spelling of any of them lifts a mask.
 
 The `[fs]` table also travels in a [one-shot `--config` blob](overrides), which is how you set
 `scan` or `scan_max_kb` for a single run:
@@ -922,12 +958,16 @@ deny = [".env"]' -- pytest
 
 ## Seeing what is closed
 
-`sbx config show` lists the effective masks and which layer set them:
+`sbx config show` lists the effective masks:
 
 ```
-  fs deny: prod.key, certs/*.pem, secrets/  (closed to the cage; the name stays visible)  (project)
-  fs readonly: Cargo.lock  (readable in the cage, not writable)  (project)
+  fs deny: prod.key, certs/*.pem, secrets/ (closed to the cage; the name stays visible)  (project)
+  fs readonly: Cargo.lock (readable in the cage, not writable)  (project)
 ```
+
+The tag that ends a line names the **last layer that wrote anything in `[fs]`**, for the whole table
+rather than for each entry: a mask the global config declares reads `(project)` once the project
+adds one of its own. `sbx config show --global` and `--local` show what each file contributes.
 
 `sbx test fs <path>` answers the same question for one path, including a name that does not exist
 yet under a denied directory. See [`sbx test`](../cli/test#sbx-test-fs).

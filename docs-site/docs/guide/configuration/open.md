@@ -114,11 +114,11 @@ one place sbx claims the head of `PATH` rather than leaving it to your declared 
 that single name: without it the router would sit behind directories the cage can write, and
 anything running in the cage could answer `xdg-open` in its place.
 
-The portal's route is frozen the same way. The desktop entry and the mime defaults are bound
-read-only at the exact names the XDG lookup prefers, which are inside the writable home: the lookup
-asks for those paths by name, so freezing the directory around them would leave the names free to be
-taken. `mimeapps.list` is the load-bearing one, because it decides **which** entry answers a scheme
-no matter how many others claim it.
+The portal's route is frozen the same way. As soon as one handler is declared, with or without
+`dbus`, `~/.local/share/applications` is bound read-only as a whole, holding sbx's entry alone, and
+`~/.config/mimeapps.list` with it. The whole directory is taken because the portal opens nothing at
+all when **two** entries claim one scheme, even with `mimeapps.list` naming sbx's. An application
+that registers a handler of its own there is therefore refused the write.
 
 What this prevents is worth stating precisely, because it is narrower than it may sound. A cage is
 one trust domain: whatever runs inside it can already run whatever it likes, so this is not a

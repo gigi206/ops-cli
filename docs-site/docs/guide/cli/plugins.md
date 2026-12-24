@@ -10,7 +10,9 @@ sbx plugins store <subcommand> [args...]
 ```
 
 Inspect and manage **plugins** of all three kinds and the **stores** they come from.
-Host-level: reads the data directory, not a project's config. A
+Host-level: installed plugins are read from the data directory. `info`, `install`, `store install`
+and `upgrade` also read the config of the current directory for
+[`[plugin.<name>]`](../plugins/configuring), so run them from the project that declares the table. A
 [resolver](../plugins/resolvers) declares a `scheme://` `sbx` can route a secret
 [`from`](../configuration/secret) reference to; a [broker](../plugins/broker) and a
 [signer](../plugins/signer) are reached by name instead.
@@ -39,7 +41,10 @@ fails makes the exit code non-zero, with the plugin already in place.
 `info` on a built-in scheme (`env`, `file`, `sops`) answers
 `<scheme>: a built-in resolver (compiled into sbx, not a plugin)` and exits 0.
 `verify` exits 1 when a tree changed or cannot be hashed, and 2 for a name no installed plugin
-has; a plugin with no recorded digest is reported as `no digest recorded` without failing.
+has; a plugin with no recorded digest is reported as `no digest recorded` without failing. When a
+plugin directory cannot be read, what is installed is not known: `verify` and `upgrade` without a
+name, and `store list --installed`, answer for the others, say so and exit 1. A name that `verify`
+or `upgrade` does not find among the others is then not called unknown, and exits 1 too.
 
 `info` and `verify` write what a manifest and the host's config chose as text, as
 [`sbx config show`](config) writes a config: a control character, a character that reorders a
@@ -53,7 +58,8 @@ one array per kind rather than flattening them, because the distinction is load-
 the reason that verb exists, and for a broker or a signer what its own page adds, under `broker` or
 `signer`. Both say of each plugin the directory it is installed in (`dir`, the name `rm` takes), its
 `origin`, and its `integrity`: `unchanged` or `modified` since the install, `unrecorded` when no
-digest was kept, `unreadable` when the tree cannot be hashed.
+digest was kept, `unreadable` when the tree cannot be hashed. For a scheme or a name several
+plugins claim, `info` emits `"kind": "conflict"` with their directories under `plugins`, and exits 1.
 
 `store list` gives each store's `url` and pinned `key`, and marks an unconfirmed key as a field
 rather than as the `[key not confirmed elsewhere]` bracket. As in every listing, the `url` leaves out
@@ -132,7 +138,7 @@ sbx plugins store publish <dir> --key <key-file> [--rev <n>]
 | `rekey <name> (--key \| --trust) [--yes]` | replace the pinned key when a store rotated its signing key: prints a security alert and asks a terminal to confirm |
 | `info <name>` | detail a configured store, how its key was trusted, and the plugins it lists |
 | `rm <name>` | remove a configured store |
-| `publish <dir> --key <key-file>` | **operator tool**: sign a directory of plugins into a store |
+| `publish <dir> --key <key-file>` | **operator tool**: sign a store repository, `<dir>`, with the plugins under its `plugins/` directory. A key file that is not there is generated: check the path, since a mistyped one signs the store with a new key, which every consumer then refuses |
 | `publish --rev <n>` | pin this publish at revision `n`: a non-negative integer, refused otherwise |
 
 A store whose key was accepted rather than supplied is flagged
@@ -189,7 +195,7 @@ The strong form pins the key out of band, so the store cannot vouch for itself:
 ```sh
 sbx plugins store add --name mine --url https://git.example.com/plugins.git --key @store.pub
 sbx plugins store list <name>          # what one store offers, each entry marked
-sbx plugins store install mine kp      # pinned by content hash; no network
+sbx plugins store install mine kp      # pinned by content hash; no network for the plugin itself
 sbx plugins list                       # kp:// now present, origin: store 'mine'
 ```
 
@@ -230,7 +236,7 @@ a program configured after the install gets built.
 
 ```sh
 sbx plugins verify                     # every plugin, against the digest recorded at install
-sbx plugins verify kp                  # one; exit 1 means its tree changed
+sbx plugins verify kp                  # one; exit 1 means its tree changed or cannot be read
 sbx plugins rm kp                      # remove the plugin
 sbx plugins rm kp pass-old             # several in one call, each removed on its own
 sbx plugins store rm mine              # remove the store (installed plugins stay)
@@ -266,8 +272,9 @@ plugin directory placed by hand.
 ### Publish a store (operator side)
 
 ```sh
-sbx plugins store publish ./my-plugins --key ~/.sbx/store-key
-sbx plugins store publish ./my-plugins --key ~/.sbx/store-key --rev 7
+mkdir -p -m 700 ~/.config/my-store     # sbx generates the key file, not its directory
+sbx plugins store publish ./my-store --key ~/.config/my-store/signing.key   # reads ./my-store/plugins/
+sbx plugins store publish ./my-store --key ~/.config/my-store/signing.key --rev 7
 ```
 
 The signing key is the store's secret and never leaves the operator's host;

@@ -68,7 +68,7 @@ an **allowlist of message types**:
 |---|---|
 | list identities | the keys `allow` names, the rest are **absent from the listing**, not merely unusable |
 | sign with a listed key | forwarded to your agent; the signature comes back |
-| sign with any other key | refused, **without contacting your agent** |
+| sign with any other key | refused, **without your agent being asked to sign** |
 | add a key, remove one, remove all | refused: the cage cannot plant a key in your agent, or wipe it |
 | lock / unlock / smartcard | refused |
 | any other extension, or a message type sbx has never seen | refused |
@@ -78,14 +78,16 @@ section, where it does real work.
 
 A connection that opens and then says nothing is given up on after 30 seconds and recorded as
 a refusal. A client connects because it has a request to make, so silence has no legitimate
-reason behind it; left alone, enough silent connections would fill the broker's concurrency
-ceiling and leave the cage's own `ssh` with nothing to reach. Your agent is contacted only once
-a request has actually arrived, so such a connection never touches it at all.
+reason behind it; left alone, enough silent connections would fill the broker's ceiling of
+sixty-four connections at once and leave the cage's own `ssh` with nothing to reach. Your agent is
+contacted only once a request has actually arrived, so such a connection never touches it at all.
 
-When your agent itself fails (it cannot be reached, or it stops answering mid-request), the cage
-is answered with a refusal and the failure is recorded, so a channel that stops working says why
-in `sbx ssh-agent logs`. A signature is recorded only when your agent actually returned one: an
-answer that is neither a signature nor a refusal reaches the cage as a refusal.
+When your agent itself fails (it cannot be reached, or it closes the connection mid-request), the
+cage is answered with a refusal and the failure is recorded, so a channel that stops working says
+why in `sbx ssh-agent logs`. An agent that keeps the connection open and does not answer is waited
+for, since it may be asking you something: the cage's `ssh` hangs, and the log says nothing. A
+signature is recorded only when your agent actually returned one: an answer that is neither a
+signature nor a refusal reaches the cage as a refusal.
 
 A launch asks your agent for its keys once, to say which ones the grant admits, and gives it a minute
 to answer. Past that the launch goes on, with a warning, and the cage gets no agent.
@@ -233,6 +235,7 @@ There is no field for one, in either direction:
   [task.deploy]
   cmd     = ["sshpass", "-e", "ssh", "-o", "PubkeyAuthentication=no",
              "-o", "PreferredAuthentications=password",
+             "-o", "UserKnownHostsFile=known_hosts",
              "-p", "2222", "deploy@localhost", "{action}"]
   params  = { action = "^(systemctl restart myapp|id -un)$" }
   network = ["tcp://localhost:2222"]
@@ -241,9 +244,13 @@ There is no field for one, in either direction:
   SSHPASS = "env://DEPLOY_PASSWORD"
   ```
 
-  Verified against a real sshd: the password is resolved host-side and materialised only
-  in the ephemeral task cage, the agent's own cage holds no trace of it, and an
-  invocation whose credential cannot be resolved is refused before anything runs. The
+  A task cage starts with a fresh `$HOME` and knows no host key, and `sshpass` stops there
+  without a word. Keep the server's line in a `known_hosts` file of the project, checked
+  against the server's own fingerprint; `UserKnownHostsFile` above names it.
+
+  The password is resolved host-side and materialised only in the ephemeral task cage, the
+  agent's own cage holds no trace of it, and an invocation whose credential cannot be resolved
+  is refused before anything runs. The
   `PubkeyAuthentication=no` pair is not decoration: without it ssh burns its
   authentication attempts offering keys and the server disconnects on `Too many
   authentication failures` before password auth is ever tried. This is the template tier,
@@ -267,7 +274,7 @@ openssh = "nix:openssh"
 allow = ["deploy@example"]
 
 [network]
-mode  = "allow"
+mode  = "deny"
 allow = ["tcp://github.com:22"]
 ```
 
@@ -294,7 +301,9 @@ sbx: note: tcp://github.com:22 is a privileged port, which the cage cannot liste
 The generated file is read-only and contains nothing but a `Host` block per declared
 destination. It is the **system-wide** config, the last file ssh reads, so a `~/.ssh/config`
 you write inside the cage takes precedence over it: measured both ways. Nothing about the
-fence changes: an undeclared host or port is refused whether or not a client reads this file.
+fence changes: an undeclared ssh host or port is refused whether or not a client reads this
+file. The rest of the egress follows `mode`: `deny` opens nothing else, where `allow` would open
+every public HTTPS host to a cage that can sign with your key.
 
 Verified end to end: the cage reaches `github.com:22` through the generated `ProxyCommand`,
 completes the key exchange, binds the agent to the server's host key, and offers the granted

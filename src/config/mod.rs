@@ -49,9 +49,9 @@ pub(crate) use load::{
     held_parents, is_project_config_file, is_read_as_the_project_config, is_valid_bundle_name,
     is_valid_file_name, load, load_approved, load_as, load_scoped, naming_net_group, net_groups,
     net_groups_dir, nothing_to_export, profile_path, profiles_dir, read_bundle_fragment,
-    read_net_groups_fragment, repointable_binds, sbx_control_plane_roots, trust_by,
-    undeclarable_app, undeclarable_apps, undeclared_use, unloaded_profiles, validate_bundle,
-    validate_group_file, validate_profile,
+    read_net_groups_fragment, replaceable_control_plane, repointable_binds,
+    sbx_control_plane_roots, trust_by, undeclarable_app, undeclarable_apps, undeclared_use,
+    unloaded_profiles, validate_bundle, validate_group_file, validate_profile,
 };
 pub(crate) use oneshot::one_shot;
 pub(crate) use overrides::{CliOverrides, Override};
@@ -643,6 +643,11 @@ pub(crate) struct Resolved {
     /// to its own source; an untrusted or changed project's value is dropped (it is a
     /// supply-chain-relevant choice), so this is never set from one.
     pub(crate) nixpkgs_project: Option<String>,
+    /// The `nixpkgs` channel a one-shot override names for this launch, or `None`. It wins over the
+    /// two above and stays apart from them, so that no reader takes it for the project's pin: a
+    /// launch resolves it in a lock that is not the pin's. Set by
+    /// [`Resolved::apply_override_channel`] alone, never by the pure layering.
+    pub(crate) nixpkgs_override: Option<String>,
     /// The project's mise file, when one is present beside a `.sbx.toml`. Its tools
     /// are resolved (trusted-only) by a later stage; here it records the file's
     /// presence and the gating verdict. Discovered in [`load()`] (it is I/O), so the
@@ -942,7 +947,14 @@ impl Resolved {
                 self.accepts_fresh_releases.push(name);
             }
         }
+        let mut withheld = Vec::new();
         for pkg in app.packages {
+            // An app of an untrusted project adds a tool and never takes the baseline's away, as
+            // the project's own `[packages]` may not.
+            if tools::overrides_trusted(&self.packages, &pkg.name, pkg.state) {
+                withheld.push((pkg.name, pkg.state));
+                continue;
+            }
             upsert_package(
                 &mut self.packages,
                 pkg.name,
@@ -1042,6 +1054,14 @@ impl Resolved {
         // the *merged* posture still drops them.
         self.warnings.retain(|w| !is_secret_posture_warning(w));
         self.warnings.extend(app.warnings);
+        for (name, state) in withheld {
+            refuse_untrusted(
+                &mut self.warnings,
+                PROJECT_CONFIG,
+                &format!("the app's package `{name}` override of a trusted package"),
+                state,
+            );
+        }
         // Re-derive the effective credentials from the *declared* set (not the posture-cleared
         // `secrets`), so an app that opens a filtering posture inherits a baseline credential the
         // baseline posture would have cleared. App credentials fold through the same `(to, header)`
@@ -1090,11 +1110,9 @@ impl Resolved {
     /// decides which lock the whole launch (base userland and tools alike) resolves against — too
     /// late to set once [`crate::sandbox::effective_lock_target`] has read it.
     ///
-    /// It reuses `nixpkgs_project` (the highest-precedence effective source), so an override wins
-    /// over a trusted project's own pin. One display residual: the channel line then reads as a
-    /// project-level source rather than "override" — the launched value is correct, only its label
-    /// is coarse. The rest of the override is applied by [`Resolved::apply_override`], after any app
-    /// overlay merges.
+    /// It has a field of its own, [`Resolved::nixpkgs_override`], which wins over a trusted
+    /// project's pin without standing in for it. The rest of the override is applied by
+    /// [`Resolved::apply_override`], after any app overlay merges.
     ///
     /// A set-but-invalid channel is a **hard error** (`Err`): unlike a config layer, an override has
     /// no safe fallback — keeping the baseline would resolve a *different* source than the user's
@@ -1107,7 +1125,7 @@ impl Resolved {
         let mut notes = Vec::new();
         match validate_nixpkgs(&mut notes, OVERRIDE_SOURCE, value) {
             Some(valid) => {
-                self.nixpkgs_project = Some(valid);
+                self.nixpkgs_override = Some(valid);
                 Ok(())
             }
             // The note quotes the value as given and is printed as an error, not through the
@@ -1483,7 +1501,6 @@ impl Resolved {
                 &load::FoldOrigin::NONE,
                 packages,
                 TrustState::Trusted,
-                false,
                 self.allow_insecure_http,
             );
         }
@@ -1729,10 +1746,12 @@ impl Resolved {
 
     /// Validate a one-shot override's scalar security postures **without applying anything**, so a
     /// launch can reject a mistyped value *before* the expensive channel/userland resolution rather
-    /// than after. Same verdict [`Resolved::apply_override`] would reach for those fields (the
-    /// baseline is the mode-inheritance parent — and a mode-less table never *fails*, only resolves
-    /// to a different valid policy, so validating against the baseline catches exactly the fatal
-    /// values an app overlay would too). Borrows the override, so the scalar fields are cloned.
+    /// than after. The baseline is the mode-inheritance parent here, since an app's posture is not
+    /// laid over it yet. A mode left out never *fails*, so the two parents give one verdict but for
+    /// a single value: an unreadable `deny` in a table with no `mode` is fatal over a posture that
+    /// filters and without effect over `none`. [`Resolved::apply_override`] weighs it again once
+    /// the app is laid, so an app that filters refuses it whatever the baseline. Borrows the
+    /// override, so the scalar fields are cloned.
     pub(crate) fn validate_override(&self, ov: &Override) -> Result<(), Vec<String>> {
         let mut notes = Vec::new();
         let (_, fatal) = build_override_scalars(
@@ -1807,7 +1826,8 @@ fn build_override_scalars(
         // from `baseline`, and an `@ref` naming no group is dropped with a warning like anywhere
         // else — fail-closed in an `allow` list, which is where a one-shot reference belongs.
         // A `deny` entry that cannot be read is fatal here like an unknown mode: a one-shot
-        // override must be exact, and one entry left out would leave its host reachable.
+        // override must be exact, and one entry left out would leave its host reachable. Where
+        // the policy it lands on is no network at all, no host is, and the key is named unread.
         //
         // A table naming no `mode` amends the policy below rather than replacing it, as a project's
         // mode-less app overlay does: with no posture of its own it is an addition to one. Replaced,
@@ -2175,36 +2195,45 @@ pub(crate) fn validated_programs(
     let mut out = Vec::with_capacity(raw.len());
     let table = table_header("plugin", plugin_name);
     for (program, locator) in raw {
-        if !manifest_programs.iter().any(|p| p == program) {
-            let declared = if manifest_programs.is_empty() {
-                "none".to_string()
-            } else {
-                manifest_programs.join(", ")
-            };
-            warnings.push(format!(
-                "`{table} programs`: ignoring `{program}` — the plugin's manifest \
-                 does not run it (it declares: {declared})"
-            ));
-            continue;
+        match program_attr(manifest_programs, program, locator) {
+            Ok(attr) => out.push((program.clone(), attr.to_string())),
+            Err(why) => {
+                let entry = match manifest_programs.contains(program) {
+                    true => format!("{} = \"{locator}\"", shown_key(program)),
+                    false => program.clone(),
+                };
+                warnings.push(format!("`{table} programs`: ignoring `{entry}` — {why}"));
+            }
         }
-        let key = shown_key(program);
-        let Some(attr) = locator.strip_prefix("nix:").filter(|a| !a.is_empty()) else {
-            warnings.push(format!(
-                "`{table} programs`: ignoring `{key} = \"{locator}\"` — only a \
-                 `nix:<attribute>` value can be provisioned for a plugin"
-            ));
-            continue;
-        };
-        if !is_valid_attr(attr) {
-            warnings.push(format!(
-                "`{table} programs`: ignoring `{key} = \"{locator}\"` — \
-                 `{attr}` is not a nix attribute"
-            ));
-            continue;
-        }
-        out.push((program.clone(), attr.to_string()));
     }
     out
+}
+
+/// The nix attribute one entry of a `[plugin.<name>] programs` table provisions `program` from, or
+/// why the entry is ignored: the rules of [`validated_programs`], said in the same words where a
+/// launch warns and where `sbx plugins info` shows the table.
+pub(crate) fn program_attr<'a>(
+    manifest_programs: &[String],
+    program: &str,
+    locator: &'a str,
+) -> Result<&'a str, String> {
+    if !manifest_programs.iter().any(|p| p == program) {
+        let declared = if manifest_programs.is_empty() {
+            "none".to_string()
+        } else {
+            manifest_programs.join(", ")
+        };
+        return Err(format!(
+            "the plugin's manifest does not run it (it declares: {declared})"
+        ));
+    }
+    let Some(attr) = locator.strip_prefix("nix:").filter(|a| !a.is_empty()) else {
+        return Err("only a `nix:<attribute>` value can be provisioned for a plugin".to_string());
+    };
+    if !is_valid_attr(attr) {
+        return Err(format!("`{attr}` is not a nix attribute"));
+    }
+    Ok(attr)
 }
 
 /// The variables a plugin's manifest says it reads, for a diagnostic that names the alternatives
@@ -2420,7 +2449,6 @@ fn resolve(
         global.appimage,
         global.binary,
         TrustState::Trusted,
-        false,
         allow_insecure_http,
     );
     apply_fresh_releases(
@@ -2864,7 +2892,6 @@ fn resolve(
             proj.appimage,
             proj.binary,
             state,
-            false,
             allow_insecure_http,
         );
         apply_fresh_releases(
@@ -3433,6 +3460,8 @@ fn resolve(
         nixpkgs_global,
         mise_engine,
         nixpkgs_project,
+        // A one-shot override lands after the layering, by `apply_override_channel`.
+        nixpkgs_override: None,
         distro,
         distro_run,
         distro_auth,
@@ -4287,7 +4316,7 @@ fn take_unknown_default_keys(
 /// ([`secrets::host_secret_faults`]).
 ///
 /// A task is where an ignored key costs the most, because one of this table's fields is what
-/// stands the exec supervisor up: `spawn` absent means no supervision at all, so `spwan = ["ssh"]`
+/// confines what the command may run: `spawn` absent means any program, so `spwan = ["ssh"]`
 /// reads as a command confined to two programs and is a command that may `execve` anything in the
 /// cage. The same misspelling one level down, in a `[task.<name>.exec.<program>]` node, is already
 /// refused by name — a node that means less than it says is the failure that field exists to
@@ -5313,6 +5342,10 @@ fn unknown_notify_event(source_label: &str, name: &str) -> String {
 /// `Isolated` parent falls back to the safe `Deny`, so a table that lists `allow` rules is never
 /// silently turned into a wide-open denylist (which would make its own allow-list inert — the exact
 /// `allow`-vs-`deny` footgun) or into the open host network.
+///
+/// This is the rule for a table that replaces its parent. One that amends it instead
+/// ([`validate::Layering::Amend`]) takes the fallback over `Shared` alone: it keeps any filtering
+/// posture, and no network where there is none.
 fn mode_from_parent(parent: &NetworkPolicy) -> crate::allowlist::DefaultAction {
     use crate::allowlist::DefaultAction;
     match parent {
@@ -6198,8 +6231,8 @@ mod bad_fields_cost_a_field {
 
     #[test]
     fn a_misspelled_task_key_is_named_like_the_exec_node_one_level_down() {
-        // `spawn` is the field that stands a task's exec supervisor up — absent means no
-        // supervision at all — so a `spwan` parsing into silence left a command the author
+        // `spawn` is the field that confines what a task's command may run — absent means any
+        // program — so a `spwan` parsing into silence left a command the author
         // believed confined to `git` plus `ssh` free to `execve` anything in the cage, with its
         // credential in the environment. The same misspelling inside
         // `[task.<name>.exec.<program>]` was already refused by name; the task's own table is now

@@ -37,7 +37,8 @@ readable, including the `.env` or the private key that lives beside the code. Mo
 files out is the answer that matches the model exactly (absent beats unreadable); when they
 have to stay, [`[fs] deny`](../configuration/fs) mounts a decoy over the path so the cage
 reads nothing through it. That is a **reduction of exposure**, not the same guarantee as
-absence, and its page names the three things it does not cover.
+absence, and [its page](../configuration/fs#what-it-does-not-cover) names what it does not cover,
+what git already holds included.
 
 ## The hard requirement
 
@@ -55,8 +56,9 @@ home and the rest of the host filesystem are not present.
 
 The **uid and gid are the host's own**, not a remapped `1000`: sbx uses the same-uid
 model, so a file the cage writes into a bind belongs to the user who launched it and
-needs no ownership translation on the way out. What the cage does not get is any other
-account, so uid resolution works without `/etc/passwd` being present.
+needs no ownership translation on the way out. What the cage does not get is the host's other
+accounts: the uid resolves through the synthetic `/etc/passwd`, which names `sandbox` and `nobody`
+only.
 
 The cage also carries a synthetic `/etc/machine-id` (and its `/var/lib/dbus/machine-id`
 alias), **deterministic per app-home and unique per home**, never the host's real one.
@@ -121,7 +123,14 @@ handled fail-closed and warned about; see [`binds`](../configuration/binds).)
 
 ## The control plane is pinned
 
-`sbx`'s own state, its data, trust, and config directories, all under your `$HOME`: is protected even inside a broad read-write bind. On a Lima guest on a Mac it also takes in the two directories the template mounts from the Mac (`/mnt/sbx-mac/theme`, `/mnt/sbx-mac/notify`), wherever they are mounted: a cage that could write the notes directory could leave a link there for `sbx` to follow outside it.
+`sbx`'s own state, its data, trust, and config directories, all under your `$HOME` by default, is protected even inside a broad read-write bind.
+
+A [storage volume](../cli/storage) moves the data directory to its mount point. What stands behind the
+volume is then protected too: the default data directory, whose `storage.toml` says which image
+every command mounts, and the image itself, wherever it is. An image beside the default data
+directory is protected before it is adopted as well.
+
+On a Lima guest on a Mac it also takes in the two directories the template mounts from the Mac (`/mnt/sbx-mac/theme`, `/mnt/sbx-mac/notify`), wherever they are mounted: a cage that could write the notes directory could leave a link there for `sbx` to follow outside it.
 
 - A read-write bind aimed **at or inside** one of `sbx`'s directories is forced
   read-only, with a warning.
@@ -130,7 +139,8 @@ handled fail-closed and warned about; see [`binds`](../configuration/binds).)
   place and shown empty**, so the rest of the tree is writable while the agent still
   cannot alter what `sbx` runs or trusts, nor reach what those directories hold: the
   control sockets of every running session, the other projects' homes, the trust
-  markers. Launching from your home (`cd ~ && sbx run`) is this case.
+  markers. A volume's image is a file, and shows as one that cannot be opened.
+  Launching from your home (`cd ~ && sbx run`) is this case.
 - A **read-only** bind that contains them (e.g. a read-only bind of your whole home,
   for your dotfiles) shows each of `sbx`'s roots empty the same way. Nothing under
   it can be renamed, so the roots are the only paths pinned. A read-write directory
@@ -143,6 +153,15 @@ handled fail-closed and warned about; see [`binds`](../configuration/binds).)
 - The **path to the project**, and to a bind, is held the same way when a read-write bind
   contains it: each directory between the two stays writable and cannot be renamed, so the
   cage cannot put another project, or another source for the bind, where yours was.
+- A **symbolic link** cannot be pinned, so a launch **refuses to start** while one leaves
+  `sbx`'s state in the cage's hands: a link to one of `sbx`'s directories, or to a volume's
+  image, in a directory the cage can write, or a file of the global configuration that is a
+  link to one the cage can write. Configuration kept with your dotfiles and linked into
+  `~/.config/sbx` is this case when you launch from your home, or bind it read-write. Launch
+  from a project directory instead, put the real directory or file where the link is, or
+  close what the cage would write with an [`[fs]`](../configuration/fs) mask. The steps of
+  `sbx upgrade` that run in a cage refuse the same way. `sbx` cannot tell a link the cage
+  replaced in an earlier session from a directory of yours.
 - What is mounted beneath the pins keeps its effect. Each pin is laid right after the
   mount it sits on, so what lands beneath it stays on top: an
   [`[fs]`](../configuration/fs) mask and the directories it holds, where the pins run
@@ -187,8 +206,8 @@ back.
 An untrusted project's `.sbx.toml` **cannot** touch security-relevant fields: environment
 variables, binds, network, secrets, packages, GUI, limits. The one free field, `timezone`,
 applies from an untrusted project, and so does
-[`[fs]`](../configuration/fs), whose masks can only close a path (its one ceiling,
-`scan_max_kb`, is gated like the rest).
+[`[fs]`](../configuration/fs), whose masks can only close a path (its two settings,
+`scan_max_kb` and `git_writable`, are gated like the rest).
 
 App definitions sit between the two, and the line is the app's provenance rather than the
 field's. An untrusted project defines its **own** app freely, command included: there is
@@ -304,9 +323,10 @@ lean on it:
 - it does **not** report writes under `.git`, `node_modules`, `target` or `.venv`, which
   are filtered as build and vendor churn. A git hook, the sharpest form of this vector, is
   precisely what it does not show;
-- it lives in the supervisor's memory for the session's lifetime and nothing survives the
-  session. It is a live account, not an audit trail; redirect `--json` to a file to keep
-  one.
+- it lives in the supervisor's memory and dies with the session, unless
+  [`[observe] record = true`](../configuration/observe) keeps it on disk as well. It is a live
+  account, not an audit trail: a session launched without `record` leaves one only if you
+  redirect `--json` to a file while it runs.
 
 **`sbx` itself runs nothing it finds in the project.** The programs `sbx` runs on the host
 (bubblewrap, nix, `git`, `systemd-run`, the `ssh-askpass` that approves a signature) are found
@@ -399,9 +419,10 @@ Modes are not what would stop that. A store path is read-only (`0555`), but it i
 by you and the cage runs as your uid, and an owner may `chmod` what it owns. Nor is the
 store re-verified at launch. What protects the **shared** store against all of this is
 that no cage ever holds it writable: each project gets a physically independent copy, so
-a write inside a cage cannot reach the original. The one place a cage sees the shared
-store at all is the read-only pins sbx binds for the programs it execs itself, and there
-it is bytes the cage cannot write. A project's own store has no such separation from the
+a write inside a cage cannot reach the original. An agent's cage sees the shared store only
+through the read-only pins sbx binds for the programs it execs itself, and a cage that runs a
+fixed job (a [declared operation](../tasks/), a `resolve` command, a `[distro]` build) mounts it
+read-only: in each, it is bytes the cage cannot write. A project's own store has no such separation from the
 cages that run in it, since those cages are precisely what writes to it.
 
 Two agents you need kept apart therefore belong in two project directories, which is two

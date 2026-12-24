@@ -223,6 +223,15 @@ fn the_project_root_is_canonicalized_before_it_is_pinned_against() {
     );
 }
 
+/// The two decoys of a launch under `dir`, named and not staged: what a pin is bound from is read
+/// off the plan, and nothing here mounts it.
+fn decoys_at(dir: &Path) -> crate::sandbox::fsmask::Decoys {
+    crate::sandbox::fsmask::Decoys {
+        file: dir.join("decoys/file"),
+        dir: dir.join("decoys/dir"),
+    }
+}
+
 #[test]
 fn establish_control_plane_pins_creates_each_pin_and_preserves_its_mode() {
     // A pin's host path is created (so a not-yet-existent control-plane root is present to be
@@ -232,7 +241,7 @@ fn establish_control_plane_pins_creates_each_pin_and_preserves_its_mode() {
     let tmp = TmpDir::new();
     let inter = tmp.path().join("chain/intermediate");
     let leaf = tmp.path().join("chain/intermediate/root");
-    let decoy = tmp.path().join("decoy");
+    let decoys = decoys_at(tmp.path());
     let pins = vec![
         crate::config::Bind {
             path: inter.clone(),
@@ -243,7 +252,7 @@ fn establish_control_plane_pins_creates_each_pin_and_preserves_its_mode() {
             writable: false,
         },
     ];
-    let binds = establish_control_plane_pins(&pins, &[], Some(&decoy)).expect("pins establish");
+    let binds = establish_control_plane_pins(&pins, &[], Some(&decoys)).expect("pins establish");
     assert!(inter.is_dir() && leaf.is_dir(), "each pin path is created");
     // Owner-only, the directory above them included, whatever the umask leaves.
     for dir in [tmp.path().join("chain"), inter.clone(), leaf.clone()] {
@@ -256,7 +265,7 @@ fn establish_control_plane_pins_creates_each_pin_and_preserves_its_mode() {
     assert_eq!(binds[0].dest, inter);
     assert!(binds[0].writable, "the intermediate is read-write");
     assert_eq!(
-        binds[1].src, decoy,
+        binds[1].src, decoys.dir,
         "the leaf shows the decoy, not sbx's own tree"
     );
     assert_eq!(binds[1].dest, leaf);
@@ -279,7 +288,7 @@ fn a_root_the_project_or_a_bind_lies_in_is_bound_from_itself() {
     let tmp = TmpDir::new();
     let inter = tmp.path().join("home/.local");
     let root = tmp.path().join("home/.local/sbx");
-    let decoy = tmp.path().join("decoy");
+    let decoys = decoys_at(tmp.path());
     let pins = vec![
         crate::config::Bind {
             path: inter.clone(),
@@ -295,9 +304,9 @@ fn a_root_the_project_or_a_bind_lies_in_is_bound_from_itself() {
         writable: true,
     };
     // The containing bind alone reaches into nothing: the root shows the decoy.
-    let binds = establish_control_plane_pins(&pins, std::slice::from_ref(&home), Some(&decoy))
+    let binds = establish_control_plane_pins(&pins, std::slice::from_ref(&home), Some(&decoys))
         .expect("pins establish");
-    assert_eq!(binds[1].src, decoy, "{binds:?}");
+    assert_eq!(binds[1].src, decoys.dir, "{binds:?}");
     for inside in [root.clone(), root.join("projects/one")] {
         let sources = [
             home.clone(),
@@ -307,7 +316,7 @@ fn a_root_the_project_or_a_bind_lies_in_is_bound_from_itself() {
             },
         ];
         let binds =
-            establish_control_plane_pins(&pins, &sources, Some(&decoy)).expect("pins establish");
+            establish_control_plane_pins(&pins, &sources, Some(&decoys)).expect("pins establish");
         assert_eq!(
             binds[1].src,
             root,
@@ -316,7 +325,7 @@ fn a_root_the_project_or_a_bind_lies_in_is_bound_from_itself() {
         );
         assert!(!binds[1].writable, "the root stays read-only");
         // And a launch whose every root is bound from itself stages no decoy.
-        assert_eq!(pin_decoy(tmp.path(), None, &pins, &sources).unwrap(), None);
+        assert_eq!(pin_decoys(tmp.path(), None, &pins, &sources).unwrap(), None);
     }
 }
 
@@ -330,7 +339,7 @@ fn a_pin_inside_a_root_bound_from_the_decoy_is_not_laid() {
     let config = tmp.path().join("home/.config");
     let outer = config.join("sbx");
     let inner = outer.join("trusted");
-    let decoy = tmp.path().join("decoy");
+    let decoys = decoys_at(tmp.path());
     let pins = vec![
         crate::config::Bind {
             path: config.clone(),
@@ -349,7 +358,7 @@ fn a_pin_inside_a_root_bound_from_the_decoy_is_not_laid() {
         path: tmp.path().join("home"),
         writable: true,
     };
-    let binds = establish_control_plane_pins(&pins, std::slice::from_ref(&home), Some(&decoy))
+    let binds = establish_control_plane_pins(&pins, std::slice::from_ref(&home), Some(&decoys))
         .expect("pins establish");
     let dests: Vec<&Path> = binds.iter().map(|b| b.dest.as_path()).collect();
     assert_eq!(dests, vec![config.as_path(), outer.as_path()], "{binds:?}");
@@ -362,7 +371,7 @@ fn a_pin_inside_a_root_bound_from_the_decoy_is_not_laid() {
         },
     ];
     let binds =
-        establish_control_plane_pins(&pins, &sources, Some(&decoy)).expect("pins establish");
+        establish_control_plane_pins(&pins, &sources, Some(&decoys)).expect("pins establish");
     let laid: Vec<(&Path, &Path)> = binds
         .iter()
         .map(|b| (b.src.as_path(), b.dest.as_path()))
@@ -372,7 +381,7 @@ fn a_pin_inside_a_root_bound_from_the_decoy_is_not_laid() {
         vec![
             (config.as_path(), config.as_path()),
             (outer.as_path(), outer.as_path()),
-            (decoy.as_path(), inner.as_path()),
+            (decoys.dir.as_path(), inner.as_path()),
         ],
         "the outer root shows itself, so the inner one is laid, from the decoy"
     );
@@ -387,23 +396,26 @@ fn a_launch_stages_a_decoy_only_for_a_root_bound_from_it() {
     };
     // No read-only pin, no decoy: the launches whose project and binds contain none of sbx's
     // roots, and the chain's intermediates alone.
-    assert_eq!(pin_decoy(tmp.path(), None, &[], &[]).unwrap(), None);
+    assert_eq!(pin_decoys(tmp.path(), None, &[], &[]).unwrap(), None);
     assert_eq!(
-        pin_decoy(tmp.path(), None, &[pin(true)], &[]).unwrap(),
+        pin_decoys(tmp.path(), None, &[pin(true)], &[]).unwrap(),
         None
     );
     // The masks' decoy when they staged one, so a launch keeps a single empty directory.
     let masks = crate::sandbox::fsmask::stage_decoys(&tmp.path().join("masks")).unwrap();
     assert_eq!(
-        pin_decoy(tmp.path(), Some(&masks), &[pin(false)], &[]).unwrap(),
-        Some(masks.dir.clone())
+        pin_decoys(tmp.path(), Some(&masks), &[pin(false)], &[]).unwrap(),
+        Some(masks.clone())
     );
     // Otherwise one staged for the pins, empty.
-    let staged = pin_decoy(tmp.path(), None, &[pin(false)], &[])
+    let staged = pin_decoys(tmp.path(), None, &[pin(false)], &[])
         .unwrap()
         .expect("a read-only pin gets a decoy");
-    assert!(staged.starts_with(tmp.path()), "{}", staged.display());
-    assert_eq!(std::fs::read_dir(&staged).unwrap().count(), 0);
+    assert!(
+        staged.dir.starts_with(tmp.path()) && staged.file.starts_with(tmp.path()),
+        "{staged:?}"
+    );
+    assert_eq!(std::fs::read_dir(&staged.dir).unwrap().count(), 0);
 }
 
 #[test]
@@ -419,12 +431,61 @@ fn establish_control_plane_pins_fails_closed_when_a_pin_cannot_be_created() {
         path: blocker.join("root"),
         writable: false,
     }];
-    let decoy = tmp.path().join("decoy");
-    let err = establish_control_plane_pins(&pins, &[], Some(&decoy))
+    let decoys = decoys_at(tmp.path());
+    let err = establish_control_plane_pins(&pins, &[], Some(&decoys))
         .expect_err("a blocked pin must fail closed");
     assert!(
         err.to_string().contains("blocker"),
         "the failure names the unestablishable path: {err}"
+    );
+}
+
+/// A storage volume's image is a root that is a file. It is bound from the closed file, since a
+/// directory cannot be mounted on one, and is neither read, written nor made: a launch that found
+/// none makes no directory where `sbx storage init` is to put it. What is neither a file nor a
+/// directory fails the launch, which would otherwise leave it open.
+#[test]
+fn a_volume_image_is_pinned_from_the_closed_file() {
+    let tmp = TmpDir::new();
+    let decoys = decoys_at(tmp.path());
+    let home = crate::config::Bind {
+        path: tmp.path().to_path_buf(),
+        writable: true,
+    };
+    let pin = |name: &str| crate::config::Bind {
+        path: tmp.path().join(name),
+        writable: false,
+    };
+    let image = pin("sbx-storage.btrfs");
+    std::fs::write(&image.path, b"VOLUME").unwrap();
+    let establish = |pin: &crate::config::Bind, sources: &[crate::config::Bind]| {
+        establish_control_plane_pins(std::slice::from_ref(pin), sources, Some(&decoys))
+    };
+    let laid = |src: &Path| {
+        vec![binds::ExtraBind {
+            src: src.to_path_buf(),
+            dest: image.path.clone(),
+            writable: false,
+        }]
+    };
+    assert_eq!(
+        establish(&image, std::slice::from_ref(&home)).expect("the image is pinned"),
+        laid(&decoys.file)
+    );
+    assert_eq!(std::fs::read(&image.path).unwrap(), b"VOLUME");
+    // Bound by the config too, it is what was asked for, read-only.
+    let asked = [home.clone(), image.clone()];
+    assert_eq!(
+        establish(&image, &asked).expect("the image is pinned"),
+        laid(&image.path)
+    );
+
+    let socket = pin("socket");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket.path).unwrap();
+    let err = establish(&socket, std::slice::from_ref(&home)).expect_err("a socket is no root");
+    assert!(
+        err.to_string().contains(&socket.path.display().to_string()),
+        "the failure names the path: {err}"
     );
 }
 
@@ -2233,6 +2294,68 @@ fn the_socket_a_standing_broker_note_names_is_written_out() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// A broker's credential joins the set the launch's lines are redacted against, under the broker's
+/// name, as long as the length floor lets it be watched for.
+#[test]
+fn a_brokers_credential_joins_what_the_launchs_lines_are_redacted_against() {
+    let dir = TmpDir::new();
+    let layout = crate::store::Layout::under(&dir.path().join("data"));
+    crate::store::ensure(&layout).unwrap();
+    let plugin = layout.plugins_dir().join("fence");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"fence\"\ntype = \"broker\"\nexec = \"broker\"\n[broker]\n\
+         cage_env = [\"FENCE_SOCK\"]\nframing = \"line\"\nmax_frame = 64\nuses_secret = true\n",
+    )
+    .unwrap();
+    std::fs::write(plugin.join("broker"), "").unwrap();
+    std::fs::set_permissions(
+        plugin.join("broker"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    // Beside the project, never in it: a credential the cage could write is refused.
+    let held = dir.path().join("credential");
+    std::fs::write(&held, "fence value==\n").unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    for (floor, joins) in [(8, true), (64, false)] {
+        let mut cfg = crate::testutil::resolved(Vec::new(), Vec::new());
+        cfg.redact_min_len = floor;
+        cfg.brokers = vec![crate::config::BrokerBinding {
+            name: "fence".to_string(),
+            socket: crate::config::BrokerTarget::Unix(PathBuf::from("/dev/null")),
+            allow: Vec::new(),
+            secret: vec![crate::config::SecretSource::File(held.clone())],
+            host: crate::plugins::HostConfig::default(),
+            origin: crate::config::Provenance::Global,
+        }];
+        let needles = crate::sandbox::notify_sink::Needles::default();
+        let host = BrokerHost {
+            layout: &layout,
+            cfg: &cfg,
+            cwd: &project,
+            bwrap: Path::new("/nonexistent/bwrap"),
+            quiet: true,
+            needles: Some(&needles),
+        };
+        assert!(broker_plugins(&host, None).is_ok(), "the broker stands");
+        let line = "cmd=curl fence value== by=fence_value__";
+        let (shown, _) = crate::sandbox::redact::redact_string(
+            line,
+            &needles.read().unwrap(),
+            &crate::sandbox::redact::Placeholder::Plain,
+        );
+        let want = match joins {
+            true => "cmd=curl ${fence} by=${fence}",
+            false => line,
+        };
+        assert_eq!(shown, want, "under a floor of {floor}");
+    }
+}
+
 /// The services the contract is told of are the ones that stand, each with the `allow` its own table
 /// holds. A variable is named where the cage's environment still leads to that service's socket: not
 /// for the earlier of two brokers that claim it, nor where the configuration's `[env]` sets it.
@@ -2314,20 +2437,20 @@ fn the_paths_a_launch_names_in_its_diagnostics_are_written_out() {
     let tmp = TmpDir::new();
     let blocker = tmp.path().join("blocker");
     std::fs::write(&blocker, b"a file, not a directory").unwrap();
-    let decoy = tmp.path().join("decoy");
-    let pin_failure = |path: PathBuf, decoy: Option<&Path>| {
+    let decoys = decoys_at(tmp.path());
+    let pin_failure = |path: PathBuf, decoys: Option<&crate::sandbox::fsmask::Decoys>| {
         let pins = [crate::config::Bind {
             path,
             writable: false,
         }];
-        match establish_control_plane_pins(&pins, &[], decoy) {
+        match establish_control_plane_pins(&pins, &[], decoys) {
             Ok(_) => "established".to_string(),
             Err(e) => e.to_string(),
         }
     };
     let data = forged(Path::new("/home/u/.local/share/sbx"));
     let unlaid = [binds::ExtraBind {
-        src: decoy.clone(),
+        src: decoys.dir.clone(),
         dest: data.join("projects"),
         writable: false,
     }];
@@ -2335,13 +2458,13 @@ fn the_paths_a_launch_names_in_its_diagnostics_are_written_out() {
     let rows = [
         (
             "a pin that cannot be created",
-            pin_failure(forged(&blocker.join("root")), Some(&decoy)),
+            pin_failure(forged(&blocker.join("root")), Some(&decoys)),
             "root\\x0asbx: note: forged: ",
         ),
         (
             "a pin with no decoy to bind from",
             pin_failure(forged(&tmp.path().join("leaf")), None),
-            "no empty directory to bind it from",
+            "nothing empty to bind it from",
         ),
         (
             "the host ssh-agent",

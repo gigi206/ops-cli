@@ -1167,6 +1167,7 @@ pub(crate) fn start(
         flows: Some(Arc::clone(&flows)),
         plane,
         app: app.map(str::to_string),
+        unscoped: policy.unscoped_methods().clone(),
     };
     // The stop signal of the control thread. Set by the guard's `Drop`, which then connects to the
     // socket once to unpark the `accept` that would otherwise block forever: see `Egress`.
@@ -2599,6 +2600,80 @@ mod tests {
         );
     }
 
+    /// The body a refused client reads and the announcement the person reads offer one command, and
+    /// it is the launch's: scoped to its app, and naming methods where that app's `default_methods`
+    /// would leave the refused one out. The proxy has both from what it is started with, the
+    /// supervisor from the same policy.
+    #[test]
+    fn a_refusal_in_an_app_offers_the_app_a_rule_for_the_refused_method() {
+        use crate::notify::{NotifyMode, NotifyPolicy};
+        use crate::sandbox::notify_sink::{Notifier, NotifyWiring, Sink};
+        use std::io::{Read, Write};
+        use std::sync::Mutex;
+        struct Bodies(Arc<Mutex<Vec<String>>>);
+        impl Sink for Bodies {
+            fn deliver(&mut self, _: &str, body: &str, _: Option<u32>) -> Result<Option<u32>, ()> {
+                self.0.lock().unwrap().push(body.to_string());
+                Ok(None)
+            }
+        }
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let mut policy = EgressPolicy::default();
+        policy.apply_default_methods(&crate::allowlist::Methods::Only(vec![
+            "GET".into(),
+            "HEAD".into(),
+        ]));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let notify = NotifyWiring {
+            notifier: Arc::new(Notifier::recording(
+                NotifyPolicy::uniform(NotifyMode::Always),
+                Box::new(Bodies(Arc::clone(&seen))),
+            )),
+            needles: Arc::new(std::sync::RwLock::new(Vec::new())),
+        };
+        let (guard, _wiring) = start(
+            &layout,
+            policy,
+            &[],
+            Path::new("/"),
+            Path::new(UNUSED_BWRAP),
+            Some("demo"),
+            false,
+            None,
+            "-refused",
+            Some(&notify),
+            crate::sandbox::redact::MIN_LEN_DEFAULT,
+            &[],
+            None,
+            Plane::Agent,
+            None,
+            Unresolved::Abort,
+            None,
+            None,
+        )
+        .expect("start the egress proxy");
+        let mut client = std::os::unix::net::UnixStream::connect(&guard.host_uds).unwrap();
+        client
+            .write_all(
+                b"POST http://api.test/ HTTP/1.1\r\nHost: api.test\r\nContent-Length: 0\r\n\
+                  Connection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut answered = String::new();
+        client.read_to_string(&mut answered).unwrap();
+        // The guard applies what the proxy still had to report before it goes, and the notifier
+        // delivers what it holds as it is let go.
+        drop(guard);
+        drop(notify);
+        let announced = seen.lock().unwrap().clone();
+        let command = "llow it: sbx net allow '{*} http://api.test' --app demo";
+        assert!(answered.contains(command), "{answered}");
+        assert_eq!(announced.len(), 1, "{announced:?}");
+        assert!(announced[0].ends_with(command), "{announced:?}");
+    }
+
     /// Either of the launch's own egress servers left without a thread fails the start with an error
     /// naming it, and every socket the start had bound is gone.
     #[test]
@@ -2645,7 +2720,9 @@ mod tests {
     /// goes, so the event that arrived since that follow's last read reaches it.
     #[test]
     fn dropping_the_guard_gives_a_follow_its_next_read() {
-        use crate::sandbox::control::{Follow, HttpVer, LogVerdict, Proto, RpcKind, read_log};
+        use crate::sandbox::control::{
+            Amended, Follow, HttpVer, LogVerdict, Proto, RpcKind, read_log,
+        };
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
         std::fs::create_dir_all(layout.data_dir()).unwrap();
@@ -2674,7 +2751,7 @@ mod tests {
         let follow = Follow {
             reader: 4242,
             interval: std::time::Duration::from_millis(300),
-            amendments: false,
+            amended: Amended::Noted(0),
         };
         let first = read_log(&socket, None, None, false, false, Some(follow)).expect("first read");
         guard.event_log().push(
@@ -2741,7 +2818,7 @@ mod tests {
         .expect("start with the session's ring");
         let interval = std::time::Duration::from_millis(900);
         let snap = shared.snapshot(None, None, false);
-        shared.followed(4242, interval, &snap, false);
+        shared.followed(4242, interval, &snap, None);
         shared.push(
             false,
             "task.test",
@@ -4372,21 +4449,31 @@ mod tests {
             "the relative spelling really does reach the planted binary"
         );
 
+        // In front of the run's own entries, in both arms: the first match wins there, and the
+        // programs other tests start meanwhile are still found behind it.
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let ahead = |planted: &Path| {
+            let mut path = planted.as_os_str().to_os_string();
+            path.push(":");
+            path.push(&inherited);
+            path
+        };
+
+        // A host that has a `sops` of its own answers with its refusal of a file that is not
+        // encrypted; the planted one would have answered with a value.
+        let host_has_one = crate::pathfind::find_on_path("sops").is_some();
         let refused = {
-            let _path = EnvVar::set("PATH", &relative);
+            let _path = EnvVar::set("PATH", ahead(&relative));
             read()
         };
         let err = refused.expect_err("a relative entry never names the decrypting binary");
-        assert!(err.to_string().contains("not on PATH"), "{err}");
+        assert!(
+            host_has_one || err.to_string().contains("not on PATH"),
+            "{err}"
+        );
 
-        // The witness: the same file, named absolutely, is found and run. The host's own entries
-        // stay behind it, since the planted script's shebang needs an interpreter and first match
-        // wins in front of them anyway.
-        let inherited = std::env::var_os("PATH").unwrap_or_default();
-        let mut witness = dir.path().as_os_str().to_os_string();
-        witness.push(":");
-        witness.push(&inherited);
-        let _path = EnvVar::set("PATH", &witness);
+        // The witness: the same file, named absolutely, is found and run.
+        let _path = EnvVar::set("PATH", ahead(dir.path()));
         // Retried on a transient
         // spawn failure for the reason `run_sops_retrying_spawn` documents.
         let mut found = read();

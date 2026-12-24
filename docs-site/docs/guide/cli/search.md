@@ -44,7 +44,8 @@ summary is shown on one line, its control and text-reordering characters turned 
 
 `exact` holds the `name`, its `versions`, newest first, each with its `version`, the nixpkgs `commit`
 that has it and its `attr`, and `unread`. When the versions could not be read, `versions` is empty and
-`unread` says why.
+`unread` says why. An empty `versions` with a null `unread` means the package has no release built
+for `system`.
 
 ## Examples
 

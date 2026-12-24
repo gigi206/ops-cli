@@ -31,9 +31,12 @@ export NVIDIA_API_KEY=nvapi-…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS https://integrate.api.nvidia.com/v1/models
+sbx run -- curl -sS -X POST https://integrate.api.nvidia.com/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"google/gemma-3-12b-it","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
-A `200` with the model listing means the header arrived; a `401` means it did
-not — check the filtering posture and that the allowlist reaches the host (see
-the shared page).
+A `200` with an answer means the header arrived; a `401` means it did not, or that the key is not a
+valid one: check the filtering posture and that the allowlist admits `POST` to the host (see the
+shared page). Any chat model the service still offers will do. The model listing proves nothing here,
+since this service answers it without a key.

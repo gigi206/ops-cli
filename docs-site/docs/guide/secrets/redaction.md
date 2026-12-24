@@ -31,8 +31,8 @@ clear `403` refusal.
 ### The length floor
 
 The scan has a minimum length, **8 bytes by default**. A secret shorter than the
-floor is still injected, but it is **not** added to the outbound scan set, and
-`sbx` **warns loudly**. A very short value produces too many false-positive
+floor is still injected, but it is left out of **every** scan: it is neither refused on the way out
+nor masked in a response, a capture or a notification. `sbx` **warns loudly**. A very short value produces too many false-positive
 matches against ordinary request bytes to scan safely. The lesson is practical:
 use secrets of reasonable length (real tokens already are).
 
@@ -115,6 +115,9 @@ response back, replacing it with an **equal-length run of `*`**:
   that reaches it, so holding only what looks like the beginning of a secret would
   let it test guesses at one. What the sizes can still show is the order of size
   of the longest secret.
+
+To keep the response readable to the scan, `sbx` asks these hosts for an uncompressed answer
+(`Accept-Encoding: identity`) in place of the client's own offer.
 
 ### Scoped to injection-target responses only
 
@@ -203,8 +206,9 @@ would have nothing to match it against.
 So the proxy remembers it. When an allowed request carries an authentication header
 (`Authorization`, `x-api-key`, and a short list of siblings), the token it holds is
 kept as a needle, along with the host it was going to, and from then on it is treated
-like a declared secret's value: refused if the cage sends it to any **other** host,
-masked if a response reflects it, hidden from the capture.
+like a declared secret's value: refused if the cage sends it to any **other** host, and hidden from
+the capture. A response is masked only when it comes from a host a declared secret is injected into,
+so a token the cage obtained for a host with no `[secret]` comes back as it was sent.
 
 Its own service is the exception, and it has to be. A session token exists to be sent
 back to the service that issued it, on every request after the sign-in; refusing it
@@ -245,7 +249,7 @@ although it never *injects*, and the two do not follow from one another: it inje
 nothing because a bearer must not travel in the clear, while what it observes is what
 refuses that same value on a TLS plane, toward a host it was never acquired on.
 
-Five bounds keep this narrow:
+These bounds keep this narrow:
 
 - only a request that reached the wire is observed, so an agent cannot seed the scan
   set by aiming at hosts it knows are refused. The bound is the **last** refusal, not
@@ -275,7 +279,7 @@ Five bounds keep this narrow:
   what `sbx net logs` can still show you; and the one place those bytes are worth
   reading is a request that carried them somewhere else, which is the leak itself.
 
-Once remembered, a value stays remembered for the life of the session. That matters
+Unless the cap drops it, a remembered value survives a re-resolution. That matters
 because a declared credential can be **re-resolved** mid-session, when the destination
 answers `401` and says the value it was given is no longer accepted. A re-resolution
 speaks for every declaration and replaces what they produced; it speaks for nothing the
@@ -308,8 +312,7 @@ $ curl -sS -o /dev/null -w '%{http_code}\n' https://api.example.com/v1/echo \
 403
 ```
 
-A short secret disables the outbound half at launch, loudly, rather than silently
-scanning nothing:
+A secret under the floor is left out of every scan at launch, loudly:
 
 ```
 sbx: warning: the secret for `Authorization` is too short (6 bytes, under the 8-byte `[redact] min_len`
@@ -373,5 +376,3 @@ if it does leak. See the resolver guidance in [Resolvers](resolvers).
   source.
 - [Network modes](../networking/modes): the empty-netns + allowlist
   boundary the tripwires sit behind.
-  design's honest residuals (reflecting upstream, encoding-evasion, masking's
-  limits).

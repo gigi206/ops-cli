@@ -1650,14 +1650,17 @@ fn net_pending_answer_an_absent_session_is_refused() {
 #[test]
 fn net_pending_answer_rejects_a_scope_without_save() {
     let fx = Project::new("net");
-    // A scope flag (here --global) is meaningless without --save — flagged, not silently ignored.
-    let out = fx.run(&["net", "pending", "allow", "123.1", "--global"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("only applies with --save"),
-        "{:?}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    // A typed scope is meaningless without --save, the default one included: flagged, not silently
+    // ignored, and before the session is asked anything.
+    for scope in ["--global", "--local"] {
+        let out = fx.run(&["net", "pending", "allow", "123.1", scope]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains(&format!("{scope} only applies with --save")),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -2237,6 +2240,40 @@ fn net_pending_watch_ends_once_its_terminal_is_gone() {
         Some(1),
         "a frame that could not be written exits as an answer that could not be: {status:?}"
     );
+}
+
+/// Every view that redraws in place erases what the screen held between its header and its body, so
+/// no row keeps the end of a longer one it replaces.
+#[test]
+fn a_view_that_redraws_erases_the_screen_below_its_header() {
+    use std::time::{Duration, Instant};
+    let fx = Project::new("net");
+    let pid = std::process::id();
+    common::write_session_record(fx.data_home.path(), pid, "project", fx.proj.path());
+    let mut kept = Vec::new();
+    for view in [
+        &["net", "live"][..],
+        &["net", "pending", "watch"],
+        &["proc", "live", &pid.to_string()],
+    ] {
+        let mut pty = common::pty::Pty::open(Some((24, 200)));
+        let mut cmd = fx.cmd(view);
+        cmd.stdin(pty.stdio())
+            .stdout(pty.stdio())
+            .stderr(pty.stdio());
+        let _view = common::pty::Reaped(cmd.spawn().expect("spawn sbx"));
+        pty.release_slave();
+        let mut drawn = Vec::new();
+        let whole = pty.read_until(&mut drawn, Instant::now() + Duration::from_secs(20), |o| {
+            o.windows(8).any(|w| w == b"\x1b[?2026l")
+        });
+        let drawn = String::from_utf8_lossy(&drawn).into_owned();
+        let header = drawn.lines().next().unwrap_or_default().trim_end();
+        if !whole || !header.contains("Ctrl-C to quit") || !header.ends_with("\x1b[J") {
+            kept.push(format!("sbx {}: {drawn:?}", view.join(" ")));
+        }
+    }
+    assert!(kept.is_empty(), "{}", kept.join("\n"));
 }
 
 /// The session header every cross-session listing writes shows the project as text: a directory
@@ -3187,6 +3224,44 @@ fn net_stats_aggregates_a_projects_sessions_and_filters_by_app() {
         "another project's file must survive --reset"
     );
 
+    // A file that cannot be removed is named and the reset is a failure, never a success that
+    // cleared nothing; one that cannot be read is named the same way, beside what the others count.
+    let mode = |mode| {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&egress, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    std::fs::write(
+        egress.join("stats-4"),
+        format!("project={proj}\nkept.test\t1\t0\t0\n"),
+    )
+    .unwrap();
+    mode(0o500);
+    let out = fx.run(&["net", "stats", "--reset"]);
+    mode(0o700);
+    let (said, err) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(out.status.code(), Some(1), "{said}{err}");
+    assert!(said.contains("reset 0"), "{said}");
+    assert!(
+        err.contains("stats-4") && err.contains("not reset"),
+        "{err}"
+    );
+    std::fs::create_dir(egress.join("stats-5")).unwrap();
+    for args in [&["net", "stats"][..], &["net", "stats", "--json"]] {
+        let out = fx.run(args);
+        let (said, err) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {said}{err}");
+        assert!(said.contains("kept.test"), "{args:?}: {said}");
+        assert!(err.contains("stats-5"), "{args:?}: {err}");
+        assert!(!err.contains("stats-4"), "{args:?}: {err}");
+    }
+    std::fs::remove_dir(egress.join("stats-5")).unwrap();
+
     // The scope `--reset` names is written out: an app name carrying a newline stays on the one
     // line the report is.
     let out = fx.run(&["net", "stats", "--reset", "--app", "x\ny"]);
@@ -4064,6 +4139,115 @@ fn net_allow_session_validates_flags_and_reports_when_no_session_is_reachable() 
     );
 }
 
+/// A follow whose output cannot be written ends there and exits 1, as any verb's does, whether the
+/// opening listing or a poll meets the failure first; a reader gone from a pipe ends it at 0.
+#[test]
+fn a_follow_whose_output_cannot_be_written_says_so() {
+    use std::time::{Duration, Instant};
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("/dev/full");
+    let event = "head=1\namended=0\nevent seq=1 at=1700000000000 port=443 verdict=allow \
+                 proto=https reason=allowed method=GET host=api.test path=/\nok\n";
+    let nothing = "head=0\namended=0\nok\n";
+    let mut failed = Vec::new();
+    for (met_at, replies) in [
+        ("the opening listing", &[event][..]),
+        ("a poll", &[nothing, event]),
+    ] {
+        for (onto, code, told) in [("a full disk", 1, 1), ("a closed pipe", 0, 0)] {
+            let stdout = match code {
+                0 => common::procs::closed_pipe(),
+                _ => std::process::Stdio::from(full.try_clone().expect("reopen /dev/full")),
+            };
+            let fx = Project::new("net");
+            let session = StandIn::serve(&fx, 46_021, replies);
+            let said = fx.data_home.path().join("stderr");
+            let mut follow = common::pty::Reaped(
+                fx.cmd(&["net", "logs", "--follow", "--json", "-i", "1"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(stdout)
+                    .stderr(std::fs::File::create(&said).expect("the stderr file"))
+                    .spawn()
+                    .expect("spawn sbx net logs --follow"),
+            );
+            let mut status = None;
+            common::procs::wait_until(Instant::now() + Duration::from_secs(20), || {
+                status = follow.0.try_wait().expect("wait for sbx");
+                status.is_some()
+            });
+            let stderr = std::fs::read_to_string(&said).expect("read stderr");
+            let says = stderr.matches("cannot write to standard output").count();
+            if status.and_then(|s| s.code()) != Some(code) || says != told {
+                failed.push(format!(
+                    "{met_at} onto {onto}: {status:?}, said {says} time(s), want exit {code} said \
+                     {told}:\n{stderr}"
+                ));
+                continue;
+            }
+            session.asked();
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Traffic asked for and let go of by the session's bounded budget is said missing, so an exchange
+/// shown without it does not read as one that carried none: on standard error beside a JSON
+/// document, and by a follow for what went between two polls.
+#[test]
+fn traffic_the_capture_budget_let_go_of_is_said_missing() {
+    use std::time::{Duration, Instant};
+    let event = |seq: u32| {
+        format!(
+            "event seq={seq} at=1700000000000 port=443 verdict=allow proto=https reason=allowed \
+             status=200 method=GET host=api.test path=/\n"
+        )
+    };
+    let fx = Project::new("net");
+    let one = format!("head=1\namended=0\ncapture-evicted=3\n{}ok\n", event(1));
+    let session = StandIn::serve(&fx, 46_022, &[&one]);
+    let out = fx.run(&["net", "logs", "--json", "--with-headers"]);
+    session.asked();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("session 46022: 3 earlier capture(s) evicted"),
+        "{stderr}"
+    );
+    let document: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one document");
+    assert!(document["logs"][0]["capture"].is_null(), "{document}");
+
+    for json in [false, true] {
+        let fx = Project::new("net");
+        let kept = format!("head=1\namended=0\n{}ok\n", event(1));
+        let gone = format!("head=2\namended=0\ncapture-evicted=2\n{}ok\n", event(2));
+        let session = StandIn::serve(&fx, 46_023, &[&kept, &gone]);
+        let said = fx.data_home.path().join("said");
+        let file = std::fs::File::create(&said).expect("the output file");
+        let mut args = vec!["net", "logs", "--follow", "--with-headers", "-i", "1"];
+        if json {
+            args.push("--json");
+        }
+        let follow = common::pty::Reaped(
+            fx.cmd(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(file.try_clone().expect("one file for both streams"))
+                .stderr(file)
+                .spawn()
+                .expect("spawn sbx net logs --follow"),
+        );
+        let told = common::procs::wait_until(Instant::now() + Duration::from_secs(20), || {
+            let said = std::fs::read_to_string(&said).unwrap_or_default();
+            said.contains("1 exchange(s) shown without their traffic")
+        });
+        drop(follow);
+        let said = std::fs::read_to_string(&said).expect("read what the follow wrote");
+        assert!(told, "--json {json}: {said}");
+        session.asked();
+    }
+}
+
 /// `sbx net logs --follow` marks an event the session sends again as the same exchange, in the line
 /// view and in the NDJSON stream alike.
 ///
@@ -4203,8 +4387,9 @@ fn a_followed_event_sent_again_with_its_status_is_marked_as_an_update() {
 
 /// `sbx net logs --follow` names itself on every read of a session, from the first one on, so a
 /// session that ends can wait for its next read: whether the listing that starts the follow found
-/// the session, or a later poll did. A follow that shows amendments also asks for them from that
-/// first read on (`amended=0`), and one that does not never asks.
+/// the session, or a later poll did. It also asks from that first read on for the amendments its
+/// view shows: all of them (`amended=0`) with a flag that shows a status, and with none only what
+/// every view shows (`noted=0`).
 #[test]
 fn a_follow_names_itself_on_every_read_of_a_session() {
     use std::io::{BufRead, BufReader, Write};
@@ -4286,16 +4471,18 @@ fn a_follow_names_itself_on_every_read_of_a_session() {
         for cmd in seeded_asked.iter().chain(&polled_asked) {
             assert!(cmd.split(' ').any(|t| t == name), "`{name}` in {cmd:?}");
             assert_eq!(
-                cmd.contains("amended="),
-                with_status,
-                "amendments asked for exactly when shown: {cmd:?}"
+                (cmd.contains("amended="), cmd.contains("noted=")),
+                (with_status, !with_status),
+                "the amendments asked for are the ones shown: {cmd:?}"
             );
         }
         for first in [&seeded_asked[0], &polled_asked[0]] {
             assert!(!first.contains("after="), "a first read: {first:?}");
-            if with_status {
-                assert!(first.contains("amended=0"), "{first:?}");
-            }
+            let asked = match with_status {
+                true => "amended=0",
+                false => "noted=0",
+            };
+            assert!(first.contains(asked), "{first:?}");
         }
         assert!(seeded_asked[1].contains("after=0"), "{seeded_asked:?}");
     }
@@ -4595,6 +4782,84 @@ fn follow_event(seq: u32, path: &str) -> String {
         "event seq={seq} at=1700000000000 port=443 verdict=allow proto=https reason=allowed \
          method=GET host=api.test path={path}\n"
     )
+}
+
+/// A secret seen crossing a WebSocket after the follow printed the tunnel's line is reported while
+/// the tunnel is open, with no flag asked for: the follow asks the session for it, and prints the
+/// tunnel's line again with the alert under it. So is one that crosses a tunnel `-n` left out of
+/// the opening listing.
+#[test]
+fn a_follow_reports_a_secret_that_crosses_a_tunnel_it_has_shown() {
+    let tunnel = follow_event(1, "/realtime");
+    let seen = format!("{tunnel}seen seq=1 way=out name=API_TOKEN\n");
+    let next = follow_event(2, "/next");
+    // What the opening listing holds, the flags, and the events the stream then prints: their
+    // number, whether each is an update, and whether each carries the alert.
+    type Shown = Vec<(u64, bool, bool)>;
+    let cases: [(String, u64, &[&str], Shown); 2] = [
+        (
+            tunnel.clone(),
+            1,
+            &[],
+            vec![(1, false, false), (1, true, true)],
+        ),
+        (
+            format!("{tunnel}{next}"),
+            2,
+            &["-n", "1"],
+            vec![(2, false, false), (1, true, true)],
+        ),
+    ];
+    for (listed, head, flags, shown) in cases {
+        for json in [false, true] {
+            let mut extra = flags.to_vec();
+            if json {
+                extra.push("--json");
+            }
+            let (stdout, stderr, asked) = follow_against(
+                &extra,
+                vec![FollowStandIn {
+                    pid: 55569,
+                    replies: vec![
+                        Some(format!("head={head}\namended=0\n{listed}ok\n")),
+                        Some(format!("head={head}\namended=1\n{seen}ok\n")),
+                    ],
+                    late: false,
+                }],
+            );
+            let second = &asked[0][1];
+            assert!(
+                second.contains(&format!("after={head} ")) && second.contains(" noted=0 "),
+                "{extra:?}: the read carries the cursor of what every view shows: {second}"
+            );
+            if json {
+                let objects: Shown = stdout
+                    .lines()
+                    .map(|l| {
+                        let o: serde_json::Value =
+                            serde_json::from_str(l).expect("one object per line");
+                        let named = o["secrets_seen"][0]["name"] == "API_TOKEN";
+                        (
+                            o["seq"].as_u64().unwrap(),
+                            o["update"].as_bool().unwrap(),
+                            named,
+                        )
+                    })
+                    .collect();
+                assert_eq!(objects, shown, "{extra:?}\n{stdout}\n{stderr}");
+            } else {
+                let lines: Vec<&str> = stdout.lines().collect();
+                let updated = lines
+                    .iter()
+                    .position(|l| l.contains("/realtime") && l.ends_with("update"))
+                    .unwrap_or_else(|| panic!("{extra:?}: no update:\n{stdout}\n{stderr}"));
+                assert!(
+                    lines[updated + 1].contains("! secret `API_TOKEN` crossed this websocket"),
+                    "{extra:?}: the alert is under the tunnel's line:\n{stdout}"
+                );
+            }
+        }
+    }
 }
 
 /// A session a poll finds that answers with an error is named on standard error, once, as the

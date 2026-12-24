@@ -26,7 +26,7 @@ pub(crate) struct OneShot {
 pub(crate) fn one_shot(cwd: &Path, app: Option<&str>, cli: &CliOverrides) -> Option<OneShot> {
     let loaded = load(cwd);
     let mut plain = match app {
-        Some(name) => launched_config(&loaded, name, None)?,
+        Some(name) => launched_config(&loaded, loaded.apps.get(name)?, None),
         None => loaded,
     };
     // The launch is of one app: what the others get is not its doing.

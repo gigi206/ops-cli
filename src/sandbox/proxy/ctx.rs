@@ -465,7 +465,7 @@ impl ProxyCtx {
         // the same as a config one.
         let muted = matches!(kind, StatKind::Deny)
             && effective_policy(self).muted(host, port, path, method);
-        self.announce_refusal(proto, host, port, kind, reason, muted);
+        self.announce_refusal(proto, host, port, method, kind, reason, muted);
         self.push_log_maybe_muted(
             muted, proto, http_ver, rpc, host, port, method, path, verdict, reason,
         )
@@ -494,12 +494,15 @@ impl ProxyCtx {
     /// offers, which means the same [`rule_destination`](super::rule_destination) spelling, scheme
     /// and port included. Built from the bare host, it told the user to run `sbx net allow host`
     /// for a refusal on `:8443` (an https rule on 443, which admits nothing they asked for) or for
-    /// a cleartext one (an https rule, which cannot open the clear at all).
+    /// a cleartext one (an https rule, which cannot open the clear at all). `method` is reported for
+    /// the same command, which names methods where a bare destination would leave this one out.
+    #[allow(clippy::too_many_arguments)]
     fn announce_refusal(
         &self,
         proto: crate::sandbox::control::Proto,
         host: &str,
         port: u16,
+        method: Option<&str>,
         kind: StatKind,
         reason: &str,
         muted: bool,
@@ -512,17 +515,30 @@ impl ProxyCtx {
                 proto,
                 host: host.to_string(),
                 port,
+                method: method.map(str::to_string),
                 reason: reason.to_string(),
             });
         }
     }
 
-    /// The copy-paste `sbx net allow` command a `denied-default` refusal body suggests, wrapped
-    /// around the rule `destination` its caller spelled with
-    /// [`rule_destination`](super::rule_destination) and scoped to the app this launch runs: see
-    /// [`allow_command`](super::allow_command).
-    pub(super) fn allow_suggestion(&self, destination: &str) -> String {
-        super::allow_command(self.app.as_deref(), destination)
+    /// The copy-paste `sbx net allow` command a `denied-default` refusal body suggests for a
+    /// `method` request to `host` and `port` on the plane `proto`, scoped to the app this launch
+    /// runs: see [`allow_command`](super::allow_command).
+    pub(super) fn allow_suggestion(
+        &self,
+        proto: crate::sandbox::control::Proto,
+        host: &str,
+        port: u16,
+        method: &str,
+    ) -> String {
+        super::allow_command(
+            self.app.as_deref(),
+            self.policy.unscoped_methods(),
+            proto,
+            host,
+            port,
+            Some(method),
+        )
     }
 
     /// Push one event into the live log **without** touching the stat counters — for the outcomes the

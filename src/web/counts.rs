@@ -11,7 +11,7 @@ use serde_json::{Value as Json, json};
 use super::api::{Answer, project_key};
 use super::http::Response;
 use crate::diag;
-use crate::sandbox::egress_stats::{self, Counts};
+use crate::sandbox::egress_stats::{self, Counts, Missed};
 
 /// How long clearing the counters may take before the page is told that it goes on without it. It
 /// waits for a launch that is folding them, which is short unless that launch is stopped.
@@ -24,12 +24,20 @@ pub(super) struct Of {
     app: Option<String>,
 }
 
+/// The files a pass could not get through, each with why.
+fn named(missed: &Missed) -> Vec<String> {
+    missed
+        .iter()
+        .map(|(path, e)| format!("{}: {e}", diag::visible_path(path)))
+        .collect()
+}
+
 /// What was decided for each address, the most asked for first, with what is in none of the rows,
-/// so that they add up to every request.
+/// so that they add up to every request, and the files that could not be read.
 pub(super) fn counts(data_dir: &Path, args: &Of) -> Answer {
     let project = project_key(&args.project)?;
     let dir = data_dir.join("egress");
-    let tally = egress_stats::aggregate(&dir, &project, args.app.as_deref());
+    let (tally, missed) = egress_stats::aggregate(&dir, &project, args.app.as_deref());
     let mut hosts: Vec<_> = tally.hosts.iter().collect();
     hosts.sort_by(|(a, of_a), (b, of_b)| of_b.total().cmp(&of_a.total()).then(a.cmp(b)));
     let hosts: Vec<Json> = hosts
@@ -45,6 +53,7 @@ pub(super) fn counts(data_dir: &Path, args: &Of) -> Answer {
         "others": (tally.overflow.total() > 0).then(|| counts_json(&tally.overflow)),
         "resolutions": tally.resolutions,
         "apps": egress_stats::apps(&dir, &project),
+        "unread": named(&missed),
     }))
 }
 
@@ -53,19 +62,22 @@ fn counts_json(counts: &Counts) -> Json {
     json!({ "allow": counts.allow, "deny": counts.deny, "blocked": counts.blocked })
 }
 
-/// Clear the counters [`counts`] shows, as `sbx net stats --reset` does it.
+/// Clear the counters [`counts`] shows, as `sbx net stats --reset` does it, and name the files that
+/// were not cleared.
 pub(super) fn clear(data_dir: &Path, args: &Of) -> Answer {
     let project = project_key(&args.project)?;
     let (dir, app) = (data_dir.join("egress"), args.app.clone());
     let (tell, told) = mpsc::channel();
     let clearing = std::thread::Builder::new().spawn(move || {
-        let _ = tell.send(egress_stats::reset(&dir, &project, app.as_deref()));
+        let (_, missed) = egress_stats::reset(&dir, &project, app.as_deref());
+        let _ = tell.send(named(&missed));
     });
     if let Err(e) = clearing {
         let why = format!("the counters could not be cleared: {e}");
         return Err(Response::refusal(500, &why));
     }
-    Ok(json!({ "done": told.recv_timeout(CLEARED_WITHIN).is_ok() }))
+    let kept = told.recv_timeout(CLEARED_WITHIN).ok();
+    Ok(json!({ "done": kept.is_some(), "kept": kept.unwrap_or_default() }))
 }
 
 #[cfg(test)]
@@ -167,7 +179,8 @@ pub(super) mod tests {
         }
         counted(data, Path::new("/elsewhere"), None, ASKED);
         let left = |dir: &str| {
-            egress_stats::aggregate(&data.join("egress"), dir, None).hosts["busy.test"].allow
+            let (tally, _) = egress_stats::aggregate(&data.join("egress"), dir, None);
+            tally.hosts["busy.test"].allow
         };
 
         let one = json!({ "project": here, "app": "agent" });
@@ -180,6 +193,37 @@ pub(super) mod tests {
         let after = machine.get("counts", json!({ "project": here }));
         assert_eq!(hosts(&after), Vec::<&str>::new());
         assert_eq!(left("/elsewhere"), 1);
+    }
+
+    /// What a file that cannot be read counts is not known, so the total is not given as whole, nor
+    /// the counters as cleared.
+    #[test]
+    fn a_file_that_cannot_be_read_is_named_beside_the_counts() {
+        let project = TmpDir::new();
+        let here = project.path().canonicalize().unwrap();
+        let machine = Machine::on(&here);
+        counted(machine.data.path(), &here, None, ASKED);
+        let about = || json!({ "project": here });
+        assert_eq!(machine.get("counts", about())["unread"], json!([]));
+        let unread = machine.data.path().join("egress/stats-1-1-1");
+        std::fs::create_dir(&unread).unwrap();
+        let names = |told: &Json| {
+            let told = told.as_array().unwrap();
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(
+                told[0]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(unread.to_str().unwrap())
+            );
+        };
+        let answer = machine.get("counts", about());
+        names(&answer["unread"]);
+        assert_eq!(hosts(&answer), ["busy.test", "quiet.test"]);
+        let answer = machine.get("clear", about());
+        names(&answer["kept"]);
+        assert_eq!(answer["done"], true);
+        assert_eq!(hosts(&machine.get("counts", about())), Vec::<&str>::new());
     }
 
     /// A launch that is folding the counters, and is stopped as it does, holds them for good.

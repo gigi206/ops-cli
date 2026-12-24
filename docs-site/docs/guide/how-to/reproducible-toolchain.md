@@ -21,15 +21,18 @@ ripgrep  = "mise:aqua:BurntSushi/ripgrep"  # installed in-cage by mise
 fzf      = "flake:github:owner/repo#default" # a flake output
 ```
 
-Each backend differs in where it installs and what tracks upstream:
-[`packages`](../configuration/packages) is the full reference.
+These are security fields: a launch withholds them until you approve the file with
+[`sbx trust`](../cli/trust), and refuses a file that changed since its approval. Each backend
+differs in where it installs and what tracks upstream: [`packages`](../configuration/packages) is
+the full reference.
 
 ## 2. Pin the base channel
 
 The `nix:` backend builds against a nixpkgs revision recorded in a lock file: global
 by default, one per app when a profile pins its own. `nixpkgs` is a scalar, taking either
-a channel name or an exact 40-hex revision. Pin the revision when reproducibility matters
-more than freshness:
+a channel name or an exact 40-hex revision. Write it at the top of the file, before the first table:
+below `[packages]` it would be read as a package of that name. Pin the revision when reproducibility
+matters more than freshness:
 
 ```toml
 # a channel: tracks it, and moves only on `sbx upgrade nix`
@@ -45,9 +48,10 @@ cost. What lives where: [Directory layout](../concepts/directory-layout); the fi
 
 ## 3. Let the project's mise toolchain come along
 
-A project that already carries a `.mise.toml` keeps working once you approve it with
-`sbx trust`: sbx reads it as the project's toolchain and equips it inside the cage. That table is **mise's**, in the mise
-file, not a section of `.sbx.toml`:
+A project that already carries a `.mise.toml` keeps working once it has a `.sbx.toml` beside it,
+even an empty one, and you approve the project with `sbx trust`: sbx reads the mise file as the
+project's toolchain and equips it inside the cage. That table is **mise's**, in the mise file, not a
+section of `.sbx.toml`:
 
 ```toml
 # .mise.toml
@@ -71,8 +75,9 @@ sbx upgrade nix --app webui  # roll one app's pinned channel only
 sbx upgrade mise             # advance the mise-installed tools
 ```
 
-Each verb rewrites the corresponding lock and says so; the lock model and its
-per-target rules: [Upgrading toolchains](../housekeeping/upgrade),
+`sbx upgrade nix` rewrites the lock of the channel it rolls. `sbx upgrade mise` rewrites those of
+the mise engine and of the project's `nix:` tools, and moves the other tools in the home that holds
+them, where no lock of sbx records them. The lock model and its per-target rules: [Upgrading toolchains](../housekeeping/upgrade),
 reference: [`sbx upgrade`](../cli/upgrade).
 
 ## 5. Reclaim superseded builds
@@ -80,8 +85,9 @@ reference: [`sbx upgrade`](../cli/upgrade).
 Rolling leaves the previous builds in the store until you ask:
 
 ```sh
-sbx gc            # reclaim what nothing references any more
 sbx store         # see what sbx occupies before deciding
+sbx gc            # preview what nothing references any more
+sbx gc --prune    # reclaim it
 ```
 
 Reference: [`sbx gc`](../cli/gc), [`sbx store`](../cli/store).

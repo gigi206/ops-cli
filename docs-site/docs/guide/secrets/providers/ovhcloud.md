@@ -40,12 +40,14 @@ export OVHCLOUD_API_KEY=…
 
 ## Verifying
 
+OVHcloud answers without a key, so a good answer proves nothing. Send a wrong key instead:
+
 ```sh
-sbx run -- curl -sS https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models
+OVHCLOUD_API_KEY=wrong sbx run -- curl -sS https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models
 ```
 
-A `200` with the model listing means the header arrived; a `401` means it did
-not: check the filtering posture and that the allowlist reaches the host (see [Secrets](../)).
+A `403` means the header arrived, and was refused for its value; the model listing means it did not:
+check the filtering posture and that the allowlist reaches the host (see [Secrets](../)).
 
 ---
 

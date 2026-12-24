@@ -33,7 +33,11 @@ See also: [Security model](../concepts/security-model) · [The trust gate](../co
 
 ## When you want one
 
-A cage starts from almost nothing: the hermetic base, `/nix`, and the project bound at its real path. Sometimes the tool inside needs one more host path: a shared dataset under `/opt/data`, a host certificate bundle, a scratch directory it may write through. That is what `binds` is for: one extra host path, visible at the same path inside, read-only unless the table form says `rw`.
+A cage starts from almost nothing: the hermetic base, `/nix`, and the project bound at its real
+path. Sometimes the tool inside needs one more host path: a shared dataset under `/opt/data`, a host
+certificate bundle, a scratch directory it may write through. That is what `binds` is for: one extra
+host path, visible inside at the path it [resolves to](#path-rules), read-only unless the table form
+says `rw`.
 
 If what you need is to hide a project file from the agent instead (a `.env`, a key, a `secrets/` tree), that is [`[fs]`](fs), which subtracts from the project tree rather than adding a host path.
 
@@ -141,23 +145,29 @@ names.
   best-effort bind), so a portable config referencing an optional path still works.
 - A leading `~`, `$HOME`, or `$XDG_RUNTIME_DIR` is expanded from your environment, so
   a portable config need not hard-code an absolute home path. **Any other `$VAR` is
-  refused**: no arbitrary environment interpolation. The expanded path is where the bind
-  appears in the cage too: `~/.x` is your host `~/.x` at that same path, not a directory
-  under the cage's `$HOME` (`/home/sandbox`), so a program that reads its settings from
-  its home does not see it there.
+  refused**: no arbitrary environment interpolation. `~/.x` is your host `~/.x` at its
+  host path in the cage too, not a directory under the cage's `$HOME` (`/home/sandbox`),
+  so a program that reads its settings from its home does not see it there.
+- The bind appears in the cage at the path it **resolves to**. A path with no symbolic link
+  on the way is found under its own name. One that goes through a link is found where the
+  link leads, and the declared name does not exist in the cage: declare the real path, and
+  point the program at it.
 - The load drops a relative path, and one that starts with another variable, with a
   warning. `sbx config set` and `add` refuse to write either, as they do a `mode` that is
   neither `"ro"` nor `"rw"`.
 
 ## Editing binds
 
-`binds` is an array of strings and tables, so it is edited with
-[`sbx config edit`](../cli/config), not `sbx config set` (which handles single
-scalar values):
+[`sbx config`](../cli/config) adds a read-only entry and takes one out by its path. A read-write
+entry is a table, which `add` does not write: pass the whole list to `sbx config set`, or open the
+file:
 
 ```sh
-sbx config edit          # add/remove bind entries
-sbx config edit --trust  # then review what it grants and re-trust
+sbx config add binds /opt/data                                # a read-only entry
+sbx config rm binds /opt/data
+sbx config set binds '[{ path = "/data", mode = "rw" }]'      # the whole list
+sbx config edit                                               # in your editor
+sbx config edit --trust                                       # then review what it grants and re-trust
 ```
 
 ## Layering with the structural mounts
@@ -218,7 +228,12 @@ launch from the real path, and use it on the host.
 
 ## The control plane is protected
 
-`sbx`'s own state, its data, trust, and config directories, all under your `$HOME`: is protected regardless of what a bind requests. On a Lima guest on a Mac, the two directories the template mounts from the Mac, `/mnt/sbx-mac/theme` and `/mnt/sbx-mac/notify`, are part of it wherever they are mounted: `sbx` writes notification notes into the second outside any cage.
+`sbx`'s own state, its data, trust, and config directories, all under your `$HOME` by default, is protected regardless of what a bind requests.
+
+With a [storage volume](../cli/storage), that takes in the volume's image and the default data
+directory, whose `storage.toml` names it.
+
+On a Lima guest on a Mac, the two directories the template mounts from the Mac, `/mnt/sbx-mac/theme` and `/mnt/sbx-mac/notify`, are part of it wherever they are mounted: `sbx` writes notification notes into the second outside any cage.
 
 - A read-write bind aimed **at or inside** one of `sbx`'s directories is **forced
   read-only**, with a warning.
@@ -237,6 +252,9 @@ launch from the real path, and use it on the host.
   `sbx`'s own directories is the same request as a read-write bind over it. It is
   mounted **read-only**, with a warning naming the directory. Launch from somewhere
   else if you need to write there.
+- A **symbolic link** to one of them, or out of the global configuration, stops the launch
+  when the cage could replace the link or write what it leads to: a link cannot be pinned.
+  The message names the link.
 
 This closes an escalation where a writable parent directory would let the agent
 rename a control-plane directory out of the way and substitute a forged one. See

@@ -21,7 +21,7 @@ See also: [Quick start](../getting-started/quickstart) · [`sbx app`](app) · [O
 |---|---|
 | `--detach` | run in the background as a session [`sbx session`](session) can see |
 | `--observe` | record what the command does, its processes ([`sbx proc logs`](proc#logs)) and file writes ([`sbx fs logs`](fs#logs)); see [Observing a run](#observing-a-run---observe) |
-| `--config <toml\|@file>` | one-shot config override (any field); repeatable, later wins |
+| `--config <toml\|@file>` | one-shot config override (almost any field: a declaration such as `distro` or `[task]` is [ignored with a notice](../configuration/overrides)); repeatable, later wins |
 | `--env KEY=VALUE` | one-shot override of a single cage environment variable; repeatable |
 | `--net <posture>` | one-shot network posture: `none` \| `shared` \| `ask` \| `allow` \| `deny`, or the list forms `allow=host1,host2` \| `deny=host1,host2`, which mean the [opposite of the bare word](../configuration/overrides#the---net-posture); to open everything see [Opening the network wide](../networking/modes#opening-the-network-wide) |
 | `--gui <none\|offscreen\|wayland>` | one-shot display posture |
@@ -76,13 +76,20 @@ was preparing is finished, and the command is not run.
 
 - A **real terminal** on stdin (and not `--detach`) runs under a private controlling
   terminal, so a shell or a TUI gets job control and live terminal-resize propagation.
-- A **piped/non-tty** stdin, or `--detach`, keeps inherited stdio and propagates the
-  exit status: the shape you want for scripts and CI.
+- A **piped/non-tty** stdin keeps inherited stdio and propagates the exit status: the shape you
+  want for scripts and CI.
+- **`--detach`** reads nothing, writes the command's output to the session's log
+  ([`sbx session logs <id>`](session#logs)), and exits 0 once the session has started. The command's
+  own status is not reported.
 
-Standard output is the command's alone. What `sbx` prepares before it (a
+With a pipe or `/dev/null` on standard input, standard output is the command's alone. What `sbx`
+prepares before it (a
 [`[distro] run`](../configuration/distro#building-your-own-userland) build, a bundle's
 [install steps](../configuration/bundles#the-install-step), a tool being installed) prints to
-standard error, so `sbx run -- cmd > file` writes only what `cmd` printed.
+standard error, so `sbx run -- cmd > file < /dev/null` writes only what `cmd` printed. With a
+terminal on standard input the command runs under that private terminal, which carries its output
+and its errors, and those of the steps run in the cage, on one stream with terminal line endings:
+redirect standard input too before capturing the output.
 
 Either way, only the three standard streams come from what started `sbx`. Any other
 descriptor it was started with (a shell's `exec 9<file`, a build tool's pipe) is closed
@@ -105,12 +112,13 @@ On a **non-interactive foreground run** the process events are *also* echoed inl
 
 - Scope: observation runs on any launch: a non-interactive run, an **interactive terminal**, or a
   **detached** (`--detach`) one. Only the inline stderr echo is limited, to a non-interactive
-  foreground run under a non-enforcing `[proc]` mode: an interactive `[sbx:exec]` stream would fight
-  a TUI for the screen, a detached session has no terminal at all, and an enforcing mode reads exec
-  through the seccomp lens described below rather than the poll that feeds this echo. An interactive
-  launch, or one under an enforcing mode, says the echo is not shown rather than accepting the flag
-  silently; a detached launch under a non-enforcing mode says nothing. In every other case watch
-  the session from another
+  foreground run under a non-enforcing `[proc]` mode and with no
+  [`[fs] scan`](../configuration/fs#scan-closing-a-file-by-what-it-holds): an interactive
+  `[sbx:exec]` stream would fight a TUI for the screen, a detached session has no terminal at all,
+  and an enforcing mode or a scan reads exec through the seccomp lens described below rather than
+  the poll that feeds this echo. An interactive launch, or one that reads exec through that lens,
+  says the echo is not shown rather than accepting the flag silently; a detached launch that polls
+  says nothing. In every other case watch the session from another
   terminal with [`sbx proc logs <id> -f`](proc#logs) / [`sbx fs logs <id> -f`](fs#logs), which, for a detached run, is the only way to see what it does.
 - Honest limit: the process feed polls, so a process shorter than a tick (~300 ms) is missed; the
   file feed sees a completed write-and-close, and only in the project tree (not `/tmp`, the store,
@@ -120,8 +128,9 @@ On a **non-interactive foreground run** the process events are *also* echoed inl
   `process.title` does) is reported again under the name it took.
 - For **precise per-exec capture and blocking**, set [`[proc] mode = "enforce"`/`"ask"`](../configuration/proc)
   (a trusted-only security field): the process feed then comes from a seccomp user-notification
-  supervisor that captures every exec exactly and can refuse a denied one before it runs. The
-  `--observe` poll above costs nothing and needs no trust; `[proc]` is the one that can refuse.
+  supervisor that captures every exec exactly and can refuse a denied one before it runs. An
+  `[fs] scan` brings the same supervisor up, so the process feed of its session is exact too. The
+  `--observe` poll above costs little and needs no trust; `[proc]` is the one that can refuse.
 
 ```sh
 sbx run --observe -- ./build.sh

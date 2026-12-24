@@ -1501,6 +1501,12 @@ pub(crate) struct EgressPolicy {
     /// Behind a `Box` for the reason [`Self::shared_credential`] is.
     #[serde(default)]
     reserved: Option<Box<[Reservation]>>,
+    /// The methods an allow rule that names none was narrowed to
+    /// ([`Self::apply_default_methods`]), or [`Methods::Unspecified`] where nothing narrowed one.
+    /// Never a verdict, since the rules already carry it: it is what a rule still to be written
+    /// would be read under. Read via [`Self::unscoped_methods`].
+    #[serde(default)]
+    unscoped: Methods,
 }
 
 impl Default for EgressPolicy {
@@ -1539,6 +1545,7 @@ impl EgressPolicy {
             body_max: None,
             shared_credential: None,
             reserved: None,
+            unscoped: Methods::Unspecified,
         }
     }
 
@@ -1604,11 +1611,13 @@ impl EgressPolicy {
             //
             // Two are named all the same: a `deny` rule or a reservation dropped by a posture laid
             // over the global config, a trusted project's or an app profile's, opens a host, so the
-            // layer that lays it names it on its own (`config::validate::replaced_notes`).
+            // layer that lays it names it on its own (`config::validate::replaced_notes`). And
+            // `unscoped` is how an app reads the rules, laid on the resolved policy and by no table.
             allow: _,
             deny: _,
             capture_body_kb: _,
             reserved: _,
+            unscoped: _,
             default_action,
             mute,
             http2,
@@ -1717,6 +1726,7 @@ impl EgressPolicy {
             deny: _,
             default_action: _,
             reserved: _,
+            unscoped: _,
             http2: _,
             dns_cache_ttl: _,
             pool: _,
@@ -2360,11 +2370,18 @@ impl EgressPolicy {
         if set.is_empty() {
             return;
         }
+        self.unscoped = default.clone();
         for rule in &mut self.allow {
             if rule.layer.inspected() && rule.methods == Methods::Unspecified {
                 rule.methods = default.clone();
             }
         }
+    }
+
+    /// The methods an allow rule that names none stands for under this policy: the launched app's
+    /// `default_methods`, or [`Methods::Unspecified`] where no app narrows its rules.
+    pub(crate) fn unscoped_methods(&self) -> &Methods {
+        &self.unscoped
     }
 
     /// The exact hosts that carry **both** a raw `tcp://` (L4) allow rule and an inspected rule

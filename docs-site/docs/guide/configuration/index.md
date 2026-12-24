@@ -44,15 +44,15 @@ ast-grep = "nix:ast-grep"
 sbx run -- ast-grep --version  # any project
 sbx app run review             # any app: ast-grep is on PATH there too
 sbx config show -g             # what the global layer contributes
-sbx config show -a review      # ast-grep tagged "inherited" in the app's effective config
+sbx config show -a review      # the app's effective config: "inherits 1 baseline" counts ast-grep
 ```
 
-One table composes differently, and it is worth knowing before relying on a global
-setting: a [`[network]`](network#what-a-table-does-not-inherit) table declared in a lower
-layer **replaces** the one above it rather than adding to it. A global `capture` or
-`ca_roots` therefore stops applying to a project that declares its own table, which
-[`sbx net allow --local`](../cli/net) does for you. Only the mode is inherited, and sbx
-names on stderr whatever stopped applying.
+Two tables compose differently, and it is worth knowing before relying on a global setting: a
+[`[network]`](network#what-a-table-does-not-inherit) or a [`[proc]`](proc#layering) table
+**replaces** the one of the layer below it, `allow` and `deny` lists included, rather than adding to
+it. A global `deny`, `capture` or `ca_roots` therefore stops applying to a project that declares its
+own table, which [`sbx net allow --local`](../cli/net) does for you. Only the mode is inherited, and
+sbx names on stderr whatever stopped applying.
 
 By contrast, a project's mise files ([`[tools]`](tools)) are **project-local by
 design**: declare a tool there and it equips that project only. The usual split
@@ -222,7 +222,7 @@ RUST_LOG = "info"
 # tools from nixpkgs (security: needs trust)
 [packages]
 jq   = "nix:jq"
-node = "nix:nodejs_20"
+node = "nix:nodejs"
 
 # egress: deny-by-default, only these hosts reach (security)
 [network]
@@ -247,8 +247,10 @@ sbx app run review        # launch the agent with its own posture
 - [`sbx config show`](../cli/config): the resolved, trust-gated view.
 - [`sbx config check`](../cli/config#sbx-config-check): whether a launch would refuse the
   configuration, as an exit code for a script or a CI job.
-- [`sbx config set`/`unset`/`get`](../cli/config): a single scalar key.
-- [`sbx config edit`](../cli/config): open the file for array/table fields.
+- [`sbx config set`/`unset`/`get`](../cli/config): one key, a whole list included when it is
+  written as a TOML array.
+- [`sbx config add`/`rm`](../cli/config): one entry of a list.
+- [`sbx config edit`](../cli/config): open the file in your editor.
 - [`sbx config path`](../cli/config): where the files are.
 
 Editing a trusted project file re-arms its [trust gate](../concepts/trust), and a launch

@@ -52,8 +52,11 @@ indexes). It is shown in `sbx config`, so it is never a silent allowance, and a
 
 ## Model B in one paragraph
 
-A filtering cage runs in an **empty network namespace**: no interfaces but
-loopback, no route, no DNS. Nothing leaves it by construction; a misconfiguration
+A filtering cage runs in a network namespace of its own that starts **empty**: loopback, no
+route, no DNS. Where `nft` is on the host's `PATH`, sbx adds a [capture
+tap](../configuration/network#clients-that-ignore-the-proxy-variables): the cage then shows a
+black-hole `dummy0` interface, a default route through it and a resolver, all three leading to the
+same proxy. Nothing leaves it by construction; a misconfiguration
 fails *closed*. Everything that leaves does so through a **Unix-domain socket** bound into
 the cage, and the one this page is about carries the agent's own traffic: an in-cage `socat`
 forwarder relays `127.0.0.1:18043` (the proxy the tools point at) onto it as a TCP→UDS

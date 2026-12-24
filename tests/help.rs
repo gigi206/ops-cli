@@ -379,7 +379,7 @@ fn a_double_dash_passes_help_flags_through_to_the_app_command() {
     // routing, and that failure is the witness that the verb ran: an exit before it, a usage error
     // or nothing at all, would show no help page either. (The routing itself is unit-tested in
     // help.rs by `maybe_help_stops_at_a_double_dash`.)
-    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let out = common::pin_inherited_environment(&mut Command::new(env!("CARGO_BIN_EXE_sbx")))
         .args(["app", "run", "demo", "--", "--help"])
         .env_remove("HOME")
         .env_remove("XDG_DATA_HOME")

@@ -86,6 +86,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::task::{TaskEngine, TaskOutcome};
 use crate::config::TaskParam;
+use crate::sandbox::lens::head_field;
 use crate::sandbox::locks::locked;
 
 /// Where the crossing socket is bound **inside** the cage. Under `/tmp`, beside the egress socket,
@@ -412,30 +413,6 @@ pub(crate) fn epoch_ms(value: u128) -> u128 {
 /// being bounded.
 fn sanitize(text: &str) -> String {
     super::sanitize(text)
-}
-
-/// Make a value safe to occupy one whitespace-split `key=value` token of an `event …` line's
-/// **head**.
-///
-/// [`sanitize`] is not that, and cannot be: it maps every control character to a **space**, which
-/// is the separator the head is split on, and it leaves `=` alone. `task=` is the last head field
-/// and the task name is whatever the cage put after `RUN `, so a name spelling
-/// ` exit=0 stopped=0` rewrote the very fields of the row recording that the invocation was
-/// refused — [`LogEntry::from_line`] parses the head with `split_whitespace()` then
-/// `split_once('=')` — and a name spelling ` refused=…` took the free-text tail as well, since the
-/// reader splits at the *first* ` refused=` it finds. The row is the human's record of what the
-/// cage asked for, and the cage does not get to write the rest of it.
-///
-/// The same two characters [`super::proc_control`]'s `head_token` replaces, for the same reason and
-/// at the same price: a legitimate name carrying a space renders with an underscore, which is a
-/// name this head could not have carried either way.
-fn head_field(text: &str) -> String {
-    text.chars()
-        .map(|c| match c.is_whitespace() || c == '=' {
-            true => '_',
-            false => c,
-        })
-        .collect()
 }
 
 /// The session's bounded, in-RAM invocation log. Never written to disk and never readable from the

@@ -744,7 +744,8 @@ pub(super) enum Layering {
     /// Rebuild from this table alone; warn about what the layer below carried and it does not.
     Replace,
     /// Start from the layer below when this table declares no `mode`: its lists are appended to
-    /// the lower layer's and a scalar it omits keeps the lower layer's value.
+    /// the lower layer's and a scalar it omits keeps the lower layer's value. A layer with no
+    /// network keeps none, and what the table carries is named as without effect.
     Amend,
     /// [`Layering::Amend`], for the one layer that keeps the `shared_credential` groups of a policy
     /// it replaces and counts the rules it drops (`Resolved::apply_override`), so neither is named
@@ -759,7 +760,8 @@ pub(super) enum Layering {
 ///
 /// `parent` is the network of the layer immediately below (the global default for the baseline
 /// global layer, the resolved baseline for a project/app): a `[network]` table that omits `mode`
-/// inherits its mode from `parent` (see [`mode_from_parent`]).
+/// inherits its mode from `parent` (see [`mode_from_parent`], and [`Layering::Amend`] for a table
+/// that adds to it instead).
 pub(super) fn validate_network(
     warnings: &mut Vec<String>,
     refusals: &mut Vec<String>,
@@ -1104,7 +1106,51 @@ fn warn_inert_under_posture(
     posture: &str,
     table: &NetworkTable,
 ) {
-    let mut inert: Vec<&str> = Vec::new();
+    let inert = keys_addressed_to_the_proxy(table);
+    if inert.is_empty() {
+        return;
+    }
+    let named = inert.join("`, `");
+    let what = if posture == "none" {
+        "gives the cage no network at all"
+    } else {
+        "gives the cage the host's network, unfiltered"
+    };
+    // Written with `\` continuations like every other message here: an unbroken literal wrapped by
+    // the formatter kept its indentation, and the warning reached the user with two ten-space runs
+    // in the middle of its sentences.
+    warnings.push(format!(
+        "{source_label}: ignoring `{named}` under `[network]` — `mode = \"{posture}\"` {what}, so \
+         there is no egress proxy for these to address; a rule list here restricts nothing. Use \
+         `mode = \"deny\"` or `\"ask\"` to filter."
+    ));
+}
+
+/// Name every `[network]` field a table leaves inert by adding to a layer that has no network, as
+/// [`warn_inert_under_posture`] does for a table that names that posture itself. This one names no
+/// `mode`, so the note says whose posture it kept, and that naming one here is what opens a
+/// network.
+fn warn_inert_over_no_network(
+    warnings: &mut Vec<String>,
+    source_label: &str,
+    table: &NetworkTable,
+) {
+    let inert = keys_addressed_to_the_proxy(table);
+    if inert.is_empty() {
+        return;
+    }
+    warnings.push(format!(
+        "{source_label}: ignoring `{}` under `[network]` — this table names no `mode` and the layer \
+         below is `none`, which gives the cage no network at all, so there is no egress proxy for \
+         these to address. Write `mode = \"deny\"` or `\"ask\"` in it to open a filtered network.",
+        inert.join("`, `")
+    ));
+}
+
+/// The fields `table` sets that are addressed to the egress proxy, and so decide nothing where a
+/// posture stands none up: every one but `mode`, and `groups`, which is reported on its own.
+fn keys_addressed_to_the_proxy(table: &NetworkTable) -> Vec<&'static str> {
+    let mut inert: Vec<&'static str> = Vec::new();
     let mut list = |name: &'static str, present: bool| {
         if present {
             inert.push(name);
@@ -1129,23 +1175,7 @@ fn warn_inert_under_posture(
     list("default_methods", table.default_methods.is_some());
     list("shared_credential", !table.shared_credential.is_empty());
     list("reserve", !table.reserve.is_empty());
-    if inert.is_empty() {
-        return;
-    }
-    let named = inert.join("`, `");
-    let what = if posture == "none" {
-        "gives the cage no network at all"
-    } else {
-        "gives the cage the host's network, unfiltered"
-    };
-    // Written with `\` continuations like every other message here: an unbroken literal wrapped by
-    // the formatter kept its indentation, and the warning reached the user with two ten-space runs
-    // in the middle of its sentences.
-    warnings.push(format!(
-        "{source_label}: ignoring `{named}` under `[network]` — `mode = \"{posture}\"` {what}, so \
-         there is no egress proxy for these to address; a rule list here restricts nothing. Use \
-         `mode = \"deny\"` or `\"ask\"` to filter."
-    ));
+    inert
 }
 
 /// Read `[network] idle_timeout`: how long an idle connection is kept, on either leg. `None`, with
@@ -1319,13 +1349,22 @@ pub(super) fn validate_network_table(
             warnings.push(said);
             return None;
         }
-        // An addition to the layer below keeps that layer's posture, whatever it is. The fallback
-        // in `mode_from_parent` exists for a table that **replaces** the layer below: there, a
+        // An addition to a layer with no network leaves the cage without one: the fallback below
+        // would open the filtered network, and the built-in set with it, for a table that only
+        // meant to add to what stood, a `capture` or a `deny` as much as an `allow`.
+        None if amends_below && matches!(parent, NetworkPolicy::Isolated) => {
+            warn_inert_over_no_network(warnings, source_label, &table);
+            return Some(NetworkPolicy::Isolated);
+        }
+        // An addition to a filtering layer keeps that layer's posture, whichever it is. The
+        // fallback in `mode_from_parent` exists for a table that **replaces** the layer below: a
         // mode-less table under an allow-by-default parent would be a rule listing whose own
         // `allow` entries are inert, so it is turned into a `deny`. An amending table replaces
         // nothing and opens nothing — a `deny` added to a denylist is the gesture that tightens
         // it, and for an app that is the only way to write one — so reading its parent as `deny`
-        // would put the app under a posture nobody chose, and report success for it.
+        // would put the app under a posture nobody chose, and report success for it. Over `shared`,
+        // which reads no rule, the fallback stands: it filters, so a rule written there closes the
+        // host network rather than going unread beside it.
         None if amends_below => match parent {
             NetworkPolicy::Allowlist(below) => below.default_action(),
             _ => mode_from_parent(parent),

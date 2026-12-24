@@ -33,6 +33,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::allowlist::Rule;
+use crate::sandbox::lens::{head_field, trailing_field};
 use crate::sandbox::locks::{locked, read_locked, write_locked};
 
 mod capture;
@@ -619,6 +620,11 @@ pub(crate) const LOG_RING_CAP: usize = 1000;
 /// stay short under the lock every proxy of the session and every `sbx net logs` reader share.
 const SIGHTINGS_MAX: usize = 32;
 
+/// The most WebSockets one ring keeps once its cap has evicted them ([`LogInner::tunnels`]): as
+/// many as one proxy serves at once by default, so a cage has to open that many more before the
+/// oldest is forgotten. Each is bounded as an event of the ring is.
+pub(crate) const TUNNELS_KEPT: usize = crate::allowlist::DEFAULT_MAX_CONNECTIONS;
+
 /// The most `--follow` readers one ring keeps track of for [`LogRing::linger`]. Past it, the reader
 /// heard from longest ago is forgotten.
 const FOLLOWERS_MAX: usize = 16;
@@ -1009,6 +1015,11 @@ pub(crate) struct LogEvent {
     /// Server-side only — never sent over the wire (the reader tracks the ring's amend cursor from
     /// the `amended=` reply line).
     pub(crate) amend_seq: Option<u64>,
+    /// The amendment sequence of the last amendment every view shows ([`Amended::Noted`]): a
+    /// secret seen crossing the tunnel, or the program named as holding the connection. `None`
+    /// while there has been none, whatever a status or a capture has since done to `amend_seq`.
+    /// Server-side only.
+    pub(crate) noted_seq: Option<u64>,
     /// Whether a traffic capture is still being filled in for this exchange. While it is, an
     /// arriving status fills the field but does **not** amend: the capture is what completes the
     /// record, so the event is re-emitted exactly once, carrying everything. Server-side only.
@@ -1031,6 +1042,34 @@ pub(crate) struct LogEvent {
     /// inside the cage. Named only in a launch holding something for named programs (`[secret] by`
     /// or `[network.reserve]`), which asks who holds every connection; `None` everywhere else.
     pub(crate) caller: Option<String>,
+}
+
+impl LogEvent {
+    /// Whether this request asked for a WebSocket, judged and logged under the `WS` pseudo-verb.
+    pub(crate) fn is_ws(&self) -> bool {
+        self.method.as_deref() == Some("WS")
+    }
+}
+
+/// Where a decision already logged is found again: the number the ring holds it under, and the one
+/// its line in the session record carries. They part only for a WebSocket the ring takes back in
+/// ([`LogRing::secret_seen`]): it gets a new number there, and the record keeps its first line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Filed {
+    pub(crate) seq: u64,
+    recorded: u64,
+}
+
+impl Filed {
+    /// A decision as [`LogRing::push`] numbered it.
+    pub(crate) fn under(seq: u64) -> Self {
+        Filed { seq, recorded: seq }
+    }
+
+    /// Whether the ring took it back in.
+    pub(crate) fn is_back(&self) -> bool {
+        self.seq != self.recorded
+    }
 }
 
 /// Which way a configured secret was seen crossing an open WebSocket.
@@ -1070,6 +1109,39 @@ impl SecretWay {
 pub(crate) struct SecretSighting {
     pub(crate) name: String,
     pub(crate) way: SecretWay,
+}
+
+/// Which amendments a `--follow` read asks for, past the amendment cursor its last read left it.
+///
+/// An amendment sends an event again, and is worth sending only to a view whose line it changes. A
+/// status and a capture are shown behind a flag; what is noted on the event itself is shown by
+/// every view. Both kinds are stamped from one counter, so one cursor serves either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Amended {
+    /// Every amendment, for a view that shows the status or the captured traffic. Asked for as
+    /// `amended=<cursor>`.
+    Any(u64),
+    /// Only what every view shows: a secret seen crossing a WebSocket, and the program named as
+    /// holding the connection. Asked for as `noted=<cursor>`.
+    Noted(u64),
+}
+
+impl Amended {
+    /// The same kind of amendments, past `cursor`.
+    fn past(self, cursor: u64) -> Self {
+        match self {
+            Amended::Any(_) => Amended::Any(cursor),
+            Amended::Noted(_) => Amended::Noted(cursor),
+        }
+    }
+
+    /// Whether this read asked for an amendment of `ev` it has not been given yet.
+    fn wants(self, ev: &LogEvent) -> bool {
+        match self {
+            Amended::Any(cursor) => ev.amend_seq.is_some_and(|s| s > cursor),
+            Amended::Noted(cursor) => ev.noted_seq.is_some_and(|s| s > cursor),
+        }
+    }
 }
 
 /// The result of a `LOG` query: the events past the caller's cursor, how many fell off the ring
@@ -1124,8 +1196,9 @@ struct FollowRead {
     interval: Duration,
     /// The newest event sequence that read covered.
     head: u64,
-    /// The newest amendment sequence that read covered, for a reader that asks for amendments.
-    amend: Option<u64>,
+    /// The amendments that reader asks for, past the newest one that read covered. `None` for a
+    /// reader that asks for none.
+    amend: Option<Amended>,
 }
 
 // The same choice [`crate::sandbox::signer_control::SignerRing`] makes, for the same reason: a
@@ -1149,15 +1222,58 @@ struct LogInner {
     evicted_high: u64,
     muted_evicted: u64,
     muted_evicted_high: u64,
-    /// The next amendment sequence [`LogRing::set_status`] will stamp — a second monotonic counter,
-    /// bumped only when a status is filled in, so a follow reader can pick up retroactive statuses.
+    /// The next amendment sequence to stamp — a second monotonic counter, bumped only when an event
+    /// already in the ring changes, so a follow reader can pick up what arrived after it.
     next_amend: u64,
+    /// The newest amendment sequence stamped for what every view shows ([`Amended::Noted`]), or 0
+    /// while there has been none. [`LogRing::linger`] weighs it for a reader that asks for nothing
+    /// else.
+    noted_head: u64,
     events: VecDeque<LogEvent>,
     /// Muted refusals, kept out of the default view. A **separate** ring with the same cap so a
     /// chatty muted host can never evict a real event from `events`; merged in (by `seq`) only when
     /// a reader passes `include_muted` (`sbx net logs --all`). Shares `next_seq` with `events`, so the
     /// two interleave in one monotonic order.
     muted: VecDeque<LogEvent>,
+    /// The WebSockets the cap took out of `events`, oldest first, at most [`TUNNELS_KEPT`]. No
+    /// reader is given them: a tunnel outlives its opening by hours, and a secret seen crossing one
+    /// of these puts it back in `events` ([`LogRing::secret_seen`]).
+    tunnels: VecDeque<LogEvent>,
+}
+
+impl LogInner {
+    /// Append `event` to the ring it belongs to and evict that ring's oldest past `cap`.
+    fn enter(&mut self, event: LogEvent, cap: usize) {
+        // A muted refusal goes to its own ring so it can never evict a real event from `events`;
+        // both rings share the cap and the monotonic `seq`.
+        let muted = event.muted;
+        let ring = if muted {
+            &mut self.muted
+        } else {
+            &mut self.events
+        };
+        ring.push_back(event);
+        // Counted as they go, per ring: what a reader lost is the events the cap took out of
+        // `events`, and a seq missing from it is as often a muted refusal that was never there.
+        // Each ring also keeps the newest seq its cap took, which is what places an eviction
+        // relative to a follower's cursor.
+        while ring.len() > cap {
+            let Some(gone) = ring.pop_front() else { break };
+            if muted {
+                self.muted_evicted += 1;
+                self.muted_evicted_high = gone.seq;
+                continue;
+            }
+            self.evicted += 1;
+            self.evicted_high = gone.seq;
+            if gone.is_ws() && gone.verdict == LogVerdict::Allow {
+                self.tunnels.push_back(gone);
+                if self.tunnels.len() > TUNNELS_KEPT {
+                    self.tunnels.pop_front();
+                }
+            }
+        }
+    }
 }
 
 impl LogRing {
@@ -1170,8 +1286,10 @@ impl LogRing {
                 muted_evicted: 0,
                 muted_evicted_high: 0,
                 next_amend: 1,
+                noted_head: 0,
                 events: VecDeque::new(),
                 muted: VecDeque::new(),
+                tunnels: VecDeque::new(),
             }),
             cap: cap.max(1),
             record: None,
@@ -1273,13 +1391,11 @@ impl LogRing {
             muted,
             status: None,
             amend_seq: None,
+            noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
             caller: None,
         };
-        // A muted refusal goes to its own ring so it can never evict a real event from `events`;
-        // both rings share `self.cap` and the monotonic `seq`.
-        let ring = if muted { &mut g.muted } else { &mut g.events };
         // Cloned only when there is a record to write, and only for an event the record keeps. A
         // muted refusal is not one: `mute` is `dontaudit`, and on disk a muted flood does not evict
         // real events the way the separate ring stops it doing in memory — it fills the file's cap
@@ -1290,28 +1406,7 @@ impl LogRing {
             .as_ref()
             .filter(|_| !muted)
             .map(|_| event.clone());
-        ring.push_back(event);
-        // Counted as they go, per ring: what a reader lost is the events the cap took out of
-        // `events`, and a seq missing from it is as often a muted refusal that was never there.
-        // Each ring also keeps the newest seq its cap took, which is what places an eviction
-        // relative to a follower's cursor.
-        let mut taken = 0u64;
-        let mut highest = None;
-        while ring.len() > self.cap {
-            highest = ring.pop_front().map(|e| e.seq);
-            taken += 1;
-        }
-        if muted {
-            g.muted_evicted += taken;
-            if let Some(seq) = highest {
-                g.muted_evicted_high = seq;
-            }
-        } else {
-            g.evicted += taken;
-            if let Some(seq) = highest {
-                g.evicted_high = seq;
-            }
-        }
+        g.enter(event, self.cap);
         drop(guard);
         if let (Some(record), Some(event)) = (&self.record, recorded) {
             record.record(&format_event_line(&event));
@@ -1426,14 +1521,17 @@ impl LogRing {
             }
             ev.caller = Some(exe.clone());
             ev.amend_seq = Some(g.next_amend);
+            ev.noted_seq = Some(g.next_amend);
+            g.noted_head = g.next_amend;
             g.next_amend += 1;
             self.record.as_ref().map(|_| format_caller_line(seq, &exe))
         };
         self.write_record(recorded);
     }
 
-    /// Note that a configured secret was seen crossing the tunnel of event `seq`, and amend the
-    /// event so a `--follow` reader is told **while the tunnel is still open**.
+    /// Note that a configured secret was seen crossing the tunnel of the event `filed` finds, and
+    /// amend the event so a `--follow` reader is told **while the tunnel is still open**, whatever
+    /// flags its view was given ([`Amended::Noted`]).
     ///
     /// The amendment is unconditional, including while a capture is still filling: an alarm the user
     /// only learns about once the tunnel closes — which for a WebSocket may be hours — is not an
@@ -1444,35 +1542,59 @@ impl LogRing {
     /// A repeat of an already-recorded (name, direction) is dropped rather than amending again, so a
     /// second caller cannot turn the alarm into a stream, and so is any sighting past
     /// [`SIGHTINGS_MAX`] on one event, since distinct names are the proxy's to invent.
-    pub(crate) fn secret_seen(&self, seq: u64, name: &str, way: SecretWay) {
+    ///
+    /// A tunnel stays open long after its opening has left the ring, and what crosses it then is no
+    /// smaller an alarm. An event the cap evicted ([`LogInner::tunnels`]) is put back at the end of
+    /// the ring under a new number, which `filed` takes, so every view shows it as it shows a new
+    /// event and none has to look among what was evicted. The record is not evicted from: the
+    /// sighting joins the line it already has.
+    ///
+    /// Returns whether the ring shows the sighting. It does not once the event has left
+    /// [`LogInner::tunnels`] too, and the caller then has to say it another way; the record still
+    /// gets its line, which nothing keeps from repeating but the record's own bound.
+    pub(crate) fn secret_seen(&self, filed: &mut Filed, name: &str, way: SecretWay) -> bool {
         // The proxy reports the name, and is held to what it reports like every logged field.
-        let name = super::sanitize(name);
-        let name = name.as_str();
+        let seen = SecretSighting {
+            name: super::sanitize(name),
+            way,
+        };
+        let is = |e: &LogEvent| e.seq == filed.seq;
+        // Nothing new to say: the pair is already on the event, or the event is full.
+        let settled =
+            |e: &LogEvent| e.secrets_seen.len() >= SIGHTINGS_MAX || e.secrets_seen.contains(&seen);
         let mut guard = locked(&self.inner);
         let g = &mut *guard;
-        if let Some(ev) = g.events.iter_mut().rev().find(|e| e.seq == seq) {
-            if ev.secrets_seen.len() >= SIGHTINGS_MAX
-                || ev
-                    .secrets_seen
-                    .iter()
-                    .any(|s| s.name == name && s.way == way)
-            {
-                return;
+        let mut shown = true;
+        if let Some(ev) = g.events.iter_mut().rev().find(|e| is(e)) {
+            if settled(ev) {
+                return true;
             }
-            let seen = SecretSighting {
-                name: name.to_string(),
-                way,
-            };
-            let recorded = self
-                .record
-                .as_ref()
-                .map(|_| format_sighting_line(seq, &seen));
-            ev.secrets_seen.push(seen);
+            ev.secrets_seen.push(seen.clone());
             ev.amend_seq = Some(g.next_amend);
+            ev.noted_seq = Some(g.next_amend);
+            g.noted_head = g.next_amend;
             g.next_amend += 1;
-            drop(guard);
-            self.write_record(recorded);
+        } else if let Some(at) = g.tunnels.iter().rposition(is) {
+            if settled(&g.tunnels[at]) {
+                return true;
+            }
+            if let Some(mut ev) = g.tunnels.remove(at) {
+                ev.secrets_seen.push(seen.clone());
+                ev.seq = g.next_seq;
+                g.next_seq += 1;
+                filed.seq = ev.seq;
+                g.enter(ev, self.cap);
+            }
+        } else {
+            shown = false;
         }
+        drop(guard);
+        self.write_record(
+            self.record
+                .as_ref()
+                .map(|_| format_sighting_line(filed.recorded, &seen)),
+        );
+        shown
     }
 
     /// The events past `after`, plus the eviction gap and the newest sequences. `after = None` is a
@@ -1480,15 +1602,15 @@ impl LogRing {
     /// `after = Some(cursor)` is a follow read (events with `seq > cursor`, reporting how many between
     /// the cursor and the retained window were evicted unseen).
     ///
-    /// `after_amend = Some(a)` additionally RE-EMITS an already-seen event (`seq <= after`) whose
-    /// status was filled in since amendment cursor `a` — so a `--follow --with-status` reader sees a
-    /// status that arrives after it passed the event's `seq`. A brand-new event (`seq > after`) is
-    /// already included, so it is not re-emitted (no duplicate). `after_amend = None` (a tail read, or
-    /// an old reader that does not track the amend cursor) does no retroactive re-emission.
+    /// `after_amend` additionally RE-EMITS an already-seen event (`seq <= after`) amended since the
+    /// cursor it holds, for the amendments it asks for ([`Amended`]) — so a `--follow` reader sees
+    /// what arrives after it passed the event's `seq`. A brand-new event (`seq > after`) is already
+    /// included, so it is not re-emitted (no duplicate). `after_amend = None` (a tail read, or an
+    /// old reader that does not track the amend cursor) does no retroactive re-emission.
     pub(crate) fn snapshot(
         &self,
         after: Option<u64>,
-        after_amend: Option<u64>,
+        after_amend: Option<Amended>,
         include_muted: bool,
     ) -> LogSnapshot {
         let g = locked(&self.inner);
@@ -1508,9 +1630,9 @@ impl LogRing {
             events.extend(g.muted.iter().filter(|e| e.seq > cursor).cloned());
             events.sort_by_key(|e| e.seq);
         }
-        if let Some(a) = after_amend {
+        if let Some(asked) = after_amend {
             for e in g.events.iter() {
-                if e.seq <= cursor && e.amend_seq.is_some_and(|s| s > a) {
+                if e.seq <= cursor && asked.wants(e) {
                     events.push(e.clone());
                 }
             }
@@ -1562,21 +1684,21 @@ impl LogRing {
     }
 
     /// Note a `--follow` read: `reader` announced itself with the `interval` it polls at, and was
-    /// handed `snapshot`. `amendments` says whether the read asked for amendments, so that a status
-    /// or a capture the reader never shows is no reason to wait for it.
+    /// handed `snapshot`. `asked` is what amendments the read asked for, so that a status or a
+    /// capture the reader never shows is no reason to wait for it.
     pub(crate) fn followed(
         &self,
         reader: u32,
         interval: Duration,
         snapshot: &LogSnapshot,
-        amendments: bool,
+        asked: Option<Amended>,
     ) {
         let read = FollowRead {
             reader,
             at: Instant::now(),
             interval,
             head: snapshot.head,
-            amend: amendments.then_some(snapshot.amend_head),
+            amend: asked.map(|a| a.past(snapshot.amend_head)),
         };
         let mut followers = locked(&self.followers);
         match followers.iter_mut().find(|f| f.reader == reader) {
@@ -1609,16 +1731,20 @@ impl LogRing {
     /// wait.
     pub(crate) fn linger(&self, max: Duration) {
         let end = Instant::now() + max;
-        let (head, amend_head) = {
+        let (head, amend_head, noted_head) = {
             let g = locked(&self.inner);
-            (g.next_seq - 1, g.next_amend - 1)
+            (g.next_seq - 1, g.next_amend - 1, g.noted_head)
+        };
+        let behind = |asked: Amended| match asked {
+            Amended::Any(cursor) => cursor < amend_head,
+            Amended::Noted(cursor) => cursor < noted_head,
         };
         let mut followers = locked(&self.followers);
         loop {
             let now = Instant::now();
             let due = followers
                 .iter()
-                .filter(|f| f.head < head || f.amend.is_some_and(|a| a < amend_head))
+                .filter(|f| f.head < head || f.amend.is_some_and(behind))
                 .map(|f| f.at + f.interval + FOLLOW_SLACK)
                 .filter(|&due| due > now && due <= end)
                 .max();
@@ -2125,8 +2251,10 @@ fn dispatch(
         Some("LOG") => {
             // An optional `after=<seq>` makes this a follow read (events past the cursor, with the
             // eviction gap reported); absent, it is a tail read of the whole retained window. An
-            // optional `amended=<seq>` opts into retroactive status re-emission (a `--with-status`
-            // follow); an old reader that omits it gets today's behavior (no re-emission).
+            // optional `amended=<seq>` opts into the re-emission of every event completed since (a
+            // follow that shows the status or the traffic), and `noted=<seq>` into that of the
+            // events whose line changes in any view ([`Amended`]). An old reader that sends neither
+            // is sent no event twice.
             let mut after = None;
             let mut after_amend = None;
             let mut include_muted = false;
@@ -2145,7 +2273,12 @@ fn dispatch(
                     let Ok(seq) = v.parse() else {
                         return "err bad-request\n".to_string();
                     };
-                    after_amend = Some(seq);
+                    after_amend = Some(Amended::Any(seq));
+                } else if let Some(v) = token.strip_prefix("noted=") {
+                    let Ok(seq) = v.parse() else {
+                        return "err bad-request\n".to_string();
+                    };
+                    after_amend = Some(Amended::Noted(seq));
                 } else if let Some(v) = token.strip_prefix("follow=") {
                     // `sbx net logs --follow` — the reader's process id and poll interval in
                     // milliseconds, so the session can wait for its next read as it ends.
@@ -2167,7 +2300,7 @@ fn dispatch(
             let snapshot = log.snapshot(after, after_amend, include_muted);
             if let Some((reader, ms)) = follow {
                 let interval = Duration::from_millis(ms);
-                log.followed(reader, interval, &snapshot, after_amend.is_some());
+                log.followed(reader, interval, &snapshot, after_amend);
             }
             let mut out = String::new();
             if snapshot.dropped > 0 {
@@ -2421,48 +2554,6 @@ fn is_our_incarnation(claimed: &str) -> bool {
 /// holding this pid before it.
 fn names_incarnation(ours: Option<u64>, claimed: &str) -> bool {
     ours.is_some_and(|ticks| claimed.parse::<u64>() == Ok(ticks))
-}
-
-/// Make `value` safe to occupy one whitespace-split `key=value` token of a control-wire line.
-///
-/// [`super::sanitize`] is not that, and cannot be: it maps every control character to a **space**,
-/// which is the separator the reader splits on, and it leaves `=` alone. The reader takes a line as
-/// `split_whitespace()` then `split_once('=')` per token, so a value carrying a space splits into a
-/// token of its own — and that token either rewrites a field the event already stated (a later
-/// `verdict=allow` wins over the real one) or, carrying no `=` at all, makes the parse fail and
-/// *erase the whole event*. A cage chooses the host, the method and the request target of a logged
-/// request, so it chooses whether its own row survives.
-///
-/// Whitespace is not only the control characters `sanitize` produces: `split_whitespace` splits on
-/// Unicode White_Space, and U+00A0 or U+2000‥200A reach here untouched because they are not control
-/// characters. This asks `char::is_whitespace`, which is the same set the reader splits on.
-///
-/// The same two characters [`super::proc_control`]'s `head_token` and [`super::task_control`]'s
-/// `head_field` replace, for the same reason and at the same price: a legitimate value carrying a
-/// space renders with an underscore, which is a value this line could not have carried either way.
-fn head_field(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| match c.is_whitespace() || c == '=' {
-            true => '_',
-            false => c,
-        })
-        .collect()
-}
-
-/// [`head_field`] for the **last** token on a line, whose value the reader takes as everything past
-/// its first `=`. An `=` is therefore free there and must stay: a request target's query string is
-/// the one logged value that legitimately carries one, and rewriting it would change what the row
-/// says the cage asked for. Whitespace still has to go — it would end the token early whatever its
-/// position.
-fn trailing_field(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| match c.is_whitespace() {
-            true => '_',
-            false => c,
-        })
-        .collect()
 }
 
 /// Format one event as a control-wire line. Fields are `key=value` tokens split on their first `=`;
@@ -3679,6 +3770,7 @@ mod tests {
         for bad in [
             "LOG after=x",
             "LOG amended=",
+            "LOG noted=x",
             "LOG follow=1",
             "LOG follow=a:5",
         ] {
@@ -4619,7 +4711,7 @@ mod tests {
             Plane::Agent,
         );
         ring.secret_seen(
-            seq,
+            &mut Filed::under(seq),
             "TOKEN\x1b[1A\nseen seq=9 way=out name=FORGED",
             SecretWay::Out,
         );
@@ -4979,7 +5071,7 @@ mod tests {
             Plane::Agent,
         );
         // A follow reader catches up: it has seen seq s1, with no amendment yet.
-        let seen = ring.snapshot(Some(s1), Some(0), false);
+        let seen = ring.snapshot(Some(s1), Some(Amended::Any(0)), false);
         assert!(seen.events.is_empty(), "nothing new past the head");
         let (seq_cursor, amend_cursor) = (seen.head, seen.amend_head);
 
@@ -4987,7 +5079,7 @@ mod tests {
         ring.set_status(s1, 200);
 
         // The next follow poll RE-EMITS the already-seen event, now carrying its status.
-        let after = ring.snapshot(Some(seq_cursor), Some(amend_cursor), false);
+        let after = ring.snapshot(Some(seq_cursor), Some(Amended::Any(amend_cursor)), false);
         assert_eq!(after.events.len(), 1, "the amended event resurfaces");
         assert_eq!(after.events[0].seq, s1);
         assert_eq!(after.events[0].status, Some(200));
@@ -5000,11 +5092,54 @@ mod tests {
         );
 
         // Once the reader advances its amend cursor, the amendment is not shown a second time.
-        let caught_up = ring.snapshot(Some(after.head), Some(after.amend_head), false);
+        let caught_up = ring.snapshot(
+            Some(after.head),
+            Some(Amended::Any(after.amend_head)),
+            false,
+        );
         assert!(
             caught_up.events.is_empty(),
             "an amendment resurfaces exactly once"
         );
+    }
+
+    /// A follow whose view shows neither a status nor the traffic is sent an event again for what
+    /// every view shows, a secret seen crossing the tunnel and the program that held the
+    /// connection, once each, and for nothing else.
+    #[test]
+    fn a_follow_with_no_flag_is_sent_again_only_what_every_view_shows() {
+        let ring = LogRing::new(8);
+        push_event(&ring, "ws.test", LogVerdict::Allow, "allowed");
+        push_event(&ring, "api.test", LogVerdict::Allow, "allowed");
+        let read = |cursor: u64| ring.snapshot(Some(2), Some(Amended::Noted(cursor)), false);
+        let shown = |snap: &LogSnapshot| snap.events.iter().map(|e| e.seq).collect::<Vec<_>>();
+
+        ring.set_status(1, 101);
+        ring.expect_capture(2);
+        ring.set_status(2, 200);
+        ring.capture_settled(2, true);
+        ring.capture_grew(1);
+        let quiet = read(0);
+        assert!(quiet.amend_head > 0, "the events were amended");
+        assert_eq!(shown(&quiet), [0u64; 0], "by nothing this follow shows");
+
+        ring.secret_seen(&mut Filed::under(1), "API_TOKEN", SecretWay::Out);
+        let told = read(quiet.amend_head);
+        assert_eq!(shown(&told), [1], "a sighting sends the tunnel again");
+        assert_eq!(told.events[0].secrets_seen.len(), 1);
+        assert_eq!(shown(&read(told.amend_head)), [0u64; 0], "once");
+
+        ring.capture_grew(1);
+        assert_eq!(
+            shown(&read(told.amend_head)),
+            [0u64; 0],
+            "traffic that crosses after a sighting does not send it again"
+        );
+
+        ring.set_caller(2, "/bin/curl");
+        let named = read(told.amend_head);
+        assert_eq!(shown(&named), [2], "so does the program that held it");
+        assert_eq!(named.events[0].caller.as_deref(), Some("/bin/curl"));
     }
 
     /// A session that ends waits for a `--follow` reader that has not read its last change, and the
@@ -5014,7 +5149,7 @@ mod tests {
         let ring = Arc::new(LogRing::new(LOG_RING_CAP));
         let interval = Duration::from_millis(900);
         let first = ring.snapshot(None, None, false);
-        ring.followed(7, interval, &first, false);
+        ring.followed(7, interval, &first, None);
         push_event(&ring, "last.test", LogVerdict::Allow, "allowed");
         let cursor = first.head;
         // Taken before the reader starts its sleep, so the read cannot land sooner than 100 ms
@@ -5025,7 +5160,7 @@ mod tests {
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(100));
                 let next = ring.snapshot(Some(cursor), None, false);
-                ring.followed(7, interval, &next, false);
+                ring.followed(7, interval, &next, None);
                 next.events.len()
             })
         };
@@ -5047,19 +5182,27 @@ mod tests {
     /// longer.
     #[test]
     fn linger_waits_for_an_amendment_the_follower_shows_until_its_read_was_due() {
-        let ring = LogRing::new(LOG_RING_CAP);
-        push_event(&ring, "a.test", LogVerdict::Allow, "allowed");
-        let snap = ring.snapshot(None, None, false);
-        let interval = Duration::from_millis(100);
-        ring.followed(1, interval, &snap, true);
-        ring.set_status(snap.head, 200);
-        let begun = Instant::now();
-        ring.linger(LINGER_MAX);
-        let took = begun.elapsed();
-        assert!(
-            took + Duration::from_millis(50) >= interval + FOLLOW_SLACK && took < LINGER_MAX,
-            "the wait runs to the read that was due: {took:?}"
-        );
+        // A status for a follower that shows one, and a sighting for one that shows no status.
+        for asked in [Amended::Any(0), Amended::Noted(0)] {
+            let ring = LogRing::new(LOG_RING_CAP);
+            push_event(&ring, "a.test", LogVerdict::Allow, "allowed");
+            let snap = ring.snapshot(None, None, false);
+            let interval = Duration::from_millis(100);
+            ring.followed(1, interval, &snap, Some(asked));
+            match asked {
+                Amended::Any(_) => ring.set_status(snap.head, 200),
+                Amended::Noted(_) => {
+                    ring.secret_seen(&mut Filed::under(snap.head), "API_TOKEN", SecretWay::Out);
+                }
+            }
+            let begun = Instant::now();
+            ring.linger(LINGER_MAX);
+            let took = begun.elapsed();
+            assert!(
+                took + Duration::from_millis(50) >= interval + FOLLOW_SLACK && took < LINGER_MAX,
+                "{asked:?}: the wait runs to the read that was due: {took:?}"
+            );
+        }
     }
 
     /// A session does not wait when no follower has anything left to read: with no follower, with
@@ -5077,25 +5220,27 @@ mod tests {
         push_event(&ring, "a.test", LogVerdict::Allow, "allowed");
         assert!(quick(&ring), "no follower");
         let snap = ring.snapshot(None, None, false);
-        ring.followed(1, Duration::from_secs(1), &snap, true);
+        ring.followed(1, Duration::from_secs(1), &snap, Some(Amended::Any(0)));
         assert!(quick(&ring), "a follower that has read everything");
 
         let ring = LogRing::new(LOG_RING_CAP);
         push_event(&ring, "a.test", LogVerdict::Allow, "allowed");
         let snap = ring.snapshot(None, None, false);
-        ring.followed(1, Duration::from_secs(1), &snap, false);
+        ring.secret_seen(&mut Filed::under(snap.head), "API_TOKEN", SecretWay::Out);
+        let snap = ring.snapshot(None, None, false);
+        ring.followed(1, Duration::from_secs(1), &snap, Some(Amended::Noted(0)));
         ring.set_status(snap.head, 200);
         assert!(quick(&ring), "a status the follower does not show");
 
         let ring = LogRing::new(LOG_RING_CAP);
         let snap = ring.snapshot(None, None, false);
-        ring.followed(1, LINGER_MAX * 2, &snap, false);
+        ring.followed(1, LINGER_MAX * 2, &snap, None);
         push_event(&ring, "a.test", LogVerdict::Allow, "allowed");
         assert!(quick(&ring), "a follower whose next read is past the bound");
 
         let ring = LogRing::new(LOG_RING_CAP);
         let snap = ring.snapshot(None, None, false);
-        ring.followed(1, Duration::from_millis(1), &snap, false);
+        ring.followed(1, Duration::from_millis(1), &snap, None);
         thread::sleep(FOLLOW_SLACK + Duration::from_millis(50));
         push_event(&ring, "a.test", LogVerdict::Allow, "allowed");
         assert!(quick(&ring), "a follower whose read is overdue has stopped");
@@ -5109,10 +5254,10 @@ mod tests {
         let snap = ring.snapshot(None, None, false);
         let readers = FOLLOWERS_MAX as u32 + 3;
         for reader in 0..readers {
-            ring.followed(reader, Duration::from_secs(1), &snap, false);
+            ring.followed(reader, Duration::from_secs(1), &snap, None);
             thread::sleep(Duration::from_millis(1));
         }
-        ring.followed(readers - 1, Duration::from_secs(1), &snap, false);
+        ring.followed(readers - 1, Duration::from_secs(1), &snap, None);
         let followers = locked(&ring.followers);
         assert_eq!(followers.len(), FOLLOWERS_MAX);
         assert_eq!(
@@ -5162,6 +5307,17 @@ mod tests {
         );
         assert!(out.contains("event seq=1"), "{out}");
         dispatch("LOG follow=77:250", &state, &manual, &log, &flows, None);
+        // A follow with no flag: the status that amended the event is nothing it shows, and a
+        // sighting is.
+        let noted = "LOG after=1 noted=0 follow=88:500";
+        let out = dispatch(noted, &state, &manual, &log, &flows, None);
+        assert!(!out.contains("event seq=1"), "{out}");
+        log.secret_seen(&mut Filed::under(1), "API_TOKEN", SecretWay::Out);
+        let out = dispatch(noted, &state, &manual, &log, &flows, None);
+        assert!(
+            out.contains("event seq=1") && out.contains("name=API_TOKEN"),
+            "{out}"
+        );
         let followers = locked(&log.followers);
         let shown = |reader: u32| {
             followers
@@ -5169,8 +5325,15 @@ mod tests {
                 .find(|f| f.reader == reader)
                 .map(|f| (f.interval, f.head, f.amend))
         };
-        assert_eq!(shown(4242), Some((Duration::from_secs(1), 1, Some(1))));
+        assert_eq!(
+            shown(4242),
+            Some((Duration::from_secs(1), 1, Some(Amended::Any(1))))
+        );
         assert_eq!(shown(77), Some((Duration::from_millis(250), 1, None)));
+        assert_eq!(
+            shown(88),
+            Some((Duration::from_millis(500), 1, Some(Amended::Noted(2))))
+        );
     }
 
     #[test]
@@ -5410,9 +5573,9 @@ mod tests {
             RpcKind::None,
             Plane::Agent,
         );
-        ring.secret_seen(seq, "API_TOKEN", SecretWay::Out);
+        ring.secret_seen(&mut Filed::under(seq), "API_TOKEN", SecretWay::Out);
         // Reported once per direction: a second sighting of the same pair adds no line.
-        ring.secret_seen(seq, "API_TOKEN", SecretWay::Out);
+        ring.secret_seen(&mut Filed::under(seq), "API_TOKEN", SecretWay::Out);
 
         let body = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
@@ -5423,6 +5586,123 @@ mod tests {
         let back = super::read_record(&path).unwrap();
         assert_eq!(back.events[0].secrets_seen.len(), 1);
         assert_eq!(back.events[0].secrets_seen[0].name, "API_TOKEN");
+    }
+
+    /// A WebSocket opened by the request logged for `host`.
+    fn push_tunnel(ring: &LogRing, host: &str, verdict: LogVerdict) -> Filed {
+        Filed::under(ring.push(
+            false,
+            host,
+            443,
+            Some("WS"),
+            Some("/live"),
+            verdict,
+            "allowed",
+            Proto::Https,
+            HttpVer::H1,
+            RpcKind::None,
+            Plane::Agent,
+        ))
+    }
+
+    /// A tunnel outlives its opening: a secret seen crossing one whose event the cap evicted puts
+    /// that event back where every view looks, a listing, a `--follow` that had passed it and one
+    /// that had not. The evicted events are counted as before, and the session record, which lost
+    /// nothing, adds the sightings to the line it has.
+    #[test]
+    fn a_secret_crossing_a_tunnel_the_ring_evicted_puts_it_back_in_every_view() {
+        let dir = crate::testutil::TmpDir::new();
+        let path = dir.path().join("record-1-2.log");
+        let record = crate::sandbox::lens::Recorder::create(
+            &path,
+            "/p",
+            None,
+            std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
+        )
+        .unwrap();
+        let ring = LogRing::new(2).with_record(Some(record));
+        let mut tunnel = push_tunnel(&ring, "ws.test", LogVerdict::Allow);
+        for host in ["a.test", "b.test", "c.test"] {
+            push_event(&ring, host, LogVerdict::Allow, "allowed");
+        }
+        let hosts = |snap: &LogSnapshot| -> Vec<(u64, String)> {
+            snap.events
+                .iter()
+                .map(|e| (e.seq, e.host.clone()))
+                .collect()
+        };
+        let before = ring.snapshot(None, None, false);
+        assert_eq!(
+            hosts(&before),
+            [(3, "b.test".into()), (4, "c.test".into())],
+            "the tunnel's opening has left the ring"
+        );
+
+        assert!(ring.secret_seen(&mut tunnel, "API_TOKEN", SecretWay::Out));
+        let listed = ring.snapshot(None, None, false);
+        assert_eq!(
+            hosts(&listed),
+            [(4, "c.test".into()), (5, "ws.test".into())]
+        );
+        assert_eq!(listed.events[1].secrets_seen.len(), 1);
+        let asked = Some(Amended::Noted(before.amend_head));
+        let followed = ring.snapshot(Some(before.head), asked, false);
+        assert_eq!(hosts(&followed), [(5, "ws.test".into())]);
+        assert_eq!(followed.dropped, 0);
+        assert_eq!(ring.snapshot(Some(0), None, false).dropped, 3);
+
+        // The same pair says nothing new, and another amends the event where it now is.
+        assert!(ring.secret_seen(&mut tunnel, "API_TOKEN", SecretWay::Out));
+        assert_eq!(ring.snapshot(None, None, false), listed);
+        assert!(ring.secret_seen(&mut tunnel, "API_TOKEN", SecretWay::Back));
+        let again = ring.snapshot(Some(listed.head), Some(Amended::Noted(0)), false);
+        assert_eq!(hosts(&again), [(5, "ws.test".into())]);
+        assert_eq!(again.events[0].secrets_seen.len(), 2);
+
+        let kept = super::read_record(&path).unwrap().events;
+        let ways: Vec<(u64, usize)> = kept.iter().map(|e| (e.seq, e.secrets_seen.len())).collect();
+        assert_eq!(ways, [(1, 2), (2, 0), (3, 0), (4, 0)]);
+    }
+
+    /// What the ring keeps past its cap is what a secret can still cross: a WebSocket that opened,
+    /// and the last [`TUNNELS_KEPT`] of them. For anything else a sighting is reported as not shown,
+    /// and still reaches the record.
+    #[test]
+    fn a_ring_keeps_a_bounded_number_of_evicted_tunnels_and_nothing_else() {
+        let dir = crate::testutil::TmpDir::new();
+        let path = dir.path().join("record-1-2.log");
+        let record = crate::sandbox::lens::Recorder::create(
+            &path,
+            "/p",
+            None,
+            std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
+        )
+        .unwrap();
+        let ring = LogRing::new(1).with_record(Some(record));
+        let mut refused = push_tunnel(&ring, "refused.test", LogVerdict::Deny);
+        push_event(&ring, "api.test", LogVerdict::Allow, "allowed");
+        let mut plain = Filed::under(2);
+        let mut opened: Vec<Filed> = (0..=TUNNELS_KEPT)
+            .map(|_| push_tunnel(&ring, "ws.test", LogVerdict::Allow))
+            .collect();
+        push_event(&ring, "last.test", LogVerdict::Allow, "allowed");
+        for gone in [&mut refused, &mut plain, &mut opened[0]] {
+            assert!(
+                !ring.secret_seen(gone, "API_TOKEN", SecretWay::Out),
+                "{gone:?}"
+            );
+        }
+        let shown = ring.snapshot(None, None, false).events;
+        assert_eq!(shown[0].host, "last.test", "nothing was put back");
+        assert!(ring.secret_seen(&mut opened[1], "API_TOKEN", SecretWay::Out));
+
+        let kept = super::read_record(&path).unwrap().events;
+        let seen: Vec<u64> = kept
+            .iter()
+            .filter(|e| !e.secrets_seen.is_empty())
+            .map(|e| e.seq)
+            .collect();
+        assert_eq!(seen, [1, 2, 3, 4]);
     }
 
     /// The names a sighting carries are the proxy's to report, so an event keeps at most
@@ -5454,7 +5734,7 @@ mod tests {
             Plane::Agent,
         );
         for n in 0..SIGHTINGS_MAX + 8 {
-            ring.secret_seen(seq, &format!("NAME_{n}"), SecretWay::Out);
+            ring.secret_seen(&mut Filed::under(seq), &format!("NAME_{n}"), SecretWay::Out);
         }
 
         let snap = ring.snapshot(None, None, false);

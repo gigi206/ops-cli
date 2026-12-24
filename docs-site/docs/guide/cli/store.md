@@ -113,8 +113,11 @@ The **breakdown** walks from what the files reference to what the filesystem sto
 Small files whose contents the filesystem keeps inline, in its metadata, are counted apart, as a
 number of files and their size: they occupy metadata, not data.
 
-Three limits, stated rather than hidden:
+Four limits, stated rather than hidden:
 
+- **It needs a filesystem that reports extents.** Where the filesystem does not implement `FIEMAP`,
+  such as a tmpfs, `--shared` says so and exits `1`; the plain report still works. It exits `1` too
+  while there is no data directory to read.
 - **Exclusive is before compression**, and is space freed *inside* the filesystem. On a volume the
   host gets it back only once that space is discarded: see [Releasing it](storage#releasing-it).
 - **References from outside the data directory are invisible.** An extent shared with a file the
@@ -144,7 +147,7 @@ Two questions this answers that no other verb does:
 
 ```sh
 # Is the inode count a problem on this filesystem?
-sbx store --json | jq .inodes ; df -i "$(sbx path --json | jq -r .bases[0].root)"
+sbx store --json | jq .inodes ; df -i "$(sbx path --json | jq -r '.bases[0].root')"
 
 # How much of the total is the shared store, before deciding to gc?
 sbx store --json | jq -r '.subtrees[] | select(.label=="store/") | .size'
@@ -184,8 +187,8 @@ size, so a line under the rows says how many such entries there are:
   1 entry could not be read; its bytes are missing from these figures.
 ```
 
-Whether a size is **exact or an upper bound** then depends on the filesystem, and the last line of
-the report says which case yours is:
+Whether a size is **exact or an upper bound** then depends on the filesystem, and the sentence under
+the figures says which case yours is:
 
 - Where the filesystem does **not** share storage between files, each file's blocks are its own and
   the sizes are **exact**.

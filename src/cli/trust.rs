@@ -103,8 +103,8 @@ struct TrustArgs {
     path: Option<OsString>,
 }
 
-/// Parse `sbx trust`'s arguments. `--show` and `--yes` are honored in any position and an unknown
-/// flag or a second path is an error — recording trust is the tool's most security-sensitive
+/// Parse `sbx trust`'s arguments. `--show` and `--yes` are honored in any position, and both at
+/// once, an unknown flag or a second path is an error — recording trust is the tool's most security-sensitive
 /// write, so a mistyped or trailing `--show` must never fall through to it. A pure helper (tested).
 fn parse_trust_args(args: Vec<OsString>) -> Result<TrustArgs, String> {
     let mut parsed = TrustArgs {
@@ -132,6 +132,11 @@ fn parse_trust_args(args: Vec<OsString>) -> Result<TrustArgs, String> {
                 parsed.path = Some(arg);
             }
         }
+    }
+    if parsed.show && parsed.yes {
+        return Err(
+            "`--yes` records the trust that `--show` only reports: give one of them".into(),
+        );
     }
     Ok(parsed)
 }
@@ -338,30 +343,26 @@ fn approval_of(
     }))
 }
 
-/// One file of what a trust covers: the name it is shown under, and its text.
-pub(crate) type Shown = (String, String);
+/// One file of what a trust covers: the name it is shown under, and its bytes, which are what the
+/// approval is about. Two files that differ in bytes no reader tells apart are not the same.
+pub(crate) type Shown = (String, Vec<u8>);
 
 /// The files a trust covers, named for display: the config as it was given, then each mise file
 /// by its path relative to the project, then each sops file the config names, under `sops:`. A
 /// sops file is shown as it is on disk, ciphertext and metadata: the metadata is what decides where
-/// the host's `sops` fetches its key, so a change to it is what the review must show. Bytes that are not UTF-8 are shown lossily — the review is
-/// for a reader, and the hash is over the bytes whatever is displayed.
+/// the host's `sops` fetches its key, so a change to it is what the review must show.
 fn contents_of(path: &Path, sbx: &[u8], mise: &trust::TrustInputs) -> Vec<Shown> {
-    let mut out = vec![(
-        path.display().to_string(),
-        String::from_utf8_lossy(sbx).into_owned(),
-    )];
-    for (name, bytes) in mise {
-        out.push((name.clone(), String::from_utf8_lossy(bytes).into_owned()));
-    }
-    out
+    std::iter::once((path.display().to_string(), sbx.to_vec()))
+        .chain(mise.iter().cloned())
+        .collect()
 }
 
 /// The review printed before a trust is recorded: what the approval brings ([`render_approval`]),
 /// then per file what changed since the approved contents — or, when none are
 /// recorded, every line, since all of it is being granted. A file that appeared shows as all added,
-/// one that went away as all removed, and an unchanged file is not shown. A pure presenter (its
-/// layout is asserted in a test).
+/// one that went away as all removed, and an unchanged file is not shown. An empty file has no line
+/// to show, so its coming or going is said in words. A pure presenter (its layout is asserted in a
+/// test).
 fn render_trust_review(
     path: &Path,
     approved: Option<&[Shown]>,
@@ -382,11 +383,11 @@ fn render_trust_review(
     if let Some(approval) = approval {
         out.push_str(&render_approval(approval, pal));
     }
-    let find = |set: &[Shown], name: &str| {
+    fn find<'a>(set: &'a [Shown], name: &str) -> Option<&'a [u8]> {
         set.iter()
             .find(|(k, _)| k == name)
-            .map(|(_, text)| text.clone())
-    };
+            .map(|(_, bytes)| bytes.as_slice())
+    }
     let mut names: Vec<&str> = now.iter().map(|(k, _)| k.as_str()).collect();
     for (k, _) in approved.unwrap_or_default() {
         if !names.contains(&k.as_str()) {
@@ -394,13 +395,17 @@ fn render_trust_review(
         }
     }
     for name in names {
-        let old = approved.and_then(|set| find(set, name)).unwrap_or_default();
-        let new = find(now, name).unwrap_or_default();
+        let old = approved.and_then(|set| find(set, name));
+        let new = find(now, name);
         if approved.is_some() && old == new {
             continue;
         }
         out.push_str(&format!("{n}--- {}{r}\n", visible(name)));
-        out.push_str(&render_line_diff(&old, &new, pal));
+        out.push_str(&match (old.unwrap_or_default(), new.unwrap_or_default()) {
+            (b"", b"") if new.is_some() => format!("{dim}(an empty file){r}\n"),
+            (b"", b"") => format!("{dim}(an empty file, no longer there){r}\n"),
+            (old, new) => render_line_diff(old, new, pal),
+        });
     }
     out
 }
@@ -458,6 +463,9 @@ fn render_approval(approval: &Result<Approval, String>, pal: &style::Palette) ->
     out
 }
 
+/// What is said under a line that ends its file without a break.
+pub(crate) const UNENDED: &str = "no line break at the end of the file";
+
 /// One changed line of a diff ([`line_diff`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChangedLine<'a> {
@@ -466,16 +474,34 @@ pub(crate) struct ChangedLine<'a> {
     pub(crate) opens: Option<(usize, usize)>,
     /// Whether the line is added, or removed.
     pub(crate) added: bool,
-    pub(crate) text: &'a str,
+    /// The line, with the break that ends it.
+    line: &'a [u8],
 }
 
-/// The lines `new` changes of `old`, in order, unchanged ones left out.
+impl ChangedLine<'_> {
+    /// The line as a person is to read it, without its break: a carriage return before the break,
+    /// a character that acts on what is around it and a byte that is no text are written out.
+    pub(crate) fn shown(&self) -> String {
+        let line = self.line.strip_suffix(b"\n").unwrap_or(self.line);
+        visible(&diag::spelled_out(line))
+    }
+
+    /// Whether the line ends the file without a break, which its text does not show.
+    pub(crate) fn unended(&self) -> bool {
+        !self.line.ends_with(b"\n")
+    }
+}
+
+/// The lines `new` changes of `old`, in order, unchanged ones left out. A line is its bytes, the
+/// break that ends it included, so contents that differ give at least one.
 ///
 /// The common head and tail are set aside first, and the middle is matched by longest common
 /// subsequence. A middle too large for that table is given as removed in full and added in full:
 /// more than the change, never less, which is the direction a review may err in.
-pub(crate) fn line_diff<'a>(old: &'a str, new: &'a str) -> Vec<ChangedLine<'a>> {
-    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+pub(crate) fn line_diff<'a>(old: &'a [u8], new: &'a [u8]) -> Vec<ChangedLine<'a>> {
+    let lines =
+        |bytes: &'a [u8]| -> Vec<&'a [u8]> { bytes.split_inclusive(|b| *b == b'\n').collect() };
+    let (a, b) = (lines(old), lines(new));
     let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let tail = a[head..]
         .iter()
@@ -494,7 +520,7 @@ pub(crate) fn line_diff<'a>(old: &'a str, new: &'a str) -> Vec<ChangedLine<'a>> 
         out.push(ChangedLine {
             opens: (!in_run).then_some((head + i + 1, head + j + 1)),
             added,
-            text: if added { bm[j] } else { am[i] },
+            line: if added { bm[j] } else { am[i] },
         });
         in_run = true;
         if added {
@@ -507,8 +533,9 @@ pub(crate) fn line_diff<'a>(old: &'a str, new: &'a str) -> Vec<ChangedLine<'a>> 
 }
 
 /// [`line_diff`] as the terminal shows it: removed lines under `-`, added ones under `+`, each run
-/// of changes introduced by the line numbers it starts at. A pure presenter.
-fn render_line_diff(old: &str, new: &str, pal: &style::Palette) -> String {
+/// of changes introduced by the line numbers it starts at, and a last line with no break followed by
+/// a line under `\` that says so. A pure presenter.
+fn render_line_diff(old: &[u8], new: &[u8], pal: &style::Palette) -> String {
     let mut out = String::new();
     for line in line_diff(old, new) {
         if let Some((was, now)) = line.opens {
@@ -519,7 +546,10 @@ fn render_line_diff(old: &str, new: &str, pal: &style::Palette) -> String {
         } else {
             ('-', pal.err)
         };
-        out.push_str(&format!("{hue}{mark}{}{}\n", visible(line.text), pal.reset));
+        out.push_str(&format!("{hue}{mark}{}{}\n", line.shown(), pal.reset));
+        if line.unended() {
+            out.push_str(&format!("{}\\ {UNENDED}{}\n", pal.dim, pal.reset));
+        }
     }
     out
 }
@@ -537,7 +567,7 @@ const MAX_DIFF_CELLS: usize = 4_000_000;
 
 /// The edit script from `a` to `b`, by longest common subsequence. Every line of `a` is consumed
 /// by a `Same` or a `Del`, every line of `b` by a `Same` or an `Add`, in order.
-fn diff_ops(a: &[&str], b: &[&str]) -> Vec<Op> {
+fn diff_ops<T: PartialEq>(a: &[T], b: &[T]) -> Vec<Op> {
     let (n, m) = (a.len(), b.len());
     if n.saturating_mul(m) > MAX_DIFF_CELLS {
         return std::iter::repeat_n(Op::Del, n)
@@ -763,6 +793,11 @@ mod tests {
         );
         // An unknown flag or a second path is rejected (so a typo cannot fall through to a record).
         assert!(parse_trust_args(vec![os("--shwo")]).is_err());
+        // Whoever typed both believes the contents were trusted, and `--show` records nothing.
+        for both in [["--show", "--yes"], ["--yes", "--show"]] {
+            let refused = parse_trust_args(both.map(os).to_vec()).unwrap_err();
+            assert!(refused.contains("give one of them"), "{refused}");
+        }
         assert!(parse_trust_args(vec![os("--y")]).is_err());
         assert_eq!(
             parse_trust_args(vec![os("a.toml"), os("b.toml")]).unwrap_err(),
@@ -818,8 +853,58 @@ mod tests {
 
     fn shown(set: &[(&str, &str)]) -> Vec<Shown> {
         set.iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
             .collect()
+    }
+
+    /// The approval is about bytes, so a change its lines do not show by their text is shown: a line
+    /// ending, the break at the end of the file, a byte that is no text, a file with no line.
+    #[test]
+    fn a_change_the_text_of_a_line_does_not_show_is_shown() {
+        let p = style::Palette::plain();
+        let one = |bytes: Option<&[u8]>| -> Vec<Shown> {
+            let config = (".sbx.toml".to_string(), b"x = 1\n".to_vec());
+            let other = bytes.map(|b| ("mise.toml".to_string(), b.to_vec()));
+            std::iter::once(config).chain(other).collect()
+        };
+        type Bytes<'a> = Option<&'a [u8]>;
+        let cases: [(Bytes, Bytes, &str); 8] = [
+            (Some(b"a\n"), Some(b"a\r\n"), "@@ -1 +1 @@\n+a\\x0d\n-a\n"),
+            (
+                Some(b"a\n"),
+                Some(b"a"),
+                "@@ -1 +1 @@\n+a\n\\ no line break at the end of the file\n-a\n",
+            ),
+            (
+                Some(b"a"),
+                Some(b"a\n"),
+                "@@ -1 +1 @@\n+a\n-a\n\\ no line break at the end of the file\n",
+            ),
+            (
+                Some(b"a \xff\n"),
+                Some(b"a \xfe\n"),
+                "@@ -1 +1 @@\n+a \\xfe\n-a \\xff\n",
+            ),
+            // The byte, and the four characters it is written as.
+            (
+                Some(b"a \xff\n"),
+                Some(b"a \\xff\n"),
+                "@@ -1 +1 @@\n+a \\xff\n-a \\xff\n",
+            ),
+            (None, Some(b""), "(an empty file)\n"),
+            (Some(b""), None, "(an empty file, no longer there)\n"),
+            (Some(b""), Some(b"\n"), "@@ -1 +1 @@\n+\n"),
+        ];
+        for (was, now, shows) in cases {
+            let review = render_trust_review(Path::new("p"), Some(&one(was)), &one(now), None, &p);
+            assert_eq!(
+                review,
+                format!(
+                    "sbx: p changed since it was trusted; trusting it grants:\n--- mise.toml\n{shows}"
+                ),
+                "{was:?} -> {now:?}"
+            );
+        }
     }
 
     #[test]
@@ -1037,7 +1122,7 @@ mod tests {
     #[test]
     fn the_review_colors_removals_and_additions() {
         let p = style::Palette::colored();
-        let out = render_line_diff("a\n", "b\n", &p);
+        let out = render_line_diff(b"a\n", b"b\n", &p);
         assert!(out.contains(&format!("{}-a{}", p.err, p.reset)), "{out:?}");
         assert!(out.contains(&format!("{}+b{}", p.ok, p.reset)), "{out:?}");
     }
@@ -1101,10 +1186,10 @@ mod tests {
 
     #[test]
     fn a_line_diff_opens_each_run_with_the_lines_it_starts_at() {
-        let lines = |old, new| {
-            line_diff(old, new)
+        let lines = |old: &str, new: &str| {
+            line_diff(old.as_bytes(), new.as_bytes())
                 .iter()
-                .map(|line| (line.opens, line.added, line.text.to_string()))
+                .map(|line| (line.opens, line.added, line.shown()))
                 .collect::<Vec<_>>()
         };
         assert_eq!(lines("a\nb\n", "a\nb\n"), []);

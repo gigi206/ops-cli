@@ -18,10 +18,14 @@
       [2mservice:[0m
         [1;36mapi[0m demo-api --port 9119 [2m(waits for :9119 up to 20s)[0m [2m[only when DEMO_API is set][0m
         [1;36mwatcher[0m demo-watch
+      [2mtasks:[0m
+        [1;36mbuild[0m  Build the project  [2m(app:beta)[0m
+        [1;36mfmt  [0m  [2m(bundle:demo-tools)[0m
       [2mpackages:[0m
         [1;36mjq[0m -> nix:jq  [2m(host-side, durable)[0m
         [1;36mdemo-tool[0m -> flake:github:example/demo-tool  [2m@ abcdef0 (host-side, durable, pinned)[0m
         [1;36mdemo-agent[0m -> nix:demo-agent  [33m(withheld: the project is untrusted)[0m
+      [2maccepts_fresh_releases:[0m demo-agent [2m(a new release is installed with no cooling-off period)[0m
       [2mnetwork:[0m ask
         [2mask timeout: 30s[0m
         [2mask notice: off[0m
@@ -32,9 +36,16 @@
           allow [1;36mcache.nixos.org[0m
           allow [1;36mchannels.nixos.org[0m
         [2m(deny wins over allow)[0m
+      [2mproc:[0m enforce [2m(2 allow, 1 deny)[0m
+        [2mallow[0m git
+        [2mallow[0m npm
+        [2mdeny[0m  curl
+      [2mnotify:[0m [2mper event[0m [2m(a repeat waits 5m)[0m
+        [2mnet-refusal[0m once
+        [2mfs-refusal[0m off
       [2mgui:[0m wayland [2m(exposure depends on your compositor)[0m
       [2mallow_insecure_http:[0m enabled
-      [2mgpu:[0m enabled [2m(mesa)[0m
+      [2mgpu:[0m enabled [2m(mesa: Intel/AMD/nouveau; NVIDIA through the host's own driver)[0m
       [2maudio:[0m enabled [2m(microphone + playback)[0m
       [2mdbus:[0m in-cage portal [2m(file chooser + theme + notifications)[0m
       [2mlimits:[0m MemoryHigh=4G, MemoryMax=8G, TasksMax=512
@@ -42,23 +53,28 @@
       [2mseccomp allow:[0m userfaultfd, perf_event_open
       [2mdevices:[0m /dev/kvm, /dev/net/tun
       [2mfs deny:[0m /home/demo/.gnupg, /home/demo/.aws
-      [2mfs scan:[0m /home/demo/.config
+      [2mfs scan:[0m /home/demo/.config [2m(first 128 KiB of each file)[0m
       [2mfs readonly:[0m /home/demo/src
-      [2mssh-agent:[0m id_ed25519, id_rsa
+      [2mfs git:[0m writable [2m(`.git/hooks/` and `.git/config`)[0m
+      [2mssh-agent:[0m id_ed25519, id_rsa [2m(each signature confirmed on your desktop)[0m
       [2msecrets (injected host-side):[0m
         [1;36mAuthorization[0m -> [1;36mapi.example.com[0m  [2m(bearer, from env:DEMO_TOKEN)[0m
-        [1;36mX-Api-Key[0m -> [1;36mregistry.example.org[0m  [2m(raw, from file:~/.demo/key)[0m
+        [1;36mX-Api-Key[0m -> [1;36mregistry.example.org[0m  [2m(raw, from file:~/.demo/key, only for npm (other programs are refused))[0m
       [33mnote: the project is untrusted, so its `binds` were dropped[0m
       [33mnote: `caps` is not a field sbx accepts[0m
     [1;36mgamma[0m: gamma
       [2mhome:[0m global (shared across projects)
       [2mnetwork:[0m shared [2m(host network)[0m
+      [2mproc:[0m off [2m(0 allow, 0 deny)[0m
       [2mgui:[0m none
       [2mallow_insecure_http:[0m disabled
       [2mgpu:[0m disabled
       [2maudio:[0m disabled
       [2mdbus:[0m disabled
       [2mlimits:[0m TasksMax=256
+      [2mfs scan:[0m [2m(first 64 KiB of each file)[0m
+      [2mfs git:[0m read-only [2m(`.git/hooks/` and `.git/config`)[0m
+      [2mssh-agent:[0m [2m(each signature confirmed on your desktop)[0m
     [1;36mdelta[0m: delta
       [2mhome:[0m global (shared across projects)
       [2mnetwork:[0m none [2m(isolated — no network)[0m

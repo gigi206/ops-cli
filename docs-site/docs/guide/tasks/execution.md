@@ -43,17 +43,16 @@ so it inherits the credential. The output that comes back to the caller is redac
 matches the credential's **exact bytes**: a child that encodes it first is not caught. Confining
 what may run closes that.
 
-**Leaving `spawn` out is not the same as `spawn = []`.** Absent means no exec supervision at all: the
-command runs as it always has. Present, including empty, stands up a supervisor for that
-invocation, after which **only the command, what it lists, and what a section below allows may
-run**. `spawn = []` is therefore the strictest form: a command that must run nothing else.
+**Leaving `spawn` out is not the same as `spawn = []`.** Absent means the command may run any program
+its cage holds. Present, including empty, puts that invocation under a policy in which **only the
+command, what it lists, and what a section below allows may run**. `spawn = []` is therefore the strictest form: a command that must run nothing else.
 
 **A name is resolved to the program, not to a filename.** Each entry is looked up on the cage's own
 `PATH` and becomes the absolute path it will run as, in the read-only store. A rule matching a bare
 name would admit any file so called, including one written into the invocation's own tmpfs; the
 resolved path does not. Write an entry with a `/` and it is kept as you wrote it, globs included
-(`/nix/store/*/bin/git`). A name that is nowhere in the cage refuses the launch rather than becoming
-a rule that matches nothing.
+(`/nix/store/*/bin/git`). A name that is nowhere in the cage refuses the invocation rather than
+becoming a rule that matches nothing.
 
 **A tool of the [task pool](#the-task-tool-pool) is two programs.** Its name on the `PATH` is a shim,
 which is `mise`, and `mise` then runs the tool itself. So the tool is listed too, by its path in the
@@ -137,7 +136,8 @@ plausibly runs.
 
 | Written | Why |
 |---|---|
-| a section with no `spawn` on the task | nothing enforces it: `spawn` is what stands the supervisor up |
+| `spawn = ["*"]` or `spawn = ["**"]`, on the task or in a section | it allows everything, which is what leaving `spawn` out already means |
+| a section with no `spawn` on the task | nothing enforces it: `spawn` is what has the programs checked |
 | a section nothing can reach | it says what a program may run when no program may run that program |
 | `[exec.git]` where the list says `/nix/store/…/bin/git` | reachability is by **spelling**: the cage's `PATH` is what resolves a name, and there is no cage yet at load. Write the section key the way the list writes it |
 | a section for the command itself | what the command may run is `spawn`; two declarations would each be half of one |
@@ -252,7 +252,8 @@ An entry may carry mise's own tool options in brackets, as a
 [`[packages]` one can](../configuration/packages#mise-a-mise-backend):
 `mise:ubi:owner/tool[exe=tool]@1.2`. The pool holds one entry per tool, so two tasks that ask for
 one tool with different versions or different options cannot both be served: the pool is filled
-for the first declared, and the launch names the other.
+for the first of them, the global config's tasks before the project's and an app's last, by name
+within a file, and the launch names the other.
 
 What sbx does with it:
 

@@ -1719,6 +1719,34 @@ fn where_the_project_connected_is_read_and_cleared_from_the_page() {
         .until("document.getElementById('s-network.stats')?.checkVisibility()");
 }
 
+/// A total that lacks a file is not given as whole, nor the counters as cleared.
+#[test]
+fn a_file_of_counters_that_cannot_be_read_is_named() {
+    let Some(mut stage) = Stage::open(|desk| {
+        let asked = [("shell.test", StatKind::Allow)];
+        counted(&desk.data_dir(), &desk.project(), None, &asked);
+        std::fs::create_dir(desk.data_dir().join("egress/stats-1-1-1")).unwrap();
+    }) else {
+        return;
+    };
+    let named = "document.querySelector('.missed')?.innerText.includes('stats-1-1-1')";
+    stage.browser.goes("#/connections");
+    stage.browser.reads("1 address, 1 request in all.");
+    stage.browser.until(named);
+    stage.browser.presses("Clear the counters");
+    stage.browser.agrees("Clear them");
+    stage.browser.reads("These files could not be cleared");
+    stage
+        .browser
+        .until("document.querySelector('dialog li')?.innerText.includes('stats-1-1-1')");
+    stage.browser.presses("Close");
+    stage
+        .browser
+        .reads("Nothing is counted for this project yet.");
+    stage.browser.until(named);
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
 /// The total is every request, whatever the number of addresses.
 #[test]
 fn the_connections_past_those_listed_are_in_the_total() {

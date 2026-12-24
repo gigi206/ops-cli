@@ -89,8 +89,10 @@ sbx run --net none -- ./x.sh   # the command line wins: the flag beats the varia
 export SBX_NET=nonee           # a typo is a hard error, exit 2, no launch
 ```
 
-A variable exported in a shell rc is the case the notice is for: it applies to every
-launch from that shell, long after you have forgotten it.
+A variable exported in a shell rc is the case the notice is for: it applies to every `sbx run` and
+`sbx app run` from that shell, long after you have forgotten it. `sbx config show` and `sbx test`
+read it too. `sbx mise` and `sbx upgrade` do not: to install a tool under another posture, write
+`sbx run --net … -- mise install …`.
 
 ## Engine override variables (host)
 
@@ -168,7 +170,8 @@ problem rather than the directory that caused it.
 The **same limit applies to the directory sbx derives** when you set no `SBX_DATA_DIR`: a very
 long `$HOME` or `$XDG_DATA_HOME` can push `$HOME/.local/share/sbx` past it. sbx then stops with
 the same message: set `SBX_DATA_DIR` to a shorter path, or adopt a [storage volume](../cli/storage), its mount point under `/run` is short, so it clears the limit on its own. `sbx storage` keeps
-working while the plain directory is over the limit, so the volume remedy is always reachable.
+working while the plain directory is over the limit, except that `init` then needs `mkfs.btrfs` on
+the host, since sbx has nowhere to provision its own.
 
 It also **overrides an adopted volume**, so it stays the way to run one-off against another
 data directory. To move sbx's data permanently, [`sbx storage use`](../cli/storage) is the
@@ -197,6 +200,7 @@ to reach what the host already runs:
 | `SSH_AUTH_SOCK` | the host agent an [`[ssh_agent]`](../configuration/ssh-agent) grant brokers. Unset or empty means no agent: the launch warns and the cage gets none. The cage's own `SSH_AUTH_SOCK` points at the broker's socket, never at this one |
 | `SSH_ASKPASS` | the helper [`[ssh_agent] confirm`](../configuration/ssh-agent#asking-before-every-signature) prompts through, tried before `ssh-askpass` on `PATH` and OpenSSH's packaged helpers |
 | `WAYLAND_DISPLAY` | under [`gui = "wayland"`](../configuration/gui#wayland), the compositor socket bound read-only into the cage: an absolute value is the socket path, any other a name under `XDG_RUNTIME_DIR`. Unset or empty, the launch warns and runs without a display |
+| `NO_COLOR`, `TERM` | whether `sbx` colors its own messages: it does on a terminal, unless `NO_COLOR` is set and not empty, or `TERM` is `dumb` |
 | `SSH_CONNECTION`, `SSH_TTY` | either one set, even empty, marks the session as remote: the first launch then adopts no [storage volume](../cli/storage) on its own and `sbx doctor` does not recommend one, since udisks asks for authentication over SSH |
 
 ## Development and test variables (host)
@@ -226,7 +230,7 @@ including:
 | `SBX_CONTRACT` | the in-cage path to the generated contract (`/opt/sbx/contract.md`): what the cage can reach, which destinations a [credential](../configuration/secret#what-the-agent-is-told) is attached to, which [services of the host](../configuration/broker#what-the-agent-is-told) answer it through a socket of sbx's, which paths an [`[fs]`](../configuration/fs) mask or a read-only [bind](../configuration/binds) covers, how execution is mediated, which [system calls](../configuration/seccomp#what-the-agent-is-told) are refused, the [resource ceilings](../configuration/limits#what-the-agent-is-told) the launch carries, and the [declared operations](../cli/task#how-an-agent-finds-them) it may invoke |
 | `SBX_CONTRACT_SUMMARY` | the in-cage path to the contract's summary (`/opt/sbx/contract-summary.md`), the short form an agent is handed as an instruction. It holds only sbx's own wording and values a trusted layer set: hosts without their paths, the files sbx protects by name, a count of every other covered path, the host services and the operations by name. Everything it leaves out is in the contract |
 | `no_proxy`/`NO_PROXY` | set to `localhost,127.0.0.1,::1` so in-cage loopback does not route through the egress proxy |
-| `HOME`, `PATH`, `TERM`, `LANG` | the synthetic identity's home, the tool paths, and the two passthrough values |
+| `HOME`, `PATH`, `TERM`, `LANG`, `LC_ALL` | the synthetic identity's home, the tool paths, and the three passthrough values |
 
 A configuration that declares a [task](../tasks/) adds two more, so an in-cage caller
 finds the operation plane without being told where it is:

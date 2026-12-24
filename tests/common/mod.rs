@@ -481,13 +481,41 @@ pub fn git_run(dir: &std::path::Path, args: &[&str]) {
 /// on that output then fails for a reason that has nothing to do with sbx. `C.UTF-8` keeps messages
 /// English while staying UTF-8-clean.
 ///
-/// `SBX_DATA_DIR` is removed. It wins over `XDG_DATA_HOME`, so on a machine that exports it
-/// the data home a fixture names is never read, and the test reads and writes that machine's
-/// data directory instead. A test that needs the variable sets it afterwards, since
-/// [`Command::env`] keeps the last value.
+/// Each inherited `SBX_*` variable is removed, but for [`SBX_VARIABLES_KEPT`]. `SBX_DATA_DIR` wins
+/// over `XDG_DATA_HOME`, so on a machine that exports it the data home a fixture names is never read,
+/// and the test reads and writes that machine's data directory instead. An override such as
+/// `SBX_NET=none` or `SBX_ENV_<NAME>`, exported to try something, wins over the configuration every
+/// test writes. An override added to sbx is held out without being listed here.
+///
+/// A test that needs one of them sets it afterwards, since [`Command::env`] keeps the last value.
 ///
 /// The host's git is held as [`pin_host_git`] says.
 pub fn pin_inherited_environment(cmd: &mut Command) -> &mut Command {
+    pin_environment(cmd, std::env::vars_os().map(|(name, _)| name))
+}
+
+/// The `SBX_*` variables a test leaves as it finds them: the engines this machine runs a cage with,
+/// and what the suite itself is run under.
+const SBX_VARIABLES_KEPT: [&str; 5] = [
+    "SBX_NIX_BIN",
+    "SBX_BWRAP_BIN",
+    "SBX_REQUIRE_CAPABLE",
+    "SBX_SKIP_LOG",
+    "SBX_TEST_TMPDIR",
+];
+
+/// [`pin_inherited_environment`] for a command that would inherit the variables of these names.
+pub fn pin_environment(
+    cmd: &mut Command,
+    inherited: impl Iterator<Item = std::ffi::OsString>,
+) -> &mut Command {
+    for name in inherited {
+        let kept = SBX_VARIABLES_KEPT.iter().any(|kept| name == *kept);
+        if name.as_encoded_bytes().starts_with(b"SBX_") && !kept {
+            cmd.env_remove(name);
+        }
+    }
+    // Removed whether it is inherited or not, which is what shows a launcher going through here.
     pin_host_git(cmd)
         .env("LC_ALL", "C.UTF-8")
         .env_remove("LANG")

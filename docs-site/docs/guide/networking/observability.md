@@ -61,7 +61,8 @@ The **sources**:
 - `session`, the remembered rules of this project's live sessions, under any filtering
   posture (from
   [`--session` answers](ask#remembering-vs-persisting-an-answer); `manual` is accepted
-  as an alias). Combines with `-a <name>` to scope the query to one app's sessions.
+  as an alias). With `-a <name>` it asks that app's sessions instead, whatever project they run
+  in.
 
 Under `shared`/`none` there are no rules (no proxy). `-a <name>` shows an app's
 effective policy, the same policy [`sbx test net --app`](#sbx-test-net) tests a URL
@@ -81,7 +82,8 @@ sbx net allow "{POST} api.example.com/submit" -a writer   # under an app
 
 `allow` bootstraps a deny-by-default allowlist if there is no posture yet; `deny`
 needs an existing filtering posture (it will not open one). Writing the project
-config re-trusts it (it must be absent or already trusted first); the global config
+config re-trusts it (it must be already trusted, or absent with no
+[mise file](../concepts/trust) beside it); the global config
 and app profiles are trusted by location.
 
 `sbx net unallow` / `sbx net undeny` take a persisted rule back out of the file it was
@@ -107,8 +109,7 @@ It reports **ALLOWED / DENIED / WOULD ASK** and the rule that decides it, agains
 the effective policy a launch would serve, the [built-in self-equip set](modes#the-built-in-self-equip-set)
 is included, and a declared [credential injection](../secrets/injection) is noted
 (by header and source, never the value, and not resolved). It reflects the trust
-gate: an untrusted project's policy is dropped, so `test net` predicts exactly what a
-launch would do.
+gate: an untrusted project's policy is dropped, as a launch drops it.
 
 `-X/--method` sets the HTTP method to test (default GET): a method-scoped rule like
 `{GET} host` only matches that verb. For a `tcp://host:port` target it instead
@@ -116,8 +117,16 @@ reports **SPLICED / NOT SPLICED**: whether a `tcp://` rule would tunnel it raw
 (uninspected) or it would take the inspected L7 path (`-X` is ignored: a raw stream
 has no method).
 
-`sbx test net` and [`sbx net logs`](#sbx-net-logs) decide through the *same*
-matcher the proxy uses, so a test can never mispredict what a launch enforces.
+`sbx test net` asks the *same* matcher the proxy does, so a rule cannot read differently in the
+two. It answers for the destination, not for the program, and three things can still decide
+otherwise at run time:
+
+- a [`[network.reserve]`](rules) entry, or a `[secret]` with `by_other = "deny"`, refuses the
+  request of a program it does not name;
+- an undecided request to an [`http2`](../configuration/network#http2-and-grpc) host is refused
+  rather than parked under `ask`;
+- a host and port that a `tcp://` rule covers is spliced, whatever the `https://` verdict says: test
+  it as `tcp://host:port`.
 
 ---
 
@@ -137,8 +146,10 @@ For each destination host it reports how many requests this project's launches:
 
 - **allowed**,
 - **denied** by a rule (or an `ask` decision), or
-- had **blocked** by a security guard: [SSRF](architecture#the-ssrf-guard), the
-  outbound-secret tripwire, or a domain-fronting host mismatch.
+- had **blocked** by a guard or a ceiling of the proxy's: [SSRF](architecture#the-ssrf-guard), the
+  outbound-secret tripwire, a domain-fronting host mismatch, a destination or a credential held for
+  other programs, a signer that refused, or a limit reached (connections, raw tunnels, request
+  bodies). [`sbx net logs`](#sbx-net-logs) names which.
 
 A host, the project's path and an app name are shown as written: a control character, a
 character that reorders a line or a line separator is written out as an escape (`\x1b`,
@@ -165,10 +176,11 @@ counted together under a single `(other hosts)` row rather than each getting one
 own; `--json` carries the same figures under an `overflow` key, which is `null` when
 nothing was folded. The counts are never dropped, so what the listing adds up to is still
 every request the proxy decided. When no row is left, a destination that was let out takes
-the place of one that was only ever refused. A real workload reaches a handful of hosts and never
-sees that row; what it bounds is an agent walking through thousands of destinations,
+the place of one that was only ever refused. A real workload reaches a handful of hosts; what the
+row bounds is an agent walking through thousands of destinations,
 since the destination is chosen inside the sandbox and a refused request is counted like
-any other.
+any other. The row also holds the refusals that name no host, those of the
+[connection ceiling](../configuration/network#how-many-connections-at-once-max_connections).
 
 One line under the table counts something that is **not** a decision: how many names the
 sandbox resolved through the [transparent capture
@@ -210,14 +222,16 @@ verdict, and a reason category. `log` is an accepted alias.
 
 A [task](../tasks/) invocation runs behind a proxy of its own, governed by the task's own
 `network` rules, and its decisions appear here under the same session id as the agent's:
-one record per session, whoever made the request.
+one record per session, whoever made the request. Only the log carries them: a task's requests are
+not counted in `sbx net stats`, and its open tunnels are not listed by `sbx net live`.
 
 The **transport** column is `https` (inspected TLS), `http` (inspected cleartext), `tcp`
 (a raw `tcp://` splice, or a connection the transparent-capture tap refused), `dns` (a
 name the cage asked that tap for), or `-` (refused before it was known). For an inspected
-request it is **suffixed with the HTTP version**, `https/h1` vs `https/h2`, so you can see
-whether a `[network] http2`-designated host is actually being carried as HTTP/2 (the
-security axis is never dropped: it stays `https`, never a bare `h2`).
+request that was forwarded it is **suffixed with the HTTP version**, `https/h1` vs `https/h2`, so
+you can see whether a `[network] http2`-designated host is actually being carried as HTTP/2 (the
+security axis is never dropped: it stays `https`, never a bare `h2`). A refused one keeps the bare
+`https`. The line of a WebSocket is marked `ws`, with no flag asked for.
 
 The **RPC tag** (`grpc`, `grpc-web`, or `connect`) appears when the request's `Content-Type`
 names a gRPC-family framing, so streaming/RPC traffic reads at a glance. It is **recognized
@@ -369,7 +383,7 @@ The traffic prints as an indented block under its event line, `>` for what the c
 sent and `<` for what came back:
 
 ```
-  1234  12:04:31  https/h1  api.example.com:443  POST /v1/messages  allow  200
+  1234  12:04:31  https/h1  api.example.com:443  POST /v1/messages  allow
       > POST /v1/messages HTTP/1.1
       > host: api.example.com
       > content-type: application/json
@@ -415,9 +429,9 @@ Every exchange sbx inspects:
   leading bytes of each body. One header is an exception, and only under
   [`[network] pool`](../configuration/network#reusing-connections-pool): the
   capture records the response's `Connection` as the **upstream** sent it, while the
-  cage is always told `close`, because the two connections have separate lifetimes. So
-  a capture may read `keep-alive` on an exchange whose client was told to close. That
-  is the honest record of what each side said, not a discrepancy.
+  cage is told sbx's own answer about its own connection: `keep-alive` when the tunnel stays
+  open for another request, `close` when it does not. The two connections have separate
+  lifetimes, so the two may differ on one exchange.
 - **HTTP/2 and gRPC** ([`[network] http2`](rules)): the same, per stream. HTTP/2
   carries a head as compressed pseudo-headers rather than as text, so sbx renders it
   instead of copying it. The pseudo-headers keep their real names, so what you read is
@@ -468,7 +482,7 @@ Separately from the capture, and shown **with no flag asked for**, `sbx net logs
 configured secret seen crossing an exchange's WebSocket tunnel:
 
 ```
-14:22:07  allow   chat.example.com:443  GET /realtime
+  1234  14:22:07  https/h1  chat.example.com:443  WS /realtime  allow  ws
       ! secret `openai-key` crossed this websocket (upstream → cage); it was NOT blocked or masked
 ```
 
@@ -488,6 +502,10 @@ closes the tunnel instead: see below.)
 - **Once per credential per direction.** A value that keeps crossing says nothing new, and
   repeating it would turn an alarm into noise. An exchange lists at most 32 sightings, both
   directions of sixteen names, so the log's memory stays bounded whatever the proxy reports.
+- **However long the tunnel has been open.** A tunnel can outlive its line in the log, which keeps
+  the last 1000 events. A secret seen crossing it then puts the exchange back at the end of the log
+  as a new line, sighting included. That holds for the 512 tunnels that left the log last. For an
+  older one the session says it on its standard error instead, once.
 - **Independent of `capture`.** It runs whenever a secret is configured, whether or not the
   launch captures. A check that followed a debugging setting would be missing exactly when it
   mattered. It sees the same decoded payloads a capture would, so a masked frame and a
@@ -525,7 +543,7 @@ of an allowed HTTPS request, or of a `by-mismatch` refusal on any plane, ends wi
 
 ```
   3786263  07:56:46  https/h1  api.github.com:443  GET /user  allow  by /nix/store/…-gh-2.62.0/bin/gh
-  3786263  07:56:51  https/h1  api.github.com:443  GET /user  blocked (by-mismatch)  by /nix/store/…-curl-8.11.0/bin/curl
+  3786263  07:56:51  https  api.github.com:443  GET /user  blocked (by-mismatch)  by /nix/store/…-curl-8.11.0/bin/curl
 ```
 
 A connection anywhere else is never asked about, so its lines show no program: naming one costs a
@@ -541,7 +559,8 @@ walk of the cage's processes, and a log line never pays it on its own. Under
   refusal itself is the log line.
 
 A body is printed as text when it is text, and summarized as
-`<N byte(s) of binary data>` when it is not. In a head or a body printed as text, a line
+`<N byte(s) of binary data>` when it is not: when it holds a NUL, or when more than one byte in ten
+is a control character or no part of a UTF-8 one. In a head or a body printed as text, a line
 break starts a new line, a carriage return is dropped and a tab is widened to spaces; any
 other control character, each character that reorders a line and each line separator, is written
 as an escape (`\x1b`, `\u{202e}`, `\u{2028}`): what the cage sent or a server answered cannot drive
@@ -560,7 +579,9 @@ A capture is bounded three ways, and never trims in silence:
   HTTP/2 request body can be (its pump runs concurrently with the response, and a
   server may answer without draining it). A prefix is never shown as if it were whole.
 - **Per exchange count** (200 exchanges) and **by a total byte budget** (16 MiB): past it, the *oldest*
-  captures are dropped and the count is reported (`N earlier capture(s) evicted`).
+  captures are dropped and the count is reported (`N earlier capture(s) evicted`), on standard
+  error under `--json`. A `--follow` says how many exchanges it shows without their traffic when some
+  were dropped between two polls.
 - **Per head** (32 KiB per direction), bounded independently of the body cap so a
   header flood cannot eat the body budget.
 
@@ -572,22 +593,29 @@ would with the capture off, streaming included.
 ### `--follow`
 
 `--follow` prints the current listing, then appends new events as they happen (a
-`tail -f`) until Ctrl-C, polling every `--interval` seconds (default 1). If the
-in-memory ring overflowed between polls, the dropped count is announced, never
-silently skipped; a session that ends is noted, and a new one is picked up. A session
+`tail -f`) until Ctrl-C, polling every `--interval` seconds (default 1). The
+in-memory ring keeps the last 1000 events of a session: a plain listing that lost older
+ones says how many (`evicted` under `--json`), and when the ring overflowed between two
+polls the dropped count is announced, never silently skipped; a session that ends is noted, and a new one is picked up. A session
 that stops answering in full is named on standard error, once each time it stops, and
 asked again from where it was when it answers. The
 append shape is pipe-friendly, and `--json` streams one event object per line. An
 exchange whose traffic is being captured appears first as a bare line, then **once**
-more: complete, with its status and its traffic, when it finishes. A followed
+more: complete, with its traffic (and its status under `--with-status`), when it finishes. A followed
 exchange is never printed piecemeal.
 
 A line that shows an event again is tagged `update`, so it reads as the same exchange
-and not as a second request. Under `--json`, every object of the stream carries
+and not as a second request. Under `--json`, every event object of the stream carries
 `update` (`true` on such a line) and `seq`, the event's number in its session, which
 with `pid` pairs an update with the event's first line. Leaving the updates out
-counts each request once. An event the opening listing left out (under `-n`) is not
-shown later as an update either.
+counts each request once.
+
+A follow shows an event again only for what its view shows. A status needs
+`--with-status` and the traffic `--with-headers` or `--with-body`; with none of them, an
+event is shown again for a [secret seen crossing its WebSocket](#a-secret-crossing-a-websocket)
+or for the [program that made the request](#which-program-made-the-request), and for nothing
+else. An event the opening listing left out (under `-n`) is not shown later as an update
+either, unless a secret has been seen crossing its tunnel.
 
 A session that ends while a follow reads it waits for that follow's next read before
 its log goes, so what arrived since the last read is shown rather than lost with the
@@ -657,7 +685,7 @@ a pipe (one snapshot per tick, since a live view is a *state*, not an event stre
 
 ## Which surface answers which question
 
-- *"What can this app reach?"* → `sbx net rules -a <app>` (static, expanded).
+- *"What can this app reach?"* → `sbx net rules -a <app> --expand` (static, groups unfolded).
 - *"Would this exact URL be allowed?"* → `sbx test net <url>` (a what-if).
 - *"What has this project's egress looked like over time?"* → `sbx net stats`
   (persisted aggregate).

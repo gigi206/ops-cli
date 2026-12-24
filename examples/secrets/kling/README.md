@@ -33,7 +33,7 @@ export KLINGAI_API_KEY=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS -X POST https://api-singapore.klingai.com/api/v1/videos/text2video \
+sbx run -- curl -sS -X POST https://api-singapore.klingai.com/v1/videos/text2video \
   -H 'Content-Type: application/json' \
   -d '{"model_name":"kling-v1","prompt":"a red cube","duration":"5s"}'
 ```

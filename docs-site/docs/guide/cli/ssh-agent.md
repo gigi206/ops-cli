@@ -77,10 +77,10 @@ sbx ssh-agent logs 12345 --json | jq -r 'select(.kind=="sign") | .at_epoch_ms' |
 sbx ssh-agent logs                                                # the sole live session
 ```
 
-A `refuse` line is not an incident by itself: an ssh client routinely offers keys it does
-not end up using. What is worth reading is a refusal naming a key the grant does not
-include, or an attempt to *modify* your agent, both of which mean something in the cage
-tried more than signing.
+A `refuse` line is not an incident by itself: a confirmation you declined, a key your own agent
+would not sign with, or an agent that could not be reached each leave one. What is worth reading is
+`a signature with a key the grant does not name`, or an attempt to *modify* your agent, both of
+which mean something in the cage tried more than the grant allows.
 
 Two states read differently, on purpose: a session whose config grants no key has **no
 broker at all** and says so, which is distinct from a broker that was simply never asked

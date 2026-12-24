@@ -183,7 +183,7 @@ mod pending;
 mod report;
 mod target;
 
-pub(crate) use open_lens::open_probe;
+pub(crate) use open_lens::{ContentScan, open_probe};
 pub(crate) use overlay::ProcOverlay;
 pub(crate) use pending::{ASK_PENDING_CAP, ASK_TIMEOUT, PendingExec};
 // Re-exported for the signer channel, which asks the same question of its plugin's socket before
@@ -326,7 +326,7 @@ pub(crate) fn start(
     data_dir: &Path,
     shim_bin: &Path,
     policy: ProcPolicy,
-    open: Option<(crate::open_policy::OpenPolicy, PathBuf)>,
+    open: Option<ContentScan>,
     notifier: Arc<crate::sandbox::notify_sink::Notifier>,
     learn: bool,
     record: Option<&crate::sandbox::lens::RecordWiring>,
@@ -354,13 +354,14 @@ pub(crate) fn start(
 /// the name.
 ///
 /// And it opens **no control socket**: `sbx proc allow`/`deny` decide a parked `execve`, and nothing
-/// parks here — a task is confined by an allowlist, which refuses rather than asks. A socket nobody
-/// can answer would be one more per-invocation file for no reach.
+/// parks here — a task's `spawn` is an allowlist, which refuses rather than asks, and a task without
+/// one is asked about nothing ([`ProcPolicy::no_rule`]). A socket nobody can answer would be one
+/// more per-invocation file for no reach.
 pub(crate) fn start_for_task(
     data_dir: &Path,
     shim_bin: &Path,
     policy: ProcPolicy,
-    open: Option<(crate::open_policy::OpenPolicy, PathBuf)>,
+    open: Option<ContentScan>,
     invocation: u64,
     notifier: Arc<crate::sandbox::notify_sink::Notifier>,
 ) -> io::Result<(ProcEnforce, Wiring)> {
@@ -397,7 +398,7 @@ fn start_inner(
     data_dir: &Path,
     shim_bin: &Path,
     policy: ProcPolicy,
-    open: Option<(crate::open_policy::OpenPolicy, PathBuf)>,
+    open: Option<ContentScan>,
     notifier: Arc<crate::sandbox::notify_sink::Notifier>,
     opts: StartOpts<'_>,
 ) -> io::Result<(ProcEnforce, Wiring)> {
@@ -468,7 +469,7 @@ fn start_inner(
     let flag = guard.stop.clone();
     let counted = guard.undecidable.clone();
     let recording = guard.learned.clone();
-    let lens = open.map(|(policy, root)| OpenLens::new(policy, root));
+    let lens = open.map(OpenLens::new);
     let exec_mounts = CageMounts::default();
     let binfmt = read_binfmt_rules();
     let lens_armed = lens.is_some();
@@ -679,7 +680,7 @@ fn decide_behind(
                 Ok(program) => program,
                 // No rule can be matched against it, and the kernel starts it all the same.
                 Err(e) => {
-                    let program = spelled_out(e.as_bytes());
+                    let program = crate::diag::spelled_out(e.as_bytes());
                     links.push(Link { by, program });
                     let errno = unnameable_errno(pid, e.as_bytes());
                     return decided(Verdict::Deny, &links, Because::Unnameable(errno));
@@ -959,7 +960,7 @@ fn unnameable(
     name: &[u8],
     refused_with: impl FnOnce() -> libc::c_int,
 ) -> Decided {
-    let shown = spelled_out(name);
+    let shown = crate::diag::spelled_out(name);
     let (verdict, because) = if cx.governs() {
         (Verdict::Deny, Because::Unnameable(refused_with()))
     } else {
@@ -971,19 +972,6 @@ fn unnameable(
         shown,
         because,
     }
-}
-
-/// `name` with each byte that is no UTF-8 text written `\xNN`, for a record that has to say which
-/// name it was: one replacement character for all of them would make one name of two.
-fn spelled_out(name: &[u8]) -> String {
-    let mut shown = String::with_capacity(name.len());
-    for chunk in name.utf8_chunks() {
-        shown.push_str(chunk.valid());
-        for byte in chunk.invalid() {
-            shown.push_str(&format!("\\x{byte:02x}"));
-        }
-    }
-    shown
 }
 
 /// Decide one exec target against the policy folded with the live overlay — and, on a learning run,

@@ -48,7 +48,8 @@ about it: it sits at rest in a file the agent can read.
 It is not left unwatched, though. The proxy terminates the cage's TLS, so it sees
 that credential the first time the cage authenticates with it, and from then on it
 is scanned for like a declared one: refused if it is sent to any host other than its
-own service, masked if it comes back in a response, hidden from `sbx net logs`. See
+own service, and hidden from `sbx net logs`. A response is masked only when it comes from a host a
+declared secret is injected into, so this token comes back as it was sent. See
 [observed credentials](redaction#credentials-the-cage-obtained-for-itself).
 
 What that does **not** give you is the invariant. The token is still in the cage,
@@ -72,8 +73,8 @@ A secret declaration composes two orthogonal halves, and **both run host-side**:
 The resolver fetches the plaintext into `sbx`'s own host process (from an
 environment variable, a file, a SOPS-encrypted store, or a resolver plugin). The
 broker, today, HTTP-header injection, consumes that plaintext host-side and
-puts only a capability in front of the cage. The plaintext is used and discarded
-on the host; only ciphertext (if any) and capabilities ever cross into the cage.
+puts only a capability in front of the cage. The plaintext stays in the host memory of the running
+session, where the proxy injects it, and is discarded when the session ends; only ciphertext (if any) and capabilities ever cross into the cage.
 
 ```mermaid
 flowchart LR

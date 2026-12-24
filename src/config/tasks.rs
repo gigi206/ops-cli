@@ -779,8 +779,8 @@ fn read_task_exec(
     if let Root::Absent = root {
         faults.push(
             "`[exec.<program>]` says what a program may run once the command has run it, and \
-             nothing enforces that unless the task declares `spawn` — which is what stands the \
-             supervisor up. Declare `spawn` with the programs the command itself may run."
+             nothing enforces that unless the task declares `spawn`: declare it with the programs \
+             the command itself may run."
                 .to_string(),
         );
     }
@@ -838,8 +838,8 @@ fn read_task_exec(
                 continue;
             }
         };
-        // An empty list is meaningful on the task — it is what stands the supervisor up, for a
-        // command that must run nothing else. On a node it is not: a program with no node may
+        // An empty list is meaningful on the task — it is what confines the command, to running
+        // nothing else. On a node it is not: a program with no node may
         // already run nothing, so this would be the second way to say one thing.
         if entries.is_empty() {
             faults.push(format!(

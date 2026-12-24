@@ -1707,7 +1707,7 @@ fn what_appeared_in_the_projects_git_is_named_after_the_session() {
     )
     .unwrap();
     let run = |script: &str| {
-        common::pin_host_git(&mut Command::new(env!("CARGO_BIN_EXE_sbx")))
+        common::pin_inherited_environment(&mut Command::new(env!("CARGO_BIN_EXE_sbx")))
             .args(["run", "--", "sh", "-c", script])
             .current_dir(root)
             .env("XDG_DATA_HOME", data.path())
@@ -1752,7 +1752,7 @@ fn what_appeared_in_the_projects_git_is_named_after_a_terminal_session() {
     let script = "mkdir -p sub/.git/objects sub/.git/refs && echo ref: refs/heads/main > \
                   sub/.git/HEAD && echo '[core]' > sub/.git/config && echo WROTE";
     let _child = common::pty::Reaped(
-        common::pin_host_git(&mut Command::new(env!("CARGO_BIN_EXE_sbx")))
+        common::pin_inherited_environment(&mut Command::new(env!("CARGO_BIN_EXE_sbx")))
             .args(["run", "--", "sh", "-c", script])
             .current_dir(project.path())
             .env("XDG_DATA_HOME", data.path())
@@ -1952,7 +1952,7 @@ fn a_submodule_repository_added_in_the_session_is_named_after_it() {
     let script = "git init -q emb \
         && git -c user.name=t -c user.email=t@t -C emb commit -q --allow-empty -m e \
         && git add emb 2>/dev/null && echo ADDED";
-    let out = common::pin_host_git(&mut Command::new(env!("CARGO_BIN_EXE_sbx")))
+    let out = common::pin_inherited_environment(&mut Command::new(env!("CARGO_BIN_EXE_sbx")))
         .args(["run", "--", "sh", "-c", script])
         .current_dir(root)
         .env("XDG_DATA_HOME", data.path())

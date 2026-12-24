@@ -44,7 +44,7 @@ it would reach `curl` and not the script.
 | `SBX_REPO` | the GitHub repository to install from, `owner/name` (default: `gigi206/ops-cli`) |
 | `SBX_DOWNLOAD_BASE` | where the assets are fetched from (default: that repository's releases) |
 | `SBX_RELEASES_API` | where the newest stable release is looked up (default: that repository's API) |
-| `SBX_SOURCE_BASE` | macOS only: where the Lima template and the wrapper are read from, as `<base>/<tag>/dist/macos/` (default: that repository's files at the release's tag) |
+| `SBX_SOURCE_BASE` | macOS only: where the Lima template, the wrapper, `sbx-bridge` and `sbx-notify.applescript` are read from, as `<base>/<tag>/dist/macos/`, and the notifier's icon, `sbx.png`, as `<base>/<tag>/assets/` (default: that repository's files at the release's tag) |
 | `SBX_LIMA_PROJECTS` | macOS only: the subtree of your home the guest can see, relative to it (default: `Projects`) |
 
 No stable release is published yet, so for now the default stops and names the way out,
@@ -149,7 +149,7 @@ drawn where nobody can see them. `wsl --shutdown`, then a launch from the deskto
 session, puts it back. The same holds for notifications, which Windows also delivers
 per session.
 
-Three further differences are worth knowing before they surprise you:
+A few further differences are worth knowing before they surprise you:
 
 - **Where you launch from decides what is bound in.** A `wsl` shell opened from
   Windows starts in the Windows user profile under `/mnt/c`, and `sbx run` binds the
@@ -182,15 +182,15 @@ Three further differences are worth knowing before they surprise you:
   [`dbus`](../configuration/dbus)), and land in the same session. The session check runs
   only once a refusal has been announced, so a launch that refuses nothing raises the
   app's toasts into that session without the note.
-- **GPU acceleration needs the bridge libraries, and `sbx` binds them.** Where the
-  Windows host has a GPU that WSL can share, the distribution gets an ordinary
-  `renderD*` node and `gpu = true` grants it as it would on any Linux host. The driver
-  behind that node is mesa's `d3d12`, which reaches the GPU through `libdxcore.so` and
-  `libd3d12core.so`. Windows provides those under `/usr/lib/wsl/lib` rather than nixpkgs
-  building them, so a hermetic cage holds the node and renders in software anyway. Under `gpu = true` that directory is bound read-only and put on the cage's
-  loader path. Both halves are needed: bound and not on the path, the cage still
-  answers `cannot open shared object file`, because a subdirectory of `/usr/lib` is not
-  a default search path. A host without that directory is untouched.
+- **GPU access needs the bridge libraries, and `sbx` binds them.** Where the Windows host has a
+  GPU that WSL can share, the distribution gets the `/dev/dxg` device rather than a `renderD*`
+  node. `gpu = true` grants it together with the Windows driver store and the libraries Windows
+  provides under `/usr/lib/wsl/lib`, both bound read-only. The libraries are put on the cage's
+  loader path as well: bound and not on the path, the cage still answers `cannot open shared object
+  file`, because a subdirectory of `/usr/lib` is not a default search path. CUDA reaches the GPU
+  that way. Rendering stays in software where it does outside a cage too. A host without that
+  directory is untouched. See
+  [`gpu`](../configuration/gpu#under-wsl-the-dxgkrnl-node-and-the-windows-driver-store).
 
 - **The light/dark preference comes from Windows, and a later switch is followed.** A
   distribution runs no desktop portal, so the bus name `sbx` reads that preference from
@@ -254,6 +254,10 @@ limactl start sbx
 sudo install -d -m 0755 /usr/local/bin
 sudo install -m 0755 dist/macos/sbx /usr/local/bin/sbx
 ```
+
+These commands install neither the two launchd agents nor `sbx.app`, which only the script sets up.
+Without them a cage does not follow the Mac's light or dark appearance, and no notification reaches
+Notification Center.
 
 `/usr/local/bin` is on the default macOS `PATH` but is not created by macOS itself, and
 the `install` macOS ships has no `-D` to create it, hence the line before the last.
@@ -319,7 +323,7 @@ interactive tool behaves differently inside a pipeline here than it does nativel
 command is run through a login shell in the guest, so the guest's own profile is read
 before `sbx` starts.
 
-Three differences from a native host are worth knowing before they surprise you:
+A few differences from a native host are worth knowing before they surprise you:
 
 - **The window shows the whole guest screen, not one window per application.** With
   `vmType: vz`, Lima opens a native macOS window and draws the guest's framebuffer in it,

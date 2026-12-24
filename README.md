@@ -114,7 +114,7 @@ sbx config show [--details]      # the resolved configuration for the current pr
 sbx config check [--strict]      # whether a launch would refuse it, as an exit code
 sbx secret check [<ref>]         # whether the declared credentials resolve, never their value
 sbx search <query>               # discover Nix tools to declare
-sbx upgrade [target]             # roll a managed channel forward (nix, mise, flake, …)
+sbx upgrade [target]             # roll a managed channel forward (nix, mise, distro, …)
 sbx trust .sbx.toml              # vouch for a project config's security fields
 sbx session ls|attach|stop       # the live session registry
 sbx gc [--prune]                 # reclaim the project's Nix store

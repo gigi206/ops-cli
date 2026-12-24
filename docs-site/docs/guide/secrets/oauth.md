@@ -70,7 +70,7 @@ provider with a plugin.
 ### 1. Install the plugin
 
 ```sh
-sbx plugins store update sbx-plugins
+sbx plugins store add --name sbx-plugins --url https://github.com/sbx-labs/sbx-plugins --trust
 sbx plugins store install sbx-plugins openai-oauth
 sbx plugins info openai        # the scheme, the grant, and where its state lives
 ```
@@ -158,9 +158,9 @@ it *parses* structurally valid, and leave any expiry in the future.
 new one by a route of their own; `hermes` does, by a path this project has not
 identified. For those, the setup does not hold.
 
-**A WebSocket on the injected host is refused.** `sbx` will not inject into a host
-that also carries a WebSocket, because a frame cannot be redacted, so the handshake
-gets a `403`. `codex` falls back to HTTPS on its own and keeps working. A feature
+**A WebSocket that would carry the credential is refused.** `sbx` will not inject into a WebSocket
+handshake, because a frame cannot be redacted, so the handshake
+gets a `403`. A credential scoped to a path leaves the host's other paths alone. `codex` falls back to HTTPS on its own and keeps working. A feature
 that has no such fallback loses the socket, so check what an application streams
 over the host you inject on before you commit to it.
 

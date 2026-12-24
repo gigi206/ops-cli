@@ -98,6 +98,12 @@ overwrite the very binary a task is about to run. A task cage instead gets:
   that legitimately needs one names it in its own
   [`unmask`](../configuration/fs#opening-a-path-for-one-operation), which lifts it for that task and
   no other: the operation reads the key, and the agent that invokes it never can;
+- the session's [`[fs] scan`](../configuration/fs#scan-closing-a-file-by-what-it-holds) as well: a
+  project file whose content it closes to the agent is refused to the task, except at a path the
+  task's `unmask` lifts;
+- [sbx's own directories](../concepts/security-model#the-control-plane-is-pinned) closed as well
+  where the project contains them, as it does when you launch from your home. No `unmask` opens
+  them;
 - **nothing else**, a `[binds]` path, a Wayland or D-Bus socket, a granted device, the session's
   egress socket: none of them are in a task cage.
 
@@ -118,7 +124,7 @@ is accepted with the consequences that come with it.
 
 `[task]` is trust-gated, and a block the validation rejects is dropped, with the one of the same name
 it was written to replace in a layer below, and a warning says so rather than leaving it
-than silently half-applied. [`sbx config show`](../cli/config#sbx-config-show) lists what
+half-applied. [`sbx config show`](../cli/config#sbx-config-show) lists what
 survived, without launching anything:
 
 ```
@@ -126,7 +132,10 @@ survived, without launching anything:
     build  Build the project  (project)
 ```
 
-An operation you declared and do not see there was either dropped (read the warnings) or is
+An operation declared by an app, or by a bundle it uses, is offered in that app's cage alone:
+`sbx config show --app <name>` lists it, and `sbx config show` counts it on the app's `tasks` line.
+
+An operation you declared and do not see in its place was either dropped (read the warnings) or is
 waiting on [`sbx trust`](../cli/trust). [`sbx task ls`](../cli/task) answers a different
 question: what a session running *now* is offering.
 
@@ -134,10 +143,13 @@ question: what a session running *now* is offering.
 
 Each session allows a bounded number of invocations (500). It is refused past that rather than
 degraded, because an exit-status oracle over a credential gets cheaper the more calls it can make.
+A call refused for its values, or because too many are live, has already taken one of the 500; one
+that names an undeclared operation has not.
 At most 4 detached invocations run at once, 8 live invocations in total (detached included):
 past that the call is refused. Detached results are kept for collection (32, oldest evicted).
-The runner polls every 20ms; `stop` waits 3s of grace, then the invocation reports
-`137` (`128 + SIGKILL`).
+The runner polls every 20ms, so a stopped command is killed at the next poll, with no grace of its
+own, and the invocation reports `137` (`128 + SIGKILL`). `stop` waits up to 3s for that to happen
+before it answers that the invocation is still finishing.
 The quota, and the 512-invocation log ring behind [`sbx task logs`](../cli/task#logs), are
 **fixed**: unlike the per-task [`timeout` and `max_output` ceilings](../configuration/task#section-defaults),
 they are not `[task.defaults]` knobs.

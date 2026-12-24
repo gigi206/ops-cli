@@ -431,9 +431,20 @@ fn signer_of(raw: &RawHostSecret) -> Result<Option<&str>, String> {
 }
 
 /// The programs a credential's `by` names, none when it has no `by`.
+///
+/// An empty list is refused rather than read as an absent one: it names no program, and the
+/// credential would go to every one.
 fn by_of(raw: &RawHostSecret) -> Result<&[String], String> {
     let takes = "a list of programs like `[\"gh\"]`";
-    AnyShape::typed(raw.by.as_ref(), "by", takes).map(|by| by.map_or(&[][..], Vec::as_slice))
+    match AnyShape::typed(raw.by.as_ref(), "by", takes)?.map(Vec::as_slice) {
+        None => Ok(&[]),
+        Some([]) => Err(
+            "its `by` names no program (without `by`, the credential goes to every program of \
+             the cage)"
+                .to_string(),
+        ),
+        Some(by) => Ok(by),
+    }
 }
 
 /// A credential's `by_other`: what a program its `by` does not name gets. Refused without a `by`,

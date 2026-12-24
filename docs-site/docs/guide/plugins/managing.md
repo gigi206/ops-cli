@@ -4,8 +4,11 @@ description: "Installing, the registry's trust-by-location, drift detection, sch
 
 # Managing plugins
 
-Every verb below is host-level and deliberate: it reads the owner-only data directory,
-not a project's config, and an agent inside a cage can run none of it.
+Every verb below is host-level and deliberate: installed plugins are read from the owner-only data
+directory, and an agent inside a cage can run none of it. `info`, `install`, `store install` and
+`upgrade` also read the config of the current directory for
+[`[plugin.<name>]`](configuring): run them from the project that declares the table, or put the
+table in the global config.
 
 ## The verbs
 
@@ -23,8 +26,7 @@ sbx plugins upgrade [name] [--dry-run]   # replace with what the store lists now
 
 Installing is **a deliberate user act**: an agent inside the cage cannot run it.
 The staged copy is validated exactly as the launcher will validate it and
-refused, fail-closed, on any flaw. `sbx plugins` is host-level: it reads the data
-directory, not a project's config.
+refused, fail-closed, on any flaw.
 
 ## Where a plugin came from
 
@@ -61,7 +63,9 @@ before it execs a resolver, the runner re-checks the executable is a regular fil
 owned by you, that you may execute and that group or other may not write, reached
 inside the plugin's own tree through no symbolic link (stricter than the config-file
 safety gate, because this is code about to run in the TCB). An install refuses an
-executable with no executable bit for the same reason, before it is placed.
+executable with no executable bit for the same reason, before it is placed. It also refuses a
+source that is a symlink, any symlink or special file in the tree, and an executable that anyone
+may write.
 
 Loading is **infallible and fail-closed**. A malformed manifest, an unsupported
 type or a reserved or ill-formed scheme produces a warning and skips that plugin, never a failed launch, and never a silently-honored bad plugin. So does
@@ -80,7 +84,7 @@ Every install records the **digest of the tree it placed** (in
 against it:
 
 ```
-sbx plugins verify [name]     # re-hash one plugin, or every one; non-zero if a tree changed
+sbx plugins verify [name]     # re-hash one plugin, or every one; non-zero if a tree changed or cannot be read
 sbx plugins list              # a changed plugin is marked [modified since install]
 sbx plugins info <scheme>     # an `integrity:` line, in all four states
 ```
@@ -188,8 +192,11 @@ with it and are checked with it: what you run is the copy you installed, not a
 checkout you would have to trust separately.
 
 ```sh
-"$(sbx plugins info <name> | sed -n 's/^  exec: *//p' | xargs dirname)/tests/run"
+~/.local/share/sbx/plugins/<name>/tests/run
 ```
+
+`<name>` is the plugin's name, the one `sbx plugins rm` takes, and [`sbx path`](../cli/path) prints
+where `plugins/` is when the data directory has been moved.
 
 sbx neither runs them nor requires them, and a plugin without a `tests/` directory
 installs and resolves exactly the same. What they are worth is evidence: a resolver

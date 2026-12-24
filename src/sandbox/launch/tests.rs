@@ -178,6 +178,14 @@ fn an_app_argv_defers_a_text_contract_to_the_position_after_cmd() {
 
 const REV: &str = "9ae611a455b90cf061d8f332b977e387bda8e1ca";
 
+/// The configuration of a launch whose `[proc]` mode is `mode` and whose `[fs] scan` holds `scan`.
+fn launched_under(mode: crate::proc_policy::ProcMode, scan: &[&str]) -> crate::config::Resolved {
+    let mut cfg = crate::testutil::resolved_channels(None, None);
+    cfg.proc.mode = mode;
+    cfg.fs.scan = scan.iter().map(|shape| shape.to_string()).collect();
+    cfg
+}
+
 /// `--observe` is accepted on every launch, but its inline feed is emitted on one path only.
 ///
 /// Every launch that takes the feed away has to say so, because a flag that prints nothing and
@@ -189,12 +197,9 @@ const REV: &str = "9ae611a455b90cf061d8f332b977e387bda8e1ca";
 /// when the poller that feeds the stream is off, or the two drift apart.
 #[test]
 fn a_launch_that_cannot_show_the_observe_feed_says_so() {
-    use crate::proc_policy::{ProcMode, ProcPolicy};
+    use crate::proc_policy::ProcMode;
 
-    let with = |mode| ProcPolicy {
-        mode,
-        ..ProcPolicy::default()
-    };
+    let with = |mode| launched_under(mode, &[]);
 
     // The path the feed rides: asked for, no terminal to fight, a mode that leaves the poller on.
     for mode in [ProcMode::Off, ProcMode::Observe] {
@@ -225,6 +230,26 @@ fn a_launch_that_cannot_show_the_observe_feed_says_so() {
         );
     }
 
+    // An `[fs] scan` takes the poller away under every mode, the ones that leave it on by
+    // themselves included, and is named where the mode is not the reason.
+    for mode in [ProcMode::Off, ProcMode::Observe] {
+        let cfg = launched_under(mode, &["ghp_[a-z]+"]);
+        let reason = observe_feed_absent_reason(true, false, false, &cfg)
+            .unwrap_or_else(|| panic!("{mode:?}: no feed and no warning is the silent case"));
+        assert!(
+            reason.contains("an `[fs] scan`") && !reason.contains("[proc]"),
+            "{mode:?}: {reason}"
+        );
+        assert_eq!(
+            (
+                observation_flags(&cfg, true),
+                observation_flags(&cfg, false)
+            ),
+            ((false, true), (false, false)),
+            "{mode:?}: the supervisor holds the proc socket, so no poller takes it"
+        );
+    }
+
     // A terminal takes the inline feed away too, and keeps its own reason.
     let interactive = observe_feed_absent_reason(true, true, false, &with(ProcMode::Observe))
         .expect("an interactive terminal has no inline feed either");
@@ -248,12 +273,9 @@ fn a_launch_that_cannot_show_the_observe_feed_says_so() {
 
 #[test]
 fn a_learning_run_says_it_starts_no_feed_whatever_the_posture() {
-    use crate::proc_policy::{ProcMode, ProcPolicy};
+    use crate::proc_policy::ProcMode;
 
-    let with = |mode| ProcPolicy {
-        mode,
-        ..ProcPolicy::default()
-    };
+    let with = |mode| launched_under(mode, &[]);
 
     // A learning launch supervises the cage itself and starts neither lens, so `--observe` on one
     // would otherwise be accepted, print nothing and stream nothing — the exact failure
@@ -291,12 +313,9 @@ fn a_learning_run_says_it_starts_no_feed_whatever_the_posture() {
 /// can go back to reading the flag while every assertion below still holds.
 #[test]
 fn config_declared_observation_blocks_the_exec_replace_shortcut() {
-    use crate::proc_policy::{ProcMode, ProcPolicy};
+    use crate::proc_policy::ProcMode;
 
-    let with = |mode| ProcPolicy {
-        mode,
-        ..ProcPolicy::default()
-    };
+    let with = |mode| launched_under(mode, &[]);
 
     // The regression: no flag, but the policy alone turns the poll exec lens on.
     let declared = with(ProcMode::Observe);
@@ -392,7 +411,7 @@ fn the_guardless_launch_paths_ask_the_predicate_and_not_the_observe_flag() {
 
         // The pair that decides whether an observer is started at all.
         assert!(
-            body.contains("observation_flags(&prep.cfg.proc, observe)"),
+            body.contains("observation_flags(&prep.cfg, observe)"),
             "`{name}` no longer reads the resolved policy to decide observation"
         );
         // And the git watch the supervised arm exists to report: supervising for it and then
@@ -417,7 +436,7 @@ fn the_guardless_launch_paths_ask_the_predicate_and_not_the_observe_flag() {
             arms.len()
         );
         assert_eq!(
-            arms[0], "may_exec_replace(&prep.cfg.proc, observe, git_watch.is_some())",
+            arms[0], "may_exec_replace(&prep.cfg, observe, git_watch.is_some())",
             "`{name}` decides the exec-replace shortcut with `{}` instead of asking \
              `may_exec_replace`, so a config-declared `[proc] mode = \"observe\"` — which sets \
              no flag — takes the shortcut again and its observation is lost with no error",
@@ -636,6 +655,72 @@ fn a_project_pin_wins_over_an_app_lock() {
         !layout.data_dir().join("apps/demo-app").exists(),
         "under a pin, no app lock is written"
     );
+}
+
+/// A one-shot override wins for its launch and leaves every lock the configuration follows as it
+/// was: the launch after it, without the override, finds the revision its own source was pinned to.
+#[test]
+fn a_one_shot_override_moves_no_lock_of_the_configuration() {
+    const OTHER: &str = "0123456789abcdef0123456789abcdef01234567";
+    let nix = Path::new("/nonexistent-nix");
+    let data = TmpDir::new();
+    let proj = TmpDir::new();
+    let layout = crate::store::Layout::under(data.path());
+    let tree = layout
+        .data_dir()
+        .join("projects")
+        .join(binds::project_runtime_id(proj.path()).unwrap());
+    let own = tree.join("nixpkgs.lock");
+    let written = |lock: &Path| std::fs::read_to_string(lock).ok();
+    let target = |global, pin, over: Option<&str>, app| {
+        let mut cfg = crate::testutil::resolved_channels(global, pin);
+        cfg.nixpkgs_override = over.map(String::from);
+        effective_lock_target(proj.path(), &layout, &cfg, app).expect("a target")
+    };
+
+    // A project that pins nothing is left with no pin, app or no app, and the app with no lock.
+    for app in [None, Some("demo-app")] {
+        let over = target(None, None, Some(OTHER), app);
+        assert_eq!((over.origin(), over.source()), (Origin::Override, OTHER));
+        over.resolve(nix, &layout).expect("a revision needs no nix");
+        assert_eq!(over.locked_revision().as_deref(), Some(OTHER));
+    }
+    assert!(!own.exists());
+    assert!(!layout.data_dir().join("nixpkgs.lock").exists());
+    assert!(!layout.data_dir().join("apps").exists());
+
+    // One that pins a branch keeps the revision the branch was locked at.
+    let pin = "nixos-23.11";
+    let locked = format!("{pin}\n{REV}\n");
+    std::fs::write(&own, &locked).unwrap();
+    target(None, Some(pin), Some(OTHER), None)
+        .resolve(nix, &layout)
+        .expect("a revision needs no nix");
+    assert_eq!(written(&own).as_deref(), Some(locked.as_str()));
+    let next = target(None, Some(pin), None, None);
+    assert_eq!(next.origin(), Origin::ProjectPin);
+    assert_eq!(next.locked_revision().as_deref(), Some(REV));
+
+    // A source the configuration follows is the one its lock pins: the project's pin, then the
+    // global source or the app's own, which the project's pin had put aside.
+    let same = target(None, Some(pin), Some(pin), Some("demo-app"));
+    assert_eq!(same.origin(), Origin::Override);
+    assert_eq!(same.locked_revision().as_deref(), Some(REV));
+    let global = layout.data_dir().join("nixpkgs.lock");
+    std::fs::write(&global, format!("nixos-24.05\n{OTHER}\n")).unwrap();
+    for app in [None, Some("demo-app")] {
+        let followed = target(Some("nixos-24.05"), Some(pin), Some("nixos-24.05"), app);
+        assert_eq!(followed.origin(), Origin::Override);
+        let resolved = followed.resolve(nix, &layout).expect("the lock pins it");
+        assert!(resolved.ends_with(OTHER), "{resolved}");
+    }
+    assert!(
+        layout
+            .data_dir()
+            .join("apps/demo-app/nixpkgs.lock")
+            .is_file()
+    );
+    assert_eq!(written(&own).as_deref(), Some(locked.as_str()));
 }
 
 #[test]

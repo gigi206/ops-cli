@@ -20,7 +20,7 @@ The [web console](web) shows the same review and records the same approval.
 |---|---|
 | `[path]` | the config to act on (default `./.sbx.toml`) |
 | `--show` | report the trust state and what approving would grant, without changing anything (accepted before or after `[path]`) |
-| `--yes` | record without asking; required when there is no terminal to confirm at |
+| `--yes` | record without asking; required when there is no terminal to confirm at, and refused with `--show`, which records nothing |
 
 See also: [The trust gate](../concepts/trust) · [`sbx untrust`](untrust) · [Configuration overview](../configuration/).
 
@@ -60,6 +60,11 @@ or a line separator, such as `\u{2028}`.
 You see that the character is there rather than what it would do to the lines you read.
 A tab is left as it is.
 
+What you approve is the file's bytes, so a change that no line shows by its text is shown too:
+new line endings as a `\x0d` at the end of each line, a byte that is no UTF-8 text as `\xNN`, a
+last line that gained or lost its line break by a note under it, and an empty file that came or
+went by a note under its name.
+
 The global config, app profiles, imported bundles and egress groups are **trusted by
 location**: they need no `sbx trust`, and asking for one says so and records nothing,
 since no reader looks for a marker on any of them. No trust is recorded for any other file
@@ -86,9 +91,11 @@ sbx: .sbx.toml changed since it was trusted; trusting it grants:
 
 A grant marked `!!` hands the cage something hard to take back: a credential sent to a
 new destination or able to do more where it already goes, a writable host path, the
-unfiltered host network, a syscall back, an ssh key. One marked `!` opens a named hole
-whose cost is written beside it: a filtered network where there was none, a wildcard, a
-raw `tcp://` splice, cleartext `http://`, a private address, a port a database or cache
+unfiltered host network, a network that lets through whatever it does not deny, a rule that matches
+every host, a reservation lifted from a destination the cage still reaches, a syscall back, an ssh
+key. One marked `!` opens a named hole whose cost is written beside it, such as a host path the cage
+can read, `git_writable`, a declared operation, a filtered network where there was none, a wildcard,
+a raw `tcp://` splice, cleartext `http://`, a private address, a port a database or cache
 listens on, a lifted `deny`, a content scan that reads less of each file, a changed or removed
 limit, a display, a device, an app whose home every project now shares, or an `env` name
 [reserved](../configuration/env#the-reserved-names) for what it can load or run. Any other

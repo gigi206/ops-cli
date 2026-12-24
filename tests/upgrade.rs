@@ -917,6 +917,113 @@ fn a_roll_leaves_alone_what_a_configuration_set_aside_decides() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A roll of everything one app rides, in a project that pins `nixpkgs`: the app inherits the pin, so
+/// it has no base revision of its own to roll, and that is said without failing the roll of the
+/// rest. `nix` asked for that revision alone, and is refused. Neither touches the project's lock.
+#[test]
+fn a_roll_of_one_app_under_a_project_pin_rolls_the_rest_of_it() {
+    let tools = TmpDir::new("upt");
+    let nix = resolving_nix(tools.path());
+    let mut wrong = Vec::new();
+    for (args, code, refused, applied) in [
+        (&["app", "upgrade", "demo"][..], 0, false, true),
+        (&["upgrade", "--app", "demo"], 0, false, true),
+        (&["app", "upgrade", "demo", "-n"], 0, false, false),
+        // Riding the pinned channel alone, an app has no other work: the note is then the answer.
+        (&["app", "upgrade", "based"], 0, false, false),
+        (&["upgrade", "nix", "--app", "demo"], 1, true, false),
+    ] {
+        let (config, data, proj) = (TmpDir::new("upc"), TmpDir::new("upd"), TmpDir::new("upp"));
+        let run = |args: &[&str]| {
+            sbx()
+                .args(args)
+                .current_dir(proj.path())
+                .env("XDG_CONFIG_HOME", config.path())
+                .env("XDG_DATA_HOME", data.path())
+                .env("XDG_STATE_HOME", config.path().join("state"))
+                .env("SBX_NIX_BIN", &nix)
+                .env("FAKE_NIX_LOG", config.path().join("nix.log"))
+                .output()
+                .expect("spawn sbx")
+        };
+        write_profile(
+            config.path(),
+            "demo",
+            "cmd = [\"demo\"]\n[packages]\ntool = \"flake:github:example/tool\"\n",
+        );
+        write_profile(
+            config.path(),
+            "based",
+            "cmd = [\"based\"]\n[packages]\ntool = \"nix:hello\"\n",
+        );
+        std::fs::write(proj.path().join(".sbx.toml"), "nixpkgs = \"nixos-25.05\"\n").unwrap();
+        let trusted = run(&["trust", "--yes", ".sbx.toml"]);
+        assert!(trusted.status.success(), "{trusted:?}");
+
+        let out = run(args);
+        let said = String::from_utf8_lossy(&out.stderr);
+        let locks = locks_under(data.path());
+        let rolled = locks.len() == 1
+            && locks
+                .iter()
+                .all(|(name, body)| name.contains("flake") && body.contains("github:example/tool"));
+        if out.status.code() != Some(code)
+            || refused != said.contains("there is no app-only revision")
+            || refused == said.contains("its base revision is the project's")
+            || (if applied { !rolled } else { !locks.is_empty() })
+        {
+            wrong.push(format!(
+                "{args:?}: exit {:?}, locks {locks:?}\n{said}",
+                out.status.code()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A roll that names no app installs nothing in the home of one whose launch is refused, since the
+/// restriction that could not be applied would not hold there: it says so and why, and only of that
+/// app. The pins of both are in the project's lock, and roll.
+#[test]
+fn a_roll_that_names_no_app_says_whose_home_it_leaves_as_it_is() {
+    let tools = TmpDir::new("upt");
+    let nix = resolving_nix(tools.path());
+    let (config, data, proj) = (TmpDir::new("upc"), TmpDir::new("upd"), TmpDir::new("upp"));
+    let profile = |tool: &str, rest: &str| {
+        format!("cmd = [\"run\"]\n[packages]\ntool = \"flake:github:example/{tool}\"\n{rest}")
+    };
+    write_profile(config.path(), "sound", &profile("sound", ""));
+    write_profile(
+        config.path(),
+        "held",
+        &profile("held", "[fs]\ndeny = [\"../x\"]\n"),
+    );
+    let out = sbx()
+        .arg("upgrade")
+        .current_dir(proj.path())
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env("XDG_STATE_HOME", config.path().join("state"))
+        .env("SBX_NIX_BIN", &nix)
+        .env("FAKE_NIX_LOG", config.path().join("nix.log"))
+        .output()
+        .expect("spawn sbx upgrade");
+    let said = String::from_utf8_lossy(&out.stderr);
+    let locks = format!("{:?}", locks_under(data.path()));
+    assert_eq!(out.status.code(), Some(0), "{said}{locks}");
+    assert!(
+        said.contains(
+            "app `held` is refused at launch, so the roll installs nothing in its home: "
+        ) && said.contains("../x"),
+        "{said}"
+    );
+    assert!(!said.contains("app `sound`"), "{said}");
+    assert!(
+        locks.contains("example/sound") && locks.contains("example/held"),
+        "{said}{locks}"
+    );
+}
+
 /// The pins of the packages a global config declares survive a roll run while that config cannot be
 /// read: read as declaring none, they would be dropped as no longer declared, and the next launch
 /// would pin whatever is newest.

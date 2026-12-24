@@ -177,6 +177,6 @@ later launch and nobody is there to type one; it is therefore only as strong as 
 sits in, which under sbx's same-uid model the user can read anyway. And Chromium does **not** choose
 its credential backend from what is on the bus: it reads `XDG_CURRENT_DESKTOP`, which a cage does not
 set, so it falls back to the plaintext store unless the app's `cmd` names the backend with
-`--password-store=gnome-libsecret`. Every shipped Electron profile that carries `dbus = true` names
-it. A profile without a bus has no keyring to name, so it stays on the plaintext store: naming the
-backend there would leave the app with no credential storage at all rather than a weak one.
+`--password-store=gnome-libsecret`. The shipped Electron profiles that carry `dbus = true` name it. A
+profile without a bus has no keyring to name, so it stays there: naming the backend would leave the
+app with no credential storage at all rather than a weak one.

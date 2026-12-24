@@ -43,11 +43,25 @@ pub(super) fn warn_mise_nix_packages(
     }
 }
 
+/// Whether a layer in `state` declaring `name` would take the place of a package a trusted layer
+/// supplied: the integrity-of-intent guard `cmd` has, applied to a tool.
+///
+/// The launch withholds an untrusted package, so an override would never run the project's own
+/// attribute; it would leave the cage without the tool. An untrusted layer may still add a name no
+/// trusted layer uses, and a trusted one overrides whatever is below it.
+pub(super) fn overrides_trusted(out: &[Package], name: &str, state: TrustState) -> bool {
+    state != TrustState::Trusted
+        && out
+            .iter()
+            .any(|p| p.name == name && p.state == TrustState::Trusted)
+}
+
 /// Fold a layer's packages into `out`, validating the label and parsing the value's
 /// mandatory backend prefix, stamping each with whether its source layer is trusted. A
 /// later layer overrides an earlier one at the same name, so a project can pin a tool
-/// the global set named. Nothing is dropped for trust here — that belongs to the
-/// launcher; this is a pure merge. A malformed label, or a value with no `nix:`/`mise:`
+/// the global set named, unless the project is untrusted and the tool is trusted
+/// ([`overrides_trusted`]). Nothing else is dropped for trust here — that belongs to the
+/// launcher. A malformed label, or a value with no `nix:`/`mise:`
 /// prefix, *is* dropped (with a warning): it could never realise, and a label names an
 /// on-disk path — fail-closed, never a silent mis-route.
 #[allow(clippy::too_many_arguments)]
@@ -58,7 +72,6 @@ pub(super) fn apply_packages(
     folded: &load::FoldOrigin,
     packages: BTreeMap<String, String>,
     state: TrustState,
-    protect_trusted: bool,
     allow_insecure_http: bool,
 ) {
     for (name, value) in packages {
@@ -70,21 +83,11 @@ pub(super) fn apply_packages(
             ));
             continue;
         }
-        // When `protect_trusted` is set (an untrusted project layering over a trusted app),
-        // a package a trusted layer already supplied may not be overridden — the integrity-of-
-        // intent guard `cmd` has, applied to the tool: else an untrusted project could swap a
-        // trusted app's `demo-tool` for its own attribute and either run attacker code (closed
-        // separately by `[packages]` being trusted-only) or simply deny the app its tool. A new
-        // name may still be added.
-        if protect_trusted
-            && out
-                .iter()
-                .any(|p| p.name == name && p.state == TrustState::Trusted)
-        {
+        if overrides_trusted(out, &name, state) {
             refuse_untrusted(
                 warnings,
                 source,
-                &format!("package `{name}` override of a trusted app"),
+                &format!("package `{name}` override of a trusted package"),
                 state,
             );
             continue;
@@ -118,7 +121,6 @@ pub(super) fn packages_dropped(packages: &BTreeMap<String, String>) -> Vec<Strin
         &load::FoldOrigin::NONE,
         judged,
         TrustState::Trusted,
-        false,
         true,
     );
     dropped
@@ -176,7 +178,7 @@ pub(super) fn apply_fresh_releases(
 /// halves of that rule: it is read for the collision before the sentinels are taken out, and a
 /// colliding name is then skipped by the resolver pass, which runs after the flakes.
 ///
-/// `state`/`protect_trusted` gate both exactly like [`apply_packages`], so an
+/// `state` gates both exactly like [`apply_packages`], so an
 /// untrusted project's inline flake is stamped untrusted (withheld at launch) and cannot override
 /// a trusted app's tool. The collision check is per-layer, so a *legitimate* cross-layer override
 /// (a project flake replacing a global package of the same name) does not trip it — the two sit in
@@ -194,7 +196,6 @@ pub(super) fn apply_tools(
     appimage: BTreeMap<String, RawResolve>,
     binary: BTreeMap<String, RawResolve>,
     state: TrustState,
-    protect_trusted: bool,
     allow_insecure_http: bool,
 ) {
     // A `<name> = "tarball:resolve"` / `"deb:resolve"` / `"appimage:resolve"` entry is a sentinel, not
@@ -301,18 +302,9 @@ pub(super) fn apply_tools(
         folded,
         packages,
         state,
-        protect_trusted,
         allow_insecure_http,
     );
-    apply_flakes(
-        out,
-        warnings,
-        source,
-        folded,
-        flakes,
-        state,
-        protect_trusted,
-    );
+    apply_flakes(out, warnings, source, folded, flakes, state);
     // Each table is cloned rather than moved: `apply_resolvers` consumes it, and the `libs` pass
     // below reads the same table after every package is in `out`.
     for (((tables, sentinel, label, make_backend, field), names), colliding) in
@@ -328,7 +320,6 @@ pub(super) fn apply_tools(
             tables,
             names,
             state,
-            protect_trusted,
             sentinel,
             label,
             *field,
@@ -348,16 +339,7 @@ pub(super) fn apply_tools(
     // reads alike for both declaration forms, where withholding covered the sentinel alone.
     for (tables, _, label, _, field) in &backends {
         apply_prebuilt_decor(
-            out,
-            warnings,
-            source,
-            folded,
-            tables,
-            &declared,
-            label,
-            *field,
-            protect_trusted,
-            state,
+            out, warnings, source, folded, tables, &declared, label, *field, state,
         );
     }
 }
@@ -387,7 +369,6 @@ fn apply_prebuilt_decor(
     declared: &BTreeSet<String>,
     label: &str,
     field: load::ResolverTable,
-    protect_trusted: bool,
     state: TrustState,
 ) {
     for (name, raw) in tables {
@@ -425,26 +406,13 @@ fn apply_prebuilt_decor(
             ));
             continue;
         }
-        // An untrusted layer may not re-patch a trusted app's tool against a library set of its
-        // choosing, exactly as it may not replace the tool itself.
-        if protect_trusted && slot.state == TrustState::Trusted {
-            warnings.push(format!(
-                "{source}: ignoring {what} in {table} — it would override a trusted app's \
-                 package"
-            ));
-            continue;
-        }
-        // The same rule for the **baseline** layers, which pass `protect_trusted = false` because
-        // they may legitimately decorate a package a lower layer declared. What they may not do is
-        // decorate one from *below their own trust*: every other contribution an untrusted layer
-        // makes is neutralised by being stamped — `apply_packages`/`apply_resolvers` hand
-        // `upsert_package` the layer's `state`, and `Kind::packages`/`Kind::resolve_packages`
-        // withhold anything not `Trusted`. `libs` declares nothing, so it is stamped nowhere: it
-        // mutates `slot.libs` in place and leaves `slot.state` alone, and the package stays trusted,
-        // is provisioned, and `prebuilt::libs_of` reads the attacker's list straight into the
-        // `buildInputs` its ELFs are autoPatchelf'd against. A cloned repo needed only
-        // `[deb.<name>] libs = [...]` — no `[packages]` entry at all, which `apply_resolvers` also
-        // declines to warn about for a libs-only table.
+        // An untrusted layer may not re-patch a trusted tool against a library set of its choosing,
+        // exactly as it may not replace the tool itself. It is refused here because it is stamped
+        // nowhere: every other contribution an untrusted layer makes carries its `state`, and
+        // `Kind::packages`/`Kind::resolve_packages` withhold what is not `Trusted`. `libs` declares
+        // nothing, so it would mutate `slot.libs` in place and leave `slot.state` alone, and the
+        // package would be provisioned with the layer's list as the `buildInputs` its ELFs are
+        // autoPatchelf'd against.
         if state != TrustState::Trusted && slot.state == TrustState::Trusted {
             refuse_untrusted(
                 warnings,
@@ -531,8 +499,8 @@ fn is_safe_archive_path(path: &str) -> bool {
 /// Bind each `<name> = "<label>:resolve"` sentinel to its `[<label>.<name>]` table, folding it into
 /// `out` as the backend `make_backend` builds from the command. Shared by the `tarball:resolve` and
 /// `deb:resolve` forms (the two differ only in the sentinel, the table label, and the backend built).
-/// Modelled on [`apply_flakes`]: a malformed name, an empty `resolve` command, or the `protect_trusted`
-/// override of a trusted app's tool is dropped with a warning (fail-closed). Both mismatch directions
+/// Modelled on [`apply_flakes`]: a malformed name, an empty `resolve` command, or an untrusted
+/// override of a trusted tool is dropped with a warning (fail-closed). Both mismatch directions
 /// are warned loudly so a half-declared package never silently vanishes: a `[<label>.<name>]` table
 /// with no matching sentinel is ignored (the sentinel is the opt-in that keeps `[packages]` the
 /// canonical tool list), and a sentinel with no table cannot resolve. Trust is *recorded*, not enforced
@@ -546,7 +514,6 @@ pub(super) fn apply_resolvers(
     tables: BTreeMap<String, RawResolve>,
     resolve_names: &BTreeSet<String>,
     state: TrustState,
-    protect_trusted: bool,
     sentinel: &str,
     label: &str,
     field: load::ResolverTable,
@@ -592,15 +559,11 @@ pub(super) fn apply_resolvers(
             ));
             continue;
         }
-        if protect_trusted
-            && out
-                .iter()
-                .any(|p| p.name == name && p.state == TrustState::Trusted)
-        {
+        if overrides_trusted(out, &name, state) {
             refuse_untrusted(
                 warnings,
                 source,
-                &format!("{label} resolver `{name}` override of a trusted app"),
+                &format!("{label} resolver `{name}` override of a trusted package"),
                 state,
             );
             continue;
@@ -638,7 +601,7 @@ pub(super) fn apply_resolvers(
 /// stamping each with whether its source layer is trusted. Modelled on [`apply_packages`]: a
 /// malformed name, an empty `flake` body, or an invalid output attribute is dropped with a warning
 /// (fail-closed — a name keys an on-disk path and an empty flake could never build), and the
-/// `protect_trusted` guard refuses an untrusted override of a trusted app's tool. The default
+/// [`overrides_trusted`] guard refuses an untrusted override of a trusted tool. The default
 /// output attribute is `default`. Trust is *recorded*, not enforced here — the launcher withholds
 /// an untrusted inline flake, exactly as for `flake:`.
 pub(super) fn apply_flakes(
@@ -648,7 +611,6 @@ pub(super) fn apply_flakes(
     folded: &load::FoldOrigin,
     flakes: BTreeMap<String, RawInlineFlake>,
     state: TrustState,
-    protect_trusted: bool,
 ) {
     for (name, raw) in flakes {
         let origin = folded.label(source, load::Folded::Flake, &name);
@@ -657,15 +619,11 @@ pub(super) fn apply_flakes(
             warnings.push(format!("{source}: ignoring malformed flake name `{name}`"));
             continue;
         }
-        if protect_trusted
-            && out
-                .iter()
-                .any(|p| p.name == name && p.state == TrustState::Trusted)
-        {
+        if overrides_trusted(out, &name, state) {
             refuse_untrusted(
                 warnings,
                 source,
-                &format!("inline flake `{name}` override of a trusted app"),
+                &format!("inline flake `{name}` override of a trusted package"),
                 state,
             );
             continue;
@@ -1303,7 +1261,6 @@ mod tests {
             BTreeMap::new(),
             BTreeMap::new(),
             TrustState::Trusted,
-            false,
             false,
         );
         assert!(

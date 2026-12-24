@@ -40,6 +40,10 @@ pub(super) const NIXPKGS_LOCK: &str = "nixpkgs.lock";
 /// engine, and rolling the engine never bumps the base.
 const MISE_ENGINE_LOCK: &str = "mise-engine.lock";
 
+/// The file name of the lock recording what a project's one-shot override resolved, beside the
+/// project's own pin and never in its place.
+const NIXPKGS_OVERRIDE_LOCK: &str = "nixpkgs-override.lock";
+
 /// Where a `nixpkgs` source was chosen — carried so the same wording reaches the
 /// user from `sbx config`, `sbx upgrade`, and `sbx doctor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +54,8 @@ pub(crate) enum Origin {
     Global,
     /// A trusted project's `nixpkgs` pin.
     ProjectPin,
+    /// A one-shot override, for this launch alone.
+    Override,
 }
 
 impl Origin {
@@ -59,6 +65,7 @@ impl Origin {
             Origin::Default => "default",
             Origin::Global => "global",
             Origin::ProjectPin => "project pin",
+            Origin::Override => "override",
         }
     }
 }
@@ -80,6 +87,8 @@ pub(crate) enum Scope {
     App,
     /// The mise engine's dedicated lock, so rolling the engine never bumps the base.
     Engine,
+    /// A project's one-shot override, in a lock no roll reaches: a roll follows the configuration.
+    Override,
 }
 
 /// The single channel a launch resolves against: a concrete `source` and the lock
@@ -106,7 +115,7 @@ pub(crate) struct LockTarget {
     /// need a network the base does not.
     ///
     /// So the seed is not a cache: it is what makes the carve-out invisible until something is
-    /// rolled on purpose. `None` for the two targets that were always their own source of truth,
+    /// rolled on purpose. `None` for the targets that were always their own source of truth,
     /// unless [`LockTarget::seeded_from_global`] points one at a data directory it must follow.
     seed_from: Option<PathBuf>,
     /// Which lock `lock_path` is, named rather than inferred from the path, so a caller asking
@@ -164,6 +173,30 @@ impl LockTarget {
             seed_from: None,
             scope: Scope::Project,
         })
+    }
+
+    /// A one-shot override of the channel, for a source nothing in the configuration names. It has a
+    /// lock of its own in the project's tree: written to the project's, it would replace the
+    /// revision the pin records, and the next launch without the override would resolve that pin
+    /// again. It is recorded at all because [`live_base_revisions`] keeps what a lock names, and a
+    /// cage runs on this one.
+    ///
+    /// A source the configuration does name is resolved in the lock that already follows it, which
+    /// [`crate::sandbox::effective_lock_target`] decides.
+    pub(crate) fn one_shot(layout: &Layout, project_id: &str, source: &str) -> io::Result<Self> {
+        Ok(Self {
+            source: source.to_string(),
+            lock_path: project_lock_path(layout, project_id)?.with_file_name(NIXPKGS_OVERRIDE_LOCK),
+            origin: Origin::Override,
+            seed_from: None,
+            scope: Scope::Override,
+        })
+    }
+
+    /// This target, chosen by a one-shot override that names the source it already follows.
+    pub(crate) fn chosen_by_override(mut self) -> Self {
+        self.origin = Origin::Override;
+        self
     }
 
     /// One app's own target: the **global** channel source, pinned in a lock beside that app's
@@ -344,7 +377,8 @@ pub(crate) fn read_global_lock(layout: &Layout) -> Option<(String, String)> {
 }
 
 /// The base-channel revisions a shared-store gc must keep: the global channel's, the pin of
-/// every project whose lock is still on disk, and the pin of every app that has one. The GUI font
+/// every project whose lock is still on disk, what a one-shot override last resolved in each, and
+/// the pin of every app that has one. The GUI font
 /// set is keyed by the same channel revision as the base userland, so this set covers both
 /// `gcroots/base/<rev>/` and `gcroots/gui/<rev>/` — any revision outside it is stale. Reads the
 /// locks straight from disk, so a dead project reaped before the gc no longer contributes its pin
@@ -371,7 +405,9 @@ pub(crate) fn live_base_revisions(layout: &Layout) -> io::Result<BTreeSet<String
         };
         for entry in entries {
             let entry = entry.map_err(|e| lock_error(&dir, e))?;
-            revs.extend(kept_revision(&entry.path().join(NIXPKGS_LOCK))?);
+            for lock in [NIXPKGS_LOCK, NIXPKGS_OVERRIDE_LOCK] {
+                revs.extend(kept_revision(&entry.path().join(lock))?);
+            }
         }
     }
     Ok(revs)
@@ -2094,6 +2130,11 @@ mod tests {
                 "an app's own pin",
                 LockTarget::app(&layout, "demo-app", None).expect("a valid app name"),
                 "3333333333333333333333333333333333333333",
+            ),
+            (
+                "a one-shot override",
+                LockTarget::one_shot(&layout, "abcdef0123456789", "nixos-23.11").unwrap(),
+                "5555555555555555555555555555555555555555",
             ),
         ];
         for (_, target, rev) in &cases {

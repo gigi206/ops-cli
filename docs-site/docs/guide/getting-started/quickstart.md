@@ -51,7 +51,7 @@ Create an `.sbx.toml` in your project root:
 ```toml
 [packages]
 jq   = "nix:jq"
-node = "nix:nodejs_20"
+node = "nix:nodejs"
 ```
 
 `packages` is a **security field**, so you must trust the file before it takes
@@ -59,7 +59,7 @@ effect:
 
 ```sh
 sbx trust
-sbx run -- jq --version
+sbx run -- node --version
 ```
 
 Use [`sbx search <query>`](../cli/search) to discover the attribute names, and

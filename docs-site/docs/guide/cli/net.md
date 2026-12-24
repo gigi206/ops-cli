@@ -55,7 +55,7 @@ catch-all spellings](../networking/rules#the-catch-all-spellings).
 ```
 sbx net groups [<name>…] [--json]
 sbx net groups export [<name>…] [-o|--out <file>] [--out-dir <dir>]
-sbx net groups import <file> [--as <name>] [-f|--force]
+sbx net groups import <file> [--as <new-name>] [-f|--force]
 ```
 
 An egress group is a named set of egress entries declared once beside the global config and
@@ -77,8 +77,9 @@ Validates the rule, then persists it to a config file. `allow` on a fresh config
 **bootstraps a deny-by-default allowlist**; `deny` needs an existing filtering posture (it
 will not open one). With `-a <name>`, the posture the app inherits from the layers below the
 file counts, and the rule joins it: for a profile (`-g`) that is the global config alone,
-whatever the project of the current directory gives the app. Writing the project config
-re-trusts it; the global config and `-a <name>` app profile are trusted by location. A
+whatever the project of the current directory gives the app. The exception is a profile with no
+`network` of its own under a global `network = "allow"`: an `allow` rule gives it a table that runs
+under `deny`, and the command says so in a note. Writing the project config re-trusts it; the global config and `-a <name>` app profile are trusted by location. A
 project whose path is not UTF-8 text can record no trust, so a write to its config is
 refused before anything is written, with exit code 1 and `--global` named instead. A config
 that is a link is refused too, with exit code 2, since a file of sbx's own in its place
@@ -260,7 +261,9 @@ Per destination host, how many requests this project's launches **allowed**, **d
 outbound-secret tripwire, a host mismatch). Persist after the session (owner-only);
 recording is on by default (a trusted `[network] stats = false` disables it). A project
 whose path is not UTF-8 text records none, and the command run there says so and exits 1.
-See [Egress observability](../networking/observability).
+A stat file that cannot be read, or that `--reset` cannot remove, is named on standard error beside
+the answer the others give, and the command exits 1. `--reset` does not combine with `--json`
+(exit 2). See [Egress observability](../networking/observability).
 
 ## `sbx net logs`
 
@@ -280,24 +283,24 @@ listing exits 1 ([exit codes](../reference/exit-codes#a-listing-that-could-not-r
 
 | Flag | What it does |
 |---|---|
-| `-a`, `--app <name>` | the sessions of one app profile, rather than every session of this project |
+| `-a`, `--app <name>` | the sessions of one app profile; without it, every running session, whatever its project |
 | `--host <h>` | only the events whose destination host is `<h>`, in any case |
 | `--verdict <v>` | only `allow`, `deny`, `blocked`, `error` or `resolved` events. The last is a name the cage asked for rather than a decision, so it is the one value that selects questions instead of answers |
-| `-n <N>` | the last `N` events (the listing is chronological, so this is a tail) |
+| `-n <N>` | the last `N` events of each session (the listing is chronological, so this is a tail) |
 | `--all` | also show refusals a [`[network] mute`](../configuration/network) rule suppressed, tagged `muted`; they are counted in `stats` either way |
 | `--with-query` | keep the URL query in the shown path. Dropped by default because a token can ride in one; what is shown is already redacted, the proxy masking configured secret values before an event enters the log, and a token the cage signed in with on the service it sent it to, even once newer tokens have replaced it |
-| `--with-status` | add the upstream HTTP status the server answered, for a completed inspected-`https` request only: an L4 (`tcp://`) splice, a refusal or an `error` shows `-`, having no HTTP response to read. Distinct from the verdict: an allowed request can still get a 404. Under `--follow`, an event whose response has not returned yet prints once without a status and again carrying it, tagged `update`, since a live tail cannot un-print a line |
+| `--with-status` | add the upstream HTTP status the server answered, for a completed inspected request (`https` or `http`) only: an L4 (`tcp://`) splice, a refusal or an `error` shows `-`, having no HTTP response to read. Distinct from the verdict: an allowed request can still get a 404. Under `--follow`, an event whose response has not returned yet prints once without a status and again carrying it, tagged `update`, since a live tail cannot un-print a line |
 | `--with-headers` | the request and response heads that actually crossed (needs `capture`) |
 | `--with-body` | the leading bytes of each body as well (needs `capture = "bodies"`) |
 | `-f`, `--follow` | tail the log instead of printing a snapshot. A session that ends waits for the follow's next read, at most two seconds, so what arrived since the last read still reaches it. A session that stops answering in full is named on standard error, once each time it stops, and asked again from where it was. A session that takes the PID of one that ended between two polls shows as that one ending, then is read from the start of its log. A session the opening listing could not read is held to `-n` when a poll first reads it |
 | `-i <secs>` | the poll interval under `--follow` |
-| `--json` | one JSON object per event (NDJSON), for a pipe. Each carries `seq`, the event's number in its session; under `--follow`, each also carries `update`, `true` when it shows an event again |
+| `--json` | one JSON document, `{"logs": […], "evicted": […]}`, whose `evicted` counts, per session, the older events its log no longer holds; under `--follow`, one object per event (NDJSON). Each event carries `seq`, its number in its session; under `--follow`, each also carries `update`, `true` when it shows an event again, and one object `{"pid": …, "dropped": N}`, with neither key, says that the log overflowed between two polls |
 
-The four verdicts are a **superset** of the `stats` counters: `allow`, `deny` and
-`blocked` are the three `stats` records, and `error` is the extra one, a request
-allowed but which did not complete (a DNS failure, an unreachable upstream, a rejected
-certificate). Transport failures are not policy verdicts, so a log's lines do not
-reconcile with `sbx net stats` totals, deliberately.
+The verdicts are a **superset** of the `stats` counters: `allow`, `deny` and `blocked` are the
+three `stats` records, and two more are the log's alone. `error` is a request allowed but which did
+not complete (a DNS failure, an unreachable upstream, a rejected certificate), and `resolved` is a
+name the cage asked for. Neither is a policy verdict, so a log's lines do not reconcile with
+`sbx net stats` totals, deliberately.
 
 `--with-headers` / `--with-body` show what actually crossed (request and response
 heads, then the leading bytes of each body), for a session launched with
@@ -307,7 +310,9 @@ on. Secrets are masked and an sbx-injected credential is named, never valued. Se
 
 A `!` line under an event reports a configured secret **seen crossing that exchange's
 WebSocket**, by name and direction. It needs no flag, and it is a report rather than a
-verdict: an open tunnel is relayed byte-exact, so nothing was blocked or masked. See
+verdict: an open tunnel is relayed byte-exact, so nothing was blocked or masked. Under
+`--follow`, a secret that crosses after the tunnel's line was printed shows that line again,
+tagged `update`, with the report under it. See
 [Redaction](../secrets/redaction#the-third-tripwire-a-websocket-is-watched-not-filtered).
 
 ## `sbx net live`
@@ -396,17 +401,19 @@ sbx net stats --json | jq -r '.stats[] | select(.blocked>0) | .host'   # what a 
 sbx net stats --reset                  # clear the recorded counters
 ```
 
-A `blocked` count is not a policy refusal but a security guard firing (SSRF, an
-outbound-secret tripwire, a domain-fronting host mismatch), so it is the column worth
-looking at first.
+A `blocked` count is not a policy refusal but a guard or a ceiling of the proxy's: SSRF, the
+outbound-secret tripwire, a domain-fronting host mismatch, a destination or a credential held for
+other programs, a signer that refused, or a limit reached (connections, raw tunnels, request bodies).
+It is the column worth looking at first, and `sbx net logs` names which one it was.
 
 ### Answer an `ask` session
 
 ```sh
 sbx net pending                        # what is parked, by id <pid>.<seq>@<ticks>
 sbx net pending watch                  # …redrawn live, in a second terminal
-sbx net pending allow 1234.1           # let this destination through, this session
-sbx net pending allow 1234.1 --save    # …and persist the rule to the project config
+sbx net pending allow 1234.1           # let this one request through
+sbx net pending allow 1234.1 --session # …and its host and port, for this session
+sbx net pending allow 1234.1 --save    # …or for later launches, as a rule in the project config
 sbx net pending deny --all             # drain everything with a refusal
 ```
 

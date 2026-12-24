@@ -38,7 +38,11 @@ are:
 
 [Bundles](../configuration/bundles) and [network groups](../networking/groups) have their own lists,
 where apps are also created and deleted. An app that this project alone declares is listed with the
-others, with a note that says so. What still uses a bundle or a group is named before you delete it.
+others, with a note that says so.
+
+What still uses a bundle or a group is named before you delete it: for a bundle the app profiles,
+and for a group the global settings, the profiles, the bundles and this project. A bundle used by a
+project's own `[app.<name>]` is not looked for, and neither is a group that another project names.
 
 The overview and the list of apps tell what each app starts and how many sessions of it run now. Each
 has a button to start it and one to upgrade it.
@@ -161,13 +165,14 @@ shown.
 
 What a project's config grants is listed before it is saved, and **Save and trust** approves the
 contents shown as it writes them. It is offered where the contents the change was made from were
-approved already, or where there was no file, where the change takes in no mise or sops file that was
-not, and where what it grants can be told. When your last change was not in what the page showed as
+approved already, or where there was no file, where the approval goes on covering the same mise and
+sops files, and where what it grants can be told. When your last change was not in what the page showed as
 you pressed it, nothing is written: the page shows it, and you press again.
 
 Contents that came from elsewhere are approved on the **Trust** page, which shows the review
 [`sbx trust`](trust) prints: what they grant, and the lines that changed since the last approval. If a
-file changes between the review and the approval, nothing is approved.
+file changes between the review and the approval, nothing is approved. Once the project is approved,
+**Take back your approval** on the same page does what [`sbx untrust`](untrust) does.
 
 **Save only** writes without approving. If the project was trusted before, a launch then stops until
 its contents are approved again.
@@ -190,7 +195,9 @@ Each one says which session asks and what for, and is allowed or denied for as l
 The last two decide a request by its host and port, whatever its method and path. A
 [WebSocket](../networking/ask#remembering-vs-persisting-an-answer) still needs a rule of its own.
 They decide a program by **This file**, the one at that path, or by **Any *name***, every program
-of that name wherever it is.
+of that name wherever it is. A program that no rule names alone can only be answered this once. A
+script whose interpreter is what waits is one: add a rule for the interpreter on the **Programs**
+page.
 
 A request that a tool retried is one line, answered at once with its retries. **Deny all** and
 **Allow all** answer what the page shows, one by one and this once: what arrives after the page was
@@ -208,7 +215,9 @@ refused if the file changed in between. **Not now** writes nothing, and the answ
 session.
 
 The rule of an [app](../apps/) goes in the project's `[app.<name>]` table, where it adds to the app's
-profile in this project alone. An app reads a rule with no method as its
+profile in this project alone. A program rule for an app that runs under the project's `[proc]` goes
+in that table instead: the page says so, and every launch of the project that has no `[proc]` of its
+own reads it. An app reads a rule with no method as its
 [`default_methods`](../configuration/network#default_methods-apps), so a rule for another method is
 written `{*} <host>`, which covers them all.
 
@@ -346,8 +355,8 @@ are the ones [`sbx logs`](logs#what-it-shows) uses.
 
 New lines arrive every second and the last one stays in view. Scroll up and the page stays where
 you are, with a button that counts what came since and goes back to the end. The buttons above the
-lines keep one feed, **Refused or asked only** keeps what was refused or waited for an answer, and
-the search keeps the lines that hold a text.
+lines keep one feed, **Refused or asked only** keeps what was refused or waited for an answer, and a
+secret seen crossing a WebSocket, and the search keeps the lines that hold a text.
 
 - A session records only what its launch set up. What it does not record is listed under the lines,
   each with [what it needs](logs#a-feed-that-is-not-recording-says-so).
@@ -419,6 +428,8 @@ stopped, or to the addresses that hold a text.
   with none, has nothing to count.
 - Past a [number of addresses](../networking/observability#sbx-net-stats), the others are counted
   together in one line, so the total is still every request.
+- A file of counters that cannot be read, or cleared, is named: which project it counts for is in the
+  file.
 
 ## Checks
 
@@ -497,6 +508,7 @@ sizes add up to more than the disk gives, and removing something can give back
 | **Check what can go** | [`sbx gc`](gc), for this project or, under **Everywhere**, with `--all` |
 | **Merge identical files** | [`sbx gc --optimise`](gc#deduplication), in the same places |
 | **Remove what is kept for it**, on a project | [`sbx projects rm`](projects#rm) |
+| **Remove the *N* whose project is gone**, under the projects | [`sbx projects rm`](projects#rm), for all of them |
 | **Check for unused tools**, on an app or on all of them | [`sbx app prune --stale`](app#dropping-stale-versions) |
 | **See what it holds**, on an app, then **Remove** on one part of its home | [`sbx app show`](app#inspecting-an-app), then [`sbx app prune --drop`](app#taking-a-named-entry) |
 | **Empty its home**, on an app | [`sbx app prune --reset`](app#resetting-an-app) |
@@ -576,7 +588,8 @@ asks for.
 |---|---|
 | **Install**, on an entry of a store | [`sbx plugins store install`](plugins#stores) |
 | **Install it**, under **A plugin in a folder** | [`sbx plugins install`](plugins#plugins) |
-| **Take v…** | [`sbx plugins upgrade`](plugins#keep-them-current), for that plugin or for all that differ |
+| **Take v…**, on a plugin | [`sbx plugins upgrade`](plugins#keep-them-current), for that plugin |
+| **Take the version the store lists for all *N***, under the plugins | [`sbx plugins upgrade`](plugins#keep-them-current), for all that differ |
 | **Remove** | [`sbx plugins rm`](plugins#plugins) |
 | **Look for new versions**, on a store | [`sbx plugins store update`](plugins#stores) |
 | **Change the key**, on a store | [`sbx plugins store rekey`](plugins#stores) |

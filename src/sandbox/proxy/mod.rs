@@ -790,7 +790,7 @@ impl PolicyRefusal {
             // bit. Scoped to the app when this is an `sbx app` launch.
             Self::DeniedDefault => format!(
                 "`{host}:{port}` is not allowed by the network policy. Allow it: {}",
-                ctx.allow_suggestion(&rule_destination(super::control::Proto::Https, host, port))
+                ctx.allow_suggestion(super::control::Proto::Https, host, port, method)
             ),
             Self::AskedDenied => {
                 "this request was denied by a live decision or the ask timeout elapsed".to_string()
@@ -846,20 +846,52 @@ pub(crate) fn rule_destination(proto: super::control::Proto, host: &str, port: u
     }
 }
 
-/// The copy-paste `sbx net allow` command that admits `destination`, a rule spelled by
-/// [`rule_destination`], for a launch that runs `app`. This decides the *scoping*, never what is
-/// being allowed: when the launch is an `sbx app <name>`, it names the app, and `sbx net allow
-/// <destination> --app <name>` writes the allow into that app's config rather than the project
-/// baseline, which is what the user almost always means when an *app's* egress was blocked. The
-/// `--app` write defaults to the project scope (least privilege); the user adds `-g` to reach a
-/// global profile.
+/// The allow rule that admits a `method` request to `destination`, a destination spelled by
+/// [`rule_destination`], where a rule that names no method stands for `unscoped`
+/// ([`crate::allowlist::EgressPolicy::unscoped_methods`]).
+///
+/// The destination alone, unless the request's method is one such a rule leaves out: an app reads
+/// it as its `default_methods`, so a `POST` takes a rule that names every method, and a WebSocket
+/// opens only on a rule that names `WS`. `method` picks one of these spellings and is never part of
+/// the rule, so a method the cage made up reaches no command. `None`, a request whose method is not
+/// known, takes the destination alone.
+fn admitting_rule(
+    destination: String,
+    method: Option<&str>,
+    unscoped: &allowlist::Methods,
+) -> String {
+    match method.map(str::to_ascii_uppercase).as_deref() {
+        Some(method) if unscoped.admits(method) => destination,
+        Some("WS") => format!("{{WS}} {destination}"),
+        Some(_) => format!("{{*}} {destination}"),
+        None => destination,
+    }
+}
+
+/// The copy-paste `sbx net allow` command that admits a `method` request to `host` and `port`,
+/// refused on the plane `proto` in a launch that runs `app` and reads a rule with no method as
+/// `unscoped`: the rule [`admitting_rule`] spells, quoted for the shell it is pasted into.
+///
+/// When the launch is an `sbx app <name>`, the command names the app, so the rule goes to that
+/// app's config rather than the project baseline, which is what the user almost always means when
+/// an *app's* egress was blocked. The `--app` write defaults to the project scope (least
+/// privilege); the user adds `-g` to reach a global profile.
 ///
 /// One wording for the refusal bodies the proxy writes ([`ProxyCtx::allow_suggestion`]) and the
 /// announcement the supervisor raises for an [`events::ProxyEvent::Refusal`].
-pub(super) fn allow_command(app: Option<&str>, destination: &str) -> String {
+pub(super) fn allow_command(
+    app: Option<&str>,
+    unscoped: &allowlist::Methods,
+    proto: super::control::Proto,
+    host: &str,
+    port: u16,
+    method: Option<&str>,
+) -> String {
+    let rule = admitting_rule(rule_destination(proto, host, port), method, unscoped);
+    let rule = crate::config::view::shell_word(&rule);
     match app {
-        Some(name) => format!("sbx net allow {destination} --app {name}"),
-        None => format!("sbx net allow {destination}"),
+        Some(name) => format!("sbx net allow {rule} --app {name}"),
+        None => format!("sbx net allow {rule}"),
     }
 }
 
@@ -3085,6 +3117,62 @@ mod suggestion_tests {
         let tls = |port| rule_destination(super::super::control::Proto::Https, "api.test", port);
         assert_eq!(tls(443), "api.test");
         assert_eq!(tls(8443), "api.test:8443");
+    }
+
+    /// The command admits the *method* it was refused on too, under the reading the launch gives a
+    /// rule that names none: an app takes it as its `default_methods`, where a `POST` stays refused,
+    /// and a WebSocket opens on no rule but one that names `WS`. Read as a shell reads it, since a
+    /// rule that names methods holds a blank and braces, and no wider than the request needs: the
+    /// destination alone wherever that is enough.
+    #[test]
+    fn a_suggested_command_admits_the_method_it_was_refused_on() {
+        use super::super::control::Proto;
+        use allowlist::Methods;
+        let reads = Methods::Only(vec!["GET".into(), "HEAD".into()]);
+        for (unscoped, method, expected) in [
+            (Methods::Unspecified, "POST", "api.test:8443"),
+            (Methods::Any, "POST", "api.test:8443"),
+            (reads.clone(), "GET", "api.test:8443"),
+            (reads.clone(), "POST", "{*} api.test:8443"),
+            (reads.clone(), "$(id)", "{*} api.test:8443"),
+            (Methods::Unspecified, "WS", "{WS} api.test:8443"),
+            (reads, "WS", "{WS} api.test:8443"),
+        ] {
+            let empty = || {
+                let mut policy = allowlist::EgressPolicy::new(Vec::new(), Vec::new());
+                policy.apply_default_methods(&unscoped);
+                policy
+            };
+            let ctx = ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), empty())
+                .unwrap()
+                .with_app(Some("demo".into()));
+            let told = |proto| ctx.allow_suggestion(proto, "api.test", 8443, method);
+            for (command, scheme) in [(told(Proto::Https), ""), (told(Proto::Http), "http://")] {
+                let body = PolicyRefusal::DeniedDefault.message(&ctx, "api.test", 8443, method);
+                assert!(!scheme.is_empty() || body.ends_with(&command), "{body}");
+                let read = std::process::Command::new("/bin/sh")
+                    .args(["-c", &command.replacen("sbx", "printf '%s\\n'", 1)])
+                    .output()
+                    .unwrap();
+                let read = String::from_utf8(read.stdout).unwrap();
+                let rule = expected.replace("api.test", &format!("{scheme}api.test"));
+                let words: Vec<&str> = read.lines().collect();
+                assert_eq!(words, ["net", "allow", &rule, "--app", "demo"], "{command}");
+
+                let mut written = empty().with_rules(
+                    vec![allowlist::classify(&rule).expect("a rule a config takes")],
+                    Vec::new(),
+                );
+                written.apply_default_methods(&unscoped);
+                let decided = match scheme {
+                    "" => written.explain("api.test", 8443, "/", method),
+                    // A cleartext request is never a WebSocket: its method is the one it is sent with.
+                    _ if method == "WS" => continue,
+                    _ => written.explain_clear("api.test", 8443, "/", method),
+                };
+                assert!(matches!(decided, Decision::AllowedBy(_)), "{command}");
+            }
+        }
     }
 
     /// The rule token a `denied-default` body offers: everything the printed `sbx net allow`

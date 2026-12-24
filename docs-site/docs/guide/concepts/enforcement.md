@@ -22,8 +22,7 @@ Every launch, `sbx run` and `sbx app` alike, goes through the same three always-
 
 The first two hold for every cage `sbx` builds without exception, the `sbx doctor` smoke included.
 The third is the one a cage can sit outside of, and
-[which cages run inside a scope](#which-cages-run-inside-a-scope) names the two that do not, with
-the reason.
+[which cages run inside a scope](#which-cages-run-inside-a-scope) names the ones that do not.
 
 ```mermaid
 flowchart TB
@@ -113,8 +112,9 @@ trusted-only surface reduction undone, not a change to the namespace/capability 
 Mounts are also what closes a path *inside* the project tree. An [`[fs]`](../configuration/fs)
 entry mounts a decoy over a project path (an empty mode-000 file, or an empty directory), or
 re-binds it read-only over itself. The cage cannot take one apart: removing it is `EBUSY`, and
-`umount2`/`mount`/`unshare` are refused by the filter below. It is the one table that is **not**
-trust-gated, because it can only close a path of the project it is declared in.
+`umount2`/`mount`/`unshare` are refused by the filter below. Its masks are **not** trust-gated,
+because they can only close a path of the project they are declared in. The two keys that widen,
+`git_writable` and `scan_max_kb`, are.
 
 The absence of a capability-bearing user namespace is a **hard failure**, never a
 silent fallback to a weaker engine. See [`sbx doctor`](../getting-started/doctor).
@@ -247,8 +247,9 @@ So `sbx` does **not** pass the cage's environment as bwrap arguments. The flow i
    created close-on-exec, and the flag is lifted only in the child process that becomes
    bwrap, so another cage starting at the same moment inherits nothing.
 
-The result: a credential in `[secret]`, in `[env]`, or resolved by a plugin is never
-visible to any other uid, while the cage still gets it on first exec. Failing closed:
+The result: a value in `[env]`, or a credential a [task](../tasks/) declares for its own command,
+is never visible to any other uid, while the cage it is meant for still gets it on first exec. A
+`[secret]` never enters the agent's cage: the proxy puts it on the wire. Failing closed:
 a name or a value containing a NUL byte is **refused** at the descriptor-write step
 (NUL is the separator on the wire, so a NUL-bearing value would break out of its own
 argument and turn what follows it into further bwrap arguments: `--bind /home /home`
@@ -325,12 +326,17 @@ the session would be:
 | the `mise` environment resolution | `mise`, over the files a project declared |
 | a [plugin](../plugins/) (resolver, broker or signer) | third-party code, which may be holding a plaintext credential |
 
-One cage stays outside, running one of `sbx`'s own fixed probes rather than anything a
-configuration chose: the [`sbx doctor`](../getting-started/doctor) smoke, which reports what the
-kernel granted a minimal cage. (Formatting `sbx`'s own [storage volume](../cli/storage)
-image runs `mkfs` on the host, outside any cage, so no scope applies to it either.)
-Neither takes an instruction from a project, so a limit would have nothing to bound, and
-putting a probe of the host behind a mechanism the host may not have is the wrong way round.
+The cages outside a scope all run `sbx`'s own fixed work rather than anything a configuration
+chose:
+
+- the [`sbx doctor`](../getting-started/doctor) smoke, which reports what the kernel granted a
+  minimal cage;
+- the egress proxy, which bounds [its own memory](../networking/architecture#refusal-reasons);
+- the unpack of a [`[distro]`](../configuration/distro) image's layers;
+- the formatting of a [storage volume](../cli/storage) on a host with no `mkfs.btrfs`. Where the
+  host has one, it runs there, outside any cage.
+
+No project's `[limits]` bounds them.
 
 Which ceilings a cage gets follows the same reading. A cage standing up a launch takes the
 configuration that launch resolved, per app and per one-shot override like the session itself. A

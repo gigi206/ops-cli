@@ -47,8 +47,8 @@ Each field is independent and falls back to its default when unset. The three fi
 
 Values are held to what `systemd` accepts, because a launch runs
 inside a `systemd-run` scope and a rejected value would fail the launch. A malformed
-value is **dropped with a warning** (falling back to the default) rather than reaching
-`systemd-run`:
+value is **dropped with a warning** (the value of the layer below stands, the default where
+no layer sets one) rather than reaching `systemd-run`:
 
 - **Memory**, `infinity`, a percentage `N%` in `(0, 100]`, or a byte size: a decimal
   number with an **uppercase** `K`/`M`/`G`/`T`/`P`/`E` suffix. No lowercase, no `B`
@@ -165,7 +165,12 @@ will never come. It carries no payload and can reach none, so the sweep counts i
 nothing running and stops that scope as well. Such a unit reports a single task rather than
 none.
 
-A cage that is genuinely running is left alone even when its launcher is gone, because it
+A third shape is stopped too: a cage whose bubblewrap supervisor died while the cage was
+starting. Its processes still run, but nothing controls them any more (see
+[Enforcement](../concepts/enforcement)). `sbx gc` performs the same sweep before it collects a
+project's store.
+
+Any other cage that is running is left alone even when its launcher is gone, because it
 may be a detached session still doing work. Reclaiming those is what
 [`sbx session stop`](../cli/session#stop) is for.
 
@@ -269,9 +274,9 @@ Values that are refused, and what they should have been:
 | `tasks_max = "100%"` | systemd rejects a percentage for tasks | `tasks_max = 16384` |
 | `tasks_max = 0` | a positive integer, or `infinity` | `tasks_max = 1` |
 
-Each is dropped with a warning and falls back to its default, which is why
-`sbx config show` is worth a look after editing: a `limits:` line appears only for a
-field that actually took effect.
+Each is dropped with a warning, and the value of the layer below stands, or the built-in
+default where no layer sets one. `sbx config show` is therefore worth a look after editing:
+its `limits:` line tags each figure with the layer it came from.
 
 ```sh
 sbx config show            # what survived, and from which layer

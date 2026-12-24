@@ -302,7 +302,7 @@ mod tests {
             assert_eq!(parsed, event);
         }
     }
-    /// The record is written through [`super::redact::redact_string`], so a credential that reached
+    /// The record is written through [`super::redact::redact_cut_string`], so a credential that reached
     /// a lens becomes `${NAME}` on the way to disk. That substitution happens on the **whole**
     /// formatted line, fixed fields included, so the round trip has to survive it: a reader that
     /// could not parse a redacted line would present a session with a secret in it as a session with
@@ -323,7 +323,7 @@ mod tests {
             "API_TOKEN",
             b"zzsecretvalue0123".to_vec(),
         )];
-        let (line, n) = crate::sandbox::redact::redact_string(
+        let (line, n) = crate::sandbox::redact::redact_cut_string(
             &ev.format_line(),
             &needles,
             &crate::sandbox::redact::Placeholder::Plain,

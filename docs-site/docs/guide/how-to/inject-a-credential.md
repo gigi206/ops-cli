@@ -64,7 +64,7 @@ with. See [Network modes](../networking/modes).
 
 ```sh
 sbx trust                 # both tables above are security fields
-sbx secret list           # the declarations, by host — names and sources, never values
+sbx secret list --sources # the declarations: names, destinations and sources, never values
 sbx secret check          # whether each one resolves, from this shell
 ```
 
@@ -86,11 +86,15 @@ header did not arrive. When it does not, the two usual causes are the posture fr
 on a base path needs a trailing `/*` to cover what lives below it.
 
 The other side of the check is the log, which names an injected credential without ever
-printing it:
+printing it. It reads a live session, and shows headers only where the launch captured them, so open
+a shell with the capture on and repeat the request there:
 
 ```sh
-sbx net logs --host api.github.com     # from another terminal, while the session runs
+sbx run --config 'network.capture = "headers"'          # then run the same curl in this shell
+sbx net logs --host api.github.com --with-headers       # from another terminal, meanwhile
 ```
+
+The injected header shows as `authorization: <injected by sbx>`.
 
 ## 6. What now watches that value
 

@@ -26,7 +26,7 @@ See also: [The app framework](../apps/) · [`[app.<name>]`](../configuration/app
 | Option | Meaning |
 |---|---|
 | `--detach` | launch in the background as a session [`sbx session`](session) can see |
-| `--observe` | record what the app does, its processes ([`sbx proc logs`](proc#logs), also streamed inline to stderr on a non-interactive foreground run under a non-enforcing `[proc]` mode) and its file writes ([`sbx fs logs`](fs#logs)); works for interactive and detached launches too, see [`sbx run`](run#observing-a-run---observe) |
+| `--observe` | record what the app does, its processes ([`sbx proc logs`](proc#logs), also streamed inline to stderr on a non-interactive foreground run under a non-enforcing `[proc]` mode and with no `[fs] scan`) and its file writes ([`sbx fs logs`](fs#logs)); works for interactive and detached launches too, see [`sbx run`](run#observing-a-run---observe) |
 | `--net-learn[=domain\|path\|exact]` | run under the app's real posture, then add the egress rules it was refused for lack of one to the app's profile (default level `domain`); see [Learning an app's egress](#learning-an-apps-egress---net-learn) |
 | `--proc-learn[=name\|path]` | run under the app's real posture, then add the programs it ran to the app's `[proc] allow` list and set `mode = "ask"` (default level `name`); see [Learning what an app runs](#learning-what-an-app-runs---proc-learn) |
 | `-g, --global` / `-l, --local` | with `--net-learn`/`--proc-learn`: write the learned rules to the global app profile / the project config (default local); refused without a learning flag |
@@ -86,9 +86,10 @@ own (an encoded `*`, or an encoded `%` that would read back as another escape) i
 at `path` and `exact`, with a note quoting it.
 
 The rules land in the project config by default (`--local`), or in the app's global
-profile with `-g`, which, for an app defined only inline in a project `sbx.toml`, writes
-a partial `apps/<name>.toml` the inline table then shadows on load; prefer `-g` for an
-app that is already an imported profile. It is foreground-only (not with `--detach`).
+profile with `-g`. Prefer `-g` for an app that is already an imported profile: for one defined only
+inline in a project `.sbx.toml`, it writes a partial `apps/<name>.toml`, which holds the rules and
+no `cmd`. The project's own `network` for that app then replaces those rules when it names a `mode`,
+and adds to them when it names none. Learning is foreground-only (not with `--detach`).
 
 A project config takes a rule only once you have [trusted it](../concepts/trust), so a learning
 run that would write to one you have not is refused before the app is launched, whichever flag
@@ -196,14 +197,19 @@ reads the pool `sbx run` fills: see [The project's own mise tools](../housekeepi
 What the roll does **not** touch is everything that belongs to the project rather than to
 this app: the mise engine, the project's `nix:` tools, the
 [task tool pool](../tasks/execution#the-task-tool-pool), the project baseline's packages,
-and the [`distro`](../configuration/distro) image, which no app can declare.
+and the [`distro`](../configuration/distro) image, which no app can declare. The base revision
+is among them in a project that [pins `nixpkgs`](upgrade#an-apps-base-channel): the app inherits
+the pin, so the roll says that it stays and moves the rest of the app. A `mise:` package of the
+baseline is the exception: this app's cage equips it too, so the roll moves the copy in this app's
+home, and leaves the one `sbx run` uses.
 
 It also **prunes nothing**. Dropping a lock entry that no layer declares any more is a
 statement about the project, and a roll narrowed to one app never makes one, so another
 app's pin is never touched.
 
 `-n, --dry-run` says what this roll would move and does none of it: no lock is written,
-nothing is downloaded, and the install step is named rather than run. It is
+nothing is installed, and the install step is named rather than run. Resolving a channel or a
+`flake:` still downloads that repository's source. It is
 `sbx upgrade --app <name> --dry-run` under this name; [Checking before
 rolling](upgrade#checking-before-rolling) lists what each channel can and cannot report
 without applying.
@@ -266,7 +272,7 @@ cage cannot run it, and the profile stays inert until `sbx app run <name>`. See
 [Portable profiles](../apps/profiles).
 
 `import` reads the same flags as [`sbx bundle import`](bundle#sbx-bundle-import) and
-`sbx net groups import`: `--as <name>` may be written `--as=<name>`, and a `--` ends the flags,
+`sbx net groups import`: `--as <new-name>` may be written `--as=<new-name>`, and a `--` ends the flags,
 so a file whose name begins with `-` can still be read. Its app is named with `--as`, since an
 app name may not begin with `-` ([name validation](../configuration/apps#name-validation)). Nor can
 a profile be named `.sbx`: a `.sbx.toml` is a project's config wherever it sits, `apps/` included,
@@ -363,7 +369,8 @@ Importing over a profile that already exists needs `--force`; without it the exi
 is refused, not replaced. A forced import is the one import that can lose work, since the
 profile on disk may carry a rule, a credential or a package added by hand on this machine.
 So it names the settings the incoming file no longer sets, and keeps the bytes it replaced
-beside the profile as `<name>.toml.replaced`, to read a per-machine setting back from. That
+beside the profile as `<name>.toml.replaced`, to read a per-machine setting back from, or to
+put the previous profile back by importing that file with `--force`. That
 copy is not itself a profile (only `*.toml` files are read as profiles) and goes away with
 `sbx app rm <name>`. A re-import of an identical file keeps no copy and reports no loss.
 
@@ -541,8 +548,8 @@ A package a launch would not provision because an untrusted layer declared it re
 
 If the home holds mise tools that **no declared package accounts for**: a leftover from a
 removed profile, or a dependency a `mise:` backend pulled in: they are listed under
-`installed (undeclared)`, named by their real backend token (its provider, e.g.
-`pipx:hermes-agent`, recovered from mise's metadata rather than the directory name mise gave it), so
+`installed (undeclared)`, named as `[packages]` would declare them (e.g. `mise:pipx:hermes-agent`,
+the provider recovered from mise's metadata rather than from the directory name mise gave it), so
 the report shows everything that is actually installed, not only what the profile names.
 
 For a `"global"`-scope app, the report also surfaces its **per-project mise pools**: where
@@ -608,7 +615,8 @@ rather than the configuration, and go on.
 ### Taking a named entry
 
 `--drop <entry>` removes one entry of each home, named relative to the home exactly as
-[`show`](#what-a-home-is-made-of) lists it. The flag repeats.
+[`show`](#what-a-home-is-made-of) lists it, on top of the undeclared mise tools `prune` sweeps
+without it. The flag repeats.
 
 ```sh
 sbx app prune hermes-desktop --drop .rustup --drop .npm
@@ -655,8 +663,8 @@ app **and** `--all` is refused, since neither would clearly govern. `--drop` com
 it, so one entry can be taken from every app at once.
 
 :::tip Start with the preview
-`sbx app prune --all --drop .npm` lists what every app holds under that name, with sizes,
-and removes nothing. That is the number to look at before deciding, and
+`sbx app prune --all --drop .npm` lists what every app holds under that name, with sizes, beside its
+undeclared mise tools, and removes nothing. That is the number to look at before deciding, and
 [`sbx app list`](#listing-apps) shows what each app holds in total.
 :::
 
@@ -665,7 +673,7 @@ The sizes it prints carry the same caveat as everywhere else: see
 
 ### Dropping stale versions
 
-`--stale` drops, from each of the app's pools, an installed **version** that no activation asks
+`--stale` also drops, from each of the app's pools, an installed **version** that no activation asks
 for. This is a different question from an undeclared tool: the tool can be declared and current
 while an older version of it sits in a per-project pool that nothing reaches. That happens
 because a global app's install pool is scoped per project (see
@@ -681,6 +689,10 @@ version, rather than compared as text: a pool whose `latest` points at the versi
 names is asking for it. `prefix:2` is read as `2`. A version written in a form that does not say
 which entry of the pool it means (`ref:main`, `sub-1:27`, a `path`, a template) keeps every version
 of that tool.
+
+Plain `prune` takes an undeclared tool out of the activation record, and `--drop` can take the
+record itself. It is read before either, so a version it names is kept by this run, applied or
+previewed, and a version inside a tool or an entry already taken is not counted a second time.
 
 A third source joins them for a per-project pool: the activation record of every other app that
 has run in the same project, whether or not it installed anything there. Where the project sets
@@ -733,9 +745,9 @@ sbx app show claude-code               # what this app has actually installed on
 sbx app prune hermes                    # preview undeclared mise tools in hermes' home
 sbx app prune hermes --yes              # …and remove them
 sbx app prune hermes --stale            # …and versions nothing asks for any more
-sbx app prune hermes --drop .rustup     # take one entry `sbx app show` listed
+sbx app prune hermes --drop .rustup     # …and one entry `sbx app show` listed
 sbx app prune hermes --reset --yes      # empty its home entirely, keeping the profile
-sbx app prune --all --drop .npm         # what every app holds under that name
+sbx app prune --all --drop .npm         # …for every app, with what each holds under that name
 sbx app export claude-code > my-claude.toml
 sbx app rm claude-code --purge         # remove the profile, home, and tools
 sbx app rm claude-code --purge --gc    # …and sweep this project's nix store too

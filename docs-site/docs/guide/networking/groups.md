@@ -9,6 +9,10 @@ A group is a **named set of egress entries**, declared once and referenced from 
 [`allow`/`deny` list](rules) with `@name`. Instead of copying the same hosts into every
 app profile, you declare them in one place and share them.
 
+A group is referenced from the `allow`, `deny` and `mute` lists and the `reserve` keys of a
+`[network]`, an app's and a bundle's included. A task's `network` takes no `@name`: one there
+leaves the whole task out, so write its hosts.
+
 Each group is a file under `net-groups/`, beside the global config, and **the file name
 is the group name**:
 
@@ -19,7 +23,7 @@ entries = ["github.com", "api.github.com", "codeload.github.com"]
 
 ```toml
 # ~/.config/sbx/net-groups/anthropic.toml
-entries = ["api.anthropic.com"]
+entries = ["{*} api.anthropic.com"]
 ```
 
 ```toml
@@ -40,6 +44,10 @@ At resolution each `@name` expands to the group's classified entries. A group en
 is **any egress rule** the `allow`/`deny` lists accept: an IP, host, `*.domain`,
 exact URL, `re:` regex, or `tcp://` L4 target, with an optional `{VERB}` method
 prefix. (See the [rule grammar](rules).)
+
+An entry with no prefix takes the verbs of the list it lands in: referenced from an app, which
+[reads by default](modes#default_methods-apps-only), it admits `GET` and `HEAD` only. Write
+`{*}` on an entry an app has to write to, such as a model provider's API, which takes `POST`.
 
 ---
 
@@ -118,8 +126,8 @@ sbx net groups anthropic       # resolve one group to its authored entries
 sbx net groups anthropic --json
 ```
 
-`sbx net groups` reads the global config only. A malformed or nested entry in a
-group is flagged. To see a group *expanded inline* within an effective policy, use
+`sbx net groups` reads the global config only. Naming a group, or `--json`, flags its malformed
+or nested entries; the bare list gives counts only. To see a group *expanded inline* within an effective policy, use
 [`sbx net rules --expand`](observability): a rule that came from a group shows
 its `@name` origin.
 
@@ -160,8 +168,9 @@ A forced overwrite is the one import that can lose work, since a declared group 
 an entry added by hand on this machine, and a group is policy: dropping an entry narrows
 what an app may reach, adding one widens it. So it keeps the file it replaced beside it as
 `<name>.toml.replaced`, and names both what the incoming group no longer declares and what
-it declares on top. Re-import that copy to put the previous group back. A re-import that
-changes nothing keeps no copy and reports no loss.
+it declares on top. Re-import that copy with `--force` to put the previous group back: it is
+filed under the name it was kept from. A re-import that changes nothing keeps no copy and reports
+no loss.
 
 Imported groups are **inert** until a `[network]` `allow`/`deny` list references them
 with `@name`.

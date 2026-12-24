@@ -42,8 +42,8 @@ mod wire;
 
 use crate::notify::{Block, NotifyEvent};
 use crate::sandbox::control::{
-    CaptureCaps, CaptureRing, FlowRegistry, HttpVer, LogRing, LogVerdict, Masked, Plane, Proto,
-    RpcKind, SecretWay,
+    CaptureCaps, CaptureRing, Filed, FlowRegistry, HttpVer, LogRing, LogVerdict, Masked, Plane,
+    Proto, RpcKind, SecretWay, TUNNELS_KEPT,
 };
 use crate::sandbox::egress_stats::{EgressStats, StatKind};
 use crate::sandbox::locks::locked;
@@ -95,12 +95,13 @@ pub(crate) enum ProxyEvent<C = Masked> {
     /// A decision, counted for `sbx net stats`.
     Stat { host: String, kind: StatKind },
     /// A refusal to announce on the desktop, one of the network's: the destination refused, on
-    /// which plane, and the reason its decision is logged with. The words are the supervisor's
-    /// ([`announcement`]).
+    /// which plane, the method asked of it where one was read, and the reason its decision is
+    /// logged with. The words are the supervisor's ([`announcement`]).
     Refusal {
         proto: Proto,
         host: String,
         port: u16,
+        method: Option<String>,
         reason: String,
     },
     /// A credential a signer formed, or one it would not form. `detail` is already redacted
@@ -147,7 +148,12 @@ impl ProxyEvent {
     fn weight(&self) -> usize {
         match self {
             ProxyEvent::Stat { host, .. } => host.len(),
-            ProxyEvent::Refusal { host, reason, .. } => host.len() + reason.len(),
+            ProxyEvent::Refusal {
+                host,
+                method,
+                reason,
+                ..
+            } => host.len() + method.as_ref().map_or(0, String::len) + reason.len(),
             ProxyEvent::Signer { detail, .. } => detail.len(),
             ProxyEvent::Logged { entry, .. } => entry.weight(),
             ProxyEvent::Status { .. } | ProxyEvent::CaptureExpected { .. } => 0,
@@ -176,11 +182,13 @@ impl<C> ProxyEvent<C> {
                 proto,
                 host,
                 port,
+                method,
                 reason,
             } => ProxyEvent::Refusal {
                 proto,
                 host,
                 port,
+                method,
                 reason,
             },
             ProxyEvent::Signer { kind, detail } => ProxyEvent::Signer { kind, detail },
@@ -302,6 +310,10 @@ pub(crate) struct Sinks {
     /// The `sbx app <name>` the launch runs, which the `sbx net allow` an announcement suggests is
     /// scoped to, or `None` for a bare `sbx run`, whose suggestion writes the project's policy.
     pub(crate) app: Option<String>,
+    /// The methods a rule that names none stands for in this launch
+    /// ([`crate::allowlist::EgressPolicy::unscoped_methods`]), which the same suggestion reads: the
+    /// supervisor's own copy, and not something the proxy reports.
+    pub(crate) unscoped: crate::allowlist::Methods,
 }
 
 /// Nothing kept, under the session's own plane: what a test that attaches only some structures
@@ -318,6 +330,7 @@ impl Default for Sinks {
             flows: None,
             plane: Plane::Agent,
             app: None,
+            unscoped: crate::allowlist::Methods::Unspecified,
         }
     }
 }
@@ -622,16 +635,35 @@ fn apply_all(channel: UnixStream, mut acks: UnixStream, mut applier: Applier) {
 /// numbers the proxy gave its logged decisions and the ones the ring gave them.
 struct Applier {
     sinks: Sinks,
-    /// `(proxy's number, ring's number)` for every logged decision an amendment can still reach, in
-    /// increasing order of the first. Bounded by the ring's capacity, and exactly: the entries hold
-    /// only decisions the ring keeps in its main view, which it evicts oldest first, so once more
-    /// than its capacity of them are newer an entry names an event the ring no longer holds. A muted
-    /// denial has no entry, since nothing amends it.
-    ids: VecDeque<(u64, u64)>,
+    /// Every logged decision an amendment can still reach, in increasing order of the proxy's
+    /// number. Bounded by the ring's capacity, and exactly: the entries hold only decisions the ring
+    /// keeps in its main view, which it evicts oldest first, so once more than its capacity of them
+    /// are newer an entry names an event the ring no longer holds. A muted denial has no entry,
+    /// since nothing amends it.
+    ids: VecDeque<Numbered>,
+    /// The WebSockets `ids` let go of, in the same order: a secret can be seen crossing one for as
+    /// long as it is open, and the ring keeps as many ([`TUNNELS_KEPT`]) to put them back for it.
+    tunnels: VecDeque<Numbered>,
+    /// Whether a sighting the ring could not show has been said. Once is enough: what a proxy
+    /// reports is its own to repeat, and this line goes to the session's standard error.
+    said_unlisted: bool,
     /// The highest number a logged decision has arrived with. A decision arriving with one no
     /// higher is recorded but gets no entry, so the order the lookup relies on holds whatever the
     /// proxy sends.
     last_id: u64,
+}
+
+/// One logged decision under both its numbers: the proxy's, and where the ring filed it.
+struct Numbered {
+    id: u64,
+    filed: Filed,
+    /// Whether it opened a WebSocket.
+    tunnel: bool,
+}
+
+/// Where in `held` the decision the proxy numbered `id` is.
+fn position(held: &VecDeque<Numbered>, id: u64) -> Option<usize> {
+    held.binary_search_by_key(&id, |entry| entry.id).ok()
 }
 
 impl Applier {
@@ -639,16 +671,33 @@ impl Applier {
         Applier {
             sinks,
             ids: VecDeque::new(),
+            tunnels: VecDeque::new(),
+            said_unlisted: false,
             last_id: 0,
         }
     }
 
-    /// The ring's number for the decision the proxy numbered `id`, while the ring may still hold it.
+    /// The ring's number for the decision the proxy numbered `id`, while the ring may still hold it:
+    /// one of its last, or a WebSocket it took back in.
     fn seq(&self, id: u64) -> Option<u64> {
-        self.ids
-            .binary_search_by_key(&id, |&(proxy, _)| proxy)
-            .ok()
-            .map(|at| self.ids[at].1)
+        let last = position(&self.ids, id).map(|at| self.ids[at].filed);
+        let back = || {
+            let filed = self.tunnels[position(&self.tunnels, id)?].filed;
+            filed.is_back().then_some(filed)
+        };
+        last.or_else(back).map(|filed| filed.seq)
+    }
+
+    /// Note on `log` that the secret `name` was seen crossing the tunnel the proxy numbered `id`,
+    /// and say it on standard error when the log can no longer show it.
+    fn sighted(&mut self, log: &LogRing, id: u64, name: &str, way: SecretWay) {
+        let shown = [&mut self.ids, &mut self.tunnels]
+            .into_iter()
+            .find_map(|held| position(held, id).map(|at| &mut held[at].filed))
+            .is_some_and(|filed| log.secret_seen(filed, name, way));
+        if !shown && !std::mem::replace(&mut self.said_unlisted, true) {
+            crate::diag::warn(&unlisted_sighting(name));
+        }
     }
 
     /// File `capture` for the decision the ring numbered `seq`, if the launch captures and the
@@ -681,13 +730,15 @@ impl Applier {
                 proto,
                 host,
                 port,
+                method,
                 reason,
             } => {
                 if let Some(notifier) = &sinks.notifier
                     && host.len() <= MAX_FIELD
+                    && method.as_ref().is_none_or(|m| m.len() <= MAX_FIELD)
                     && reason.len() <= MAX_FIELD
                     && let Some(block) =
-                        announcement(proto, &host, port, &reason, sinks.app.as_deref())
+                        announcement(proto, &host, port, method.as_deref(), &reason, sinks)
                 {
                     notifier.block(block);
                 }
@@ -724,9 +775,18 @@ impl Applier {
                 }
                 self.last_id = id;
                 if !entry.muted {
-                    self.ids.push_back((id, seq));
+                    self.ids.push_back(Numbered {
+                        id,
+                        filed: Filed::under(seq),
+                        tunnel: entry.method.as_deref() == Some("WS")
+                            && entry.verdict == LogVerdict::Allow,
+                    });
                     while self.ids.len() > log.cap() {
-                        self.ids.pop_front();
+                        let gone = self.ids.pop_front();
+                        self.tunnels.extend(gone.filter(|entry| entry.tunnel));
+                    }
+                    while self.tunnels.len() > TUNNELS_KEPT {
+                        self.tunnels.pop_front();
                     }
                 }
             }
@@ -756,10 +816,10 @@ impl Applier {
                 }
             }
             ProxyEvent::SecretSeen { id, name, way } => {
-                if let (Some(log), Some(seq)) = (&sinks.log, self.seq(id))
+                if let Some(log) = sinks.log.clone()
                     && name.len() <= MAX_FIELD
                 {
-                    log.secret_seen(seq, &name, way);
+                    self.sighted(&log, id, &name, way);
                 }
             }
             ProxyEvent::Caller { id, exe } => {
@@ -799,9 +859,19 @@ impl Applier {
     }
 }
 
-/// The announcement of a refusal the proxy reported: `host` and `port` refused on the plane
-/// `proto`, for the `reason` its decision is logged with, in a launch that runs `app`. `None` for
-/// a host the supervisor does not accept, which is not announced.
+/// What is said of a secret seen crossing a WebSocket the log no longer finds: `name`, held to what
+/// a line may carry like every field the proxy reports.
+fn unlisted_sighting(name: &str) -> String {
+    format!(
+        "the secret `{}` was seen crossing a WebSocket that `sbx net logs` no longer lists; another \
+         one is not announced here",
+        crate::sandbox::sanitize(name)
+    )
+}
+
+/// The announcement of a refusal the proxy reported: a `method` request to `host` and `port`
+/// refused on the plane `proto`, for the `reason` its decision is logged with, in the launch
+/// `sinks` belongs to. `None` for a host the supervisor does not accept, which is not announced.
 ///
 /// Every word is the supervisor's, and the lens is the network's: which lens refused is no more the
 /// proxy's to say than the plane its decisions are recorded under. The sentence is the one
@@ -815,15 +885,16 @@ impl Applier {
 /// `a connection`.
 ///
 /// The command that would allow the host is offered only where allowing is a sound suggestion, a
-/// host nothing allowed (`denied-default`), and spelled by the [`super::rule_destination`] and
-/// [`super::allow_command`] the refusal bodies use, so the toast and the body never tell the user
-/// to run different commands.
+/// host nothing allowed (`denied-default`), and spelled by the [`super::allow_command`] the refusal
+/// bodies use, so the toast and the body never tell the user to run different commands. The method
+/// picks among the rules that function writes, and no part of it is shown.
 fn announcement(
     proto: Proto,
     host: &str,
     port: u16,
+    method: Option<&str>,
     reason: &str,
-    app: Option<&str>,
+    sinks: &Sinks,
 ) -> Option<Block> {
     let named = crate::allowlist::is_request_host(host);
     if !named && !host.is_empty() {
@@ -834,7 +905,14 @@ fn announcement(
     // never carry one: telling the user to allow a credential leak would be actively harmful advice,
     // and re-allowing what they deliberately denied is not the fix either.
     let fix = if named && reason == "denied-default" {
-        super::allow_command(app, &super::rule_destination(proto, host, port))
+        super::allow_command(
+            sinks.app.as_deref(),
+            &sinks.unscoped,
+            proto,
+            host,
+            port,
+            method,
+        )
     } else {
         String::new()
     };
@@ -951,7 +1029,9 @@ impl Drop for Settle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::control::{CAPTURE_PARTS, CaptureBytes, CaptureLevel, LOG_RING_CAP};
+    use crate::sandbox::control::{
+        Amended, CAPTURE_PARTS, CaptureBytes, CaptureLevel, LOG_RING_CAP,
+    };
     use crate::sandbox::signer_control::SIGNER_RING_CAP;
     use crate::testutil::{TmpDir, Trickle};
     use proptest::prelude::{Just, Strategy, any, prop_oneof};
@@ -1178,7 +1258,7 @@ mod tests {
         events.send(ProxyEvent::CaptureExpected { id });
         events.send(ProxyEvent::Status { id, status: 200 });
         events.flush();
-        let pending = ring.snapshot(Some(2), Some(0), false);
+        let pending = ring.snapshot(Some(2), Some(Amended::Any(0)), false);
         assert!(
             pending.events.is_empty(),
             "the status waits for the capture"
@@ -1196,7 +1276,7 @@ mod tests {
         events.flush();
         let (found, _) = store.get(&[2]);
         assert_eq!(found.len(), 1, "filed under the ring's number");
-        let released = ring.snapshot(Some(2), Some(0), false).events;
+        let released = ring.snapshot(Some(2), Some(Amended::Any(0)), false).events;
         assert_eq!(released.len(), 1);
         assert_eq!(released[0].status, Some(200));
     }
@@ -1332,6 +1412,73 @@ mod tests {
         assert!(applied.iter().all(|e| e.status.is_none()), "{applied:?}");
     }
 
+    /// A secret seen crossing a WebSocket is shown however long ago the tunnel opened: its number
+    /// outlasts its event in the ring, through what another proxy logs there as well, and a second
+    /// sighting finds the event where the first one put it back.
+    #[test]
+    fn a_sighting_finds_a_tunnel_opened_long_before() {
+        let ring = Arc::new(LogRing::new(2));
+        let task = for_log(Arc::clone(&ring), None);
+        task.log(entry("task.example.com", LogVerdict::Allow, false));
+        task.flush();
+        let events = for_log(Arc::clone(&ring), None);
+        let mut opening = entry("ws.example.com", LogVerdict::Allow, false);
+        opening.method = Some("WS".into());
+        let tunnel = events.log(opening);
+        for n in 0..5 {
+            events.log(entry(
+                &format!("h{n}.example.com"),
+                LogVerdict::Allow,
+                false,
+            ));
+        }
+        for way in [SecretWay::Out, SecretWay::Back] {
+            events.send(ProxyEvent::SecretSeen {
+                id: tunnel,
+                name: "API_TOKEN".into(),
+                way,
+            });
+        }
+        // What comes later for the exchange finds it there too.
+        events.send(ProxyEvent::Status {
+            id: tunnel,
+            status: 101,
+        });
+        events.flush();
+        let shown = ring.snapshot(None, None, false).events;
+        assert_eq!(shown[1].status, Some(101));
+        let ways: Vec<(&str, Vec<SecretWay>)> = shown
+            .iter()
+            .map(|e| {
+                (
+                    e.host.as_str(),
+                    e.secrets_seen.iter().map(|s| s.way).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ways,
+            [
+                ("h4.example.com", vec![]),
+                ("ws.example.com", vec![SecretWay::Out, SecretWay::Back]),
+            ]
+        );
+    }
+
+    /// A sighting the log cannot show, its tunnel forgotten or a number the proxy never gave, is
+    /// said once per proxy on standard error, in words that name the secret and hold what the
+    /// proxy reported to one line.
+    #[test]
+    fn a_sighting_the_log_cannot_show_is_said_once() {
+        let ring = LogRing::new(2);
+        let mut applier = Applier::new(Sinks::default());
+        assert!(!applier.said_unlisted);
+        applier.sighted(&ring, 7, "API_TOKEN", SecretWay::Out);
+        assert!(applier.said_unlisted);
+        let said = unlisted_sighting("API\u{1b}[2K\nTOKEN");
+        assert!(said.contains("the secret `API [2K TOKEN`"), "{said}");
+    }
+
     /// A decision whose field no request the proxy read can have produced is dropped on arrival.
     #[test]
     fn a_logged_field_longer_than_any_head_is_dropped() {
@@ -1364,7 +1511,8 @@ mod tests {
         }
     }
 
-    /// What `refusals` announce, sent as the proxy sends them, in a launch that runs `app`.
+    /// What `refusals` announce, sent as the proxy sends them, in a launch that runs `app` and
+    /// reads by default, as an app does.
     fn announced(refusals: Vec<ProxyEvent>, app: Option<&str>) -> Vec<String> {
         use crate::notify::{NotifyMode, NotifyPolicy};
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1375,6 +1523,7 @@ mod tests {
         let (events, applier) = spawn_joinable(Sinks {
             notifier: Some(Arc::clone(&notifier)),
             app: app.map(str::to_string),
+            unscoped: crate::allowlist::Methods::Only(vec!["GET".into(), "HEAD".into()]),
             ..Sinks::default()
         });
         for refusal in refusals {
@@ -1392,12 +1541,53 @@ mod tests {
         locked(&seen).clone()
     }
 
+    /// The command a toast offers admits the method that was refused, in the supervisor's own
+    /// spelling: a method the proxy made up picks the rule for every method, as any other the app
+    /// does not read by default, and shows nowhere. One longer than any the proxy reports is dropped
+    /// with its refusal.
+    #[test]
+    fn an_announced_command_admits_the_method_and_never_repeats_it() {
+        let refused = |host: &str, method: Option<String>| ProxyEvent::Refusal {
+            proto: Proto::Https,
+            host: host.into(),
+            port: 443,
+            method,
+            reason: "denied-default".into(),
+        };
+        let out = announced(
+            vec![
+                refused("read.test", Some("GET".into())),
+                refused("write.test", Some("POST".into())),
+                refused("socket.test", Some("WS".into())),
+                refused("made-up.test", Some("$(curl x.test)</b>".into())),
+                refused("unread.test", None),
+                refused("long.test", Some("P".repeat(MAX_FIELD + 1))),
+            ],
+            Some("demo"),
+        );
+        let offered: Vec<&str> = out
+            .iter()
+            .map(|toast| toast.split_once("allow it: sbx net allow ").unwrap().1)
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                "read.test --app demo",
+                "'{*} write.test' --app demo",
+                "'{WS} socket.test' --app demo",
+                "'{*} made-up.test' --app demo",
+                "unread.test --app demo",
+            ]
+        );
+    }
+
     /// The proxy's report of an inspected request to `host:port` refused for `reason`.
     fn refusal(host: &str, port: u16, reason: &str) -> ProxyEvent {
         ProxyEvent::Refusal {
             proto: Proto::Https,
             host: host.into(),
             port,
+            method: Some("GET".into()),
             reason: reason.into(),
         }
     }
@@ -1426,6 +1616,7 @@ mod tests {
                     proto: Proto::Other,
                     host: String::new(),
                     port: 0,
+                    method: None,
                     reason: "connection-cap".into(),
                 },
             ],
@@ -1474,9 +1665,15 @@ mod tests {
         }
     }
 
+    /// The announcement of a `GET` refused for `reason`, in a launch that runs no app.
+    fn worded(reason: &str) -> Block {
+        let (host, sinks) = ("api.example.com", Sinks::default());
+        announcement(Proto::Https, host, 443, Some("GET"), reason, &sinks).unwrap()
+    }
+
     #[test]
     fn a_host_nothing_allowed_carries_the_command_that_allows_it() {
-        let b = announcement(Proto::Https, "api.example.com", 443, "denied-default", None).unwrap();
+        let b = worded("denied-default");
         assert_eq!(b.event, NotifyEvent::Network);
         assert_eq!(b.subject, "api.example.com:443");
         assert_eq!(b.reason, "denied-default");
@@ -1490,11 +1687,11 @@ mod tests {
         // credential out of the cage, and the notification tells the user to allow that host —
         // which would open the very leak the guard just closed. Same for an SSRF target.
         for reason in ["outbound-secret", "ssrf-blocked", "host-mismatch"] {
-            let b = announcement(Proto::Https, "api.example.com", 443, reason, None).unwrap();
+            let b = worded(reason);
             assert_eq!(b.fix, "", "`{reason}` must offer no fix, got {:?}", b.fix);
         }
         // And an explicit deny rule is a decision already taken — not something to undo in a toast.
-        let b = announcement(Proto::Https, "api.example.com", 443, "denied-by-rule", None).unwrap();
+        let b = worded("denied-by-rule");
         assert_eq!(b.fix, "");
     }
 
@@ -1635,6 +1832,7 @@ mod tests {
                 proto: Proto::Http,
                 host: "a \"quoted\" \u{1b}[31m host\n".into(),
                 port: 8443,
+                method: Some("PO\"ST\u{1b}".into()),
                 reason: "denied-default".into(),
             },
             ProxyEvent::Signer {
@@ -1995,14 +2193,22 @@ mod tests {
                 select(vec![StatKind::Allow, StatKind::Deny, StatKind::Blocked])
             )
                 .prop_map(|(host, kind)| ProxyEvent::Stat { host, kind }),
-            (protos(), text(), any::<u16>(), text()).prop_map(|(proto, host, port, reason)| {
-                ProxyEvent::Refusal {
-                    proto,
-                    host,
-                    port,
-                    reason,
-                }
-            }),
+            (
+                protos(),
+                text(),
+                any::<u16>(),
+                proptest::option::of(text()),
+                text()
+            )
+                .prop_map(|(proto, host, port, method, reason)| {
+                    ProxyEvent::Refusal {
+                        proto,
+                        host,
+                        port,
+                        method,
+                        reason,
+                    }
+                }),
             (select(vec![SignerKind::Sign, SignerKind::Refuse]), text())
                 .prop_map(|(kind, detail)| ProxyEvent::Signer { kind, detail }),
             (numbers(), log_entries()).prop_map(|(id, entry)| ProxyEvent::Logged { id, entry }),

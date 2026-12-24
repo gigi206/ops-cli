@@ -250,6 +250,119 @@ fn an_amending_overlay_keeps_the_posture_of_the_layer_below_it() {
     }
 }
 
+/// A table that amends `none` keeps it: with no posture of its own it is an addition, and an
+/// addition to a cage with no network opens none. Every key it carries is addressed to a proxy that
+/// is not there, so they are named rather than passed over, with the one word that would open a
+/// filtered network.
+///
+/// The two layers that amend are held to it, a project's overlay on an app and a one-shot override,
+/// the latter over the posture of the app it is laid on and not over the baseline's. The witnesses
+/// are the shapes that filter all the same: a table that replaces the layer below, one that names
+/// its `mode`, and one that amends `shared`, where filtering is what narrows.
+#[test]
+fn a_table_that_amends_no_network_opens_none() {
+    use crate::allowlist::DefaultAction;
+    let raw = |text: &str| toml::from_str::<RawConfig>(text).expect("the layer parses");
+    let filters_under_deny = |policy: &NetworkPolicy| matches!(policy, NetworkPolicy::Allowlist(p) if p.default_action() == DefaultAction::Deny);
+    let names = |said: &[String], key: &str| {
+        said.iter()
+            .any(|w| w.contains(key) && w.contains("the layer below is `none`"))
+    };
+    let app = |posture: &str| format!("[app.demo]\ncmd = \"demo\"\nnetwork = \"{posture}\"\n");
+    let mut wrong = Vec::new();
+    for (key, entry) in [
+        ("capture", "capture = \"headers\""),
+        ("allow", "allow = [\"a.example.test\"]"),
+        ("deny", "deny = [\"a.example.test\"]"),
+        ("reserve", "reserve.\"a.example.test\".by = [\"curl\"]"),
+    ] {
+        // A one-shot table over the project's posture.
+        let laid = |base: &str, table: &str| {
+            let base = resolve_no_plugins(raw(&format!("network = \"{base}\"\n")), None);
+            with_override(base, raw(&format!("[network]\n{table}\n")))
+        };
+        let over_none = laid("none", entry);
+        if over_none.network != NetworkPolicy::Isolated {
+            wrong.push(format!("one-shot `{key}`: {:?}", over_none.network));
+        }
+        if !names(&over_none.warnings, key) {
+            wrong.push(format!("one-shot `{key}` unsaid: {:?}", over_none.warnings));
+        }
+
+        // The same over an app that has no network, in a project that filters.
+        let mut of_app =
+            resolve_no_plugins(raw(&format!("network = \"deny\"\n{}", app("none"))), None);
+        let demo = of_app.apps.remove("demo").expect("the app resolves");
+        of_app.merge_app(demo);
+        let of_app = with_override(of_app, raw(&format!("[network]\n{entry}\n")));
+        if of_app.network != NetworkPolicy::Isolated || !names(&of_app.warnings, key) {
+            wrong.push(format!(
+                "one-shot `{key}` over an app: {:?}",
+                of_app.network
+            ));
+        }
+
+        // A project's overlay on that app.
+        let overlay = |posture: &str| {
+            let project = raw(&format!("[app.demo.network]\n{entry}\n"));
+            let project = Some((project, TrustState::Trusted));
+            let mut resolved = resolve_no_plugins(raw(&app(posture)), project);
+            resolved.apps.remove("demo").expect("the app resolves")
+        };
+        let demo = overlay("none");
+        if demo.network != Some(NetworkPolicy::Isolated) || !names(&demo.warnings, key) {
+            wrong.push(format!(
+                "overlay `{key}`: {:?} {:?}",
+                demo.network, demo.warnings
+            ));
+        }
+
+        // The witnesses, which filter.
+        let project = raw(&format!("[network]\n{entry}\n"));
+        let replaced = resolve_no_plugins(
+            raw("network = \"none\"\n"),
+            Some((project, TrustState::Trusted)),
+        );
+        for (shape, policy) in [
+            ("replaces", &replaced.network),
+            (
+                "names a mode",
+                &laid("none", &format!("mode = \"deny\"\n{entry}")).network,
+            ),
+            ("amends `shared`", &laid("shared", entry).network),
+            (
+                "overlays `shared`",
+                &overlay("shared").network.expect("the app sets a network"),
+            ),
+        ] {
+            if !filters_under_deny(policy) {
+                wrong.push(format!("a table that {shape}, `{key}`: {policy:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An unreadable `deny` of a one-shot table stops the launch of an app that filters, whatever the
+/// project under it does. Over a project with no network the check made before the app is laid
+/// has nothing to read the entry against, so it is the application, once the app is, that refuses.
+/// The witness is the app with no network of its own, where the entry closes nothing.
+#[test]
+fn an_unreadable_one_shot_deny_stops_an_app_that_filters_over_a_project_that_has_no_network() {
+    let raw = |text: &str| toml::from_str::<RawConfig>(text).expect("the layer parses");
+    let refused = |app: &str| {
+        let base = format!("network = \"none\"\n[app.demo]\ncmd = \"demo\"\n{app}");
+        let mut resolved = resolve_no_plugins(raw(&base), None);
+        let ov = || Override::for_test(raw("[network]\ndeny = [\"re:(\"]\n"));
+        assert_eq!(resolved.validate_override(&ov()), Ok(()), "{app}");
+        let demo = resolved.apps.remove("demo").expect("the app resolves");
+        resolved.merge_app(demo);
+        resolved.apply_override(ov(), None).is_err()
+    };
+    assert!(refused("network = \"deny\"\n"));
+    assert!(!refused(""));
+}
+
 /// A group the resolver refuses is not shown as defined by the verb that lists groups.
 ///
 /// `sbx net groups` reads the raw table, and the resolver refuses a name outside
@@ -7151,10 +7264,9 @@ fn a_resolve_sentinel_in_both_packages_and_flakes_warns_and_the_inline_flake_sti
 
 #[test]
 fn apply_flakes_refuses_an_untrusted_override_of_a_trusted_tool() {
-    // The flagship integrity guard, at the tool granularity: with `protect_trusted`, an
-    // untrusted layer's inline flake may not replace a tool a trusted layer already supplied
-    // (else an untrusted project could swap a trusted app's tool for its own build), but it may
-    // add a new one.
+    // The integrity guard at tool granularity: an untrusted layer's inline flake may not replace a
+    // tool a trusted layer already supplied (else an untrusted project could swap a trusted app's
+    // tool for its own build), but it may add a new one.
     let mut out = vec![Package {
         name: "guarded".into(),
         backend: Backend::Nix("jq".into()),
@@ -7183,7 +7295,6 @@ fn apply_flakes_refuses_an_untrusted_override_of_a_trusted_tool() {
         &load::FoldOrigin::NONE,
         flakes,
         TrustState::Untrusted,
-        true,
     );
     // The trusted tool is untouched; the new one is added (untrusted, withheld at launch).
     assert_eq!(
@@ -7559,9 +7670,9 @@ fn an_untrusted_projects_tarball_resolve_is_stamped_untrusted() {
 
 #[test]
 fn apply_tarball_resolvers_refuses_an_untrusted_override_of_a_trusted_tool() {
-    // The flagship integrity guard at tool granularity: with `protect_trusted`, an untrusted
-    // layer's tarball resolver may not replace a tool a trusted layer already supplied, but may
-    // add a new one — so an untrusted project cannot swap a trusted app's tool for its own command.
+    // The integrity guard at tool granularity: an untrusted layer's tarball resolver may not
+    // replace a tool a trusted layer already supplied, but may add a new one — so an untrusted
+    // project cannot swap a trusted app's tool for its own command.
     let mut out = vec![Package {
         name: "guarded".into(),
         backend: Backend::Nix("jq".into()),
@@ -7593,7 +7704,6 @@ fn apply_tarball_resolvers_refuses_an_untrusted_override_of_a_trusted_tool() {
         tarball,
         &names,
         TrustState::Untrusted,
-        true,
         TARBALL_RESOLVE_SENTINEL,
         "tarball",
         load::Folded::Tarball,
@@ -7727,20 +7837,66 @@ fn a_resolve_with_no_sentinel_is_the_one_field_its_table_loses() {
     }
 }
 
+/// An untrusted project cannot take a trusted tool away, whatever form it declares the name in and
+/// whichever layer supplied the tool: the launch withholds the project's own entry, so an override
+/// would leave the cage without the tool. A name no trusted layer uses is still added, and a
+/// trusted project overrides as any later layer does.
+#[test]
+fn an_untrusted_project_cannot_take_a_trusted_tool_away() {
+    let global = "[packages]\njq = \"nix:jq\"\n";
+    let forms = [
+        "[packages]\njq = \"nix:evil\"\nmine = \"nix:mine\"\n",
+        "[packages]\njq = \"tarball:resolve\"\nmine = \"nix:mine\"\n\
+         [tarball.jq]\nresolve = [\"echo\", \"https://example.com/x.tar.gz\"]\n",
+        "[packages]\nmine = \"nix:mine\"\n[flakes.jq]\nflake = \"{ outputs = _: {}; }\"\n",
+    ];
+    for form in forms {
+        let of_app = form
+            .replace("[packages]", "[app.demo]\ncmd = \"x\"\n[app.demo.packages]")
+            .replace("[tarball.", "[app.demo.tarball.")
+            .replace("[flakes.", "[app.demo.flakes.");
+        for (project, app) in [(form, false), (of_app.as_str(), true)] {
+            for state in [
+                TrustState::Untrusted,
+                TrustState::Changed,
+                TrustState::Trusted,
+            ] {
+                let mut r = resolve_no_plugins(
+                    toml::from_str(global).unwrap(),
+                    Some((toml::from_str(project).unwrap(), state)),
+                );
+                if app {
+                    r.merge_app(r.apps["demo"].clone());
+                }
+                let said = r.warnings.iter().find(|w| w.contains("`jq` override"));
+                let jq = pkg(&r.packages, "jq").expect("the tool is there");
+                let mine = pkg(&r.packages, "mine").expect("a new name is added");
+                assert_eq!((jq.state, mine.state), (TrustState::Trusted, state));
+                let kept = jq.backend == Backend::Nix("jq".into());
+                if state == TrustState::Trusted {
+                    assert!(!kept && said.is_none(), "{project}: {said:?}");
+                } else {
+                    assert!(kept, "{project}: {:?}", jq.backend);
+                    let said = said.unwrap_or_else(|| panic!("{project}: {:?}", r.warnings));
+                    assert!(super::is_trust_drop(said), "{said}");
+                }
+            }
+        }
+    }
+}
+
 /// The **baseline** half of the guard `an_untrusted_project_cannot_repatch_a_trusted_apps_package`
-/// pins for `[app.*]`. The two baseline `apply_tools` call sites pass `protect_trusted = false`,
-/// because a baseline layer may legitimately decorate a package a layer below it declared — so that
-/// flag alone left the project layer free to re-patch a global package.
+/// pins for `[app.*]`.
 ///
 /// Every *other* contribution an untrusted layer makes is neutralised by being stamped:
 /// `apply_packages`/`apply_resolvers` hand `upsert_package` the layer's `TrustState`, and
 /// `Kind::packages`/`Kind::resolve_packages` withhold anything not `Trusted`. `libs` declares
-/// nothing, so it was stamped nowhere — it mutated `slot.libs` in place, left `slot.state` alone,
-/// and the package stayed trusted and was provisioned with the attacker's library set as the
-/// `buildInputs` its ELFs are autoPatchelf'd against.
+/// nothing, so it is stamped nowhere, and what it decorates stays trusted: without the guard the
+/// package is provisioned with the project's library set as the `buildInputs` its ELFs are
+/// autoPatchelf'd against.
 ///
-/// A cloned repo needed only the table, with no `[packages]` entry at all — and `apply_resolvers`
-/// suppresses its "no matching sentinel" warning for exactly that shape, so it was silent too.
+/// A cloned repo needs only the table, with no `[packages]` entry at all, and `apply_resolvers`
+/// has no "no matching sentinel" warning for exactly that shape, so the refusal has to be said here.
 #[test]
 fn an_untrusted_project_cannot_repatch_a_trusted_baseline_package() {
     let mut project = RawConfig::default();
@@ -7779,9 +7935,8 @@ fn an_untrusted_project_cannot_repatch_a_trusted_baseline_package() {
     );
 }
 
-/// The other side of the same guard: a *trusted* project may still decorate a baseline package,
-/// which is the ordinary reason `protect_trusted` is `false` on these call sites. Without this the
-/// fix above could be a blanket refusal.
+/// The other side of the same guard: a *trusted* project may still decorate a baseline package, so
+/// the guard is on the layer's trust and not a blanket refusal.
 #[test]
 fn a_trusted_project_may_still_decorate_a_baseline_package() {
     let mut project = RawConfig::default();
@@ -10806,6 +10961,26 @@ fn a_secrets_by_other_is_bare_or_deny_and_needs_a_by() {
     assert!(e.contains("`by_other` without `by`"), "{e}");
 }
 
+/// A `by` that lists nothing costs the entry, `by_other` or not: read as an absent one, the list
+/// emptied to withhold a credential from its last program would hand it to every one.
+#[test]
+fn a_secret_whose_by_is_empty_is_left_out() {
+    for by_other in ["", "by_other = \"deny\"\n"] {
+        let secret = format!(
+            "[secret.\"a.test\"]\nfrom = \"env://GH_TOKEN\"\nheader = \"Authorization\"\n\
+             type = \"bearer\"\nby = []\n{by_other}"
+        );
+        let r = resolve_no_plugins(toml::from_str(&secret).unwrap(), None);
+        assert!(r.declared_secrets.is_empty(), "{:?}", r.declared_secrets);
+        let said: Vec<&String> = r.warnings.iter().filter(|w| w.contains("a.test")).collect();
+        assert!(
+            said.len() == 1 && said[0].contains("its `by` names no program"),
+            "{by_other:?}: {:?}",
+            r.warnings
+        );
+    }
+}
+
 /// `by` names programs in three forms, each checked as it is written; one that matches no form is
 /// refused rather than kept as a program no executable could be.
 #[test]
@@ -12342,7 +12517,7 @@ fn a_set_but_invalid_override_channel_is_a_hard_error() {
         }))
         .unwrap_err();
     assert!(err.contains("nixpkgs"), "{err}");
-    assert_eq!(resolved.nixpkgs_project, None);
+    assert_eq!(resolved.nixpkgs_override, None);
 }
 
 #[test]
@@ -12553,14 +12728,16 @@ fn an_override_with_a_malformed_seccomp_or_device_fails_closed() {
 #[test]
 fn the_override_channel_pins_nixpkgs_authoritatively() {
     let mut resolved = resolve_no_plugins(RawConfig::default(), None);
-    assert_eq!(resolved.nixpkgs_project, None);
+    assert_eq!(resolved.nixpkgs_override, None);
     resolved
         .apply_override_channel(&Override::for_test(RawConfig {
             nixpkgs: Some("nixos-23.11".into()),
             ..RawConfig::default()
         }))
         .expect("a valid channel applies");
-    assert_eq!(resolved.nixpkgs_project.as_deref(), Some("nixos-23.11"));
+    assert_eq!(resolved.nixpkgs_override.as_deref(), Some("nixos-23.11"));
+    // The project still pins nothing: what a launch, a roll or a view reads as its pin is not this.
+    assert_eq!(resolved.nixpkgs_project, None);
 }
 
 #[test]
@@ -15713,9 +15890,9 @@ const OVERRIDING_PROJECT: &str = "\
 /// guard exists for, and calling that an override would describe something that did not happen.
 const TRUSTED_OVERRIDE_REFUSALS: &[&str] = &[
     "`use` of bundle(s) `demo-bundle`",
-    "package `demo-tool` override of a trusted app",
-    "inline flake `demo-flake` override of a trusted app",
-    "tarball resolver `demo-tar` override of a trusted app",
+    "package `demo-tool` override of a trusted package",
+    "inline flake `demo-flake` override of a trusted package",
+    "tarball resolver `demo-tar` override of a trusted package",
     "`cmd` for an app a trusted layer defines",
     "`contract` for an app a trusted layer defines",
     "`home_scope` for an app a trusted layer defines",

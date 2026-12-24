@@ -42,8 +42,9 @@ explain what was dropped and why. No launch, no nix, no network.
 Every value is printed as text, so a file nobody has approved yet cannot drive the terminal it is
 read in. A control character, a character that reorders a line or a line separator is written
 out as an escape (`\x1b`, `\u{202e}`, `\u{2028}`, a line break as `\x0a`), or replaced by a
-space in an environment value, a `[fs]` entry and an operation's description. `--json` keeps the
-bytes the file holds.
+space in an operation's description, which is cut at 200 characters. An environment value or a
+`[fs]` entry is shown whole, however long, though a warning that quotes one is a single line
+cut at 512. `--json` keeps the bytes the file holds.
 
 The declared operations are the **static** view of `[task.<name>]`, and the one place to
 confirm a block survived validation without launching anything:
@@ -54,8 +55,11 @@ confirm a block survived validation without launching anything:
     fmt    (project)
 ```
 
-Name, description, and the layer that declared it (`project`, `global`, `app:<name>`, or
-`bundle:<name>` for a bundle folded into an app). The command is not shown: an operation is a fixed
+Name, description, and the layer that declared it. This section holds the ones every cage of the
+project offers, from the `project` and the `global` config. An operation of an app, or of a bundle
+it uses, is offered in that app's cage alone, so it is shown with the app: counted on its `tasks`
+line, listed there under `--details`, and named by `--app <name>`, as `app:<name>` or
+`bundle:<name>`. The command is not shown: an operation is a fixed
 command plus a credential the caller never holds, and [`sbx task show`](task) is where that
 whole contract is read. `[task]` is trust-gated, so an untrusted project shows none.
 [`sbx task ls`](task) answers a different question, about a session that is running now.
@@ -64,7 +68,7 @@ whole contract is read. `[task]` is trust-gated, so an untrusted project shows n
 |---|---|
 | `--json` | the resolved model as JSON (warnings included) |
 | `--details` | expand what each app overlay's entries *are* (env values, package backend lines, credential shapes), plus the postures left at their default and the allowlist machinery |
-| `-a, --app <name>` | one app's **effective** config, each field tagged `default`, `inherited`, or `app:global`/`app:project` |
+| `-a, --app <name>` | one app's **effective** config, each field tagged `default`, `inherited`, `app:global`/`app:project`, or `override` |
 | `-g, --global` | only what the global config (and imported profiles) contributes |
 | `-l, --local` | only what the project `.sbx.toml` contributes |
 | `-d, --default` | the built-in defaults alone |
@@ -82,9 +86,11 @@ view is the one a launch follows.
 ### What `--app` shows, and what it leaves out
 
 The per-app view answers one question: what would this app launch with, and who decided.
-So each field carries one of three tags. `app:global` / `app:project` means the app
+So each field carries one of four tags. `app:global` / `app:project` means the app
 declaration set it. `inherited` means a config layer set it and the app takes that value.
-`default` means no layer set it at all: the value is sbx's own.
+`default` means no layer set it at all: the value is sbx's own. `override` means an
+[`SBX_*` variable](../configuration/overrides#what-sbx-config-show-reflects) of this shell set it,
+over whatever the app declares.
 
 A field tagged `default` is not printed. It would say the same thing for every app on the
 machine, and there are eleven of them, which is enough to bury the few fields that tell this
@@ -110,9 +116,10 @@ half the catalogue and says nothing about this app.
 ```
 
 The tail counts what comes from the baseline, because those entries are one hop away in
-`sbx config show`; it disappears when there are none. `--details` expands each entry to
-what it *is*: an env value, a package's full backend line, a credential's shape and
-sources.
+`sbx config show`; it disappears when there are none. An entry an `SBX_*` variable set or replaced
+is listed after the app's own, marked `(override)`. `--details` expands each entry to
+what it *is*: an env value, a package's full backend line, a credential's shape,
+sources and the programs it is kept to.
 
 The `nixpkgs` line sits beside the packages because it is what they resolve against: the
 channel your `nix:` packages and the cage's base userland are built from. It is the one
@@ -135,9 +142,10 @@ The app is the same in both, and so is its home. Only the directory changed.
 The allow and deny rules are listed too, one per line, since a rule is a whole clause
 (verbs, scheme, host pattern) and nineteen of them joined on one line would be
 unreadable. What stays behind `--details` is the machinery that decides nothing about
-reachability: muted hosts (they only silence an already-permitted request in the log),
+reachability: muted hosts (they only keep a denied request out of the default log),
 HTTP/2 designations (a transport choice), and the always-allowed built-in set (identical
-for every app). The compact view counts those instead.
+for every app). The compact view counts the first two instead. The `[proc]` rules are behind
+`--details` too, one per line, with their count shown either way.
 
 ## `sbx config check`
 
@@ -244,7 +252,7 @@ sbx config add fs.deny .env              # → already there: no change, no trus
 
 `set` writes the value in the type the schema expects: `true`/`false` become booleans
 and a bare number an integer, so `set network.stats false` writes a real boolean rather
-than a string that would make the loader drop the whole layer. Handing a list a single
+than a string, which the loader would drop with a warning. Handing a list a single
 value is refused instead of dropping its other entries, and the error names the three
 ways to say what you meant.
 
@@ -272,7 +280,9 @@ second.
 
 ### Which key takes which verb
 
-Every field of the schema, and the verb that edits it. `<name>` is yours to choose.
+The fields most often edited this way, and the verb for each. The
+[field map](../configuration/#the-fields) lists them all, and any key of the schema takes the verb
+of its shape. `<name>` is yours to choose.
 
 **Single values, edited with `set`:**
 
@@ -307,11 +317,12 @@ Every field of the schema, and the verb that edits it. `<name>` is yours to choo
 | `ssh_agent.allow` | agent key names the cage may sign with |
 | `forward` | host loopback ports |
 | `binds` | host paths; `add` writes the read-only form, and a read-write one goes through `set binds '[{ path = "/opt/data", mode = "rw" }]'` |
-| `network.groups.<name>` | egress entries of a reusable group |
-| `network.http2`, `network.default_methods` | hosts, HTTP verbs |
+| `entries` in a group's own file, named with `-c ~/.config/sbx/net-groups/<name>.toml` | egress entries of a [reusable group](../networking/groups) |
+| `network.http2` | hosts |
+| `app.<name>.network.default_methods` | HTTP verbs; an app's only, ignored elsewhere |
 | `app.<name>.use` | bundle names the app folds in |
 | `task.<name>.cmd`, `.unmask`, `.env_allow`, `.network`, `.packages`, `.spawn` | the operation's own lists (`allow` and `deny` are [not task controls](../configuration/task) and a declaration carrying either is refused) |
-| `bundle.<name>.allow`, `.deny`, `.mute` | the bundle's egress entries |
+| `allow`, `deny`, `mute` in a bundle's own file, named with `-c ~/.config/sbx/bundles/<name>.toml` | the bundle's egress entries (`bundle.<name>.…` is refused in a config, which reads no inline bundle) |
 
 **Lists with a posture, added through their own verb:**
 
@@ -406,8 +417,8 @@ as applying only once the file is trusted, or, where its path is not UTF-8 text,
 applying from it.
 
 A write that would leave the layer unparseable is refused and the file is left
-byte-for-byte alone. This is fail-closed on purpose: a committed invalid layer is dropped
-**whole** at load, taking every security field with it.
+byte-for-byte alone. This is fail-closed on purpose: a launch refuses to start on a layer it
+cannot parse.
 
 ## `sbx config path`
 
@@ -454,6 +465,10 @@ every line when nothing was), and asks you to confirm. Without a terminal it ref
 unless `--yes` is given. What is trusted is the contents it showed, so a change made after
 that is not; a file that already matches its approval is re-recorded without a question.
 
+An editor that fails ends the command with exit code 1, and nothing is trusted. It may have
+saved the file first, so sbx says whether the file was changed.
+An editor that exits with an error stops there, with exit code 1 and nothing trusted.
+
 All of this is about a gated file. The global config is trusted by location, exactly as
 it is for the writing verbs above: it carries no marker, so there is none to re-arm and
 none to write, and `--trust` there answers that it is not needed rather than storing
@@ -467,9 +482,8 @@ what sbx showed you and you confirmed. It is the way through the other four verb
 Two limits worth knowing. Your editor runs on the host with your own privileges and the
 environment you invoked `sbx` with: it is not sandboxed, and this verb is not a
 confinement boundary. And the file is edited in place, so sbx neither stages a copy nor
-replaces it atomically; an editor killed mid-write can leave a truncated file, which the
-loader drops whole with a warning and which no longer matches its trust marker, so its
-security fields stay inert until you review and trust it again.
+replaces it atomically; an editor killed mid-write can leave a truncated file, and a launch then
+stops until you repair it and trust it again.
 
 ## Examples
 

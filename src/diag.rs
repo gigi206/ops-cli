@@ -45,6 +45,14 @@ pub(crate) fn visible_path(path: &std::path::Path) -> String {
     visible(&path.display().to_string())
 }
 
+/// Prefix an error with the file path, so a failure that aborts a command names
+/// which file failed rather than emitting a bare, unactionable I/O error. The path is written out
+/// ([`visible_path`]): a caller prints the error under an action, and a directory a
+/// project, an archive or a cage named can carry a line break.
+pub(crate) fn with_path(e: &std::io::Error, path: &std::path::Path) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{}: {e}", visible_path(path)))
+}
+
 /// One byte of an input sbx refused, as a message names it: itself when it is printable ASCII,
 /// else `\xNN`, the form [`visible`] gives a control character. A decoder that stops on a byte
 /// does not cite it as a `char`: the first byte of a UTF-8 sequence would show as a Latin-1 letter
@@ -55,6 +63,19 @@ pub(crate) fn visible_byte(b: u8) -> String {
     } else {
         format!("\\x{b:02x}")
     }
+}
+
+/// `bytes` with each one that is no UTF-8 text written `\xNN`, for a record or a review that has to
+/// say which bytes they were: one replacement character for all of them would make one text of two.
+pub(crate) fn spelled_out(bytes: &[u8]) -> String {
+    let mut shown = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        shown.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            shown.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    shown
 }
 
 /// A message as a terminal is to show it: each line written the way [`visible`] writes it, the

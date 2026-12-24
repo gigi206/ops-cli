@@ -695,6 +695,9 @@ fn a_silent_caller_on_the_host_socket_is_given_up_on_rather_than_holding_its_slo
 /// (which a client counting characters instead of bytes would under-announce).
 const AWKWARD: &str = "SELECT 1\nFROM caf\u{e9}";
 
+/// The value [`probe_task`] fixes for `PROBE_LABEL`, which no field about it may carry.
+const FIXED_VALUE: &str = "fixed-by-the-declaration";
+
 pub(crate) fn probe_task() -> TaskSpec {
     TaskSpec {
         unmask: Vec::new(),
@@ -711,7 +714,7 @@ pub(crate) fn probe_task() -> TaskSpec {
         }],
         secrets: vec![],
         injections: vec![],
-        env: BTreeMap::new(),
+        env: BTreeMap::from([("PROBE_LABEL".to_string(), FIXED_VALUE.to_string())]),
         env_allow: vec![],
         stdout: OutputDisposition::Show,
         stderr: OutputDisposition::Show,
@@ -2195,8 +2198,9 @@ fn info_shows_what_an_invocation_runs_and_never_what_it_carries() {
         field("command")
     );
     assert_eq!(field("timeout_s"), "30", "the declaration travels with it");
+    assert_eq!(field("env names"), "PROBE_LABEL");
     assert!(
-        !fields.iter().any(|(k, _)| k == "environment" || k == "env"),
+        !fields.iter().any(|(_, v)| v.contains(FIXED_VALUE)),
         "an environment value has no field to arrive in: {fields:?}"
     );
     // One line per field, always: a value with a newline in it (this parameter has one) must not

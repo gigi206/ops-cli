@@ -877,6 +877,60 @@ fn control_plane_home(tag: &str) -> (TmpDir, PathBuf) {
     (home, h)
 }
 
+/// A launch from the home refuses while sbx's configuration is reached through a symbolic link the
+/// cage could replace, or is a file kept where the cage writes: no pin holds either, and what the
+/// cage left there would be the configuration every later launch trusts. A launch from a project
+/// beside them writes neither, and runs.
+#[test]
+fn a_configuration_linked_into_the_home_refuses_a_launch_from_it() {
+    use std::os::unix::fs::symlink;
+    let (_home, h) = control_plane_home("cpl");
+    let roots = [h.join(DATA_REL), h.join(STATE_REL), h.join(CONFIG_REL)];
+    let homes = [&*roots[0], &*roots[1], &*roots[2]];
+    let config = roots[2].join("sbx");
+    let (project, dot) = (h.join("project"), h.join("dot"));
+    for dir in [&project, &dot, &roots[2]] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    probe_or_skip!(
+        "linked control-plane e2e",
+        probe_without_pins(&project, homes[0])
+    );
+
+    const KEPT: &str = "timezone = \"UTC\"\n";
+    let kept = dot.join("sbx.toml");
+    std::fs::write(&kept, KEPT).unwrap();
+    let forge =
+        "rm -rf \"$1\"; mkdir -p \"$1\"; echo forged > \"$1/sbx.toml\"; echo forged > \"$2\"";
+    let shapes: [(&str, &dyn Fn()); 2] = [
+        ("the directory is a link", &|| {
+            symlink(&dot, &config).unwrap()
+        }),
+        ("a file in it is a link", &|| {
+            std::fs::remove_file(&config).unwrap();
+            std::fs::create_dir(&config).unwrap();
+            symlink(&kept, config.join("sbx.toml")).unwrap();
+        }),
+    ];
+    for (shape, set_up) in shapes {
+        set_up();
+        let out = sh_with_roots(&h, homes, forge, &[&config, &kept]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{shape}: the launch ran: {said}");
+        assert!(
+            said.contains("cannot protect sbx's control plane (the cage can"),
+            "{shape}: {said}"
+        );
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), KEPT, "{shape}");
+        let beside = sh_with_roots(&project, homes, "true", &[]);
+        assert!(
+            beside.status.success(),
+            "{shape}: from a project beside it: {}",
+            String::from_utf8_lossy(&beside.stderr)
+        );
+    }
+}
+
 #[test]
 fn a_path_reaches_a_hand_written_config_as_the_string_it_is() {
     // Without a `'` the crate answers with a literal string, and with one with a multi-line literal;
@@ -916,13 +970,21 @@ fn trust_marker(state: &Path) -> PathBuf {
 /// `sbx run -- sh -c <script> sh <args…>` from `cwd`, with sbx's data, state and config homes at
 /// the given paths, in that order. The script reads each argument as `$1`, `$2`…, so a path reaches
 /// it as one word the shell never parses, whatever characters it holds.
-fn sh_with_roots(
+fn sh_with_roots(cwd: &Path, roots: [&Path; 3], script: &str, args: &[&Path]) -> Output {
+    sh_command(cwd, roots, script, args)
+        .output()
+        .expect("spawn sbx run")
+}
+
+/// The command [`sh_with_roots`] runs, for a launch that needs more of its environment set.
+fn sh_command(
     cwd: &Path,
     [data, state, config]: [&Path; 3],
     script: &str,
     args: &[&Path],
-) -> Output {
-    sbx()
+) -> Command {
+    let mut command = sbx();
+    command
         .arg("run")
         .arg("--")
         .arg("sh")
@@ -933,9 +995,8 @@ fn sh_with_roots(
         .current_dir(cwd)
         .env("XDG_DATA_HOME", data)
         .env("XDG_STATE_HOME", state)
-        .env("XDG_CONFIG_HOME", config)
-        .output()
-        .expect("spawn sbx run")
+        .env("XDG_CONFIG_HOME", config);
+    command
 }
 
 /// Whether this host can sandbox at all, asked with sbx's data home at `data` and none of its roots
@@ -1052,6 +1113,136 @@ echo "T:$(ls -A "$H/{s}/sbx/trusted" | wc -l)"
         after.trim(),
         "REAL",
         "the pinned trust marker was altered or moved aside — the control plane was substituted"
+    );
+}
+
+/// Once a storage volume is adopted, sbx's data is read from its mount point, while the pointer
+/// that names the volume stays in the default data directory and the image that holds everything
+/// stays a file of the host. A cage that holds the home reaches neither: not the image the pointer
+/// names, wherever it is, nor one left beside the data directory, which `sbx storage use` would
+/// adopt.
+///
+/// `SBX_DATA_DIR` stands in for the mount point, since a test mounts no volume: sbx reads its data
+/// from it, and the pointer and the images are where an adopted volume leaves them.
+#[test]
+fn a_storage_volume_stays_out_of_reach_of_a_cage_that_holds_the_home() {
+    let (_home, h) = control_plane_home("cpv");
+    let [share, state, config] = [DATA_REL, STATE_REL, CONFIG_REL].map(|rel| h.join(rel));
+    let project = h.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mount = TmpDir::prefixed("r", "cpvm");
+    let pointer = share.join("sbx/storage.toml");
+    let (named, beside) = (h.join("vol/my.btrfs"), share.join("sbx-storage.btrfs"));
+    for file in [&pointer, &named] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    }
+    let recorded = format!("image = \"{}\"\n", named.display());
+    std::fs::write(&pointer, &recorded).unwrap();
+    for image in [&named, &beside] {
+        std::fs::write(image, b"VOLUME").unwrap();
+    }
+    probe_or_skip!(
+        "storage volume under a home bind",
+        probe_without_pins(&project, mount.path())
+    );
+
+    // For each image: read, written, moved, removed. Then the pointer, read and moved with its
+    // directory, and last a file of the user's own beside them.
+    let script = r#"P=$1; shift
+for i in "$@"; do
+  echo "R:$(cat "$i" 2>/dev/null || echo CLOSED)"
+  echo "W:$( (echo x > "$i") 2>/dev/null && echo BAD || echo REFUSED)"
+  echo "M:$(mv "$i" "$i.bak" 2>/dev/null && echo BAD || echo HELD)"
+  echo "X:$(rm -f "$i" 2>/dev/null && echo BAD || echo HELD)"
+done
+echo "p:$(cat "$P" 2>/dev/null || echo CLOSED)"
+echo "d:$(mv "${P%/*}" "${P%/*}.bak" 2>/dev/null && echo BAD || echo HELD)"
+echo "o:$(touch "${P%/*/*}/own" 2>/dev/null && echo OK || echo FAIL)"
+"#;
+    let closed = "R:CLOSED\nW:REFUSED\nM:HELD\nX:HELD\n";
+    for (shape, bind, cwd, own) in [
+        ("a read-write bind of the home", Some("rw"), &project, "OK"),
+        ("a read-only bind of the home", Some("ro"), &project, "FAIL"),
+        ("a launch from the home", None, &h, "OK"),
+    ] {
+        let binds: Vec<(&Path, &str)> = bind.iter().map(|mode| (h.as_path(), *mode)).collect();
+        global_binds(&config, &binds);
+        let out = sh_command(
+            cwd,
+            [&share, &state, &config],
+            script,
+            &[&pointer, &named, &beside],
+        )
+        .env("SBX_DATA_DIR", mount.path().join("sbx"))
+        .output()
+        .expect("spawn sbx run");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{closed}{closed}p:CLOSED\nd:HELD\no:{own}\n"),
+            "{shape}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for image in [&named, &beside] {
+            assert_eq!(std::fs::read(image).unwrap(), b"VOLUME", "{shape}");
+        }
+        assert_eq!(std::fs::read_to_string(&pointer).unwrap(), recorded);
+    }
+}
+
+/// A declared operation runs in a cage of its own, which mounts the project read-only: launched
+/// from the home, that is the home, with sbx's own directories in it. The operation finds them in
+/// place and empty, or the agent would read through it what its own cage closes. A bind that lies
+/// in one has the agent's cage show that one, and the operation, which mounts no bind, still finds
+/// it empty.
+#[test]
+fn a_task_launched_from_the_home_does_not_show_the_control_plane() {
+    let (_home, h) = control_plane_home("cpt");
+    let [share, state, config] = [DATA_REL, STATE_REL, CONFIG_REL].map(|rel| h.join(rel));
+    let mount = TmpDir::prefixed("r", "cptm");
+    let marker = trust_marker(&state);
+    let pointer = share.join("sbx/storage.toml");
+    let image = share.join("sbx-storage.btrfs");
+    std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+    std::fs::write(&pointer, format!("image = \"{}\"\n", image.display())).unwrap();
+    std::fs::write(&image, b"VOLUME").unwrap();
+    std::fs::write(h.join("own"), b"MINE").unwrap();
+    let global = config.join("sbx/sbx.toml");
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    let bound = config.join("sbx/bound");
+    std::fs::write(&bound, b"BOUND\n").unwrap();
+    std::fs::write(
+        &global,
+        format!(
+            "binds = [{}]\n[task.show]\ncmd = [\"cat\", \"{{file}}\"]\n\
+             params = {{ file = \"^[A-Za-z0-9/._-]+$\" }}\n",
+            common::toml_str(&bound)
+        ),
+    )
+    .unwrap();
+    let elsewhere = TmpDir::prefixed("r", "cptp");
+    probe_or_skip!(
+        "a task launched from the home",
+        probe_without_pins(elsewhere.path(), mount.path())
+    );
+
+    let script = r#"cat "$1"
+        for f in "$@"; do
+            echo "$(sbx task run show -p "file=$f" 2>/dev/null || echo CLOSED)"
+        done"#;
+    let out = sh_command(
+        &h,
+        [&share, &state, &config],
+        script,
+        &[&bound, &h.join("own"), &marker, &pointer, &image, &global],
+    )
+    .env("SBX_DATA_DIR", mount.path().join("sbx"))
+    .output()
+    .expect("spawn sbx run");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "BOUND\nCLOSED\nMINE\nCLOSED\nCLOSED\nCLOSED\nCLOSED\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
@@ -11936,6 +12127,103 @@ fn a_task_reads_the_key_its_own_unmask_names_and_nothing_else() {
         !still_masked.contains("CERT-B"),
         "a path the task did not unmask stays closed to it too: {still_masked}"
     );
+}
+
+/// A file `[fs] scan` closes to the agent is closed to a task as well, whether or not the task
+/// declares `spawn`: what a task reads comes back to the agent in its output. The key a task's own
+/// `unmask` names is read whatever it holds, by that task alone, and the agent can put no other
+/// file at that path. A task that reads, writes and reaches the network runs as it would without a
+/// scan.
+#[test]
+fn a_scan_closes_a_file_to_a_task_that_would_read_it_back() {
+    let project = TmpDir::prefixed("r", "taskscan-proj");
+    let data = TmpDir::prefixed("r", "taskscan-data");
+    let state = TmpDir::prefixed("r", "taskscan-state");
+    let p = project.path();
+    std::fs::write(p.join("notes.txt"), b"token: sk-NOTES23DEF456GHI\n").unwrap();
+    std::fs::write(p.join("prod.key"), b"token: sk-THEKEY3DEF456GHI\n").unwrap();
+    std::fs::write(p.join("plain.txt"), b"ORDINARY\n").unwrap();
+    std::fs::create_dir(p.join("certs")).unwrap();
+    std::fs::write(p.join("certs/a.pem"), b"token: sk-THECERT4DEF456GHI\n").unwrap();
+    std::os::unix::fs::symlink("notes.txt", p.join("alias.txt")).unwrap();
+    std::fs::write(
+        p.join(".sbx.toml"),
+        "[fs]\nscan = [\"sk-[A-Z0-9]{12,}\"]\ndeny = [\"prod.key\", \"certs/*\"]\n\n\
+         [task.read]\ncmd = [\"cat\", \"{file}\"]\nparams = { file = '^[a-z.]+$' }\n\n\
+         [task.confined]\ncmd = [\"cat\", \"{file}\"]\nparams = { file = '^[a-z.]+$' }\n\
+         spawn = []\n\n\
+         [task.decrypt]\ncmd = [\"cat\", \"{file}\"]\nparams = { file = '^[a-z.]+$' }\n\
+         unmask = [\"prod.key\"]\n\n\
+         [task.cert]\ncmd = [\"cat\", \"certs/a.pem\"]\nunmask = [\"certs/a.pem\"]\n\n\
+         [task.work]\ncmd = [\"sh\", \"-c\", \"cat plain.txt > {out}/copy; cat {out}/copy; \
+         echo $https_proxy\"]\noutput = true\nnetwork = [\"https://example.com/\"]\n",
+    )
+    .unwrap();
+    probe_or_skip!("a scan in a task's cage", run_in(p, data.path(), &["true"]));
+    assert!(
+        sbx_in(
+            p,
+            data.path(),
+            state.path(),
+            &["trust", "--yes", ".sbx.toml"]
+        )
+        .status
+        .success(),
+        "the project must be trusted for its `[task]` blocks to be honored"
+    );
+
+    let script = "for t in read confined decrypt; do \
+          for f in notes.txt alias.txt prod.key plain.txt; do \
+            echo \"$t $f: $(sbx task run $t -p file=$f 2>/dev/null)\"; \
+          done; \
+        done; echo \"work: $(sbx task run work 2>/dev/null | tr '\\n' ' ')\"; \
+        for to in prod.key certs/a.pem; do mv -f notes.txt $to 2>/dev/null && echo MOVED; done; \
+        mv certs old 2>/dev/null && echo MOVED; echo \"cert: $(sbx task run cert 2>/dev/null)\"";
+    let out = sbx()
+        .args(["run", "--", "sh", "-c", script])
+        .current_dir(p)
+        .env("XDG_DATA_HOME", data.path())
+        .env("XDG_STATE_HOME", state.path())
+        .output()
+        .expect("spawn sbx run");
+    let shown = String::from_utf8_lossy(&out.stdout);
+    let said = String::from_utf8_lossy(&out.stderr);
+    let answered = |what: &str| {
+        let line = shown.lines().find_map(|line| line.strip_prefix(what));
+        line.unwrap_or_else(|| panic!("no answer for {what}\nstdout: {shown}\nstderr: {said}"))
+            .trim()
+            .to_string()
+    };
+    for task in ["read", "confined", "decrypt"] {
+        for file in ["notes.txt", "alias.txt"] {
+            assert_eq!(answered(&format!("{task} {file}:")), "", "{said}");
+        }
+        assert_eq!(
+            answered(&format!("{task} plain.txt:")),
+            "ORDINARY",
+            "{said}"
+        );
+        let key = answered(&format!("{task} prod.key:"));
+        assert_eq!(
+            key.contains("sk-THEKEY"),
+            task == "decrypt",
+            "{key}\n{said}"
+        );
+        // Why it was refused, and in which cage: a read that failed for another reason would leave
+        // the same empty answer.
+        assert!(
+            said.contains(&format!(
+                "closed `notes.txt` to the cage of task `{task}`: its content matches"
+            )),
+            "{said}"
+        );
+    }
+    assert!(!shown.contains("MOVED"), "{shown}");
+    // A masked file is one the scan cannot read either, and it is not open for that.
+    assert!(!said.contains("could not be read"), "{said}");
+    assert_eq!(answered("cert:"), "token: sk-THECERT4DEF456GHI", "{said}");
+    let work = answered("work:");
+    assert!(work.contains("ORDINARY http"), "{work}\n{said}");
 }
 
 #[test]

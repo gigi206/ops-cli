@@ -370,17 +370,27 @@ fn every_root_config_field_has_a_row_in_the_field_map() {
 /// Adding one profile makes every one of them wrong, silently, because prose does not fail to
 /// compile. The catalogue guard below proves each profile is *listed*; this one proves the guide
 /// still knows how many there are.
+///
+/// How many of them name their own bundle, and how many need a shared group, is counted in the files
+/// too: both are stated as a fraction of the profiles, and a profile added moves the two halves.
 #[test]
 fn the_shipped_counts_the_guide_states_are_the_real_ones() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let count = |dir: &str| {
-        std::fs::read_dir(root.join(dir))
-            .unwrap_or_else(|e| panic!("{dir} must be readable: {e}"))
-            .filter_map(Result::ok)
-            .filter(|e| e.path().extension().is_some_and(|x| x == "toml"))
-            .count()
+    let shipped = |dir: &str| -> std::collections::BTreeMap<String, toml::Table> {
+        crate::testutil::files_under(&root.join(dir), &["toml"])
+            .into_iter()
+            .filter_map(|path| {
+                let name = path.file_stem()?.to_str()?.to_string();
+                let text = crate::testutil::read_listed(&path)?;
+                let table = text
+                    .parse()
+                    .unwrap_or_else(|e| panic!("{} does not parse: {e}", path.display()));
+                Some((name, table))
+            })
+            .collect()
     };
-    let (profiles, bundles) = (count("examples/app"), count("examples/bundle"));
+    let (apps, tools) = (shipped("examples/app"), shipped("examples/bundle"));
+    let (profiles, bundles) = (apps.len(), tools.len());
     assert!(
         profiles > 20 && bundles > 20,
         "the example scan found {profiles} profile(s) and {bundles} bundle(s), so it has stopped \
@@ -389,8 +399,49 @@ fn the_shipped_counts_the_guide_states_are_the_real_ones() {
 
     // A number reads as a count only next to `shipped` or `importable`, so `1-64 characters` and
     // `4 per host` are not mistaken for one. The phrasings in use are `71 shipped profiles`,
-    // `71 importable starter profiles`, `64 shipped bundles` and, on the bundles page, `64 of the
-    // 71` — the last one stated as a fraction of the profiles rather than of anything else.
+    // `71 importable starter profiles` and `64 shipped bundles`. What is counted otherwise is read
+    // by the sentence that states it, below.
+    fn names_a_group(rules: &toml::Table) -> bool {
+        ["allow", "deny", "mute"]
+            .into_iter()
+            .filter_map(|list| rules.get(list)?.as_array())
+            .flatten()
+            .any(|rule| rule.as_str().is_some_and(|rule| rule.starts_with('@')))
+    }
+    let uses = |app: &toml::Table| -> Vec<String> {
+        let named = app.get("use").and_then(|used| used.as_array());
+        named
+            .into_iter()
+            .flatten()
+            .filter_map(|name| Some(name.as_str()?.to_string()))
+            .collect()
+    };
+    let using = apps.values().filter(|app| !uses(app).is_empty()).count();
+    let own = apps
+        .iter()
+        .filter(|(name, app)| uses(app).contains(name))
+        .count();
+    let grouped = apps
+        .values()
+        .filter(|app| {
+            let bundled = uses(app).into_iter().filter_map(|name| tools.get(&name));
+            let own = app.get("network").and_then(|network| network.as_table());
+            bundled.chain(own).any(names_a_group)
+        })
+        .count();
+    let mut stated = [
+        (r"[0-9]+ of the ([0-9]+)\b", profiles),
+        (r"([0-9]+) of the [0-9]+ name their own", own),
+        (r"\(([0-9]+) of the [0-9]+\) also need", grouped),
+        (r"\bAll ([0-9]+) name a bundle", using),
+        (r"\bother ([0-9]+) (?:name another|consume)", profiles - own),
+        (r"\bthe total, ([0-9]+) profiles", profiles),
+        (r"\bships \*\*([0-9]+) reusable tool bundles", bundles),
+    ]
+    .map(|(claim, want)| {
+        let claim = regex::Regex::new(claim).expect("the claim's pattern compiles");
+        (claim, want, 0)
+    });
     let mut wrong: Vec<String> = Vec::new();
     for (path, page) in guide_pages() {
         let flat = page.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -417,18 +468,18 @@ fn the_shipped_counts_the_guide_states_are_the_real_ones() {
                 }
             }
         }
-        if at.ends_with("bundles.md")
-            && let Some(rest) = flat.split("of the ").nth(1)
-            && let Some(claimed) = rest
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse::<usize>().ok())
-            && claimed != profiles
-        {
-            wrong.push(format!(
-                "{at}: `of the {claimed}` (there are {profiles} profiles)"
-            ));
+        for (claim, want, read) in &mut stated {
+            for found in claim.captures_iter(&flat) {
+                *read += 1;
+                if found[1].parse::<usize>() != Ok(*want) {
+                    wrong.push(format!("{at}: `{}` (it is {want})", &found[0]));
+                }
+            }
         }
+    }
+    // A sentence reworded is one no longer read, which would pass while holding nothing.
+    for (claim, _, read) in &stated {
+        assert!(*read > 0, "no page of the guide states `{claim}`");
     }
     assert!(
         wrong.is_empty(),
@@ -1190,7 +1241,7 @@ fn no_document_offers_an_upgrade_target_the_parser_refuses() {
     let documents: Vec<(String, String)> = guide_pages()
         .into_iter()
         .map(|(path, text)| (path.display().to_string(), text))
-        .chain(crate_and_test_sources())
+        .chain(crate::testutil::crate_and_test_sources())
         .collect();
 
     // The control, and it is not decoration: the extractor must be shown to read something before
@@ -2120,21 +2171,6 @@ const DOC_WRAP: usize = 96;
 /// Sentence-ending abbreviations, which end in a period without ending a sentence.
 const DOC_ABBREVIATIONS: &[&str] = &["e.g.", "i.e.", "etc.", "vs.", "cf."];
 
-/// Every `.rs` file under `src/` and `tests/`, as its repo-relative path and its contents.
-fn crate_and_test_sources() -> Vec<(String, String)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut paths = crate::testutil::crate_sources();
-    paths.extend(crate::testutil::files_under(&root.join("tests"), &["rs"]));
-    paths.sort();
-    paths
-        .into_iter()
-        .filter_map(|p| {
-            let rel = p.strip_prefix(root).unwrap_or(&p).display().to_string();
-            Some((rel, crate::testutil::read_listed(&p)?))
-        })
-        .collect()
-}
-
 /// A doc comment's separator is not decoration: a block that lost its item merges into the next one
 /// exactly here.
 ///
@@ -2159,7 +2195,7 @@ fn crate_and_test_sources() -> Vec<(String, String)> {
 fn a_paragraph_break_inside_a_doc_comment_is_written_as_one() {
     let list_item = regex::Regex::new(r"^([*+-] |[0-9]+[.)] )").expect("the list pattern compiles");
     let mut offenders = Vec::new();
-    for (path, text) in crate_and_test_sources() {
+    for (path, text) in crate::testutil::crate_and_test_sources() {
         offenders.extend(unseparated_paragraphs(&text, &path, &list_item));
     }
     assert!(
@@ -2253,9 +2289,18 @@ fn a_doc_line_without_its_space_is_still_text() {
 /// takes a blob is matched, `--config` and the `SBX_CONFIG=` variable, quoted either way and with
 /// the quote escaped, as a Rust literal writes it.
 ///
+/// `typed` says the text is read as it stands, as a page of the guide is. A `\n` after the header is
+/// then a backslash and a letter, which a shell hands over as they are between its quotes, and not
+/// the line break a Rust literal makes of them.
+///
 /// TOML ends a table header at the line, so such a blob is refused at the launch with a parse error
 /// on the key. Its dotted form (`'network.capture = "bodies"'`) says the same in one line.
-fn one_line_table_blobs(text: &str) -> Vec<usize> {
+fn one_line_table_blobs(text: &str, typed: bool) -> Vec<usize> {
+    let gap: &[&str] = if typed {
+        &[" ", "\t", "\\n"]
+    } else {
+        &[" ", "\t"]
+    };
     let mut out = Vec::new();
     for flag in ["--config", "SBX_CONFIG="] {
         for (at, _) in text.match_indices(flag) {
@@ -2274,7 +2319,7 @@ fn one_line_table_blobs(text: &str) -> Vec<usize> {
             if name_len > 0
                 && rest
                     .strip_prefix(']')
-                    .and_then(|r| r.strip_prefix([' ', '\t']))
+                    .and_then(|r| gap.iter().find_map(|gap| r.strip_prefix(gap)))
                     .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphabetic()))
             {
                 out.push(at);
@@ -2294,8 +2339,9 @@ fn no_one_shot_blob_offered_to_a_reader_opens_a_table_on_its_own_line() {
     let sources = crate::testutil::crate_sources()
         .into_iter()
         .filter_map(|path| Some((path.clone(), crate::testutil::read_listed(&path)?)));
-    for (path, text) in guide_pages().into_iter().chain(sources) {
-        for at in one_line_table_blobs(&text) {
+    let pages = guide_pages().into_iter().map(|page| (page, true));
+    for ((path, text), typed) in pages.chain(sources.map(|source| (source, false))) {
+        for at in one_line_table_blobs(&text, typed) {
             let line = text[..at].lines().count().max(1);
             found.push(format!("{}:{line}", path.display()));
         }
@@ -2321,14 +2367,24 @@ fn a_one_line_table_blob_is_found_in_each_spelling() {
         format!("`--config \\'{} capture = 1\\'`", header("network")),
         format!("SBX_CONFIG='{} mode = \"ask\"'", header("proc")),
     ] {
-        assert_eq!(one_line_table_blobs(&blob).len(), 1, "{blob}");
+        for typed in [false, true] {
+            assert_eq!(one_line_table_blobs(&blob, typed).len(), 1, "{blob}");
+        }
     }
+    // Written out in a page, the line break is two characters the launch reads as they are.
+    let escaped = format!("--config '{}\\ncapture = 1'", header("network"));
+    assert_eq!(one_line_table_blobs(&escaped, true).len(), 1, "{escaped}");
+    assert!(
+        one_line_table_blobs(&escaped, false).is_empty(),
+        "{escaped}"
+    );
     for fine in [
         "sbx run --config 'network.capture = \"bodies\"'".to_string(),
-        format!("--config '{}\\ncapture = 1'", header("network")),
         "--config @extra.toml".to_string(),
         format!("a `{} capture` key", header("network")),
     ] {
-        assert!(one_line_table_blobs(&fine).is_empty(), "{fine}");
+        for typed in [false, true] {
+            assert!(one_line_table_blobs(&fine, typed).is_empty(), "{fine}");
+        }
     }
 }

@@ -221,6 +221,8 @@ contract = { arg = "--F02RLO" }
         "F05",
         "F06",
         "F07",
+        "F08\\u{2028}",
+        "F10",
         "F11",
         "F13",
     ] {
@@ -229,14 +231,11 @@ contract = { arg = "--F02RLO" }
             "`{tag}` is not shown escaped:\n{shown}"
         );
     }
-    // Folded instead: a task's description where it is read, before any view holds it, and an
-    // environment variable where it is printed.
-    for folded in ["F08  X", "F09 X", "F10 X"] {
-        assert!(
-            shown.contains(folded),
-            "`{folded}` is not shown folded:\n{shown}"
-        );
-    }
+    // Folded instead: a task's description, where it is read, before any view holds it.
+    assert!(
+        shown.contains("F09 X"),
+        "the description is not shown folded:\n{shown}"
+    );
 
     // The machine document is not a terminal: it keeps the bytes the config holds.
     let doc = common::json_of(&fx.run_ok(&["config", "show", "--json"]));
@@ -381,6 +380,152 @@ fn config_show_app_reflects_an_ambient_override() {
         stdout.contains("network: none"),
         "the app view must report the posture the launch would use, not the untouched \
          baseline:\n{stdout}"
+    );
+}
+
+/// The operations a profile declares, and those of a bundle it uses, are shown with that app, which
+/// is where a reader confirms that a block survived validation: counted in the roster and listed
+/// under `--details`, named in the per-app view beside the count it inherits, and in both JSON
+/// documents. One the validation drops is in none of them, and the note says why.
+#[test]
+fn config_show_lists_the_operations_an_app_declares() {
+    let fx = Project::new("cfg");
+    fx.write_global("[task.lint]\ncmd = [\"true\"]\n");
+    fx.write_bundle(
+        "tools",
+        "[task.sync]\ncmd = [\"true\"]\ndescription = \"Sync the tree\"\n",
+    );
+    fx.write_profile(
+        "demo",
+        "cmd = [\"true\"]\nuse = [\"tools\"]\n\n\
+         [task.build]\ncmd = [\"true\"]\n\n\
+         [task.dropped]\ncmd = []\n",
+    );
+    let show = |more: &[&str]| {
+        let args = [&["config", "show"], more].concat();
+        common::output_ok(&mut fx.cmd(&args))
+    };
+    let lines = |more: &[&str], wanted: &[&str]| {
+        let out = String::from_utf8_lossy(&show(more).stdout).into_owned();
+        for line in wanted {
+            assert!(out.lines().any(|l| l == *line), "{line:?} in:\n{out}");
+        }
+        out
+    };
+    let (build, sync) = ("build  (app:demo)", "sync   Sync the tree  (bundle:tools)");
+    lines(&[], &["    lint  (global)", "      tasks: 2"]);
+    let row = |line: &str| format!("        {line}");
+    lines(&["--details"], &["      tasks:", &row(build), &row(sync)]);
+    let detail = lines(
+        &["--app", "demo", "--details"],
+        &[&format!("    {build}"), &format!("    {sync}")],
+    );
+    assert!(detail.contains("· inherits 1 baseline"), "{detail}");
+    assert!(
+        detail.contains("note: ") && detail.contains("`dropped`"),
+        "{detail}"
+    );
+
+    let named = |tasks: &serde_json::Value| -> Vec<String> {
+        let mut named: Vec<_> = tasks
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|t| format!("{} {}", t["name"], t["origin"]))
+            .collect();
+        named.sort();
+        named
+    };
+    let own = [r#""build" "app:demo""#, r#""sync" "bundle:tools""#];
+    let roster = common::json_of(&show(&["--json"]));
+    assert_eq!(named(&roster["apps"][0]["tasks"]), own);
+    let detail = common::json_of(&show(&["--app", "demo", "--json"]));
+    assert_eq!(named(&detail["tasks"]), own);
+    assert_eq!(detail["tasks_inherited"], 1);
+}
+
+/// What installs unseen is named where the configuration is read: the commands that derive the
+/// cage's userland from its image, and the packages whose new releases wait for no cooling-off
+/// period, an app's added to the baseline's.
+#[test]
+fn config_show_names_the_userland_commands_and_the_lifted_delays() {
+    let fx = Project::new("cfg");
+    fx.write_global(
+        "accepts_fresh_releases = [\"amp\"]\n\n\
+         [distro]\nfrom = \"oci:docker.io/library/debian:stable\"\n\
+         run = [\"apt-get update\", \"apt-get install -y git\"]\n\n\
+         [packages]\namp = \"nix:hello\"\n",
+    );
+    fx.write_profile(
+        "demo",
+        "cmd = [\"true\"]\naccepts_fresh_releases = [\"tool\"]\n\n\
+         [packages]\ntool = \"nix:jq\"\n",
+    );
+    let fresh = |names: &str| {
+        format!(
+            "accepts_fresh_releases: {names} (a new release is installed with no cooling-off period)"
+        )
+    };
+    let shown = |more: &[&str], wanted: &[String]| {
+        let out = common::output_ok(&mut fx.cmd(&[&["config", "show"], more].concat()));
+        let out = String::from_utf8_lossy(&out.stdout);
+        for line in wanted {
+            assert!(out.lines().any(|l| l == line), "{line:?} in:\n{out}");
+        }
+    };
+    shown(
+        &[],
+        &[
+            "    run: apt-get update".to_string(),
+            "    run: apt-get install -y git".to_string(),
+            format!("  {}", fresh("amp")),
+            format!("      {}", fresh("tool")),
+        ],
+    );
+    shown(&["--app", "demo"], &[format!("  {}", fresh("amp, tool"))]);
+}
+
+/// A launch applies the ambient override after the app's own layer, so an entry both set shows the
+/// override's value in the per-app view, tagged, and in the JSON. What the app alone sets keeps no
+/// tag.
+#[test]
+fn config_show_app_lists_the_entries_an_ambient_override_replaces() {
+    let fx = Project::new("cfg");
+    fx.write_profile(
+        "demo",
+        "cmd = [\"true\"]\nforward = [9119]\n\n\
+         [packages]\ntool = \"nix:hello\"\n\n\
+         [env]\nMODE = \"app\"\nOWN = \"app\"\n",
+    );
+    let show = |more: &[&str]| {
+        let args = [&["config", "show", "--app", "demo"], more].concat();
+        common::output_ok(
+            fx.cmd(&args)
+                .env("SBX_FORWARD", "9200:9119")
+                .env("SBX_PACKAGE_tool", "nix:jq")
+                .env("SBX_ENV_MODE", "over"),
+        )
+    };
+    let out = show(&["--details"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in [
+        "  forward: 9200:9119 (host loopback → cage loopback)  (override)",
+        "  env:     OWN, MODE (override)",
+        "    OWN=app",
+        "    MODE=over  (override)",
+        "  packages: tool (nix) (override)",
+        "    tool -> nix:jq  (host-side, durable)  (override)",
+    ] {
+        assert!(stdout.lines().any(|l| l == line), "{line:?} in:\n{stdout}");
+    }
+
+    let json = common::json_of(&show(&["--json"]));
+    assert_eq!(
+        json["env"],
+        serde_json::json!([
+            { "key": "OWN", "value": "app" },
+            { "key": "MODE", "value": "over", "layer": "Override" },
+        ])
     );
 }
 
@@ -2704,6 +2849,17 @@ fn an_apps_channel_is_the_working_directorys_channel_and_the_view_names_it() {
     let doc = common::json_of(&fx.run_ok(&["config", "show", "--app", "demo", "--json"]));
     assert_eq!(doc["nixpkgs"]["source"], "nixos-24.11");
     assert_eq!(doc["nixpkgs"]["origin"], "project pin");
+    // A one-shot override wins over the pin and is named as one, for the project and for the app.
+    for args in [
+        &["config", "show", "--json"][..],
+        &["config", "show", "--app", "demo", "--json"],
+    ] {
+        let mut show = fx.cmd(args);
+        show.env("SBX_NIXPKGS", "nixos-23.11");
+        let doc = common::json_of(&common::output_ok(&mut show));
+        assert_eq!(doc["nixpkgs"]["source"], "nixos-23.11", "{args:?}");
+        assert_eq!(doc["nixpkgs"]["origin"], "override", "{args:?}");
+    }
     let doc = common::json_of(&common::output_ok(&mut fx.cmd_in(
         elsewhere.path(),
         &["config", "show", "--app", "demo", "--json"],
@@ -7673,11 +7829,10 @@ fn an_unreadable_global_config_refuses_a_launch_but_not_the_verb_that_shows_it()
     std::fs::create_dir(&global).unwrap();
 
     let run = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_sbx"));
+        common::pin_inherited_environment(&mut cmd)
             .args(args)
             .env("XDG_CONFIG_HOME", home.path())
-            .env("LC_ALL", "C.UTF-8")
-            .env_remove("LANG")
             .output()
             .expect("spawn sbx")
     };

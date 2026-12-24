@@ -996,6 +996,84 @@ fn a_feed_that_answers_without_a_cursor_is_still_a_recording_session() {
         out.contains("shown once, not followed"),
         "with the reason it cannot be followed: {out}"
     );
+
+    // `--json` has no header to say it in: a follow that ends after the first read says why on
+    // standard error, and a view read once has nothing to say.
+    for (follow, told) in [(&["--follow"][..], 1), (&[], 0)] {
+        let out = run_view(
+            Command::new(env!("CARGO_BIN_EXE_sbx"))
+                .args(["logs", &pid.to_string(), "--json"])
+                .args(follow)
+                .env("XDG_DATA_HOME", data),
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{follow:?}: {err}");
+        assert_eq!(
+            err.matches("logs: task: ").count(),
+            told,
+            "{follow:?}: {err}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).lines().count(),
+            1,
+            "{follow:?}: the row it holds, and nothing else"
+        );
+    }
+}
+
+/// What makes a finished session's rows read as more than they are is said on standard error under
+/// `--json`, which writes no header: a record that stopped at its size cap, a pid that names two
+/// recorded sessions, and a feed `--feed` asked for that recorded nothing. The other feeds that
+/// recorded nothing are not named there. Both views say it, and the stream stays objects alone.
+#[test]
+fn what_a_record_lacks_is_said_beside_its_json() {
+    let (dir, project) = (TmpDir::new("l"), TmpDir::new("p"));
+    let canon = std::fs::canonicalize(project.path()).unwrap();
+    let lens_dir = dir.path().join("sbx").join("fs");
+    std::fs::create_dir_all(&lens_dir).unwrap();
+    for ticks in [100, 200] {
+        std::fs::write(
+            lens_dir.join(format!("record-7-{ticks}.log")),
+            format!(
+                "project={}\nevent seq=1 at=1700000000100 kind=write path=kept-{ticks}\n\
+                 truncated=1\n",
+                canon.display()
+            ),
+        )
+        .unwrap();
+    }
+    const CUT: &str = "outran the record's size cap";
+    const REUSED: &str = "more than one session recorded under pid 7";
+    const ASKED_FOR: &str = "logs: proc: ";
+    for (args, said) in [
+        (&["fs", "logs", "7", "--json"][..], &[CUT, REUSED][..]),
+        (&["logs", "7", "--json"], &[CUT, REUSED]),
+        (
+            &["logs", "7", "--json", "--feed", "fs,proc"],
+            &[CUT, REUSED, ASKED_FOR],
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+            .args(args)
+            .current_dir(&canon)
+            .env("XDG_DATA_HOME", dir.path())
+            .stdin(Stdio::null())
+            .output()
+            .expect("read the record");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {err}");
+        for told in [CUT, REUSED, ASKED_FOR] {
+            let times = usize::from(said.contains(&told));
+            assert_eq!(err.matches(told).count(), times, "{args:?}: {told}: {err}");
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let rows: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{args:?}: {l}: {e}")))
+            .collect();
+        assert_eq!(rows.len(), 1, "{args:?}: {text}");
+        assert!(text.contains("kept-200"), "the latest session: {text}");
+    }
 }
 
 /// An answer that stops before its `ok` is a session that is there and said only part of what it
@@ -2106,6 +2184,117 @@ fn a_task_run_cut_short_after_its_request_was_read_says_it_may_have_run() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+/// A listing of the task planes says nothing is there only when every session has said so. While
+/// one that is there did not answer, it is named on stderr, the sentence is left out, and what was
+/// asked for by name is not known, exit 1: never refused as an operation nothing declares, nor said
+/// not to be running. The same questions with every session answering are the control.
+#[test]
+fn a_task_listing_says_nothing_is_there_only_when_every_session_answered() {
+    let declares_build: fn(&str) -> String = |command| match command {
+        "LIST" => "task build\tcompile it\nok\n".into(),
+        _ => "ok\n".into(),
+    };
+    let holds_nothing: fn(&str) -> String = |_| "ok\n".into();
+    let says_nothing: fn(&str) -> String = |_| String::new();
+    // What is asked, the answer with every session heard and its code, then the code with one not.
+    let rows: [(&[&str], &str, i32, i32); 11] = [
+        (&["list", "deploy"], "no operation `deploy` here", 2, 1),
+        (&["secrets"], "no credentials are carried", 0, 0),
+        (
+            &["secrets", "build"],
+            "`build` carries no credentials",
+            0,
+            1,
+        ),
+        (&["status"], "no operation is running", 0, 0),
+        (&["status", "7"], "invocation 7 is not running", 0, 1),
+        (&["status", "build"], "`build` is not running", 0, 1),
+        (&["logs"], "no invocations recorded", 0, 0),
+        (&["logs", "7"], "no invocation 7 recorded", 0, 1),
+        (
+            &["logs", "build"],
+            "no invocation of `build` recorded",
+            0,
+            1,
+        ),
+        // Asked of a session that declares nothing, not of the one that declares `build`.
+        (&["list"], "no declared operations", 0, 0),
+        (&["list", "build"], "no declared operations", 0, 1),
+    ];
+    let mut failures = Vec::new();
+    for silent in [false, true] {
+        for (args, phrase, heard, unheard) in &rows {
+            let dir = TmpDir::new("l");
+            let data = dir.path();
+            let (one, other) = (Standin::new(), Standin::new());
+            let inventory = match *phrase == "no declared operations" {
+                true => holds_nothing,
+                false => declares_build,
+            };
+            serve_task_socket(data, one.pid(), "log.sock", holds_nothing);
+            serve_task_socket(data, one.pid(), "control.sock", inventory);
+            let answer = if silent { says_nothing } else { holds_nothing };
+            serve_task_socket(data, other.pid(), "log.sock", answer);
+            serve_task_socket(data, other.pid(), "control.sock", answer);
+
+            let out = run_view(
+                Command::new(env!("CARGO_BIN_EXE_sbx"))
+                    .arg("task")
+                    .args(*args)
+                    .env("XDG_DATA_HOME", data)
+                    .env_remove("SBX_TASK_SOCKET"),
+            );
+            let said = String::from_utf8_lossy(&out.stdout);
+            let err = String::from_utf8_lossy(&out.stderr);
+            let code = if silent { unheard } else { heard };
+            let announced =
+                |standin: &Standin| said.contains(&format!("session {} ", standin.pid()));
+            let named = err.contains(&format!("session {} did not answer", other.pid()));
+            if out.status.code() != Some(*code)
+                || (said.contains(phrase) || err.contains(phrase)) == silent
+                || named != silent
+                || !announced(&one)
+                || announced(&other) == silent
+            {
+                failures.push(format!(
+                    "{args:?}, {} heard, exited {:?}\nstdout: {said}\nstderr: {err}",
+                    if silent { "one" } else { "every one" },
+                    out.status.code()
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+/// Under `--json`, a refusal of `task result` names the invocation asked for, which the caller has
+/// to match it with: the plane's refusal carries no id, and a null one is what `task run` gives
+/// when no invocation exists.
+#[test]
+fn a_refused_result_names_the_invocation_asked_for() {
+    let dir = TmpDir::new("l");
+    let data = dir.path();
+    let standin = Standin::new();
+    let still_running: fn(&str) -> String = |command| match command {
+        "RESULT 7" => "err invocation 7 is still running\nok\n".into(),
+        _ => "err no such invocation or operation\n".into(),
+    };
+    serve_task_socket(data, standin.pid(), "log.sock", still_running);
+    serve_task_socket(data, standin.pid(), "control.sock", still_running);
+    let out = run_view(
+        Command::new(env!("CARGO_BIN_EXE_sbx"))
+            .args(["task", "result", "7", "--json"])
+            .env("XDG_DATA_HOME", data)
+            .env_remove("SBX_TASK_SOCKET"),
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(125), "{said}");
+    let doc: serde_json::Value = serde_json::from_str(&said).expect("one document");
+    assert_eq!(doc["id"], 7, "{doc}");
+    assert_eq!(doc["error"], "invocation 7 is still running", "{doc}");
+    assert!(doc["exit"].is_null(), "{doc}");
 }
 
 /// What a task verb writes on stdout about its session and the operation it was asked for is

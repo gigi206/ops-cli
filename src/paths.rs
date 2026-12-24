@@ -211,6 +211,13 @@ const DATA_ENTRIES: &[Entry] = &[
     },
 ];
 
+/// The directory name of every entry of the data directory, for the guard that has each one sorted
+/// into what a volume would strand and what it would not.
+#[cfg(test)]
+pub(crate) fn data_entry_names() -> impl Iterator<Item = &'static str> {
+    DATA_ENTRIES.iter().map(|e| e.rel)
+}
+
 /// What a data-directory subtree is for, keyed by its directory name, for a caller that enumerates
 /// the directory itself (`sbx store`) and wants to label what it found. `None` for an entry sbx does
 /// not document — enumeration stays the source of truth, so an unlisted entry is still reported,
@@ -230,6 +237,18 @@ const CONFIG_ENTRIES: &[Entry] = &[
         label: "apps/",
         rel: "apps",
         desc: "imported app profiles (one file per app)",
+        enumerate: Enumerate::Profiles,
+    },
+    Entry {
+        label: "bundles/",
+        rel: "bundles",
+        desc: "bundles an app names in `use` (one file per bundle)",
+        enumerate: Enumerate::Profiles,
+    },
+    Entry {
+        label: "net-groups/",
+        rel: "net-groups",
+        desc: "host groups a rule names as `@<name>` (one file per group)",
         enumerate: Enumerate::Profiles,
     },
 ];

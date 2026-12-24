@@ -38,7 +38,7 @@ rewrite no channel lock: `provision` re-runs the apps' bundle install steps, and
 ## The shared store
 
 `sbx` drives nix **daemonlessly**: no host `/nix`, no `nix-daemon`, no multi-user
-setup. It provisions the base userland (glibc, gcc, bash, coreutils, and more) into
+setup. It provisions the base userland (glibc, the C++ runtime, bash, coreutils, and more; no compiler) into
 its own user-owned store at `<data>/store/nix/store`, keeps each output alive with a
 gcroot, and binds that store **read-only** into a cage as `/nix`.
 
@@ -111,8 +111,11 @@ what a store actually holds and which backend put each root there. The disk arit
 above is what decides whether that matters: on a copy-on-write filesystem the second copy
 shares blocks with the first, and on ext4 it does not.
 
-The per-project directory also holds that project's resolution locks, `nixpkgs.lock` (a project channel pin), `tools.lock` (resolved `nix:` mise tools),
-and `flake-packages.lock` (pinned `flake:` packages). See
+The per-project directory also holds that project's resolution locks: `nixpkgs.lock` (a project
+channel pin), `nixpkgs-override.lock` (what a
+[one-shot `--nixpkgs`](../configuration/nixpkgs#one-shot-override) last resolved there), `tools.lock` (resolved `nix:` mise tools), `flake-packages.lock` (pinned `flake:`
+packages), one `<backend>-packages.lock` per prebuilt backend (`deb`, `appimage`, `tarball`,
+`binary`), and `distro.lock` (the project's own [`distro`](../configuration/distro) image). See
 [Directory layout](../concepts/directory-layout).
 
 ## nix and mise in the cage: the agent self-equips
@@ -123,10 +126,11 @@ project's own writable store rather than mutating the host:
 
 ```sh
 sbx mise install nix:jq                 # build jq into the project's store
-sbx mise use -g aqua:BurntSushi/ripgrep # install and activate a tool (on PATH next launch)
+sbx mise use -g aqua:BurntSushi/ripgrep # install and activate a tool (on PATH at the next `sbx run`)
 ```
 
-A tool installed with `mise use` is auto-on-PATH in later launches; a bare
+A tool installed with `mise use` is auto-on-PATH in later `sbx run` launches, not in an app's, which
+has a home of its own; a bare
 `sbx mise install` installs it but leaves it reachable only through `mise exec`. See
 [`tools` configuration](../configuration/tools) and the
 [`sbx mise` reference](../cli/mise).
@@ -147,8 +151,9 @@ otherwise have nowhere to read: the CA bundle above, a compiled UTF-8 **locale a
 (so accented text and filenames render instead of being byte-escaped), and the IANA
 **zone database** with an `/etc/localtime` pointing into it (so a program that resolves
 the local zone gets an answer rather than an error). None of them puts anything on the
-cage's `PATH`, and none discloses anything about the host: which zone the link names is
-the [`timezone`](../configuration/timezone) field's answer, and it reads `UTC` until you
+cage's `PATH`. The locale archive carries the host's own language beside English (see
+[`env`](../configuration/env)). The other two disclose nothing about the host: which zone the link
+names is the [`timezone`](../configuration/timezone) field's answer, and it reads `UTC` until you
 set it.
 
 ## A curated base toolset
@@ -169,14 +174,15 @@ it.
 
 ## The nix-ld shim for cross-glibc tools
 
-A tool pinned to a *different* nixpkgs channel than the base is built against a
-different glibc. To keep it running, the base userland provides a **nix-ld shim** at
-the standard loader path, `/lib64/ld-linux-x86-64.so.2` on x86_64 and
-`/lib/ld-linux-aarch64.so.1` on aarch64: a foreign binary that hard-codes it resolves
-the shim, which re-execs the real base loader named in `NIX_LD`, with the base libraries
-offered via `NIX_LD_LIBRARY_PATH` (never a global `LD_LIBRARY_PATH`).
-This is what lets a cross-channel [`nixpkgs`](../configuration/nixpkgs) pin work
-without an ABI skew.
+A nix-built tool names its own loader and glibc by store path, so one pinned to a *different*
+nixpkgs channel runs beside the base: nothing puts a glibc on a global `LD_LIBRARY_PATH`, which
+would break it.
+
+A **foreign** binary (an npm or pip artefact, a vendor's build) hard-codes the standard loader path
+instead, `/lib64/ld-linux-x86-64.so.2` on x86_64 and `/lib/ld-linux-aarch64.so.1` on aarch64. The
+base userland provides a **nix-ld shim** there, which re-execs the real base loader named in
+`NIX_LD`, with the base libraries offered via `NIX_LD_LIBRARY_PATH`. A foreign binary therefore runs
+on the base's glibc, whichever channel [`nixpkgs`](../configuration/nixpkgs) names.
 
 ## Engine independence (release option)
 

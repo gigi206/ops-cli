@@ -55,6 +55,9 @@ pub(crate) struct ConfigView {
     pub(crate) service: Vec<ServiceView>,
     /// Declared `[packages]` tools, each with its backend and trust verdict.
     pub(crate) packages: Vec<PackageView>,
+    /// The packages whose new releases are installed with no cooling-off period
+    /// (`accepts_fresh_releases`).
+    pub(crate) accepts_fresh_releases: Vec<String>,
     /// The project's mise file and whether it would be honored, when one is present.
     pub(crate) mise: Option<MiseView>,
     /// The tools the project's mise file declares (parsed only — nothing realised).
@@ -102,6 +105,9 @@ pub(crate) struct ConfigView {
     /// (`env VAR`, `file /abs/path`): never the credential, which this view is read out loud and
     /// serialised to JSON. `None` when the image is fetched anonymously, which is the usual case.
     pub(crate) distro_auth: Option<String>,
+    /// The commands that derive the userland from that image, in order: they run as root of it
+    /// while it is built, so what the cage runs on is the image and these.
+    pub(crate) distro_run: Vec<String>,
     /// The IANA zone the cage's clock reads in. Always a zone, never absent: the built-in
     /// `sandbox::binds::DEFAULT_ZONE` when no layer named one.
     pub(crate) timezone: String,
@@ -255,6 +261,7 @@ fn open_views(open: &std::collections::BTreeMap<String, super::OpenHandler>) -> 
                 super::OpenMode::Exec => "exec".to_string(),
                 super::OpenMode::Detach => "detach".to_string(),
             },
+            layer: None,
         })
         .collect()
 }
@@ -271,6 +278,10 @@ pub(crate) struct OpenView {
     pub(crate) cmd: String,
     /// `exec` or `detach`.
     pub(crate) mode: String,
+    /// `Override` for an entry a one-shot override set or replaced, in the view of one app; absent
+    /// everywhere else, where no single layer is told apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) layer: Option<ProvenanceView>,
 }
 
 /// Project a resolved service table for display, in name order.
@@ -293,6 +304,7 @@ fn service_views(
                 tcp: r.tcp,
                 timeout_secs: r.timeout.as_secs(),
             }),
+            layer: None,
         })
         .collect()
 }
@@ -312,6 +324,10 @@ pub(crate) struct ServiceView {
     pub(crate) enable: Option<String>,
     /// The readiness gate, when it has one.
     pub(crate) ready: Option<ServiceReadyView>,
+    /// `Override` for an entry a one-shot override set or replaced, in the view of one app; absent
+    /// everywhere else, where no single layer is told apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) layer: Option<ProvenanceView>,
 }
 
 /// A service's readiness gate, as displayed.
@@ -337,13 +353,14 @@ pub(crate) enum ProvenanceView {
     Override,
 }
 
-/// A [`BindView`] for an app overlay's bind: path and mode, no per-bind provenance (an app's
-/// binds are its own additions, not tracked per layer like the baseline's).
-fn app_bind_view(bind: &super::Bind) -> BindView {
+/// A [`BindView`] for an app overlay's bind: path and mode, with no provenance of its own (an app's
+/// binds are its own additions, not tracked per layer like the baseline's) but that of a one-shot
+/// override, `layer`.
+fn app_bind_view(bind: &super::Bind, layer: Option<ProvenanceView>) -> BindView {
     BindView {
         path: bind.path.display().to_string(),
         writable: bind.writable,
-        layer: None,
+        layer,
     }
 }
 
@@ -373,6 +390,10 @@ pub(crate) struct PackageView {
     /// The locked revision when this is a `flake:` package `sbx upgrade` has pinned; `None`
     /// for a floating flake package (no lock entry) or any non-flake backend.
     pub(crate) pinned_rev: Option<String>,
+    /// `Override` for an entry a one-shot override set or replaced, in the view of one app; absent
+    /// everywhere else, where no single layer is told apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) layer: Option<ProvenanceView>,
 }
 
 /// The project's mise files, each by its path in the project, and whether the project's trust
@@ -826,11 +847,20 @@ pub(crate) struct SecretView {
     /// Shown because it changes what a failure costs, and a reader who cannot see it here would
     /// have to open the file that declared the credential to learn it.
     pub(crate) optional: bool,
+    /// The programs the credential is injected for; empty for every program.
+    pub(crate) by: Vec<String>,
+    /// What a request from a program `by` does not name gets, `bare` or `deny` as a file spells it.
+    pub(crate) by_other: &'static str,
+    /// `Override` for an entry a one-shot override set or replaced, in the view of one app; absent
+    /// everywhere else, where no single layer is told apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) layer: Option<ProvenanceView>,
 }
 
 impl SecretView {
     /// The parenthesised detail the three listings share: how the value is formed, where it is
-    /// read from, and — when it is not the default — what an unresolvable credential costs.
+    /// read from, and — when it is not the default — what an unresolvable credential costs and which
+    /// programs it is kept to.
     ///
     /// One definition for the same reason [`secret_views`] is one projection: the baseline, the
     /// roster and the app detail are what a reader compares, and a field rendered in one of them
@@ -841,6 +871,14 @@ impl SecretView {
             // Named with its consequence: `optional` alone reads as "the request goes out without
             // it", which is the one thing that never happens.
             detail.push_str(", optional (destination denied)");
+        }
+        if !self.by.is_empty() {
+            let others = match self.by_other {
+                "deny" => "are refused",
+                _ => "go without it",
+            };
+            let by = self.by.join(", ");
+            detail.push_str(&format!(", only for {by} (other programs {others})"));
         }
         detail
     }
@@ -866,6 +904,10 @@ pub(crate) struct AppProvisionView {
 pub(crate) struct AppEnvVar {
     pub(crate) key: String,
     pub(crate) value: String,
+    /// `Override` for an entry a one-shot override set or replaced, in the view of one app; absent
+    /// everywhere else, where no single layer is told apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) layer: Option<ProvenanceView>,
 }
 
 /// An app overlay's own cgroup limit overrides, projected for display: only the fields the app
@@ -921,12 +963,17 @@ pub(crate) struct AppView {
     /// The auxiliary services this overlay adds over the baseline, its bundles' folded in beneath
     /// its own. The overlay's own set, on the same rule as its handlers.
     pub(crate) service: Vec<ServiceView>,
+    /// The operations this overlay declares, its bundles' among them. The overlay's own set, like
+    /// its services.
+    pub(crate) tasks: Vec<TaskView>,
     /// The packages this overlay declares — the same projection the baseline `packages` section
     /// carries (backend, locator, realisation, trust verdict, and a `flake:` pin), so an untrusted
     /// app package reads as withheld here exactly as it would be withheld at launch, and the
     /// backend is visible under `--details`. The overlay's own packages, not the baseline-merged
     /// set. A compact name list by default; each full line under `--details`.
     pub(crate) packages: Vec<PackageView>,
+    /// The packages this overlay lifts the cooling-off period of, its own like the packages.
+    pub(crate) accepts_fresh_releases: Vec<String>,
     /// The app's own network posture, when it set one, projected exactly as the baseline's is: an
     /// allowlist carries its rules, the always-allowed built-in set (the proxy unions it into
     /// whatever policy is in effect, so it is part of what `sbx app <name>` can reach, and a profile
@@ -934,6 +981,10 @@ pub(crate) struct AppView {
     /// surfaces, a traffic capture among them. The CLI shows it compactly by default and expands
     /// the rules under `--details`.
     pub(crate) network: Option<NetworkView>,
+    /// The app's own process/exec posture, when it set one; `None` inherits the baseline.
+    pub(crate) proc: Option<ProcView>,
+    /// The app's own refusal-notification policy, when it set one; `None` inherits the baseline.
+    pub(crate) notify: Option<NotifyView>,
     /// The app's own GUI posture, when it set one — the same [`GuiView`] the baseline `gui` field
     /// carries, so the overlay and the baseline render and serialize a display identically.
     pub(crate) gui: Option<GuiView>,
@@ -968,10 +1019,16 @@ pub(crate) struct AppView {
     pub(crate) fs_readonly: Vec<String>,
     /// The shapes this overlay scans for over the baseline — its *own* entries.
     pub(crate) fs_scan: Vec<String>,
+    /// The scan ceiling this overlay sets, when it sets one.
+    pub(crate) fs_scan_max_kb: Option<u64>,
+    /// The `[fs] git_writable` this overlay sets, when it sets one.
+    pub(crate) fs_git_writable: Option<bool>,
     /// The ssh-agent keys this overlay grants over the baseline — its *own* entries, not the
     /// baseline-merged set. Empty when it names none; the merge unions it with the baseline only for
     /// the launch itself.
     pub(crate) ssh_agent: Vec<String>,
+    /// Whether this overlay asks for every signature to be confirmed (`[ssh_agent] confirm`).
+    pub(crate) ssh_agent_confirm: bool,
     /// The cgroup limits this overlay overrides, when it tunes any — its *own* fields, not the
     /// baseline-merged set, so an app that changes nothing shows nothing.
     pub(crate) limits: Option<AppLimitsView>,
@@ -991,9 +1048,10 @@ pub(crate) struct AppView {
 /// declaration in that config file set it). This is what `sbx config show --app <name>` renders,
 /// and it answers "what does this app actually run with, and which of it did the app change?" — a
 /// view the compact baseline `apps:` section (overlay-own only) cannot give. Scalars carry their
-/// effective value plus a [`ProvenanceView`]; collections carry the overlay's *own* additions plus
-/// a count of how many baseline entries they inherit (never the inherited entries themselves —
-/// those live in the baseline `sbx config show`, one hop away).
+/// effective value plus a [`ProvenanceView`]; collections carry the overlay's *own* additions, the
+/// entries a one-shot override set or replaced, tagged so, and a count of how many baseline entries
+/// they inherit (never the inherited entries themselves — those live in the baseline
+/// `sbx config show`, one hop away).
 #[derive(Serialize)]
 pub(crate) struct AppDetailView {
     pub(crate) name: String,
@@ -1080,6 +1138,8 @@ pub(crate) struct AppDetailView {
     /// The packages this app declares (its own), and the count it inherits from the baseline.
     pub(crate) packages: Vec<PackageView>,
     pub(crate) packages_inherited: usize,
+    /// The packages whose cooling-off period is lifted for this app: its own ∪ the baseline's.
+    pub(crate) accepts_fresh_releases: Vec<String>,
     /// The nixpkgs channel this app's launch resolves against — the same decision the launch makes
     /// (`sandbox::app` → `prepare_with` → `effective_lock_target`), carried here because it is what
     /// the app's `nix:` packages and its base userland are built from, and nothing else in this
@@ -1103,6 +1163,10 @@ pub(crate) struct AppDetailView {
     /// The auxiliary services in effect for this app, its own folded over the baseline's — what the
     /// launch would actually start, which is what someone asking "what else is running?" wants.
     pub(crate) service: Vec<ServiceView>,
+    /// The operations this app declares, its bundles' among them, and the count it inherits from
+    /// the baseline.
+    pub(crate) tasks: Vec<TaskView>,
+    pub(crate) tasks_inherited: usize,
     /// Notes about what this app's resolution dropped or ignored.
     pub(crate) notes: Vec<String>,
     /// What the loader said about the **files** it read, carried here rather than dropped.
@@ -1126,9 +1190,10 @@ pub(crate) fn build_overridden(cwd: &Path, cli: &super::CliOverrides) -> ConfigV
     assemble(cwd, super::Source::All, cli)
 }
 
-/// Fold the one-shot override of a launch given the flags `cli` (none, for a view of the ambient
-/// `SBX_CONFIG`/`SBX_ENV_*` and the `SBX_*` typed variables alone) into a resolved configuration, so a view of it does not lie about what a launch in this
-/// environment would do. Its values then carry the `override` provenance tag.
+/// Fold the one-shot override of a launch given the flags `cli` into a resolved configuration, so a
+/// view of it does not lie about what a launch in this environment would do. Without a flag, the
+/// override is the ambient one: `SBX_CONFIG`, `SBX_ENV_*` and the `SBX_*` typed variables. Its
+/// values then carry the `override` provenance tag.
 ///
 /// Every way this can go wrong leaves a note rather than silence, because a view that quietly drops
 /// the override shows a posture the launch would not have. There are three:
@@ -1140,9 +1205,6 @@ pub(crate) fn build_overridden(cwd: &Path, cli: &super::CliOverrides) -> ConfigV
 ///   - it parses but a **value** is not one this configuration accepts: the baseline stands and the
 ///     error is noted, since pretending a bad value took effect is the other half of the same lie;
 ///   - it is **empty**: nothing to fold and nothing to say.
-///
-/// Per-invocation CLI flags are not previewed (run the launch to see them); passing default (empty)
-/// CLI overrides reads only the ambient environment.
 pub(super) fn apply_one_shot(resolved: &mut Resolved, cwd: &Path, cli: &super::CliOverrides) {
     let ov = match super::overrides::collect(cli) {
         Ok(ov) => ov,
@@ -1263,18 +1325,10 @@ fn assemble(cwd: &Path, source: super::Source, cli: &super::CliOverrides) -> Con
         .iter()
         .map(|(name, app)| {
             // The app's effective network decides whether its credentials inject — the same posture
-            // the launch enforces. Pass it so the compact roster agrees with the launch (and the
-            // `--app` detail view), never claiming an injection a narrowed network drops.
-            let launched =
-                launched_config(&unoverridden, name, with_override.then_some((cwd, cli)));
-            let eff_network = launched.map_or_else(|| resolved.network.clone(), |l| l.network);
-            app_view(
-                name,
-                app,
-                &eff_network,
-                &resolved.declared_secrets,
-                &flake_pins,
-            )
+            // the launch enforces. Read off the launch so the compact roster agrees with it (and
+            // with the `--app` detail view), never claiming an injection a narrowed network drops.
+            let launched = launched_config(&unoverridden, app, with_override.then_some((cwd, cli)));
+            app_view(name, app, &launched, &flake_pins)
         })
         .collect();
 
@@ -1302,6 +1356,7 @@ fn assemble(cwd: &Path, source: super::Source, cli: &super::CliOverrides) -> Con
         open: open_views(&resolved.open),
         service: service_views(&resolved.service),
         packages,
+        accepts_fresh_releases: resolved.accepts_fresh_releases.clone(),
         plugins,
         mise,
         tools,
@@ -1324,6 +1379,7 @@ fn assemble(cwd: &Path, source: super::Source, cli: &super::CliOverrides) -> Con
         distro: resolved.distro.clone(),
         distro_origin: resolved.distro_origin.into(),
         distro_auth: resolved.distro_auth.as_ref().map(|s| s.describe()),
+        distro_run: resolved.distro_run.clone(),
         // The view reports the zone the cage will actually run in, so an unset field reads as the
         // built-in default rather than as a blank — the cage always has one.
         timezone: resolved
@@ -1386,12 +1442,11 @@ fn device_paths(devices: &[std::path::PathBuf]) -> Vec<String> {
     devices.iter().map(|p| p.display().to_string()).collect()
 }
 
-/// Project the declared operations for the static view. Ordering is the resolver's, which already
-/// folds an app's and a bundle's blocks onto the baseline, so the list reads as the launch would
-/// offer it.
-fn task_views(tasks: &[super::TaskSpec]) -> Vec<TaskView> {
+/// Project the declared operations for the static view, in the resolver's order, which is the one
+/// the launch offers them in.
+fn task_views<'a>(tasks: impl IntoIterator<Item = &'a super::TaskSpec>) -> Vec<TaskView> {
     tasks
-        .iter()
+        .into_iter()
         .map(|t| TaskView {
             name: t.name.clone(),
             description: t.description.clone(),
@@ -1430,6 +1485,7 @@ fn package_view(p: &super::Package, flake_pins: &BTreeMap<String, String>) -> Pa
         trusted,
         withheld_reason: (!trusted).then(|| super::untrusted_reason(p.state).to_string()),
         pinned_rev: flake_pinned_rev(&p.backend, flake_pins),
+        layer: None,
     }
 }
 
@@ -1509,10 +1565,15 @@ fn nixpkgs_channel(cwd: &Path, resolved: &Resolved, app: Option<&str>) -> Channe
             locked_rev: target.locked_revision(),
         };
     }
-    let (source, origin) = match (&resolved.nixpkgs_project, &resolved.nixpkgs_global) {
-        (Some(p), _) => (p.as_str(), "project pin"),
-        (None, Some(g)) => (g.as_str(), "global"),
-        (None, None) => ("nixos-unstable", "default"),
+    let (source, origin) = match (
+        &resolved.nixpkgs_override,
+        &resolved.nixpkgs_project,
+        &resolved.nixpkgs_global,
+    ) {
+        (Some(o), _, _) => (o.as_str(), "override"),
+        (None, Some(p), _) => (p.as_str(), "project pin"),
+        (None, None, Some(g)) => (g.as_str(), "global"),
+        (None, None, None) => ("nixos-unstable", "default"),
     };
     ChannelView {
         source: source.to_string(),
@@ -1649,20 +1710,19 @@ fn limits_view(limits: &sandbox::cgroup::Limits, origin: &super::LimitsOrigin) -
     }
 }
 
-/// Project one app overlay for display: its command, home scope, and the gated fields it adds.
+/// Project one app overlay for display: its command, home scope, and the gated fields it adds. What
+/// the app launches with, `launched` ([`launched_config`]), decides whether its credentials inject.
 fn app_view(
     name: &str,
     app: &super::ResolvedApp,
-    eff_network: &NetworkPolicy,
-    baseline_secrets: &[super::HeaderSecret],
+    launched: &Resolved,
     flake_pins: &BTreeMap<String, String>,
 ) -> AppView {
     // A credential injects only under an allowlist (the proxy that performs it). When the app's
     // effective network is anything else, the launch injects none, so the roster shows none too —
     // the same posture `enforce_secret_posture` applies at merge, kept consistent across views.
-    let injects = matches!(eff_network, NetworkPolicy::Allowlist(_));
-    let mut notes = app.warnings.clone();
-    notes.extend(app_secret_posture(baseline_secrets, app, eff_network).1);
+    let injects = matches!(launched.network, NetworkPolicy::Allowlist(_));
+    let (notes, _) = app_notes(app, launched);
     // The roster shows the app's *own* network overlay; apply its read-by-default verb posture
     // (`default_methods`) to a clone so the expanded rules render the verbs the launch enforces —
     // matching `config show --app` and `net rules --app`, not the un-narrowed declared form.
@@ -1676,6 +1736,7 @@ fn app_view(
         name: name.to_string(),
         open: open_views(&app.open),
         service: service_views(&app.service),
+        tasks: task_views(&app.tasks),
         cmd: (!app.cmd.is_empty()).then(|| display_argv(&app.cmd)),
         contract: contract_view(app),
         provisions: app
@@ -1696,15 +1757,23 @@ fn app_view(
             .map(|(key, value)| AppEnvVar {
                 key: key.clone(),
                 value: value.clone(),
+                layer: None,
             })
             .collect(),
-        binds: app.binds.iter().map(app_bind_view).collect(),
+        binds: app
+            .binds
+            .iter()
+            .map(|bind| app_bind_view(bind, None))
+            .collect(),
         packages: app
             .packages
             .iter()
             .map(|p| package_view(p, flake_pins))
             .collect(),
+        accepts_fresh_releases: app.accepts_fresh_releases.clone(),
         network: app_network.as_ref().map(network_view),
+        proc: app.proc.as_ref().map(proc_view),
+        notify: app.notify.as_ref().map(notify_view),
         gui: app.gui.as_ref().map(|g| match g {
             super::GuiPolicy::Wayland => GuiView::Wayland,
             super::GuiPolicy::Offscreen => GuiView::Offscreen,
@@ -1720,7 +1789,10 @@ fn app_view(
         fs_deny: app.fs.deny.clone(),
         fs_readonly: app.fs.readonly.clone(),
         fs_scan: app.fs.scan.clone(),
+        fs_scan_max_kb: app.fs.scan_max_kb,
+        fs_git_writable: app.fs.git_writable,
         ssh_agent: app.ssh_agent.clone(),
+        ssh_agent_confirm: app.ssh_agent_confirm,
         limits: app_limits_view(&app.limits),
         secrets: if injects {
             secret_views(&app.secrets)
@@ -1731,21 +1803,14 @@ fn app_view(
     }
 }
 
-/// What `merge_app`'s posture check makes of an app's credentials under its effective network:
-/// whether it drops every one of them, the baseline's and the app's, and the note it leaves when it
-/// does. One answer for the roster and the detail view, so one app reads the same in both.
-fn app_secret_posture(
-    baseline_secrets: &[super::HeaderSecret],
-    app: &super::ResolvedApp,
-    eff_network: &NetworkPolicy,
-) -> (bool, Vec<String>) {
-    let mut eff_secrets = baseline_secrets.to_vec();
-    eff_secrets.extend(app.secrets.iter().cloned());
-    let mut notes = Vec::new();
-    super::enforce_secret_posture(eff_network, &mut eff_secrets, &mut notes);
-    let dropped =
-        eff_secrets.is_empty() && !(baseline_secrets.is_empty() && app.secrets.is_empty());
-    (dropped, notes)
+/// What the launch of one app, `launched`, says of the app itself, then what it says of the files
+/// and of the override: the notes of the app's own resolution and the one its network leaves when it
+/// drops every credential, apart from the rest. One answer for the roster and the detail view, so
+/// one app reads the same in both.
+fn app_notes(app: &super::ResolvedApp, launched: &Resolved) -> (Vec<String>, Vec<String>) {
+    let of_app =
+        |said: &String| app.warnings.contains(said) || super::is_secret_posture_warning(said);
+    launched.warnings.iter().cloned().partition(of_app)
 }
 
 /// Project a resolved credential list for display: which header carries it, where it goes, the
@@ -1757,16 +1822,21 @@ fn app_secret_posture(
 /// of them and not the others would show the same credential two different ways. *Which* list a
 /// view shows is the part that genuinely differs, so that stays with each caller.
 fn secret_views(secrets: &[super::HeaderSecret]) -> Vec<SecretView> {
-    secrets
-        .iter()
-        .map(|s| SecretView {
-            header: s.headers().join(", "),
-            to: s.to.to_string(),
-            shape: s.shape_label(),
-            sources: s.describe_sources(),
-            optional: s.optional,
-        })
-        .collect()
+    secrets.iter().map(|s| secret_view(s, None)).collect()
+}
+
+/// One credential of [`secret_views`], `layer` being that of a one-shot override that set it.
+fn secret_view(s: &super::HeaderSecret, layer: Option<ProvenanceView>) -> SecretView {
+    SecretView {
+        header: s.headers().join(", "),
+        to: s.to.to_string(),
+        shape: s.shape_label(),
+        sources: s.describe_sources(),
+        optional: s.optional,
+        by: s.by.clone(),
+        by_other: s.by_other.as_str(),
+        layer,
+    }
 }
 
 /// Project an app overlay's *own* limit overrides — only the fields it set — or `None` when it
@@ -1794,15 +1864,13 @@ pub(crate) fn build_app_overridden(
     name: &str,
     cli: &super::CliOverrides,
 ) -> Option<AppDetailView> {
-    let unoverridden = super::load(cwd);
-    // The same ambient override the full view folds in, for the same reason: an app inherits every
-    // field it does not set from the baseline, so a `SBX_NET` in the reader's shell decides the
-    // posture this view is reporting. Without it `sbx config show --app <name>` named a network the
-    // launch would not use — the one view where an app's inherited fields are the whole point.
-    let mut resolved = unoverridden.clone();
-    apply_one_shot(&mut resolved, cwd, cli);
-    let launched = launched_config(&unoverridden, name, Some((cwd, cli)))?;
+    let resolved = super::load(cwd);
     let app = resolved.apps.get(name)?;
+    let merged = launched_config(&resolved, app, None);
+    // The same ambient override the full view folds in, for the same reason: a launch applies it
+    // last, so a `SBX_NET` in the reader's shell decides the posture this view is reporting, and a
+    // `SBX_ENV_*` one of the app's own variables.
+    let launched = launched_config(&resolved, app, Some((cwd, cli)));
     // Pinned identities keyed by a package's locator: flake refs → revision, deb/appimage URLs →
     // short content hash. Keys almost never collide across backends (a `.deb` URL, an `.AppImage`
     // URL, and a flake ref look nothing alike); the one overlap is a `github:<owner>/<repo>` locator
@@ -1818,268 +1886,128 @@ pub(crate) fn build_app_overridden(
         cwd,
         name,
         app,
-        &resolved,
+        &merged,
         &launched,
         &flake_pins,
     ))
 }
 
-/// The configuration `sbx app <name>` launches with, in the launch's order: the app's overlay
-/// folded onto the baseline, then the one-shot override of `over`, a directory and the flags given
-/// there. `None` when no such app is declared.
+/// The configuration `sbx app <name>` launches with, in the launch's order: the overlay of that
+/// app, `app`, folded onto the baseline, then the one-shot override of `over`, a directory and the
+/// flags given there.
 ///
 /// Built rather than inferred, because an override's postures are made from the ones they replace
 /// (a bare `--proc` mode keeps the lists below it, a `[notify]` mode keeps `repeat_after`, a
 /// mode-less `[network]` keeps the mode): at launch that is the app's, not the baseline's.
 pub(super) fn launched_config(
     unoverridden: &Resolved,
-    name: &str,
+    app: &super::ResolvedApp,
     over: Option<(&Path, &super::CliOverrides)>,
-) -> Option<Resolved> {
+) -> Resolved {
     let mut launched = unoverridden.clone();
-    let app = launched.apps.remove(name)?;
-    launched.merge_app(app);
+    launched.merge_app(app.clone());
     if let Some((cwd, cli)) = over {
         apply_one_shot(&mut launched, cwd, cli);
     }
-    Some(launched)
+    launched
 }
 
-/// Project one app's effective configuration plus per-field provenance: a scalar the app set is
-/// attributed to its app layer, one it left alone is `Inherited` and shows the baseline's value;
-/// collections carry the overlay's own entries and a count of the baseline entries they inherit
-/// (those a same-key overlay entry shadows are not counted as inherited). Credentials additionally
-/// mirror the launch's secret-vs-network posture: when the effective network is not an allowlist,
-/// the launch injects none, so the view reports none (and carries the same drop note).
+/// Project one app's effective configuration plus per-field provenance. Every value is read off
+/// `launched`, what `sbx app <name>` launches with, and never folded again here: a second fold is a
+/// second set of precedence rules, and the one that disagrees with the launch is the one a reader is
+/// shown. `merged` is the same configuration before the one-shot override, which is what tells the
+/// entries of a collection the override made.
+///
+/// A scalar the app set is attributed to its app layer, one it left alone is `Inherited`; a
+/// collection carries the overlay's own entries and those of the override, and a count of the
+/// baseline entries they inherit.
 fn app_detail_view(
     cwd: &Path,
     name: &str,
     app: &super::ResolvedApp,
-    baseline: &Resolved,
+    merged: &Resolved,
     launched: &Resolved,
     flake_pins: &BTreeMap<String, String>,
 ) -> AppDetailView {
-    // Effective network/GUI: the app's own posture when it set one, else the baseline's — then the
-    // app's read-by-default verb posture applied to it, mirroring `merge_app` so the detail view
-    // shows the verbs the launch enforces (the merge_app-agreement guard pins this).
-    let (mut eff_network, network_origin) = launched_scalar(
-        app.network.as_ref(),
-        app.network_origin,
-        &baseline.network,
-        baseline.network_origin,
-        (&launched.network, launched.network_origin),
-    );
-    // A one-shot posture replaces the merged network after the app's verbs were applied to it, so
-    // they apply only to a network the override left alone.
-    if !overridden(launched.network_origin)
-        && let NetworkPolicy::Allowlist(policy) = &mut eff_network
-    {
-        policy.apply_default_methods(&app.default_methods);
-    }
-    let network = network_view(&eff_network);
-    // The handlers the launch would freeze: the baseline's, with the app's folded over by scheme —
-    // the same rule `merge_app` applies, so the view and the cage agree on what answers a link.
-    let mut eff_open = baseline.open.clone();
-    eff_open.extend(app.open.clone());
-    // The services the launch would start, folded on the same rule and for the same reason: a
-    // reader asking what else runs beside this app wants the answer, not this layer's delta.
-    let mut eff_service = baseline.service.clone();
-    eff_service.extend(app.service.clone());
-    let (eff_proc, proc_origin) = launched_scalar(
-        app.proc.as_ref(),
-        app.proc_origin,
-        &baseline.proc,
-        baseline.proc_origin,
-        (&launched.proc, launched.proc_origin),
-    );
-    let proc = proc_view(&eff_proc);
-    let (eff_notify, notify_origin) = launched_scalar(
-        app.notify.as_ref(),
-        app.notify_origin,
-        &baseline.notify,
-        baseline.notify_origin,
-        (&launched.notify, launched.notify_origin),
-    );
-    let notify = notify_view(&eff_notify);
-    let (eff_gui, gui_origin) = launched_scalar(
-        app.gui.as_ref(),
-        app.gui_origin,
-        &baseline.gui,
-        baseline.gui_origin,
-        (&launched.gui, launched.gui_origin),
-    );
-    let gui = match eff_gui {
-        super::GuiPolicy::Wayland => GuiView::Wayland,
-        super::GuiPolicy::Offscreen => GuiView::Offscreen,
-        super::GuiPolicy::None => GuiView::None,
-    };
-    let (eff_gpu, gpu_origin) = launched_scalar(
-        app.gpu.as_ref(),
-        app.gpu_origin,
-        &baseline.gpu,
-        baseline.gpu_origin,
-        (&launched.gpu, launched.gpu_origin),
-    );
-    let (eff_allow_insecure_http, allow_insecure_http_origin) = launched_scalar(
-        app.allow_insecure_http.as_ref(),
-        app.allow_insecure_http_origin,
-        &baseline.allow_insecure_http,
-        baseline.allow_insecure_http_origin,
-        (
-            &launched.allow_insecure_http,
-            launched.allow_insecure_http_origin,
-        ),
-    );
-    let (eff_audio, audio_origin) = launched_scalar(
-        app.audio.as_ref(),
-        app.audio_origin,
-        &baseline.audio,
-        baseline.audio_origin,
-        (&launched.audio, launched.audio_origin),
-    );
-    let (eff_dbus, dbus_origin) = launched_scalar(
-        app.dbus.as_ref(),
-        app.dbus_origin,
-        &baseline.dbus,
-        baseline.dbus_origin,
-        (&launched.dbus, launched.dbus_origin),
-    );
-
-    // Effective forward: the app's own ports ∪ the baseline's — the same union `merge_app`
-    // performs — with the origin `Inherited` when the app added none of its own.
-    let mut eff_forward = baseline.forward.clone();
-    super::union_forward(&mut eff_forward, app.forward.clone());
-    let forward_origin = origin_or_inherited(
-        !app.forward.is_empty(),
-        app.forward_origin,
-        baseline.forward_origin,
-    );
-
-    // Effective seccomp: the app's own relaxation ∪ the baseline's — the same union `merge_app`
-    // performs — with the origin `Inherited` when the app added none of its own.
-    let mut eff_seccomp = baseline.seccomp.clone();
-    eff_seccomp.union(&app.seccomp);
-    let seccomp_origin = origin_or_inherited(
-        !app.seccomp.is_empty(),
-        app.seccomp_origin,
-        baseline.seccomp_origin,
-    );
-
-    // Effective devices: the app's own grant ∪ the baseline's — the same union `merge_app` performs
-    // — with the origin `Inherited` when the app added none of its own.
-    let mut eff_devices = baseline.devices.clone();
-    super::union_devices(&mut eff_devices, app.devices.clone());
-    let devices_origin = origin_or_inherited(
-        !app.devices.is_empty(),
-        app.devices_origin,
-        baseline.devices_origin,
-    );
-    // Effective masks: the app's own ∪ the baseline's — the same union `merge_app` performs, and
-    // the same direction (an app closes more, never less).
-    let mut eff_fs = baseline.fs.clone();
-    eff_fs.union(app.fs.clone());
-    let fs_origin = origin_or_inherited(
-        !app.fs.declares_nothing(),
-        app.fs_origin,
-        baseline.fs_origin,
-    );
-
-    // Effective ssh-agent grant: the app's own ∪ the baseline's — the same union `merge_app`
-    // performs — with the origin `Inherited` when the app named no key of its own.
-    let mut eff_ssh_agent = baseline.ssh_agent.clone();
-    super::union_ssh_agent(&mut eff_ssh_agent, app.ssh_agent.clone());
-    let ssh_agent_origin = origin_or_inherited(
-        !app.ssh_agent.is_empty(),
-        app.ssh_agent_origin,
-        baseline.ssh_agent_origin,
-    );
-
-    // Effective limits: the app's overrides folded onto the baseline; each field's origin is the
-    // app's when it set the field, else inherited from the baseline. A field a one-shot override
-    // set holds the launch's value, since the launch applies the override after the app's.
-    let mut eff_limits = baseline.limits.clone();
-    super::overlay_limits(&mut eff_limits, app.limits.clone());
-    let limit = |eff: (String, bool),
-                 launched_value: (String, bool),
-                 launched_origin: super::Provenance,
-                 set: bool,
-                 origin: super::Provenance,
-                 baseline_origin: super::Provenance| {
-        if overridden(launched_origin) {
-            LimitView {
-                value: launched_value.0,
-                origin: ProvenanceView::Override,
-            }
-        } else {
-            LimitView {
-                value: eff.0,
-                origin: origin_or_inherited(set, origin, baseline_origin),
-            }
-        }
-    };
+    let origin = app_field_origin;
+    let own = &app.limits_origin;
+    let from = &launched.limits_origin;
+    let limit = |(value, _): (String, bool), origin: ProvenanceView| LimitView { value, origin };
     let limits = LimitsView {
         memory_high: limit(
-            eff_limits.memory_high(),
             launched.limits.memory_high(),
-            launched.limits_origin.memory_high,
-            app.limits.memory_high.is_some(),
-            app.limits_origin.memory_high,
-            baseline.limits_origin.memory_high,
+            origin(
+                app.limits.memory_high.is_some(),
+                own.memory_high,
+                from.memory_high,
+            ),
         ),
         memory_max: limit(
-            eff_limits.memory_max(),
             launched.limits.memory_max(),
-            launched.limits_origin.memory_max,
-            app.limits.memory_max.is_some(),
-            app.limits_origin.memory_max,
-            baseline.limits_origin.memory_max,
+            origin(
+                app.limits.memory_max.is_some(),
+                own.memory_max,
+                from.memory_max,
+            ),
         ),
         tasks_max: limit(
-            eff_limits.tasks_max(),
             launched.limits.tasks_max(),
-            launched.limits_origin.tasks_max,
-            app.limits.tasks_max.is_some(),
-            app.limits_origin.tasks_max,
-            baseline.limits_origin.tasks_max,
+            origin(
+                app.limits.tasks_max.is_some(),
+                own.tasks_max,
+                from.tasks_max,
+            ),
         ),
     };
 
-    // Collections: the overlay's own entries, plus how many baseline entries are inherited. A
-    // baseline entry shadowed by a same-key/-name/-target overlay entry is not inherited (it is the
-    // app's own) — `merge_app` dedups env/packages/binds and folds secrets through the same
-    // destination-and-shared-header upsert, so the inherited counts mirror that.
-    let env_inherited = baseline
-        .env
+    // A baseline entry shadowed by a same-key/-name/-path overlay entry is not inherited: what the
+    // launch holds under that key is the app's own.
+    let (env, env_inherited) = listed(&launched.env, &merged.env, |(key, _)| {
+        app.env.iter().any(|(own, _)| own == key)
+    });
+    let (binds, binds_inherited) = listed(&launched.binds, &merged.binds, |bind| {
+        app.binds.iter().any(|own| own.path == bind.path)
+    });
+    let (packages, packages_inherited) = listed(&launched.packages, &merged.packages, |package| {
+        app.packages.iter().any(|own| own.name == package.name)
+    });
+    // What the launch injects, which is nothing under a network that is not an allowlist. A
+    // credential an override replaces, or one a faulty entry was written to replace, is in neither
+    // list.
+    let (secrets, secrets_inherited) = listed(&launched.secrets, &merged.declared_secrets, |s| {
+        app.secrets.contains(s)
+    });
+    // No override carries an operation, so each is the app's or the baseline's.
+    let (tasks, inherited): (Vec<_>, Vec<_>) = launched
+        .tasks
         .iter()
-        .filter(|(k, _)| !app.env.iter().any(|(ak, _)| ak == k))
-        .count();
-    let packages_inherited = baseline
-        .packages
-        .iter()
-        .filter(|p| !app.packages.iter().any(|ap| ap.name == p.name))
-        .count();
-
-    // Effective credentials mirror `merge_app`: the baseline's plus the app's, then
-    // `enforce_secret_posture` clears *all* of them when the effective network is not an
-    // allowlist (the proxy that injects them runs only under one). Reproduce that check so the
-    // count — and the note — match what `sbx app <name>` would actually inject; otherwise the
-    // view over-reports credentials an app silently drops by narrowing its network.
-    let (_, secret_notes) = app_secret_posture(&baseline.declared_secrets, app, &eff_network);
-    // Read off what the launch injects rather than folded again here: a credential an override
-    // replaces, or one a faulty entry was written to replace, is in neither list.
-    let (own_secrets, inherited_secrets): (Vec<_>, Vec<_>) = launched
-        .secrets
-        .iter()
-        .cloned()
-        .partition(|secret| app.secrets.contains(secret));
-    let mut notes = app.warnings.clone();
-    notes.extend(secret_notes);
+        .partition(|task| app.tasks.iter().any(|own| own.name == task.name));
+    let tasks_inherited = inherited.len();
+    // The handlers and the services are listed whole, so each is only tagged: one the override set
+    // or replaced is not in `merged` as it is.
+    let mut open = open_views(&launched.open);
+    for view in &mut open {
+        let name = &view.scheme;
+        let kept = launched.open.get(name) == merged.open.get(name);
+        view.layer = (!kept).then_some(ProvenanceView::Override);
+    }
+    let mut service = service_views(&launched.service);
+    for view in &mut service {
+        let name = &view.name;
+        let kept = launched.service.get(name) == merged.service.get(name);
+        view.layer = (!kept).then_some(ProvenanceView::Override);
+    }
+    let (notes, warnings) = app_notes(app, launched);
+    let fs = &launched.fs;
 
     AppDetailView {
         name: name.to_string(),
         cwd: cwd.display().to_string(),
-        open: open_views(&eff_open),
-        service: service_views(&eff_service),
+        // The handlers and the services in effect, the baseline's included: a reader asking what
+        // answers a link, or what else runs beside this app, wants the answer, not this layer's
+        // delta.
+        open,
+        service,
         cmd: (!app.cmd.is_empty()).then(|| display_argv(&app.cmd)),
         cmd_origin: app.cmd_origin.into(),
         contract: contract_view(app),
@@ -2098,122 +2026,158 @@ fn app_detail_view(
         home_scope_origin: app
             .home_scope_origin
             .map_or(ProvenanceView::Default, Into::into),
-        network,
-        network_origin,
-        proc,
-        proc_origin,
-        notify,
-        notify_origin,
-        gui,
-        gui_origin,
-        gpu: eff_gpu,
-        gpu_origin,
-        allow_insecure_http: eff_allow_insecure_http,
-        allow_insecure_http_origin,
-        audio: eff_audio,
-        audio_origin,
-        dbus: eff_dbus,
-        dbus_origin,
-        forward: eff_forward,
-        forward_origin,
-        seccomp: eff_seccomp.tokens(),
-        seccomp_origin,
-        devices: device_paths(&eff_devices),
-        devices_origin,
-        fs_git_writable: eff_fs.git_writable(),
-        fs_deny: eff_fs.deny,
-        fs_readonly: eff_fs.readonly,
-        fs_scan: eff_fs.scan,
-        fs_scan_max_kb: eff_fs.scan_max_kb,
-        fs_origin,
-        ssh_agent: eff_ssh_agent,
-        ssh_agent_origin,
-        // ORed, like the merge: an app may ask for the prompt, and cannot remove the baseline's.
-        ssh_agent_confirm: baseline.ssh_agent_confirm || app.ssh_agent_confirm,
+        network: network_view(&launched.network),
+        network_origin: origin(
+            app.network.is_some(),
+            app.network_origin,
+            launched.network_origin,
+        ),
+        proc: proc_view(&launched.proc),
+        proc_origin: origin(app.proc.is_some(), app.proc_origin, launched.proc_origin),
+        notify: notify_view(&launched.notify),
+        notify_origin: origin(
+            app.notify.is_some(),
+            app.notify_origin,
+            launched.notify_origin,
+        ),
+        gui: match launched.gui {
+            super::GuiPolicy::Wayland => GuiView::Wayland,
+            super::GuiPolicy::Offscreen => GuiView::Offscreen,
+            super::GuiPolicy::None => GuiView::None,
+        },
+        gui_origin: origin(app.gui.is_some(), app.gui_origin, launched.gui_origin),
+        gpu: launched.gpu,
+        gpu_origin: origin(app.gpu.is_some(), app.gpu_origin, launched.gpu_origin),
+        allow_insecure_http: launched.allow_insecure_http,
+        allow_insecure_http_origin: origin(
+            app.allow_insecure_http.is_some(),
+            app.allow_insecure_http_origin,
+            launched.allow_insecure_http_origin,
+        ),
+        audio: launched.audio,
+        audio_origin: origin(app.audio.is_some(), app.audio_origin, launched.audio_origin),
+        dbus: launched.dbus,
+        dbus_origin: origin(app.dbus.is_some(), app.dbus_origin, launched.dbus_origin),
+        forward: launched.forward.clone(),
+        forward_origin: origin(
+            !app.forward.is_empty(),
+            app.forward_origin,
+            launched.forward_origin,
+        ),
+        seccomp: launched.seccomp.tokens(),
+        seccomp_origin: origin(
+            !app.seccomp.is_empty(),
+            app.seccomp_origin,
+            launched.seccomp_origin,
+        ),
+        devices: device_paths(&launched.devices),
+        devices_origin: origin(
+            !app.devices.is_empty(),
+            app.devices_origin,
+            launched.devices_origin,
+        ),
+        fs_git_writable: fs.git_writable(),
+        fs_deny: fs.deny.clone(),
+        fs_readonly: fs.readonly.clone(),
+        fs_scan: fs.scan.clone(),
+        fs_scan_max_kb: fs.scan_max_kb,
+        fs_origin: origin(
+            !app.fs.declares_nothing(),
+            app.fs_origin,
+            launched.fs_origin,
+        ),
+        ssh_agent: launched.ssh_agent.clone(),
+        ssh_agent_origin: origin(
+            !app.ssh_agent.is_empty(),
+            app.ssh_agent_origin,
+            launched.ssh_agent_origin,
+        ),
+        ssh_agent_confirm: launched.ssh_agent_confirm,
         limits,
-        env: app
-            .env
-            .iter()
-            .map(|(key, value)| AppEnvVar {
+        env: env
+            .into_iter()
+            .map(|((key, value), layer)| AppEnvVar {
                 key: key.clone(),
                 value: value.clone(),
+                layer,
             })
             .collect(),
         env_inherited,
-        binds: app.binds.iter().map(app_bind_view).collect(),
-        // Inherited baseline binds are those whose path the app does not shadow — the same
-        // path-keyed union `merge_app` performs, so the count matches what the launch mounts.
-        binds_inherited: baseline
-            .binds
-            .iter()
-            .filter(|b| !app.binds.iter().any(|a| a.path == b.path))
-            .count(),
-        packages: app
-            .packages
-            .iter()
-            .map(|p| package_view(p, flake_pins))
+        binds: binds
+            .into_iter()
+            .map(|(bind, layer)| app_bind_view(bind, layer))
+            .collect(),
+        binds_inherited,
+        packages: packages
+            .into_iter()
+            .map(|(package, layer)| PackageView {
+                layer,
+                ..package_view(package, flake_pins)
+            })
             .collect(),
         packages_inherited,
-        // The same call the baseline view makes, on the same directory and the same resolved
+        accepts_fresh_releases: launched.accepts_fresh_releases.clone(),
+        // The same call the baseline view makes, on the same directory and the launch's own
         // config — plus this app's name, which is what routes it to the app's own lock. Passing
         // `None` here would report the project's revision for an app that is on its own.
-        nixpkgs: nixpkgs_channel(cwd, baseline, Some(name)),
-        secrets: secret_views(&own_secrets),
-        secrets_inherited: inherited_secrets.len(),
+        nixpkgs: nixpkgs_channel(cwd, launched, Some(name)),
+        secrets: secrets
+            .into_iter()
+            .map(|(secret, layer)| secret_view(secret, layer))
+            .collect(),
+        secrets_inherited,
+        tasks: task_views(tasks),
+        tasks_inherited,
 
         notes,
-        warnings: baseline.warnings.clone(),
+        warnings,
     }
 }
 
-/// Whether a one-shot override (a `--config`/flag or an ambient `SBX_*`) set a baseline field.
-fn overridden(origin: super::Provenance) -> bool {
-    matches!(origin, super::Provenance::Override)
+/// The entries of one collection of `launched` that the view of an app lists, each with the layer it
+/// is tagged with, and how many more it inherits from the baseline: the app's own (`own`), then the
+/// ones a one-shot override set or replaced, which are those `merged`, the same collection before
+/// the override, does not hold as they are.
+fn listed<'a, T: PartialEq>(
+    launched: &'a [T],
+    merged: &[T],
+    own: impl Fn(&T) -> bool,
+) -> (Vec<(&'a T, Option<ProvenanceView>)>, usize) {
+    let (kept, over): (Vec<&T>, Vec<&T>) =
+        launched.iter().partition(|entry| merged.contains(entry));
+    let mut shown: Vec<_> = kept
+        .iter()
+        .filter(|entry| own(entry))
+        .map(|entry| (*entry, None))
+        .collect();
+    let inherited = kept.len() - shown.len();
+    shown.extend(
+        over.into_iter()
+            .map(|entry| (entry, Some(ProvenanceView::Override))),
+    );
+    (shown, inherited)
 }
 
-/// A field an app may replace, as `sbx app <name>` launches it, with its provenance: the app's own
-/// value when it set one, else the baseline's. A one-shot override is the exception either way: the
-/// launch applies it after the app's overlay, so a field it set holds what the override made of
-/// the app's value, read from `launched` ([`launched_config`]), even where the app set its own.
-fn launched_scalar<T: Clone>(
-    app: Option<&T>,
-    app_origin: super::Provenance,
-    baseline: &T,
-    baseline_origin: super::Provenance,
-    launched: (&T, super::Provenance),
-) -> (T, ProvenanceView) {
-    match app {
-        _ if overridden(launched.1) => (launched.0.clone(), ProvenanceView::Override),
-        Some(value) => (value.clone(), app_origin.into()),
-        None => (
-            baseline.clone(),
-            origin_or_inherited(false, app_origin, baseline_origin),
-        ),
-    }
-}
-
-/// A scalar app field's provenance for the detail view, as a three-way answer: the app layer that
-/// set it when the app did, else `Inherited` when a *baseline* layer set it, else `Default` — or
-/// `Override` when what the app inherits is a one-shot override's value.
+/// A field's provenance for the detail view: the app layer that set it when the app did
+/// (`app_set`), else `Inherited` when a *baseline* layer set it, else `Default`. `launched` is where
+/// the launch has it from, which folding the app onto the baseline leaves as the baseline's; an
+/// `Override` there comes before the app's own layer, since the launch applies it after.
 ///
 /// The last distinction is the one this view exists to make. Answering `Inherited` for everything
 /// the app left alone says "this value comes from your config" about ten fields nobody ever
 /// configured, and it flattens the only thing a reader is looking for: which of these postures
-/// somebody actually chose. `baseline_origin` is the same per-field provenance `sbx config show`
+/// somebody actually chose. The baseline's is the same per-field provenance `sbx config show`
 /// renders, so the two views cannot disagree about who set what.
-fn origin_or_inherited(
+fn app_field_origin(
     app_set: bool,
     app_origin: super::Provenance,
-    baseline_origin: super::Provenance,
+    launched: super::Provenance,
 ) -> ProvenanceView {
-    if app_set {
-        app_origin.into()
-    } else {
-        match baseline_origin {
-            super::Provenance::Default => ProvenanceView::Default,
-            super::Provenance::Override => ProvenanceView::Override,
-            _ => ProvenanceView::Inherited,
-        }
+    match launched {
+        super::Provenance::Override => ProvenanceView::Override,
+        _ if app_set => app_origin.into(),
+        super::Provenance::Default => ProvenanceView::Default,
+        _ => ProvenanceView::Inherited,
     }
 }
 
@@ -2370,18 +2334,10 @@ mod tests {
         let roster = app_view(
             "demo",
             app,
-            &NetworkPolicy::Shared,
-            &resolved.declared_secrets,
+            &launched_config(&resolved, app, None),
             &BTreeMap::new(),
         );
-        let detail = app_detail_view(
-            std::path::Path::new("/proj"),
-            "demo",
-            app,
-            &resolved,
-            &launched_config(&resolved, "demo", None).unwrap(),
-            &BTreeMap::new(),
-        );
+        let (detail, _) = detail_of_demo(&resolved, "", None);
         let dropped = |notes: &[String]| -> Vec<String> {
             notes
                 .iter()
@@ -2493,6 +2449,7 @@ mod tests {
                 trusted: true,
                 withheld_reason: None,
                 pinned_rev: None,
+                layer: None,
             }],
             mise: Some(MiseView {
                 name: ".mise.toml".into(),
@@ -2545,6 +2502,8 @@ mod tests {
             distro: None,
             distro_origin: ProvenanceView::Default,
             distro_auth: None,
+            distro_run: Vec::new(),
+            accepts_fresh_releases: Vec::new(),
             gpu: true,
             allow_insecure_http: false,
             audio: true,
@@ -2572,12 +2531,20 @@ mod tests {
                 fs_readonly: Vec::new(),
                 fs_scan: Vec::new(),
                 ssh_agent: Vec::new(),
+                ssh_agent_confirm: false,
+                fs_scan_max_kb: None,
+                fs_git_writable: None,
+                tasks: Vec::new(),
+                accepts_fresh_releases: Vec::new(),
+                proc: None,
+                notify: None,
                 name: "demo-app".into(),
                 cmd: Some("demo-app".into()),
                 home_scope: "global (shared across projects)".into(),
                 env: vec![AppEnvVar {
                     key: "DEMO_API_KEY".into(),
                     value: "placeholder".into(),
+                    layer: None,
                 }],
                 binds: vec![BindView {
                     path: "/data/cache".into(),
@@ -2592,6 +2559,7 @@ mod tests {
                     trusted: true,
                     withheld_reason: None,
                     pinned_rev: None,
+                    layer: None,
                 }],
                 network: Some(NetworkView::test_allowlist(
                     NetDefaultView::Deny,
@@ -2618,6 +2586,9 @@ mod tests {
                     shape: "raw".into(),
                     sources: "env DEMO_API_KEY".into(),
                     optional: false,
+                    by: vec![],
+                    by_other: "bare",
+                    layer: None,
                 }],
                 notes: vec![],
             }],
@@ -2844,7 +2815,8 @@ mod tests {
             left_out: Default::default(),
             refusals: Vec::new(),
         };
-        let view = app_view("demo-app", &app, &NetworkPolicy::Shared, &[], &pins);
+        let launched = credentials_of("");
+        let view = app_view("demo-app", &app, &launched, &pins);
         assert_eq!(view.packages[0].name, "pinned-tool");
         assert_eq!(view.packages[0].pinned_rev.as_deref(), Some(rev));
     }
@@ -2920,26 +2892,34 @@ mod tests {
         crate::config::resolve(cfg, None, &Default::default())
     }
 
-    /// How many credentials the detail view of `demo` lists as its own, and how many as inherited,
-    /// under the one-shot override `over`: together, those the launch injects.
-    fn credentials_shown(resolved: &Resolved, over: &str) -> (usize, usize) {
-        let over = || {
-            let raw = crate::config::schema::parse(over.as_bytes()).unwrap();
-            crate::config::overrides::Override::for_test(raw)
-        };
-        let app = resolved.apps["demo"].clone();
-        let (mut baseline, mut launched) = (resolved.clone(), resolved.clone());
-        launched.merge_app(app.clone());
-        launched.apply_override(over(), None).unwrap();
-        baseline.apply_override(over(), None).unwrap();
+    /// The detail view of `demo` under the one-shot override `over`, applied for `cwd`, beside the
+    /// configuration that launch builds.
+    fn detail_of_demo(
+        resolved: &Resolved,
+        over: &str,
+        cwd: Option<&Path>,
+    ) -> (AppDetailView, Resolved) {
+        let merged = launched_config(resolved, &resolved.apps["demo"], None);
+        let mut launched = merged.clone();
+        let raw = crate::config::schema::parse(over.as_bytes()).unwrap();
+        launched
+            .apply_override(crate::config::overrides::Override::for_test(raw), cwd)
+            .expect("the override applies");
         let detail = app_detail_view(
-            std::path::Path::new("/proj"),
+            Path::new("/proj"),
             "demo",
-            &app,
-            &baseline,
+            &resolved.apps["demo"],
+            &merged,
             &launched,
             &BTreeMap::new(),
         );
+        (detail, launched)
+    }
+
+    /// How many credentials the detail view of `demo` lists as its own, and how many as inherited,
+    /// under the one-shot override `over`: together, those the launch injects.
+    fn credentials_shown(resolved: &Resolved, over: &str) -> (usize, usize) {
+        let (detail, launched) = detail_of_demo(resolved, over, None);
         let shown = (detail.secrets.len(), detail.secrets_inherited);
         assert_eq!(shown.0 + shown.1, launched.secrets.len());
         shown
@@ -2958,9 +2938,9 @@ mod tests {
             (key, "", (1, 0)),
             (other, "", (1, 1)),
             (&faulty, "", (0, 0)),
-            (key, key, (0, 1)),
+            (key, key, (1, 0)),
             (key, &faulty, (0, 0)),
-            (other, key, (1, 1)),
+            (other, key, (2, 0)),
             (other, &faulty, (1, 0)),
         ] {
             let resolved = credentials_of(&format!(
@@ -2976,12 +2956,148 @@ mod tests {
         }
     }
 
+    /// The operations an app declares are shown with that app: the roster has its own, the detail
+    /// view tells them from the baseline's it inherits, and an operation of the app's in place of a
+    /// baseline one of that name is the app's.
+    #[test]
+    fn the_operations_an_app_declares_are_shown_with_it() {
+        let resolved = credentials_of(
+            "[task.lint]\ncmd = [\"base\"]\n[task.build]\ncmd = [\"base\"]\n\
+             [app.demo]\ncmd = [\"demo\"]\n\
+             [app.demo.task.build]\ncmd = [\"app\"]\n\
+             [app.demo.task.sync]\ncmd = [\"app\"]\n",
+        );
+        let named = |tasks: &[TaskView]| -> Vec<(String, String)> {
+            let mut named: Vec<_> = tasks
+                .iter()
+                .map(|t| (t.name.clone(), t.origin.clone()))
+                .collect();
+            named.sort();
+            named
+        };
+        let own = [
+            ("build".to_string(), "app:demo".to_string()),
+            ("sync".to_string(), "app:demo".to_string()),
+        ];
+        let (detail, launched) = detail_of_demo(&resolved, "", None);
+        assert_eq!(named(&detail.tasks), own);
+        assert_eq!(detail.tasks_inherited, 1);
+        assert_eq!(
+            detail.tasks.len() + detail.tasks_inherited,
+            launched.tasks.len()
+        );
+        let roster = app_view("demo", &resolved.apps["demo"], &launched, &BTreeMap::new());
+        assert_eq!(named(&roster.tasks), own);
+    }
+
+    /// The roster carries every setting the overlay makes of its own, and nothing for one it leaves
+    /// to the baseline.
+    #[test]
+    fn the_roster_carries_the_settings_an_app_makes() {
+        let resolved = credentials_of(
+            "[packages]\namp = \"nix:hello\"\n\
+             [app.demo]\ncmd = [\"demo\"]\naccepts_fresh_releases = [\"amp\"]\n\
+             [app.demo.proc]\nmode = \"enforce\"\ndeny = [\"curl\"]\n\
+             [app.demo.notify]\nmode = \"always\"\n\
+             [app.demo.fs]\nscan = [\"id_*\"]\nscan_max_kb = 64\ngit_writable = true\n\
+             [app.demo.ssh_agent]\nconfirm = true\n\
+             [app.quiet]\ncmd = [\"quiet\"]\n",
+        );
+        let shown = |name: &str| {
+            let app = &resolved.apps[name];
+            let launched = launched_config(&resolved, app, None);
+            app_view(name, app, &launched, &BTreeMap::new())
+        };
+        let demo = shown("demo");
+        assert_eq!(demo.notes, Vec::<String>::new());
+        let proc = demo.proc.expect("the app set one");
+        assert_eq!(
+            (&*proc.mode, &*proc.deny),
+            ("enforce", &["curl".to_string()][..])
+        );
+        let notify = demo.notify.expect("the app set one");
+        assert!(notify.events.iter().all(|(_, mode)| mode == "always"));
+        assert_eq!(demo.fs_scan_max_kb, Some(64));
+        assert_eq!(demo.fs_git_writable, Some(true));
+        assert!(demo.ssh_agent_confirm);
+        assert_eq!(demo.accepts_fresh_releases, ["amp"]);
+
+        let quiet = shown("quiet");
+        assert!(quiet.proc.is_none() && quiet.notify.is_none());
+        assert_eq!((quiet.fs_scan_max_kb, quiet.fs_git_writable), (None, None));
+        assert!(!quiet.ssh_agent_confirm && quiet.accepts_fresh_releases.is_empty());
+    }
+
+    /// The programs a credential is kept to are part of what it is: each listing says them, with
+    /// what the others get.
+    #[test]
+    fn a_credential_kept_to_programs_names_them() {
+        let shown = |lines: &str| {
+            let resolved = credentials_of(&format!(
+                "network = \"deny\"\n[secret.\"h.test\"]\nfrom = \"env://K\"\ntype = \"raw\"\n\
+                 header = \"X-Key\"\n{lines}"
+            ));
+            let view = secret_views(&resolved.secrets).remove(0);
+            assert_eq!(
+                view.by_other,
+                if lines.contains("deny") {
+                    "deny"
+                } else {
+                    "bare"
+                }
+            );
+            view.detail()
+        };
+        let any = shown("");
+        assert!(!any.contains("only for"), "{any}");
+        assert_eq!(
+            shown("by = [\"gh\", \"git\"]\n"),
+            format!("{any}, only for gh, git (other programs go without it)")
+        );
+        assert_eq!(
+            shown("by = [\"gh\"]\nby_other = \"deny\"\n"),
+            format!("{any}, only for gh (other programs are refused)")
+        );
+    }
+
+    /// An override that opens a filtering network brings back the credentials the app's own network
+    /// cleared. They are the layers' and not the override's, so the view lists the app's untagged
+    /// and counts the baseline's, and tags the one the override declares.
+    #[test]
+    fn the_credentials_an_override_brings_back_stay_those_of_their_layer() {
+        let secret = |at: &str, header: &str| {
+            format!(
+                "[{at}.\"h.test\"]\nfrom = \"env://K\"\ntype = \"raw\"\nheader = \"{header}\"\n"
+            )
+        };
+        let resolved = credentials_of(&format!(
+            "network = \"deny\"\n{}[app.demo]\ncmd = [\"demo\"]\nnetwork = \"shared\"\n{}",
+            secret("secret", "X-Base"),
+            secret("app.demo.secret", "X-Own")
+        ));
+        let (closed, _) = detail_of_demo(&resolved, "", None);
+        assert_eq!((closed.secrets.len(), closed.secrets_inherited), (0, 0));
+
+        let over = format!("network = \"deny\"\n{}", secret("secret", "X-Over"));
+        let (detail, launched) = detail_of_demo(&resolved, &over, None);
+        let listed: Vec<_> = detail
+            .secrets
+            .iter()
+            .map(|s| (&*s.header, s.layer))
+            .collect();
+        assert_eq!(
+            listed,
+            [("X-Own", None), ("X-Over", Some(ProvenanceView::Override))]
+        );
+        assert_eq!(detail.secrets_inherited, 1);
+        assert_eq!(launched.secrets.len(), 3);
+    }
+
     /// A launch applies a one-shot override after the app's overlay, so the detail view reports the
     /// override's value, tagged `override`, for a field the app set as well as for one it inherits,
     /// and what it reports matches the configuration that launch builds.
     #[test]
     fn the_detail_view_reports_an_override_over_the_apps_own_field_as_the_launch_applies_it() {
-        use crate::config::overrides::Override;
         let cfg = |text: &str| crate::config::schema::parse(text.as_bytes()).unwrap();
         let resolved = crate::config::resolve(
             cfg("audio = false\n\
@@ -2998,30 +3114,14 @@ mod tests {
             None,
             &Default::default(),
         );
-        let app = resolved.apps["demo"].clone();
-        let over = || {
-            Override::for_test(cfg("gpu = false\n\
-                                    audio = true\n\
-                                    [limits]\n\
-                                    tasks_max = \"512\"\n\
-                                    [network]\n\
-                                    mode = \"deny\"\n\
-                                    allow = [\"other.example.com\"]\n"))
-        };
-
-        let mut launched = resolved.clone();
-        launched.merge_app(app.clone());
-        launched.apply_override(over(), None).unwrap();
-        let mut baseline = resolved.clone();
-        baseline.apply_override(over(), None).unwrap();
-        let detail = app_detail_view(
-            std::path::Path::new("/proj"),
-            "demo",
-            &app,
-            &baseline,
-            &launched,
-            &BTreeMap::new(),
-        );
+        let over = "gpu = false\n\
+                    audio = true\n\
+                    [limits]\n\
+                    tasks_max = \"512\"\n\
+                    [network]\n\
+                    mode = \"deny\"\n\
+                    allow = [\"other.example.com\"]\n";
+        let (detail, launched) = detail_of_demo(&resolved, over, None);
 
         assert!(
             !launched.gpu && !detail.gpu,
@@ -3058,13 +3158,162 @@ mod tests {
         assert!(matches!(detail.network_origin, ProvenanceView::Override));
     }
 
+    /// The collections too are those the launch builds, an override's entry in place of the app's
+    /// own: each entry the view lists or counts is one of the launch, under the value it has there,
+    /// and those the override set or replaced are tagged, apart from the app's own.
+    #[test]
+    fn the_detail_view_lists_the_entries_an_override_sets_as_the_launch_holds_them() {
+        let dirs: Vec<_> = (0..4).map(|_| crate::testutil::TmpDir::new()).collect();
+        let at = |i: usize| dirs[i].path().canonicalize().unwrap().display().to_string();
+        let resolved = credentials_of(&format!(
+            "network = \"deny\"\nforward = [9090]\nbinds = [\"{base}\", \"{shared}\"]\n\
+             [env]\nKEPT = \"base\"\nBASE = \"base\"\n\
+             [packages]\njq = \"nix:jq\"\nfd = \"nix:fd\"\n\
+             [open]\nweb = [\"base\"]\n\
+             [app.demo]\ncmd = [\"demo\"]\nforward = [9119]\nbinds = [\"{shared}\", \"{own}\"]\n\
+             [app.demo.env]\nOWN = \"app\"\nTAKEN = \"app\"\n\
+             [app.demo.packages]\nrg = \"nix:ripgrep\"\nbat = \"nix:bat\"\n\
+             [app.demo.open]\nmail = [\"app\"]\n\
+             [app.demo.service.side]\ncmd = [\"app\"]\n\
+             [app.demo.service.still]\ncmd = [\"app\"]\n",
+            base = at(0),
+            shared = at(1),
+            own = at(2),
+        ));
+        let over = format!(
+            "forward = [\"9200:9119\"]\nbinds = [{{ path = \"{own}\", mode = \"rw\" }}, \"{new}\"]\n\
+             [env]\nTAKEN = \"over\"\nBASE = \"over\"\nNEW = \"over\"\n\
+             [packages]\nbat = \"nix:bat-extras\"\nfd = \"nix:fd-find\"\n\
+             [open]\nmail = [\"over\"]\n\
+             [service.side]\ncmd = [\"over\"]\n\
+             [seccomp]\nallow = [\"ptrace\"]\n\
+             [fs]\ndeny = [\"closed\"]\n",
+            own = at(2),
+            new = at(3),
+        );
+        let (detail, launched) = detail_of_demo(&resolved, &over, Some(Path::new("/proj")));
+
+        let over = Some(ProvenanceView::Override);
+        let env: Vec<_> = detail
+            .env
+            .iter()
+            .map(|e| (&*e.key, &*e.value, e.layer))
+            .collect();
+        assert_eq!(
+            env,
+            [
+                ("OWN", "app", None),
+                ("BASE", "over", over),
+                ("TAKEN", "over", over),
+                ("NEW", "over", over),
+            ]
+        );
+        assert_eq!(detail.env_inherited, 1);
+        let binds: Vec<_> = detail
+            .binds
+            .iter()
+            .map(|b| (b.path.clone(), b.writable, b.layer))
+            .collect();
+        assert_eq!(
+            binds,
+            [
+                (at(1), false, None),
+                (at(2), true, over),
+                (at(3), false, over)
+            ]
+        );
+        assert_eq!(detail.binds_inherited, 1);
+        let packages: Vec<_> = detail
+            .packages
+            .iter()
+            .map(|p| (&*p.name, &*p.locator, p.layer))
+            .collect();
+        assert_eq!(
+            packages,
+            [
+                ("rg", "ripgrep", None),
+                ("fd", "fd-find", over),
+                ("bat", "bat-extras", over)
+            ]
+        );
+        assert_eq!(detail.packages_inherited, 1);
+        for (shown, inherited, of_launch) in [
+            (env.len(), detail.env_inherited, launched.env.len()),
+            (binds.len(), detail.binds_inherited, launched.binds.len()),
+            (
+                packages.len(),
+                detail.packages_inherited,
+                launched.packages.len(),
+            ),
+        ] {
+            assert_eq!(shown + inherited, of_launch);
+        }
+
+        assert_eq!(detail.forward, launched.forward);
+        assert_eq!(
+            detail.forward,
+            [
+                ForwardPort::same(9090),
+                ForwardPort {
+                    host: 9200,
+                    cage: 9119
+                }
+            ]
+        );
+        assert_eq!(detail.forward_origin, ProvenanceView::Override);
+        let open: Vec<_> = detail
+            .open
+            .iter()
+            .map(|o| (&*o.scheme, &*o.cmd, o.layer))
+            .collect();
+        assert_eq!(open, [("mail", "over", over), ("web", "base", None)]);
+        let service: Vec<_> = detail
+            .service
+            .iter()
+            .map(|s| (&*s.name, &*s.cmd, s.layer))
+            .collect();
+        assert_eq!(service, [("side", "over", over), ("still", "app", None)]);
+        assert_eq!(detail.seccomp, ["ptrace"]);
+        assert_eq!(detail.seccomp_origin, ProvenanceView::Override);
+        assert_eq!(detail.fs_deny, ["closed"]);
+        assert_eq!(detail.fs_origin, ProvenanceView::Override);
+    }
+
+    /// What the view of an app says beside its values is what the launch of that app says: under an
+    /// override that replaces its network, the settings named are those the app's carried, and what
+    /// the app's own resolution dropped stays among its notes.
+    #[test]
+    fn the_detail_view_says_of_an_override_what_the_launch_says() {
+        let resolved = credentials_of(
+            "[network]\nmode = \"deny\"\nca_roots = false\n\
+             [app.demo]\ncmd = [\"demo\"]\nforward = [0]\n\
+             [app.demo.network]\nmode = \"deny\"\nca_roots = true\ncapture = \"headers\"\n",
+        );
+        let (detail, launched) = detail_of_demo(&resolved, "network = \"deny\"\n", None);
+        let said: Vec<&String> = detail
+            .warnings
+            .iter()
+            .filter(|w| w.contains("replaces the layer below"))
+            .collect();
+        assert!(
+            matches!(&said[..], [one] if one.contains("`capture`") && !one.contains("`ca_roots`")),
+            "{:?}",
+            detail.warnings
+        );
+        assert_eq!(detail.notes, resolved.apps["demo"].warnings);
+        assert!(!detail.notes.is_empty());
+        assert_eq!(
+            detail.notes.len() + detail.warnings.len(),
+            launched.warnings.len()
+        );
+    }
+
     /// An override's posture is made from the one it replaces: a `[proc]` or `[network]` table with
     /// no `mode` keeps the mode below it, a `[notify]` mode keeps `repeat_after`. At launch what it
     /// replaces is the app's, so the detail view shows what the override made of the app's
     /// posture, not of the baseline's.
     #[test]
     fn the_detail_view_builds_an_override_on_the_apps_own_posture() {
-        use crate::config::overrides::Override;
         let cfg = |text: &str| crate::config::schema::parse(text.as_bytes()).unwrap();
         let resolved = crate::config::resolve(
             cfg("[app.demo]\n\
@@ -3081,28 +3330,13 @@ mod tests {
             None,
             &Default::default(),
         );
-        let app = resolved.apps["demo"].clone();
-        let over = || {
-            Override::for_test(cfg("[proc]\n\
-                                    deny = [\"ssh\"]\n\
-                                    [notify]\n\
-                                    mode = \"always\"\n\
-                                    [network]\n\
-                                    allow = [\"other.example.com\"]\n"))
-        };
-        let mut launched = resolved.clone();
-        launched.merge_app(app.clone());
-        launched.apply_override(over(), None).unwrap();
-        let mut baseline = resolved.clone();
-        baseline.apply_override(over(), None).unwrap();
-        let detail = app_detail_view(
-            std::path::Path::new("/proj"),
-            "demo",
-            &app,
-            &baseline,
-            &launched,
-            &BTreeMap::new(),
-        );
+        let over = "[proc]\n\
+                    deny = [\"ssh\"]\n\
+                    [notify]\n\
+                    mode = \"always\"\n\
+                    [network]\n\
+                    allow = [\"other.example.com\"]\n";
+        let (detail, launched) = detail_of_demo(&resolved, over, None);
 
         assert_eq!(detail.proc.mode, launched.proc.mode.as_str());
         assert_eq!(
@@ -3182,6 +3416,7 @@ mod tests {
             nixpkgs_global: None,
             mise_engine: None,
             nixpkgs_project: None,
+            nixpkgs_override: None,
             mise: None,
             mise_ignored: Vec::new(),
             network: NetworkPolicy::Shared,
@@ -3301,7 +3536,7 @@ mod tests {
             std::path::Path::new("/proj"),
             "demo",
             &app,
-            &baseline,
+            &merged,
             &merged,
             &BTreeMap::new(),
         );

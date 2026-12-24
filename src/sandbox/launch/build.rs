@@ -194,12 +194,17 @@ fn parent_holds(
 /// directories, which the environment places, and the launch prints the error through
 /// `diag::error`, which keeps line breaks.
 ///
+/// A storage volume's image is the one root that is a file: it is a root only where it is there
+/// ([`crate::config::sbx_control_plane_roots`]), and is never created. What stands at a pin's path
+/// says which of the two it is, and anything else there, a socket or a device, fails the launch.
+///
 /// A read-write intermediate is bound from its own path, since the rest of the tree it holds stays
-/// the cage's. A read-only root is bound from `decoy`, an empty directory: a read-only bind of the
-/// root itself would freeze its path but show the cage everything under it, and what lives there
-/// (the sockets every session's control plane listens on, other projects' homes) is what the cage
-/// must not reach. The exception is a root that `sources` reach into ([`pin_shows_itself`]). A
-/// read-only pin with no decoy to bind from is the same failure as one that cannot be created.
+/// the cage's. A read-only root is bound from the one of `decoys` of its kind, an empty directory
+/// or a file nobody can open: a read-only bind of the root itself would freeze its path but show
+/// the cage everything in it, and what lives there (the sockets every session's control plane
+/// listens on, other projects' homes) is what the cage must not reach. The exception is a root that
+/// `sources` reach into ([`pin_shows_itself`]). A read-only pin with no decoy to bind from is the
+/// same failure as one that cannot be created.
 ///
 /// A pin inside a root bound from the decoy is not laid: the decoy shows the cage nothing there,
 /// and the pin's mountpoint could not be made inside it. Roots nest where the environment puts one
@@ -208,7 +213,7 @@ fn parent_holds(
 fn establish_control_plane_pins(
     pins: &[crate::config::Bind],
     sources: &[crate::config::Bind],
-    decoy: Option<&Path>,
+    decoys: Option<&crate::sandbox::fsmask::Decoys>,
 ) -> io::Result<Vec<binds::ExtraBind>> {
     use std::os::unix::fs::DirBuilderExt as _;
     let mut closed: Vec<&Path> = Vec::new();
@@ -217,28 +222,34 @@ fn establish_control_plane_pins(
         if closed.iter().any(|root| pin.path.starts_with(root)) {
             continue;
         }
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&pin.path)
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("{}: {e}", crate::diag::visible_path(&pin.path)),
-                )
-            })?;
+        let is_file = std::fs::symlink_metadata(&pin.path).is_ok_and(|m| m.is_file());
+        if !is_file {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&pin.path)
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("{}: {e}", crate::diag::visible_path(&pin.path)),
+                    )
+                })?;
+        }
         let src = if pin_shows_itself(pin, sources) {
             pin.path.clone()
         } else {
             closed.push(&pin.path);
-            decoy
-                .ok_or_else(|| {
-                    io::Error::other(format!(
-                        "{}: no empty directory to bind it from",
-                        crate::diag::visible_path(&pin.path)
-                    ))
-                })?
-                .to_path_buf()
+            let decoys = decoys.ok_or_else(|| {
+                io::Error::other(format!(
+                    "{}: nothing empty to bind it from",
+                    crate::diag::visible_path(&pin.path)
+                ))
+            })?;
+            if is_file {
+                decoys.file.clone()
+            } else {
+                decoys.dir.clone()
+            }
         };
         laid.push(binds::ExtraBind {
             src,
@@ -259,23 +270,40 @@ fn pin_shows_itself(pin: &crate::config::Bind, sources: &[crate::config::Bind]) 
     pin.writable || sources.iter().any(|s| s.path.starts_with(&pin.path))
 }
 
-/// The empty directory a launch's read-only control-plane pins are bound from: the `[fs]` masks'
-/// own decoy when they staged one, a freshly staged one otherwise, and none when every pin is bound
-/// from its own path, which is every launch whose project and binds contain none of sbx's roots.
-fn pin_decoy(
+/// The empty directory and the closed file a launch's read-only control-plane pins are bound from:
+/// the `[fs]` masks' own decoys when they staged some, freshly staged ones otherwise, and none when
+/// every pin is bound from its own path, which is every launch whose project and binds contain none
+/// of sbx's roots.
+fn pin_decoys(
     data_dir: &Path,
     staged: Option<&crate::sandbox::fsmask::Decoys>,
     pins: &[crate::config::Bind],
     sources: &[crate::config::Bind],
-) -> io::Result<Option<PathBuf>> {
+) -> io::Result<Option<crate::sandbox::fsmask::Decoys>> {
     if pins.iter().all(|pin| pin_shows_itself(pin, sources)) {
         return Ok(None);
     }
     if let Some(decoys) = staged {
-        return Ok(Some(decoys.dir.clone()));
+        return Ok(Some(decoys.clone()));
     }
     let dir = crate::sandbox::fsmask::mask_dir(data_dir, std::process::id());
-    Ok(Some(crate::sandbox::fsmask::stage_decoys(&dir)?.dir))
+    crate::sandbox::fsmask::stage_decoys(&dir).map(Some)
+}
+
+/// The control-plane pins of a cage that mounts `sources`, ready to be laid, and the decoys they
+/// are bound from where one is needed: `staged`, or ones staged here.
+fn control_plane_binds(
+    data_dir: &Path,
+    staged: Option<&crate::sandbox::fsmask::Decoys>,
+    sources: &[crate::config::Bind],
+) -> io::Result<(
+    Vec<binds::ExtraBind>,
+    Option<crate::sandbox::fsmask::Decoys>,
+)> {
+    let wanted = crate::config::control_plane_pins(sources);
+    let decoys = pin_decoys(data_dir, staged, &wanted, sources)?;
+    let pins = establish_control_plane_pins(&wanted, sources, decoys.as_ref())?;
+    Ok((pins, decoys))
 }
 
 /// The host-side resources a launch must keep alive for the whole session — a filtering egress
@@ -1235,6 +1263,9 @@ struct ProcLens {
     /// The running supervisor. `Some` forces the supervised launch path — its receive loop is a
     /// host thread that must outlive the cage.
     guard: Option<crate::sandbox::proc_enforce::ProcEnforce>,
+    /// The `[fs] scan` this launch runs with, for the cages its tasks run in: built once, since a
+    /// scanner is what a long list costs.
+    scan: Option<crate::sandbox::proc_enforce::ContentScan>,
 }
 
 /// Stand up the seccomp user-notification supervisor when this launch declared either lens, and
@@ -1274,9 +1305,8 @@ fn proc_lens<'a>(
         let window = prep.cfg.fs.scan_window();
         match crate::open_policy::OpenPolicy::compile(&prep.cfg.fs.scan, window) {
             Ok(policy) => policy.map(|policy| {
-                // Canonical, because the bound is applied to paths the kernel has resolved.
                 let root = std::fs::canonicalize(&prep.cwd).unwrap_or_else(|_| prep.cwd.clone());
-                (policy, root)
+                crate::sandbox::proc_enforce::ContentScan::new(policy, root)
             }),
             Err(e) => {
                 // Refused rather than dropped: a launch that ran with a scan it could not build
@@ -1288,7 +1318,7 @@ fn proc_lens<'a>(
             }
         }
     };
-    if prep.cfg.proc.enforcing() || content_lens.is_some() || prep.learn_exec {
+    if execs_supervised(&prep.cfg) || prep.learn_exec {
         // The shim is sbx's own embedded binary, laid down under the data directory. Refusing when
         // it cannot be placed is the point: the alternative would be binding some other executable
         // into the cage, which is the exposure the dedicated shim exists to remove.
@@ -1296,19 +1326,17 @@ fn proc_lens<'a>(
             crate::diag::error(&format!("sbx: cannot place the exec-enforcement shim: {e}"));
             ExitCode::FAILURE
         })?;
-        // With `[proc]` off, the exec side is a denylist with nothing on it: every `execve` is
-        // notified and allowed, which is what the shim's filter produces anyway. The lens is what
-        // this launch asked for.
+        // With `[proc]` off, the lens is what this launch asked for.
         let exec_policy = if prep.cfg.proc.enforcing() {
             prep.cfg.proc.clone()
         } else {
-            crate::proc_policy::ProcPolicy::new(crate::proc_policy::ProcMode::Enforce, &[], &[])
+            crate::proc_policy::ProcPolicy::no_rule()
         };
         let (guard, wiring) = crate::sandbox::proc_enforce::start(
             prep.layout.data_dir(),
             &shim_bin,
             exec_policy,
-            content_lens,
+            content_lens.clone(),
             Arc::clone(&notify_wiring.notifier),
             prep.learn_exec,
             record,
@@ -1331,6 +1359,7 @@ fn proc_lens<'a>(
     Ok(ProcLens {
         binds: proc_binds,
         guard: proc_enforce_guard,
+        scan: content_lens,
     })
 }
 
@@ -1640,17 +1669,21 @@ pub(super) struct BrokerHost<'a> {
     /// Whether the note naming each standing broker is left out: [`Prepared::in_batch`] for a
     /// launch, and always for a check, whose brokers stand in front of no cage.
     pub(super) quiet: bool,
+    /// The credential set the launch's lines are redacted against, which each broker's own
+    /// credential joins. `None` for a check, which writes no such line.
+    pub(super) needles: Option<&'a crate::sandbox::notify_sink::Needles>,
 }
 
 impl<'a> BrokerHost<'a> {
-    /// What `prep` answers for its own launch.
-    fn of(prep: &'a Prepared) -> Self {
+    /// What `prep` answers for its own launch, whose lines are redacted against `needles`.
+    fn of(prep: &'a Prepared, needles: &'a crate::sandbox::notify_sink::Needles) -> Self {
         Self {
             layout: &prep.layout,
             cfg: &prep.cfg,
             cwd: &prep.cwd,
             bwrap: &prep.bwrap,
             quiet: prep.in_batch,
+            needles: Some(needles),
         }
     }
 }
@@ -1816,6 +1849,14 @@ pub(super) fn broker_plugins(
                                 value.len(),
                                 given.cfg.redact_min_len
                             ));
+                        } else if let Some(needles) = given.needles {
+                            crate::sandbox::notify_sink::publish_needles(
+                                needles,
+                                &[crate::sandbox::proxy::SecretNeedle::named(
+                                    name.as_str(),
+                                    value.clone().into_bytes(),
+                                )],
+                            );
                         }
                         Some((value, given.cfg.redact_min_len))
                     }
@@ -2866,7 +2907,10 @@ pub(super) fn build(
     let forward_up = forward_ports(prep, &mut wraps)?;
 
     // The broker plugins, stood up ahead of the egress proxy that may resolve through one.
-    let brokers_up = broker_plugins(&BrokerHost::of(prep), record.as_ref())?;
+    let brokers_up = broker_plugins(
+        &BrokerHost::of(prep, &notify_wiring.needles),
+        record.as_ref(),
+    )?;
 
     // Where each `tcp://` destination lives inside the cage.
     let tcp_plan = tcp_plan(prep);
@@ -3110,12 +3154,13 @@ pub(super) fn build(
     // host path is frozen as a mountpoint chain (read-write intermediates where the cage writes, a
     // read-only leaf), so in-cage code cannot rename a writable parent to move a control-plane root
     // aside and recreate a forged one at the same path — which sbx would otherwise read or `execve`
-    // on its next run. The leaf is bound from an empty decoy rather than from itself: frozen in
-    // place, it shows the cage nothing of what lives under it, the control sockets of every session
-    // included, which a read-only bind would leave open to `connect()`. That is why a read-only bind
-    // that contains a root pins it too. A root the project or a bind lies in is bound from itself
-    // instead (`pin_shows_itself`). A read-write bind stays read-write; only these specific host
-    // paths are protected. The pins are kept out of `extra_binds` and laid into the finished plan
+    // on its next run. The leaf is bound from a decoy rather than from itself, an empty directory
+    // or, for a storage volume's image, a file nobody can open: frozen in place, it shows the cage
+    // nothing of what it holds, the control sockets of every session included, which a read-only
+    // bind would leave open to `connect()`. That is why a read-only bind that contains a root pins
+    // it too. A root the project or a bind lies in is bound from itself instead
+    // (`pin_shows_itself`). A read-write bind stays read-write; only these specific host paths are
+    // protected. The pins are kept out of `extra_binds` and laid into the finished plan
     // (`SandboxSpec::with_pins`), each right after the mount that covers its path, so a mount laid
     // beneath a pin stays on top of it: under a read-write bind of `$HOME`, a read-only bind under
     // `$HOME/.config` keeps refusing writes. A pin with nothing to land on refuses the launch.
@@ -3133,8 +3178,9 @@ pub(super) fn build(
     // The project counts as one of those read-write binds, and used not to. It is bound read-write
     // at its own path by `binds::build_spec` structurally rather than as a config bind, so it never
     // reached this computation — and a session launched from a directory that *contains* a
-    // control-plane root (`cd ~ && sbx run` is the whole of it, since all three roots live under
-    // `$HOME`) handed the cage sbx's data dir, trust store and global config read-write, unpinned.
+    // control-plane root (`cd ~ && sbx run` is the whole of it, since sbx's roots live under
+    // `$HOME` by default) handed the cage sbx's data dir, trust store and global config read-write,
+    // unpinned.
     // `build_spec`'s own doc states the contract that closes it — "a caller launching an untrusted
     // actor must first confine the project root" — and no caller implements it, so pinning is what
     // this one can do without changing which directories a person may launch from.
@@ -3163,23 +3209,44 @@ pub(super) fn build(
     if refused {
         return Err(ExitCode::FAILURE);
     }
-    let wanted = crate::config::control_plane_pins(&sources);
-    let pins = match pin_decoy(
-        prep.layout.data_dir(),
-        fs.decoys.as_ref(),
-        &wanted,
-        &sources,
-    )
-    .and_then(|decoy| establish_control_plane_pins(&wanted, &sources, decoy.as_deref()))
-    {
-        Ok(pins) => pins_clear_of_masks(pins, &fs.masks, &fs.binds),
+    // Fail closed: what follows would leave the control plane open, so abort the launch rather than
+    // run with a gap.
+    let unprotected = |why: &dyn std::fmt::Display| {
+        crate::diag::error(&format!(
+            "sbx: cannot protect sbx's control plane ({why}) — a bind or the project contains it"
+        ));
+    };
+    // A link cannot be mounted over, so no pin holds one.
+    if let Some(why) = crate::config::replaceable_control_plane(&sources, closed) {
+        unprotected(&why);
+        crate::diag::hint(
+            "       launch from another directory, narrow the bind, or put what the link leads to \
+             in its place.",
+        );
+        return Err(ExitCode::FAILURE);
+    }
+    let data_dir = prep.layout.data_dir();
+    let laid =
+        control_plane_binds(data_dir, fs.decoys.as_ref(), &sources).and_then(|(pins, decoys)| {
+            // A task's cage mounts the project, read-only, and none of the config's binds: its pins
+            // are worked out from that mount alone, and a root the agent's cage shows itself, for a
+            // bind that lies in it, is closed there. One set of decoys serves both cages, since
+            // staging a second would replace the first.
+            let of_tasks = if prep.cfg.tasks.is_empty() {
+                Vec::new()
+            } else {
+                let staged = fs.decoys.as_ref().or(decoys.as_ref());
+                let project = pin_sources(&[], &prep.cwd, false);
+                control_plane_binds(data_dir, staged, &project)?.0
+            };
+            Ok((pins, of_tasks))
+        });
+    let (pins, task_pins) = match laid {
+        Ok((pins, of_tasks)) => (pins_clear_of_masks(pins, &fs.masks, &fs.binds), of_tasks),
         Err(e) => {
-            // Fail closed: if a pin cannot be established the containing bind would leave the root
-            // open, so abort the launch rather than run with a gap. An extreme case — a mkdir
-            // failing in sbx's own data/config tree.
-            crate::diag::error(&format!(
-                "sbx: cannot protect sbx's control plane ({e}) — a bind or the project contains it"
-            ));
+            // A pin that cannot be established: an extreme case, a mkdir failing in sbx's own
+            // data/config tree.
+            unprotected(&e);
             return Err(ExitCode::FAILURE);
         }
     };
@@ -3531,7 +3598,9 @@ pub(super) fn build(
                 egress_guard
                     .as_ref()
                     .map(crate::sandbox::egress::Egress::event_log),
-            );
+            )
+            .with_control_plane_pins(task_pins)
+            .with_fs_scan(proc_lens.scan);
             // Carry the session's `[fs]` masks into every task cage, so a denied path is closed
             // there too unless the task's own `unmask` names it. The decoys are the ones this
             // launch already staged: a task cage is derived from the agent's, and pointing it at a

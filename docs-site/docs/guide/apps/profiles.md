@@ -41,7 +41,7 @@ agent *on* untrusted code, safely).
 ## Import
 
 ```sh
-sbx app import <file> [--as <name>] [-f|--force] [--with-deps]
+sbx app import <file> [--as <new-name>] [-f|--force] [--with-deps]
 ```
 
 - The **deliberate command is the consent**: an agent in the cage cannot run it, and
@@ -72,8 +72,8 @@ sbx app import <file> [--as <name>] [-f|--force] [--with-deps]
   undeclared one is reported here, with the sibling file to import when one can be found.
   All 76 shipped profiles name a bundle, so a starter profile takes two imports. Either
   order works: nothing resolves until `sbx app run <name>`. With `--with-deps` the import
-  follows those references instead of naming them, which merges into your global config and
-  is therefore opt-in.
+  follows those references instead of naming them, which writes a file per bundle and per group
+  beside your global config and is therefore opt-in.
 
 ## Export
 
@@ -82,9 +82,11 @@ sbx app export <name> [--out <file>]
 ```
 
 Writes a named app out as a portable profile: to **stdout** by default (composable and
-clobber-safe), or `--out <file>`. An imported profile is emitted **verbatim**; an inline
+clobber-safe), or `--out <file>`. An imported profile is emitted **verbatim**, without what a
+project's own `[app.<name>]` adds to it (the rules `--net-learn` wrote there included); an inline
 `[app.<name>]` is serialized to a minimal profile, **as authored** (security fields and
-all, import is the trust act, not export). The exported file re-imports identically.
+all, import is the trust act, not export). The exported file re-imports identically, provided it
+has a `cmd`.
 
 ```sh
 sbx app export claude-code > my-claude.toml

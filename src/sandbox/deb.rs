@@ -671,8 +671,8 @@ fn attest_index(
         // merely because it parsed.
         write_pinned_key(&pin, &armored)?;
         crate::diag::note(&format!(
-            "pinned the signing key of the apt repository at {at} ({}); every later `sbx upgrade \
-             deb` must present a signature by this key",
+            "pinned the signing key of the apt repository at {at} ({}); every later `sbx upgrade` \
+             must present a signature by this key",
             openpgp::hex(&key.fingerprint)
         ));
     }

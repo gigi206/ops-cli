@@ -1600,6 +1600,161 @@ fn prune_stale_drops_a_pool_version_no_activation_asks_for() {
     );
 }
 
+/// What a prune said of the apps it was run over: the lines naming a home and what went from it, and
+/// the closing count and size, spelled alike for a preview and for the run that applies it.
+fn prune_report(out: &std::process::Output) -> Vec<String> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.starts_with("that is the size"))
+        .map(|line| match line.strip_prefix("would prune ") {
+            Some(rest) => rest
+                .replace(" of data) — re-run with `--yes` to apply.", "")
+                .replace(" (", " / "),
+            None => line
+                .trim_start_matches("pruned ")
+                .replace(", freeing ", " / ")
+                .replace(" of data.", ""),
+        })
+        .collect()
+}
+
+/// The preview is the number to look at before deciding, so each of its lines and its total are the
+/// ones `--yes` gives. The steps of one prune each take from what the ones before left: an entry
+/// inside a tool or a directory already taken is not counted again, and the record that says which
+/// versions to keep is read before a step rewrites or removes it.
+#[test]
+fn a_prune_preview_says_what_the_applied_run_takes() {
+    let blob = |dir: &std::path::Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("blob"), vec![b'x'; 64 * 1024]).unwrap();
+    };
+    let fixture = || {
+        let fx = fixture_with_a_leftover();
+        fx.write_home_mise_config(
+            "demo-app",
+            "[tools]\n\"aqua:demo/keep\" = \"1.0.0\"\n\"pipx:orphan\" = \"0.9.0\"\n",
+        );
+        for version in [
+            "aqua-demo-keep/1.0.0",
+            "aqua-demo-keep/0.5.0/share",
+            "pipx-orphan/0.8.0",
+        ] {
+            blob(&fx.installs_dir("demo-app").join(version));
+        }
+        let project = fx.data_home.path().join("sbx/projects/testproj");
+        for version in [
+            "demo-app/mise/installs/aqua-demo-keep/1.0.0",
+            "demo-app/mise/installs/aqua-demo-keep/0.5.0",
+            "next-app/mise/installs/pipx-orphan/0.9.0",
+            "next-app/mise/installs/pipx-orphan/0.7.0",
+            "next-app/mise/installs/pipx-orphan/0.6.0",
+        ] {
+            blob(&project.join("apps").join(version));
+        }
+        std::fs::write(
+            project.join("project"),
+            fx.proj.path().as_os_str().as_bytes(),
+        )
+        .unwrap();
+        fx.write_profile("next-app", "cmd = \"demo\"\n");
+        fx.write_home_mise_config("next-app", "[tools]\n\"pipx:orphan\" = \"0.7.0\"\n");
+        fx
+    };
+    let orphan = "  pipx:orphan  ";
+    let stale = |version: &str| format!("  aqua:demo/keep@{version}  ");
+    let pool = |version: &str| format!("  pipx-orphan@{version}  ");
+    let drop_in = ".local/share/mise/installs/aqua-demo-keep/0.5.0/share";
+    let mut wrong = Vec::new();
+    // Each selection, what its report has to name, with how many times, and what it may not.
+    for (args, named, unnamed) in [
+        (
+            &["demo-app", "--stale"][..],
+            vec![
+                (orphan.to_string(), 1),
+                (stale("0.5.0"), 1),
+                ("  aqua-demo-keep@0.5.0  ".into(), 1),
+            ],
+            vec!["  pipx:orphan@".to_string()],
+        ),
+        (
+            &["demo-app", "--stale", "--drop", ".local"],
+            vec![
+                (orphan.to_string(), 1),
+                ("  .local  ".into(), 1),
+                ("  aqua-demo-keep@0.5.0  ".into(), 1),
+            ],
+            vec!["  aqua:demo/keep@".to_string()],
+        ),
+        (
+            &["demo-app", "--stale", "--drop", ".config"],
+            vec![(stale("0.5.0"), 1), ("  aqua-demo-keep@0.5.0  ".into(), 1)],
+            vec!["@1.0.0".to_string()],
+        ),
+        (
+            &["demo-app", "--stale", "--drop", drop_in],
+            vec![(format!("  {drop_in}  "), 1), (stale("0.5.0"), 1)],
+            vec![],
+        ),
+        (
+            &[
+                "demo-app",
+                "--drop",
+                ".local/share/mise/installs/pipx-orphan/0.9.0",
+            ],
+            vec![(orphan.to_string(), 1)],
+            vec!["pipx-orphan/0.9.0".to_string()],
+        ),
+        (
+            &["--all", "--stale"],
+            vec![(pool("0.6.0"), 1)],
+            vec![pool("0.9.0"), pool("0.7.0")],
+        ),
+    ] {
+        let fx = fixture();
+        let args = [&["app", "prune"], args].concat();
+        let preview = fx.run(&args);
+        let applied = fx.run(&[&args[..], &["--yes"]].concat());
+        let (said, done) = (prune_report(&preview), prune_report(&applied));
+        let count = |what: &str| said.iter().filter(|line| line.contains(what)).count();
+        if !preview.status.success()
+            || !applied.status.success()
+            || said != done
+            || named.iter().any(|(what, times)| count(what) != *times)
+            || unnamed.iter().any(|what| count(what) > 0)
+        {
+            wrong.push(format!(
+                "{args:?}\npreview:\n{}applied:\n{}",
+                text(&preview),
+                text(&applied)
+            ));
+        }
+        // Under `--all`, the record of an app pruned here may have been what kept a version of
+        // another's: that version is for the next prune to say.
+        let left = fx.run(&args);
+        if args[2] != "--all" && !String::from_utf8_lossy(&left.stdout).contains("to prune.") {
+            wrong.push(format!("{args:?} left something behind:\n{}", text(&left)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The note on the project's store does not claim a sweep: there may be no store to sweep yet, and a
+/// sweep that could not run is said by its own message.
+#[test]
+fn sbx_app_rm_gc_claims_no_sweep_of_a_store_that_is_not_there() {
+    let fx = Project::new("app");
+    touch_under(&fx.data_home.path().join("sbx/apps/agent-one/home/state"));
+    let out = fx.run(&["app", "rm", "agent-one", "--purge", "--gc"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let said = text(&out);
+    assert!(
+        said.contains("nothing to reclaim")
+            && said.contains("run `sbx gc --prune` in the apps' other"),
+        "{said}"
+    );
+    assert!(!said.contains("swept"), "{said}");
+}
+
 /// `--stale` deletes from a home the cage writes, and the cage writes both of its inputs: the pool
 /// and the activation that says what is stale. A link planted above the pool must not point the
 /// sweep at a directory of the host, so the verb reads the pool below the home following none.
@@ -3241,6 +3396,121 @@ fn with_deps_imports_the_bundle_and_the_group_it_reaches_through_it() {
     );
 }
 
+/// A profile that names a bundle twice asks for one file of it: `--with-deps` writes it once, and
+/// what comes after it, and the plain import names one command for it.
+#[test]
+fn a_bundle_a_profile_names_twice_is_imported_once() {
+    let fx = Project::new("app");
+    fx.catalogue(
+        "net-groups",
+        "demo-lane",
+        "entries = [\"api.example.com\"]\n",
+    );
+    fx.catalogue(
+        "bundle",
+        "demo-tool",
+        "allow = [\"@demo-lane\"]\n[packages]\ntool = \"nix:hello\"\n",
+    );
+    let profile = fx.catalogue(
+        "app",
+        "demo-app",
+        "cmd = \"demo\"\nuse = [\"demo-tool\", \"demo-tool\"]\n",
+    );
+    let out = fx.run_with_path(&["app", "import"], &profile, &["--with-deps"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(fx.bundle_path("demo-tool").exists(), "{}", text(&out));
+    assert!(fx.group_path("demo-lane").exists(), "{}", text(&out));
+
+    std::fs::remove_file(fx.bundle_path("demo-tool")).unwrap();
+    let plain = fx.run_with_path(&["app", "import", "--force"], &profile, &[]);
+    assert_eq!(
+        text(&plain).matches("sbx bundle import").count(),
+        1,
+        "{}",
+        text(&plain)
+    );
+}
+
+/// The copy a forced import keeps goes back under the name it was kept from, for the three kinds of
+/// file an import writes, and the file it replaces is kept in its turn. A bundle's goes away with
+/// the bundle, as a profile's does with the app.
+#[test]
+fn importing_the_kept_copy_puts_the_previous_file_back() {
+    let fx = Project::new("app");
+    let kinds: [(&str, &[&str], std::path::PathBuf, [&str; 2]); 3] = [
+        (
+            "app",
+            &["app", "import"],
+            fx.profile_path("demo"),
+            ["cmd = \"one\"\n", "cmd = \"two\"\n"],
+        ),
+        (
+            "bundle",
+            &["bundle", "import"],
+            fx.bundle_path("demo"),
+            [
+                "[packages]\none = \"nix:hello\"\n",
+                "[packages]\ntwo = \"nix:hello\"\n",
+            ],
+        ),
+        (
+            "net-groups",
+            &["net", "groups", "import"],
+            fx.group_path("demo"),
+            [
+                "entries = [\"one.example.com\"]\n",
+                "entries = [\"two.example.com\"]\n",
+            ],
+        ),
+    ];
+    for (kind, verb, dest, [first, second]) in &kinds {
+        for body in [first, second] {
+            let file = fx.catalogue(kind, "demo", body);
+            let out = fx.run_with_path(&[*verb, &["--force"]].concat(), &file, &[]);
+            assert!(out.status.success(), "{}", text(&out));
+        }
+        let kept = dest.with_extension("toml.replaced");
+        let out = fx.run_with_path(&[*verb, &["--force"]].concat(), &kept, &[]);
+        assert!(out.status.success(), "{kind}: {}", text(&out));
+        let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap_or_default();
+        assert_eq!(
+            (read(dest).as_str(), read(&kept).as_str()),
+            (*first, *second),
+            "{kind}: {}",
+            text(&out)
+        );
+        assert!(
+            !dest.with_extension("toml.toml").exists(),
+            "{kind}: a second file was written: {}",
+            text(&out)
+        );
+    }
+    for (verb, dest) in [("app", &kinds[0].2), ("bundle", &kinds[1].2)] {
+        let out = fx.run(&[verb, "rm", "demo"]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(
+            !dest.exists() && !dest.with_extension("toml.replaced").exists(),
+            "`sbx {verb} rm` left the copy: {}",
+            text(&out)
+        );
+    }
+}
+
+/// A file that is not what its import reads is a bad argument, exit `2`, for the three kinds.
+#[test]
+fn an_import_of_the_wrong_file_is_a_usage_error() {
+    let fx = Project::new("app");
+    for (kind, verb) in [
+        ("app", &["app", "import"][..]),
+        ("bundle", &["bundle", "import"]),
+        ("net-groups", &["net", "groups", "import"]),
+    ] {
+        let file = fx.catalogue(kind, "demo", "no_such_key = = 1\n");
+        let out = fx.run_with_path(verb, &file, &[]);
+        assert_eq!(out.status.code(), Some(2), "{kind}: {}", text(&out));
+    }
+}
+
 #[test]
 fn with_deps_writes_nothing_at_all_when_a_reference_has_no_file() {
     let fx = Project::new("app");
@@ -3981,7 +4251,7 @@ fn sbx_app_rm_gc_is_skipped_when_the_call_purged_nothing() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        !stdout.contains("swept this project's store"),
+        !stdout.contains("this project's store"),
         "the sweep ran for a call that purged nothing:\n{stdout}"
     );
     assert!(
@@ -4353,8 +4623,8 @@ fn what_an_app_verb_removes_is_written_out() {
 /// The app `app prune --all` names above each home or pool it would sweep is written out: under
 /// `--all` the names are the directories found under the data directory, not names a declaration
 /// was held to, so a line break in one would start a line that reads as sbx's own and an escape
-/// sequence would reach the terminal. One row per heading: a home's undeclared tool, and a stale
-/// version, each against a fresh fixture.
+/// sequence would reach the terminal. One row per heading: a home's undeclared tool, and a pool's
+/// stale version, each against a fresh fixture.
 #[test]
 fn the_app_an_all_prune_names_is_written_out() {
     let forged = "sbx: note: forged";
@@ -4372,6 +4642,9 @@ fn the_app_an_all_prune_names_is_written_out() {
         let config = sbx.join(format!("apps/{odd}/home/.config/mise"));
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("config.toml"), "[tools]\nt = \"2.0\"\n").unwrap();
+        fx.install_pool_tool(&odd, "testproj", "t", "1.0");
+        let marker = sbx.join("projects/testproj/project");
+        std::fs::write(marker, fx.proj.path().as_os_str().as_bytes()).unwrap();
         let mut args = vec!["app", "prune", "--all"];
         args.extend_from_slice(flags);
         let out = fx.run(&args);

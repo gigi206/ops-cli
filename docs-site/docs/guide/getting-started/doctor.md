@@ -41,7 +41,8 @@ sbx doctor — runtime preflight
          · optional — needed only for `sbx plugins store`, not to run a sandbox
   [ ok ] store             ~/.local/share/sbx/store (present)
   [ ok ] channel           nixos-unstable @ 0954f7e (locked)
-  [ ok ] storage           type: local (ext4) at ~/.local/share/sbx
+  [ ok ] storage           type: local (ext4) — a compressed btrfs volume is available
+         · adopt one with `sbx storage init`
 
 sbx: prerequisites OK.
 ```
@@ -51,7 +52,7 @@ Every line is a check; the indented `·` lines are the evidence behind it. The
 the report of a real bubblewrap launch, which is why it can assert that the host
 `$HOME` was absent from inside the cage.
 
-On a host that has [adopted a volume](../cli/storage), the last two lines read
+On a host that has [adopted a volume](../cli/storage), the `store` and `storage` lines read
 differently, and the store moves into it:
 
 ```console
@@ -169,8 +170,8 @@ If `doctor` reports that user namespaces are missing or non-capability-bearing:
   reach it (see
   [Troubleshooting](troubleshooting#a-launch-warns-about-its-network-namespace)).
   Where the host's `bwrap` carries no profile of its own, no engine gets the capability
-  and the boundary fails. The profile the `capture` line prints lifts that failure too,
-  because `bwrap` inherits the profile of the `sbx` that starts it. The cage's processes
+  and the boundary fails. The profile `doctor` then prints under the `user namespaces` line
+  lifts that failure, because `bwrap` inherits the profile of the `sbx` that starts it. The cage's processes
   then run under that profile rather than one the host gives `bwrap`, and the default
   syscall filter still refuses them a nested user namespace, unless a
   [`[seccomp]` relaxation](../configuration/seccomp) reopens one.

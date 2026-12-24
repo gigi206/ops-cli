@@ -18,6 +18,7 @@ A project's base userland and tools are pinned by **locks** in the data director
 - `<data>/nixpkgs.lock`: the global base channel revision.
 - `<data>/mise-engine.lock`: the mise engine revision (independent of the base).
 - `<data>/projects/<id>/nixpkgs.lock`: a project's own channel pin.
+- `<data>/projects/<id>/nixpkgs-override.lock`: what a [one-shot `--nixpkgs`](../configuration/nixpkgs#one-shot-override) last resolved in the project. No `sbx upgrade` moves it.
 - `<data>/apps/<name>/nixpkgs.lock`: one app's own base channel revision.
 - `<data>/projects/<id>/tools.lock`: resolved `nix:` mise tools.
 - `<data>/projects/<id>/flake-packages.lock`: pinned `flake:` packages.
@@ -25,6 +26,7 @@ A project's base userland and tools are pinned by **locks** in the data director
 - `<data>/projects/<id>/appimage-packages.lock`, pinned `appimage:` packages (declared source → content hash, plus the resolved download URL for an `appimage:resolve` package).
 - `<data>/projects/<id>/tarball-packages.lock`, pinned `tarball:` packages (declared source → content hash, plus the resolved download URL for a `tarball:resolve` package).
 - `<data>/projects/<id>/binary-packages.lock`, pinned `binary:` packages (declared source → content hash, plus the resolved download URL for a `binary:resolve` package).
+- `<data>/distro.lock` or `<data>/projects/<id>/distro.lock`: the digest of the [`distro`](../configuration/distro) image declared globally or by the project.
 
 A launch reads these locks; it does not re-resolve. So updating the `sbx` binary leaves
 your versions exactly where they were. `sbx upgrade` is the one place that rewrites a
@@ -55,7 +57,8 @@ sbx upgrade --app <name>
 
 That narrows the roll to the app's own layer across every backend it rides, and leaves
 what belongs to the project alone: the mise engine, the project's `nix:` tools, the task
-pool, the baseline's packages, and the image. What each backend does when a roll reaches
+pool, the baseline's packages, and the image. A `mise:` package of the baseline is the exception:
+the app's cage equips it too, so the copy in the app's home rolls. What each backend does when a roll reaches
 it is the table in [What each backend does on upgrade](#what-each-backend-does-on-upgrade).
 
 Each cage a roll starts serves its app's own declarations and nothing else. The tools the
@@ -101,8 +104,10 @@ lock:
 - With `--app <name>` and no such pin, it rewrites that app's lock and nothing else.
 - Otherwise it rolls the global channel, which no app follows.
 
-A *revision* pin refreshes to itself (a reported no-op). An untrusted/changed pin is
-dropped, so `upgrade` rolls the global channel and prints the config warning.
+A *revision* pin refreshes to itself (a reported no-op). A pin in a project you never approved is
+dropped, so `upgrade` rolls the global channel and prints the config warning. In a project that
+changed since its approval no channel is rolled, and the run exits 1 (see
+[`sbx upgrade`](../cli/upgrade#behavior)).
 
 ## What each backend does on upgrade
 
@@ -121,8 +126,9 @@ the apt index for the `github:` / `apt:` locator forms (`nix store prefetch-file
 `appimage:github:` locator likewise re-reads the latest release asset.
 
 For every backend but `mise:`, a changed hash **rebuilds host-side at the next launch**,
-re-pointing the package's name-keyed out-link at the new build. Nothing is rebuilt during
-`upgrade` itself.
+re-pointing the package's name-keyed out-link at the new build. Rewriting a lock rebuilds nothing.
+A roll that needs a cage (`mise:` packages, the project's own mise tools, the install steps)
+prepares it as a launch would, so it downloads and builds then what that cage's locks name.
 
 ### The newest eligible release, not the newest release
 
@@ -291,8 +297,9 @@ sbx upgrade mise         # the mise engine + this project's mise-managed tools
 sbx upgrade distro       # re-resolve the declared image's tag
 ```
 
-After a `flake:` upgrade, run [`sbx gc`](gc) to reclaim the build the roll superseded
-(the old build its name-keyed out-link no longer points at).
+After a `flake:` upgrade, launch once, then run [`sbx gc --prune`](gc) to reclaim the build the
+roll superseded: it is the new build, made at that launch, that moves the name-keyed out-link off
+the old one.
 
 ## Reclaiming superseded builds
 

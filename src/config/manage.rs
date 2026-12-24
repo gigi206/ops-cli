@@ -5100,6 +5100,27 @@ pub(crate) fn proc_rules_in(path: &Path, app: Option<&str>, list: ProcList) -> V
     rules_in(path, app, "proc", list.key())
 }
 
+/// The path masks the `list` of one config file holds — the read-only sibling of
+/// [`remove_fs_mask`], as [`egress_rules_in`] is of its egress twin.
+pub(crate) fn fs_masks_in(path: &Path, app: Option<&str>, list: FsList) -> Vec<String> {
+    rules_in(path, app, "fs", list.key())
+}
+
+/// The names one config file declares a table for under `section`: its `[task.<name>]`, its
+/// `[app.<name>]`, however the header is spelled. A key of the section that is no table is not one,
+/// and a file that cannot be read or parsed declares none.
+pub(crate) fn tables_in(path: &Path, section: &str) -> Vec<String> {
+    let Ok(doc) = read_or_empty(path) else {
+        return Vec::new();
+    };
+    let held = doc.get(section).and_then(Item::as_table_like);
+    held.into_iter()
+        .flat_map(|section| section.iter())
+        .filter(|(_, entry)| entry.is_table_like())
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
 /// The `field` of the target as `doc` holds it, its own or that of `app`, an app written inline
 /// included, or `None` without creating anything.
 fn held_field<'d>(doc: &'d DocumentMut, app: Option<&str>, field: &str) -> Option<&'d Item> {
@@ -13882,6 +13903,7 @@ mod tests {
             ),
             (held, r#"secret."a.test".name"#, "a b", "`name` contains"),
             (held, r#"secret."a.test".by"#, "[\"a/b\"]", "relative path"),
+            (held, r#"secret."a.test".by"#, "[]", "names no program"),
             (held, r#"secret."a.test".by_other"#, "deny", "without `by`"),
             (
                 "[secret.\"a.test\"]\nfrom = \"env://Y\"\nheader = \"A\"\n",

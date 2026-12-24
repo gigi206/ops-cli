@@ -26,6 +26,7 @@ fn log_event(
         muted: false,
         status: None,
         amend_seq: None,
+        noted_seq: None,
         awaiting_capture: false,
         secrets_seen: Vec::new(),
     }
@@ -336,6 +337,61 @@ fn a_binary_body_is_summarized_rather_than_printed_as_noise() {
         render_bytes(b"HTTP/1.1 200 OK\r\nx: 1\r\n\r\n"),
         vec!["HTTP/1.1 200 OK", "x: 1"]
     );
+}
+
+/// What makes a body text is that it reads as UTF-8, not that it holds no control character: a
+/// compressed body often holds few of them, and no NUL. A few letters of another encoding, or a
+/// character the capture's cap cut in two, leave a text a text.
+#[test]
+fn a_body_that_is_not_utf8_is_summarized_and_a_text_with_a_few_odd_bytes_is_not() {
+    let compressed: Vec<u8> = (0x21..=0xffu8).rev().collect();
+    assert_eq!(
+        render_bytes(&compressed),
+        vec![format!("<{} byte(s) of binary data>", compressed.len())]
+    );
+    assert_eq!(
+        render_bytes(b"une page en Latin-1, d\xe9j\xe0 vue"),
+        vec!["une page en Latin-1, d\u{fffd}j\u{fffd} vue"]
+    );
+    assert_eq!(render_bytes(b"ab\xe2\x82"), vec!["ab\u{fffd}"]);
+    // The same bytes with more behind them are no character cut short.
+    assert_eq!(
+        render_bytes(b"\xe2\x82ab"),
+        vec!["<4 byte(s) of binary data>"]
+    );
+}
+
+/// An exchange shown bare because its capture was let go is told from one that never had any: a
+/// refusal has no status, and a view that asked for no traffic misses none.
+#[test]
+fn an_exchange_whose_capture_is_gone_is_counted() {
+    use sandbox::control::LogVerdict;
+    let to = |seq, status| {
+        let verdict = match status {
+            Some(_) => LogVerdict::Allow,
+            None => LogVerdict::Deny,
+        };
+        let mut e = log_event(seq, "api.test", Some("GET"), Some("/"), verdict, "allowed");
+        e.status = status;
+        e
+    };
+    let events = vec![to(1, Some(200)), to(2, Some(200)), to(3, None)];
+    let snapshot = sandbox::control::LogSnapshot {
+        events: events.clone(),
+        dropped: 0,
+        head: 3,
+        amend_head: 0,
+        captures: vec![log_capture(2)],
+        capture_evicted: 1,
+        incarnation: None,
+    };
+    let shown: Vec<_> = events.iter().collect();
+    let asked = LogView {
+        with_headers: true,
+        ..LogView::default()
+    };
+    assert_eq!(without_traffic(&shown, &snapshot, &asked), 1);
+    assert_eq!(without_traffic(&shown, &snapshot, &LogView::default()), 0);
 }
 
 /// Captured text reaches the terminal with nothing in it that drives the terminal or turns the line
@@ -921,7 +977,10 @@ fn render_logs_groups_events_by_session_with_verdict_and_reason() {
     // An error line (allowed-but-failed) shows its reason too.
     assert!(out.contains("(dns-failure)"), "{out}");
     // The live-only footer.
-    assert!(out.contains("nothing is kept after it exits"), "{out}");
+    assert!(
+        out.contains("goes when it exits") && out.contains("`[observe] record`"),
+        "{out}"
+    );
 
     // `--with-query` keeps the (already-redacted) query.
     let wq = render_logs(
