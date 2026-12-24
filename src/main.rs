@@ -2141,8 +2141,9 @@ fn persist_learned_proc_rules(
     )?;
     let gated = store.is_some();
 
-    let written =
-        manage::add_learned_proc_rules(&path, app_key, rules).map_err(|e| (2, reach.refusal(e)))?;
+    let below = proc_below(scope, app, base);
+    let written = manage::add_learned_proc_rules(&path, app_key, rules, &below)
+        .map_err(|e| (2, reach.refusal(e)))?;
 
     // One verdict for "the file changed", shared by the re-trust, the summary line and the
     // re-trust notice: setting the posture rewrites the document even when every rule was already
@@ -2169,6 +2170,7 @@ fn persist_learned_proc_rules(
         added,
         already_present,
         previous_mode,
+        carried,
     } = written.outcome;
     let mut msg = match (added.len(), already_present) {
         (0, 0) => format!("no exec rules to add to {target}"),
@@ -2184,11 +2186,14 @@ fn persist_learned_proc_rules(
     // The posture, whenever this write is what put the cage on it. Said before the re-trust line
     // because it is the part that changes what the next launch does with a program nobody named.
     if previous_mode.as_deref() != Some("ask") {
-        let from = previous_posture(previous_mode.as_deref());
+        let from = previous_posture(previous_mode.as_deref(), below.mode);
         msg.push_str(&format!(
             "\nset proc mode `ask` (was {from}) — an exec no rule names now waits for \
              `sbx proc allow`/`deny` instead of running"
         ));
+    }
+    if !carried.is_empty() {
+        msg.push_str(&format!("\nkept {}", carried_deny(&carried)));
     }
     if gated && wrote_anything {
         msg.push_str(&format!("\nre-trusted {}", config::PROJECT_CONFIG));
@@ -2198,12 +2203,43 @@ fn persist_learned_proc_rules(
 
 /// How the summary of a `--proc-learn` write names the `[proc]` mode it replaced: as text by
 /// [`diag::visible`], since the mode is read from the target file as written and nothing on this
-/// path checks what it says.
-fn previous_posture(previous: Option<&str>) -> String {
+/// path checks what it says. A file that writes none ran under `below`, the mode of the layer
+/// below.
+fn previous_posture(previous: Option<&str>, below: proc_policy::ProcMode) -> String {
     match previous {
         Some(m) => format!("`{}`", diag::visible(m)),
-        None => "no declared posture".to_string(),
+        None if below == proc_policy::ProcMode::Off => "no declared posture".to_string(),
+        None => format!("`{}`, from the layer below", below.as_str()),
     }
+}
+
+/// The `deny` rules a `--proc-learn` write takes over from the posture it replaces, as its summary
+/// and its preview name them.
+fn carried_deny(rules: &[String]) -> String {
+    let rules: Vec<String> = rules
+        .iter()
+        .map(|rule| format!("`{}`", diag::visible(rule)))
+        .collect();
+    format!(
+        "the `deny` rules of the layer below, whose posture this one replaces: {}",
+        rules.join(", ")
+    )
+}
+
+/// What a `--proc-learn` write does beside adding the rules, for a preview that writes nothing: the
+/// posture it sets, and the `deny` rules it takes over from the one it replaces.
+fn learned_proc_also(
+    path: &Path,
+    app_key: Option<&str>,
+    below: &proc_policy::ProcPolicy,
+) -> String {
+    let sets =
+        "the write also sets `[proc] mode = \"ask\"`, the posture an allow list is live under";
+    let carried = config::manage::learned_proc_carries(path, app_key, below);
+    if carried.is_empty() {
+        return sets.to_string();
+    }
+    format!("{sets}, and keeps {}", carried_deny(&carried))
 }
 
 /// Remove a rule from the scoped config file, trust-gating a project write and re-trusting it after
@@ -3289,7 +3325,8 @@ mod tests {
     /// check of what it says on this path, so the summary names it as text that drives nothing.
     #[test]
     fn the_replaced_proc_mode_is_named_as_text_that_drives_nothing() {
-        let named = previous_posture(Some("enforce\u{1b}[2K\nforged\u{202e}X"));
+        use proc_policy::ProcMode;
+        let named = previous_posture(Some("enforce\u{1b}[2K\nforged\u{202e}X"), ProcMode::Off);
         assert!(
             !named
                 .chars()
@@ -3300,8 +3337,58 @@ mod tests {
             named.contains("enforce") && named.contains("forged"),
             "{named:?}"
         );
-        assert_eq!(previous_posture(Some("enforce")), "`enforce`");
-        assert_eq!(previous_posture(None), "no declared posture");
+        let named = |previous, below| previous_posture(previous, below);
+        assert_eq!(named(Some("enforce"), ProcMode::Observe), "`enforce`");
+        assert_eq!(named(None, ProcMode::Off), "no declared posture");
+        let below = named(None, ProcMode::Enforce);
+        assert_eq!(below, "`enforce`, from the layer below");
+    }
+
+    /// A program the layer below refuses is refused still once a learning run wrote its list over
+    /// that layer, in the project as in an app profile, and the summary and the preview name it.
+    #[test]
+    fn a_learned_posture_keeps_refusing_what_the_layer_below_refused() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        use config::manage::Scope;
+        let _env = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.join("config"));
+        let _state = EnvVar::set("XDG_STATE_HOME", home.join("state"));
+        let global = home.join("config/sbx");
+        std::fs::create_dir_all(global.join("apps")).unwrap();
+        let written = "[proc]\nmode = \"enforce\"\ndeny = [\"curl\"]\n";
+        std::fs::write(global.join("sbx.toml"), written).unwrap();
+        std::fs::write(global.join("apps/demo.toml"), "cmd = \"demo\"\n").unwrap();
+        for (scope, app) in [
+            (Scope::Global, Some("demo")),
+            (Scope::Local, None),
+            (Scope::Local, Some("other")),
+        ] {
+            let project = TmpDir::new();
+            let base = project.path();
+            let below = proc_below(&scope, app, base);
+            let (path, key, _) = egress_write_target(&scope, app, base).unwrap();
+            let also = learned_proc_also(&path, key, &below);
+            let rules = ["git".to_string()];
+            let said = persist_learned_proc_rules(&rules, &scope, app, base)
+                .unwrap_or_else(|failed| panic!("{app:?}: {}", failed.message));
+            for (named, from) in [(&also, "keeps"), (&said, "\nkept")] {
+                let kept = format!("{from} the `deny` rules of the layer below");
+                assert!(named.contains(&kept) && named.contains("`curl`"), "{named}");
+            }
+            assert!(
+                said.contains("(was `enforce`, from the layer below)"),
+                "{said}"
+            );
+            let mut resolved = config::load(base);
+            let policy = match app {
+                None => resolved.proc,
+                Some(name) => resolved.apps.remove(name).and_then(|app| app.proc).unwrap(),
+            };
+            let runs = |program: &str| policy.decide(&[], program);
+            assert_eq!(runs("/usr/bin/curl"), proc_policy::Verdict::Deny, "{app:?}");
+            assert_eq!(runs("/usr/bin/git"), proc_policy::Verdict::Allow, "{app:?}");
+        }
     }
 
     /// A project config whose path is not valid UTF-8 is refused for a `--local` write, naming the

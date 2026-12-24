@@ -142,7 +142,10 @@ direction: under `enforce` anything not denied runs, under `ask` anything not al
 waits for [`sbx proc allow`/`deny`](proc#pending). A `deny` list already in the file is
 left exactly as its author wrote it, and a program a `deny` rule names is never turned
 into an allow: the rule would be inert beside it, and writing one would read as undoing
-a refusal that was meant.
+a refusal that was meant. In a file that has no `[proc]` yet, the table written
+[replaces](../configuration/proc#layering) the posture of the layer below, so it takes
+over the `deny` rules that layer enforces: a program it refuses is still refused. The
+summary names them, and so does `--dry-run`.
 
 A program whose name a rule cannot spell literally is reported rather than learned. The
 rule grammar has no escape, so a name carrying `*` or `?` would be written as a wildcard

@@ -1945,14 +1945,11 @@ fn put_value(doc: &mut DocumentMut, key: &str, v: Value) -> Result<bool, ManageE
             Ok(true)
         }
         // An existing leaf we can replace: a scalar always, and a list only by another list.
-        // Replacing only the content keeps the surrounding decor (the comments and whitespace
-        // around it) — a plain `insert` would drop them.
+        // Replacing only the content keeps what is written around it, which a plain `insert` drops.
         Some(Item::Value(existing))
             if is_single_value(existing) || (existing.is_array() && v.is_array()) =>
         {
-            let mut replacement = v;
-            *replacement.decor_mut() = existing.decor().clone();
-            *existing = replacement;
+            replace_value(existing, v);
             Ok(false)
         }
         // A list handed a single value: name the three ways to say what was meant.
@@ -1962,6 +1959,12 @@ fn put_value(doc: &mut DocumentMut, key: &str, v: Value) -> Result<bool, ManageE
         // A table leaf: refuse rather than silently drop what the user meant to edit.
         Some(_) => Err(ManageError::NotScalar(key.to_string())),
     }
+}
+
+/// Put `v` where `held` stands, with the comments and the whitespace written around it.
+fn replace_value(held: &mut Value, mut v: Value) {
+    *v.decor_mut() = held.decor().clone();
+    *held = v;
 }
 
 /// The TOML value for a raw command-line string: a bare `true`/`false` becomes a boolean and a bare
@@ -4396,10 +4399,8 @@ pub(crate) fn lay_egress_rule(
         }
         NetCase::BareFiltering(mode) => {
             // Promote the bare-string posture to the table form, keeping its mode, with the rule.
-            parent.insert(
-                "network",
-                Item::Table(new_network_table(Some(&mode), list, rule)),
-            );
+            let table = new_network_table(Some(&mode), list, rule);
+            promote(parent, app.is_none(), "network", table);
             AddOutcome::Added {
                 created_mode: Some(mode),
             }
@@ -4532,7 +4533,8 @@ pub(crate) fn lay_proc_rule(
             // Promote the bare-string mode to the table form keeping its mode, with the rule — but
             // only if that mode makes the rule live (the guard refuses an inert allow/deny).
             guard_proc_mode(Some(&mode), list)?;
-            parent.insert("proc", Item::Table(new_proc_table(&mode, list, rule)));
+            let table = new_proc_table(&mode, list, rule);
+            promote(parent, app.is_none(), "proc", table);
             AddOutcome::Added { created_mode: None }
         }
         ProcCase::Malformed(m) => return Err(ManageError::MalformedProc(m)),
@@ -4619,8 +4621,8 @@ fn admit_rule_edit(path: &Path, before: &str, doc: &DocumentMut) -> Result<(), S
     validate_layer(before, doc, shape)
 }
 
-/// What a `--proc-learn` write did: the rules it added, how many were already there, and the mode it
-/// found before setting `ask`.
+/// What a `--proc-learn` write did: the rules it added, how many were already there, the mode it
+/// found before setting `ask`, and what it took over from the posture below.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LearnedProcWrite {
     pub(crate) added: Vec<String>,
@@ -4630,6 +4632,9 @@ pub(crate) struct LearnedProcWrite {
     /// a program nobody has spoken about — it waits instead of running — and that is not a thing to
     /// do quietly.
     pub(crate) previous_mode: Option<String>,
+    /// The `deny` rules of the posture below written into a `[proc]` the file did not hold before,
+    /// which replaces that posture ([`enforced_deny`]).
+    pub(crate) carried: Vec<String>,
 }
 
 impl LearnedProcWrite {
@@ -4655,45 +4660,49 @@ const LEARNED_PROC_MODE: &str = "ask";
 /// elsewhere — and the reason to learn one is to reach the posture where an *un*learned program
 /// stops for a person instead of running unremarked. The direction is the strict one: under
 /// `enforce` everything not denied runs, under `ask` everything not allowed waits, so this write
-/// narrows what the cage may exec. It never touches `deny`, which stays whatever its author made it.
+/// narrows what the cage may exec. A `deny` list the file holds stays whatever its author made it.
+/// Where the file holds no `[proc]`, the one written replaces `below`, the posture in force under
+/// it, and takes over the `deny` rules that posture enforces: a program refused until now is still
+/// refused, rather than put to a person.
+///
+/// A `[proc]` table is edited where it stands, under a header or inline, and a bare mode becomes one
+/// ([`promote`]).
 pub(crate) fn add_learned_proc_rules(
     path: &Path,
     app: Option<&str>,
     rules: &[String],
+    below: &ProcPolicy,
 ) -> Result<Written<LearnedProcWrite>, ManageError> {
     let writing = hold_for_write(path)?;
     let mut doc = read_or_empty(path)?;
     let before = doc.to_string();
     let parent = layer_parent(&mut doc, app, "proc")?;
+    let mut carried = Vec::new();
     let previous_mode = match parent.get("proc") {
-        None => None,
-        Some(Item::Value(v)) if v.is_str() => Some(v.as_str().unwrap_or_default().to_string()),
-        Some(Item::Table(t)) => t.get("mode").and_then(Item::as_str).map(str::to_string),
-        Some(Item::Value(v)) if v.is_inline_table() => v
-            .as_inline_table()
-            .and_then(|it| it.get("mode"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        Some(_) => {
-            return Err(ManageError::MalformedProc(
-                "not a mode string or table".into(),
-            ));
+        None => {
+            carried = enforced_deny(below);
+            parent.insert("proc", Item::Table(learned_proc_table(&carried)));
+            None
         }
+        Some(Item::Value(Value::String(mode))) => {
+            let mode = mode.value().clone();
+            promote(parent, app.is_none(), "proc", learned_proc_table(&[]));
+            Some(mode)
+        }
+        Some(held) => held.get("mode").and_then(Item::as_str).map(str::to_string),
     };
-    // Every shape is normalised to the table form, which is the one that can carry a list. A bare
-    // `proc = "enforce"` and an inline table both become `[proc]` with the learned posture (inline
-    // itself under an app written inline, where `insert` converts it); whatever else they held is
-    // carried over, so a `deny` list written by hand survives the promotion.
-    let existing = match parent.get("proc") {
-        Some(Item::Value(v)) if v.is_inline_table() => v
-            .as_inline_table()
-            .map(|it| it.clone().into_table())
-            .unwrap_or_default(),
-        Some(Item::Table(t)) => t.clone(),
-        _ => Table::new(),
-    };
-    let mut table = existing;
-    table.insert("mode", value(LEARNED_PROC_MODE));
+    let table = parent
+        .get_mut("proc")
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| ManageError::MalformedProc("not a mode string or table".into()))?;
+    if previous_mode.as_deref() != Some(LEARNED_PROC_MODE) {
+        match table.get_mut("mode").and_then(Item::as_value_mut) {
+            Some(held) => replace_value(held, Value::from(LEARNED_PROC_MODE)),
+            None => {
+                table.insert("mode", value(LEARNED_PROC_MODE));
+            }
+        }
+    }
     let arr = table
         .entry(ProcList::Allow.key())
         .or_insert_with(|| value(Array::new()))
@@ -4709,16 +4718,15 @@ pub(crate) fn add_learned_proc_rules(
             AddOutcome::AlreadyPresent => already_present += 1,
         }
     }
-    parent.insert("proc", Item::Table(table));
     let outcome = LearnedProcWrite {
         added,
         already_present,
         previous_mode,
+        carried,
     };
     // Written only when something changed, for the reason `commit_rule` states: attesting to a
     // document that was never written records a hash of bytes the file does not hold. That is
-    // `before` rather than the document, which the promotion above re-shapes even when it adds
-    // nothing (an inline `proc = { … }` becomes a `[proc]` table).
+    // `before` rather than the document, which may have gained an empty `allow` above.
     let text = if outcome.wrote_anything() {
         admit_rule_edit(path, &before, &doc).map_err(|detail| {
             let key = format!("[proc] {}", ProcList::Allow.key());
@@ -4735,6 +4743,41 @@ pub(crate) fn add_learned_proc_rules(
         notes: Vec::new(),
         ignored: false,
     })
+}
+
+/// The table a `--proc-learn` write puts in a file that holds no `[proc]` table: the posture its
+/// rules are live under and, over a posture whose `deny` rules it takes over, those.
+fn learned_proc_table(deny: &[String]) -> Table {
+    let mut table = Table::new();
+    table.insert("mode", value(LEARNED_PROC_MODE));
+    if !deny.is_empty() {
+        let deny: Array = deny.iter().map(String::as_str).collect();
+        table.insert(ProcList::Deny.key(), value(deny));
+    }
+    table
+}
+
+/// The `deny` rules `below` enforces, as they were written; none under a mode that enforces none.
+fn enforced_deny(below: &ProcPolicy) -> Vec<String> {
+    let rules = below.enforcing().then_some(&below.deny);
+    rules
+        .into_iter()
+        .flatten()
+        .map(|rule| rule.as_str().to_string())
+        .collect()
+}
+
+/// The `deny` rules [`add_learned_proc_rules`] would take over from `below` in the file at `path`,
+/// for a preview that writes nothing. None when the file cannot be read: the write says why.
+pub(crate) fn learned_proc_carries(
+    path: &Path,
+    app: Option<&str>,
+    below: &ProcPolicy,
+) -> Vec<String> {
+    match read_or_empty(path) {
+        Ok(doc) if held_field(&doc, app, "proc").is_none() => enforced_deny(below),
+        _ => Vec::new(),
+    }
 }
 
 /// What a denylist of its own laid over `below` would lift, as a refusal names it: the parking of
@@ -5137,6 +5180,81 @@ fn new_network_table(mode: Option<&str>, list: EgressList, rule: &str) -> Table 
     arr.push(rule);
     t.insert(list.key(), value(arr));
     t
+}
+
+/// Put `table` at `field` of `parent`, in place of the bare posture held there, with what is written
+/// about that posture: the comment beside it goes beside the `mode` of the table, and the comments
+/// above it go above the header. `root` says `parent` is the document rather than an app.
+///
+/// A header comes after every key of its parent, so the table does not stand where the key stood.
+/// Comments a blank line sets apart from the key, as those that open a file, speak of the file and
+/// not of the key: they stay in place, above the key that followed it, and go with the table only
+/// when none did. Under an app written inline the field stays a key, and keeps its place and its
+/// comments.
+fn promote(parent: &mut dyn TableLike, root: bool, field: &str, mut table: Table) {
+    let text = |raw: Option<&RawString>| -> String {
+        raw.and_then(RawString::as_str).unwrap_or_default().into()
+    };
+    let key = parent.key(field).map(|key| key.leaf_decor().clone());
+    let key = key.unwrap_or_default();
+    let posture = parent.get(field).and_then(Item::as_value);
+    let posture = posture.map(|v| v.decor().clone()).unwrap_or_default();
+
+    let above = text(key.prefix());
+    let beside = text(posture.suffix());
+    let mut apart = 0;
+    let mut end = 0;
+    for line in above.split_inclusive('\n') {
+        end += line.len();
+        if line.trim().is_empty() {
+            apart = end;
+        }
+    }
+    let next = parent
+        .iter()
+        .skip_while(|(name, _)| *name != field)
+        .skip(1)
+        .find(|(_, item)| item.is_value())
+        .map(|(name, _)| name.to_string());
+    let first = root
+        && !parent
+            .iter()
+            .any(|(name, item)| name != field && item.is_value());
+
+    if beside.contains('#')
+        && let Some(mode) = table.get_mut("mode").and_then(Item::as_value_mut)
+    {
+        mode.decor_mut().set_suffix(beside);
+    }
+    parent.insert(field, Item::Table(table));
+    if let Some(inline) = parent.get_mut(field).and_then(Item::as_value_mut) {
+        *inline.decor_mut() = posture;
+        if let Some(mut held) = parent.key_mut(field) {
+            *held.leaf_decor_mut() = key;
+        }
+        return;
+    }
+
+    let (apart, mut close) = above.split_at(apart);
+    if apart.contains('#') {
+        match next.and_then(|next| parent.key_mut(&next)) {
+            Some(mut next) => {
+                let own = text(next.leaf_decor().prefix());
+                next.leaf_decor_mut().set_prefix(format!("{apart}{own}"));
+            }
+            None => close = &above,
+        }
+    }
+    if close.contains('#')
+        && let Some(table) = parent.get_mut(field).and_then(Item::as_table_mut)
+    {
+        let blank = if first || close.starts_with(['\n', '\r']) {
+            ""
+        } else {
+            "\n"
+        };
+        table.decor_mut().set_prefix(format!("{blank}{close}"));
+    }
 }
 
 /// Push `rule` into `arr` unless an exact-string match is already present, reporting which.
@@ -5874,6 +5992,15 @@ mod tests {
         rule: &str,
     ) -> Result<Written<AddOutcome>, ManageError> {
         super::add_proc_rule(path, app, list, rule, &ProcPolicy::off())
+    }
+
+    /// [`super::add_learned_proc_rules`] with no posture below the file.
+    fn add_learned_proc_rules(
+        path: &Path,
+        app: Option<&str>,
+        rules: &[String],
+    ) -> Result<Written<LearnedProcWrite>, ManageError> {
+        super::add_learned_proc_rules(path, app, rules, &ProcPolicy::off())
     }
 
     #[test]
@@ -15600,6 +15727,175 @@ mod tests {
         assert!(!written.outcome.wrote_anything());
         assert_eq!(written.text, body, "no promotion to a `[proc]` table");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), body);
+    }
+
+    /// A `[proc]` the learning write creates replaces the posture below, so it takes over the `deny`
+    /// rules that posture enforces: a program it refused stays refused. A posture that enforced none
+    /// has none to give, and a `[proc]` the file already holds had replaced it before the write.
+    #[test]
+    fn a_learned_posture_takes_over_the_deny_rules_it_replaces() {
+        let tmp = crate::testutil::TmpDir::new();
+        let deny = ["curl".to_string(), "/opt/x/run".to_string()];
+        let below = |mode| ProcPolicy::new(mode, &[], &deny);
+        let none: &[String] = &[];
+        for (held, app, mode, kept) in [
+            ("", None, ProcMode::Enforce, &deny[..]),
+            (
+                "[app.foo]\ncmd = \"x\"\n",
+                Some("foo"),
+                ProcMode::Ask,
+                &deny,
+            ),
+            (
+                "app = { foo = { cmd = \"x\" } }\n",
+                Some("foo"),
+                ProcMode::Enforce,
+                &deny,
+            ),
+            ("", None, ProcMode::Observe, none),
+            (
+                "[proc]\nmode = \"enforce\"\n",
+                None,
+                ProcMode::Enforce,
+                none,
+            ),
+            ("proc = \"enforce\"\n", None, ProcMode::Enforce, none),
+        ] {
+            let p = doc_at(tmp.path(), held);
+            assert_eq!(
+                learned_proc_carries(&p, app, &below(mode)),
+                kept,
+                "{held:?}"
+            );
+            let rules = ["git".to_string()];
+            let written = super::add_learned_proc_rules(&p, app, &rules, &below(mode)).unwrap();
+            assert_eq!(written.outcome.carried, kept, "{held:?}");
+            assert_eq!(proc_rules_in(&p, app, ProcList::Deny), kept, "{held:?}");
+            assert_eq!(proc_rules_in(&p, app, ProcList::Allow), rules, "{held:?}");
+            let after = std::fs::read_to_string(&p).unwrap();
+            assert!(after.contains("mode = \"ask\""), "{after}");
+        }
+    }
+
+    /// Each verb that turns a bare posture into a table, with the field it writes and the text of
+    /// the table it leaves.
+    type Promotion = (
+        &'static str,
+        &'static str,
+        fn(&Path, Option<&str>),
+        &'static str,
+    );
+    const PROMOTIONS: [Promotion; 3] = [
+        (
+            "network",
+            "\"deny\"",
+            |p, app| {
+                let list = EgressList::Allow;
+                add_egress_rule(p, app, list, "a.example", Inherited::Nothing).unwrap();
+            },
+            "mode = \"deny\" # beside\nallow = [\"a.example\"]\n",
+        ),
+        (
+            "proc",
+            "\"enforce\"",
+            |p, app| {
+                add_proc_rule(p, app, ProcList::Deny, "curl").unwrap();
+            },
+            "mode = \"enforce\" # beside\ndeny = [\"curl\"]\n",
+        ),
+        (
+            "proc",
+            "\"enforce\"",
+            |p, app| {
+                add_learned_proc_rules(p, app, &["git".to_string()]).unwrap();
+            },
+            "mode = \"ask\" # beside\nallow = [\"git\"]\n",
+        ),
+    ];
+
+    /// A bare posture becomes a table with the comments written about it, wherever it stood: the
+    /// one beside it beside the mode, those above it above the header. What opens the file, a blank
+    /// line apart from the posture, still opens it.
+    #[test]
+    fn a_promoted_posture_keeps_what_is_written_about_it() {
+        let tmp = crate::testutil::TmpDir::new();
+        for (field, posture, promote, table) in PROMOTIONS {
+            let bare = format!("{field} = {posture} # beside\n");
+            for (app, held, left) in [
+                (
+                    None,
+                    format!("# the file\n\n# above\n{bare}gui = \"none\"\n"),
+                    format!("# the file\n\ngui = \"none\"\n\n# above\n[{field}]\n{table}"),
+                ),
+                (
+                    None,
+                    format!("# the file\n\n# above\n{bare}"),
+                    format!("# the file\n\n# above\n[{field}]\n{table}"),
+                ),
+                (
+                    None,
+                    format!("# the file\n\n{bare}gui = \"none\"\n"),
+                    format!("# the file\n\ngui = \"none\"\n\n[{field}]\n{table}"),
+                ),
+                (
+                    None,
+                    format!("gui = \"none\"\n# above\n{bare}\n[env]\nA = \"1\"\n"),
+                    format!("gui = \"none\"\n\n# above\n[{field}]\n{table}\n[env]\nA = \"1\"\n"),
+                ),
+                (
+                    Some("foo"),
+                    format!("[app.foo]\n# above\n{bare}cmd = \"x\"\n"),
+                    format!("[app.foo]\ncmd = \"x\"\n\n# above\n[app.foo.{field}]\n{table}"),
+                ),
+                (
+                    Some("foo"),
+                    format!("[app.foo]\n# above\n{bare}"),
+                    format!("[app.foo]\n\n# above\n[app.foo.{field}]\n{table}"),
+                ),
+            ] {
+                let p = doc_at(tmp.path(), &held);
+                promote(&p, app);
+                assert_eq!(std::fs::read_to_string(&p).unwrap(), left, "{held}");
+            }
+        }
+    }
+
+    /// Under an app written inline the posture stays a key of it, in its place and with its comments.
+    #[test]
+    fn a_posture_promoted_under_an_inline_app_keeps_its_place_and_its_comments() {
+        let tmp = crate::testutil::TmpDir::new();
+        let app = |network: &str| {
+            format!(
+                "app = {{ foo = {{\n  # above\n  network = {network}, # beside\n  cmd = \"x\"\n}} }}\n"
+            )
+        };
+        let p = doc_at(tmp.path(), &app("\"deny\""));
+        let list = EgressList::Allow;
+        add_egress_rule(&p, Some("foo"), list, "a.example", Inherited::Nothing).unwrap();
+        let after = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(after, app("{ mode = \"deny\", allow = [\"a.example\"] }"));
+    }
+
+    /// A learning write changes the mode of the table a file holds, and nothing else of it but the
+    /// `allow` list: what is written about the mode and about the other lists stays.
+    #[test]
+    fn a_learned_posture_leaves_the_comments_of_the_table_it_changes() {
+        let tmp = crate::testutil::TmpDir::new();
+        for (held, left) in [
+            (
+                "# top\n[proc] # exec\n# above\nmode = \"enforce\" # beside\n# no\ndeny = [\"curl\"] # yet\n",
+                "# top\n[proc] # exec\n# above\nmode = \"ask\" # beside\n# no\ndeny = [\"curl\"] # yet\n\
+                 allow = [\"git\"]\n",
+            ),
+            (
+                "# above\nproc = { mode = \"enforce\", deny = [\"curl\"] } # beside\n",
+                "# above\nproc = { mode = \"ask\", deny = [\"curl\"] , allow = [\"git\"] } # beside\n",
+            ),
+        ] {
+            let p = doc_at(tmp.path(), held);
+            add_learned_proc_rules(&p, None, &["git".to_string()]).unwrap();
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), left);
+        }
     }
 
     #[test]

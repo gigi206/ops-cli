@@ -13,9 +13,9 @@ use std::process::ExitCode;
 use crate::cli::confirm::{render_app_exported, render_app_imported, render_removed};
 use crate::cli::{import_remedy, refuse_flag_value};
 use crate::{
-    build_override, config_cwd, egress_write_target, flag_name, learned_execs_left, net_mode_word,
-    persist_egress_rules, persist_learned_proc_rules, precheck_local_save, print_json, rules_left,
-    take_override_flag,
+    build_override, config_cwd, egress_write_target, flag_name, learned_execs_left,
+    learned_proc_also, net_mode_word, persist_egress_rules, persist_learned_proc_rules,
+    precheck_local_save, print_json, proc_below, rules_left, take_override_flag,
 };
 use crate::{config, diag, help, layout_or_fail, sandbox, session, store, style, trust};
 
@@ -166,13 +166,18 @@ fn finish_learning(name: &str, learned: &sandbox::Learned, learn: &Learning) -> 
     }
     if let Some((synth, gran)) = learned.proc.as_ref().zip(learn.proc) {
         let persist = |rules: &[String]| write_learned_execs(rules, &learn.scope, name, &cwd);
-        let target = match egress_write_target(&learn.scope, Some(name), &cwd) {
-            Ok((_, _, target)) => target,
+        let (path, app_key, target) = match egress_write_target(&learn.scope, Some(name), &cwd) {
+            Ok(target) => target,
             Err((c, msg)) => {
                 diag::error(&format!("sbx proc-learn: {msg}"));
                 return ExitCode::from(c);
             }
         };
+        // Said by the preview alone; the write names what it did.
+        let also = learn.dry_run.then(|| {
+            let below = proc_below(&learn.scope, Some(name), &cwd);
+            learned_proc_also(&path, app_key, &below)
+        });
         let proc_code = finish_learn(
             name,
             synth,
@@ -183,10 +188,7 @@ fn finish_learning(name: &str, learned: &sandbox::Learned, learn: &Learning) -> 
                 gran: gran.as_str(),
                 dry_run: learn.dry_run,
                 target,
-                also: Some(
-                    "the write also sets `[proc] mode = \"ask\"`, the posture an allow list is live \
-                     under",
-                ),
+                also: also.as_deref(),
                 persist: &persist,
             },
         );
