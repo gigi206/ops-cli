@@ -13,6 +13,9 @@ sbx test proc [--app <name>] [--caller <path>]... <program>
 A diagnostic surface that reports whether an access would be allowed, and why. No
 launch, no nix, no network: it reports a verdict against the resolved policy.
 
+The verdict is in the output, never in the exit code: a DENIED exits 0 like an ALLOWED, for all
+three kinds. A non-zero code means that no verdict was given.
+
 Each kind answers by calling the **same** decision the enforcing path calls, rather than
 re-deriving a verdict of its own. A tester carrying its own copy of the rule would eventually
 disagree with what the cage does, and it would disagree silently.
