@@ -42,7 +42,7 @@ A tree's store is **seeded from the shared one**, path for path, and on a filesy
 shares blocks (btrfs, or xfs with reflinks) the seed shares them instead of copying. So
 removing a tree does not free its store: nearly all of it is storage the shared store still
 holds. The column therefore leaves the seeded part out, and counts only what the tree holds
-on its own: its app mise pools, its home, its store's own database, and whatever was **built
+on its own: its apps' mise pools and homes, its home, its store's own database, and whatever was **built
 into** its store rather than seeded there (a local `flake:`, or an in-cage
 `sbx mise install nix:` the shared store never had). The header prints both figures, so the number including the store is still
 there to read. On a filesystem that cannot share blocks (ext4), the seed is a real copy and a
@@ -81,12 +81,12 @@ its sizes leave out.
 ## `show`
 
 `sbx projects show <id>` reports one tree's realized detail. Its `disk` line follows the same
-rule as the listing: it leads with what the tree holds on its own, broken down by app mise
-pools, home and the rest, then reports the store separately with the part built into it
-rather than seeded:
+rule as the listing: it leads with what the tree holds on its own, broken down by apps, home
+and the rest, then reports the store separately with the part built into it rather than seeded:
 
-- its **state** and **size**, the own figure broken down `app mise pools` / `home` /
-  `other`, with the store reported beside it;
+- its **state** and **size**, the own figure broken down `apps` / `home` / `other`, with the
+  store reported beside it. `apps` is what the apps launched there keep in the tree: a global
+  app's mise pool, and the home of an app scoped to the project;
 - the **nixpkgs** channel or per-project pin it resolves against;
 - the **store roots** built in its store, grouped by backend (`nix`, `deb`, `appimage`,
   `tarball`, `binary`); a host-side `flake:` build is provisioned like a `nix:` one, so it

@@ -233,6 +233,10 @@ fn show_reports_store_roots_and_declared_but_not_built() {
     let tree = "1111111111111111";
     fx.make_tree(tree, Some(&proj));
     fx.make_gcroot(tree, "built"); // the `built` package's gcroot
+    // What an app scoped to the project keeps in the tree is its home, and no mise pool.
+    let app_home = fx.projects_dir().join(tree).join("apps/scoped/home");
+    std::fs::create_dir_all(&app_home).unwrap();
+    std::fs::write(app_home.join("f"), vec![b'x'; 65536]).unwrap();
     // The project declares two nix packages: one is realized (`built`), one is not (`absent`).
     std::fs::write(
         proj.join(".sbx.toml"),
@@ -257,6 +261,7 @@ fn show_reports_store_roots_and_declared_but_not_built() {
     assert!(
         s.contains("seeded from the shared store")
             && s.contains("built here")
+            && s.contains("(apps ")
             && s.contains("home "),
         "size breakdown:\n{s}"
     );
@@ -1545,6 +1550,28 @@ fn gc_sweeps_dead_launch_runtime_files_but_never_on_a_dry_run() {
         "the sweep must never claim a `stats-*` name, whatever the pid:\n{}",
         text(&out)
     );
+}
+
+/// Under `--all` a project store that was not swept does not fail a run that collected the shared
+/// one. Where neither was, the run says so by its exit, and never that the collection ran: what
+/// keeps both from being read here is the directory of the project trees.
+#[test]
+fn a_gc_that_collected_no_store_at_all_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = Project::new("projects");
+    let trees = fx.projects_dir();
+    std::fs::create_dir_all(&trees).unwrap();
+    let mode = |m| std::fs::set_permissions(&trees, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    if std::fs::read_dir(&trees).is_ok() {
+        skip_incapable!("running as root, which reads what its mode refuses");
+        mode(0o700);
+        return;
+    }
+    let out = fx.run(&["gc", "--all"]);
+    mode(0o700);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(!text(&out).contains("collection ran"), "{}", text(&out));
 }
 
 /// `sbx gc --all` sweeps the **current project first** and collects the **shared store last**.

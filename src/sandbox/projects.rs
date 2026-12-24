@@ -485,7 +485,7 @@ struct NixpkgsView {
 struct UnreadParts {
     store: u64,
     home: u64,
-    pools: u64,
+    apps: u64,
     other: u64,
 }
 
@@ -502,9 +502,9 @@ struct ProjectShowView {
     /// here included; the store's own database and roots count under `other_bytes`.
     store_bytes: u64,
     home_bytes: u64,
-    /// The per-project mise pools of the global apps launched here. Not app *homes*: a global app
-    /// keeps its home under `<data>/apps`, and only its install pool is scoped per project.
-    pools_bytes: u64,
+    /// What the apps launched here keep in this tree: the mise pool of a global one, whose home is
+    /// under `<data>/apps`, and the home of one scoped to the project.
+    apps_bytes: u64,
     other_bytes: u64,
     /// What the tree's store holds that the shared store does not, so what the store really adds to
     /// this tree rather than reads from the seed.
@@ -614,16 +614,16 @@ fn project_show(
             dir.join("apps"),
         ],
     );
-    let (total_bytes, store_bytes, home_bytes, pools_bytes) =
+    let (total_bytes, store_bytes, home_bytes, apps_bytes) =
         (total.bytes, parts[0].bytes, parts[1].bytes, parts[2].bytes);
     let other_bytes = total_bytes
         .saturating_sub(store_bytes)
         .saturating_sub(home_bytes)
-        .saturating_sub(pools_bytes);
+        .saturating_sub(apps_bytes);
     let unread_parts = UnreadParts {
         store: parts[0].unreadable,
         home: parts[1].unreadable,
-        pools: parts[2].unreadable,
+        apps: parts[2].unreadable,
         other: total
             .unreadable
             .saturating_sub(parts.iter().map(|part| part.unreadable).sum()),
@@ -637,27 +637,26 @@ fn project_show(
     let store_built_here_bytes = reclaim.built_here(dir);
     let own_bytes = reclaim.given_figures(dir, total_bytes, store_bytes, store_built_here_bytes);
 
-    // Realized signals, read once from the tree.
-    let gcroots = match super::inspect::gcroot_names(data, id) {
-        Ok(names) => names,
-        // A tree whose roots cannot be read is not one with none: every declared package would
-        // read as not built.
-        Err(e) => {
-            crate::diag::error(&format!(
-                "sbx projects show: {e}, so what tree `{}` has built cannot be shown",
-                crate::diag::visible(id)
-            ));
-            return Err(ExitCode::FAILURE);
-        }
+    // Realized signals, read once from the tree. One that is there and cannot be read is not one
+    // with nothing in it: every declared package or tool would read as not built.
+    let shown_id = crate::diag::visible(id);
+    let unshown = |e: std::io::Error, what: &str| {
+        crate::diag::error(&format!(
+            "sbx projects show: {e}, so {what} cannot be shown"
+        ));
+        ExitCode::FAILURE
     };
+    let not_built = |e| unshown(e, &format!("what tree `{shown_id}` has built"));
+    let gcroots = super::inspect::gcroot_names(data, id).map_err(not_built)?;
     // What the project's own launch built answers for what the project declares; an app's launch
     // roots apart, under names it may give other programs, and is only listed.
     let gcroot_set: std::collections::BTreeSet<&str> =
         gcroots.project.iter().map(String::as_str).collect();
-    let tools_locked = super::inspect::nix_tools_locked(dir);
+    let tools_locked = super::inspect::nix_tools_locked(dir).map_err(not_built)?;
     let home_tools = super::inspect::mise_installed(&dir.join("home"));
-    let nixpkgs =
-        super::inspect::nixpkgs_pin(dir, data).map(|(source, rev, per_project)| NixpkgsView {
+    let nixpkgs = super::inspect::nixpkgs_pin(dir, data)
+        .map_err(|e| unshown(e, &format!("the nixpkgs pin of tree `{shown_id}`")))?
+        .map(|(source, rev, per_project)| NixpkgsView {
             source,
             rev,
             per_project,
@@ -801,7 +800,7 @@ fn project_show(
         total_bytes,
         store_bytes,
         home_bytes,
-        pools_bytes,
+        apps_bytes,
         other_bytes,
         store_built_here_bytes,
         own_bytes,
@@ -848,9 +847,9 @@ fn render_project_show(v: &ProjectShowView, pal: &crate::style::Palette) -> Stri
     let _ = writeln!(s, "  last:     {dim}{}{r}", v.last_used);
     let _ = writeln!(
         s,
-        "  disk:     {} own  {dim}(app mise pools {} · home {} · other {}){r}",
+        "  disk:     {} own  {dim}(apps {} · home {} · other {}){r}",
         super::gc::human_bytes_read(v.own_bytes, v.unreadable),
-        super::gc::human_bytes_read(v.pools_bytes, v.unread_parts.pools),
+        super::gc::human_bytes_read(v.apps_bytes, v.unread_parts.apps),
         super::gc::human_bytes_read(v.home_bytes, v.unread_parts.home),
         super::gc::human_bytes_read(v.other_bytes, v.unread_parts.other),
     );
@@ -1051,9 +1050,9 @@ pub(crate) fn projects_list(json: bool, pal: &crate::style::Palette) -> ExitCode
         "{}",
         crate::style::dim_prose(
             &format!(
-                "the size column is what a tree holds on its own: its store is seeded from the \
-                 shared store rather than copied from it, and the seeded part is left out of it \
-                 because removing the tree does not free it. Of what is left, {} remove one with \
+                "the size column is what a tree holds on its own: the blocks its seeded store \
+                 shares with the shared one are left out of it, because removing the tree does \
+                 not free them. Of what is left, {} remove one with \
                  `sbx projects rm <id>`; sweep dead trees with `sbx projects rm --dead --yes`.",
                 super::SIZE_CAVEAT
             ),
@@ -1813,7 +1812,7 @@ mod projects_show_tests {
             home_bytes: 0,
             unreadable: 0,
             unread_parts: UnreadParts::default(),
-            pools_bytes: 0,
+            apps_bytes: 0,
             other_bytes: 0,
             store_built_here_bytes: 0,
             own_bytes: 0,

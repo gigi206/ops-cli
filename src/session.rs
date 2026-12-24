@@ -119,6 +119,10 @@ pub(crate) enum StopOutcome {
     Terminated,
     /// The process outlived the grace window and was forced down with SIGKILL.
     Killed,
+    /// SIGKILL was sent and the process had still not ended [`KILLED_WITHIN`] later, held in the
+    /// kernel by a call that does not return. The cage may be up, so the caller neither claims a
+    /// stop nor drops the session's record.
+    StillRunning,
     /// Nothing was signalled and the session may well still be running: opening a handle on its
     /// process failed for a reason other than that process being absent. Carries the `errno`, so
     /// the report can name it — and so a caller knows it must neither claim a stop nor drop the
@@ -263,9 +267,9 @@ impl Session {
     pub(crate) fn stop(&self, grace: Duration) -> StopOutcome {
         // Only `ESRCH` says the process is gone. Every other refusal means this stop could not get
         // a handle on a process that may still be running, and reporting "already gone" there
-        // would be both a false statement and a lost session: the caller drops the record on every
-        // outcome but this one, so a live cage would stop being listable — or nameable to a second
-        // attempt. This is the rule [`pid_is_live`] already states for `kill(2)` (an unexpected
+        // would be both a false statement and a lost session: the caller drops the record of a
+        // session it is told is gone, so a live cage would stop being listable — or nameable to a
+        // second attempt. This is the rule [`pid_is_live`] already states for `kill(2)` (an unexpected
         // errno is inconclusive, never "dead"), applied to the one liveness answer in this module
         // that read every failure as absence.
         let pidfd = match open_pidfd(self.pid) {
@@ -293,7 +297,7 @@ impl Session {
         // user manager), so `descendants` may miss it and leave the agent running after the launcher
         // is signalled. The scope's cgroup lists exactly the cage's processes regardless of parentage.
         let cage = union_cage_members(descendants(self.pid), scope_members(self.pid));
-        let outcome = stop_pinned(pidfd, &cage, grace);
+        let outcome = stop_pinned(pidfd, &cage, grace, wait_for_exit);
         close_fd(pidfd);
         outcome
     }
@@ -515,11 +519,23 @@ pub(crate) fn wait_for_exit(pidfd: libc::c_int, timeout: Duration) -> bool {
     }
 }
 
+/// How long a process sent SIGKILL has to end before the stop says it has not. The signal cannot be
+/// caught, so only a call the kernel does not return from holds a process that long.
+pub(crate) const KILLED_WITHIN: Duration = Duration::from_secs(5);
+
 /// SIGTERM the pinned process and the cage subtree, then SIGKILL whatever outlives `grace`. A
 /// `grace` of zero escalates immediately (SIGTERM, then SIGKILL with no wait). The cage members are
 /// always SIGKILLed at the end — even when the recorded process exited cleanly — so a stop is
 /// deterministic regardless of how the agent, bubblewrap, or the resource-limit scope behaved.
-fn stop_pinned(pidfd: libc::c_int, cage: &[(u32, u64)], grace: Duration) -> StopOutcome {
+///
+/// `ends_within` is [`wait_for_exit`], for a test to stand in for a process SIGKILL does not end,
+/// which none can start.
+fn stop_pinned(
+    pidfd: libc::c_int,
+    cage: &[(u32, u64)],
+    grace: Duration,
+    ends_within: impl Fn(libc::c_int, Duration) -> bool,
+) -> StopOutcome {
     if !send_signal(pidfd, libc::SIGTERM) {
         // The recorded process exited between the open and now; still sweep any cage leftovers.
         kill_cage(cage);
@@ -531,19 +547,20 @@ fn stop_pinned(pidfd: libc::c_int, cage: &[(u32, u64)], grace: Duration) -> Stop
     for &(pid, start) in cage {
         signal_if_match(pid, start, libc::SIGTERM);
     }
-    let exited = wait_for_exit(pidfd, grace);
+    let exited = ends_within(pidfd, grace);
     if !exited {
-        // SIGKILL cannot be caught, so this is bounded; a SIGKILL on an already-exited process is
-        // harmless, so a late voluntary exit only confirms it is gone.
+        // A SIGKILL on an already-exited process is harmless, so a late voluntary exit only
+        // confirms it is gone.
         let _ = send_signal(pidfd, libc::SIGKILL);
     }
     // Force down any surviving cage member, so the agent never outlives the stop.
     kill_cage(cage);
     if exited {
         StopOutcome::Terminated
-    } else {
-        wait_for_exit(pidfd, Duration::from_secs(5));
+    } else if ends_within(pidfd, KILLED_WITHIN) {
         StopOutcome::Killed
+    } else {
+        StopOutcome::StillRunning
     }
 }
 
@@ -777,9 +794,16 @@ impl Registry {
             if is_dotfile {
                 continue;
             }
-            let record = match read(&path) {
+            let record = match read(&path).and_then(|bytes| {
+                bytes
+                    .map(|bytes| {
+                        parse_record(&bytes)
+                            .ok_or_else(|| io::Error::other("not a session record of this sbx"))
+                    })
+                    .transpose()
+            }) {
                 Ok(None) => continue,
-                Ok(Some(bytes)) => parse_record(&bytes),
+                Ok(Some(session)) => Some(session),
                 // Its session ended since the listing, and took the record with it.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 // What it records is unknown, which is not nothing: a session that runs would go
@@ -864,7 +888,7 @@ fn record_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Whether the name of the record at `path` ([`Session::file_name`]) is that of a session still
-/// running, for a record that cannot be read to say so.
+/// running, for a record that cannot be read, or parsed, to say so.
 fn names_a_live_session(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str());
     let Some((pid, ticks)) = name.and_then(|n| n.split_once('-')) else {
@@ -877,7 +901,8 @@ fn names_a_live_session(path: &Path) -> bool {
 }
 
 /// Parse a record's bytes back into a [`Session`], or `None` if any field is missing
-/// or malformed (so a corrupt record is treated as prunable, never trusted).
+/// or malformed. Such a record is never trusted, and is prunable once the session its name gives has
+/// ended ([`names_a_live_session`]).
 fn parse_record(bytes: &[u8]) -> Option<Session> {
     let content = std::str::from_utf8(bytes).ok()?;
     let (mut kind, mut pid, mut start, mut project) = (None, None, None, None);
@@ -1500,8 +1525,8 @@ mod tests {
         assert!(cut.is_err() && record.exists(), "{cut:?}");
     }
 
-    /// A record that is there and cannot be read says nothing of its session, and its name says
-    /// whether that session runs. One that does is an error naming the record, which stays where it
+    /// A record that is there and cannot be read, or holds what this sbx does not parse, as one of
+    /// another version may, says nothing of its session, and its name says whether that session runs. One that does is an error naming the record, which stays where it
     /// is; one that ended is reclaimed, so it cannot block the registry for good. A record gone
     /// since it was listed is a session that ended.
     #[test]
@@ -1513,11 +1538,17 @@ mod tests {
         let live = reg.register(&me).unwrap();
         let listed = |dir: &Path| std::fs::read_dir(dir);
         let failing = |kind: io::ErrorKind| move |_: &Path| Err(io::Error::from(kind));
+        let refused = failing(io::ErrorKind::PermissionDenied);
+        let unparsed = |_: &Path| Ok(Some(b"kind=later\n".to_vec()));
         for prune in [false, true] {
-            let unread = reg.scan_read_by(prune, listed, failing(io::ErrorKind::PermissionDenied));
-            let e = unread.expect_err("the session runs and its record was not read");
-            assert!(e.to_string().contains(&*live.to_string_lossy()), "{e}");
-            assert!(live.exists(), "the record of a running session is kept");
+            for unread in [
+                reg.scan_read_by(prune, listed, refused),
+                reg.scan_read_by(prune, listed, unparsed),
+            ] {
+                let e = unread.expect_err("the session runs and its record was not read");
+                assert!(e.to_string().contains(&*live.to_string_lossy()), "{e}");
+                assert!(live.exists(), "the record of a running session is kept");
+            }
         }
         let gone = reg.scan_read_by(true, listed, failing(io::ErrorKind::NotFound));
         assert!(gone.is_ok_and(|(live, pruned)| live.is_empty() && pruned == 0));
@@ -1526,10 +1557,16 @@ mod tests {
         // Ended: its pid names nothing, or names a process that started at another time.
         for (pid, ticks) in [(PID_ABOVE_CEILING, 1), (me.pid, me.start_ticks + 1)] {
             let dead = session_at("/work/gone", pid, ticks, Kind::Run);
-            let record = reg.register(&dead).unwrap();
-            let ended = reg.scan_read_by(true, listed, failing(io::ErrorKind::PermissionDenied));
-            assert!(ended.is_ok_and(|(live, pruned)| live.is_empty() && pruned == 1));
-            assert!(!record.exists(), "a session that ended leaves no record");
+            for parsed in [false, true] {
+                let record = reg.register(&dead).unwrap();
+                let ended = if parsed {
+                    reg.scan_read_by(true, listed, unparsed)
+                } else {
+                    reg.scan_read_by(true, listed, refused)
+                };
+                assert!(ended.is_ok_and(|(live, pruned)| live.is_empty() && pruned == 1));
+                assert!(!record.exists(), "a session that ended leaves no record");
+            }
         }
     }
 
@@ -1829,6 +1866,24 @@ mod tests {
         assert_eq!(s.stop(Duration::from_millis(300)), StopOutcome::Killed);
         let _ = child.wait();
         assert!(!is_alive(&s));
+    }
+
+    /// A process that has not ended once its SIGKILL has had its time is not one that was stopped:
+    /// the caller drops the record of a stopped session, and this one may still run.
+    #[test]
+    fn a_process_sigkill_has_not_ended_is_not_reported_stopped() {
+        let (mut child, s) = spawn_session("sleep", &["30"]);
+        let pidfd = open_pidfd(s.pid).unwrap();
+        let waited = std::cell::RefCell::new(Vec::new());
+        let never = |_: libc::c_int, within: Duration| {
+            waited.borrow_mut().push(within);
+            false
+        };
+        let outcome = stop_pinned(pidfd, &[], Duration::from_secs(1), never);
+        close_fd(pidfd);
+        let _ = child.wait();
+        assert_eq!(outcome, StopOutcome::StillRunning);
+        assert_eq!(*waited.borrow(), [Duration::from_secs(1), KILLED_WITHIN]);
     }
 
     /// `/proc` is read pid by pid with no consistent snapshot, so the parent graph the walk is

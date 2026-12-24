@@ -2184,6 +2184,9 @@ pub(super) const PAGES: &[Page] = &[
             nothing launches from any more. Per-session egress statistics are never swept — they\n\
             are what `sbx net stats` reads; `sbx net stats --reset` is their purge.\n\
             \n\
+            With `--all`, a run that collected the shared store succeeds even where this project's\n\
+            store could not be; one that collected neither fails.\n\
+            \n\
             Removing whole per-project runtime *trees* (a project whose directory is gone, or a\n\
             markerless legacy tree) is `sbx projects rm` — see `sbx help projects`. After a tree\n\
             is removed, its store closures are reclaimed by `sbx gc --all --prune`, or in one step\n\
@@ -2717,10 +2720,11 @@ pub(super) const PAGES: &[Page] = &[
             and every app launched in it, so the roots include app packages; an app's launch\n\
             roots its builds apart, and they do not count as built for the project's own\n\
             declarations. A dead tree (its project directory gone) shows realized state only. The\n\
-            `disk` line leads with what the tree holds **on its own** (its app mise pools, its\n\
-            home, and whatever was built into its store) and reports the store separately, since\n\
-            a store seeded from the shared one is not freed by removing the tree. Store roots\n\
-            that cannot be read are an error naming the directory, not a tree with none.\n\
+            `disk` line leads with what the tree holds **on its own** (what its apps keep there,\n\
+            its home, and whatever was built into its store) and reports the store separately,\n\
+            since a store seeded from the shared one is not freed by removing the tree. Store\n\
+            roots or a lock that cannot be read are an error naming the path, not a tree with\n\
+            none.\n\
             Read-only: no sandbox, no nix, no network. For an app rather than a tree, see\n\
             `sbx app show <name>`.",
     },

@@ -347,7 +347,7 @@ pub(crate) struct AppMisePool {
 /// The per-project mise pools app `name` has on disk — one per project tree carrying a
 /// `projects/<id>/apps/<name>/mise` dir (a global app that self-equipped in that project). Sorted by
 /// project id. Read-only; a project without the dir contributes nothing, and a projects directory
-/// that cannot be read is an error ([`project_trees`]).
+/// that cannot be read ([`project_trees`]) or a pool that cannot be looked at is an error.
 pub(crate) fn app_per_project_mise_pools(
     data_dir: &Path,
     name: &str,
@@ -355,7 +355,7 @@ pub(crate) fn app_per_project_mise_pools(
     let mut pools = Vec::new();
     for (project_id, tree) in project_trees(data_dir)? {
         let dir = tree.join("apps").join(name).join("mise");
-        if dir.is_dir() {
+        if super::gc::directory_at(&dir)? {
             pools.push(AppMisePool { project_id, dir });
         }
     }
@@ -823,11 +823,14 @@ pub(crate) fn nix_built_trees(data_dir: &Path, app: &str, name: &str) -> io::Res
 /// The `nix:` mise tools a project tree has resolved — `<tree_dir>/tools.lock`, mapping each
 /// package to the concrete version nixhub locked it to. The lock's line format is
 /// `pkg\tversion\tsystem\tcommit\tattr\tresolved-version`, so the package is column 0 and the
-/// resolved version column 5. Read-only; an absent lock is empty.
-pub(crate) fn nix_tools_locked(tree_dir: &Path) -> std::collections::BTreeMap<String, String> {
+/// resolved version column 5. Read-only; an absent lock is empty, and one that cannot be read is an
+/// error naming it.
+pub(crate) fn nix_tools_locked(
+    tree_dir: &Path,
+) -> io::Result<std::collections::BTreeMap<String, String>> {
     let mut out = std::collections::BTreeMap::new();
-    let Ok(body) = std::fs::read_to_string(tree_dir.join("tools.lock")) else {
-        return out;
+    let Some(body) = lock_text(&tree_dir.join("tools.lock"))? else {
+        return Ok(out);
     };
     for line in body.lines() {
         let cols: Vec<&str> = line.split('\t').collect();
@@ -835,28 +838,41 @@ pub(crate) fn nix_tools_locked(tree_dir: &Path) -> std::collections::BTreeMap<St
             out.insert(cols[0].to_string(), cols[5].to_string());
         }
     }
-    out
+    Ok(out)
+}
+
+/// What the lock at `path` holds, `None` when there is none, and an error naming it when it is there
+/// and cannot be read.
+fn lock_text(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(super::gc::unreadable(path, e)),
+    }
 }
 
 /// The nixpkgs channel/revision a project tree resolves against: its own `<tree_dir>/nixpkgs.lock`
 /// when it carries a pin (`per_project = true`), else the global `<data>/nixpkgs.lock`. Returns
 /// `(source, short_rev, per_project)`. A lock is `<source>\n<rev>` (or a legacy bare `<rev>` on the
-/// default channel). `None` when neither lock exists. Read-only.
-pub(crate) fn nixpkgs_pin(tree_dir: &Path, data_dir: &Path) -> Option<(String, String, bool)> {
-    let read = |p: &Path| -> Option<(String, String)> {
-        let body = std::fs::read_to_string(p).ok()?;
-        let mut lines = body.lines();
-        let first = lines.next()?.trim().to_string();
-        match lines.next() {
-            Some(second) => Some((first, second.trim().to_string())),
-            None => Some(("nixos-unstable".to_string(), first)),
-        }
-    };
-    let short = |rev: String| rev.chars().take(8).collect::<String>();
-    if let Some((source, rev)) = read(&tree_dir.join("nixpkgs.lock")) {
-        return Some((source, short(rev), true));
+/// default channel). `None` when neither lock exists, and an error naming the one that cannot be
+/// read: the global pin is not the project's when the project may have its own. Read-only.
+pub(crate) fn nixpkgs_pin(
+    tree_dir: &Path,
+    data_dir: &Path,
+) -> io::Result<Option<(String, String, bool)>> {
+    for (dir, per_project) in [(tree_dir, true), (data_dir, false)] {
+        let body = lock_text(&dir.join("nixpkgs.lock"))?.unwrap_or_default();
+        let mut lines = body.lines().map(str::trim);
+        let Some(first) = lines.next() else {
+            continue;
+        };
+        let (source, rev) = lines
+            .next()
+            .map_or(("nixos-unstable", first), |rev| (first, rev));
+        let short = rev.chars().take(8).collect();
+        return Ok(Some((source.to_string(), short, per_project)));
     }
-    read(&data_dir.join("nixpkgs.lock")).map(|(source, rev)| (source, short(rev), false))
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -1758,7 +1774,7 @@ mod tests {
             "jq\tlatest\tx86_64-linux\taaaa\tjq\t1.7.1\nrg\t14\tx86_64-linux\tbbbb\tripgrep\t14.1.0\n",
         )
         .unwrap();
-        let locked = nix_tools_locked(tree);
+        let locked = nix_tools_locked(tree).unwrap();
         assert_eq!(locked.get("jq"), Some(&"1.7.1".to_string()));
         assert_eq!(locked.get("rg"), Some(&"14.1.0".to_string()));
     }
@@ -1997,7 +2013,7 @@ mod tests {
         .unwrap();
 
         // No per-project lock → the global one, per_project = false.
-        let (source, rev, per) = nixpkgs_pin(&tree, data).unwrap();
+        let (source, rev, per) = nixpkgs_pin(&tree, data).unwrap().unwrap();
         assert_eq!(
             (source.as_str(), rev.as_str(), per),
             ("nixos-unstable", "12345678", false)
@@ -2005,11 +2021,47 @@ mod tests {
 
         // A per-project pin wins and is flagged.
         std::fs::write(tree.join("nixpkgs.lock"), "nixos-23.11\nfedcba0987654321\n").unwrap();
-        let (source, rev, per) = nixpkgs_pin(&tree, data).unwrap();
+        let (source, rev, per) = nixpkgs_pin(&tree, data).unwrap().unwrap();
         assert_eq!(
             (source.as_str(), rev.as_str(), per),
             ("nixos-23.11", "fedcba09", true)
         );
+    }
+
+    /// A lock or a pool that is there and cannot be read is named, and never one that is absent: a
+    /// tool it holds would read as not built, the project's pin as the global one, and a pool a
+    /// sweep was asked to take as nothing to take. What cannot be read is a directory in a lock's
+    /// place, and a link that leads to itself in a pool's, which no user reads.
+    #[test]
+    fn a_lock_or_a_pool_that_cannot_be_read_is_not_an_absent_one() {
+        let scratch = crate::testutil::TmpDir::new();
+        let data = scratch.path();
+        let tree = data.join("projects/t1");
+        std::fs::create_dir_all(tree.join("apps/ag")).unwrap();
+        std::fs::write(data.join("nixpkgs.lock"), "nixos-unstable\n12345678\n").unwrap();
+        assert!(nix_tools_locked(&tree).unwrap().is_empty());
+        assert!(matches!(nixpkgs_pin(&tree, data), Ok(Some((_, _, false)))));
+        assert!(app_per_project_mise_pools(data, "ag").unwrap().is_empty());
+
+        for lock in ["tools.lock", "nixpkgs.lock"] {
+            std::fs::create_dir(tree.join(lock)).unwrap();
+        }
+        let pool = tree.join("apps/ag/mise");
+        std::os::unix::fs::symlink(&pool, &pool).unwrap();
+        for (failed, named) in [
+            (nix_tools_locked(&tree).err(), "t1/tools.lock"),
+            (nixpkgs_pin(&tree, data).err(), "t1/nixpkgs.lock"),
+            (
+                app_per_project_mise_pools(data, "ag").err(),
+                "t1/apps/ag/mise",
+            ),
+        ] {
+            let failed = failed.map(|e| e.to_string());
+            assert!(
+                failed.as_ref().is_some_and(|e| e.contains(named)),
+                "{named}: {failed:?}"
+            );
+        }
     }
 }
 

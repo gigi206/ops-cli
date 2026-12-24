@@ -315,7 +315,8 @@ sbx session stop --all
 A session sbx could not get a handle on is a separate outcome from one that had already
 exited. Nothing was signalled, so the cage may still be running: the line names the reason,
 the session keeps its place in `sbx session ls` so a second attempt can still address it, and
-the command exits 1. An id that matched no live session still exits 2, and so does a NAME
+the command exits 1. So does a session the kernel still holds five seconds after its `SIGKILL`,
+which may be running too. An id that matched no live session still exits 2, and so does a NAME
 [several live sessions answer to](#which-session-a-command-acts-on): nothing is stopped until one
 of the listed PIDs names which.
 

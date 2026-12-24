@@ -38,6 +38,7 @@ use super::*;
 pub(crate) fn gc(prune: bool, all: bool, optimise: bool, pal: &crate::style::Palette) -> ExitCode {
     let swept = sweep_current(prune, optimise, pal);
 
+    let mut shared_collected = false;
     if all {
         match crate::store::Layout::from_env() {
             Some(layout) => {
@@ -57,7 +58,7 @@ pub(crate) fn gc(prune: bool, all: bool, optimise: bool, pal: &crate::style::Pal
                          holding one cannot be ruled out."
                     )),
                 }
-                shared_store_gc(&layout, prune, optimise, pal);
+                shared_collected = shared_store_gc(&layout, prune, optimise, pal);
             }
             None => crate::diag::error(
                 "sbx gc: cannot locate sbx's data directory; skipping the shared-store housekeeping.",
@@ -67,11 +68,12 @@ pub(crate) fn gc(prune: bool, all: bool, optimise: bool, pal: &crate::style::Pal
 
     match swept {
         Ok(()) => ExitCode::SUCCESS,
-        // Under `--all` the shared-store collection ran regardless, so a current-project sweep that
+        // Under `--all` the shared store is collected regardless, so a current-project sweep that
         // could not run (the host cannot sandbox, nix is unavailable) — or that hit an error — must
         // not fail the whole command. Its own message is already printed above; only the exit code
-        // is flattened.
-        Err(_) if all => {
+        // is flattened. Where the shared store was not collected either, no store was, and the
+        // sweep's failure stands.
+        Err(_) if shared_collected => {
             crate::diag::error(
                 "sbx gc: the current project's store was not swept (see above); the shared-store collection ran.",
             );
@@ -176,7 +178,7 @@ fn runtime_housekeeping(
 /// a concurrent seed's reflink copy (which holds the same lock shared) can never race the
 /// deletion. Best-effort: a missing `nix-store`, or an unlockable store, skips with a note rather
 /// than failing the command, and under `sbx gc --all` it runs whatever the current-project sweep
-/// did.
+/// did. Returns whether the collection, or its dry run, went through.
 ///
 /// Concurrency scope, precisely: the lock closes the one corruption window — the seeder's direct
 /// copy versus this collector deleting mid-copy. It does **not** cover a launch *provisioning* a
@@ -193,11 +195,11 @@ pub(in crate::sandbox) fn shared_store_gc(
     prune: bool,
     optimise: bool,
     pal: &crate::style::Palette,
-) {
+) -> bool {
     let (h, r) = (pal.head, pal.reset);
     let Some(nix_store) = crate::store::resolve_nix_store(Some(layout)) else {
         errln!("sbx gc: nix-store not found; skipping the shared-store gc.");
-        return;
+        return false;
     };
 
     // Exclusive across the whole prune + `nix-store --gc`: it waits for in-flight seeds to release
@@ -210,7 +212,7 @@ pub(in crate::sandbox) fn shared_store_gc(
             crate::diag::error(&format!(
                 "sbx gc: cannot lock the shared store ({e}); skipping the shared-store gc."
             ));
-            return;
+            return false;
         }
     };
 
@@ -224,7 +226,7 @@ pub(in crate::sandbox) fn shared_store_gc(
         Ok(live) => live,
         Err(e) => {
             crate::diag::error(&format!("sbx gc: {e}; skipping the shared-store gc."));
-            return;
+            return false;
         }
     };
 
@@ -245,7 +247,7 @@ pub(in crate::sandbox) fn shared_store_gc(
         Ok(r) => r,
         Err(e) => {
             crate::diag::error(&format!("sbx gc: shared-store gc failed: {e}"));
-            return;
+            return false;
         }
     };
 
@@ -281,6 +283,7 @@ pub(in crate::sandbox) fn shared_store_gc(
     if optimise {
         report_optimise(&shared, "shared store", pal);
     }
+    true
 }
 
 /// The note a shared-store collection gives before it waits for the shared store's lock. The lock

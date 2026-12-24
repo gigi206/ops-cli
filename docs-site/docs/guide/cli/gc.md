@@ -35,6 +35,13 @@ See also: [`sbx store`](store) · [`sbx projects`](projects) · [Garbage collect
   channel revision still roots: under an exclusive lock, and sweeps the **per-launch
   runtime files** of launches that are gone (see below).
 
+## What the exit code says
+
+A collection of this project's store that could not run, or that failed, exits non-zero. Under
+`--all` it does not when the shared store was collected: the line on stderr says which store was
+left out. A shared store that could not be collected is named on stderr and does not fail the run by
+itself, and with this project's store not collected either the run fails.
+
 ## When the session registry cannot be read
 
 Both sweeps below are gated on which sessions are live, and an unreadable registry is not

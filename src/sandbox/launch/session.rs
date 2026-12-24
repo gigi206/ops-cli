@@ -546,6 +546,13 @@ fn render_stop_outcome(
                 grace.as_secs()
             )
         }
+        crate::session::StopOutcome::StillRunning => {
+            format!(
+                "sbx session stop: {err}cannot stop{r} session {n}{pid}{r} ({n}{label}{r}): it had \
+                 not ended {}s after SIGKILL and may still be running.",
+                crate::session::KILLED_WITHIN.as_secs()
+            )
+        }
         crate::session::StopOutcome::NotSignalled(errno) => {
             format!(
                 "sbx session stop: {err}cannot stop{r} session {n}{pid}{r} ({n}{label}{r}): {} — \
@@ -562,10 +569,11 @@ fn render_stop_outcome(
 /// listing does not wait on the record either: it filters what it reads through liveness, and a
 /// process that has been killed stops reading as live whoever reaps it.
 ///
-/// Returns whether the session is accounted for — stopped, or already gone. The one case that is
-/// neither keeps its record: when the host refused a handle on the process, nothing was signalled
-/// and the cage may still be up, so the record is what still names it to a listing and to a second
-/// attempt. Dropping it there would trade a stop that failed for a cage nothing can address.
+/// Returns whether the session is accounted for — stopped, or already gone. One that is neither
+/// keeps its record: when the host refused a handle on the process nothing was signalled, and when
+/// SIGKILL did not end it in time the kernel still holds it, so the cage may be up and the record is
+/// what still names it to a listing and to a second attempt. Dropping it there would trade a stop
+/// that failed for a cage nothing can address.
 fn stop_session(
     registry: &crate::session::Registry,
     target: &crate::session::Session,
@@ -577,17 +585,26 @@ fn stop_session(
         "{}",
         render_stop_outcome(target.pid, &target.label(), &outcome, grace, pal)
     );
-    if matches!(outcome, crate::session::StopOutcome::NotSignalled(_)) {
+    if !accounted_for(&outcome) {
         return false;
     }
     registry.reap(target);
     true
 }
 
+/// Whether `outcome` leaves nothing running, so the session's record can go.
+fn accounted_for(outcome: &crate::session::StopOutcome) -> bool {
+    use crate::session::StopOutcome;
+    match outcome {
+        StopOutcome::AlreadyGone | StopOutcome::Terminated | StopOutcome::Killed => true,
+        StopOutcome::StillRunning | StopOutcome::NotSignalled(_) => false,
+    }
+}
+
 /// The exit code a `stop` run reports, from what its loops observed — one definition for both
 /// forms of the verb, so `--all` and a list of ids answer a caller the same way.
 ///
-/// A session that was never signalled outranks an id that matched nothing: both are failures, and
+/// A session that was not stopped outranks an id that matched nothing: both are failures, and
 /// the one that leaves a cage running is the one the caller must act on — the other is a typo.
 fn stop_exit_code(any_unstopped: bool, any_missing: bool) -> u8 {
     if any_unstopped {

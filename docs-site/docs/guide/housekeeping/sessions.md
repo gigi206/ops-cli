@@ -23,7 +23,8 @@ pid; the start-time match is decisive).
 
 Only another start time, or no process at all, says a session ended. A start time that
 cannot be read says nothing of it, so the session counts as running and nothing of its own
-is removed. A record that cannot be read while its session runs is an error naming the file.
+is removed. A record that cannot be read, or that this `sbx` does not understand, is
+an error naming the file while its session runs.
 
 The record stores the **canonical** project path: the same identity the sandbox
 derives its runtime id from: so the registry and the runtime never disagree.

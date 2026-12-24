@@ -46,6 +46,15 @@ fn session_verb_confirmations_are_plain_text_when_uncolored() {
         render_stop_outcome(9, "shell", &crate::session::StopOutcome::Killed, grace, &p),
         "sbx session stop: session 9 (shell) did not exit within 10s — sent SIGKILL."
     );
+    // One the kernel still holds is not one that was stopped, and keeps the record that names it.
+    let held = crate::session::StopOutcome::StillRunning;
+    assert_eq!(
+        render_stop_outcome(9, "shell", &held, grace, &p),
+        "sbx session stop: cannot stop session 9 (shell): it had not ended 5s after SIGKILL and \
+         may still be running."
+    );
+    assert!(!accounted_for(&held));
+    assert!(accounted_for(&crate::session::StopOutcome::Killed));
     // A refused handle must not read like the no-op above: it names the reason and says the
     // session may still be running, because nothing was signalled.
     assert_eq!(
