@@ -210,6 +210,27 @@ fn path_json_is_a_valid_document_carrying_the_layout() {
     );
 }
 
+/// Every directory of the config root sbx reads is listed, the bundles and the host groups with the
+/// app profiles, each with the files it holds.
+#[test]
+fn path_lists_the_bundles_and_the_host_groups() {
+    let fx = Project::new("path");
+    for (dir, name) in [("bundles", "rust"), ("net-groups", "crates")] {
+        let at = fx.config_home.path().join("sbx").join(dir);
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join(format!("{name}.toml")), "").unwrap();
+    }
+    let out = fx.run(&["path", "--json"]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("a JSON document");
+    let entries = doc["bases"][1]["entries"].as_array().unwrap();
+    for (label, name) in [("bundles/", "rust"), ("net-groups/", "crates")] {
+        let entry = entries.iter().find(|e| e["label"] == label);
+        let entry = entry.unwrap_or_else(|| panic!("no `{label}` in {entries:?}"));
+        assert_eq!(entry["exists"], true, "{label}");
+        assert_eq!(entry["children"][0]["name"], name, "{label}");
+    }
+}
+
 #[test]
 fn path_rejects_an_unknown_flag() {
     let fx = Project::new("path");

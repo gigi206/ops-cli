@@ -46,9 +46,12 @@ data:    ~/.local/share/sbx  (present)  $SBX_DATA_DIR, else $XDG_DATA_HOME/sbx (
     claude-code  ~/.local/share/sbx/apps/claude-code
 
 config:  ~/.config/sbx  (present)  $XDG_CONFIG_HOME/sbx (else ~/.config/sbx)
-  sbx.toml  ~/.config/sbx/sbx.toml  (present)  global config (trusted by location)
-  apps/     ~/.config/sbx/apps  (present)  imported app profiles (one file per app)
+  sbx.toml     ~/.config/sbx/sbx.toml  (present)  global config (trusted by location)
+  apps/        ~/.config/sbx/apps  (present)  imported app profiles (one file per app)
     claude-code  ~/.config/sbx/apps/claude-code.toml
+  bundles/     ~/.config/sbx/bundles  (present)  bundles an app names in `use` (one file per bundle)
+    rust  ~/.config/sbx/bundles/rust.toml
+  net-groups/  ~/.config/sbx/net-groups  (absent)  host groups a rule names as `@<name>` (one file per group)
 
 state:   ~/.local/state/sbx  (present)  $XDG_STATE_HOME/sbx (else ~/.local/state/sbx)
   trusted/  ~/.local/state/sbx/trusted  (present)  trust markers (one per trusted config file, with the contents it approved)

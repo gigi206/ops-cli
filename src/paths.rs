@@ -232,6 +232,18 @@ const CONFIG_ENTRIES: &[Entry] = &[
         desc: "imported app profiles (one file per app)",
         enumerate: Enumerate::Profiles,
     },
+    Entry {
+        label: "bundles/",
+        rel: "bundles",
+        desc: "bundles an app names in `use` (one file per bundle)",
+        enumerate: Enumerate::Profiles,
+    },
+    Entry {
+        label: "net-groups/",
+        rel: "net-groups",
+        desc: "host groups a rule names as `@<name>` (one file per group)",
+        enumerate: Enumerate::Profiles,
+    },
 ];
 
 const STATE_ENTRIES: &[Entry] = &[Entry {
