@@ -418,9 +418,14 @@ fn refusal_from(sbx: Option<&OsStr>, xdg: Option<&OsStr>, home: Option<&OsStr>) 
 /// shell that carries the override is distinguishable from one that does not — otherwise a
 /// store that looks unexpectedly empty has no visible explanation.
 pub(crate) fn data_dir_overridden() -> bool {
+    data_dir_override().is_some()
+}
+
+/// The data directory `$SBX_DATA_DIR` selects, when it is set and not refused.
+pub(crate) fn data_dir_override() -> Option<PathBuf> {
     std::env::var_os("SBX_DATA_DIR")
         .filter(|v| !v.is_empty())
-        .is_some_and(|v| check_data_dir_override(&v).is_ok())
+        .and_then(|v| check_data_dir_override(&v).ok())
 }
 
 /// The longest path a Unix-domain socket can carry, minus its terminator: `sun_path` is a

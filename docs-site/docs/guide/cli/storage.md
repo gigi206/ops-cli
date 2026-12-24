@@ -334,6 +334,11 @@ sbx storage — /home/you/.local/share/sbx-storage.btrfs
 encapsulated volume, or `local (<fs>)` when it sits directly on a host filesystem (the same line
 [`sbx doctor`](doctor) leads with). A filesystem that cannot be identified reads `unknown`.
 
+`$SBX_DATA_DIR` is read in place of the pointer, and `--json` carries the directory it names as
+`overridden_by` whenever it is set. A volume holding that directory is the one in use, adopted or
+not. When the directory is outside the volume, `status` says so instead of the last line above, and
+**type** describes that directory.
+
 `status`, `up` and `down` warn on stderr when the volume pointer (`storage.toml`) exists but cannot
 be read, rather than reporting the volume as not adopted: every launch refuses on such a pointer,
 so whether sbx follows the volume is then unknown. Without `--image`, `up` and `down` refuse, since
@@ -383,9 +388,12 @@ unmounted and detached /home/you/.local/share/sbx-storage.btrfs
 ```
 
 `down` **refuses while a sandbox is still running** from the volume, since its store lives
-there, and when the session registry cannot be read to tell. Stop them first with [`sbx session stop --all`](session). While the volume is
-adopted, `down` is temporary, the next sbx command mounts it again. Use `sbx storage unuse`
-to stop using it for good.
+there, and when the session registry cannot be read to tell. Stop them first with
+[`sbx session stop --all`](session), with `SBX_DATA_DIR` naming the mount point as the refusal
+writes it: `sbx session` alone reads the directory sbx follows, which need not be this volume. When
+the registry cannot be read, because the volume's disk failed or filled up, the refusal gives the
+`udisksctl` commands that take it down without reading it. While the volume is adopted, `down` is
+temporary, the next sbx command mounts it again. Use `sbx storage unuse` to stop using it for good.
 
 Freed space does not leave the image the instant a file is deleted, so the `on host` figure sits
 above what the data now occupies, after a large [`sbx gc`](gc), well above. It is not lost, and

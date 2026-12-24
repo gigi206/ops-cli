@@ -76,16 +76,6 @@ pub(crate) enum State {
     },
 }
 
-impl State {
-    /// The mount point, when there is one.
-    pub(crate) fn mount_point(&self) -> Option<&Path> {
-        match self {
-            State::Mounted { mount_point, .. } => Some(mount_point.as_path()),
-            _ => None,
-        }
-    }
-}
-
 /// The default image path for a given XDG data base — `<base>/sbx-storage.btrfs`, beside the
 /// `<base>/sbx/` directory it stands in for.
 pub(crate) fn default_image(xdg_data_base: &Path) -> PathBuf {
@@ -352,6 +342,16 @@ fn narrow_image(image: &Path) {
             crate::diag::visible_path(image)
         ));
     }
+}
+
+/// Refuse a label no volume is created with ([`is_valid_label`]).
+pub(crate) fn check_label(label: &str) -> Result<(), String> {
+    if is_valid_label(label) {
+        return Ok(());
+    }
+    Err(format!(
+        "invalid label {label:?} — letters, digits, '-' and '_', at most 32"
+    ))
 }
 
 /// Whether a label is safe to become both a filesystem label and a path component. Refuses
@@ -705,7 +705,9 @@ fn state_in(image: &Path, sys_block: &Path, mount_table: &Path) -> io::Result<St
 ///
 /// The commands are left to the user: releasing the device is what destroys the volume's last copy,
 /// so no verb of sbx does it on the way to something else. udisks no longer knows who attached a
-/// device whose file changed name under it, so the release is an administrator's to authorize.
+/// device whose file changed name under it, so the release is an administrator's to authorize. It is
+/// asked for before the unmount, which the kernel then waits for: a desktop that mounts such devices
+/// by itself would mount this one again between the two.
 fn held_after_deletion(image: &Path, loop_dev: &str, mount_point: Option<&Path>) -> String {
     let image = crate::diag::visible_path(image);
     let release = format!(
@@ -715,7 +717,7 @@ fn held_after_deletion(image: &Path, loop_dev: &str, mount_point: Option<&Path>)
         Some(mount_point) => format!(
             "the image at {image} was deleted while its volume was mounted: {} still shows what it \
              held, and nothing else does — copy out what you need, then release it with \
-             `udisksctl unmount -b {loop_dev}` and {release}",
+             {release}, and then `udisksctl unmount -b {loop_dev}`",
             crate::diag::visible_path(mount_point)
         ),
         None => format!(
@@ -1823,11 +1825,7 @@ pub(crate) fn init(
     metadata: MetadataProfile,
     mkfs: &Mkfs,
 ) -> Result<(), String> {
-    if !is_valid_label(label) {
-        return Err(format!(
-            "invalid label {label:?} — letters, digits, '-' and '_', at most 32"
-        ));
-    }
+    check_label(label)?;
     // Under a provisioned mkfs this process already holds the tool store's lock, and an image at
     // the tool store's own path locks through that same file: the lock below would wait on this
     // process forever. Asked first, since that path then holds the tool store, which the existence
@@ -2975,13 +2973,21 @@ this line has no separator at all
                 false,
                 Some(" (deleted)"),
                 mounted,
-                &["was deleted", "/run/media/u/vol still shows", "loop-delete"],
+                &[
+                    "was deleted",
+                    "/run/media/u/vol still shows",
+                    "password, and then `udisksctl unmount -b",
+                ],
             ),
             (
                 true,
                 Some(" (deleted)"),
                 mounted,
-                &["was deleted", "/run/media/u/vol still shows", "loop-delete"],
+                &[
+                    "was deleted",
+                    "/run/media/u/vol still shows",
+                    "password, and then `udisksctl unmount -b",
+                ],
             ),
             (
                 true,

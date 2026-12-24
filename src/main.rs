@@ -1432,7 +1432,7 @@ fn ensure_admitted(path: &Path) -> Result<(), (u8, String)> {
         format!(
             "wrote {} but did not re-trust it: the write was not held to what sbx checked before \
              it — review it, then run `sbx trust {}`",
-            path.display(),
+            diag::visible_path(path),
             config::manage::path_word(path)
         ),
     ))
@@ -1446,7 +1446,7 @@ fn ensure_admitted(path: &Path) -> Result<(), (u8, String)> {
 /// the project config is trusted: an egress or proc rule does; an `[fs]` mask, honoured from an
 /// untrusted project too, and a removal, which adds nothing, do not.
 ///
-/// Five refusals, in the order a write meets them:
+/// Six refusals, in the order a write meets them:
 /// - a `Scope::File` — the vocabulary is local/global/app, and a `-c` write would be silently
 ///   dropped at launch (neither trusted by location nor on the gated project path), code `2`;
 /// - an invalid or reserved app name — it keys a table `resolve_apps` drops at load, so the rule
@@ -1454,6 +1454,8 @@ fn ensure_admitted(path: &Path) -> Result<(), (u8, String)> {
 ///   profile path joins the name verbatim; code `2`. The three CLI surfaces reject a bad `--app` as
 ///   they parse it, so this is the net under the one that does not: `sbx net pending --save`, which
 ///   passes its parsed app straight through;
+/// - a config file that is a link, which the write would replace; code `2`
+///   ([`refuse_a_linked_config`]);
 /// - no resolvable trust store for a gated write — the rule would be written but could not be
 ///   trusted, so it would not take effect; operational, code `1`;
 /// - a project config whose path sbx records no trust for, one that is not valid UTF-8, when
@@ -2486,6 +2488,14 @@ mod tests {
                 "unknown flag",
                 split_scope(&[OsString::from(format!("--x\n{forged}"))])
                     .err()
+                    .unwrap_or_default(),
+            ),
+            // A path no write was admitted at, which is what the refusal is for.
+            (
+                "did not re-trust it",
+                ensure_admitted(&tmp.path().join(format!("a\n{forged}")))
+                    .err()
+                    .map(|(_, why)| why)
                     .unwrap_or_default(),
             ),
             (

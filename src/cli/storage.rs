@@ -125,11 +125,13 @@ pub(crate) fn storage_cmd(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// Pull the options these verbs share out of an argument list.
+/// Pull the options these verbs share out of an argument list. A value a verb could do nothing with
+/// is refused here, as an argument that does not parse, before anything is looked up or fetched.
 #[derive(Debug)]
 struct Opts {
     image: Option<PathBuf>,
-    size: Option<String>,
+    /// In bytes.
+    size: Option<u64>,
     label: Option<String>,
     metadata_dup: bool,
     json: bool,
@@ -186,14 +188,15 @@ fn parse_opts(args: Vec<OsString>) -> Result<Opts, String> {
             Some("--metadata-dup") => o.metadata_dup = true,
             Some("--image") => {
                 let path = crate::cli::option_os(it.next(), "--image", "an absolute path")?;
-                o.image = Some(PathBuf::from(path))
+                o.image = Some(image_path(Some(PathBuf::from(path)))?)
             }
             Some("--size") => {
                 let size = crate::cli::option_text(it.next(), "--size", "a size such as 200G")?;
-                o.size = Some(size.to_string())
+                o.size = Some(storage::parse_size(size)?)
             }
             Some("--label") => {
                 let label = crate::cli::option_text(it.next(), "--label", "a label")?;
+                storage::check_label(label)?;
                 o.label = Some(label.to_string())
             }
             _ => {
@@ -267,16 +270,18 @@ fn init(args: Vec<OsString>) -> ExitCode {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
-    let size = match opts.size.as_deref().map(storage::parse_size).transpose() {
-        Ok(s) => s.unwrap_or(storage::DEFAULT_SIZE_BYTES),
-        Err(e) => return fail(e),
-    };
+    let size = opts.size.unwrap_or(storage::DEFAULT_SIZE_BYTES);
     let label = opts.label.as_deref().unwrap_or(storage::DEFAULT_LABEL);
     let metadata = if opts.metadata_dup {
         storage::MetadataProfile::Dup
     } else {
         storage::MetadataProfile::Single
     };
+
+    // Asked before the tools are resolved, which can fetch them, and again by `storage::init`.
+    if let Some(why) = storage::taken(&image) {
+        return fail(why);
+    }
 
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     // A volume that cannot be mounted here is still worth creating on request — the user may know
@@ -364,10 +369,13 @@ fn down(args: Vec<OsString>) -> ExitCode {
     };
 
     // Never pull the volume out from under a running sandbox: its store lives there.
-    let mounted = storage::state(&image)
-        .ok()
-        .and_then(|s| s.mount_point().map(Path::to_path_buf));
-    if let Some(refusal) = mounted.as_deref().and_then(refuse_live) {
+    if let Ok(storage::State::Mounted {
+        loop_dev,
+        mount_point,
+        ..
+    }) = storage::state(&image)
+        && let Some(refusal) = down_refusal(&loop_dev, &mount_point)
+    {
         return fail(refusal);
     }
     if let Err(e) = storage::down(&image) {
@@ -1164,14 +1172,39 @@ fn refuse_live(data_dir: &Path) -> Option<String> {
 fn migrate_refusal(dir: &Path, mount_point: &Path) -> Option<String> {
     refuse_live(dir).or_else(|| match live_sessions_under(mount_point) {
         Ok(0) => None,
-        Ok(live) => Some(format!(
-            "{live} session(s) are still running from the volume at {mp} — stop them first; \
-             `sbx session` reads {}, so name the volume: `SBX_DATA_DIR={mp} sbx session stop --all`",
-            diag::visible_path(dir),
-            mp = shown_path(mount_point)
-        )),
+        Ok(live) => Some(running_from_volume(live, mount_point)),
         Err(e) => Some(e),
     })
+}
+
+/// Why the volume on `loop_dev`, mounted at `mount_point`, must not be taken down, or `None` when
+/// nothing runs from it.
+///
+/// Its session registry is in the volume, and one whose disk failed or filled up can be past
+/// reading: the refusal then gives the way that does not ask it, or such a volume would be out of
+/// reach of every verb. The device is released first: the kernel puts that off until the volume is
+/// unmounted, and does it then, so a desktop that mounts such devices by itself finds none left.
+fn down_refusal(loop_dev: &str, mount_point: &Path) -> Option<String> {
+    match live_sessions_under(mount_point) {
+        Ok(0) => None,
+        Ok(live) => Some(running_from_volume(live, mount_point)),
+        Err(e) => Some(format!(
+            "{e}\n       if you know that none is, `udisksctl loop-delete -b {loop_dev}` then \
+             `udisksctl unmount -b {loop_dev}` takes it down without reading the registry"
+        )),
+    }
+}
+
+/// The refusal of a verb that `live` sandboxes running from the volume at `mount_point` hold back.
+/// The command names the volume: `sbx session` alone reads the directory sbx follows, which need
+/// not be this one.
+fn running_from_volume(live: usize, mount_point: &Path) -> String {
+    format!(
+        "{live} session(s) are still running from the volume at {} — stop them first \
+         (`SBX_DATA_DIR={} sbx session stop --all`)",
+        shown_path(mount_point),
+        config::manage::path_word(mount_point),
+    )
 }
 
 /// The image the volume pointer names, for a command that only reports. An unreadable pointer is
@@ -1191,24 +1224,38 @@ fn followed_image(dir: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Describe what sbx's data directory is *currently* backed by, independent of the image being
-/// inspected: `volume (<fs>)` when an adopted volume is mounted, else `local (<fs>)` for the host
-/// filesystem the default directory sits on. The same distinction `sbx doctor` leads with.
-fn active_backing_kind(adopted: Option<&Path>) -> String {
-    if let Some(image) = adopted
-        && let Ok(storage::State::Mounted { mount_point, .. }) = storage::state(image)
-    {
-        let fs = storage::fs_kind(&mount_point)
-            .map(|k| k.name())
-            .unwrap_or_else(|| "unknown".to_string());
-        return format!("volume ({fs})");
-    }
-    let fs = default_dir()
-        .ok()
-        .and_then(|d| storage::fs_kind_of_nearest(&d))
+/// Describe what sbx's data directory is *currently* backed by: `volume (<fs>)` for the volume
+/// mounted at `volume`, which sbx reads, else `local (<fs>)` for the host filesystem `dir` sits on.
+/// The same distinction `sbx doctor` leads with.
+fn active_backing_kind(volume: Option<&Path>, dir: Option<&Path>) -> String {
+    let (place, fs) = match volume {
+        Some(mount_point) => ("volume", storage::fs_kind(mount_point)),
+        None => ("local", dir.and_then(storage::fs_kind_of_nearest)),
+    };
+    let fs = fs
         .map(|k| k.name())
         .unwrap_or_else(|| "unknown".to_string());
-    format!("local ({fs})")
+    format!("{place} ({fs})")
+}
+
+/// The volume sbx reads its data from, of the mount points in `mounted`, each with whether the
+/// pointer names its volume.
+fn volume_read<'a>(mounted: &[(&'a Path, bool)], overridden: Option<&Path>) -> Option<&'a Path> {
+    mounted
+        .iter()
+        .find(|(mount_point, adopted)| reads_from(mount_point, *adopted, overridden))
+        .map(|(mount_point, _)| *mount_point)
+}
+
+/// Whether sbx reads its data from the volume mounted at `mount_point`: the directory `overridden`
+/// that `$SBX_DATA_DIR` names decides alone, in the volume or not, and the pointer, which is
+/// `adopted`, only where there is none.
+fn reads_from(mount_point: &Path, adopted: bool, overridden: Option<&Path>) -> bool {
+    let Some(dir) = overridden else {
+        return adopted;
+    };
+    let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    resolved(dir).starts_with(resolved(mount_point))
 }
 
 /// The volume of an image, and whether sbx reads its data from it.
@@ -1252,8 +1299,12 @@ pub(crate) struct StatusView {
     /// Whether sbx is set to follow this volume — the pointer names it — whether or not it is
     /// mounted right now. A volume adopted before a reboot is `adopted` but not mounted.
     adopted: bool,
-    /// Whether sbx is reading from it right now: the pointer names it *and* it is mounted.
+    /// Whether sbx is reading from it right now: it is mounted, and `$SBX_DATA_DIR` names a
+    /// directory of it, or is not set and the pointer names it.
     in_use: bool,
+    /// The directory `$SBX_DATA_DIR` names, which sbx then reads whatever the pointer says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overridden_by: Option<PathBuf>,
 }
 
 impl StatusView {
@@ -1276,7 +1327,10 @@ impl StatusView {
         self.reclaimable_bytes
             .filter(|gap| *gap >= WORTH_TRIMMING)?;
         let mount_point = self.mount_point.as_deref()?;
-        Some(format!("sudo fstrim {}", shown_path(mount_point)))
+        Some(format!(
+            "sudo fstrim {}",
+            config::manage::path_word(mount_point)
+        ))
     }
 }
 
@@ -1291,8 +1345,25 @@ pub(crate) fn status_view(image: Option<PathBuf>) -> Result<StatusView, String> 
     };
     let st = storage::state(&image).map_err(|e| e.to_string())?;
     let is_adopted = adopted.as_deref() == Some(image.as_path());
+    let overridden = crate::store::data_dir_override();
+    // The volume sbx reads can be another one than the volume asked about.
+    let followed = adopted
+        .as_deref()
+        .filter(|_| !is_adopted)
+        .and_then(|image| storage::state(image).ok());
+    let mounted: Vec<(&Path, bool)> = [(Some(&st), is_adopted), (followed.as_ref(), true)]
+        .into_iter()
+        .filter_map(|(state, adopted)| match state {
+            Some(storage::State::Mounted { mount_point, .. }) => {
+                Some((mount_point.as_path(), adopted))
+            }
+            _ => None,
+        })
+        .collect();
+    let read = volume_read(&mounted, overridden.as_deref());
+    let dir = overridden.clone().or_else(|| default_dir().ok());
     let mut view = StatusView {
-        kind: active_backing_kind(adopted.as_deref()),
+        kind: active_backing_kind(read, dir.as_deref()),
         exists: !matches!(st, storage::State::Absent),
         state: match st {
             storage::State::Absent => "absent",
@@ -1311,6 +1382,7 @@ pub(crate) fn status_view(image: Option<PathBuf>) -> Result<StatusView, String> 
         discard_queued: false,
         adopted: is_adopted,
         in_use: false,
+        overridden_by: overridden,
         image: image.clone(),
     };
     match &st {
@@ -1329,7 +1401,7 @@ pub(crate) fn status_view(image: Option<PathBuf>) -> Result<StatusView, String> 
                     .split(',')
                     .find_map(|o| o.strip_prefix("compress=").map(str::to_string))
             });
-            view.in_use = is_adopted;
+            view.in_use = read == Some(mount_point.as_path());
             if let Ok(sp) = storage::space(mount_point) {
                 view.allocated_bytes = Some(sp.allocated);
                 view.used_bytes = Some(sp.used);
@@ -1379,8 +1451,10 @@ fn status(args: Vec<OsString>) -> ExitCode {
 /// every branch names `use` (mount *and* adopt) as the way to start using the volume, never `up`
 /// (mount only), which is what makes a freshly `init`ed volume look like it was ignored.
 enum StatusHint {
-    /// Mounted and adopted — sbx reads from it now; nothing to do.
+    /// sbx reads from it now; nothing to do.
     InUse,
+    /// `$SBX_DATA_DIR` names another directory, so neither the pointer nor the mount decides.
+    Overridden,
     /// Mounted but not adopted — `sbx storage use` adopts it (or `SBX_DATA_DIR` for a one-off).
     MountedNotAdopted,
     /// Adopted but unmounted, typically after a reboot — sbx re-mounts it on its own.
@@ -1435,13 +1509,27 @@ fn back_to_dir_line(dir: &Path) -> String {
     format!("sbx now uses {} again.", shown_path(dir))
 }
 
-fn status_next_step(mounted: bool, adopted: bool) -> StatusHint {
+fn status_next_step(mounted: bool, adopted: bool, in_use: bool, overridden: bool) -> StatusHint {
     match (mounted, adopted) {
-        (true, true) => StatusHint::InUse,
-        (true, false) => StatusHint::MountedNotAdopted,
+        _ if in_use => StatusHint::InUse,
+        _ if overridden => StatusHint::Overridden,
+        (true, _) => StatusHint::MountedNotAdopted,
         (false, true) => StatusHint::AdoptedUnmounted,
         (false, false) => StatusHint::StartUse,
     }
+}
+
+/// What `status` says of a volume sbx does not read because `$SBX_DATA_DIR` names `dir`.
+fn overridden_line(dir: &Path, adopted: bool) -> String {
+    format!(
+        "not in use — `$SBX_DATA_DIR` names {}, which sbx reads instead{}",
+        shown_path(dir),
+        if adopted {
+            "; without it, sbx uses this volume"
+        } else {
+            ""
+        }
+    )
 }
 
 fn render(v: &StatusView) {
@@ -1511,7 +1599,20 @@ fn render(v: &StatusView) {
 
     // The next step always names `use` — the verb that makes sbx *use* the volume (mount and
     // adopt) — never `up`, which only mounts and leaves sbx still reading its old directory.
-    match status_next_step(v.mount_point.is_some(), v.adopted) {
+    let overridden = v.overridden_by.as_deref();
+    match status_next_step(
+        v.mount_point.is_some(),
+        v.adopted,
+        v.in_use,
+        overridden.is_some(),
+    ) {
+        StatusHint::Overridden => {
+            let line = overridden.map(|dir| overridden_line(dir, v.adopted));
+            outln!(
+                "\n  {}",
+                style::dim_prose(line.as_deref().unwrap_or_default(), &pal)
+            );
+        }
         StatusHint::InUse => {
             outln!("\n  {}sbx is reading its data from this volume.{r}", pal.ok);
         }
@@ -1529,7 +1630,7 @@ fn render(v: &StatusView) {
             if let Some(mp) = &v.mount_point {
                 outln!(
                     "    {dim}(or, for a one-off, export SBX_DATA_DIR={}){r}",
-                    shown_path(mp)
+                    config::manage::path_word(mp)
                 );
             }
         }
@@ -1868,7 +1969,7 @@ mod tests {
     #[test]
     fn migrate_refuses_while_a_sandbox_may_run_from_the_volume() {
         let base = crate::testutil::TmpDir::new();
-        let (dir, volume) = (base.path().join("sbx"), base.path().join("volume"));
+        let (dir, volume) = (base.path().join("sbx"), base.path().join("my vol"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&volume).unwrap();
         assert_eq!(
@@ -1888,7 +1989,7 @@ mod tests {
                 .expect("register the session");
             let refusal = migrate_refusal(&dir, &volume).expect("a sandbox runs from the volume");
             assert!(
-                refusal.contains(&format!("SBX_DATA_DIR={}", volume.display())),
+                refusal.contains(&format!("SBX_DATA_DIR='{}' sbx", volume.display())),
                 "{refusal}"
             );
             std::fs::remove_file(record).unwrap();
@@ -2185,21 +2286,151 @@ mod tests {
         // The state right after `init`: created, not mounted, not adopted. The user must be sent
         // to `use` (mount and adopt), not `up` (mount only) — the confusion this fix removes.
         assert!(matches!(
-            status_next_step(false, false),
+            status_next_step(false, false, false, false),
             StatusHint::StartUse
         ));
         // Adopted before a reboot: unmounted now, but sbx re-mounts it on its own.
         assert!(matches!(
-            status_next_step(false, true),
+            status_next_step(false, true, false, false),
             StatusHint::AdoptedUnmounted
         ));
         // Mounted by `up` but never adopted: adoption is still the missing step.
         assert!(matches!(
-            status_next_step(true, false),
+            status_next_step(true, false, false, false),
             StatusHint::MountedNotAdopted
         ));
         // Mounted and adopted: in use, nothing to do.
-        assert!(matches!(status_next_step(true, true), StatusHint::InUse));
+        assert!(matches!(
+            status_next_step(true, true, true, false),
+            StatusHint::InUse
+        ));
+        // Another directory named by `$SBX_DATA_DIR`: no step on the volume changes what sbx reads.
+        for (mounted, adopted) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(matches!(
+                status_next_step(mounted, adopted, false, true),
+                StatusHint::Overridden
+            ));
+        }
+        // One of this volume: in use, adopted or not.
+        assert!(matches!(
+            status_next_step(true, false, true, true),
+            StatusHint::InUse
+        ));
+    }
+
+    /// The command that trims a volume names its mount point as one word: a label another tool wrote
+    /// can hold a space.
+    #[test]
+    fn the_command_that_trims_a_volume_names_one_mount_point() {
+        let mut view = StatusView {
+            image: PathBuf::from("/vol/a.btrfs"),
+            kind: String::new(),
+            exists: true,
+            state: "mounted",
+            loop_device: None,
+            mount_point: Some(PathBuf::from("/run/media/u/my vol")),
+            compression: None,
+            host_bytes: None,
+            capacity_bytes: None,
+            allocated_bytes: None,
+            used_bytes: None,
+            reclaimable_bytes: Some(2 << 30),
+            discard_queued: false,
+            adopted: false,
+            in_use: false,
+            overridden_by: None,
+        };
+        assert_eq!(
+            view.trim_command().as_deref(),
+            Some("sudo fstrim '/run/media/u/my vol'")
+        );
+        view.reclaimable_bytes = Some(1 << 20);
+        assert_eq!(view.trim_command(), None);
+    }
+
+    /// `$SBX_DATA_DIR` decides what sbx reads whatever the pointer says, so a volume is in use when
+    /// it names a directory of it, through a link or not, and not when it names another one.
+    #[test]
+    fn a_volume_is_in_use_by_what_sbx_data_dir_names_first() {
+        let base = crate::testutil::TmpDir::new();
+        let volume = base.path().join("vol");
+        std::fs::create_dir_all(volume.join("inside")).unwrap();
+        std::fs::create_dir_all(base.path().join("volume-of-another")).unwrap();
+        std::os::unix::fs::symlink(&volume, base.path().join("link")).unwrap();
+
+        for adopted in [true, false] {
+            assert_eq!(reads_from(&volume, adopted, None), adopted);
+            for (dir, wanted) in [
+                ("vol", true),
+                ("vol/inside", true),
+                ("link/inside", true),
+                ("volume-of-another", false),
+                ("absent", false),
+            ] {
+                let dir = base.path().join(dir);
+                assert_eq!(
+                    reads_from(&volume, adopted, Some(&dir)),
+                    wanted,
+                    "{}, adopted: {adopted}",
+                    dir.display()
+                );
+            }
+        }
+
+        // What the page calls the data directory follows the same answer: a volume no pointer names
+        // is the one sbx reads when the variable names it, and the adopted one is then set aside.
+        let other = base.path().join("volume-of-another");
+        let inside = volume.join("inside");
+        let mounted = [(volume.as_path(), false), (other.as_path(), true)];
+        assert_eq!(volume_read(&mounted, Some(&inside)), Some(volume.as_path()));
+        assert_eq!(volume_read(&mounted, None), Some(other.as_path()));
+        assert_eq!(
+            volume_read(&mounted, Some(&base.path().join("absent"))),
+            None
+        );
+        assert!(active_backing_kind(Some(&volume), None).starts_with("volume ("));
+        assert!(active_backing_kind(None, Some(&volume)).starts_with("local ("));
+
+        let said = overridden_line(Path::new("/other"), true);
+        assert!(
+            said.contains("names /other,") && said.contains("without it, sbx uses this volume"),
+            "{said}"
+        );
+        assert!(!overridden_line(Path::new("/other"), false).contains("without it"));
+    }
+
+    /// A volume whose session registry cannot be read is refused like any other, with the way to
+    /// unmount it that does not read it. One a sandbox runs from is refused without.
+    #[test]
+    fn a_volume_whose_registry_cannot_be_read_is_still_within_reach() {
+        use crate::session::{Kind, Registry, Session, SessionRuntime};
+        let base = crate::testutil::TmpDir::new();
+        let volume = base.path().join("volume");
+        std::fs::create_dir_all(&volume).unwrap();
+        assert_eq!(down_refusal("/dev/loop7", &volume), None);
+
+        let me = Session::current(PathBuf::from("/test"), Kind::Run, SessionRuntime::Project)
+            .expect("read this process's session identity");
+        Registry::at(&volume)
+            .register(&me)
+            .expect("register the session");
+        let held = down_refusal("/dev/loop7", &volume).expect("a sandbox runs from it");
+        assert!(
+            held.contains(&format!("SBX_DATA_DIR={} sbx", volume.display()))
+                && !held.contains("udisksctl"),
+            "{held}"
+        );
+
+        std::fs::remove_dir_all(volume.join("sessions")).unwrap();
+        std::fs::write(volume.join("sessions"), b"").unwrap();
+        let unread = down_refusal("/dev/loop7", &volume).expect("its registry is unread");
+        assert!(
+            unread.contains("session registry")
+                && unread.contains(
+                    "`udisksctl loop-delete -b /dev/loop7` then `udisksctl unmount -b /dev/loop7`"
+                ),
+            "{unread}"
+        );
     }
 
     #[test]
@@ -2216,7 +2447,7 @@ mod tests {
         ])
         .expect("well-formed");
         assert_eq!(o.image.as_deref(), Some(Path::new("/vol/a.btrfs")));
-        assert_eq!(o.size.as_deref(), Some("50G"));
+        assert_eq!(o.size, Some(50 << 30));
         assert_eq!(o.label.as_deref(), Some("mine"));
         assert!(o.metadata_dup);
         assert!(o.json);
@@ -2242,6 +2473,21 @@ mod tests {
             assert!(
                 refused.contains(flag) && refused.contains(&format!("`{next}` is an option")),
                 "{refused}"
+            );
+        }
+
+        // A value no verb can act on is an argument that does not parse, whichever verb it is for.
+        for (flag, value, said) in [
+            ("--image", "relative.btrfs", "absolute path"),
+            ("--image", "/vol/a\"b.btrfs", "quote"),
+            ("--size", "lots", "size"),
+            ("--size", "1G", "size too small"),
+            ("--label", "a b", "invalid label"),
+        ] {
+            let refused = parse_opts(vec![flag.into(), value.into()]).map(|_| ());
+            assert!(
+                refused.as_ref().is_err_and(|why| why.contains(said)),
+                "`{flag} {value}`: {refused:?}"
             );
         }
 
@@ -2289,8 +2535,8 @@ mod tests {
         )
         .expect("`init` reads all four");
         assert_eq!(
-            (o.image.as_deref(), o.size.as_deref(), o.metadata_dup),
-            (Some(Path::new("/vol/a")), Some("50G"), true)
+            (o.image.as_deref(), o.size, o.metadata_dup),
+            (Some(Path::new("/vol/a")), Some(50 << 30), true)
         );
         assert!(parse_opts_for(v(&["--json"]), "status", &["--image", "--json"]).is_ok());
     }

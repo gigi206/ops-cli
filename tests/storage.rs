@@ -460,6 +460,81 @@ fn udisks_stand_in(dir: &Path, log: &Path, mount: &str) {
     install_script(&dir.join("udisksctl"), &script);
 }
 
+/// `sbx storage init` refuses an argument it can do nothing with as one that does not parse, exit `2`,
+/// and an image that is already there as an operation that cannot be done, exit `1`, both before it
+/// looks for the tools that format a volume, which it may have to fetch.
+#[test]
+fn init_refuses_before_it_looks_for_its_tools() {
+    let root = TmpDir::prefixed("st", "initargs");
+    let there = root.join("there.btrfs");
+    std::fs::write(&there, b"someone's").unwrap();
+    let there = there.to_str().expect("a UTF-8 path");
+    let free = root.join("free.btrfs");
+    let free = free.to_str().expect("a UTF-8 path");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let calls = root.join("calls.log");
+    stand_in(&bin, "mkfs.btrfs", &calls, 1, "stand-in refuses");
+    let mut wrong = Vec::new();
+    for (args, code, said) in [
+        (["--image", free, "--label", "a b"], 2, "invalid label"),
+        (["--image", free, "--size", "lots"], 2, "size"),
+        (["--image", "rel.btrfs", "--size", "2G"], 2, "absolute path"),
+        (["--image", there, "--size", "2G"], 1, "already exists"),
+    ] {
+        let out = common::isolated_sbx("st-")
+            .args(["storage", "init"])
+            .args(args)
+            .env("PATH", &bin)
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env_remove("SBX_DATA_DIR")
+            .output()
+            .expect("spawn sbx storage init");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(code) || !stderr.contains(said) || !out.stdout.is_empty() {
+            wrong.push(format!(
+                "{args:?}: {}\nstdout: {}\nstderr: {stderr}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(!calls.exists(), "a refused `init` ran its tool");
+    assert_eq!(std::fs::read(there).unwrap(), b"someone's");
+}
+
+/// `sbx storage status` says that `$SBX_DATA_DIR` decides what sbx reads, on the page and in the
+/// JSON.
+#[test]
+fn status_says_when_the_environment_names_the_data_directory() {
+    let root = TmpDir::prefixed("st", "override");
+    let image = root.join("vol.btrfs");
+    std::fs::write(&image, b"").unwrap();
+    let named = root.join("named");
+    let status = |json: &[&str]| {
+        let out = common::isolated_sbx("st-")
+            .args(["storage", "status", "--image"])
+            .arg(&image)
+            .args(json)
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("SBX_DATA_DIR", &named)
+            .output()
+            .expect("spawn sbx storage status");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).expect("UTF-8")
+    };
+    let page = status(&[]);
+    let flat = page.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("`$SBX_DATA_DIR` names") && !page.contains("storage use"),
+        "{page}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&status(&["--json"])).expect("JSON");
+    assert_eq!(json["overridden_by"].as_str(), named.to_str(), "{json}");
+    assert_eq!(json["in_use"], false, "{json}");
+}
+
 /// `sbx storage up` that attached a loop device and then could not mount it, or mounted it where
 /// this process cannot see it, leaves no loop device behind: udisks attaches without autoclear
 /// (measured: `/sys/block/loopN/loop/autoclear` reads 0, and the device stays attached), so a device
