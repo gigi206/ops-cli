@@ -70,7 +70,8 @@ by default (`home_scope`).
 ### Two credential postures
 
 Most profiles are **BYOK**: your provider key is read on the host and injected by the egress proxy,
-never entering the cage. The others log in to a service **account**, and that token persists in the
+never entering the cage, once you have [uncommented the block that says
+so](#credentials-the-key-never-enters-the-cage). The others log in to a service **account**, and that token persists in the
 app's isolated `$HOME`, so it does live in the cage, though never in your project shell. Both stay
 bounded by the egress allowlist.
 
@@ -184,7 +185,9 @@ an app profile. See [`secrets/README.md`](secrets/README.md).
 ## Credentials: the key never enters the cage
 
 The real API key is read **on the host** and injected into the matching outbound request by the
-egress proxy. It never enters the sandbox. Provide it on the host:
+egress proxy. It never enters the sandbox. A profile ships that declaration commented out:
+uncomment its `[secret]` block and the placeholder beside it in `[env]`, then provide the key on
+the host:
 
 ```sh
 export ANTHROPIC_API_KEY=sk-ant-…      # for claude-code / opencode

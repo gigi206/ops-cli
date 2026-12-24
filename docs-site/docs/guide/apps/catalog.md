@@ -166,7 +166,9 @@ referenced with `@name` from an app's or bundle's allow list. See
 ## Two credential postures
 
 - **BYOK** (most profiles): your provider key is read on the host and injected by the
-  proxy, **never entering the cage**. Provide it on the host:
+  proxy, **never entering the cage**. Every such profile ships with its `[secret]` block and the
+  matching `[env]` placeholder **commented out**, so it carries no credential until you choose
+  one. Uncomment both in the imported profile, then provide the key on the host:
 
   ```sh
   export ANTHROPIC_API_KEY=sk-ant-…      # claude-code / opencode
@@ -182,9 +184,9 @@ referenced with `@name` from an app's or bundle's allow list. See
 - **Account** (`freebuff`, `droid`, `copilot`, `codebuddy`, `amp`, `junie`, and most of the
   desktop profiles): the tool logs in to a service account and the token persists in the
   app's **isolated** `$HOME`, inside the cage, never in the project shell. An account whose
-  token *is* a header value takes the injected path instead, so the secret still never enters
-  the cage: `stakpak` (a Stakpak API key), `qoder` (a personal access token), `nova` (a
-  Compass key).
+  token *is* a header value can take the injected path instead, once its block is uncommented,
+  so the secret still never enters the cage: `stakpak` (a Stakpak API key), `qoder` (a personal
+  access token), `nova` (a Compass key).
 
 There is also a third case: **no credential at all**. `sigit` runs the model in-cage (a GGUF
 fetched from Hugging Face on first launch) and `openfox` talks to a local LLM you point it

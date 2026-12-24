@@ -25,7 +25,7 @@ lookups.
 | [`baseten`](baseten) | `inference.baseten.co/v1/*` | `env://BASETEN_API_KEY` | `Authorization` / `bearer` |
 | [`bytedance`](bytedance) | `ark.cn-beijing.volces.com/api/v3/*` | `env://ARK_API_KEY` | `Authorization` / `bearer` |
 | [`cerebras`](cerebras) | `api.cerebras.ai/v1/*` | `env://CEREBRAS_API_KEY` | `Authorization` / `bearer` |
-| [`cloudflare`](cloudflare) | `api.cloudflare.com/client/v4/accounts/*/ai/v1/*` | `env://CLOUDFLARE_API_TOKEN` | `Authorization` / `bearer` |
+| [`cloudflare`](cloudflare) | `api.cloudflare.com/client/v4/accounts/YOUR_ACCOUNT_ID/ai/v1/*` | `env://CLOUDFLARE_API_TOKEN` | `Authorization` / `bearer` |
 | [`cohere`](cohere) | `api.cohere.com/v2/*` | `env://COHERE_API_KEY` | `Authorization` / `bearer` |
 | [`deepinfra`](deepinfra) | `api.deepinfra.com/v1/*` | `env://DEEPINFRA_API_KEY` | `Authorization` / `bearer` |
 | [`deepseek`](deepseek) | `api.deepseek.com/*` | `env://DEEPSEEK_API_KEY` | `Authorization` / `bearer` |

@@ -45,7 +45,7 @@ plugins are in [Resolvers](https://gigi206.github.io/ops-cli/docs/secrets/resolv
 | [Baseten](baseten/) | `inference.baseten.co/v1/*` | `env://BASETEN_API_KEY` | `Authorization` / `bearer` |
 | [ByteDance (Doubao)](bytedance/) | `ark.cn-beijing.volces.com/api/v3/*` | `env://ARK_API_KEY` | `Authorization` / `bearer` |
 | [Cerebras](cerebras/) | `api.cerebras.ai/v1/*` | `env://CEREBRAS_API_KEY` | `Authorization` / `bearer` |
-| [Cloudflare](cloudflare/) | `api.cloudflare.com/client/v4/accounts/*/ai/v1/*` | `env://CLOUDFLARE_API_TOKEN` | `Authorization` / `bearer` |
+| [Cloudflare](cloudflare/) | `api.cloudflare.com/client/v4/accounts/YOUR_ACCOUNT_ID/ai/v1/*` | `env://CLOUDFLARE_API_TOKEN` | `Authorization` / `bearer` |
 | [Cohere](cohere/) | `api.cohere.com/v2/*` | `env://COHERE_API_KEY` | `Authorization` / `bearer` |
 | [DeepInfra](deepinfra/) | `api.deepinfra.com/v1/*` | `env://DEEPINFRA_API_KEY` | `Authorization` / `bearer` |
 | [DeepSeek](deepseek/) | `api.deepseek.com/*` | `env://DEEPSEEK_API_KEY` | `Authorization` / `bearer` |
