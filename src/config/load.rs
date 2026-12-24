@@ -771,9 +771,14 @@ fn control_plane_pins_for(binds: &[Bind], roots: &[PathBuf]) -> Vec<Bind> {
 /// A pin holds a directory in place at its real path. A link on the way to one of sbx's roots
 /// cannot be mounted over, so where the cage writes the directory that holds it, it can put a
 /// directory of its own there, which the next command reads as sbx's data, trust store or
-/// configuration. A link inside the global-config directory is safe itself, since the root is
-/// pinned, but what it leads to is not when it lies in a tree the cage writes: a profile kept among
-/// the user's own files is one the cage could edit, and sbx trusts it by location.
+/// configuration. A link inside a root is safe itself, since the root is pinned, but what it leads
+/// to is not when it lies in a tree the cage writes: a profile kept among the user's own files is
+/// one the cage could edit, and sbx trusts it by location, as it runs the engines kept in its data
+/// directory.
+///
+/// The global configuration is read whole for such links. The other roots are read for the links
+/// directly in them, which only the user can have put there: deeper in the data directory lie the
+/// trees the cages write, and a link left in one of them would refuse every later launch.
 ///
 /// `binds` and `closed` are taken as [`repointable_binds`] takes them.
 pub(crate) fn replaceable_control_plane(
@@ -782,6 +787,7 @@ pub(crate) fn replaceable_control_plane(
 ) -> Option<String> {
     let mut paths = named_control_plane();
     let roots = resolved_roots(&paths);
+    paths.extend(roots.iter().flat_map(|root| links_and_dirs(root).0));
     if let Some(dir) = global_path().as_deref().and_then(Path::parent) {
         paths.extend(links_under(dir));
     }
@@ -821,21 +827,33 @@ fn replaceable_among(
 }
 
 /// The symbolic links in the tree at `dir`, in the order of their paths. The walk follows none of
-/// them, and passes over a directory that cannot be read, where sbx reads nothing either.
+/// them.
 fn links_under(dir: &Path) -> Vec<PathBuf> {
     let mut links = Vec::new();
     let mut left = vec![dir.to_path_buf()];
     while let Some(dir) = left.pop() {
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            match entry.file_type() {
-                Ok(kind) if kind.is_symlink() => links.push(entry.path()),
-                Ok(kind) if kind.is_dir() => left.push(entry.path()),
-                _ => {}
-            }
-        }
+        let (found, dirs) = links_and_dirs(&dir);
+        links.extend(found);
+        left.extend(dirs);
     }
     links.sort();
     links
+}
+
+/// The symbolic links directly in `dir`, then the directories there, each in the order of their
+/// paths. Nothing for a `dir` that cannot be read, where sbx reads nothing either.
+fn links_and_dirs(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut links, mut dirs) = (Vec::new(), Vec::new());
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        match entry.file_type() {
+            Ok(kind) if kind.is_symlink() => links.push(entry.path()),
+            Ok(kind) if kind.is_dir() => dirs.push(entry.path()),
+            _ => {}
+        }
+    }
+    links.sort();
+    dirs.sort();
+    (links, dirs)
 }
 
 /// A bind declared at a path that is not the one it is mounted at.
@@ -5926,6 +5944,68 @@ mod tests {
         let why = replaceable_among(&named, &resolved_roots(&named), &[bind], |_| false)
             .expect("the cage can replace the link");
         assert!(why.contains(&link.display().to_string()), "{why}");
+    }
+
+    /// A link directly in the data directory or the trust store stops the launch where the cage
+    /// writes what it leads to, and nowhere else. One left deeper, where a cage writes, stops
+    /// nothing: every later launch would refuse over it.
+    #[test]
+    fn a_link_out_of_sbxs_directories_into_what_the_cage_writes_is_named() {
+        use std::os::unix::fs::symlink;
+        let tmp = TmpDir::new();
+        let top = tmp.path().canonicalize().unwrap();
+        let (home, data) = (top.join("home"), top.join("data"));
+        let (plain, trusted) = (top.join("share/sbx"), top.join("state/sbx/trusted"));
+        for dir in [
+            &home.join("engine"),
+            &data.join("projects/p"),
+            &plain,
+            &trusted,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let _lock = crate::testutil::env_lock();
+        let _data = crate::testutil::EnvVar::set("SBX_DATA_DIR", &data);
+        let _share = crate::testutil::EnvVar::set("XDG_DATA_HOME", top.join("share"));
+        let _state = crate::testutil::EnvVar::set("XDG_STATE_HOME", top.join("state"));
+        let _config = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", top.join("config"));
+        let bind = |path: &Path, writable| Bind {
+            path: path.to_path_buf(),
+            writable,
+        };
+        let whole = [bind(&home, true)];
+
+        symlink(home.join("planted"), data.join("projects/p/link")).unwrap();
+        std::fs::create_dir(data.join("engine")).unwrap();
+        assert_eq!(replaceable_control_plane(&whole, |_| false), None);
+        std::fs::remove_dir(data.join("engine")).unwrap();
+
+        // The data directory's own, the pointer of the default one beside it, a trust marker.
+        for (link, target) in [
+            (data.join("engine"), home.join("engine")),
+            (plain.join("storage.toml"), home.join("absent.toml")),
+            (trusted.join("marker"), home.join("marker")),
+        ] {
+            symlink(&target, &link).unwrap();
+            let why = replaceable_control_plane(&whole, |_| false).expect("the cage writes it");
+            assert_eq!(
+                why,
+                format!(
+                    "the cage can write `{}`, which the symbolic link `{}` leads to",
+                    target.display(),
+                    link.display()
+                )
+            );
+            for (binds, shut) in [
+                (vec![bind(&home, false)], None),
+                (vec![bind(&top.join("other"), true)], None),
+                (whole.to_vec(), Some(&target)),
+            ] {
+                let closed = |at: &Path| shut.is_some_and(|shut| at.starts_with(shut));
+                assert_eq!(replaceable_control_plane(&binds, closed), None, "{binds:?}");
+            }
+            std::fs::remove_file(&link).unwrap();
+        }
     }
 
     #[test]

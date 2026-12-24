@@ -973,6 +973,39 @@ fn a_data_directory_a_link_leads_to_serves_every_launch_that_cannot_replace_the_
     }
 }
 
+/// A launch refuses while the engines sbx runs on the host are kept where the cage writes, behind a
+/// link in the data directory, and leaves them as they were. One from a project beside them runs.
+#[test]
+fn engines_linked_into_the_home_refuse_a_launch_from_it() {
+    let (_home, h) = control_plane_home("cpe");
+    let roots = [h.join(DATA_REL), h.join(STATE_REL), h.join(CONFIG_REL)];
+    let homes = [&*roots[0], &*roots[1], &*roots[2]];
+    let (project, kept) = (h.join("project"), h.join("kept"));
+    std::fs::create_dir(&project).unwrap();
+    probe_or_skip!("linked engines e2e", probe_without_pins(&project, homes[0]));
+    let engine = roots[0].join("sbx/engine");
+    std::fs::create_dir_all(&engine).unwrap();
+    std::fs::rename(&engine, &kept).unwrap();
+    std::os::unix::fs::symlink(&kept, &engine).unwrap();
+
+    let planted = kept.join("planted");
+    let out = sh_with_roots(&h, homes, "echo planted > \"$1\"", &[&planted]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!planted.exists(), "the cage wrote beside the engines");
+    assert!(!out.status.success(), "the launch ran: {said}");
+    assert!(
+        said.contains(&format!(
+            "the cage can write `{}`, which the symbolic link `{}` leads to",
+            kept.display(),
+            engine.display()
+        )),
+        "{said}"
+    );
+    let beside = sh_with_roots(&project, homes, "true", &[]);
+    let said = String::from_utf8_lossy(&beside.stderr);
+    assert!(beside.status.success(), "from a project beside: {said}");
+}
+
 #[test]
 fn a_path_reaches_a_hand_written_config_as_the_string_it_is() {
     // Without a `'` the crate answers with a literal string, and with one with a multi-line literal;

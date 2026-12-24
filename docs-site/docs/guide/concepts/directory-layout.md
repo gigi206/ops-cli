@@ -43,7 +43,8 @@ one-off.
 
 The directory may also be moved elsewhere and a symbolic link left in its place, or in the place of
 a directory above it. The `store/` inside it may not: nix uses no store that a link leads to, and
-sbx refuses to start on one.
+sbx refuses to start on one. Another entry may, but a launch whose cage could write what the link
+leads to [does not start](security-model#the-control-plane-is-pinned).
 
 The important subtrees:
 

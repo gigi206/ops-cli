@@ -252,7 +252,7 @@ On a Lima guest on a Mac, the two directories the template mounts from the Mac, 
   `sbx`'s own directories is the same request as a read-write bind over it. It is
   mounted **read-only**, with a warning naming the directory. Launch from somewhere
   else if you need to write there.
-- A **symbolic link** to one of them, or out of the global configuration, stops the launch
+- A **symbolic link** to one of them, or out of one of them, stops the launch
   when the cage could replace the link or write what it leads to: a link cannot be pinned.
   The message names the link.
 

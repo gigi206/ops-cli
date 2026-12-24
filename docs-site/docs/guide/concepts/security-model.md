@@ -155,8 +155,9 @@ On a Lima guest on a Mac it also takes in the two directories the template mount
   cage cannot put another project, or another source for the bind, where yours was.
 - A **symbolic link** cannot be pinned, so a launch **refuses to start** while one leaves
   `sbx`'s state in the cage's hands: a link to one of `sbx`'s directories, or to a volume's
-  image, in a directory the cage can write, or a file of the global configuration that is a
-  link to one the cage can write. Configuration kept with your dotfiles and linked into
+  image, in a directory the cage can write, or a file of the global configuration, or an
+  entry of the data directory or of the trust store, that is a link to what the cage can
+  write. Configuration kept with your dotfiles and linked into
   `~/.config/sbx` is this case when you launch from your home, or bind it read-write. Launch
   from a project directory instead, put the real directory or file where the link is, or
   close what the cage would write with an [`[fs]`](../configuration/fs) mask. The steps of
