@@ -527,9 +527,6 @@ what you had measured. A check can be stopped, but a removal goes on to its end.
 - The console frees room for one thing at a time, and not while a session is being started, an
   upgrade is under way or a [plugin](#plugins) or its store is being changed.
 
-What stays in the terminal: the sizes each part
-[holds alone](store#what-each-subtree-holds-alone---shared).
-
 ### The volume
 
 The data can be kept in a [volume](storage): one file, compressed, that grows with what is written in
@@ -624,6 +621,22 @@ a `plugins` folder, and the file of the key.
 - The revision is the one after the last, unless you give another.
 - Keep the key file, and keep it out of the folder and of any project: the page says so when it is in
   one of them.
+
+## What stays in the terminal
+
+| Command | What it does |
+|---|---|
+| [`sbx completion`](completion) | makes your shell complete the commands of `sbx` |
+| [`sbx mise`](mise) | runs, in a sandbox, the `mise` command you type |
+| [`sbx path`](path) | lists every directory `sbx` uses on this machine |
+| [`sbx projects show`](projects) | tells what is built for one project, and what is not yet |
+| [`sbx upgrade self`](upgrade#upgrading-sbx-itself) | replaces `sbx` itself |
+
+So do some options of the verbs the page runs:
+
+- the sizes each part [holds alone](store#what-each-subtree-holds-alone---shared), of `sbx store`;
+- `--force`, of [`sbx storage`](storage), and `--trust`, of
+  [`sbx plugins store rekey`](plugins#stores), which go past a check.
 
 ## Who can reach it
 

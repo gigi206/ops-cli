@@ -1265,7 +1265,8 @@ function drawMap() {
     ...[...groups].map(([group, sections]) => h("section", {}, h("h2", {}, group),
       sections.map((section) => link(linkTo(scope, section.id), section.title, route.page === "edit" && route.section === section.id)))),
     pages("Library"),
-    h("section", { class: "in-map" }, themeButton()));
+    h("section", { class: "in-map" }, themeButton()),
+    h("p", { class: "version" }, overview.version));
   drawWaiting();
 }
 

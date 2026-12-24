@@ -959,6 +959,8 @@ fn effective(args: &Effective) -> Answer {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::testutil::{EnvLock, EnvVar, TmpDir, env_lock};
 
@@ -1223,6 +1225,129 @@ pub(super) mod tests {
             }
         }
         assert!(ignored.is_empty(), "{ignored:#?}");
+    }
+
+    /// The values a refusal names: `… unknown mode `x` (expected "a" or "b")`, and the forms of it
+    /// that quote them another way or not at all.
+    fn named_in(refusal: &str) -> BTreeSet<&str> {
+        let (_, after) = refusal.split_once(NONSENSE).unwrap();
+        let list = ["expected ", "use ", "("]
+            .iter()
+            .find_map(|before| after.split_once(before))
+            .unwrap_or_else(|| panic!("it names no value: {refusal}"))
+            .1;
+        list.split(['(', ')'])
+            .next()
+            .unwrap()
+            .split(|c: char| !(c.is_ascii_alphanumeric() || "_-".contains(c)))
+            .filter(|word| !["", "one", "of", "or"].contains(word))
+            .collect()
+    }
+
+    /// No setting takes it.
+    const NONSENSE: &str = "zzz";
+
+    /// A choice offers what sbx takes there, no more and no less: each of its values is accepted, and
+    /// the refusal of any other names the same ones.
+    #[test]
+    fn every_choice_offers_what_sbx_takes_and_nothing_else() {
+        let secret = |more: Json| {
+            let mut held = json!({ "from": "env://TOKEN", "header": "X-Token", "type": "raw" });
+            held.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            json!({ "secret": { "api.example.com": held } })
+        };
+        let task = |more: Json| {
+            let mut held = json!({ "cmd": ["make"] });
+            held.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            json!({ "task": { "build": held } })
+        };
+        // A default is judged by the credential that takes it.
+        let by_default = |defaults: Json, secret: Json| json!({ "secret": { "defaults": defaults, "api.example.com": secret } });
+        let laid = |table: &str, key: &str, value: Json| match (table, key) {
+            ("RawConfig" | "RawApp", _) => json!({ key: value }),
+            ("NetworkTable", _) => json!({ "network": { key: value } }),
+            ("ProcTable", _) => json!({ "proc": { key: value } }),
+            ("NotifyTable", "events") => json!({ "notify": { "events": [value] } }),
+            ("NotifyTable", _) => json!({ "notify": { key: value } }),
+            ("RawBindTable", _) => json!({ "binds": [{ "path": "/srv", key: value }] }),
+            ("RawOpenTable", _) => json!({ "open": { "https": { "cmd": ["see"], key: value } } }),
+            ("RawHostSecret", "by_other") => secret(json!({ "by": ["/usr/bin/git"], key: value })),
+            ("RawHostSecret", _) => secret(json!({ key: value })),
+            ("RawSecretDefaults", "type") => by_default(
+                json!({ key: value }),
+                json!({ "from": "env://TOKEN", "header": "X-Token" }),
+            ),
+            ("RawEnvDefaults", _) => by_default(
+                json!({ "order": ["env"], "env": { key: value } }),
+                json!({ "key": "token", "header": "X-Token", "type": "raw" }),
+            ),
+            ("RawTask", _) => task(json!({ key: value })),
+            ("RawTaskSecretTable", _) => {
+                task(json!({ "secret": { "TOKEN": { "from": "env://TOKEN", key: value } } }))
+            }
+            _ => panic!("say where `{key}` of `{table}` stands, for its values to be tried there"),
+        };
+
+        let desk = Desk::new();
+        let catalogue: Json = serde_json::from_str(include_str!("assets/catalogue.json")).unwrap();
+        let mut wrong = Vec::new();
+        let mut tried = 0;
+        for (table, held) in catalogue["types"].as_object().unwrap() {
+            for field in held["fields"].as_array().unwrap() {
+                let Some(options) = field["options"].as_array() else {
+                    continue;
+                };
+                tried += 1;
+                let key = field["key"].as_str().unwrap();
+                let (target, file) = if table == "RawApp" {
+                    (json!({ "kind": "app", "name": "tool" }), "apps/tool.toml")
+                } else {
+                    (json!({ "kind": "global" }), "sbx.toml")
+                };
+                // What a launch says of it: some values are judged with the setting that takes them.
+                let told = |value: Json| {
+                    let base = desk.get("document", json!({ "target": target }))["base"].clone();
+                    let value = laid(table, key, value);
+                    let edit = json!({ "target": target, "base": base, "value": value });
+                    let text = desk.get("preview", edit)["text"].clone();
+                    desk.write_global(file, text.as_str().unwrap());
+                    let launch = config::load(&desk.project());
+                    std::fs::remove_file(desk.config_dir().join(file)).unwrap();
+                    let of_apps = launch.apps.into_values().flat_map(|app| app.warnings);
+                    launch
+                        .warnings
+                        .into_iter()
+                        .chain(of_apps)
+                        .collect::<Vec<_>>()
+                };
+                let offered: BTreeSet<&str> = options
+                    .iter()
+                    .map(|option| option["value"].as_str().unwrap())
+                    .collect();
+                for value in &offered {
+                    let told = told(json!(value));
+                    if told.iter().any(|line| line.contains(&format!("`{value}`"))) {
+                        wrong.push(format!("`{key}` of `{table}` offers `{value}`: {told:?}"));
+                    }
+                }
+                let told = told(json!(NONSENSE));
+                let refusal = told.iter().find(|line| line.contains(NONSENSE));
+                let takes = refusal
+                    .map(|line| named_in(line))
+                    .unwrap_or_else(|| panic!("`{key}` of `{table}` takes anything: {told:?}"));
+                if takes != offered {
+                    wrong.push(format!(
+                        "`{key}` of `{table}` offers {offered:?}, and sbx takes {takes:?}"
+                    ));
+                }
+            }
+        }
+        assert!(tried > 15, "{tried} choices");
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

@@ -349,6 +349,11 @@ fn the_page_reads_what_the_other_verbs_answer() {
             "sbx.text('.says').toLowerCase().includes({answer:?}) && sbx.text('.printed').includes('example.com')"
         ));
     }
+    // Where nothing is decided of programs, no verdict begins a line.
+    page.presses("A program");
+    page.fills("Program", "git");
+    page.presses("Ask");
+    page.until("sbx.text('.says') === 'It runs'");
     page.presses("Look for all of them");
     page.reads("SBX_TEST_ABSENT");
     page.presses("Check this machine");

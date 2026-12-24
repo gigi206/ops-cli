@@ -238,6 +238,7 @@ const ANSWER: &str = "answer";
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::time::{Duration, Instant};
 
     use serde_json::Value as Json;
@@ -260,6 +261,43 @@ mod tests {
             });
             told["answer"].clone()
         }
+    }
+
+    /// The page draws a verdict from the word its line begins with, so it knows every one `sbx test`
+    /// writes, and none it does not.
+    #[test]
+    fn the_page_knows_every_verdict() {
+        let (verdicts, _) = include_str!("../cli/test.rs")
+            .split_once("\nmod tests {")
+            .expect("its tests come last");
+        let word = |text: &str| {
+            let end = text
+                .find(|c: char| !(c.is_ascii_uppercase() || " -".contains(c)))
+                .unwrap_or(text.len());
+            (end > 2).then(|| (text[..end].to_string(), text[end..].to_string()))
+        };
+        // Written in its colour, or chosen with it.
+        let coloured = ["{ok}", "{err}", "{dim}", "{warn}"]
+            .iter()
+            .flat_map(|hue| verdicts.split(hue).skip(1))
+            .filter_map(word)
+            .filter(|(_, after)| after.starts_with("{r}"));
+        let chosen = verdicts
+            .split("(\"")
+            .skip(1)
+            .filter_map(word)
+            .filter(|(_, after)| after.starts_with("\", pal."));
+        let written: BTreeSet<String> = coloured.chain(chosen).map(|(word, _)| word).collect();
+        let (_, answers) = include_str!("assets/app.js")
+            .split_once("\nconst ANSWERS = {\n")
+            .expect("the page has its verdicts");
+        let (answers, _) = answers.split_once("\n};").unwrap();
+        let known: BTreeSet<String> = answers
+            .lines()
+            .map(|line| line.split('"').nth(1).unwrap().to_string())
+            .collect();
+        assert!(written.len() > 5, "{written:?}");
+        assert_eq!(known, written);
     }
 
     #[test]

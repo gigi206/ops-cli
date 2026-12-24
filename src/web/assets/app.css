@@ -178,6 +178,7 @@ textarea { resize: vertical; min-height: 9rem; line-height: 1.55; }
 kbd { font: 500 0.75rem var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0.05rem 0.35rem; }
 .trust { border: 0; background: none; padding: 0.3rem 0.6rem; border-radius: var(--radius); color: var(--muted); white-space: nowrap; }
 .trust b, .map .in-map { display: none; }
+.map .version { margin: 0; padding: 0 0.6rem; color: var(--muted); font-size: 0.8rem; overflow-wrap: anywhere; }
 .trust:hover { background: var(--hover); }
 a.trust { text-decoration: none; }
 .trust.waits { background: var(--waiting-soft); color: var(--waiting-strong); font-weight: 600; }
