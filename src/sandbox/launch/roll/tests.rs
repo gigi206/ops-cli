@@ -610,6 +610,7 @@ fn the_task_pool_line_aligns_with_groups_named_shorter_than_it() {
 fn the_pool_roll_failure_quotes_the_stream_that_carried_the_diagnostic() {
     let backend_spoke_on_stdout = crate::sandbox::taskpool::InstallRun {
         ok: false,
+        timed_out: false,
         stderr: b"  \n \n".to_vec(),
         stdout: b"npm error 404 Not Found - GET https://registry.example/no-such".to_vec(),
     };
@@ -621,6 +622,7 @@ fn the_pool_roll_failure_quotes_the_stream_that_carried_the_diagnostic() {
     // mise's own stderr wins whenever it has something to say, and only its last line is quoted.
     let mise_spoke = crate::sandbox::taskpool::InstallRun {
         ok: false,
+        timed_out: false,
         stderr: b"mise downloading\nmise ERROR failed to resolve tool\n".to_vec(),
         stdout: b"progress".to_vec(),
     };
@@ -632,6 +634,7 @@ fn the_pool_roll_failure_quotes_the_stream_that_carried_the_diagnostic() {
     // Neither stream said anything, which is the only case the placeholder describes.
     let silent = crate::sandbox::taskpool::InstallRun {
         ok: false,
+        timed_out: false,
         stderr: Vec::new(),
         stdout: Vec::new(),
     };

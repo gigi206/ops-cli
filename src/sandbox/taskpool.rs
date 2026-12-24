@@ -162,6 +162,9 @@ pub(crate) struct PoolBins {
     /// Declared tokens with no matching install — reported, never silently skipped, so a caller
     /// learns the task will fail before invoking it.
     pub(crate) missing: Vec<String>,
+    /// Those of [`missing`](Self::missing) that are installed as asked and that mise's config does
+    /// not record, so no shim runs them.
+    unrecorded: Vec<String>,
 }
 
 /// The in-cage directory a task's `PATH` gets: **mise's shims**, not the install directories.
@@ -391,6 +394,9 @@ pub(crate) fn bins_for(pool: &Path, tokens: &[String]) -> PoolBins {
             satisfied = true;
         } else {
             out.missing.push(token.clone());
+            if realized {
+                out.unrecorded.push(token.clone());
+            }
         }
     }
     if satisfied {
@@ -482,8 +488,15 @@ pub(crate) fn ensure(
     // mise's own diagnostics are the only way to tell a registry outage from a typo'd token, so a
     // failed run surfaces them rather than swallowing them behind a generic message. No credential
     // is ever in scope here — a pool install carries none — so this needs no substitution pass.
-    if !output.ok {
-        crate::diag::warn(&install_failure_warning(&missing, &output));
+    // mise writes its config and its shims once every tool of the run is installed, so one that
+    // fails leaves those that did not where no task finds them. A run of their own records them.
+    let kept = left_unrecorded(pool, &missing, &output);
+    if !kept.is_empty() {
+        let spec = install_spec(base_mounts, base_env, mise_bin, pool, &kept)?;
+        run(bwrap, &spec, limits, slug)?;
+    }
+    if let Some(warning) = fill_warning(pool, &missing, &output) {
+        crate::diag::warn(&warning);
     }
     let still_missing = bins_for(pool, tokens).missing;
     Ok(PoolOutcome::Installed {
@@ -730,6 +743,8 @@ pub(crate) fn task_env(home: &str) -> Vec<(String, String)> {
 /// message when it did not.
 pub(crate) struct InstallRun {
     pub(crate) ok: bool,
+    /// Whether the run was killed at [`INSTALL_TIMEOUT`], which is never `ok`.
+    pub(crate) timed_out: bool,
     pub(crate) stderr: Vec<u8>,
     /// The tail of the run's **stdout**. Kept because the stream that explains a failed install is
     /// not always mise's own: a backend it wraps (`npm`, `pipx`) reports its resolution failure on
@@ -755,8 +770,28 @@ impl InstallRun {
     }
 }
 
-/// The warning a fill gives when its install of `missing` failed, quoting
-/// [`InstallRun::diagnostics`].
+/// The tools a failed install of `asked` left installed and unrecorded, for a run of their own to
+/// record. None when that run would be the same one again, and none after one that reached
+/// [`INSTALL_TIMEOUT`]: a registry that does not answer would hold the launch for as long once more.
+fn left_unrecorded(pool: &Path, asked: &[String], run: &InstallRun) -> Vec<String> {
+    if run.ok || run.timed_out {
+        return Vec::new();
+    }
+    let kept = bins_for(pool, asked).unrecorded;
+    match kept.len() < asked.len() {
+        true => kept,
+        false => Vec::new(),
+    }
+}
+
+/// The warning a fill gives when its install of `asked` failed. It names the tools the pool still
+/// lacks, which need not be all of them, and there is none to give when it lacks nothing.
+fn fill_warning(pool: &Path, asked: &[String], run: &InstallRun) -> Option<String> {
+    let lacking = bins_for(pool, asked).missing;
+    (!run.ok && !lacking.is_empty()).then(|| install_failure_warning(&lacking, run))
+}
+
+/// What [`fill_warning`] says of `missing`, quoting [`InstallRun::diagnostics`].
 ///
 /// mise, the registries it fetches from and the backends' install scripts write that text, and its
 /// last lines are what tell a registry outage from a typo'd token, so each is kept as a line of its
@@ -839,6 +874,7 @@ fn run(
     }
     Ok(InstallRun {
         ok: !timed_out && status.success(),
+        timed_out,
         stderr,
         stdout,
     })
@@ -1171,6 +1207,7 @@ mod tests {
     fn the_failure_summary_falls_back_to_the_stdout_tail_when_stderr_carried_nothing() {
         let backend_spoke_on_stdout = InstallRun {
             ok: false,
+            timed_out: false,
             stderr: b"  \n \n".to_vec(),
             stdout: b"npm error 404 Not Found - GET https://registry.example/no-such".to_vec(),
         };
@@ -1183,6 +1220,7 @@ mod tests {
         // is unchanged.
         let mise_spoke = InstallRun {
             ok: false,
+            timed_out: false,
             stderr: b"mise ERROR failed to resolve tool".to_vec(),
             stdout: b"downloading...".to_vec(),
         };
@@ -1739,6 +1777,75 @@ mod tests {
         handle.join().unwrap();
     }
 
+    /// A tool that cannot be installed costs the task that declares it, and no other: mise records
+    /// nothing of a run in which one tool failed, so the ones it did install are recorded by a run
+    /// of their own. The stand-in for the cage behaves as mise does on both runs, and the warning
+    /// names the tool the pool lacks and not the one it has.
+    #[test]
+    fn a_tool_that_cannot_be_installed_leaves_the_others_in_the_pool() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = TmpDir::new();
+        let pool = base.join("task-mise");
+        let asked = ["jq".to_string(), "nope".to_string()];
+        let launcher = base.join("launcher");
+        std::fs::write(
+            &launcher,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = --etxtbsy-probe ] && exit 0\ncd '{}' || exit 9\n\
+                 mkdir -p installs/jq/1.8.2 config\n\
+                 case \"$*\" in *' nope') echo 'mise ERROR no nope' >&2; exit 1 ;; esac\n\
+                 printf '[tools]\\njq = \"latest\"\\n' > config/config.toml\n",
+                pool.display()
+            ),
+        )
+        .expect("write the launcher");
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+            .expect("make the launcher executable");
+        crate::testutil::output_past_etxtbsy(
+            std::process::Command::new(&launcher).arg("--etxtbsy-probe"),
+        );
+        let outcome = ensure(
+            &launcher,
+            &[],
+            &[],
+            Path::new("/nix/store/demo/bin/mise"),
+            &pool,
+            &asked,
+            &super::super::cgroup::Limits::default(),
+            "test",
+        )
+        .expect("the fill");
+        assert_eq!(
+            outcome,
+            PoolOutcome::Installed {
+                installed: asked.to_vec(),
+                still_missing: vec!["nope".to_string()],
+            }
+        );
+
+        let run = |ok| InstallRun {
+            ok,
+            timed_out: false,
+            stderr: b"mise ERROR no nope".to_vec(),
+            stdout: Vec::new(),
+        };
+        let said = fill_warning(&pool, &asked, &run(false)).expect("a tool is lacking");
+        assert!(said.contains("did not install nope —"), "{said}");
+        assert_eq!(fill_warning(&pool, &asked[..1], &run(false)), None);
+        assert_eq!(fill_warning(&pool, &asked, &run(true)), None);
+
+        // Installed as asked and not recorded: worth a run of its own unless it is all there was to
+        // install, or the registry already held the launch for the whole of its ceiling.
+        std::fs::remove_file(pool.join("config/config.toml")).expect("forget the record");
+        let held = InstallRun {
+            timed_out: true,
+            ..run(false)
+        };
+        assert_eq!(left_unrecorded(&pool, &asked, &run(false)), asked[..1]);
+        assert!(left_unrecorded(&pool, &asked[..1], &run(false)).is_empty());
+        assert!(left_unrecorded(&pool, &asked, &held).is_empty());
+    }
+
     /// What the pool says lies outside sbx's choosing: the lock file under the data directory,
     /// which the environment places, and the text the install cage wrote. Each reaches the
     /// terminal through `diag`, which keeps a line break, and a line break in either must not start
@@ -1749,6 +1856,7 @@ mod tests {
         let data = PathBuf::from(format!("/home/u/.local/share/sbx\n{FORGED}"));
         let failed_install = InstallRun {
             ok: false,
+            timed_out: false,
             stderr: format!("mise ERROR failed to resolve tool\n{FORGED}").into_bytes(),
             stdout: Vec::new(),
         };
