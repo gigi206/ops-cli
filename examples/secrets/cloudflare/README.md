@@ -39,9 +39,11 @@ export CLOUDFLARE_API_TOKEN=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS https://api.cloudflare.com/client/v4/accounts/YOUR_ACCOUNT_ID/ai/v1/models
+sbx run -- curl -sS -X POST \
+  https://api.cloudflare.com/client/v4/accounts/YOUR_ACCOUNT_ID/ai/v1/chat/completions \
+  -H 'Content-Type: application/json' -d '{}'
 ```
 
-A `200` with the model listing means the header arrived; a `401` (error
-`10000`) means it did not — check the filtering posture and that the
-allowlist reaches the host (see the shared page).
+A `401` (error `10000`) means the header did not arrive, or that the token is refused: check the
+filtering posture and that the allowlist admits `POST` to the host (see the shared page). Any other
+answer, here a complaint about the empty body, means the token was accepted.

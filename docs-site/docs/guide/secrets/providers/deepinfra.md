@@ -32,10 +32,14 @@ export DEEPINFRA_API_KEY=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS https://api.deepinfra.com/v1/models
+sbx run -- curl -sS -X POST https://api.deepinfra.com/v1/chat/completions \
+  -H 'Content-Type: application/json' -d '{}'
 ```
 
-A `200` with the model listing means the header arrived; a `401` means it did not: check the filtering posture and that the allowlist reaches the host (see [Secrets](../)).
+A `401` means the header did not arrive, or that the key is not a valid one: check the filtering
+posture and that the allowlist admits `POST` to the host (see [Secrets](../)). Any other answer,
+here a complaint about the empty body, means the key was accepted. The model listing proves nothing
+here, since this service answers it without a key.
 
 ---
 

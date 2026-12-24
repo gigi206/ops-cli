@@ -54,10 +54,12 @@ export OPENCODE_API_KEY=oc_…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS https://opencode.ai/zen/v1/models
+sbx run -- curl -sS -X POST https://opencode.ai/zen/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"claude-haiku-4-5","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
-A `200` with the model listing means the header arrived; a `401` means it did
-not — check the filtering posture and that the allowlist carries the path (see
-the shared page). The `models` listing is the standard OpenAI-compatible
-endpoint the gateway exposes.
+A `200` with an answer means the header arrived; a `401` means it did not, or that the key is not a
+valid one: check the filtering posture and that the allowlist admits `POST` to the path (see the
+shared page). Any paid model will do. The model listing and the free models prove nothing here, since
+the gateway answers them without a key.
