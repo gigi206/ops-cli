@@ -49,6 +49,10 @@ message names the rule to add. Under `network = "shared"` or `"none"`, which rea
 `tcp://` broker starts: `[network]` needs a filtering `mode` first. The endpoint is written as a request names one: the port in
 digits, and an IPv6 address in brackets (`tcp://[::1]:5432`).
 
+The rule is what the three share. The proxy also refuses some of the *addresses* a name resolves to
+(a private one the deciding rule does not name exactly, a link-local one), because the cage chose
+that name; a broker's endpoint is yours to write, and `sbx` connects to whatever it resolves to.
+
 Without that rule there would be two different answers to *where may this cage go*, and the
 one a reader checks would not be the one that decides.
 

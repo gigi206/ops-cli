@@ -279,9 +279,9 @@ fn net_test(args: &[OsString]) -> ExitCode {
                 let l4 = effective.l4_decision(&host, port);
                 // A spliced connection meets the same post-resolution address guard as an inspected
                 // one, so replay it on an IP literal (no resolution needed) rather than report a
-                // splice the proxy would refuse. A `tcp://` rule always names its host exactly, so
-                // the private-address exception applies here; only a never-reachable address (a
-                // link-local, the cloud metadata one, multicast) is refused.
+                // splice the proxy would refuse. The rule that allows the splice goes with it: a
+                // private address is reachable only under one that names it exactly, and a
+                // never-reachable one (a link-local, the cloud metadata one, multicast) under none.
                 if let allowlist::L4Decision::Splice(rule) = &l4
                     && let Some(refusal) = literal_addr_refusal(&host, Some(rule))
                 {

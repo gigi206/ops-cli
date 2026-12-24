@@ -1762,9 +1762,11 @@ pub(super) fn broker_plugins(
                 }
                 // A TCP target is a way out of the cage, so it is admitted only where the network
                 // allowlist already admits it — decided by the very function the proxy and
-                // `sbx test net` decide through, so the three cannot drift apart. Without this
-                // there would be two different answers to what the cage may reach, and the one a
-                // reader checks would not be the one that decides.
+                // `sbx test net` decide through, so the three cannot drift apart on the rule.
+                // Without this there would be two different answers to what the cage may reach, and
+                // the one a reader checks would not be the one that decides. The address the name
+                // resolves to is judged by the proxy alone ([`crate::sandbox::ip_refusal`]): it
+                // guards a name the cage chose, and this one is the config's to write.
                 crate::config::BrokerTarget::Tcp { host, port } => {
                     if let Some(why) = tcp_broker_refusal(&given.cfg.network, &table, host, *port) {
                         crate::diag::warn_config(&why);

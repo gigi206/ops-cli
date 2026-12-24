@@ -506,10 +506,13 @@ pub(crate) fn read_frame(
                     format!("pgwire length {len} is below its own four bytes"),
                 )
             })?;
-            if body_len > max {
+            // The type byte is part of the frame the plugin is handed, and of the one it hands
+            // back, which is held to the same bound.
+            let frame_len = head.len() + body_len;
+            if frame_len > max {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("pgwire body of {body_len} bytes, above the {max}-byte bound"),
+                    format!("pgwire frame of {frame_len} bytes, above the {max}-byte bound"),
                 ));
             }
             let mut body = vec![0u8; body_len];
@@ -1125,9 +1128,15 @@ pub(super) fn read_bounded_line(reader: &mut impl io::BufRead, max: u64) -> io::
         ));
     }
     if !line.ends_with('\n') {
+        // The same kind either way: `UnexpectedEof` is a peer that said nothing, which one of the
+        // planes reads as no request at all.
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("the peer wrote more than {max} bytes without ending its line"),
+            if (n as u64) < max {
+                "the peer closed its side in the middle of a line".to_string()
+            } else {
+                format!("the peer wrote more than {max} bytes without ending its line")
+            },
         ));
     }
     Ok(line)
@@ -3898,6 +3907,50 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
         for line in ["", "not json", "{}", "{\"ok\":\"yes\"}"] {
             parse_hello_reply(line).expect_err("anything but an acceptance is a refusal");
         }
+    }
+
+    /// A line that is not whole is refused for what happened to it: a peer that closed in the middle
+    /// of one did not write too much, and one that wrote too much did not close.
+    #[test]
+    fn a_line_cut_short_is_not_said_to_be_too_long() {
+        for (sent, said) in [
+            (&b"{\"ok\":true}"[..], "closed its side in the middle"),
+            (&[b'x'; 64][..], "more than 32 bytes"),
+            (&[b'x'; 32][..], "more than 32 bytes"),
+        ] {
+            let err = read_bounded_line(&mut io::BufReader::new(sent), 32).expect_err("no line");
+            assert!(err.to_string().contains(said), "{sent:?}: {err}");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{sent:?}");
+        }
+        let err = read_bounded_line(&mut io::BufReader::new(&b""[..]), 32).expect_err("no line");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// The largest frame a broker reads is one its plugin may hand back: the type byte of `pgwire`
+    /// counts on both sides, or a plugin that rewrites such a frame at its own size is refused.
+    #[test]
+    fn the_largest_pgwire_frame_read_is_one_a_plugin_may_hand_back() {
+        const MAX: usize = 64;
+        let framed = |body: usize| {
+            let mut wire = vec![b'Q'];
+            let len = u32::try_from(body + 4).expect("a small length");
+            wire.extend_from_slice(&len.to_be_bytes());
+            wire.resize(wire.len() + body, b'x');
+            wire
+        };
+        let read = |body: usize| {
+            let wire = framed(body);
+            read_frame(&mut io::Cursor::new(wire), Framing::PgWire, MAX, true)
+        };
+        let frame = read(MAX - 1).expect("within the bound").expect("a frame");
+        assert_eq!(frame.len(), MAX);
+        let answer = format!(
+            "{{\"seq\":7,\"verdict\":\"forward\",\"data\":\"{}\"}}\n",
+            "78".repeat(frame.len())
+        );
+        parse_answer(&answer, 7, MAX).expect("handed back at its own size");
+        let err = read(MAX).expect_err("a byte more");
+        assert!(err.to_string().contains("65 bytes"), "{err}");
     }
 
     /// A plugin that answers a byte at a time, each well inside the socket's timeout, is cut off
