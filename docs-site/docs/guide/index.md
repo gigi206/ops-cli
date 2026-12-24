@@ -184,6 +184,7 @@ navbar entry: they are for looking things up, not reading through.
 | [`session`](cli/session) | list, attach to, and stop the live sessions |
 | [`trust`](cli/trust) | vouch for a project config |
 | [`config`](cli/config) | inspect and edit the configuration |
+| [`web`](cli/web) | configure and follow sandboxes from a browser on this machine |
 | [`upgrade`](cli/upgrade) | roll managed toolchains forward |
 | [`gc`](cli/gc) | reclaim per-project store space |
 | [`storage`](cli/storage) | manage a compressed, self-growing volume for the data directory |
