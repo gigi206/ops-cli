@@ -54,9 +54,9 @@
 # meet a cage only on the nightly `schedule`, which fires on the default branch alone. `concurrency`
 # above cancels a superseded run, so a burst of pushes costs one run and not one per commit.
 #
-# What that costs: a green run takes about an hour. This is a signal, not a gate -- nothing waits
-# on it, and its value is the skip count it reports, which is the only place in this repository
-# where that number is measured at all.
+# What that costs: a green run takes an hour on a fast runner and more than an hour and a half on a
+# slow one. This is a signal, not a gate -- nothing waits on it, and its value is the skip count it
+# reports, which is the only place in this repository where that number is measured at all.
 
 name: Cage
 
@@ -113,7 +113,9 @@ jobs:
       matrix:
         image: [ubuntu-24.04, ubuntu-26.04]
     runs-on: ${{ matrix.image }}
-    timeout-minutes: 90
+    # Above what the whole suite takes on a slow runner: the same commit takes half as long again
+    # from one runner to the next, and a run cut here reports nothing of what it had left to do.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
