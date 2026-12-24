@@ -292,7 +292,7 @@ listing exits 1 ([exit codes](../reference/exit-codes#a-listing-that-could-not-r
 | `--with-body` | the leading bytes of each body as well (needs `capture = "bodies"`) |
 | `-f`, `--follow` | tail the log instead of printing a snapshot. A session that ends waits for the follow's next read, at most two seconds, so what arrived since the last read still reaches it. A session that stops answering in full is named on standard error, once each time it stops, and asked again from where it was. A session that takes the PID of one that ended between two polls shows as that one ending, then is read from the start of its log. A session the opening listing could not read is held to `-n` when a poll first reads it |
 | `-i <secs>` | the poll interval under `--follow` |
-| `--json` | one JSON document, `{"logs": […], "evicted": […]}`, whose `evicted` counts, per session, the older events its log no longer holds; under `--follow`, one object per event (NDJSON). Each event carries `seq`, its number in its session; under `--follow`, each also carries `update`, `true` when it shows an event again |
+| `--json` | one JSON document, `{"logs": […], "evicted": […]}`, whose `evicted` counts, per session, the older events its log no longer holds; under `--follow`, one object per event (NDJSON). Each event carries `seq`, its number in its session; under `--follow`, each also carries `update`, `true` when it shows an event again, and one object `{"pid": …, "dropped": N}`, with neither key, says that the log overflowed between two polls |
 
 The four verdicts are a **superset** of the `stats` counters: `allow`, `deny` and
 `blocked` are the three `stats` records, and `error` is the extra one, a request
@@ -399,9 +399,10 @@ sbx net stats --json | jq -r '.stats[] | select(.blocked>0) | .host'   # what a 
 sbx net stats --reset                  # clear the recorded counters
 ```
 
-A `blocked` count is not a policy refusal but a security guard firing (SSRF, an
-outbound-secret tripwire, a domain-fronting host mismatch), so it is the column worth
-looking at first.
+A `blocked` count is not a policy refusal but a guard or a ceiling of the proxy's: SSRF, the
+outbound-secret tripwire, a domain-fronting host mismatch, a destination or a credential held for
+other programs, a signer that refused, or a limit reached (connections, raw tunnels, request bodies).
+It is the column worth looking at first, and `sbx net logs` names which one it was.
 
 ### Answer an `ask` session
 

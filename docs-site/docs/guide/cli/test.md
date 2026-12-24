@@ -173,8 +173,10 @@ DENIED   https://api.example.com/admin//../users
 A permitted request meets one more check on the wire: the proxy resolves the host and
 runs its [SSRF guard](../networking/architecture#the-ssrf-guard) on the address, which
 admits a private or loopback one only when the deciding rule names **that exact host**.
-`sbx test net` replays that guard, so a target it reports as allowed is one the proxy
-would really connect to:
+`sbx test net` replays that guard, so a target it reports as allowed is not stopped there. It answers
+for the destination and not for the program: [what can still decide
+otherwise](../networking/observability#sbx-test-net) is listed with
+the verdicts.
 
 ```
 $ sbx test net https://127.0.0.1/
