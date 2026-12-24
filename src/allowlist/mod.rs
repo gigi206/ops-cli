@@ -1812,6 +1812,12 @@ impl EgressPolicy {
         opened
     }
 
+    /// Whether the policy lists nothing to allow, to deny or to mute: what a posture written with no
+    /// table comes to.
+    pub(crate) fn carries_no_rules(&self) -> bool {
+        self.allow.is_empty() && self.deny.is_empty() && self.mute.is_empty()
+    }
+
     /// Attach the log-suppression (`mute`) rules, returning the policy (builder style). A denied
     /// request matching one is refused as usual and counted in stats, but kept out of the default
     /// `sbx net logs` view. Purely a logging filter — never consulted by [`Self::explain`].
@@ -2018,6 +2024,11 @@ impl EgressPolicy {
     /// What a secret seen leaving through a WebSocket does — [`WebsocketSecret::Warn`] by default.
     pub(crate) fn websocket_secret(&self) -> WebsocketSecret {
         self.websocket_secret
+    }
+
+    /// The **configured** per-body capture cap in KiB, raw: `None` says no layer set one.
+    pub(crate) fn capture_max_kb(&self) -> Option<u64> {
+        self.capture_body_kb
     }
 
     /// The per-body capture cap in KiB, defaulted here so every caller sizes its buffers alike.

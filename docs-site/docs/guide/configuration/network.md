@@ -643,7 +643,8 @@ The mode is the only setting that carries down. Declaring a `[network]` table **
 the layer below rather than adding to it, so anything else that layer set reverts to the
 built-in value: `mute`, `http2`, `dns_cache_ttl`, `pool`, `idle_timeout`, `max_connections`,
 `body_max_mb`, `ca_roots`, `capture` (with its `capture_max_kb`), `websocket_secret`,
-`shared_credential`, `reserve`, `ask_timeout` and `ask_notice`. The `allow`/`deny` rules are replaced too, which is what declaring a table is
+`shared_credential`, `reserve`, `ask_timeout`, `ask_notice` and, over an app's profile,
+[`default_methods`](#default_methods-apps). The `allow`/`deny` rules are replaced too, which is what declaring a table is
 for; a posture laid over the global config names the `deny` rules and the reservations it drops, as
 shown below.
 
@@ -653,6 +654,13 @@ the global config stops applying there from that moment. sbx names what stopped 
 
 ```text
 sbx: warning: .sbx.toml: this `[network]` table replaces the layer below rather than adding to it, so the settings it carried do not apply here: `ca_roots`, `capture` — re-declare them in this table to keep them
+```
+
+A posture written as a string, `network = "deny"`, resets them the same way. It has nowhere to
+hold them, so the line says to write a table instead:
+
+```text
+sbx: warning: .sbx.toml: this `network` posture replaces the layer below rather than adding to it, so the settings it carried do not apply here: `ca_roots`, `capture` — to keep them, write a `[network]` table with this posture as its `mode` and re-declare them there
 ```
 
 A `deny` rule the global config carried is named too, on its own, since dropping it opens a
@@ -947,7 +955,9 @@ A Mode-B app's unscoped (`{...}`-less) `allow` rules default to `["GET", "HEAD"]
 agent reads but does not write unless a rule opts a host out with `{*}`/`{VERB}`. This
 field overrides that default for the app (e.g. `["GET", "POST"]`, or `["*"]` for all
 verbs). It is **ignored on the baseline `[network]`**: `sbx run` (Mode A)
-stays all-verbs, and a `sbx config set` that writes it there says so. A value that is not a list,
+stays all-verbs, and a `sbx config set` that writes it there says so. A project's
+`[app.<name>.network]` that names a `mode` replaces the profile's `default_methods` with the rest of
+its table: `GET` and `HEAD` apply again unless it writes its own. A value that is not a list,
 such as `"GET"`, costs the file, since the profile's own list may be the wider (see
 [Forward compatibility](./#forward-compatibility)).
 

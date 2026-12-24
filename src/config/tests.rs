@@ -334,6 +334,178 @@ fn a_bundle_and_a_group_keep_the_name_rule_of_an_app() {
     );
 }
 
+/// A capture level written alone in an amending overlay keeps the ceiling below it, and one a
+/// replacing table writes starts from none.
+#[test]
+fn a_capture_level_alone_in_an_overlay_keeps_the_ceiling_it_amends() {
+    use crate::allowlist::EgressPolicy;
+    use crate::sandbox::control::{CAPTURE_BODY_KB_DEFAULT, CaptureLevel};
+    let below = EgressPolicy::default().with_capture(CaptureLevel::Bodies, Some(64));
+    let parent = NetworkPolicy::Allowlist(Box::new(below));
+    for (mode, ceiling) in [(None, 64), (Some("deny"), CAPTURE_BODY_KB_DEFAULT)] {
+        let field = NetworkField::Table(NetworkTable {
+            mode: mode.map(str::to_string),
+            capture: Some("bodies".to_string()),
+            ..net_table_defaults()
+        });
+        let policy = super::validate_network_amending(
+            &mut Vec::new(),
+            &mut Vec::new(),
+            "app `demo`",
+            field,
+            &NetGroups::new(),
+            &parent,
+        );
+        let Some(NetworkPolicy::Allowlist(policy)) = policy else {
+            panic!("the overlay is a filtering policy");
+        };
+        assert!(policy.capture_level().captures_bodies(), "{mode:?}");
+        assert_eq!(policy.capture_body_kb(), ceiling, "{mode:?}");
+    }
+}
+
+/// A posture written as a string resets the settings of the layer below as a table does, and names
+/// them: in a project, in a profile, in an app of a project, and for one launch. A posture that
+/// reads none of them says nothing.
+#[test]
+fn a_posture_string_names_the_settings_of_the_layer_below_it_gives_up() {
+    let read = |text: &str| schema::parse(text.as_bytes()).expect("the layer parses");
+    let below = "[network]\nmode = \"deny\"\ncapture = \"bodies\"\nwebsocket_secret = \"block\"\n\
+                 mute = [\"m.test\"]\nshared_credential = [[\"a.test\", \"b.test\"]]\n";
+    let reset = "settings it carried do not apply here: `mute`, `shared_credential`, `capture`, \
+                 `websocket_secret` — to keep them, write a `[network]` table with this posture as \
+                 its `mode`";
+    let told = |warnings: &[String], said: &str| {
+        let named = warnings.iter().filter(|w| w.contains(said));
+        named.count()
+    };
+    for (posture, names) in [
+        ("deny", 1),
+        ("allow", 1),
+        ("ask", 1),
+        ("none", 0),
+        ("shared", 0),
+    ] {
+        let line = format!("network = \"{posture}\"\n");
+        let app = format!("[app.demo]\ncmd = \"x\"\n{line}");
+        let trusted = |text: &str| Some((read(text), TrustState::Trusted));
+        let project = resolve_no_plugins(read(below), trusted(&line));
+        assert_eq!(told(&project.warnings, reset), names, "{posture}");
+        let profile = resolve_no_plugins(read(&format!("{below}{app}")), None);
+        assert_eq!(
+            told(&profile.apps["demo"].warnings, reset),
+            names,
+            "{posture}"
+        );
+        let of_project = resolve_no_plugins(read(below), trusted(&app));
+        assert_eq!(
+            told(&of_project.apps["demo"].warnings, reset),
+            names,
+            "{posture}"
+        );
+
+        // The groups are kept for one launch, and the rules counted, each said once.
+        let mut launch = resolve_no_plugins(read(below), None);
+        let over = Override::for_test(read(&line));
+        launch
+            .apply_override(over, None)
+            .expect("the posture applies");
+        let kept = "override: this `network` posture replaces the layer below rather than adding \
+                    to it, so the settings it carried do not apply here: `capture`, \
+                    `websocket_secret` — ";
+        assert_eq!(
+            told(&launch.warnings, kept),
+            names,
+            "{posture}: {:?}",
+            launch.warnings
+        );
+        assert_eq!(told(&launch.warnings, "1 mute"), 1, "{posture}");
+        assert_eq!(told(&launch.warnings, "shared_credential"), 0, "{posture}");
+    }
+
+    // A table that names a `mode` replaces for one launch too: its rules are counted where it
+    // brings none, and `mute` is named with the settings where it brings some.
+    for (lines, counted, named) in [
+        ("", 1, "`capture`, `websocket_secret`"),
+        (
+            "allow = [\"z.test\"]\n",
+            0,
+            "`mute`, `capture`, `websocket_secret`",
+        ),
+    ] {
+        let mut launch = resolve_no_plugins(read(below), None);
+        let blob = format!("[network]\nmode = \"deny\"\n{lines}");
+        let over = Override::for_test(read(&blob));
+        launch
+            .apply_override(over, None)
+            .expect("the table applies");
+        let kept = format!(
+            "override: this `[network]` table replaces the layer below rather than \
+                            adding to it, so the settings it carried do not apply here: {named} — "
+        );
+        assert_eq!(
+            told(&launch.warnings, &kept),
+            1,
+            "{blob}: {:?}",
+            launch.warnings
+        );
+        assert_eq!(told(&launch.warnings, "1 mute"), counted, "{blob}");
+        assert_eq!(told(&launch.warnings, "mute"), 1, "{blob}");
+        assert_eq!(told(&launch.warnings, "shared_credential"), 0, "{blob}");
+    }
+}
+
+/// A `network` of the project's own replaces what the profile of an app says of the verbs its
+/// unscoped rules admit, as it does every other setting, and names it. One with no `mode` adds to
+/// the profile's and keeps it.
+#[test]
+fn a_network_of_the_projects_own_drops_the_default_methods_of_a_profile() {
+    use crate::allowlist::parse_default_methods;
+    let read = |text: &str| schema::parse(text.as_bytes()).expect("the layer parses");
+    let every = parse_default_methods(&["*".to_string()]).unwrap();
+    let write = parse_default_methods(&["POST".to_string()]).unwrap();
+    let builtin = builtin_app_default_methods();
+    let profile = "[app.demo]\ncmd = \"x\"\n[app.demo.network]\nmode = \"deny\"\n\
+                   default_methods = [\"*\"]\n";
+    let table = |lines: &str| format!("[app.demo.network]\nallow = [\"a.test\"]\n{lines}");
+    let posture = |posture: &str| format!("[app.demo]\nnetwork = \"{posture}\"\n");
+    for (project, methods, named) in [
+        (table(""), &every, false),
+        (table("mode = \"deny\"\n"), &builtin, true),
+        (posture("ask"), &builtin, true),
+        (posture("none"), &builtin, false),
+        (
+            table("mode = \"deny\"\ndefault_methods = [\"POST\"]\n"),
+            &write,
+            false,
+        ),
+    ] {
+        let trusted = Some((read(&project), TrustState::Trusted));
+        let mut resolved = resolve_no_plugins(read(profile), trusted);
+        let app = resolved.apps.remove("demo").expect("the app resolves");
+        assert_eq!(&app.default_methods, methods, "{project}");
+        let said = "setting it carried does not apply here: `default_methods`";
+        let told = app.warnings.iter().any(|w| w.contains(said));
+        assert_eq!(told, named, "{project}: {:?}", app.warnings);
+        // What the app launches with: a rule of the project that names no verb.
+        resolved.merge_app(app);
+        if let NetworkPolicy::Allowlist(policy) = &resolved.network
+            && project.contains("a.test")
+        {
+            use crate::allowlist::Decision;
+            for (verb, admitted) in [("GET", methods != &write), ("POST", methods != &builtin)] {
+                let verdict = policy.explain("a.test", 443, "/", verb);
+                let allowed = matches!(verdict, Decision::AllowedBy(_));
+                assert_eq!(allowed, admitted, "{verb} under {project}: {verdict:?}");
+            }
+        }
+        // An unapproved project changes neither the posture nor the verbs.
+        let changed = Some((read(&project), TrustState::Changed));
+        let app = &resolve_no_plugins(read(profile), changed).apps["demo"];
+        assert_eq!(app.default_methods, every, "{project}");
+    }
+}
+
 /// A capture ceiling written alone in an amending overlay bounds the capture below it.
 ///
 /// The overlay inherits the layer's level, so a `capture_max_kb` on its own is a ceiling on the

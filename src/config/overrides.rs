@@ -78,9 +78,8 @@ const SBX_CONFIG: &str = "SBX_CONFIG";
 pub(crate) struct Override {
     /// The merged overlay, shaped as a config file. Applied authoritatively last.
     pub(super) raw: RawConfig,
-    /// Messages to surface **once**, at collection time — not per apply, which runs twice for
-    /// `sbx app` (before and after the app overlay merges). Two kinds: the security-field-via-
-    /// environment notices and the ignored-field warnings.
+    /// Messages to surface at collection time, before the override is applied. Two kinds: the
+    /// security-field-via-environment notices and the ignored-field warnings.
     notices: Vec<String>,
 }
 

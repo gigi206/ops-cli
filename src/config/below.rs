@@ -368,8 +368,10 @@ impl Added {
 struct LeftBehind {
     /// The posture below and the one in force, when a table with no `mode` did not take it up.
     mode: Option<(&'static str, &'static str)>,
-    /// The settings a table resets, by key.
+    /// The settings it resets, by key.
     settings: Vec<&'static str>,
+    /// Whether it is written as a table rather than as a posture string.
+    table: bool,
     /// The `deny` rules below that no longer apply, as they render.
     deny: Vec<String>,
     /// The destinations below no longer reserved for the programs they were, as they render.
@@ -387,9 +389,7 @@ impl LeftBehind {
         let (was, is) = (posture(below), posture(laid));
         let modeless = table.is_some_and(|table| !table.contains_key("mode"));
         let settings = match (below, laid) {
-            (NetworkPolicy::Allowlist(below), NetworkPolicy::Allowlist(laid))
-                if table.is_some() =>
-            {
+            (NetworkPolicy::Allowlist(below), NetworkPolicy::Allowlist(laid)) => {
                 laid.settings_dropped_from(below)
             }
             _ => Vec::new(),
@@ -397,6 +397,7 @@ impl LeftBehind {
         LeftBehind {
             mode: (modeless && was != is).then_some((was, is)),
             settings,
+            table: table.is_some(),
             deny: deny_rules_replaced(below, laid),
             reserve: reservations_replaced(below, laid),
         }
@@ -421,8 +422,8 @@ impl LeftBehind {
                  that posture"
             )
         });
-        let settings =
-            (!self.settings.is_empty()).then(|| replaced_settings_note(source, &self.settings));
+        let settings = (!self.settings.is_empty())
+            .then(|| replaced_settings_note(source, &self.settings, self.table));
         let deny = (!self.deny.is_empty())
             .then(|| replaced_deny_note(source, "rules the layer below carried", whom, &self.deny));
         let whose = "entries the layer below carried";
@@ -458,11 +459,23 @@ fn left_by_project(directory: &Path, doc: &DocumentMut) -> BTreeMap<Option<Strin
         return BTreeMap::new();
     };
     let behind = |below: &Resolved, app: Option<&str>| {
-        LeftBehind::by(
-            network_of(doc, app),
-            policy_of(below, app),
-            policy_of(&laid, app),
-        )
+        let field = network_of(doc, app);
+        let policy = policy_of(&laid, app);
+        let mut left = LeftBehind::by(field, policy_of(below, app), policy);
+        // The verbs an unscoped rule of an app admits are no setting of its policy, which holds
+        // them already applied: read off the app, where the project says nothing of them.
+        let verbs = |resolved: &Resolved| {
+            let app = app.and_then(|name| resolved.apps.get(name));
+            app.map(|app| app.default_methods.clone())
+        };
+        let written = field
+            .and_then(Item::as_table_like)
+            .is_some_and(|table| table.contains_key("default_methods"));
+        let reads_rules = matches!(policy, NetworkPolicy::Allowlist(_));
+        if reads_rules && !written && verbs(below).is_some_and(|had| Some(had) != verbs(&laid)) {
+            left.settings.push("default_methods");
+        }
+        left
     };
     let mut left = BTreeMap::new();
     if let Some(below) = baseline.then(|| approved(&unposed)).flatten() {

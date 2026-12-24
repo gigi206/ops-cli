@@ -737,7 +737,8 @@ pub(super) fn validate_notify(
 /// than kept. [`Layering::Amend`] is the one exception the repository intends, for a *mode-less*
 /// `[app.<name>.network]` project overlay: with no posture of its own such a table is not a policy
 /// but an addition to one, and replacing would silently drop the profile's rules — measured as
-/// three rules becoming one on a single `sbx net allow --app`.
+/// three rules becoming one on a single `sbx net allow --app`. [`Layering::OneShot`] amends where it
+/// does, for a table a one-shot override carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Layering {
     /// Rebuild from this table alone; warn about what the layer below carried and it does not.
@@ -745,6 +746,10 @@ pub(super) enum Layering {
     /// Start from the layer below when this table declares no `mode`: its lists are appended to
     /// the lower layer's and a scalar it omits keeps the lower layer's value.
     Amend,
+    /// [`Layering::Amend`], for the one layer that keeps the `shared_credential` groups of a policy
+    /// it replaces and counts the rules it drops (`Resolved::apply_override`), so neither is named
+    /// among the settings that stop applying.
+    OneShot,
 }
 
 /// Validate a `network` field, a posture string or a `[network]` table, into a policy. An unknown
@@ -775,8 +780,8 @@ pub(super) fn validate_network(
     )
 }
 
-/// [`validate_network`] for the one layer that amends rather than replaces: a project
-/// `[app.<name>.network]` over the app's own profile. See [`Layering`].
+/// [`validate_network`] for a table that amends rather than replaces, a project's rules shared by
+/// every app (`[apps.network]`). See [`Layering`].
 pub(super) fn validate_network_amending(
     warnings: &mut Vec<String>,
     refusals: &mut Vec<String>,
@@ -815,8 +820,9 @@ pub(super) fn validate_network_layered(
 ) -> Option<NetworkPolicy> {
     // Decided here, on the field, because the posture the table inherits follows from it: see the
     // `None` arm of `validate_network_table`.
-    let amends_below = layering == Layering::Amend && amends_the_layer_below(&field);
-    match field {
+    let amends_below = layering != Layering::Replace && amends_the_layer_below(&field);
+    let table = matches!(field, NetworkField::Table(_));
+    let policy = match field {
         NetworkField::Posture(value) => match value.as_str() {
             "none" => Some(NetworkPolicy::Isolated),
             "shared" => Some(NetworkPolicy::Shared),
@@ -858,7 +864,32 @@ pub(super) fn validate_network_layered(
             parent,
             amends_below,
         ),
+    }?;
+    // What a posture costs, said where it is laid. It is built from this field alone — only a
+    // table's omitted `mode` is inherited — so a setting the layer below carried and this one does
+    // not reverts to the built-in value. Every other layered table but `[proc]` amends (`[limits]`
+    // merges field by field, `seccomp`/`forward`/`devices`/`ssh_agent`/`fs` union, `[notify]`
+    // inherits per event), so a reader has no reason to expect this one to replace.
+    //
+    // It is warned rather than merged because the rules a posture declares are its own by design,
+    // and because the layer that loses a setting is usually not the one that wrote it: `sbx net
+    // allow --local` writes a table for a user whose settings live in the global config. The rules
+    // are left out of that message, but a posture laid over the global config, a trusted project's
+    // or an app profile's, names the `deny` rules and the reservations it drops where it is laid
+    // (`replaced_notes`).
+    if let (NetworkPolicy::Allowlist(below), NetworkPolicy::Allowlist(laid)) = (parent, &policy)
+        && !amends_below
+    {
+        let mut dropped = laid.settings_dropped_from(below);
+        if layering == Layering::OneShot {
+            let counted = laid.carries_no_rules();
+            dropped.retain(|key| *key != "shared_credential" && !(counted && *key == "mute"));
+        }
+        if !dropped.is_empty() {
+            warnings.push(replaced_settings_note(source_label, &dropped, table));
+        }
     }
+    Some(policy)
 }
 
 /// Whether a `network` field adds to the policy of the layer below rather than replacing it, where
@@ -942,19 +973,33 @@ pub(super) fn replaced_notes(
     deny.into_iter().chain(reserve).collect()
 }
 
-/// Said where a `[network]` table replaces the layer below, for the settings that layer carried
-/// and the table resets, `keys` ([`crate::allowlist::EgressPolicy::settings_dropped_from`]).
-pub(super) fn replaced_settings_note(source_label: &str, keys: &[&str]) -> String {
+/// Said where a `network` of its own replaces the layer below, for the settings that layer carried
+/// and it resets, `keys` ([`crate::allowlist::EgressPolicy::settings_dropped_from`]). `table` says
+/// whether it is written as a table, which can hold them, or as a posture string, which cannot.
+pub(super) fn replaced_settings_note(source_label: &str, keys: &[&str], table: bool) -> String {
     let list: Vec<String> = keys.iter().map(|key| format!("`{key}`")).collect();
     let (subject, verb, pronoun) = if keys.len() == 1 {
         ("setting", "does", "it")
     } else {
         ("settings", "do", "them")
     };
+    let (what, how) = if table {
+        (
+            "`[network]` table",
+            format!("re-declare {pronoun} in this table to keep {pronoun}"),
+        )
+    } else {
+        (
+            "`network` posture",
+            format!(
+                "to keep {pronoun}, write a `[network]` table with this posture as its `mode` and \
+                 re-declare {pronoun} there"
+            ),
+        )
+    };
     format!(
-        "{source_label}: this `[network]` table replaces the layer below rather than adding to it, \
-         so the {subject} it carried {verb} not apply here: {} — re-declare {pronoun} in this \
-         table to keep {pronoun}",
+        "{source_label}: this {what} replaces the layer below rather than adding to it, so the \
+         {subject} it carried {verb} not apply here: {} — {how}",
         list.join(", ")
     )
 }
@@ -1455,7 +1500,10 @@ pub(super) fn validate_network_table(
     let mut capture = amends_below.then(|| policy.capture_level());
     if let Some(raw) = &table.capture {
         let level = validate_capture(warnings, source_label, raw);
-        policy = policy.with_capture(level, table.capture_max_kb);
+        // A ceiling this table does not write is the one below for a table that amends, and none
+        // for one that replaces, whose policy starts without.
+        let ceiling = table.capture_max_kb.or(policy.capture_max_kb());
+        policy = policy.with_capture(level, ceiling);
         capture = Some(level);
     } else if let Some(level) = capture.filter(|l| l.captures_bodies())
         && table.capture_max_kb.is_some()
@@ -1491,26 +1539,6 @@ pub(super) fn validate_network_table(
     if let Some(raw) = &table.websocket_secret {
         policy =
             policy.with_websocket_secret(validate_websocket_secret(warnings, source_label, raw));
-    }
-    // What declaring a table costs, said where it happens. The policy above was *rebuilt* from this
-    // table's keys — only an omitted `mode` is inherited — so a setting the layer below carried and
-    // this one does not reverts to the built-in value. Every other layered table but `[proc]` amends
-    // (`[limits]` merges field by field, `seccomp`/`forward`/`devices`/`ssh_agent`/`fs` union,
-    // `[notify]` inherits per event), so a reader has no reason to expect this one to replace.
-    //
-    // It is warned rather than merged because the rules a table declares are its own by design, and
-    // because the layer that loses a setting is usually not the one that wrote it: `sbx net allow
-    // --local` writes this table for a user whose settings live in the global config. The rules
-    // are left out of that message, but a posture laid over the global config, a trusted
-    // project's or an app profile's, names the `deny` rules and the reservations it drops where it
-    // is laid (`replaced_notes`).
-    if let NetworkPolicy::Allowlist(below) = parent
-        && !amends_below
-    {
-        let dropped = policy.settings_dropped_from(below);
-        if !dropped.is_empty() {
-            warnings.push(replaced_settings_note(source_label, &dropped));
-        }
     }
     Some(NetworkPolicy::Allowlist(Box::new(policy)))
 }

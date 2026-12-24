@@ -271,6 +271,25 @@ pub(crate) fn builtin_app_default_methods() -> crate::allowlist::Methods {
     crate::allowlist::Methods::Only(vec!["GET".to_string(), "HEAD".to_string()])
 }
 
+/// Set `current`, the verbs an unscoped rule of an app admits, back to the built-in ones where a
+/// project's `field`, a `network` of its own, replaced the profile's and says nothing of them: what
+/// the project's rules admit is not for the profile to widen. Said under `policy`, the posture
+/// laid, where rules are read.
+fn drop_replaced_default_methods(
+    current: &mut crate::allowlist::Methods,
+    warnings: &mut Vec<String>,
+    source: &str,
+    table: bool,
+    policy: &NetworkPolicy,
+) {
+    let builtin = builtin_app_default_methods();
+    if *current != builtin && matches!(policy, NetworkPolicy::Allowlist(_)) {
+        let lost = validate::replaced_settings_note(source, &["default_methods"], table);
+        warnings.push(lost);
+    }
+    *current = builtin;
+}
+
 /// Resolve an app layer's `default_methods` override (the raw verbs, peeked before the network field
 /// moved into `validate_network`) into the effective app default, warning (and falling back to the
 /// built-in `{GET,HEAD}`) on a malformed value. `None` (the layer set none) leaves the running
@@ -888,6 +907,8 @@ fn resolve_app(
                 |w, current| {
                     warn_if_app_sets_stats(w, &source, &field);
                     let raw_dm = network_default_methods_of(&field).cloned();
+                    let replaces = !validate::amends_the_layer_below(&field);
+                    let table = matches!(field, NetworkField::Table(_));
                     // A mode-less table inherits from whatever posture is in effect so far — the
                     // app's own global layer if it set one, else the baseline — and, here alone,
                     // *amends* it rather than replacing it. This is the project overlay over an
@@ -915,6 +936,14 @@ fn resolve_app(
                     // Only once the policy stands: the verb posture belongs to a policy that exists.
                     if let Some(m) = resolve_app_default_methods(w, &source, raw_dm) {
                         default_methods = m;
+                    } else if replaces {
+                        drop_replaced_default_methods(
+                            &mut default_methods,
+                            w,
+                            &source,
+                            table,
+                            &policy,
+                        );
                     }
                     Some(Some(policy))
                 },

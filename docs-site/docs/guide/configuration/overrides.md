@@ -250,7 +250,11 @@ sbx: warning: a bare network posture replaces the whole `[network]` table, so it
 dropped for this launch (11 allow, 2 deny, 16 mute): restate any you still need through `--config`
 ```
 
-The line appears only when something is actually lost: a bare posture over a project with no
+The settings the configured `[network]` carried (`capture`, `ca_roots`, `websocket_secret`, …) go
+with its rules, and a second line names them
+([what a table does not inherit](network#what-a-table-does-not-inherit)).
+
+The first line appears only when a rule is actually lost: a bare posture over a project with no
 rules of its own says nothing. Without it the first symptom was a refusal naming a host the
 app's own rules had covered, which reads as a fault in the app instead of the consequence of the
 flag just typed.

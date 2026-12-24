@@ -6066,6 +6066,8 @@ fn a_write_says_what_the_network_it_lays_leaves_behind() {
     let (asks, denies, allows) = (rules("ask"), rules("deny"), rules("allow"));
     let bare = "cmd = \"x\"\n".to_string();
     let posed = format!("{bare}{asks}");
+    let verbs = format!("{bare}[network]\nmode = \"deny\"\ndefault_methods = [\"*\"]\n");
+    let methods = "the setting it carried does not apply here: `default_methods`";
     let stats = ["config", "set", "network.stats", "false", "-l"];
     let elsewhere = [
         "config",
@@ -6197,7 +6199,31 @@ fn a_write_says_what_the_network_it_lays_leaves_behind() {
             "",
             &["config", "set", "network", "ask", "-l"],
             PROJECT,
-            &[deny],
+            &[setting, deny],
+        ),
+        (
+            "",
+            &verbs,
+            "gpu = false\n",
+            &["config", "set", "app.my.network.mode", "deny", "-l"],
+            OVERLAY,
+            &[methods],
+        ),
+        (
+            "",
+            &verbs,
+            "gpu = false\n",
+            &["config", "set", "app.my.network.stats", "false", "-l"],
+            OVERLAY,
+            &[],
+        ),
+        (
+            "",
+            &verbs,
+            "[app.my.network]\ndefault_methods = [\"GET\", \"HEAD\"]\n",
+            &["config", "set", "app.my.network.mode", "deny", "-l"],
+            OVERLAY,
+            &[],
         ),
         (
             HELD,
@@ -6294,7 +6320,10 @@ fn a_write_says_what_the_network_it_lays_leaves_behind() {
         assert!(out.status.success(), "{at}: {stderr}");
         let notes: Vec<&str> = stderr
             .lines()
-            .filter(|line| [mode, deny, setting, held].iter().any(|n| line.contains(n)))
+            .filter(|line| {
+                let kinds = [mode, deny, setting, held, methods];
+                kinds.iter().any(|n| line.contains(n))
+            })
             .collect();
         assert_eq!(notes.len(), said.len(), "{at}: {stderr}");
         for (note, said) in notes.iter().zip(*said) {

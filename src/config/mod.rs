@@ -1159,9 +1159,7 @@ impl Resolved {
             return None;
         };
         if let NetworkPolicy::Allowlist(gets) = incoming
-            && !(gets.allow_rules().is_empty()
-                && gets.deny_rules().is_empty()
-                && gets.mute_rules().is_empty())
+            && !gets.carries_no_rules()
         {
             return None;
         }
@@ -1815,13 +1813,15 @@ fn build_override_scalars(
         // dropped every rule of the app it was meant to observe. A posture string, or a table
         // that names a mode, is still a policy of its own and replaces.
         let mut unapplied = Vec::new();
-        match validate_network_amending(
+        match validate::validate_network_layered(
             notes,
             &mut unapplied,
             OVERRIDE_SOURCE,
+            &load::FoldOrigin::NONE,
             field,
             groups,
             baseline,
+            validate::Layering::OneShot,
         ) {
             Some(policy) if unapplied.is_empty() => scalars.network = Some((policy, stats)),
             _ => fatal.push("network".to_string()),
