@@ -909,8 +909,8 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             This removal **widens what the cage can read**, and it widens only within the layer it\n\
             edits. Masks union across layers, so taking an entry out of the project config leaves a\n\
-            global or app entry for the same path in force; `sbx config show` says which layer set\n\
-            what still stands.",
+            global or app entry for the same path in force; `sbx config show` lists what still\n\
+            stands, and `--global` or `--local` what one file sets.",
     },
     Page {
         path: &["fs", "readonly"],
