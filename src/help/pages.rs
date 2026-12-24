@@ -208,8 +208,7 @@ pub(super) const PAGES: &[Page] = &[
             warning, and refuses the launch from `deny=` (exit 2), since leaving it out would\n\
             open what it names. So `--net allow` is the posture to reach\n\
             for — the catch-all `--net 'allow=re:.*'` opens the same doors the long way round, and\n\
-            differs only in that each request then carries a visible deciding rule in\n\
-            `sbx net logs` instead of an `allowed-by-default` verdict. A bare posture replaces the\n\
+            `sbx net logs` records the two alike. A bare posture replaces the\n\
             whole `network` field, lists included (so `--net deny` discards a project's allowlist\n\
             rather than tightening it, and bare `ask` waits indefinitely, carrying no\n\
             `ask_timeout`): keep a mode and its rules together in a `--config` blob's `[network]`\n\
@@ -1410,7 +1409,9 @@ pub(super) const PAGES: &[Page] = &[
         synopsis: "sbx plugins <subcommand> [args...]",
         summary: "inspect and manage plugins and plugin stores",
         options: &[],
-        details: "Host-level — reads the data directory, not a project's config. A resolver plugin\n\
+        details: "Host-level — installed plugins are read from the data directory. `info`,\n\
+            `install`, `store install` and `upgrade` also read the config of the current directory\n\
+            for `[plugin.<name>]`: run them from the project that declares it. A resolver plugin\n\
             declares a `scheme://` sbx can route a secret `from` reference to; a broker and a\n\
             signer are named by their own name, the first fencing a host resource and the second\n\
             forming the credential that authenticates one request.",
@@ -3568,10 +3569,12 @@ pub(super) const PAGES: &[Page] = &[
             ("--json", "emit the counters as JSON"),
         ],
         details: "Reports, per destination host, how many requests this project's launches allowed,\n\
-            denied by a rule (or an `ask` decision), or had blocked by a security guard — SSRF, an\n\
-            outbound-secret tripwire, or a domain-fronting host mismatch. Each request is counted\n\
-            once. Counters accrue while a filtering posture (deny / allow / ask) runs and persist after\n\
-            the session; they are owner-only under the data dir. Transport/protocol failures (DNS, an\n\
+            denied by a rule (or an `ask` decision), or had blocked by a guard or a ceiling of the\n\
+            proxy's — SSRF, the outbound-secret tripwire, a domain-fronting host mismatch, a\n\
+            destination or a credential held for other programs, a signer that refused, or a limit\n\
+            reached. Each request is counted once. Counters accrue while a filtering posture (deny /\n\
+            allow / ask) runs and persist after the session; they are owner-only under the data dir.\n\
+            Transport/protocol failures (DNS, an\n\
             unreachable upstream, a malformed request) are not a policy verdict and are not counted.\n\
             Recording is on by default; a trusted `[network] stats = false` turns it off. Host-side\n\
             and read-only — no launch, no nix, no network.",
@@ -3667,8 +3670,8 @@ pub(super) const PAGES: &[Page] = &[
             `update`, when the response lands (a live `tail` cannot un-print a line, so the status\n\
             arrives as a follow-up); the one-shot listing shows each event's status directly. Under\n\
             `--json`, each object carries `seq`, the event's number in its session, and under\n\
-            `--follow` also `update`, true on an event shown again: leaving those out counts each\n\
-            request once.\n\
+            `--follow` also `update`, true on an event shown again: leaving those out leaves one\n\
+            object per event.\n\
             \n\
             A WebSocket is flagged `ws` on its line (it opens with a `101` status, which only an\n\
             upgrade produces) — shown even without `--with-status`, since a long-lived bidirectional\n\
@@ -3733,8 +3736,8 @@ pub(super) const PAGES: &[Page] = &[
             overflowed between polls the dropped count is announced, never silently skipped; a\n\
             session that ends is noted. The append shape is pipe-friendly, and `--json` streams one\n\
             event object per line. An exchange whose traffic is still being captured appears first\n\
-            as a bare line, then once more — complete, with its status and its traffic — when it\n\
-            finishes, so a followed exchange is never printed piecemeal.\n\
+            as a bare line, then once more — complete, with its traffic, and its status under\n\
+            `--with-status` — when it finishes, so a followed exchange is never printed piecemeal.\n\
             Host-side and read-only — no launch, no nix, no network.",
     },
     Page {
@@ -3955,9 +3958,12 @@ pub(super) const PAGES: &[Page] = &[
     Page {
         path: &["plugins", "store", "publish"],
         synopsis: "sbx plugins store publish <dir> --key <key-file> [--rev <n>]",
-        summary: "sign a directory of plugins into a store",
+        summary: "sign a store repository's plugins into its catalogue",
         options: &[
-            ("<dir>", "a directory of resolver plugins to sign"),
+            (
+                "<dir>",
+                "the store repository, holding its plugins of every kind under `plugins/`",
+            ),
             (
                 "--key <key-file>",
                 "the signing key (reused if it exists, else generated owner-only)",
