@@ -272,8 +272,8 @@ their planes; or a use for one proxy shared by several cages, which is the daemo
 
 The namespaces, the mounts and the hardening are driven through `bwrap` rather than by
 calling the kernel directly, even though `sbx` does call it directly elsewhere (an isolated
-network namespace is set up by hand, and attaching to a session enters five namespaces by
-hand).
+network namespace is set up by hand, and attaching to a session enters each of the cage's
+namespaces by hand).
 
 **What it buys** is not the syscalls, which are the easy part. It is the **ordering**: the
 sequence of mounts, the propagation flags, `pivot_root`, dying with the parent, and the
@@ -363,7 +363,7 @@ was already delegated: a `<backend>:resolve` package runs an arbitrary command i
 honoured only from a trusted layer, and the URL that command prints is re-validated against
 the same rule a declared locator meets. Nothing about that half needs a plugin type it does
 not already have. The other half is a nix template the backend keeps, and it cannot leave the
-host process: evaluation is pure and happens in-process, and a fetch driven from an
+host: evaluation is pure and runs in sbx's own host-side `nix`, and a fetch driven from an
 expression would run outside the proxy the launch is enforcing. So the answer is no, and the
 core does not shrink here.
 
