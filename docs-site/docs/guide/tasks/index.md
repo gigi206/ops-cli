@@ -116,7 +116,8 @@ is accepted with the consequences that come with it.
 
 ## Checking a block was kept
 
-`[task]` is trust-gated, and a block the validation rejects is dropped with a warning rather
+`[task]` is trust-gated, and a block the validation rejects is dropped, with the one of the same name
+it was written to replace in a layer below, and a warning says so rather than leaving it
 than silently half-applied. [`sbx config show`](../cli/config#sbx-config-show) lists what
 survived, without launching anything:
 

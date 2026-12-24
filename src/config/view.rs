@@ -2040,8 +2040,14 @@ fn app_detail_view(
     // allowlist (the proxy that injects them runs only under one). Reproduce that check so the
     // count — and the note — match what `sbx app <name>` would actually inject; otherwise the
     // view over-reports credentials an app silently drops by narrowing its network.
-    let (secrets_dropped, secret_notes) =
-        app_secret_posture(&baseline.declared_secrets, app, &eff_network);
+    let (_, secret_notes) = app_secret_posture(&baseline.declared_secrets, app, &eff_network);
+    // Read off what the launch injects rather than folded again here: a credential an override
+    // replaces, or one a faulty entry was written to replace, is in neither list.
+    let (own_secrets, inherited_secrets): (Vec<_>, Vec<_>) = launched
+        .secrets
+        .iter()
+        .cloned()
+        .partition(|secret| app.secrets.contains(secret));
     let mut notes = app.warnings.clone();
     notes.extend(secret_notes);
 
@@ -2128,49 +2134,12 @@ fn app_detail_view(
         // config — plus this app's name, which is what routes it to the app's own lock. Passing
         // `None` here would report the project's revision for an app that is on its own.
         nixpkgs: nixpkgs_channel(cwd, baseline, Some(name)),
-        secrets: if secrets_dropped {
-            Vec::new()
-        } else {
-            secret_views(&app.secrets)
-        },
-        secrets_inherited: if secrets_dropped {
-            0
-        } else {
-            baseline
-                .declared_secrets
-                .iter()
-                .filter(|b| !shadows_baseline_secret(&app.secrets, b))
-                .count()
-        },
+        secrets: secret_views(&own_secrets),
+        secrets_inherited: inherited_secrets.len(),
 
         notes,
         warnings: baseline.warnings.clone(),
     }
-}
-
-/// Whether one of the app's own credentials shadows the baseline credential `baseline` — the same
-/// question [`super::secrets::upsert_secret`] answers when it folds the two lists for a launch: the
-/// same destination, and any header in common.
-///
-/// The comparison has to go through [`super::HeaderSecret::headers`] rather than the `header`
-/// field. `header` is only the label the inventory names a credential by, and for a *signed*
-/// declaration it is merely the first header the plugin's manifest lists — so an app credential
-/// whose signer writes the baseline's header at any later position read as unrelated, and the
-/// baseline one was counted as inherited while the launch replaced it. `sbx config show --app
-/// <name>` then claimed two credentials went on the wire where one does.
-fn shadows_baseline_secret(
-    app_secrets: &[super::HeaderSecret],
-    baseline: &super::HeaderSecret,
-) -> bool {
-    app_secrets.iter().any(|a| {
-        a.to == baseline.to
-            && a.headers().iter().any(|ah| {
-                baseline
-                    .headers()
-                    .iter()
-                    .any(|bh| ah.eq_ignore_ascii_case(bh))
-            })
-    })
 }
 
 /// Whether a one-shot override (a `--config`/flag or an ambient `SBX_*`) set a baseline field.
@@ -2848,6 +2817,7 @@ mod tests {
             devices_origin: Default::default(),
             home_scope_origin: None,
             warnings: vec![],
+            left_out: Default::default(),
             refusals: Vec::new(),
         };
         let view = app_view("demo-app", &app, &NetworkPolicy::Shared, &[], &pins);
@@ -2884,16 +2854,9 @@ mod tests {
         }
     }
 
-    /// The inherited-credential count must ask what a declaration *writes*, not what it is named
-    /// by.
-    ///
-    /// `upsert_secret` — the fold `merge_app` runs to build the launch's credential set — shadows a
-    /// baseline credential when the app's own one names the same destination and **any** header in
-    /// common. A signed declaration's `header` field is only the first header its plugin's manifest
-    /// lists, so comparing that field alone missed the shadow whenever the app's signer writes the
-    /// baseline's header at a later position: `sbx config show --app <name>` then counted the
-    /// baseline credential as inherited while the launch replaces it, claiming two credentials go
-    /// on the wire where one does.
+    /// The detail view lists the credentials the launch injects, the app's own among them and the
+    /// others as inherited: one of the baseline that a signed credential of the app's shares any
+    /// header with is replaced, whichever header the signer's manifest lists first.
     #[test]
     fn a_signed_app_credential_shadows_a_baseline_one_it_shares_any_header_with() {
         let signer = |sets: &[&str]| crate::plugins::signer::SignerPlugin {
@@ -2911,50 +2874,82 @@ mod tests {
             description: None,
             host: Default::default(),
         };
+        let mut resolved = credentials_of("network = \"deny\"\n[app.demo]\ncmd = [\"demo\"]\n");
         let baseline = a_header_secret();
-        assert_eq!(
-            baseline.header, "Authorization",
-            "the baseline credential writes the header the signer below also writes"
-        );
-        // A signed declaration whose manifest leads with a different header: `header` is
-        // `X-Amz-Date`, so the shared `Authorization` is invisible to a `header`-only comparison.
-        let mut signed = a_header_secret();
-        signed.header = "X-Amz-Date".to_string();
-        signed.signer = Some(Box::new(signer(&["X-Amz-Date", "Authorization"])));
+        assert_eq!(baseline.header, "Authorization");
+        resolved.declared_secrets = vec![baseline.clone()];
+        resolved.secrets = vec![baseline.clone()];
+        for (sets, inherited) in [
+            (["X-Amz-Date", "Authorization"], 0),
+            (["X-Amz-Date", "X-Amz-Content-Sha256"], 1),
+        ] {
+            let mut signed = a_header_secret();
+            signed.header = "X-Amz-Date".to_string();
+            signed.signer = Some(Box::new(signer(&sets)));
+            resolved.apps.get_mut("demo").unwrap().secrets = vec![signed];
+            assert_eq!(credentials_shown(&resolved, ""), (1, inherited), "{sets:?}");
+        }
+    }
 
-        assert!(
-            shadows_baseline_secret(std::slice::from_ref(&signed), &baseline),
-            "the app's signer writes the baseline's header, so the launch replaces it"
-        );
+    fn credentials_of(text: &str) -> Resolved {
+        let cfg = crate::config::schema::parse(text.as_bytes()).unwrap();
+        crate::config::resolve(cfg, None, &Default::default())
+    }
 
-        // Pinned against the fold itself, so the view and the launch cannot drift apart: what the
-        // detail view calls "not inherited" is exactly what `upsert_secret` overwrites.
-        let mut folded = vec![baseline.clone()];
-        let mut warnings = Vec::new();
-        crate::config::secrets::upsert_secret(
-            &mut folded,
-            &mut warnings,
-            "app demo",
-            signed.clone(),
+    /// How many credentials the detail view of `demo` lists as its own, and how many as inherited,
+    /// under the one-shot override `over`: together, those the launch injects.
+    fn credentials_shown(resolved: &Resolved, over: &str) -> (usize, usize) {
+        let over = || {
+            let raw = crate::config::schema::parse(over.as_bytes()).unwrap();
+            crate::config::overrides::Override::for_test(raw)
+        };
+        let app = resolved.apps["demo"].clone();
+        let (mut baseline, mut launched) = (resolved.clone(), resolved.clone());
+        launched.merge_app(app.clone());
+        launched.apply_override(over(), None).unwrap();
+        baseline.apply_override(over(), None).unwrap();
+        let detail = app_detail_view(
+            std::path::Path::new("/proj"),
+            "demo",
+            &app,
+            &baseline,
+            &launched,
+            &BTreeMap::new(),
         );
-        assert_eq!(
-            folded.len(),
-            1,
-            "merge_app injects one credential for this host, not two"
-        );
+        let shown = (detail.secrets.len(), detail.secrets_inherited);
+        assert_eq!(shown.0 + shown.1, launched.secrets.len());
+        shown
+    }
 
-        // The negative control: a signer for the same host that shares no header with the baseline
-        // adds a credential rather than replacing one, and must still count as inherited.
-        let mut unrelated = a_header_secret();
-        unrelated.header = "X-Amz-Date".to_string();
-        unrelated.signer = Some(Box::new(signer(&["X-Amz-Date", "X-Amz-Content-Sha256"])));
-        assert!(
-            !shadows_baseline_secret(std::slice::from_ref(&unrelated), &baseline),
-            "no shared header means no shadow"
-        );
-        let mut folded = vec![baseline];
-        crate::config::secrets::upsert_secret(&mut folded, &mut warnings, "app demo", unrelated);
-        assert_eq!(folded.len(), 2, "and the fold keeps both");
+    /// A credential a faulty one was written to replace is sent by nobody, so the detail view lists
+    /// it nowhere: a baseline one under the app's, and either of them under a one-shot override's.
+    #[test]
+    fn a_credential_a_faulty_one_was_to_replace_is_not_shown() {
+        let secret = |at: &str, lines: &str| {
+            format!("[{at}.\"h.test\"]\nfrom = \"env://K\"\ntype = \"raw\"\n{lines}")
+        };
+        let (key, other) = ("header = \"X-Key\"\n", "header = \"X-Other\"\n");
+        let faulty = format!("{key}by = \"gh\"\n");
+        for (own, over, shown) in [
+            (key, "", (1, 0)),
+            (other, "", (1, 1)),
+            (&faulty, "", (0, 0)),
+            (key, key, (0, 1)),
+            (key, &faulty, (0, 0)),
+            (other, key, (1, 1)),
+            (other, &faulty, (1, 0)),
+        ] {
+            let resolved = credentials_of(&format!(
+                "network = \"deny\"\n{}[app.demo]\ncmd = [\"demo\"]\n{}",
+                secret("secret", key),
+                secret("app.demo.secret", own)
+            ));
+            let over = match over {
+                "" => String::new(),
+                over => secret("secret", over).replace("K\"", "O\""),
+            };
+            assert_eq!(credentials_shown(&resolved, &over), shown, "{own} {over}");
+        }
     }
 
     /// A launch applies a one-shot override after the app's overlay, so the detail view reports the
@@ -3272,6 +3267,7 @@ mod tests {
             devices_origin: Default::default(),
             home_scope_origin: None,
             warnings: vec![],
+            left_out: Default::default(),
             refusals: Vec::new(),
         };
 

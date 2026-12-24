@@ -185,6 +185,7 @@ fn app_overlay(
         proc_origin: Default::default(),
         home_scope_origin: None,
         warnings: vec![],
+        left_out: Default::default(),
         refusals: Vec::new(),
     }
 }

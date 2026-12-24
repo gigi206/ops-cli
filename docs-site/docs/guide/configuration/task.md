@@ -41,7 +41,7 @@ See also: [Declared operations](../tasks/) · [`sbx task`](../cli/task) · [`[se
 | `params` | the caller-supplied values, each [bounded](../tasks/parameters) (`match` / `enum` / `default` per parameter) |
 | `env` | fixed environment for the command; a value carrying a NUL byte is refused, since no environment entry can hold one |
 | `env_allow` | the variable **names** a caller may set for one invocation, names only, [values are not bounded](../tasks/parameters#caller-set-variables) |
-| `stdout` / `stderr` | `"show"` (default) or `"hide"` |
+| `stdout` / `stderr` | `"show"` (default) or `"hide"`; any other value costs the task |
 | `timeout` | this task's wall-clock ceiling (`"20s"`), overriding `[task.defaults]` |
 | `max_output` | this task's per-stream capture ceiling (`"64KiB"`), overriding `[task.defaults]` |
 | `network` | the egress this task's cage gets, as allowlist entries (empty = no network); a [`tcp://` rule](../tasks/network) also gets a listener |
@@ -60,9 +60,10 @@ beside itself, and a cage with no network unless `network` declares one. Two spe
 control, each with a different unmatched default, is the outcome the refusal avoids.
 
 A field that is not what the table describes costs the whole task: the load leaves the task out,
-with a warning that names it. `sbx config set` and `sbx config add` therefore refuse to write such a
-field, with the same reason. They also refuse a name that would be both a credential and an `env` or
-`env_allow` variable. What one field owes another (a `cmd` at all, the parameter a placeholder
+with a warning that names it, and with it the task of the same name a layer below declares, which
+this one was written to replace. `sbx config set` and `sbx config add` therefore refuse to write
+such a field, with the same reason. They also refuse a name that would be both a credential and an
+`env` or `env_allow` variable. What one field owes another (a `cmd` at all, the parameter a placeholder
 names, the `network` an `inject` needs) is not refused, so a task can be written one key at a time:
 a write that leaves the task short of it is taken, with a note that says what is missing and that
 the load leaves the task out until then. A parameter's bound goes before its `default`, and to bound

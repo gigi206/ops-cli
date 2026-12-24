@@ -12,14 +12,22 @@ use super::*;
 /// earlier one (last-wins) with a warning. Two whose destinations only overlap, a host and a path
 /// of it, both stand, and the proxy gives a request they both cover the narrower one's
 /// ([`crate::sandbox`]'s `matching_injection_ids`), so no request carries two copies of a header.
+///
+/// An entry left out takes with it the one of a layer below it would have replaced ([`LeftOutSecret`]):
+/// that one stands for a request the entry was written to keep it from, a program its `by` does not
+/// name for one. One whose `by_other` refuses the other programs is a refusal a launch stops on, told
+/// to `refusals` as well. The entries of this section stand or fall each on its own. What was left out is
+/// returned, for a layer whose credentials are folded onto another's later ([`super::apps::LeftOut`]).
 pub(super) fn apply_secret_section(
     out: &mut Vec<HeaderSecret>,
     warnings: &mut Vec<String>,
+    refusals: &mut Vec<String>,
     source: &str,
     hosts: BTreeMap<String, RawHostSecrets>,
     defaults: &SecretDefaults,
     plugins: &PluginRegistry,
-) {
+) -> Vec<LeftOutSecret> {
+    let (mut read, mut left_out) = (Vec::new(), Vec::new());
     for (host, entry) in hosts {
         let list = match entry {
             RawHostSecrets::One(s) => vec![s],
@@ -28,9 +36,106 @@ pub(super) fn apply_secret_section(
         for raw in list {
             let label = super::load::entry_source(source, raw.from_bundle.as_deref()).into_owned();
             match validate_host_secret(&host, &raw, defaults, plugins) {
-                Ok(secret) => upsert_secret(out, warnings, &label, secret),
-                Err(e) => warnings.push(secret_left_out(&label, &host, &e)),
+                Ok(secret) => read.push((label, secret)),
+                Err(e) => {
+                    let mut said = secret_left_out(&label, &host, &e);
+                    if refuses_others(&raw) {
+                        said.push_str(
+                            ", and a launch stops rather than let through the requests its \
+                             `by_other` refuses",
+                        );
+                        refusals.push(said.clone());
+                    }
+                    warnings.push(said);
+                    left_out.extend(LeftOutSecret::of(label, &host, &raw, defaults, plugins));
+                }
             }
+        }
+    }
+    withdraw_secrets(out, warnings, &left_out);
+    for (label, secret) in read {
+        upsert_secret(out, warnings, &label, secret);
+    }
+    left_out
+}
+
+/// Whether the entry `raw` refuses the requests of the programs its `by` does not name, or says
+/// nothing sure of it: its `by_other` is anything but `bare`. Those requests go out bare without the
+/// entry, so one left out is not a note a launch can go past.
+fn refuses_others(raw: &RawHostSecret) -> bool {
+    let bare = |said: &AnyShape<String>| matches!(said, AnyShape::Typed(v) if v == "bare");
+    raw.by_other.as_ref().is_some_and(|said| !bare(said))
+}
+
+/// What a credential the load left out would have replaced: those for one destination that write a
+/// header it writes, or every one for it when the entry does not say which it writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LeftOutSecret {
+    /// The label of the entry, as its own warning names it.
+    source: String,
+    /// The destination of the entry.
+    to: Rule,
+    /// The headers it writes, empty when nothing says which.
+    headers: Vec<String>,
+}
+
+impl LeftOutSecret {
+    /// The entry `raw` for `host`, which [`validate_host_secret`] refused, or `None` when `host` is no
+    /// destination a credential goes to.
+    fn of(
+        source: String,
+        host: &str,
+        raw: &RawHostSecret,
+        defaults: &SecretDefaults,
+        plugins: &PluginRegistry,
+    ) -> Option<Self> {
+        let to = validate_secret_target(host).ok()?;
+        let headers = match signer_of(raw) {
+            Ok(None) => raw.header.as_ref().or(defaults.header.as_ref()).cloned(),
+            Ok(Some(name)) => {
+                let sets = plugins.signer(name).map(|p| p.signer.sets_headers.clone());
+                return Some(Self {
+                    source,
+                    to,
+                    headers: sets.unwrap_or_default(),
+                });
+            }
+            Err(_) => None,
+        };
+        let headers = headers.filter(|h| validate_header_name(h).is_ok());
+        Some(Self {
+            source,
+            to,
+            headers: headers.into_iter().collect(),
+        })
+    }
+
+    /// Whether the entry would have replaced `secret`, by the rule of [`upsert_secret`].
+    pub(super) fn replaces(&self, secret: &HeaderSecret) -> bool {
+        let shared = |written: &str| {
+            let mut own = self.headers.iter();
+            own.any(|own| crate::sandbox::header_name_eq(own, written))
+        };
+        secret.to == self.to
+            && (self.headers.is_empty() || secret.headers().into_iter().any(shared))
+    }
+}
+
+/// Take out of `out` each credential an entry of `left_out` would have replaced, and say so.
+pub(super) fn withdraw_secrets(
+    out: &mut Vec<HeaderSecret>,
+    warnings: &mut Vec<String>,
+    left_out: &[LeftOutSecret],
+) {
+    for entry in left_out {
+        let held = out.len();
+        out.retain(|secret| !entry.replaces(secret));
+        if out.len() < held {
+            warnings.push(format!(
+                "{}: the secret a layer below declares for `{}` is not used either — the one left \
+                 out here was written to replace it",
+                entry.source, entry.to
+            ));
         }
     }
 }
@@ -146,7 +251,7 @@ pub(super) fn validate_host_secret(
     }
     let sources = resolve_host_sources(raw, defaults, plugins)?;
     let to = validate_secret_target(host)?;
-    let signer = match raw.sign.as_deref() {
+    let signer = match signer_of(raw)? {
         None => None,
         Some(name) => {
             let plugin = plugins
@@ -242,7 +347,7 @@ pub(super) fn validate_host_secret(
         // before this field expects: refuse the launch rather than stand a cage up without a
         // credential its configuration said it needs.
         optional: raw.optional.unwrap_or(false),
-        by: validate_by(raw.by.as_deref().unwrap_or_default())?,
+        by: validate_by(by_of(raw)?)?,
         by_other: validate_by_other(raw)?,
     })
 }
@@ -290,7 +395,8 @@ pub(super) fn host_secret_faults(host: &str, raw: &RawHostSecret) -> Vec<String>
     faults.extend(validate_header_shape(value_type, raw.prefix.as_deref()).err());
     let name = raw.name.as_deref();
     faults.extend(name.and_then(|name| validate_secret_name(name).err()));
-    faults.extend(validate_by(raw.by.as_deref().unwrap_or_default()).err());
+    faults.extend(signer_of(raw).err());
+    faults.extend(by_of(raw).and_then(validate_by).err());
     faults.extend(validate_by_other(raw).err());
     faults
 }
@@ -318,20 +424,33 @@ fn unknown_secret_keys(raw: &RawHostSecret) -> Option<String> {
     ))
 }
 
+/// The signer a credential's `sign` names, when it names one.
+fn signer_of(raw: &RawHostSecret) -> Result<Option<&str>, String> {
+    let takes = "the name of a signer plugin";
+    AnyShape::typed(raw.sign.as_ref(), "sign", takes).map(|sign| sign.map(String::as_str))
+}
+
+/// The programs a credential's `by` names, none when it has no `by`.
+fn by_of(raw: &RawHostSecret) -> Result<&[String], String> {
+    let takes = "a list of programs like `[\"gh\"]`";
+    AnyShape::typed(raw.by.as_ref(), "by", takes).map(|by| by.map_or(&[][..], Vec::as_slice))
+}
+
 /// A credential's `by_other`: what a program its `by` does not name gets. Refused without a `by`,
 /// where no program is unnamed and the field would say nothing.
 fn validate_by_other(raw: &RawHostSecret) -> Result<ByOther, String> {
-    let Some(value) = raw.by_other.as_deref() else {
+    let takes = "\"bare\" or \"deny\"";
+    let Some(value) = AnyShape::typed(raw.by_other.as_ref(), "by_other", takes)? else {
         return Ok(ByOther::Bare);
     };
-    if raw.by.as_deref().unwrap_or_default().is_empty() {
+    if by_of(raw).is_ok_and(<[String]>::is_empty) {
         return Err(
             "`by_other` without `by`: it says what an unnamed program gets, and with no \
                     `by` no program is unnamed"
                 .to_string(),
         );
     }
-    match value {
+    match value.as_str() {
         "bare" => Ok(ByOther::Bare),
         "deny" => Ok(ByOther::Deny),
         other => Err(format!(

@@ -4662,6 +4662,7 @@ fn merge_app_overlays_the_baseline_with_app_precedence() {
         proc_origin: Default::default(),
         home_scope_origin: None,
         warnings: vec![],
+        left_out: Default::default(),
         refusals: Vec::new(),
     };
     base.merge_app(app);
@@ -4748,6 +4749,7 @@ fn merge_app_clears_secrets_when_the_effective_posture_is_not_an_allowlist() {
         proc_origin: Default::default(),
         home_scope_origin: None,
         warnings: vec![],
+        left_out: Default::default(),
         refusals: Vec::new(),
     };
     base.merge_app(app);
@@ -4811,6 +4813,7 @@ fn merge_app_keeps_secrets_under_an_allowlist_the_app_declares() {
         proc_origin: Default::default(),
         home_scope_origin: None,
         warnings: vec![],
+        left_out: Default::default(),
         refusals: Vec::new(),
     };
     base.merge_app(app);
@@ -4869,6 +4872,7 @@ fn merge_app_applies_the_apps_default_methods_to_its_effective_allowlist() {
         proc_origin: Default::default(),
         home_scope_origin: None,
         warnings: vec![],
+        left_out: Default::default(),
         refusals: Vec::new(),
     };
 
@@ -5035,6 +5039,7 @@ fn merge_app_dedups_a_secret_the_app_redeclares_for_the_same_host_and_header() {
         proc_origin: Default::default(),
         home_scope_origin: None,
         warnings: vec![],
+        left_out: Default::default(),
         refusals: Vec::new(),
     };
     base.merge_app(app);
@@ -5105,6 +5110,7 @@ fn merge_app_inherits_a_baseline_secret_when_the_app_opens_a_filtering_posture()
         proc_origin: Default::default(),
         home_scope_origin: None,
         warnings: vec![],
+        left_out: Default::default(),
         refusals: Vec::new(),
     };
     base.merge_app(app);
@@ -10540,8 +10546,8 @@ fn a_header_sbx_writes_itself_is_refused_as_a_secret_header() {
 fn a_secrets_by_other_is_bare_or_deny_and_needs_a_by() {
     let with = |by: Option<&[&str]>, by_other: Option<&str>| {
         let mut secret = raw_secret_from(vec!["env://GH_TOKEN"]);
-        secret.by = by.map(|by| by.iter().map(|s| s.to_string()).collect());
-        secret.by_other = by_other.map(str::to_string);
+        secret.by = by.map(|by| AnyShape::Typed(by.iter().map(|s| s.to_string()).collect()));
+        secret.by_other = by_other.map(|other| AnyShape::Typed(other.to_string()));
         validate(secret)
     };
     assert_eq!(with(Some(&["gh"]), None).unwrap().by_other, ByOther::Bare);
@@ -10565,7 +10571,7 @@ fn a_secrets_by_other_is_bare_or_deny_and_needs_a_by() {
 fn a_secrets_by_entries_are_a_name_an_absolute_path_or_a_sha256() {
     let with = |by: &[&str]| {
         let mut secret = raw_secret_from(vec!["env://GH_TOKEN"]);
-        secret.by = Some(by.iter().map(|s| s.to_string()).collect());
+        secret.by = Some(AnyShape::Typed(by.iter().map(|s| s.to_string()).collect()));
         validate(secret)
     };
     let digest = format!("sha256:{}", "ab".repeat(32));
@@ -10588,6 +10594,279 @@ fn a_secrets_by_entries_are_a_name_an_absolute_path_or_a_sha256() {
     ] {
         let e = with(&[bad]).unwrap_err();
         assert!(e.contains("`by` entry"), "{bad:?}: {e}");
+    }
+}
+
+/// A `by`, a `by_other` or a `sign` of a type it does not take costs the credential, wherever one is
+/// declared, and nothing else of the file: dropped alone, the first two would hand the credential to
+/// every program, and the third would send the signing key itself, as the header the defaults name.
+#[test]
+fn a_mistyped_restriction_of_a_credential_costs_the_credential() {
+    const DEFAULTS: &str = "[secret.defaults]\nheader = \"X-Key\"\ntype = \"raw\"\n";
+    for (field, lines) in [
+        ("by", "by = \"gh\""),
+        ("by", "by = [\"gh\", 5]"),
+        ("by_other", "by = [\"gh\"]\nby_other = true"),
+        ("sign", "sign = [\"s\"]"),
+        // The same credential stands with none of them.
+        ("", ""),
+    ] {
+        for table in [
+            "[secret.\"h.test\"]",
+            "[[secret.\"h.test\"]]",
+            "[app.a.secret.\"h.test\"]",
+            "[task.t.inject.\"h.test\"]",
+            "[[app.a.task.t.inject.\"h.test\"]]",
+        ] {
+            let text = format!(
+                "[env]\nKEEPME = \"yes\"\n[network]\nmode = \"deny\"\n[app.a]\ncmd = \"x\"\n\
+                 [task.t]\ncmd = [\"/bin/true\"]\nnetwork = [\"h.test\"]\n\
+                 [app.a.task.t]\ncmd = [\"/bin/true\"]\nnetwork = [\"h.test\"]\n\
+                 {DEFAULTS}{table}\nfrom = \"env://KEY\"\n{lines}\n"
+            );
+            let mut dropped = Vec::new();
+            let raw = schema::parse_layer(text.as_bytes(), &mut dropped).expect("the file loads");
+            assert!(dropped.is_empty(), "{table} {lines}: {dropped:?}");
+            let mut cfg = resolve_no_plugins(raw, None);
+            let app = cfg.apps.remove("a").expect("the app stands");
+            let kept = ("KEEPME".to_string(), "yes".to_string());
+            assert!(cfg.env.contains(&kept), "{table} {lines}: {:?}", cfg.env);
+            let secrets = cfg.secrets.iter().chain(&app.secrets).count();
+            let tasks = cfg.tasks.iter().chain(&app.tasks);
+            let injected: usize = tasks.map(|task| task.injections.len()).sum();
+            if field.is_empty() {
+                assert_eq!(secrets + injected, 1, "{table}");
+                continue;
+            }
+            assert_eq!(secrets + injected, 0, "{table} {lines}");
+            let why = format!("`{field}` is not of the type it takes");
+            let said = cfg.warnings.iter().chain(&app.warnings);
+            assert!(
+                said.clone().any(|w| w.contains(&why)),
+                "{table} {lines}: {:?}",
+                said.collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+/// What a cage gets from `lower` under `upper`, each a layer's lines: the credentials, by
+/// destination and header, the programs they are for, and the tasks; for the project over the
+/// global config, an app's profile over it, and a project's table for the app over its profile.
+fn layered(
+    lower: &str,
+    upper: &str,
+    state: TrustState,
+) -> Vec<(&'static str, Vec<String>, Vec<String>, Resolved)> {
+    let parse = |text: &str| schema::parse_layer(text.as_bytes(), &mut Vec::new()).expect(text);
+    let app =
+        |text: &str| schema::parse_app(format!("cmd = \"x\"\n{text}").as_bytes()).expect(text);
+    let under_app = |text: &str| {
+        raw_with_app(
+            "a",
+            RawApp {
+                cmd: None,
+                ..app(text)
+            },
+        )
+    };
+    const DENY: &str = "network = \"deny\"\n";
+    let baseline = |text: &str| parse(&format!("{DENY}{text}"));
+    let with_app = |text: &str, profile: &str| RawConfig {
+        app: raw_with_app("a", app(profile)).app,
+        ..baseline(text)
+    };
+    let launched = |mut cfg: Resolved| {
+        let app = cfg.apps.remove("a").expect("the app stands");
+        cfg.merge_app(app);
+        cfg
+    };
+    let all = [
+        (
+            "project over global",
+            resolve_no_plugins(baseline(lower), Some((parse(upper), state))),
+        ),
+        (
+            "profile over global",
+            launched(resolve_no_plugins(with_app(lower, upper), None)),
+        ),
+        (
+            "project app over global",
+            launched(resolve_no_plugins(
+                with_app(lower, ""),
+                Some((under_app(upper), state)),
+            )),
+        ),
+        (
+            "project app over profile",
+            launched(resolve_no_plugins(
+                with_app("", lower),
+                Some((under_app(upper), state)),
+            )),
+        ),
+    ];
+    let of = |cfg: &Resolved| {
+        let secret = |s: &HeaderSecret| format!("{} {} {:?}", s.to, s.header, s.by);
+        let mut secrets: Vec<String> = cfg.secrets.iter().map(secret).collect();
+        secrets.sort();
+        let tasks = cfg.tasks.iter().map(|t| t.name.clone()).collect();
+        (secrets, tasks)
+    };
+    all.into_iter()
+        .map(|(what, cfg)| {
+            let (secrets, tasks) = of(&cfg);
+            (what, secrets, tasks, cfg)
+        })
+        .collect()
+}
+
+/// A credential left out for a fault takes with it the one of a layer below it was written to
+/// replace, which its `by` was to keep from the other programs: sent all the same, the restriction
+/// would be lost. What it would have replaced is the credential for the same destination that writes
+/// the same header, or every one for it when no header is said; the others stand.
+#[test]
+fn a_credential_left_out_takes_the_one_it_was_to_replace_with_it() {
+    let entry = |lines: &str| format!("[[secret.\"h.test\"]]\nfrom = \"env://K\"\n{lines}\n");
+    let lower = format!(
+        "{}{}[secret.\"o.test\"]\nfrom = \"env://K\"\nheader = \"X-Key\"\ntype = \"raw\"\n",
+        entry("header = \"X-Key\"\ntype = \"raw\""),
+        entry("header = \"X-Other\"\ntype = \"raw\"\nname = \"other\"")
+    );
+    let (key, other, elsewhere) = (
+        "https://h.test X-Key []".to_string(),
+        "https://h.test X-Other []".to_string(),
+        "https://o.test X-Key []".to_string(),
+    );
+    let shaped = "header = \"x-key\"\ntype = \"raw\"\n";
+    let not_used = "the secret a layer below declares for `https://h.test` is not used either";
+    for (upper, left) in [
+        (format!("{shaped}by = \"gh\""), vec![&other, &elsewhere]),
+        (format!("{shaped}byy = [\"gh\"]"), vec![&other, &elsewhere]),
+        (format!("{shaped}by = [\"a/b\"]"), vec![&other, &elsewhere]),
+        (
+            format!("{shaped}by = [\"gh\"]\nby_other = true"),
+            vec![&other, &elsewhere],
+        ),
+        // No header is said: the signer names its own, and this one is not installed.
+        ("sign = \"s\"".to_string(), vec![&elsewhere]),
+        ("sign = [\"s\"]".to_string(), vec![&elsewhere]),
+        ("type = \"raw\"".to_string(), vec![&elsewhere]),
+    ] {
+        for (what, secrets, _, cfg) in layered(&lower, &entry(&upper), TrustState::Trusted) {
+            assert_eq!(secrets.iter().collect::<Vec<_>>(), left, "{what}: {upper}");
+            let said = cfg.warnings.iter().filter(|w| w.contains(not_used));
+            assert_eq!(said.count(), 1, "{what}: {upper}: {:?}", cfg.warnings);
+        }
+    }
+
+    // One that stands replaces it, and says nothing of the kind.
+    let sound = entry(&format!("{shaped}by = [\"gh\"]"));
+    for (what, secrets, _, cfg) in layered(&lower, &sound, TrustState::Trusted) {
+        let own = "https://h.test x-key [\"gh\"]".to_string();
+        assert_eq!(secrets, [other.clone(), own, elsewhere.clone()], "{what}");
+        assert!(!cfg.warnings.iter().any(|w| w.contains(not_used)), "{what}");
+    }
+
+    // One of a project that is not approved is not read, and takes nothing.
+    let faulty = entry(&format!("{shaped}by = \"gh\""));
+    for (what, secrets, _, _) in layered(&lower, &faulty, TrustState::Untrusted) {
+        if what != "profile over global" {
+            assert_eq!(
+                secrets,
+                [key.clone(), other.clone(), elsewhere.clone()],
+                "{what}"
+            );
+        }
+    }
+
+    // The entries of one layer stand or fall each on its own, and the one at fault, which says no
+    // header, takes every one below it.
+    let beside = format!("{}{}", entry(shaped), entry("by = \"gh\""));
+    for (what, secrets, _, _) in layered(&lower, &beside, TrustState::Trusted) {
+        assert_eq!(
+            secrets,
+            ["https://h.test x-key []".to_string(), elsewhere.clone()],
+            "{what}"
+        );
+    }
+}
+
+/// An entry left out whose `by_other` refuses the other programs would let their requests through,
+/// so a launch stops on it, in every layer; under an app, that app's alone. One whose `by_other` is
+/// `bare`, or that says none, costs the credential and no launch, and one that stands refuses for
+/// itself.
+#[test]
+fn a_credential_left_out_that_refuses_the_other_programs_stops_the_launch() {
+    let entry = |lines: &str| {
+        format!("[secret.\"h.test\"]\nfrom = \"env://K\"\nheader = \"X-Key\"\n{lines}\n")
+    };
+    let stops = |refusals: &[String]| {
+        refusals
+            .iter()
+            .any(|r| r.contains("its `by_other` refuses"))
+    };
+    for (lines, stopped) in [
+        ("type = \"raw\"\nby = \"gh\"\nby_other = \"deny\"", true),
+        ("type = \"x\"\nby = [\"gh\"]\nby_other = \"deny\"", true),
+        ("type = \"raw\"\nby = [\"gh\"]\nby_other = \"dny\"", true),
+        ("type = \"raw\"\nby = [\"gh\"]\nby_other = true", true),
+        ("type = \"raw\"\nby = \"gh\"\nby_other = \"bare\"", false),
+        ("type = \"raw\"\nby = \"gh\"", false),
+        ("type = \"raw\"\nby = [\"gh\"]\nby_other = \"deny\"", false),
+    ] {
+        let text = entry(lines);
+        let parse = |text: &str| schema::parse(text.as_bytes()).expect("it parses");
+        let project = |state| resolve_no_plugins(RawConfig::default(), Some((parse(&text), state)));
+        assert_eq!(
+            stops(&resolve_no_plugins(parse(&text), None).refusals),
+            stopped,
+            "{lines}"
+        );
+        assert_eq!(
+            stops(&project(TrustState::Trusted).refusals),
+            stopped,
+            "{lines}"
+        );
+        assert!(!stops(&project(TrustState::Untrusted).refusals), "{lines}");
+
+        let app = schema::parse_app(format!("cmd = \"x\"\n{text}").as_bytes()).expect("it parses");
+        let global = resolve_no_plugins(raw_with_app("a", app), None);
+        assert!(global.refusals.is_empty(), "the app's alone: {lines}");
+        let app = &global.apps["a"];
+        assert_eq!(stops(&app.refusals), stopped, "{lines}");
+        assert!(
+            app.refusals.iter().all(|r| app.warnings.contains(r)),
+            "{lines}"
+        );
+
+        let mut cfg = resolve_no_plugins(RawConfig::default(), None);
+        let over = super::overrides::Override::for_test(parse(&text));
+        let refused = cfg.apply_override(over, None).err().unwrap_or_default();
+        assert_eq!(stops(&refused), stopped, "{lines}");
+    }
+}
+
+/// A task left out for a fault takes the one of a layer below it was written to replace with it: a
+/// `stdout` written to be withheld would otherwise be shown by the task it was added to.
+#[test]
+fn a_task_left_out_takes_the_one_it_was_to_replace_with_it() {
+    let task = |name: &str, lines: &str| format!("[task.{name}]\ncmd = [\"/bin/true\"]\n{lines}\n");
+    let lower = format!("{}{}", task("t", ""), task("u", ""));
+    for (lines, state, left) in [
+        ("stdout = false", TrustState::Trusted, vec!["u"]),
+        ("stdout = \"mask\"", TrustState::Trusted, vec!["u"]),
+        ("stdout = \"hide\"", TrustState::Trusted, vec!["t", "u"]),
+        ("stdout = false", TrustState::Untrusted, vec!["t", "u"]),
+    ] {
+        for (what, _, tasks, cfg) in layered(&lower, &task("t", lines), state) {
+            if state == TrustState::Untrusted && what == "profile over global" {
+                continue;
+            }
+            assert_eq!(tasks, left, "{what}: {lines}");
+            let not_offered = "the task `t` a layer below declares is not offered either";
+            let said = cfg.warnings.iter().filter(|w| w.contains(not_offered));
+            assert_eq!(said.count(), 2 - left.len(), "{what}: {:?}", cfg.warnings);
+        }
     }
 }
 
@@ -10721,7 +11000,7 @@ fn dedup_declared(name: &str, sets: &[&str]) -> HeaderSecret {
     let mut raw = raw_secret_from(vec!["env://K"]);
     raw.header = None;
     raw.value_type = None;
-    raw.sign = Some(name.to_string());
+    raw.sign = Some(AnyShape::Typed(name.to_string()));
     vhs_with(raw, &reg).expect("a signed declaration")
 }
 
@@ -12796,7 +13075,7 @@ fn secret_signed_by(name: &str) -> RawHostSecret {
         header: None,
         value_type: None,
         prefix: None,
-        sign: Some(name.to_string()),
+        sign: Some(AnyShape::Typed(name.to_string())),
         optional: None,
     }
 }

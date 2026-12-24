@@ -610,10 +610,10 @@ fn a_struct_the_schema_no_longer_declares_fails_the_check() {
 ///
 /// Shared by the two checks that hold a page to a struct: one reads the keys an example may use,
 /// the other the fields a table must name. Both would otherwise hand-list them, which is the drift
-/// they exist to catch. A struct `source` does not declare as `struct <name> {` fails the check
+/// they exist to catch. The schema's own check that every field is classed reads them here too. A struct `source` does not declare as `struct <name> {` fails the check
 /// that asked for it: read as no fields, it would hold the page to nothing, and a caller that joins
 /// two structs' fields would pass on the other's alone.
-fn struct_fields(source: &str, name: &str) -> BTreeSet<String> {
+pub(crate) fn struct_fields(source: &str, name: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let (_, rest) = source
         .split_once(&format!("struct {name} {{"))

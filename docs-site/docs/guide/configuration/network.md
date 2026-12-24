@@ -154,7 +154,9 @@ splice has no head to read and is the one exception.
 A value sbx cannot read is refused at load and `"off"` applies in its place, with a
 warning naming it. The level is set rather than left alone, because an app overlay that
 adds to a profile starts from the profile's level: a mistyped `capture` there would
-otherwise have gone on keeping the bodies it was written to stop keeping.
+otherwise have gone on keeping the bodies it was written to stop keeping. A value that is not a
+string, such as `capture = false`, costs the file instead (see
+[Forward compatibility](./#forward-compatibility)).
 
 Three properties, covered in full on the [observability page](../networking/observability#seeing-the-traffic-network-capture):
 every configured secret is masked out of a capture before it is stored (and an
@@ -796,8 +798,9 @@ project's `[network]`.
 
 An entry that cannot be read is left out with a warning, as in any `[network]` table, except a
 `deny` entry: leaving it out would leave the host it named reachable, so it stops the launch of
-every app the table amends until it is fixed. `sbx config` refuses to write an entry that does
-not parse, and a `deny` entry that names a group no file defines.
+every app the table amends until it is fixed. A `deny` that is not a list costs the file, for the
+same reason (see [Forward compatibility](./#forward-compatibility)). `sbx config` refuses to write
+an entry that does not parse, and a `deny` entry that names a group no file defines.
 
 A rule written here reaches every app, those that hold credentials among them. The table is
 therefore a security field, read from a **trusted project only** and never from the global
@@ -944,7 +947,9 @@ A Mode-B app's unscoped (`{...}`-less) `allow` rules default to `["GET", "HEAD"]
 agent reads but does not write unless a rule opts a host out with `{*}`/`{VERB}`. This
 field overrides that default for the app (e.g. `["GET", "POST"]`, or `["*"]` for all
 verbs). It is **ignored on the baseline `[network]`**: `sbx run` (Mode A)
-stays all-verbs, and a `sbx config set` that writes it there says so.
+stays all-verbs, and a `sbx config set` that writes it there says so. A value that is not a list,
+such as `"GET"`, costs the file, since the profile's own list may be the wider (see
+[Forward compatibility](./#forward-compatibility)).
 
 ## Editing
 

@@ -291,8 +291,9 @@ read_project_pool = false
 ```
 
 An untrusted project grants it neither by default nor when it writes `true`, which is refused with
-the reason. A global app that does not read the pool, and fails to install one of these tools,
-says so after mise's own error:
+the reason. A value that is not a boolean costs the file, since dropping it would grant the pool (see
+[Forward compatibility](./#forward-compatibility)). A global app that does not read the pool, and
+fails to install one of these tools, says so after mise's own error:
 
 ```text
 sbx: note: a tool of the project's mise file could not be installed in this app's cage; if `sbx run` installs it, this app runs that copy once the project's `[apps] read_project_pool` is not `false`

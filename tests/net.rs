@@ -5943,9 +5943,13 @@ fn a_config_edit_names_the_values_the_load_drops_for_their_type() {
     let stats = "[network]\nmode = \"deny\"\nstats = \"bad\"\n";
     for (before, after, named) in [
         (Some("gpu = true\n"), stats, &["network.stats"][..]),
-        (Some("gpu = true\n"), "binds = \"/srv\"\n", &["binds"]),
         (
-            Some("binds = \"/srv\"\n[network]\nmode = \"deny\"\nstats = \"bad\"\n"),
+            Some("gpu = true\n"),
+            "forward = \"8080:80\"\n",
+            &["forward"],
+        ),
+        (
+            Some("forward = \"8080:80\"\n[network]\nmode = \"deny\"\nstats = \"bad\"\n"),
             stats,
             &["network.stats"],
         ),
@@ -5991,17 +5995,17 @@ fn a_config_edit_names_the_values_the_load_drops_for_their_type() {
                 "{at}: {said}"
             );
         }
-        if named == ["binds"] {
+        if named == ["forward"] {
             let Some(repair) = said
                 .split('`')
-                .find(|span| span.starts_with("sbx config set binds "))
+                .find(|span| span.starts_with("sbx config set forward "))
             else {
                 panic!("{at}: no repair recommended: {said}");
             };
-            run_as_a_shell_reads_it(&fx, &repair.replace("<entry>", "/srv"), "", &at);
+            run_as_a_shell_reads_it(&fx, &repair.replace("<entry>", "8080:80"), "", &at);
             let kept = std::fs::read_to_string(&file).unwrap();
             assert!(
-                kept.contains("binds = [\"/srv\"]"),
+                kept.contains("forward = [\"8080:80\"]"),
                 "{at}: {repair}: {kept}"
             );
             assert!(!fx.proj.path().join(".sbx.toml").exists(), "{at}");

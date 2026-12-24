@@ -196,10 +196,22 @@ pub(crate) struct ResolvedApp {
     /// Notes about what this app's resolution dropped or ignored — surfaced when the app is
     /// launched, not on every `sbx run`.
     pub(crate) warnings: Vec<String>,
+    /// The credentials and tasks this app's layers left out for a fault, which take the baseline's
+    /// they would have replaced with them at [`merge_app`](Resolved::merge_app).
+    pub(crate) left_out: LeftOut,
     /// Why this app's launch may not go on: a restriction one of its layers wrote that could not
     /// be applied, each a whole sentence naming it. The app counterpart of
     /// [`Resolved::refusals`], and like its notes it stops this app alone, not every `sbx run`.
     pub(crate) refusals: Vec<String>,
+}
+
+/// What the layers of an app left out for a fault, among what replaces a declaration of the baseline.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LeftOut {
+    /// The credentials ([`secrets::apply_secret_section`]).
+    pub(crate) secrets: Vec<secrets::LeftOutSecret>,
+    /// The tasks ([`tasks::apply_task_section`]).
+    pub(crate) tasks: Vec<tasks::LeftOutTask>,
 }
 
 /// The shells whose `-c` binds the *next* argv element to `$0`, the rule POSIX gives
@@ -448,6 +460,7 @@ fn resolve_app(
 ) -> ResolvedApp {
     let mut warnings = Vec::new();
     let mut refusals = Vec::new();
+    let mut left_out = LeftOut::default();
     let mut env: Vec<(String, String)> = Vec::new();
     let mut binds: Vec<Bind> = Vec::new();
     let mut packages: Vec<Package> = Vec::new();
@@ -716,14 +729,15 @@ fn resolve_app(
         }
         union_ssh_agent(&mut ssh_agent, global_ssh_agent);
         if let Some(section) = app.secret {
-            apply_app_secret(
+            left_out.secrets.extend(apply_app_secret(
                 &mut secrets,
                 &mut warnings,
+                &mut refusals,
                 &source,
                 section,
                 secret_defaults,
                 plugins,
-            );
+            ));
         }
         // The app's tasks — trusted by location at this layer, like its secrets. The section
         // ceilings come from the baseline's `[task.defaults]`; an app tunes a task's own `timeout`
@@ -731,7 +745,7 @@ fn resolve_app(
         if let Some(section) = app.task {
             warnings.extend(task_defaults_unread(&source, &section));
             warn_unknown_task_keys(&mut warnings, &source, &section);
-            tasks::apply_task_section(
+            left_out.tasks.extend(tasks::apply_task_section(
                 &mut tasks,
                 &mut warnings,
                 &tasks::TaskLayer {
@@ -742,7 +756,7 @@ fn resolve_app(
                 task_defaults,
                 secret_defaults,
                 plugins,
-            );
+            ));
         }
         if let Some(c) = app.cmd {
             cmd = c.into_argv();
@@ -1088,14 +1102,15 @@ fn resolve_app(
                 // (global + the project's own `[secret.defaults]`), unlike the global-layer site
                 // above which uses the global defaults — a project's resolver order/bindings reach
                 // its own apps, never a globally-declared one.
-                apply_app_secret(
+                left_out.secrets.extend(apply_app_secret(
                     &mut secrets,
                     &mut warnings,
+                    &mut refusals,
                     &source,
                     section,
                     project_secret_defaults,
                     plugins,
-                );
+                ));
             } else {
                 gate.refuse_section(
                     count_host_secrets(&section.hosts),
@@ -1113,7 +1128,7 @@ fn resolve_app(
             warnings.extend(task_defaults_unread(&source, &section));
             if trusted {
                 warn_unknown_task_keys(&mut warnings, &source, &section);
-                tasks::apply_task_section(
+                left_out.tasks.extend(tasks::apply_task_section(
                     &mut tasks,
                     &mut warnings,
                     &tasks::TaskLayer {
@@ -1124,7 +1139,7 @@ fn resolve_app(
                     task_defaults,
                     project_secret_defaults,
                     plugins,
-                );
+                ));
             } else {
                 gate.refuse_section(section.tasks.len(), "task(s)", None, &mut warnings);
             }
@@ -1246,6 +1261,7 @@ fn resolve_app(
         limits_origin,
         home_scope_origin,
         warnings,
+        left_out,
         refusals,
     }
 }
@@ -1256,11 +1272,12 @@ fn resolve_app(
 fn apply_app_secret(
     out: &mut Vec<HeaderSecret>,
     warnings: &mut Vec<String>,
+    refusals: &mut Vec<String>,
     source: &str,
     section: schema::RawSecretSection,
     base_defaults: &SecretDefaults,
     plugins: &PluginRegistry,
-) {
+) -> Vec<secrets::LeftOutSecret> {
     let effective = match &section.defaults {
         Some(raw) => {
             let source = load::entry_source(source, raw.from_bundle.as_deref());
@@ -1269,7 +1286,15 @@ fn apply_app_secret(
         }
         None => base_defaults.clone(),
     };
-    apply_secret_section(out, warnings, source, section.hosts, &effective, plugins);
+    apply_secret_section(
+        out,
+        warnings,
+        refusals,
+        source,
+        section.hosts,
+        &effective,
+        plugins,
+    )
 }
 
 /// The warning source label for a field of a **global** app — e.g. `"apps/demo-app.toml"`.

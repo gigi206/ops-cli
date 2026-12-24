@@ -82,7 +82,10 @@ interpret it: what an entry means belongs to the protocol the plugin speaks, exa
 `[ssh_agent] allow` names keys rather than describing them. Only a project that actually
 writes `allow` replaces the global policy: a project table written for its `socket` alone
 leaves the global `allow` in place, while an explicit `allow = []` is a project choice
-that empties it. An **untrusted** project's
+that empties it. An `allow` that is not a list of strings, a `secret` of the wrong type or a
+`[broker.<name>]` that is not a table costs the file rather than the value, since the global
+`allow` would stand in its place (see [Forward compatibility](./#forward-compatibility)). An
+**untrusted** project's
 whole `[broker.*]` section is dropped with a warning naming it, so "not configured" and
 "not trusted" never look alike.
 

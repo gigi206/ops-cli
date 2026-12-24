@@ -13043,10 +13043,10 @@ mod tests {
                 true,
             ),
             (
-                "binds = \"/srv\"\n",
-                "binds",
-                "/opt",
-                "ignoring `binds`",
+                "[ssh_agent]\nallow = \"SHA256:x\"\n",
+                "ssh_agent.allow",
+                "SHA256:y",
+                "ignoring `ssh_agent.allow`",
                 true,
             ),
             (
@@ -13123,11 +13123,11 @@ mod tests {
         }
         // A list that holds an entry of the wrong type is a list: the note does not call it a
         // single value.
-        let p = doc_at(tmp.path(), "binds = [5]\n");
-        let added = add(&p, "binds", "/opt").unwrap();
+        let p = doc_at(tmp.path(), "[ssh_agent]\nallow = [5]\n");
+        let added = add(&p, "ssh_agent.allow", "SHA256:x").unwrap();
         let notes = added.notes.join("\n");
         assert!(
-            added.ignored && notes.contains("ignoring `binds`"),
+            added.ignored && notes.contains("ignoring `ssh_agent.allow`"),
             "{notes}"
         );
         assert!(!notes.contains(list), "{notes}");

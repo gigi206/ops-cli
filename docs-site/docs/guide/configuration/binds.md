@@ -24,7 +24,9 @@ binds = [
 project gets no bind at all, so it can never obtain a writable one. An unrecognized
 `mode` falls closed to read-only with a warning (a `RW` suggests `rw`), and a table
 without a `path` is skipped on its own with a warning: one bad entry never drops the
-whole layer. A key the table does not know is named in a warning and ignored, so a
+whole layer. What is neither a path nor a table, or a `binds` that is not a list, costs the
+file, since it may have made read-only a path a layer below mounts writable (see
+[Forward compatibility](./#forward-compatibility)). A key the table does not know is named in a warning and ignored, so a
 misspelled `mod = "rw"` leaves the bind read-only and says why.
 
 See also: [Security model](../concepts/security-model) · [The trust gate](../concepts/trust) · [`sbx config edit`](../cli/config).

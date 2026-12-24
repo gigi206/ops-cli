@@ -1678,7 +1678,9 @@ pub(crate) struct RawHostSecret {
     /// Mutually exclusive with `header`, `type` and `prefix`: with a signer, which headers a
     /// request carries and how they are formed is the plugin's manifest to say, and a declaration
     /// that stated both would state two answers to one question.
-    pub(crate) sign: Option<String>,
+    ///
+    /// Read in any shape ([`AnyShape`]): without it, the credential itself would be the header.
+    pub(crate) sign: Option<AnyShape<String>>,
     /// Whether a launch may proceed when this credential does not resolve. Default `false`: the
     /// launch is refused, which is what an interactive session wants for a credential it cannot
     /// work without.
@@ -1702,11 +1704,13 @@ pub(crate) struct RawHostSecret {
     /// A request from any other program is forwarded without the header. This narrows who is handed
     /// the credential; it is not a boundary: a program the cage can run can be made to act for
     /// another, and a bare name is the cage's to give to any file.
-    pub(crate) by: Option<Vec<String>>,
+    ///
+    /// Read in any shape ([`AnyShape`]): without it, every program would be handed the credential.
+    pub(crate) by: Option<AnyShape<Vec<String>>>,
     /// What a request from a program `by` does not name gets: `"bare"` (the default) forwards it
     /// without the header, `"deny"` refuses it with a `403` whose reason is `by-mismatch`. Only
-    /// meaningful beside `by`, and refused without it.
-    pub(crate) by_other: Option<String>,
+    /// meaningful beside `by`, and refused without it. Read in any shape, as `by` is.
+    pub(crate) by_other: Option<AnyShape<String>>,
     /// Every key of this entry sbx does not know, kept so it can be named: one costs the entry,
     /// since it may be a restriction misspelled (`byy`), and only the name says which key that was.
     #[serde(flatten)]
@@ -1895,10 +1899,12 @@ pub(crate) struct RawTask {
     pub(crate) env_allow: Vec<String>,
     /// Whether the caller receives stdout: `"show"` (the default) or `"hide"`. Substitution of
     /// secret values is unconditional and independent of this — `hide` withholds the stream, it is
-    /// not what protects the credential.
-    pub(crate) stdout: Option<String>,
-    /// Whether the caller receives stderr: `"show"` (the default) or `"hide"`.
-    pub(crate) stderr: Option<String>,
+    /// not what protects the credential. Read in any shape ([`AnyShape`]): without it, a stream
+    /// written to be withheld would be shown.
+    pub(crate) stdout: Option<AnyShape<String>>,
+    /// Whether the caller receives stderr: `"show"` (the default) or `"hide"`. Read in any shape, as
+    /// `stdout` is.
+    pub(crate) stderr: Option<AnyShape<String>>,
     /// This task's wall-clock ceiling, overriding `[task.defaults] timeout`.
     pub(crate) timeout: Option<String>,
     /// This task's captured-output ceiling, overriding `[task.defaults] max_output`.
@@ -2054,6 +2060,41 @@ impl<'de> Deserialize<'de> for RawIgnored {
 impl Serialize for RawIgnored {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.collect_map(std::iter::empty::<((), ())>())
+    }
+}
+
+/// The value of a field that restricts the entry holding it, read whatever its shape: what the
+/// field takes, or the fact that it is something else.
+///
+/// Under the field's own type, another shape is a type error, and [`parse_layer`] drops the value of
+/// one with a notice: the entry would stand without what restricts it. Read in any shape, the value
+/// reaches the check of its entry, which leaves the entry out and names the field
+/// ([`Self::typed`]). For a value whose absence widens more than one entry, see [`WIDENING_DROPS`].
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub(crate) enum AnyShape<T> {
+    /// A value of the type the field takes.
+    Typed(T),
+    /// A value of another type, whose content is not kept.
+    Mistyped(RawIgnored),
+}
+
+impl<T> AnyShape<T> {
+    /// What the field `field` holds, when it holds something; or, for a value of another type than
+    /// the `takes` it is documented to take, why the entry is left out.
+    pub(crate) fn typed<'a>(
+        held: Option<&'a Self>,
+        field: &str,
+        takes: &str,
+    ) -> Result<Option<&'a T>, String> {
+        match held {
+            None => Ok(None),
+            Some(AnyShape::Typed(value)) => Ok(Some(value)),
+            Some(AnyShape::Mistyped(_)) => Err(format!(
+                "`{field}` is not of the type it takes, {takes}: nothing says what it was meant to \
+                 restrict"
+            )),
+        }
     }
 }
 
@@ -2493,11 +2534,13 @@ pub(crate) enum NotifyEvents {
 }
 
 /// How deep [`locate_type_error`] will go looking for the key at fault. The schema nests further
-/// than a `[task.<name>].<field>`: an `[app.<name>.network].<field>` is four steps and an
-/// `[app.<name>.task.<t>.exec.<program>].spawn` — the deepest value it takes — is seven. A ceiling
-/// short of that costs the whole sub-table it stopped on, so a mistyped `allow` under an app's
-/// `[network]` took the `mode` beside it, which is the opposite of the rule this search serves.
-const LOCATE_DEPTH: usize = 7;
+/// than a `[task.<name>].<field>`: an `[app.<name>.network].<field>` is four steps, an
+/// `[app.<name>.task.<t>.exec.<program>].spawn` is seven, and a field of an
+/// `[[app.<name>.task.<t>.inject."<host>"]]`, the deepest value it takes, is eight, the element of
+/// the array being a step. A ceiling short of that costs the whole sub-table it stopped on, so a
+/// mistyped `allow` under an app's `[network]` would take the `mode` beside it, which is the
+/// opposite of the rule this search serves.
+const LOCATE_DEPTH: usize = 8;
 
 /// How many bytes of document [`locate_type_error`] may re-read, over one parse of one file, before
 /// it gives up. See [`Budget`].
@@ -2798,8 +2841,9 @@ fn with_location<T: serde::de::DeserializeOwned>(
 /// a person makes one typo — and pretending otherwise would mean guessing. So is a search that
 /// would re-read more than [`LOCATE_BUDGET`] bytes of document, which only a large file needs.
 ///
-/// One mistyped value costs the file too when it is a restriction (see [`WIDENING_DROPS`]): the
-/// rest of the file without it would allow more than the file says.
+/// One mistyped value costs the file too when the rest of it, without that value, could allow more
+/// than the file says: a restriction, or what a layer below grants more widely (see
+/// [`WIDENING_DROPS`]).
 pub(crate) fn parse_layer(bytes: &[u8], dropped: &mut Vec<String>) -> Result<RawConfig, String> {
     // One budget for everything this parse spends searching, the refusal's message included.
     parse_layer_within(bytes, dropped, &mut Budget::full())
@@ -2836,8 +2880,8 @@ fn parse_layer_within(
             let path = render_path(&steps);
             let at = line.map(|n| format!(" (line {n})")).unwrap_or_default();
             return Err(format!(
-                "{first}\n  --> the value at `{path}`{at} is the one at fault; it is a \
-                 restriction, so the file is refused rather than applied without it"
+                "{first}\n  --> the value at `{path}`{at} is the one at fault; without it the \
+                 rest could allow more than the file says, so the file is refused whole"
             ));
         }
         let why = drop_reason(&doc, &steps);
@@ -2921,24 +2965,51 @@ const MAX_RECOVERED_FIELDS: usize = 4;
 /// `ssh_agent.confirm` to signing unasked, `network.websocket_secret` to relaying a secret seen
 /// leaving through a WebSocket, a task's `spawn` to no exec supervision at all, the task defaults'
 /// `nonce` to placeholders a command can forge; a single mistake in
-/// `proc.deny = ["sh", 5]` launched `enforce` with nothing denied. And a posture, whose absence
+/// `proc.deny = ["sh", 5]` launched `enforce` with nothing denied. An `[apps.network]` falls to no
+/// `deny` for any app of the project, and an app's `use` to its bundles' `deny` and `reserve` left
+/// out with their tools. And a posture, whose absence
 /// leaves the layer below in force whatever it is: `network` and `proc` with their `mode`, `gui`,
 /// `gpu`, `audio`, `dbus`, `allow_insecure_http` and `fs.git_writable`; a project's `gpu = "no"`
 /// over a global `gpu = true` ran with the render node open, and a project's
 /// `git_writable = "no"` over a global `true` left the cage writing the hooks the host's git runs. The mistyped value does
 /// not say which side it meant, and the layer below may be the wider, as for a posture written with
-/// the right type that sbx does not recognize, which stops a launch too. Such a value costs the
+/// the right type that sbx does not recognize, which stops a launch too. A project's `[broker.<name>]`
+/// is one, as its `allow` replaces the global one's, and so are `observe.record`, which keeps the
+/// cage's command lines on disk, and `apps.read_project_pool`, granted to a trusted project that
+/// says nothing of it. A broker's `secret` is listed too: without it the broker would start with no
+/// credential, where one that cannot be read keeps it from starting. An app's `network.capture` and
+/// `network.default_methods` amend its profile's, which may keep bodies or open every method. So is
+/// each table that holds one of these beside what it grants: written as a value, or as an array of
+/// tables (`[[proc]]`), it is dropped with all it holds, an `[app.<name>]` with the postures it sets
+/// over the profile's. `binds` may make read-only what a layer below mounts writable, and an entry
+/// whose `mode` alone is mistyped is read-only without it. A `[secret.<host>]` and a `[task.<name>]` are such tables too, dropped with the
+/// `by` or the `stdout` they set over the declaration of the layer below. Such a value costs the
 /// file instead, as two mistakes do, and a file that cannot be read stops a launch, the global
 /// config's and a project's alike.
 ///
 /// The `by` of a reservation is not listed: an entry left without one names no program, and a launch
-/// stops on it. A value that bounds or tunes a posture rather than decides it is not listed either
+/// stops on it. A field whose entry can be left out alone is read in any shape instead ([`AnyShape`]),
+/// as the `by` of a credential is. A value that bounds or tunes a posture rather than decides it is not listed either
 /// (a limit falls to the layer below's). One left off this list is recovered as before, so an
 /// omission costs what it always did.
 ///
 /// Each shape is a path of keys, `*` standing for any one key, and applies alike under an app's
 /// own table (`app.<name>.proc.deny`).
 const WIDENING_DROPS: &[&[&str]] = &[
+    &["app"],
+    &["app", "*"],
+    &["binds"],
+    &["use"],
+    &["apps"],
+    &["apps", "network"],
+    &["apps", "network", "deny"],
+    &["apps", "read_project_pool"],
+    &["broker"],
+    &["broker", "*"],
+    &["broker", "*", "allow"],
+    &["broker", "*", "secret"],
+    &["observe"],
+    &["observe", "record"],
     &["proc"],
     &["proc", "mode"],
     &["proc", "deny"],
@@ -2953,20 +3024,39 @@ const WIDENING_DROPS: &[&[&str]] = &[
     &["network", "reserve"],
     &["network", "reserve", "*"],
     &["network", "websocket_secret"],
+    &["network", "capture"],
+    &["network", "default_methods"],
     &["gui"],
     &["gpu"],
     &["audio"],
     &["dbus"],
     &["allow_insecure_http"],
+    &["secret"],
+    &["secret", "*"],
+    &["ssh_agent"],
     &["ssh_agent", "confirm"],
+    &["task"],
+    &["task", "*"],
     &["task", "*", "spawn"],
     &["task", "defaults", "nonce"],
 ];
 
 /// Whether dropping the value at `steps` would widen the layer: see [`WIDENING_DROPS`].
+///
+/// An element of an array of tables is looked for under the name of the array too: in a `[[proc]]`,
+/// the value at fault is `proc[0]`, and what is dropped with it is the whole `proc`.
 fn widens(steps: &[String]) -> bool {
-    let steps = own_steps(steps);
-    WIDENING_DROPS.iter().any(|shape| has_shape(shape, steps))
+    let named: Vec<String> = steps
+        .iter()
+        .filter(|step| element_index(step).is_none())
+        .cloned()
+        .collect();
+    let of_shape = |steps: &[String]| {
+        WIDENING_DROPS
+            .iter()
+            .any(|shape| has_shape(shape, steps) || has_shape(shape, own_steps(steps)))
+    };
+    of_shape(steps) || of_shape(&named)
 }
 
 /// `steps` from the table of the app that holds them, when one does: a shape applies alike there.
@@ -3590,6 +3680,64 @@ header = \"X-B\"
                 "[app.a]\ncmd = [\"x\"]\n\n[app.a.network]\nwebsocket_secret = 1\n",
                 "app.a.network.websocket_secret",
             ),
+            // Written as an array of tables, the table is dropped with all it holds.
+            ("[[proc]]\nmode = \"enforce\"\n", "proc[0]"),
+            ("[[network]]\nmode = \"deny\"\n", "network[0]"),
+            ("[[fs]]\ndeny = [\".env\"]\n", "fs[0]"),
+            (
+                "[network]\nmode = \"deny\"\n\n[[network.reserve.\"a.test\"]]\nby = [\"git\"]\n",
+                "network.reserve.\"a.test\"[0]",
+            ),
+            ("[[ssh_agent]]\nconfirm = true\n", "ssh_agent[0]"),
+            ("[[task.defaults]]\nnonce = true\n", "task.defaults[0]"),
+            ("[[app.a]]\ngpu = false\n", "app.a[0]"),
+            ("binds = \"/data\"\n", "binds"),
+            ("binds = [\"/data\", 5]\n", "binds"),
+            ("[app.a]\ncmd = [\"x\"]\nbinds = \"/data\"\n", "app.a.binds"),
+            (
+                "[[task.t]]\ncmd = [\"x\"]\nstdout = \"hide\"\n",
+                "task.t[0]",
+            ),
+            ("task = 5\n", "task"),
+            (
+                "[[secret]]\n[secret.\"h.test\"]\nfrom = \"env://K\"\nby = [\"gh\"]\n",
+                "secret[0]",
+            ),
+            ("[secret]\n\"h.test\" = 5\n", "secret.\"h.test\""),
+            (
+                "[app.a.secret]\n\"h.test\" = 5\n",
+                "app.a.secret.\"h.test\"",
+            ),
+            (
+                "[app.a]\ncmd = [\"x\"]\n\n[[app.a.proc]]\nmode = \"enforce\"\n",
+                "app.a.proc[0]",
+            ),
+            ("app = 5\n", "app"),
+            ("[app]\na = 5\n", "app.a"),
+            ("[app.a]\ncmd = [\"x\"]\nuse = \"b\"\n", "app.a.use"),
+            ("apps = 5\n", "apps"),
+            ("[apps]\nnetwork = 5\n", "apps.network"),
+            ("[apps.network]\ndeny = \"a.test\"\n", "apps.network.deny"),
+            (
+                "[apps]\nread_project_pool = \"no\"\n",
+                "apps.read_project_pool",
+            ),
+            ("broker = 5\n", "broker"),
+            ("[broker]\nb = false\n", "broker.b"),
+            ("[[broker.b]]\nallow = []\n", "broker.b[0]"),
+            ("[broker.b]\nallow = \"x\"\n", "broker.b.allow"),
+            ("[broker.b]\nsecret = 5\n", "broker.b.secret"),
+            ("observe = false\n", "observe"),
+            ("[[observe]]\nrecord = false\n", "observe[0]"),
+            ("[observe]\nrecord = \"no\"\n", "observe.record"),
+            (
+                "[app.a]\ncmd = [\"x\"]\n\n[app.a.network]\ncapture = false\n",
+                "app.a.network.capture",
+            ),
+            (
+                "[app.a]\ncmd = [\"x\"]\n\n[app.a.network]\ndefault_methods = \"GET\"\n",
+                "app.a.network.default_methods",
+            ),
         ];
         for (section, path) in refused {
             let text = format!("{section}\n[env]\nKEEPME = \"yes\"\n");
@@ -3598,8 +3746,9 @@ header = \"X-B\"
                 .expect_err(&format!("a mistyped `{path}` costs the file"));
             assert!(dropped.is_empty(), "{path}: {dropped:?}");
             assert!(
-                err.contains(&format!("the value at `{path}`")) && err.contains("restriction"),
-                "the restriction at fault is named: {err}"
+                err.contains(&format!("the value at `{path}`"))
+                    && err.contains("could allow more than the file says"),
+                "the value at fault is named, and why the file goes with it: {err}"
             );
         }
 
@@ -3617,6 +3766,12 @@ header = \"X-B\"
                 "[task.t]\ncmd = [\"make\"]\nspawn = [\"git\"]\n\n[task.t.exec.git]\nspawn = 5\n",
                 "task.t.exec.git.spawn",
             ),
+            ("[apps.network]\nallow = \"a.test\"\n", "apps.network.allow"),
+            (
+                "[apps]\nshare_install_pools = \"yes\"\n",
+                "apps.share_install_pools",
+            ),
+            ("[broker.b]\nsocket = 5\n", "broker.b.socket"),
         ];
         for (section, path) in kept {
             let text = format!("{section}\n[env]\nKEEPME = \"yes\"\n");
@@ -3626,6 +3781,129 @@ header = \"X-B\"
             assert_eq!(cfg.env.get("KEEPME").map(String::as_str), Some("yes"));
             assert_eq!(dropped.len(), 1, "{dropped:?}");
             assert!(dropped[0].contains(&format!("`{path}`")), "{dropped:?}");
+        }
+    }
+
+    /// Every field of the tables a layer restricts by is a shape of [`WIDENING_DROPS`] or is named
+    /// here as one whose absence allows no more than was written: a field added to one of them is
+    /// classed before it ships. The fields read in any shape ([`AnyShape`]) are named here too,
+    /// since a mistyped one is never dropped.
+    #[test]
+    fn every_field_of_a_layer_is_classed_as_a_restriction_or_not() {
+        const TOOLS: &str = "packages accepts_fresh_releases flakes tarball deb appimage binary";
+        const HELD: &str = "env open service notify forward limits seccomp devices rest";
+        // (the struct, where a layer holds it, its fields that are no restriction)
+        let classed: &[(&str, &[&str], &[&str])] = &[
+            (
+                "RawConfig",
+                &[],
+                &[
+                    TOOLS,
+                    HELD,
+                    "nixpkgs distro mise mise_files timezone plugin redact bundle net_group_files",
+                ],
+            ),
+            (
+                "RawApp",
+                &[],
+                &[TOOLS, HELD, "cmd contract provisions folded home_scope"],
+            ),
+            ("RawApps", &["apps"], &["share_install_pools rest"]),
+            ("RawAppsNetwork", &["apps", "network"], &["allow mute rest"]),
+            ("RawBrokerConfig", &["broker", "*"], &["socket rest"]),
+            ("RawObserve", &["observe"], &["rest"]),
+            ("RawSshAgent", &["ssh_agent"], &["allow rest"]),
+            ("RawFs", &["fs"], &["scan_max_kb rest"]),
+            ("ProcTable", &["proc"], &["allow rest"]),
+            (
+                "NetworkTable",
+                &["network"],
+                &[
+                    "allow mute http2 dns_cache_ttl pool idle_timeout max_connections body_max_mb",
+                    "ca_roots capture_max_kb ask_timeout ask_notice stats shared_credential groups",
+                    "rest",
+                ],
+            ),
+            (
+                "RawTaskDefaults",
+                &["task", "defaults"],
+                &["timeout max_output rest"],
+            ),
+            (
+                "RawTask",
+                &["task", "*"],
+                &[
+                    "description cmd params secret inject env env_allow stdout stderr timeout",
+                    "max_output unmask output exec allow deny network packages from_bundle rest",
+                ],
+            ),
+        ];
+        for (name, at, others) in classed {
+            let fields = crate::docs_coverage::struct_fields(include_str!("schema.rs"), name);
+            let others: Vec<&str> = others.iter().flat_map(|o| o.split_whitespace()).collect();
+            for field in &fields {
+                let shape: Vec<&str> = at.iter().copied().chain([field.as_str()]).collect();
+                let restricts = WIDENING_DROPS.contains(&shape.as_slice());
+                assert_ne!(
+                    restricts,
+                    others.contains(&field.as_str()),
+                    "`{field}` of `{name}` is to be a shape of `WIDENING_DROPS` or named here, and \
+                     not both"
+                );
+            }
+            for other in others {
+                assert!(fields.contains(other), "`{name}` has no field `{other}`");
+            }
+        }
+    }
+
+    /// A field of the deepest table a layer holds is dropped alone, and named: an element of an array
+    /// of tables is one step more on the way to it.
+    #[test]
+    fn a_field_of_the_deepest_element_is_dropped_alone() {
+        let text = "\
+[[app.a.task.t.inject.\"h.test\"]]
+from = \"env://A\"
+header = \"X-A\"
+type = \"raw\"
+[[app.a.task.t.inject.\"h.test\"]]
+from = \"env://B\"
+header = \"X-B\"
+type = \"raw\"
+prefix = 5
+";
+        let mut dropped = Vec::new();
+        parse_layer(text.as_bytes(), &mut dropped).expect("the layer loads");
+        assert_eq!(
+            dropped,
+            [
+                "ignoring `app.a.task.t.inject.\"h.test\"[1].prefix` (line 9): it is not the type \
+                 this field takes"
+            ]
+        );
+    }
+
+    /// A field read in any shape is written back as one, so an export keeps the entry left out where
+    /// the file left it out, whatever the value was.
+    #[test]
+    fn a_field_read_in_any_shape_round_trips() {
+        for value in ["5", "true", "{}", "[1]", "1979-05-27"] {
+            let text = format!(
+                "cmd = \"x\"\n[secret.\"h.test\"]\nfrom = \"env://A\"\nby = {value}\n\
+                 by_other = \"deny\"\n[task.t]\ncmd = [\"make\"]\nstdout = {value}\n\
+                 timeout = \"5s\"\n"
+            );
+            let app = parse_app(text.as_bytes()).expect("the profile parses");
+            let hosts = &app.secret.as_ref().expect("the secrets").hosts;
+            let Some(RawHostSecrets::One(entry)) = hosts.get("h.test") else {
+                panic!("one entry: {hosts:?}");
+            };
+            assert_eq!(entry.by, Some(AnyShape::Mistyped(RawIgnored)), "{value}");
+            assert_eq!(entry.by_other, Some(AnyShape::Typed("deny".to_string())));
+            let task = &app.task.as_ref().expect("the tasks").tasks["t"];
+            assert_eq!(task.stdout, Some(AnyShape::Mistyped(RawIgnored)), "{value}");
+            let again = serialize_app(&app).expect("it is written back");
+            assert_eq!(parse_app(again.as_bytes()), Ok(app), "{again}");
         }
     }
 
@@ -3711,6 +3989,14 @@ mod layer_properties {
             &["true", "5"],
             true,
         ),
+        ("capture", &["\"off\"", "\"bodies\""], &["false", "0"], true),
+        (
+            "default_methods",
+            &["[\"GET\"]", "[]"],
+            &["\"GET\"", "[1]"],
+            true,
+        ),
+        ("stats", &["false"], &["\"no\""], false),
         (
             "reserve",
             &["{ \"a.test\" = { by = [\"git\"] } }", "{}"],
@@ -3761,7 +4047,22 @@ mod layer_properties {
     const APP: &[Spec] = &[
         ("cmd", &["[\"x\"]", "\"x\""], &["5"], false),
         ("gpu", &["true"], &["\"on\""], true),
+        ("use", &["[\"b\"]", "[]"], &["\"b\"", "[5]"], true),
     ];
+    const APPS: &[Spec] = &[
+        ("share_install_pools", &["true"], &["\"yes\""], false),
+        ("read_project_pool", &["false"], &["\"no\""], true),
+    ];
+    const APPS_NETWORK: &[Spec] = &[
+        ("allow", &["[\"a.test\"]"], &["\"a.test\""], false),
+        ("deny", &["[\"b.test\"]"], &["\"b.test\"", "[2]"], true),
+    ];
+    const BROKER: &[Spec] = &[
+        ("socket", &["\"/run/s\""], &["5"], false),
+        ("allow", &["[\"x\"]", "[]"], &["\"x\""], true),
+        ("secret", &["\"env://S\""], &["5"], true),
+    ];
+    const OBSERVE: &[Spec] = &[("record", &["true", "false"], &["\"no\""], true)];
 
     /// Every table a generated layer may carry, in the order it is written. The top level comes
     /// first, since a key written after a header belongs to that header's table.
@@ -3772,6 +4073,10 @@ mod layer_properties {
         (&["fs"], FS),
         (&["ssh_agent"], SSH_AGENT),
         (&["env"], ENV),
+        (&["apps"], APPS),
+        (&["apps", "network"], APPS_NETWORK),
+        (&["broker", "b"], BROKER),
+        (&["observe"], OBSERVE),
         (&["task", "defaults"], TASK_DEFAULTS),
         (&["task", "t1"], TASK),
         (&["task", "t2"], TASK),
@@ -3894,14 +4199,18 @@ mod layer_properties {
         bad
     }
 
-    /// The path a drop notice names, split into its keys: a key holding a `.` is quoted.
+    /// The path a drop notice names, split into its keys: a key holding a `.` is quoted, and an
+    /// element of an array of tables stands for the array.
     fn notice_path(notice: &str) -> Vec<String> {
         let path = notice.split('`').nth(1).unwrap_or_default();
         let mut steps = vec![String::new()];
-        let mut quoted = false;
+        let (mut quoted, mut element) = (false, false);
         for c in path.chars() {
             match c {
                 '"' => quoted = !quoted,
+                '[' if !quoted => element = true,
+                ']' if element => element = false,
+                _ if element => {}
                 '.' if !quoted => steps.push(String::new()),
                 c => steps.last_mut().unwrap().push(c),
             }
@@ -3918,16 +4227,31 @@ mod layer_properties {
         let own: Vec<&str> = own.iter().map(String::as_str).collect();
         matches!(
             own.as_slice(),
-            ["proc"]
+            [] | ["app"]
+                | ["use"]
+                | ["apps"]
+                | ["apps", "read_project_pool"]
+                | ["apps", "network"]
+                | ["apps", "network", "deny"]
+                | ["broker"]
+                | ["broker", _]
+                | ["broker", _, "allow" | "secret"]
+                | ["observe"]
+                | ["observe", "record"]
+                | ["proc"]
                 | ["proc", "mode" | "deny"]
                 | ["fs"]
                 | ["fs", "deny" | "readonly" | "scan" | "git_writable"]
                 | ["network"]
                 | ["network", "mode" | "deny" | "reserve" | "websocket_secret"]
+                | ["network", "capture" | "default_methods"]
                 | ["network", "reserve", _]
                 | ["gui" | "gpu" | "audio" | "dbus" | "allow_insecure_http"]
+                | ["ssh_agent"]
                 | ["ssh_agent", "confirm"]
                 | ["task", _, "spawn"]
+                | ["secret" | "task"]
+                | ["secret" | "task", _]
                 | ["task", "defaults", "nonce"]
         )
     }
@@ -3992,7 +4316,8 @@ mod layer_properties {
                     if leaf.restricts {
                         let err = got.expect_err("a mistyped restriction costs the file");
                         prop_assert!(dropped.is_empty(), "{:?}", dropped);
-                        prop_assert!(err.contains(&named) && err.contains("restriction"), "{}", err);
+                        let why = "could allow more than the file says";
+                        prop_assert!(err.contains(&named) && err.contains(why), "{}", err);
                     } else {
                         let without = parse(layer.render(&[], Some(*one)).0.as_bytes());
                         prop_assert_eq!(got, without, "{}", text);

@@ -134,7 +134,9 @@ became the only answer left.
 
 A security field. Honored from the global config or a **trusted** project, and dropped with a
 warning from an untrusted one: whether an agent's command lines are kept on the owner's disk is
-not a decision a project that sbx does not trust gets to make.
+not a decision a project that sbx does not trust gets to make. A `record` that is not a boolean
+costs the file rather than the value, since the layer below may be keeping them (see
+[Forward compatibility](./#forward-compatibility)).
 
 Baseline-only, like [`[redact]`](../secrets/redaction#the-length-floor). The record is a property
 of the session, so an `[app.<name>]` profile does not carry one.

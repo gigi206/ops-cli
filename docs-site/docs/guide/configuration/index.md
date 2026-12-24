@@ -168,13 +168,30 @@ would allow more than it says. `proc.deny`, `fs` and its `deny`, `readonly` and
 `nonce`, at the top of the file or under an app, would each fall back to the permissive
 end: nothing denied, no path closed, a reserved destination open to every program, a
 secret relayed out through a WebSocket, signing without a prompt, a task command free to
-run anything, placeholders a command could forge. A posture, `network` and `proc` with their `mode`,
-`gui`, `gpu`, `audio`, `dbus`, `allow_insecure_http` and `fs.git_writable`, would fall
-back to the layer below, which may be the wider: a project's `gpu = "no"` over a global
-`gpu = true` would leave the render node open, and its `git_writable = "no"` over a
-global `true` would leave the cage writing the hooks your git runs.
+run anything, placeholders a command could forge. So would the `deny` of `[apps.network]`, and
+an app's `use`, whose [bundles](bundles) may carry a `deny`.
+
+`binds` may make read-only a path a layer below mounts writable. An entry whose `mode` alone is
+mistyped is bound read-only, and the file loads.
+
+A posture would fall back to the layer below or to its default, which may be the wider:
+`network` and `proc` with their `mode`, `gui`, `gpu`, `audio`, `dbus`, `allow_insecure_http`,
+`fs.git_writable`, `observe.record`, `apps.read_project_pool`, `network.capture`,
+`network.default_methods` and a [broker](broker)'s `allow` and `secret`. A project's
+`gpu = "no"` over a global `gpu = true` would leave the render node open, and its
+`git_writable = "no"` over a global `true` would leave the cage writing the hooks your git runs.
+
 One mistyped value in any of them costs the file, as two mistakes do, and the message
 names it. A launch is then refused until the value is fixed, whichever file it is in.
+So does the table that holds one of them written as something else than a table, with
+everything it says: `[[proc]]`, which is a list of tables, where `[proc]` belongs,
+`broker.<name> = false`, or a `[secret]`, a `[task]` or one of their entries, which may narrow
+what a layer below declares.
+
+A restriction on one entry costs that entry, and the rest of the file loads: a credential whose
+`by`, `by_other` or `sign` is mistyped is [not used](secret), and neither is a [task](task) whose
+`stdout` or `stderr` is. The declaration of a layer below that the entry was written to replace is
+not used either, since it does not carry the restriction.
 
 The same holds for a restriction of the right type that sbx cannot apply: an `[fs]` entry or
 `scan` pattern it refuses or an `[fs]` key it does not know, a `network.deny` entry it cannot

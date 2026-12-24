@@ -122,9 +122,9 @@ use crate::plugins::PluginRegistry;
 use crate::trust::{self, TrustState};
 use fspolicy::FsPolicy;
 use schema::{
-    NetworkField, NetworkTable, RawApp, RawBind, RawConfig, RawHostSecret, RawHostSecrets,
-    RawInlineFlake, RawSecretDefaults, RawTask, RawTaskDefaults, RawTaskParam, RawTaskSecret,
-    RawTaskSection, SecretFrom,
+    AnyShape, NetworkField, NetworkTable, RawApp, RawBind, RawConfig, RawHostSecret,
+    RawHostSecrets, RawInlineFlake, RawSecretDefaults, RawTask, RawTaskDefaults, RawTaskParam,
+    RawTaskSecret, RawTaskSection, SecretFrom,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -1053,6 +1053,14 @@ impl Resolved {
         // --net deny` — an override that need only restate the posture already in force — injected
         // none of them, and where one shadowed a baseline twin it put the broader baseline value
         // back on the wire. Both silently, since that step also drops the posture warning.
+        //
+        // What an entry of the app's was left out for goes first: the app's own that stand are folded
+        // onto what is left of the baseline.
+        secrets::withdraw_secrets(
+            &mut self.declared_secrets,
+            &mut self.warnings,
+            &app.left_out.secrets,
+        );
         for secret in app.secrets {
             upsert_secret(
                 &mut self.declared_secrets,
@@ -1068,6 +1076,7 @@ impl Resolved {
         // cannot tell apart. No posture check: a task's egress is its own, served by its own
         // per-invocation proxy, so the session's network posture neither enables nor clears it. A
         // replacement is named by where the task was declared, the app or the bundle it pulled in.
+        tasks::withdraw_tasks(&mut self.tasks, &mut self.warnings, &app.left_out.tasks);
         for task in app.tasks {
             let source = tasks::origin_source(&task.origin);
             tasks::upsert_task(&mut self.tasks, &mut self.warnings, &source, task);
@@ -1334,6 +1343,37 @@ impl Resolved {
         if !unapplied.is_empty() {
             unapplied.extend(refused_override_notes(notes));
             return Err(unapplied);
+        }
+        // `[secret]` is read here for the same reason: an entry left out whose `by_other` refuses
+        // the other programs would let their requests through. The notes of the registry are kept
+        // for a launch that goes on; those of the entries are told where they are applied, below.
+        let mut secret_notes = Vec::new();
+        let over_secret = secret.map(|section| {
+            let raw_defaults = section.defaults.as_ref();
+            let defaults = raw_defaults
+                .map(SecretDefaults::from_raw)
+                .unwrap_or_default();
+            let plugins = match crate::store::Layout::from_env() {
+                Some(layout) => PluginRegistry::load(&layout.plugins_dir(), &mut secret_notes),
+                None => PluginRegistry::default(),
+            };
+            (section, defaults, plugins)
+        });
+        let mut let_through = Vec::new();
+        if let Some((section, defaults, plugins)) = &over_secret {
+            apply_secret_section(
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut let_through,
+                OVERRIDE_SOURCE,
+                section.hosts.clone(),
+                defaults,
+                plugins,
+            );
+        }
+        if !let_through.is_empty() {
+            let_through.append(&mut notes);
+            return Err(refused_override_notes(let_through).collect());
         }
         let OverrideScalars {
             network: new_network,
@@ -1616,16 +1656,8 @@ impl Resolved {
         // through the override's own `[secret.defaults]`. The plaintext still never enters the cage
         // (the proxy injects it host-side). The secret↔posture invariant is re-checked against the
         // possibly-just-overridden posture below.
-        if let Some(section) = secret {
-            let defaults = section
-                .defaults
-                .as_ref()
-                .map(SecretDefaults::from_raw)
-                .unwrap_or_default();
-            let plugins = match crate::store::Layout::from_env() {
-                Some(layout) => PluginRegistry::load(&layout.plugins_dir(), &mut self.warnings),
-                None => PluginRegistry::default(),
-            };
+        if let Some((section, defaults, plugins)) = over_secret {
+            self.warnings.append(&mut secret_notes);
             if let Some(raw_defaults) = &section.defaults {
                 warn_resolver_bindings(&mut self.warnings, OVERRIDE_SOURCE, raw_defaults, &plugins);
             }
@@ -1641,6 +1673,7 @@ impl Resolved {
             apply_secret_section(
                 &mut self.declared_secrets,
                 &mut self.warnings,
+                &mut Vec::new(),
                 OVERRIDE_SOURCE,
                 section.hosts.clone(),
                 &defaults,
@@ -1648,6 +1681,7 @@ impl Resolved {
             );
             apply_secret_section(
                 &mut self.secrets,
+                &mut Vec::new(),
                 &mut Vec::new(),
                 OVERRIDE_SOURCE,
                 section.hosts,
@@ -2644,6 +2678,7 @@ fn resolve(
         apply_secret_section(
             &mut secrets,
             &mut warnings,
+            &mut refusals,
             GLOBAL_CONFIG,
             section.hosts,
             &secret_defaults,
@@ -3177,6 +3212,7 @@ fn resolve(
                 apply_secret_section(
                     &mut secrets,
                     &mut warnings,
+                    &mut refusals,
                     PROJECT_CONFIG,
                     section.hosts,
                     &effective,

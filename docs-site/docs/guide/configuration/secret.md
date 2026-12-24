@@ -104,6 +104,12 @@ never sent. `sbx config set` and `sbx config add` therefore refuse to write one,
 key sbx does not know, a host no credential goes to, a `header`, `type`, `prefix`, `name`, `by` or `by_other` that is not
 one, a `sign` beside the `header`, `type` or `prefix` it answers.
 
+Neither is the credential it was written to replace. A project's entry replaces the global config's
+for the same host and header, and an app's replaces both: left out for a fault, it takes the one
+below with it, and a warning says so. A `by` meant to narrow a credential to one program would
+otherwise leave it going to all of them, from the layer below. An entry whose `by_other` is not
+`"bare"` stops the launch instead: the requests it refuses would otherwise go out.
+
 What another file or a plugin decides is written: a `header` or a `type` that a `[secret.defaults]`
 may give, a `key` it may expand, a scheme or a signer that an installed plugin may claim. The write
 then names each credential, and each [task](task) that uses one, that the load now leaves out, with
@@ -114,8 +120,9 @@ A key sbx does not know is one of those faults, where elsewhere in a config it i
 ignored so that a file written for a newer sbx still loads. The rest of the file loads here too,
 and no launch stops, but this entry is dropped and the warning names the key: a misspelled `byy`
 was a [`by`](#held-for-named-programs-by) meant to narrow the credential to some programs, and
-an entry read without it would hand the credential to all of them. In a task's `inject`, the task
-is dropped.
+an entry read without it would hand the credential to all of them. A `by`, a `by_other` or a
+`sign` of the wrong type, `by = "gh"` where a list belongs, costs the entry for the same reason. In a
+task's `inject`, the task is dropped.
 
 A **port** may be a wildcard where a host may not. `api.example.com` sends the credential to
 `443`, `api.example.com:8443` to that port alone, and `api.example.com:*` to every port of that

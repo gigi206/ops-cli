@@ -4037,6 +4037,39 @@ mod tests {
         (apps.remove("demo").unwrap(), fold)
     }
 
+    /// An entry of the app's own stands over its bundle's for the same host or task name before
+    /// either is read: one left out for a fault leaves nothing of the bundle's in its place.
+    #[test]
+    fn an_app_entry_left_out_leaves_no_bundle_entry_in_its_place() {
+        let profile = |by: &str, stdout: &str| {
+            let text = format!(
+                "cmd = \"demo\"\nuse = [\"b\"]\nnetwork = \"deny\"\n[secret.\"h.test\"]\n\
+                 from = \"env://K\"\nheader = \"X-Key\"\ntype = \"raw\"\n{by}[task.t]\n\
+                 cmd = [\"/bin/true\"]\n{stdout}"
+            );
+            schema::parse_app(text.as_bytes()).expect("the profile parses")
+        };
+        let carried = profile("", "");
+        let bundle = RawBundle {
+            secret: carried.secret,
+            task: carried.task,
+            ..RawBundle::default()
+        };
+        for (by, stdout, left) in [
+            ("by = [\"gh\"]\n", "stdout = \"hide\"\n", 1),
+            ("by = \"gh\"\n", "stdout = false\n", 0),
+        ] {
+            let (app, fold) = fold_one(profile(by, stdout), &[("b", bundle.clone())]);
+            let mut global = RawConfig::default();
+            global.app.insert("demo".to_string(), app);
+            let mut resolved = resolve(global, None, &PluginRegistry::default());
+            settle_bundles(&mut resolved, fold);
+            let app = &resolved.apps["demo"];
+            assert_eq!((app.secrets.len(), app.tasks.len()), (left, left), "{by}");
+            assert!(app.secrets.iter().all(|s| s.by == ["gh"]), "{by}");
+        }
+    }
+
     #[test]
     fn a_key_a_bundle_cannot_carry_is_named_against_the_app_that_used_it() {
         // A bundle deliberately holds no `cmd` and no posture, so writing one there is the mistake

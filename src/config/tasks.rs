@@ -46,7 +46,9 @@ use super::*;
 /// Fold one layer's `[task]` section into `out`, validating each entry. A malformed task is dropped
 /// with a warning naming it. A later layer's task with the same name replaces an earlier one
 /// (last-wins) with a warning, mirroring how a redeclared secret behaves — a silent shadow would
-/// make it unclear which command a caller actually gets.
+/// make it unclear which command a caller actually gets. A malformed one takes with it the one it
+/// would have replaced, as a secret's does, and is returned for a layer folded onto another's later
+/// ([`super::apps::LeftOut`]).
 pub(super) fn apply_task_section(
     out: &mut Vec<TaskSpec>,
     warnings: &mut Vec<String>,
@@ -55,7 +57,8 @@ pub(super) fn apply_task_section(
     defaults: &TaskDefaults,
     secret_defaults: &SecretDefaults,
     plugins: &PluginRegistry,
-) {
+) -> Vec<LeftOutTask> {
+    let mut left_out = Vec::new();
     let source = layer.source;
     for (name, raw) in section.tasks {
         let label = super::load::entry_source(source, raw.from_bundle.as_deref()).into_owned();
@@ -71,7 +74,42 @@ pub(super) fn apply_task_section(
                 warnings.extend(interpreters_noted(&label, &name, &task.spawn, &task.exec));
                 upsert_task(out, warnings, &label, task);
             }
-            Err(e) => warnings.push(task_left_out(&label, &name, &e)),
+            Err(e) => {
+                warnings.push(task_left_out(&label, &name, &e));
+                left_out.push(LeftOutTask {
+                    source: label,
+                    name,
+                });
+            }
+        }
+    }
+    withdraw_tasks(out, warnings, &left_out);
+    left_out
+}
+
+/// A task the load left out, which would have replaced one of the same name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LeftOutTask {
+    /// The label of the task, as its own warning names it.
+    source: String,
+    /// Its name.
+    name: String,
+}
+
+/// Take out of `out` each task one of `left_out` would have replaced, and say so.
+pub(super) fn withdraw_tasks(
+    out: &mut Vec<TaskSpec>,
+    warnings: &mut Vec<String>,
+    left_out: &[LeftOutTask],
+) {
+    for LeftOutTask { source, name } in left_out {
+        let held = out.len();
+        out.retain(|task| task.name != *name);
+        if out.len() < held {
+            warnings.push(format!(
+                "{source}: the task `{name}` a layer below declares is not offered either — the one \
+                 left out here was written to replace it"
+            ));
         }
     }
 }
@@ -450,8 +488,8 @@ pub(super) fn validate_task(
         injections,
         env: raw.env,
         env_allow: raw.env_allow,
-        stdout: parse_disposition("stdout", raw.stdout.as_deref())?,
-        stderr: parse_disposition("stderr", raw.stderr.as_deref())?,
+        stdout: parse_disposition("stdout", raw.stdout.as_ref())?,
+        stderr: parse_disposition("stderr", raw.stderr.as_ref())?,
         timeout,
         max_output,
         network,
@@ -1626,7 +1664,7 @@ pub(super) fn parse_output_cap(raw: &str) -> Result<u64, String> {
 pub(super) fn value_faults(raw: &RawTask) -> Vec<(&'static str, String)> {
     let mut faults = Vec::new();
     for (field, value) in [("stdout", &raw.stdout), ("stderr", &raw.stderr)] {
-        let read = parse_disposition(field, value.as_deref());
+        let read = parse_disposition(field, value.as_ref());
         faults.extend(read.err().map(|why| (field, why)));
     }
     faults.extend(ceiling_faults(
@@ -1657,9 +1695,12 @@ fn ceiling_faults(timeout: Option<&str>, max_output: Option<&str>) -> Vec<(&'sta
 
 /// Parse an output disposition, defaulting to `show`. An unknown spelling is an error rather than a
 /// silent default: `stdout = "mask"` (a spelling that no longer exists, since substitution is now
-/// unconditional) must say so instead of quietly showing everything.
-fn parse_disposition(field: &str, raw: Option<&str>) -> Result<OutputDisposition, String> {
-    match raw {
+/// unconditional) must say so instead of quietly showing everything, and so must a `false`.
+fn parse_disposition(
+    field: &str,
+    raw: Option<&AnyShape<String>>,
+) -> Result<OutputDisposition, String> {
+    match AnyShape::typed(raw, field, "\"show\" or \"hide\"")?.map(String::as_str) {
         None | Some("show") => Ok(OutputDisposition::Show),
         Some("hide") => Ok(OutputDisposition::Hide),
         Some(other) => Err(format!(
@@ -2701,9 +2742,33 @@ mod tests {
     #[test]
     fn the_removed_mask_disposition_is_an_explicit_error() {
         let mut raw = raw_task();
-        raw.stdout = Some("mask".into());
+        raw.stdout = Some(AnyShape::Typed("mask".into()));
         let e = validate(raw).unwrap_err();
         assert!(e.contains("show") && e.contains("hide"), "{e}");
+    }
+
+    /// An output written to be withheld in a type the field does not take costs the task, as an
+    /// unknown spelling does: dropped alone, it would leave the stream shown.
+    #[test]
+    fn a_mistyped_disposition_costs_the_task() {
+        for field in ["stdout", "stderr"] {
+            for value in ["false", "0", "[]", "{ hide = true }"] {
+                let text = format!(
+                    "[env]\nKEEPME = \"yes\"\n[task.t]\ncmd = [\"/bin/true\"]\n{field} = {value}\n"
+                );
+                let mut dropped = Vec::new();
+                let raw = crate::config::schema::parse_layer(text.as_bytes(), &mut dropped)
+                    .expect("the file loads");
+                assert!(dropped.is_empty(), "{field} = {value}: {dropped:?}");
+                assert_eq!(raw.env.get("KEEPME").map(String::as_str), Some("yes"));
+                let task = raw.task.expect("the tasks").tasks.remove("t").expect("t");
+                let why = validate(task).expect_err("the task is left out");
+                assert!(
+                    why.contains(&format!("`{field}` is not of the type it takes")),
+                    "{field} = {value}: {why}"
+                );
+            }
+        }
     }
 
     // A task that can hang forever holds a caller and a resolved credential open, so "no timeout"
@@ -2938,7 +3003,7 @@ mod tests {
             header: None,
             value_type: None,
             prefix: None,
-            sign: Some(name.to_string()),
+            sign: Some(AnyShape::Typed(name.to_string())),
             optional: None,
         };
         let task = |plugins: &PluginRegistry| {

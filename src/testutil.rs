@@ -1670,6 +1670,7 @@ pub(crate) fn app_with(packages: Vec<crate::config::Package>) -> crate::config::
         proc_origin: Default::default(),
         home_scope_origin: None,
         warnings: vec![],
+        left_out: Default::default(),
         refusals: Vec::new(),
     }
 }
