@@ -966,9 +966,8 @@ fn resolve_programs(plugin: &CagePlan<'_>) -> io::Result<Vec<Program>> {
         }
         // Both answers are exhausted, so this is the terminal state: name the two remedies, since
         // which one applies is the user's to know. The configured-but-unbuilt case reads as the
-        // second one, and the build that answers it runs at install time only — an install over a
-        // name already taken is refused, so the remedy is the remove-then-install pair that refusal
-        // itself names, not a bare re-run.
+        // second one, and no launch runs the build that answers it, so the command that does is
+        // named.
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
@@ -2838,10 +2837,10 @@ printf 'run-%s' "$n""#,
         let err = run(&bwrap, &p, "test://x", &[]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         let msg = err.to_string();
-        // The terminal state is now BOTH answers exhausted, not just the `PATH` one: a program can
-        // also come from `[plugin.<name>] programs`, provisioned at install. Asserting only the
-        // `PATH` half would keep this green while saying nothing about the branch it is named for,
-        // since the fixture has no config entry either way.
+        // The terminal state is BOTH answers exhausted, not just the `PATH` one: a program can
+        // also come from `[plugin.<name>] programs`, provisioned ahead of a launch. Asserting
+        // only the `PATH` half would keep this green while saying nothing about the branch it is
+        // named for, since the fixture has no config entry either way.
         assert!(
             msg.contains("sbx-no-such-program"),
             "the refusal names the program: {msg}"
@@ -2855,19 +2854,11 @@ printf 'run-%s' "$n""#,
             "the refusal names the second answer, and the config field that supplies it: {msg}"
         );
         assert!(
-            msg.contains("sbx plugins rm") && msg.contains("install the plugin again"),
-            "the refusal names the two-step sequence that turns a configured program into a built \
-             one — a bare re-install is refused over a name already taken: {msg}"
+            msg.contains("build it with `sbx plugins upgrade "),
+            "the refusal names the command that turns a configured program into a built one: {msg}"
         );
     }
 
-    /// The refusal a launch raises for a program it cannot find names a sequence that actually
-    /// builds one. That sequence is `sbx plugins rm <dir>` and then a fresh install, because an
-    /// install over a name already taken is refused — so a bare re-run of the install, which the
-    /// refusal used to name, sends the user to a command that cannot succeed.
-    ///
-    /// Driven through [`resolve_programs`] rather than a whole launch, so the wording is held on
-    /// every host and not only on one where a cage can be built.
     #[test]
     fn a_requisite_outside_the_store_is_refused_rather_than_bound() {
         assert_eq!(
@@ -2942,9 +2933,9 @@ printf 'run-%s' "$n""#,
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
     }
 
-    /// A plugin directory `sbx plugins rm` cannot name — not UTF-8, outside the install-name
-    /// rules, or opening on a `-` — is named in the remedy by its path, written out, to move out of
-    /// the plugins directory by hand: the command given that name, or that path, is refused.
+    /// A plugin directory no install would have named — not UTF-8, outside the install-name rules,
+    /// or opening on a `-` — is named in the remedy by its path, written out, to move out of the
+    /// plugins directory by hand rather than as a word of a command.
     #[test]
     fn the_missing_program_refusal_names_a_directory_rm_cannot_take_by_its_path() {
         use std::os::unix::ffi::OsStrExt;
@@ -2974,7 +2965,7 @@ printf 'run-%s' "$n""#,
                 crate::diag::visible_path(&dir)
             );
             if !msg.contains(&by_hand)
-                || msg.contains("`sbx plugins rm ")
+                || msg.contains("`sbx plugins upgrade ")
                 || !msg.contains("then installing the moved copy")
             {
                 wrong.push(msg);
@@ -2983,8 +2974,14 @@ printf 'run-%s' "$n""#,
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// The refusal a launch raises for a program it cannot find names the command that builds one,
+    /// and no other: an install over a name already taken is refused, and a removal would delete the
+    /// private state the plugin kept.
+    ///
+    /// Driven through [`resolve_programs`] rather than a whole launch, so the wording is held on
+    /// every host and not only on one where a cage can be built.
     #[test]
-    fn the_missing_program_refusal_names_the_remove_then_install_sequence() {
+    fn the_missing_program_refusal_names_the_command_that_builds_it() {
         let dir = TmpDir::new();
         let plugin = plugin_in(
             dir.path(),
@@ -3000,17 +2997,12 @@ printf 'run-%s' "$n""#,
         let msg = err.to_string();
         let dir_name = dir.path().file_name().and_then(|n| n.to_str()).unwrap();
         assert!(
-            msg.contains(&format!("sbx plugins rm {dir_name}")),
-            "the refusal names the installed directory, which is the token `rm` takes: {msg}"
+            msg.contains(&format!("build it with `sbx plugins upgrade {dir_name}`")),
+            "the refusal names the installed directory, which is the token the verb takes: {msg}"
         );
-        assert!(
-            msg.contains("then install the plugin again"),
-            "the refusal names the second step, without which nothing is built: {msg}"
-        );
-        assert!(
-            !msg.contains("sbx plugins install"),
-            "the install verb alone cannot build it — naming it is the defect: {msg}"
-        );
+        for other in ["sbx plugins install", "sbx plugins rm"] {
+            assert!(!msg.contains(other), "`{other}` is not the way: {msg}");
+        }
     }
 
     #[test]

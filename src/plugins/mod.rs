@@ -475,17 +475,17 @@ fn by_hand(dir: &Path) -> String {
 }
 
 /// How the programs `[plugin.<name>] programs` configures for the installed plugin at `dir` are
-/// built, as the clause that follows "build it". Only an install builds them, and an install
-/// refuses a name already installed, so the plugin leaves the plugins directory and is installed
-/// again: with the command where [`removal_token`] finds a token, else moved out by hand from its
-/// path, written out, and installed from where it lands. Moved rather than removed, because a tree
-/// under a name the command does not take was placed by hand, and may be the only copy there is.
+/// built, as the clause that follows "build it": by `sbx plugins upgrade` with the name, which
+/// builds them whether or not there is an upgrade, and leaves the plugin and its private state
+/// where they are. A tree whose directory no install would have named ([`removal_token`] finds
+/// none) is moved out by hand from its path, written out, and installed from where it lands. Moved
+/// rather than removed, because it was placed by hand, and may be the only copy there is.
 pub(crate) fn rebuild_remedy(dir: &Path) -> String {
     match removal_token(dir) {
-        Some(name) => format!("with `sbx plugins rm {name}`, then install the plugin again"),
+        Some(name) => format!("with `sbx plugins upgrade {name}`"),
         None => format!(
-            "by moving {} out of the plugins directory by hand, since `sbx plugins rm` cannot \
-             name it, then installing the moved copy",
+            "by moving {} out of the plugins directory by hand, since no install gives a \
+             directory that name, then installing the moved copy",
             crate::diag::visible_path(dir)
         ),
     }
@@ -1963,7 +1963,7 @@ fn install_inner(
         // has moved past the version they hold — so it earns the two-step way forward rather than
         // a bare collision message. A *different* source is the two-stores-one-name case: name the
         // holder, because "already installed" alone leaves the user guessing which they have.
-        return Err(if held.same_source_as(&origin) {
+        let mut why = if held.same_source_as(&origin) {
             format!(
                 "a plugin named `{name}` is already installed from {} — to replace it, remove it \
                  first with `sbx plugins rm {name}`, then install it again",
@@ -1975,7 +1975,13 @@ fn install_inner(
                  `sbx plugins rm {name}`",
                 held.short()
             )
-        });
+        };
+        // What the command deletes besides the tree is said before it is run: it can be the only
+        // copy of a single-use token.
+        if state_dir_in(layout.data_dir(), OsStr::new(&name)).exists() {
+            why.push_str(" (the removal also deletes the private state the plugin kept)");
+        }
+        return Err(why);
     }
 
     // Refuse a key another installed plugin already claims: placing it would make the registry
@@ -5456,19 +5462,23 @@ mod tests {
         // Both are local installs — the same source — so the refusal offers the way to replace it
         // rather than only naming the collision.
         assert!(err.contains("then install it again"), "{err}");
+        // What the removal deletes besides the tree is named where there is some, and only there.
+        assert!(!err.contains("private state"), "{err}");
+        fs::create_dir_all(state_dir_in(layout.data_dir(), OsStr::new("pass"))).unwrap();
+        let err = install(&layout, &b).unwrap_err();
+        assert!(err.contains("deletes the private state"), "{err}");
     }
 
-    /// The way to rebuild a plugin's configured programs names a way out of the plugins directory
-    /// that works for its directory: `sbx plugins rm` with the name it takes, else the path,
-    /// written out, to move by hand. One row per shape the command refuses, beside the one it
-    /// takes.
+    /// The way to build a plugin's configured programs works for its directory: `sbx plugins
+    /// upgrade` with a name an install gives, else the path, written out, to move by hand. One row
+    /// per shape no install gives, beside the one it does.
     #[test]
-    fn a_rebuild_names_the_way_out_that_works_for_the_directory() {
+    fn a_rebuild_names_the_way_that_works_for_the_directory() {
         use std::os::unix::ffi::OsStrExt;
         let at = |name: &[u8]| Path::new("/d/plugins").join(OsStr::from_bytes(name));
         assert_eq!(
             rebuild_remedy(&at(b"kp-2.x_y")),
-            "with `sbx plugins rm kp-2.x_y`, then install the plugin again"
+            "with `sbx plugins upgrade kp-2.x_y`"
         );
         for name in [
             &b"with space"[..],
@@ -5482,8 +5492,8 @@ mod tests {
             assert_eq!(
                 rebuild_remedy(&dir),
                 format!(
-                    "by moving {} out of the plugins directory by hand, since `sbx plugins rm` \
-                     cannot name it, then installing the moved copy",
+                    "by moving {} out of the plugins directory by hand, since no install gives a \
+                     directory that name, then installing the moved copy",
                     crate::diag::visible_path(&dir)
                 ),
                 "{dir:?}"

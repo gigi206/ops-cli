@@ -58,15 +58,15 @@ into its own store and binds that.
 - **What follows `nix:` must be an attribute**, by the same rule `[packages]` applies to the same
   value: letters, digits, `_`, `-`, `.` and `+`. Anything else is dropped with a warning naming it,
   because that text goes into the nix expression sbx builds the program from.
-- **The build happens at `sbx plugins install`**, not at launch. A plugin is installed once and
-  any project may route a secret through it, so its program belongs to the plugin rather than to
-  a project, and a launch only reads the result. The consequence is worth knowing: adding
-  `programs` **after** installing is not picked up by running `sbx plugins install` again, since
-  an install over a name already taken is refused. Remove the plugin with `sbx plugins rm <name>`,
-  then install it once more. The error a launch raises for a missing program names that sequence,
-  and so does `sbx plugins info`; for a directory placed by hand under a name `sbx plugins rm`
-  does not take, both name its path, written out, to move out of the plugins directory by hand
-  and install from there, since that tree may be the only copy.
+- **The build happens at `sbx plugins install`, and at `sbx plugins upgrade`**, not at launch. A
+  plugin is installed once and any project may route a secret through it, so its program belongs to
+  the plugin rather than to a project, and a launch only reads the result. The consequence is worth
+  knowing: `programs` added **after** installing is built by `sbx plugins upgrade <name>`, whether
+  or not there is anything to upgrade and whatever the plugin was installed from. The plugin and
+  its private state stay in place. The error a launch raises for a missing program names that
+  command, and so does `sbx plugins info`; for a directory placed by hand under a name no install
+  gives, both name its path, written out, to move out of the plugins directory by hand and install
+  from there, since that tree may be the only copy.
 - It uses the **global** nixpkgs pin, never a project's, so one plugin's tool cannot differ
   between the projects that share it.
 - Removing the plugin removes what was built for it.

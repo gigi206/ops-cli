@@ -1305,15 +1305,125 @@ fn every_way_out_a_listing_names_removes_the_plugin_it_stands_beside() {
     assert!(wrong.is_empty(), "{}\n{list}", wrong.join("\n"));
 }
 
-/// A program `[plugin.<name>] programs` configures after the install is built by taking the
-/// plugin out of the plugins directory and installing it again, and the way to build it names a way
-/// out that works. `sbx plugins info` names `sbx plugins rm` with the directory's name where the
-/// command takes it, and the directory, written out, to move out by hand where it does not, outside
-/// the install-name rules. Every remedy it names is carried out: the command run, or the tree moved
-/// and the moved copy installed. An install that cannot read its configuration names the command,
-/// which takes every name an install places.
+/// A `nix` that builds without a network: `build` places a package holding `bin/sbxnosuchprog` in
+/// the store it is given, and links it where it is told to. The channel is pinned under `home`, so
+/// nothing has to be resolved. Answers the variable that puts it in the place of the machine's.
+fn building_nix(dir: &Path, home: &Path) -> (&'static str, PathBuf) {
+    let nix = dir.join("nix");
+    let script = r#"#!/bin/sh
+out=/nix/store/00000000000000000000000000000000-prog
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --store) store=$2; shift ;;
+    --out-link) link=$2; shift ;;
+    build) build=1 ;;
+    esac
+    shift
+done
+[ -n "$build" ] || { echo "nix (Nix) 2.34.0"; exit; }
+mkdir -p "$store$out/bin" && : > "$store$out/bin/sbxnosuchprog" && ln -sfn "$out" "$link" && echo "$out"
+"#;
+    // Written by a child shell, so no descriptor open on it is held across another test's exec.
+    let written = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+        ])
+        .arg(script)
+        .arg(&nix)
+        .status()
+        .expect("spawn /bin/sh");
+    assert!(written.success());
+    std::fs::create_dir_all(home.join("sbx")).unwrap();
+    std::fs::write(home.join("sbx/nixpkgs.lock"), "0".repeat(40)).unwrap();
+    ("SBX_NIX_BIN", nix)
+}
+
+/// An upgrade builds the program the new manifest declares and the configuration names, as an
+/// install does, and answers for a build that fails. Given a name it builds whether or not there is
+/// an upgrade, and `--dry-run` builds nothing. The plugin's private state stays through all of it.
 #[test]
-fn the_way_to_build_a_configured_program_names_a_way_out_that_works() {
+fn an_upgrade_builds_the_programs_configured_for_the_plugin() {
+    if !git_works() {
+        skip_incapable!("skipping: no working git on PATH");
+        return;
+    }
+    let home = TmpDir::new("plugins");
+    let repo = TmpDir::new("plugins");
+    let plugins = repo.path().join("plugins");
+    versioned_plugin(&plugins, "kp", "kp", "1.0.0", "one");
+    let key = home.path().join("signing-key");
+    let (url, pubkey) = signed_store(home.path(), repo.path(), &key, None);
+    run(
+        &[
+            "plugins", "store", "add", "--name", "mine", "--url", &url, "--key", &pubkey,
+        ],
+        home.path(),
+    );
+    run(&["plugins", "store", "install", "mine", "kp"], home.path());
+    std::fs::write(
+        home.path().join("sbx/sbx.toml"),
+        "[plugin.kp]\nprograms = { sbxnosuchprog = \"nix:hello\" }\n",
+    )
+    .unwrap();
+    let token = home.path().join("sbx/plugin-state/kp/token");
+    std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+    std::fs::write(&token, "kept").unwrap();
+
+    versioned_plugin(&plugins, "kp", "kp", "2.0.0", "two");
+    let manifest = plugins.join("kp/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        &manifest,
+        format!("{text}[sandbox]\nstate = true\nprograms = [\"sbxnosuchprog\"]\n"),
+    )
+    .unwrap();
+    signed_store(home.path(), repo.path(), &key, Some("2"));
+    run(&["plugins", "store", "update", "mine"], home.path());
+
+    let (nix_bin, nix) = building_nix(repo.path(), home.path());
+    let upgrade = |nix: &Path, rest: &[&str]| {
+        let mut cmd = sbx(&["plugins", "upgrade"], home.path());
+        both(cmd.args(rest).env(nix_bin, nix))
+    };
+    let link = home.path().join("sbx/gcroots/plugins/kp/sbxnosuchprog");
+    let built = || std::fs::symlink_metadata(&link).is_ok();
+
+    let (code, out, err) = upgrade(&nix, &["--dry-run"]);
+    assert!(code == 0 && !built(), "{code}: {out}{err}");
+    // One that builds nothing: the plugin is upgraded, and the command says what is missing.
+    let (code, out, err) = upgrade(Path::new("/bin/true"), &[]);
+    assert!(out.contains("v1.0.0 → v2.0.0"), "{out}{err}");
+    assert!(
+        code == 1 && err.contains("cannot provision `sbxnosuchprog`"),
+        "{code}: {out}{err}"
+    );
+    // Nothing left to upgrade: only the plugin asked for by name is built.
+    let (code, out, err) = upgrade(&nix, &[]);
+    assert!(code == 0 && !built(), "{code}: {out}{err}");
+    let (code, out, err) = upgrade(&nix, &["kp", "--dry-run"]);
+    assert!(code == 0 && !built(), "{code}: {out}{err}");
+    let (code, out, err) = upgrade(Path::new("/bin/true"), &["kp"]);
+    assert!(
+        code == 1 && err.contains("cannot provision `sbxnosuchprog`"),
+        "{code}: {out}{err}"
+    );
+    let (code, out, err) = upgrade(&nix, &["kp"]);
+    assert!(
+        code == 0 && built() && out.contains("provisioned `sbxnosuchprog`"),
+        "{code}: {out}{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&token).unwrap(), "kept");
+}
+
+/// The way to build a program `[plugin.<name>] programs` configures after the install works. `sbx
+/// plugins info` names `sbx plugins upgrade` with the directory's name where an install could have
+/// given it, and the directory, written out, to move out by hand where none could. Every remedy it
+/// names is carried out: the command run, or the tree moved and the moved copy installed. An install
+/// that cannot read its configuration names the command, which takes every name an install places.
+#[test]
+fn the_way_to_build_a_configured_program_works() {
     let src = TmpDir::new("plugins");
     let forged = "sbx: note: forged";
     let line_break = format!("a\n{forged}");
@@ -1333,16 +1443,19 @@ fn the_way_to_build_a_configured_program_names_a_way_out_that_works() {
             wrong.push(format!("{row}: a line reads as sbx's own:\n{said}"));
         }
         let named = said
-            .split_once("`sbx plugins rm ")
+            .split_once("`sbx plugins upgrade ")
             .and_then(|(_, rest)| rest.split_once('`'));
         match named {
             Some((token, _)) => {
-                let (rm, _, rm_err) = run_both(&["plugins", "rm", token], home);
-                if rm != 0 || dir.exists() {
+                let tools = TmpDir::new("plugins");
+                let (nix_bin, nix) = building_nix(tools.path(), home);
+                let (code, out, err) =
+                    both(sbx(&["plugins", "upgrade", token], home).env(nix_bin, nix));
+                let built = home.join("sbx/gcroots/plugins").join(token);
+                if code != 0 || !built.join("sbxnosuchprog").is_symlink() || !dir.is_dir() {
                     wrong.push(format!(
-                        "{row}: `sbx plugins rm {token}` exits {rm}, the directory stays: \
-                         {}:\n{said}{rm_err}",
-                        dir.exists()
+                        "{row}: `sbx plugins upgrade {token}` exits {code} and does not build \
+                         it:\n{said}{out}{err}"
                     ));
                 }
             }
@@ -1426,6 +1539,11 @@ fn the_way_to_build_a_configured_program_names_a_way_out_that_works() {
             out.status
         ));
     } else {
+        std::fs::write(
+            home.path().join("sbx/sbx.toml"),
+            "[plugin.dash]\nprograms = { sbxnosuchprog = \"nix:hello\" }\n",
+        )
+        .unwrap();
         judge("install", &said, home.path(), &dir, true);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

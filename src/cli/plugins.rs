@@ -822,7 +822,7 @@ fn config_here(consequence: &str) -> Option<crate::config::Resolved> {
     }
 }
 
-/// What `sbx plugins install` says about one program it was configured to provision: found on
+/// What an install or an upgrade says about one program it was configured to provision: found on
 /// `PATH`, or built into sbx's store. Both paths are written out: one is where the program found
 /// on `PATH` really lives, any directory on the machine, and the other the store path a build
 /// produced. The plugin's name passed the install name rule and the program's the program name
@@ -840,45 +840,43 @@ fn provisioned_line(plugin_name: &str, one: &plugins::programs::Provisioned) -> 
     }
 }
 
-/// Build whatever `[plugin.<name>] programs` names for the plugin just placed, and report it.
+/// Build whatever `[plugin.<name>] programs` names for the plugin installed in the directory
+/// `dir_name`, and report it.
 ///
 /// Runs here rather than at launch because a plugin's program is **project-independent**: it is
 /// installed once and any project's secret may route through it, so provisioning it during a launch
 /// would run a project-scoped path to produce a project-independent artifact and re-ask the question
-/// every time. This is also the moment a user expects a build, having just asked for a plugin.
+/// every time. An install runs it, since that is when a user expects a build, and so does an
+/// upgrade, whose new manifest may ask for a program the old one did not. `sbx plugins upgrade
+/// <name>` runs it whatever became of the upgrade, which makes it the way to build an entry added
+/// *after* installing: [`plugins::rebuild_remedy`] names it, and it leaves the plugin's private
+/// state where a removal would delete it.
 ///
-/// An install is the *only* way here, and a bare re-install is not one: a placement over a name
-/// already installed is refused rather than repeated. A `programs` entry added *after* installing
-/// therefore takes the two steps that refusal itself names — `sbx plugins rm <name>`, then
-/// installing it again from its source or its store. [`unbuilt_program_line`] is where that
-/// sequence is put in front of the user.
-///
-/// A build failure fails the command. The install itself already succeeded and is not undone: the
-/// plugin is there, and what could not be built is named so the user can fix the attribute and run
-/// that same two-step sequence. Reporting success over a program the plugin cannot start would only
-/// move the failure to the first secret.
-fn provision_configured_programs(layout: &store::Layout, plugin_name: &str) -> ExitCode {
+/// A build failure fails the command. The placement already succeeded and is not undone: the plugin
+/// is there, and what could not be built is named so the user can fix the attribute and build it
+/// again. Reporting success over a program the plugin cannot start would only move the failure to
+/// the first secret.
+fn provision_configured_programs(layout: &store::Layout, dir_name: &str) -> ExitCode {
     let mut load_warnings = Vec::new();
     let registry = plugins::PluginRegistry::load_quiet(&layout.plugins_dir(), &mut load_warnings);
-    // Looked up by *name*, which is the key `[plugin.<name>]` answers under — and the one key every
-    // plugin type shares. A resolver is indexed by its scheme and the others by their name, but
-    // what is being provisioned here is the manifest's `programs`, which no index is about: every
-    // kind runs a program, so every kind is searched.
-    let Some((programs, dir_name, dir)) = registry
+    // Looked up by directory, which is what the verbs take and what the programs are filed under. The
+    // name the manifest declares, the key `[plugin.<name>]` answers under, may differ in a tree
+    // placed by hand. Every kind runs a program, so every kind is searched.
+    let Some((plugin_name, programs, dir)) = registry
         .resolvers()
-        .find(|p| p.name == plugin_name)
-        .map(|p| (&p.sandbox.programs, p.dir_name(), p.dir.as_path()))
+        .find(|p| p.dir_name() == dir_name)
+        .map(|p| (p.name.as_str(), &p.sandbox.programs, p.dir.as_path()))
         .or_else(|| {
             registry
                 .brokers()
-                .find(|p| p.name == plugin_name)
-                .map(|p| (&p.sandbox.programs, p.dir_name(), p.dir.as_path()))
+                .find(|p| p.dir_name() == dir_name)
+                .map(|p| (p.name.as_str(), &p.sandbox.programs, p.dir.as_path()))
         })
         .or_else(|| {
             registry
                 .signers()
-                .find(|p| p.name == plugin_name)
-                .map(|p| (&p.sandbox.programs, p.dir_name(), p.dir.as_path()))
+                .find(|p| p.dir_name() == dir_name)
+                .map(|p| (p.name.as_str(), &p.sandbox.programs, p.dir.as_path()))
         })
     else {
         return ExitCode::SUCCESS;
@@ -2325,6 +2323,9 @@ fn store_verdict(
 /// fails leaves what was there. That is the whole reason this is a verb and not documentation
 /// telling a user to `rm` and install again: `rm` deletes first, and a failure after it leaves
 /// nothing installed.
+///
+/// A plugin it replaced has its configured programs built, as an install has, and so does the one it
+/// is given by name, replaced or not ([`provision_configured_programs`]).
 fn plugins_upgrade(args: &[OsString]) -> ExitCode {
     let mut name: Option<&str> = None;
     let mut dry_run = false;
@@ -2402,13 +2403,23 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
         }
     }
 
+    // The one asked for by name, whatever becomes of its upgrade: the way to build a program
+    // configured after the install.
+    let build = |dir_name: &str| {
+        dry_run || provision_configured_programs(&layout, dir_name) == ExitCode::SUCCESS
+    };
     if stale.is_empty() {
+        let built = name.is_none_or(build);
         // The claim is only ever about the cached catalogue, so it says so rather than implying a
         // freshness nothing checked.
         outln!(
             "{dim}(compared against the cached catalogues — `sbx plugins store update` re-fetches them){r}"
         );
-        return ExitCode::SUCCESS;
+        return if built {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
 
     let mut failed = 0usize;
@@ -2444,7 +2455,13 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
             Err(why) => {
                 failed += 1;
                 diag::error(&format!("sbx: cannot upgrade `{dir_name}`: {why}"));
+                if name.is_none() {
+                    continue;
+                }
             }
+        }
+        if !build(dir_name) {
+            failed += 1;
         }
     }
     if dry_run {
@@ -2531,8 +2548,8 @@ fn plugins_verify(name: Option<&str>) -> ExitCode {
     // indicator mistaken for a boundary is worse than none.
     diag::error(&format!(
         "sbx: {changed} plugin{} no longer match{} what was installed — reinstall to restore a \
-         known tree (`sbx plugins rm <name>`, then install it again). This detects drift, not an \
-         attacker: the record lives in the same owner-only directory as the plugin",
+         known tree (`sbx plugins rm <name>`, which also deletes the private state the plugin \
+         kept, then install it again). This detects drift, not an attacker: the record lives in the same owner-only directory as the plugin",
         if changed == 1 { "" } else { "s" },
         if changed == 1 { "es" } else { "" },
     ));
@@ -2766,17 +2783,11 @@ fn print_about(
 }
 
 /// The `sbx plugins info` line for a program that `[plugin.<name>] programs` configures and
-/// nothing has built yet, carrying the sequence that builds it.
-///
-/// That sequence is deliberately not "run the install again": `sbx plugins install` takes a
-/// *source directory* rather than an installed plugin's name, and it refuses a name that is
-/// already installed — so both halves of a bare re-install are wrong for the one plugin this line
-/// is ever printed for. What does reach the build is the two-step way out the install's own
-/// refusal names, remove and install again, which comes back through
-/// [`provision_configured_programs`].
+/// nothing has built yet, carrying the way to build it ([`plugins::rebuild_remedy`]), which comes
+/// back through [`provision_configured_programs`].
 fn unbuilt_program_line(program: &str, attr: &str, dir: &Path, err: &str, r: &str) -> String {
     // The program and the attribute are held to a charset where the manifest and the config are
-    // read; the plugin's directory is named as `sbx plugins rm` takes it, or written out.
+    // read; the plugin's directory is named as `sbx plugins upgrade` takes it, or written out.
     format!(
         "{program} -> {err}nix:{attr} configured but not built{r} (build it {})",
         plugins::rebuild_remedy(dir)
@@ -3813,19 +3824,14 @@ mod tests {
     /// The remedy for a program configured after the install has to be one the user can run.
     ///
     /// `sbx plugins install` takes a source directory, not an installed plugin's name, and refuses
-    /// a name that is already installed — so `sbx plugins install <name>`, which this line used to
-    /// print, is refused twice over for the one plugin it is ever printed for. What reaches the
-    /// build is the sequence the install's own refusal names.
+    /// a name that is already installed, and `sbx plugins rm` deletes the private state the plugin
+    /// kept. What builds the program and leaves the rest alone is the upgrade given the name.
     #[test]
-    fn a_program_configured_after_installing_is_told_a_sequence_that_can_run() {
+    fn a_program_configured_after_installing_is_told_a_command_that_can_run() {
         let line = unbuilt_program_line("keepassxc-cli", "keepassxc", Path::new("/d/kp"), "", "");
         assert!(
-            line.contains("sbx plugins rm kp"),
-            "removing first is what makes the install that builds it possible: {line}"
-        );
-        assert!(
-            !line.contains("plugins install kp"),
-            "an install takes a source directory, never an installed name: {line}"
+            line.contains("build it with `sbx plugins upgrade kp`"),
+            "{line}"
         );
         assert!(
             line.contains("nix:keepassxc"),

@@ -204,6 +204,10 @@ sbx plugins upgrade kp                 # one plugin only
 catalogue: hence `store update` first. The installed tree is kept until the new one
 verifies, so a failed upgrade leaves what you had.
 
+An upgrade then builds the [programs](../plugins/configuring) configured for each plugin it
+replaced. Given a name, it builds them whether or not there was anything to replace, which is how
+a program configured after the install gets built.
+
 ### Audit and clean up
 
 ```sh

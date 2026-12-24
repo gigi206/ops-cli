@@ -15,14 +15,13 @@
 //! path to produce a project-independent artifact, and re-ask the question on every launch of every
 //! project; provisioning it lazily inside the resolver would stall the first secret of a launch on a
 //! nix build. `sbx plugins install` is where a user adds a plugin deliberately and where a build is
-//! expected, so that is where it happens. A launch only ever *reads* the out-link, which costs one
-//! `readlink`.
+//! expected, so that is where it happens, and `sbx plugins upgrade` is where the manifest that asks
+//! for the program changes. A launch only ever *reads* the out-link, which costs one `readlink`.
 //!
-//! The consequence is that configuring `programs` **after** installing needs a reinstall, not a new
-//! launch — and not a bare re-run of the install either, which is refused over a name already
-//! taken. The sequence is `sbx plugins rm <name>` and then installing the plugin again, which is
-//! what the fail-closed error a launch raises for a missing program names, and what the
-//! `sbx plugins info` line for a configured-but-unbuilt program names too.
+//! The consequence is that configuring `programs` **after** installing needs a command, not a new
+//! launch: `sbx plugins upgrade <name>`, which builds them for the plugin it is given whether or
+//! not its store lists another build. The fail-closed error a launch raises for a missing program
+//! names it, and so does the `sbx plugins info` line for a configured-but-unbuilt program.
 //!
 //! ## The store the paths come from
 //!

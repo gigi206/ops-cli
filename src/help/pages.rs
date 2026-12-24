@@ -3755,8 +3755,7 @@ pub(super) const PAGES: &[Page] = &[
             `[plugin.<name>] programs` names a `nix:` attribute for it — here rather than at\n\
             launch, since a plugin's program belongs to the plugin and not to any one project.\n\
             A `programs` entry added after installing is not picked up by running this again: an\n\
-            install over a name already taken is refused. Take the sequence that refusal names —\n\
-            `sbx plugins rm <name>`, then install it once more.",
+            install over a name already taken is refused. `sbx plugins upgrade <name>` builds it.",
     },
     Page {
         path: &["plugins", "rm"],
@@ -3794,7 +3793,12 @@ pub(super) const PAGES: &[Page] = &[
             The new tree is staged and verified exactly as an install verifies it, then\n\
             swapped in; the installed plugin is kept until that succeeds, so an upgrade that\n\
             fails leaves what you had. Comparisons read the *cached* catalogue — run\n\
-            `sbx plugins store update` first for a fresh answer.",
+            `sbx plugins store update` first for a fresh answer.\n\
+            \n\
+            The programs `[plugin.<name>] programs` names are then built, as an install builds\n\
+            them, for each plugin replaced. Given a name, they are built whether or not there was\n\
+            anything to replace, whatever the plugin came from: that is how one configured after\n\
+            the install is built. `--dry-run` builds nothing.",
     },
     Page {
         path: &["plugins", "verify"],
