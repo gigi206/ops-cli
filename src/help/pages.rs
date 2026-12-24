@@ -2124,11 +2124,12 @@ pub(super) const PAGES: &[Page] = &[
             bundles folded under it — plus its bundles' install steps and the `mise:` set its\n\
             cage equips. What it leaves alone is everything project-wide: the mise engine, the\n\
             project's `nix:` tools, the task tool pool, the project baseline's packages and the\n\
-            distribution image. It also prunes nothing — dropping a lock entry no layer declares\n\
-            any more is a statement about the project, which a roll narrowed to one app never\n\
-            makes. An app name that selects no work is refused with the reason — unknown,\n\
-            unlaunchable, declaring nothing of its own, or not riding the channel you typed —\n\
-            rather than reported as a clean roll of nothing.\n\
+            distribution image. A `mise:` package of the baseline is the exception: the app's cage\n\
+            equips it too, so the copy in the app's home rolls. The roll also prunes nothing —\n\
+            dropping a lock entry no layer declares any more is a statement about the project, which\n\
+            a roll narrowed to one app never makes. An app name that selects no work is refused with\n\
+            the reason — unknown, unlaunchable, declaring nothing of its own, or not riding the\n\
+            channel you typed — rather than reported as a clean roll of nothing.\n\
             \n\
             Naming ONE app also FORCES the install step, exactly as the `provision` verb does: a\n\
             user who typed the name is asking for that app to be re-installed, not polled. Only\n\
@@ -2174,18 +2175,18 @@ pub(super) const PAGES: &[Page] = &[
             until they end. `all` never includes `self`, and `self` takes neither `--app` nor\n\
             `--project`.\n\
             \n\
-            `-n, --dry-run` RESOLVES EVERY CHANNEL THE ROLL WOULD AND WRITES NO LOCK, and nothing\n\
-            is installed or downloaded. It takes the same target, `--app` and\n\
-            `--project`, so it answers for exactly the roll it precedes, and it reports in that\n\
-            roll's words: `from → to`, what is already current, what would be pinned or pruned.\n\
-            What a version means differs by channel. The nixpkgs channel and the mise engine report\n\
-            a nixpkgs revision, not the version of each package built from it; the `nix:` tools and\n\
-            the `mise:` packages report versions; a `flake:` package reports a revision; the image\n\
-            reports a digest.\n\
+            `-n, --dry-run` RESOLVES EVERY CHANNEL THE ROLL WOULD AND WRITES NO LOCK, and nothing is\n\
+            installed. Resolving a channel or a `flake:` still downloads that repository's source.\n\
+            It takes the same target, `--app` and `--project`, so it answers for exactly the roll it\n\
+            precedes, and it reports in that roll's words: `from → to`, what is already current,\n\
+            what would be pinned or pruned. What a version means differs by channel. The nixpkgs\n\
+            channel and the mise engine report a nixpkgs revision, not the version of each package\n\
+            built from it; the `nix:` tools and the `mise:` packages report versions; a `flake:`\n\
+            package reports a revision; the image reports a digest.\n\
             \n\
             The prebuilt backends (`deb`, `appimage`, `tarball`, `binary`) pin a content hash, and\n\
-            only a download computes one, so a dry run downloads nothing and compares URLs: a source\n\
-            that now names another URL is reported with both, and a URL that did not move is\n\
+            only a download computes one, so a dry run downloads none of them and compares URLs: a\n\
+            source that now names another URL is reported with both, and a URL that did not move is\n\
             reported as unverified, since the bytes behind it may still have changed. A resolve\n\
             command that prints the URL already pinned is reported as unchanged, which is the roll's\n\
             own decision there. It runs with the base tools only, without the project's packages,\n\
@@ -2611,10 +2612,11 @@ pub(super) const PAGES: &[Page] = &[
             app reads the pool `sbx run` fills, whose copy the project's roll moves.\n\n\
             What it leaves alone is everything that belongs to the project rather than to this\n\
             app: the mise engine, the project's `nix:` tools, the task tool pool, the baseline's\n\
-            packages, and the distribution image, which no app can declare. It also prunes\n\
-            nothing — dropping a lock entry no layer declares any more is a statement about the\n\
-            project, and a roll narrowed to one app never makes one, so another app's pin is never\n\
-            touched.\n\n\
+            packages, and the distribution image, which no app can declare. A `mise:` package of the\n\
+            baseline is the exception: this app's cage equips it too, so the copy in its home rolls.\n\
+            The roll also prunes nothing — dropping a lock entry no layer declares any more is a\n\
+            statement about the project, and a roll narrowed to one app never makes one, so another\n\
+            app's pin is never touched.\n\n\
             The install step runs without a further flag and is FORCED past its own guard: naming\n\
             one app is a request to re-install it, not to poll it. Only an unscoped `sbx upgrade`\n\
             leaves each guard in charge, where forcing would mean a cage and a download for every\n\
@@ -2626,7 +2628,7 @@ pub(super) const PAGES: &[Page] = &[
             clean roll of nothing: unknown, never launchable, or declaring no packages and no\n\
             install step of its own.\n\n\
             `-n, --dry-run` reports what this roll would move and does none of it, exactly as\n\
-            `sbx upgrade --app <name> --dry-run`: no lock is written, nothing is downloaded, and the\n\
+            `sbx upgrade --app <name> --dry-run`: no lock is written, nothing is installed, and the\n\
             install step is named rather than run. `sbx upgrade` describes what each channel can and\n\
             cannot report without applying.",
     },
