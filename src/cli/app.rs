@@ -2931,19 +2931,23 @@ fn app_prune(args: &[OsString]) -> ExitCode {
             let pruned = if sweep {
                 sandbox::prune_app_tools(&home.dir, &declared, apply)
             } else {
-                Vec::new()
+                sandbox::Taken::nothing()
             };
             let taken = if reset {
                 sandbox::reset_home(&home.dir, apply)
             } else if drop.is_empty() {
-                Vec::new()
+                sandbox::Taken::nothing()
             } else {
                 sandbox::drop_home_entries(&home.dir, &drop, apply)
             };
+            let location = home_location(home);
+            for failed in [&pruned.failed, &taken.failed] {
+                report_failed(failed, app_name, &location, &mut had_error);
+            }
+            let (pruned, taken) = (pruned.gone, taken.gone);
             if pruned.is_empty() && taken.is_empty() {
                 continue;
             }
-            let location = home_location(home);
             // Under `--all` the app has to be named, or a line cannot be attributed; named, the
             // heading would repeat what the command line already said.
             if all {
@@ -2977,11 +2981,13 @@ fn app_prune(args: &[OsString]) -> ExitCode {
         // would leave the app equipped in some projects and bare in others.
         if reset {
             for pool in app_pools_or_say(layout.data_dir(), app_name, &mut had_error) {
+                let location = pool_location(&pool.project_id);
                 let taken = sandbox::reset_home(&pool.dir, apply);
+                report_failed(&taken.failed, app_name, &location, &mut had_error);
+                let taken = taken.gone;
                 if taken.is_empty() {
                     continue;
                 }
-                let location = pool_location(&pool.project_id);
                 if all {
                     outln!("{n}{app_name}{r} {dim}{location}:{r}");
                 } else {
@@ -3052,14 +3058,10 @@ fn app_prune(args: &[OsString]) -> ExitCode {
                 &specs,
                 apply,
             );
-            report_stale(
-                &stale_versions,
-                app_name,
-                &home_location(home),
-                all,
-                &pal,
-                &mut totals,
-            );
+            let where_ = home_location(home);
+            report_failed(&stale_versions.failed, app_name, &where_, &mut had_error);
+            let stale_versions = stale_versions.gone;
+            report_stale(&stale_versions, app_name, &where_, all, &pal, &mut totals);
         }
         // A per-project pool is governed by two files: the app's own activation record, which is
         // app-global and stays in its home, and the project's mise file, where a `mise use` without
@@ -3110,6 +3112,8 @@ fn app_prune(args: &[OsString]) -> ExitCode {
             let stale_versions =
                 sandbox::prune_stale_versions(&pool.dir, Path::new("installs"), &specs, apply);
             let where_ = pool_location(&pool.project_id);
+            report_failed(&stale_versions.failed, app_name, &where_, &mut had_error);
+            let stale_versions = stale_versions.gone;
             report_stale(&stale_versions, app_name, &where_, all, &pal, &mut totals);
         }
     }
@@ -3290,6 +3294,18 @@ fn home_location(home: &sandbox::inspect::AppHome) -> String {
 /// [`home_location`] names a home.
 fn pool_location(project_id: &str) -> String {
     format!("project {} mise pool", diag::visible(project_id))
+}
+
+/// Name what a prune could not take at `location` of an app, one line each, and mark the run failed.
+/// A removal can fail part-way, so what is named is still there without being all it was.
+fn report_failed(failed: &[std::io::Error], app_name: &str, location: &str, had_error: &mut bool) {
+    for e in failed {
+        diag::error(&format!(
+            "sbx app prune: {}, {location}: {e}",
+            diag::visible(app_name)
+        ));
+        *had_error = true;
+    }
 }
 
 /// Print one pool's stale versions and fold them into the run's totals. Written once because the

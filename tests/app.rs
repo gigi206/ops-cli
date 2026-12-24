@@ -1797,6 +1797,74 @@ fn prune_stale_keeps_in_a_home_what_a_projects_mise_file_asks_for() {
     }
 }
 
+/// What `--yes` could not remove is named and fails the run, wherever it is and whichever form of
+/// `prune` came to it: an app whose state is all still there is not one with nothing to prune.
+#[test]
+fn a_prune_names_what_it_could_not_remove_and_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |at: &std::path::Path, m| {
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    let home = "sbx/apps/demo-app/home";
+    let installs = "sbx/apps/demo-app/home/.local/share/mise/installs";
+    let keep = "sbx/apps/demo-app/home/.local/share/mise/installs/aqua-demo-keep";
+    let pool = "sbx/projects/testproj/apps/demo-app/mise";
+    let pool_keep = "sbx/projects/testproj/apps/demo-app/mise/installs/aqua-demo-keep";
+    for (args, closed, named) in [
+        (
+            &["--reset"][..],
+            home,
+            "global home: cannot remove `.local`",
+        ),
+        (
+            &["--drop", ".local"],
+            home,
+            "global home: cannot remove `.local`",
+        ),
+        (&[], installs, "global home: cannot remove `pipx:orphan`"),
+        (
+            &["--stale"],
+            keep,
+            "global home: cannot remove `aqua:demo/keep@1.0.0`",
+        ),
+        (
+            &["--reset"],
+            pool,
+            "project testproj mise pool: cannot remove `installs`",
+        ),
+        (
+            &["--stale"],
+            pool_keep,
+            "project testproj mise pool: cannot remove `aqua-demo-keep@1.0.0`",
+        ),
+    ] {
+        let fx = fixture_with_a_leftover();
+        fx.write_home_mise_config("demo-app", "[tools]\n\"aqua:demo/keep\" = \"2.0.0\"\n");
+        fx.install_pool_tool("demo-app", "testproj", "aqua-demo-keep", "1.0.0");
+        let marker = fx.data_home.path().join("sbx/projects/testproj/project");
+        std::fs::write(&marker, fx.proj.path().as_os_str().as_bytes()).unwrap();
+        let closed = fx.data_home.path().join(closed);
+        mode(&closed, 0o500);
+        if std::fs::write(closed.join("probe"), "").is_ok() {
+            skip_incapable!("running as root, which writes in a directory its mode refuses");
+            return;
+        }
+        let out = fx.run(&[&["app", "prune", "demo-app", "--yes"], args].concat());
+        mode(&closed, 0o700);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", text(&out));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(&format!("sbx app prune: demo-app, {named}")),
+            "{args:?}: {err}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("to prune."),
+            "{args:?}: {}",
+            text(&out)
+        );
+    }
+}
+
 /// The project's apps are listed to find those neighbours. A listing that cannot be read leaves the
 /// pool alone and says so: read as no neighbours, it would delete what one of them asks to keep.
 #[test]

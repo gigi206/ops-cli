@@ -617,8 +617,13 @@ downloads sit side by side and their names do not tell them apart. sbx lists wha
 and removes what you name.
 
 A name that resolves outside the home is skipped rather than followed, including one whose
-parent turned out to be a symlink. A name that is not there reports nothing. It previews by
+parent turned out to be a symlink. A link that stays in the home is taken itself, at the size of a
+link, and what it points at stays. A name that is not there reports nothing. It previews by
 default, like every other form of `prune`.
+
+Whichever form it takes, a prune names on stderr each entry it could not remove and each directory
+it could not look into, and exits 1. An entry named that way may be left in part, since a removal
+can be refused half-way through a tree.
 
 ### Resetting an app
 

@@ -1707,32 +1707,6 @@ where
     Ok(apps.into_values().collect())
 }
 
-/// `candidate`'s real path, or `None` when it does not exist or resolves outside `root`.
-///
-/// The containment rule `super::fsmask::admit` applies to a project-declared path, applied here to a
-/// path under a **cage-owned home**. Every component is resolved (`canonicalize` follows the whole
-/// chain), so a symlink planted at any depth is caught rather than only one at the leaf — which is
-/// the difference that matters, since a name reaching a nested entry has components the cage owns
-/// above the one it points at.
-///
-/// **This admits a name; it does not confine the removal that follows.** What it returns is a path,
-/// and a path is re-resolved by every syscall handed it — so between this answer and a removal
-/// acting on it, the cage can replace a component and send that removal elsewhere. The window is not
-/// a matter of instructions: the callers below size the trees they are about to remove first, and a
-/// walk of a large tree is the whole of it. Confinement is held by [`open_beneath`], which resolves
-/// once into a descriptor and never consults the name again; this stays the admission rule, and the
-/// source of the path a size is read from.
-///
-/// `None` for an absent path is not a refusal: a home with no mise data has nothing to prune, and
-/// that is the ordinary case rather than an error. A path that resolves outside `root` returns
-/// `None` too — the caller then does nothing at all, which is the fail-closed answer for a verb
-/// whose only action is to delete.
-fn contained_in(root: &Path, candidate: &Path) -> Option<PathBuf> {
-    let root = root.canonicalize().ok()?;
-    let real = candidate.canonicalize().ok()?;
-    real.starts_with(&root).then_some(real)
-}
-
 /// Open `name` as a directory, refusing a symlink at that component — relative to `parent` when one
 /// is given, and from the filesystem root otherwise.
 pub(crate) fn open_dir_nofollow(
@@ -1849,6 +1823,51 @@ fn unlink_at(dir: &OwnedFd, name: &std::ffi::CStr, is_dir: bool) -> io::Result<(
     Ok(())
 }
 
+/// What a sweep of an app's home or pool took, or would take, and what it could not.
+pub(crate) struct Taken<T> {
+    pub(crate) gone: Vec<T>,
+    /// Each names what it is about: an entry that is still there, whole or in part, or a directory
+    /// that could not be looked into, whose entries were neither listed nor taken.
+    pub(crate) failed: Vec<io::Error>,
+}
+
+impl<T> Taken<T> {
+    pub(crate) fn nothing() -> Self {
+        Self {
+            gone: Vec::new(),
+            failed: Vec::new(),
+        }
+    }
+}
+
+/// `e`, met removing `name`, as an error that names it.
+fn unremoved(name: &str, e: io::Error) -> io::Error {
+    let name = crate::diag::visible(name);
+    io::Error::new(e.kind(), format!("cannot remove `{name}`: {e}"))
+}
+
+/// The directory at `at` as `opened`, for a sweep to go through, or `None` when there is none to go
+/// through: nothing at that name, or something no launch left there, a link above all, which is
+/// left as it is. One that is there and cannot be opened goes to `failed`.
+fn swept_dir(
+    opened: io::Result<OwnedFd>,
+    at: &Path,
+    failed: &mut Vec<io::Error>,
+) -> Option<OwnedFd> {
+    let e = match opened {
+        Ok(dir) => return Some(dir),
+        Err(e) => e,
+    };
+    let none_there = matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    ) || super::cagedir::wrong_kind_found(&e).is_some();
+    if !none_there {
+        failed.push(unreadable(at, e));
+    }
+    None
+}
+
 /// One mise tool `sbx app prune` would remove (or removed) from an app home — a tool the app's
 /// config does not declare (a leftover from a former profile, or one pulled in by hand).
 pub(crate) struct PrunedTool {
@@ -1864,7 +1883,7 @@ pub(crate) struct PrunedTool {
 /// (so it does not re-equip at the next launch) its entry is dropped from the home's
 /// `<home>/.config/mise/config.toml` `[tools]`. With `apply = false` nothing is removed — the return
 /// is the preview of what would go. Read-only when previewing; a targeted cleanup when applying.
-pub(crate) fn prune_app_tools(home: &Path, declared: &[&str], apply: bool) -> Vec<PrunedTool> {
+pub(crate) fn prune_app_tools(home: &Path, declared: &[&str], apply: bool) -> Taken<PrunedTool> {
     // `home` is the cage's own `$HOME` (a plain writable `Mount::Bind`), so `.local`, `.local/share`,
     // `.local/share/mise` and `installs` are ordinary directories untrusted in-cage code owns and can
     // replace with a symlink. [`force_remove_dir_all`]'s guard is about the root it is *handed* — it
@@ -1876,14 +1895,13 @@ pub(crate) fn prune_app_tools(home: &Path, declared: &[&str], apply: bool) -> Ve
     // the listing and every removal go through that descriptor. Resolving it to a path instead would
     // be true only at the instant of the answer: `tree_size` walks each candidate before it goes, and
     // a name re-resolved after that walk is a name the cage has had a walk's worth of time to move.
-    let Some(installs) = contained_in(home, &home.join(".local/share/mise/installs")) else {
-        return Vec::new();
-    };
-    let Ok(root) = open_beneath(home, Path::new(".local/share/mise/installs")) else {
-        return Vec::new();
+    let mut taken = Taken::nothing();
+    let installs = home.join(".local/share/mise/installs");
+    let opened = open_beneath(home, Path::new(".local/share/mise/installs"));
+    let Some(root) = swept_dir(opened, &installs, &mut taken.failed) else {
+        return taken;
     };
     let listing = PathBuf::from(format!("/proc/self/fd/{}", root.as_raw_fd()));
-    let mut pruned = Vec::new();
     let mut removed_any = false;
     for tool in super::inspect::mise_installed_in(&listing) {
         if declared.iter().any(|d| tool.is(d)) {
@@ -1900,12 +1918,13 @@ pub(crate) fn prune_app_tools(home: &Path, declared: &[&str], apply: bool) -> Ve
         // since it is named as gone on every run. With `apply` off this is a plan, and every
         // candidate belongs in it.
         if apply {
-            if remove_child(&root, std::ffi::OsStr::new(&tool.dir_name)).is_err() {
+            if let Err(e) = remove_child(&root, std::ffi::OsStr::new(&tool.dir_name)) {
+                taken.failed.push(unremoved(tool.label(), e));
                 continue;
             }
             removed_any = true;
         }
-        pruned.push(PrunedTool {
+        taken.gone.push(PrunedTool {
             token: tool.label().to_string(),
             bytes,
         });
@@ -1923,7 +1942,7 @@ pub(crate) fn prune_app_tools(home: &Path, declared: &[&str], apply: bool) -> Ve
             crate::diag::visible_path(&home.join(".config/mise/config.toml"))
         ));
     }
-    pruned
+    taken
 }
 
 /// What the mise files that govern a pool ask for: the version specs of each tool, by its
@@ -2101,12 +2120,13 @@ pub(crate) fn prune_stale_versions(
     rel: &Path,
     wanted: &ToolSpecs,
     apply: bool,
-) -> Vec<PrunedVersion> {
+) -> Taken<PrunedVersion> {
     use std::os::unix::ffi::OsStrExt;
 
-    let mut pruned = Vec::new();
-    let Ok(root) = open_beneath(anchor, rel) else {
-        return pruned;
+    let mut taken = Taken::nothing();
+    let pool = anchor.join(rel);
+    let Some(root) = swept_dir(open_beneath(anchor, rel), &pool, &mut taken.failed) else {
+        return taken;
     };
     let listing = PathBuf::from(format!("/proc/self/fd/{}", root.as_raw_fd()));
     for tool in super::inspect::mise_installed_in(&listing) {
@@ -2116,7 +2136,9 @@ pub(crate) fn prune_stale_versions(
         let Ok(name) = std::ffi::CString::new(tool.dir_name.as_bytes()) else {
             continue;
         };
-        let Ok(tool_fd) = open_dir_nofollow(Some(&root), &name) else {
+        let opened = open_dir_nofollow(Some(&root), &name);
+        let at = pool.join(&tool.dir_name);
+        let Some(tool_fd) = swept_dir(opened, &at, &mut taken.failed) else {
             continue;
         };
         let tool_dir = PathBuf::from(format!("/proc/self/fd/{}", tool_fd.as_raw_fd()));
@@ -2143,8 +2165,12 @@ pub(crate) fn prune_stale_versions(
         // as prunable on every dry run — and would not match the raw name an alias link resolves
         // to either. The same distinction `InstalledTool::dir_name` draws for the tool directory.
         // The report carries the sanitised form; the filesystem sees the name as it is written.
-        let Ok(entries) = std::fs::read_dir(&tool_dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&tool_dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                taken.failed.push(unreadable(&at, e));
+                continue;
+            }
         };
         let mut versions: Vec<std::ffi::OsString> = entries
             .flatten()
@@ -2159,19 +2185,21 @@ pub(crate) fn prune_stale_versions(
             }
             let bytes = tree_size(&tool_dir.join(&version));
             if apply {
-                if remove_child(&tool_fd, &version).is_err() {
+                if let Err(e) = remove_child(&tool_fd, &version) {
+                    let version = format!("{}@{name}", tool.label());
+                    taken.failed.push(unremoved(&version, e));
                     continue;
                 }
                 drop_dangling_aliases(&tool_fd);
             }
-            pruned.push(PrunedVersion {
+            taken.gone.push(PrunedVersion {
                 token: tool.label().to_string(),
                 version: crate::sandbox::sanitize(&name),
                 bytes,
             });
         }
     }
-    pruned
+    taken
 }
 
 /// Remove the alias symlinks in a tool's install directory whose target no longer exists. mise
@@ -2210,10 +2238,11 @@ pub(crate) struct DroppedEntry {
 /// name reveals. So this removes what it is told to, and the safety is in the caller asking twice
 /// rather than in a rule about which names are safe.
 ///
-/// Every candidate is admitted through [`contained_in`]: a name climbing out with `..`, or one whose
-/// parent the cage replaced with a link, resolves outside the home and is skipped rather than
-/// followed. A name that does not exist reports nothing, which is not an error — a home that never
-/// held it is the ordinary case.
+/// A name is admitted from where it resolves: one climbing out with `..`, one whose parent the cage
+/// replaced with a link, and a link that leads out of the home are skipped rather than followed. A
+/// name that does not exist reports nothing, which is not an error — a home that never held it is
+/// the ordinary case. A link admitted is an entry of its own, one that leads nowhere included: its
+/// size is the link's, and what it points at stays unless it is named too.
 ///
 /// Admission is not what confines the removal, though. A `rel` reaching a nested entry
 /// (`.local/share/pnpm`) has components above it the cage owns, the entry is *sized* before it is
@@ -2224,23 +2253,58 @@ pub(crate) struct DroppedEntry {
 /// A name nested inside another named entry is dropped from the list, because the sizes come from
 /// one walk and a part inside a part would be counted by neither correctly. The outer one removes
 /// it anyway.
-pub(crate) fn drop_home_entries(home: &Path, rels: &[String], apply: bool) -> Vec<DroppedEntry> {
-    let mut named: Vec<Named> = Vec::new();
+pub(crate) fn drop_home_entries(home: &Path, rels: &[String], apply: bool) -> Taken<DroppedEntry> {
+    let mut failed = Vec::new();
+    // What is not there is nothing to take; anything else that stops the look is said.
+    let mut there = |looked: io::Result<PathBuf>, at: &Path| match looked {
+        Ok(path) => Some(path),
+        Err(e) => {
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) {
+                failed.push(unreadable(at, e));
+            }
+            None
+        }
+    };
+    let Some(real_home) = there(home.canonicalize(), home) else {
+        return Taken {
+            gone: Vec::new(),
+            failed,
+        };
+    };
+    let mut admitted = Vec::new();
     for rel in rels {
         let (Some(parent), Some(name)) = (Path::new(rel).parent(), Path::new(rel).file_name())
         else {
             continue;
         };
-        let Some(path) = contained_in(home, &home.join(rel)) else {
+        let at = home.join(parent);
+        let Some(at) = there(at.canonicalize(), &at) else {
             continue;
         };
-        let Ok(dir) = open_beneath(home, parent) else {
+        let path = at.join(name);
+        let leads_out = path
+            .canonicalize()
+            .is_ok_and(|to| !to.starts_with(&real_home));
+        if !at.starts_with(&real_home) || leads_out {
+            continue;
+        }
+        if there(path.symlink_metadata().map(|_| path.clone()), &path).is_some() {
+            admitted.push((rel, parent, path, name));
+        }
+    }
+    let mut named: Vec<Named> = Vec::new();
+    for (rel, parent, path, name) in admitted {
+        let opened = open_beneath(home, parent);
+        let Some(dir) = swept_dir(opened, &home.join(parent), &mut failed) else {
             continue;
         };
         named.push(Named {
             rel: rel.clone(),
             path,
-            dir,
+            dir: std::rc::Rc::new(dir),
             name: name.to_owned(),
         });
     }
@@ -2253,7 +2317,7 @@ pub(crate) fn drop_home_entries(home: &Path, rels: &[String], apply: bool) -> Ve
         }
         kept.push(entry);
     }
-    remove_named(home, kept, apply)
+    remove_named(&real_home, kept, apply, failed)
 }
 
 /// Remove everything a home holds, leaving the home itself — `sbx app prune --reset`.
@@ -2265,37 +2329,47 @@ pub(crate) fn drop_home_entries(home: &Path, rels: &[String], apply: bool) -> Ve
 /// An entry holding nothing is reported all the same, unlike in
 /// [`super::inspect::home_composition`], which drops it: there the zero says the entry is not worth
 /// a line, here it says the entry goes.
-pub(crate) fn reset_home(home: &Path, apply: bool) -> Vec<DroppedEntry> {
-    let Some(real_home) = contained_in(home, home) else {
-        return Vec::new();
-    };
+///
+/// A home that is there and cannot be listed is a failure, never an empty one.
+pub(crate) fn reset_home(home: &Path, apply: bool) -> Taken<DroppedEntry> {
+    let mut taken = Taken::nothing();
     // The home is listed and emptied through one descriptor, opened before the sizing walk. Every
     // name here is a single component, so what a name could reach is not the exposure — the exposure
     // is the entry itself being renamed away and a link left in its place while the sizing runs, and
     // a descriptor plus `unlinkat` is what that cannot move.
-    let Ok(dir) = open_beneath(home, Path::new("")) else {
-        return Vec::new();
+    let opened = open_beneath(home, Path::new("")).and_then(|dir| {
+        let listing = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        Ok((home.canonicalize()?, std::fs::read_dir(listing)?, dir))
+    });
+    let (real_home, entries, dir) = match opened {
+        Ok(opened) => opened,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                taken.failed.push(unreadable(home, e));
+            }
+            return taken;
+        }
     };
-    let listing = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-    let Ok(entries) = std::fs::read_dir(&listing) else {
-        return Vec::new();
-    };
-    let mut names: Vec<OsString> = entries.flatten().map(|e| e.file_name()).collect();
+    let mut names: Vec<OsString> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => names.push(entry.file_name()),
+            Err(e) => taken.failed.push(unreadable(home, e)),
+        }
+    }
     names.sort();
-    let mut named: Vec<Named> = Vec::new();
-    for name in names {
-        let Ok(dir) = dir.try_clone() else {
-            continue;
-        };
-        named.push(Named {
+    let dir = std::rc::Rc::new(dir);
+    let named = names
+        .into_iter()
+        .map(|name| Named {
             // The cage chose this name, and the report prints it; the removal goes by `name`.
             rel: crate::sandbox::sanitize(&name.to_string_lossy()),
             path: real_home.join(&name),
-            dir,
+            dir: std::rc::Rc::clone(&dir),
             name,
-        });
-    }
-    remove_named(&real_home, named, apply)
+        })
+        .collect();
+    remove_named(&real_home, named, apply, taken.failed)
 }
 
 /// One entry a removal was asked for, resolved both ways it has to be.
@@ -2307,32 +2381,39 @@ struct Named {
     /// under it costs a miscounted byte, never a deletion somewhere else.
     path: PathBuf,
     /// The directory holding the entry, opened before any sizing, and the entry's own name in it.
-    /// The removal goes through these two and never through `path`.
-    dir: OwnedFd,
+    /// The removal goes through these two and never through `path`. The entries of one directory
+    /// share its descriptor: a home can hold more of them than a process may have files open.
+    dir: std::rc::Rc<OwnedFd>,
     name: OsString,
 }
 
 /// The removal both entry points share: size the whole set in one walk, then take each and report
-/// only what actually went.
+/// only what actually went, beside what did not, which is added to `failed`.
 ///
 /// One walk rather than one per entry, so a file linked into two of them is counted once: two
 /// entries of a home may share a file, and sizing them apart would report those bytes twice. That
 /// walk is also the window this is written around — it is why each entry arrives holding a
 /// descriptor rather than a name to be resolved again once the walk is done.
-fn remove_named(root: &Path, named: Vec<Named>, apply: bool) -> Vec<DroppedEntry> {
+fn remove_named(
+    root: &Path,
+    named: Vec<Named>,
+    apply: bool,
+    mut failed: Vec<io::Error>,
+) -> Taken<DroppedEntry> {
     let paths: Vec<PathBuf> = named.iter().map(|entry| entry.path.clone()).collect();
     let (_, sizes) = tree_usage_parts(root, &paths);
-    let mut dropped = Vec::new();
+    let mut gone = Vec::new();
     for (entry, size) in named.into_iter().zip(sizes) {
-        if apply && remove_child(&entry.dir, &entry.name).is_err() {
+        if apply && let Err(e) = remove_child(&entry.dir, &entry.name) {
+            failed.push(unremoved(&entry.rel, e));
             continue;
         }
-        dropped.push(DroppedEntry {
+        gone.push(DroppedEntry {
             rel: entry.rel,
             bytes: size.bytes,
         });
     }
-    dropped
+    Taken { gone, failed }
 }
 
 /// Remove from the mise `config.toml` of `home` every `[tools]` entry whose token the app does not
@@ -3527,7 +3608,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, home.join(".local/share/mise/installs")).unwrap();
 
         // Nothing under `outside` is declared, so every entry would have been pruned.
-        let pruned = prune_app_tools(&home, &[], true);
+        let pruned = prune_app_tools(&home, &[], true).gone;
 
         assert!(
             pruned.is_empty(),
@@ -3568,7 +3649,7 @@ mod tests {
         std::fs::create_dir_all(installs.join(planted).join("1.0")).unwrap();
         std::fs::write(installs.join(planted).join("1.0").join("bin"), b"x").unwrap();
 
-        let pruned = prune_app_tools(&home, &[], true);
+        let pruned = prune_app_tools(&home, &[], true).gone;
 
         assert_eq!(pruned.len(), 1, "the planted tool is prunable");
         assert!(
@@ -3590,7 +3671,7 @@ mod tests {
             std::fs::write(installs.join(tool).join("1.0").join("bin"), b"x").unwrap();
         }
 
-        let pruned = prune_app_tools(&home, &["keep-me"], true);
+        let pruned = prune_app_tools(&home, &["keep-me"], true).gone;
 
         assert_eq!(
             pruned.iter().map(|p| p.token.clone()).collect::<Vec<_>>(),
@@ -3764,6 +3845,7 @@ mod tests {
                 &[("1", "1.0.0"), ("2", "2.1.0"), ("latest", "2.1.0")],
             );
             prune_stale_versions(tmp.path(), Path::new("installs"), wanted, true)
+                .gone
                 .into_iter()
                 .map(|p| p.version)
                 .collect()
@@ -3799,7 +3881,7 @@ mod tests {
         pool_with(&installs, "demo-tool", &["1.0.0", "2.0.0"], &[]);
         let wanted = asking("demo-tool", &["2.0.0"]);
 
-        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true);
+        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true).gone;
 
         assert_eq!(
             pruned.iter().map(|p| p.version.clone()).collect::<Vec<_>>(),
@@ -3825,7 +3907,7 @@ mod tests {
         pool_with(&installs, "demo-tool", &[raw, "2.0.0"], &[]);
         let wanted = asking("demo-tool", &["2.0.0"]);
 
-        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true);
+        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true).gone;
 
         assert_eq!(
             pruned.iter().map(|p| p.version.clone()).collect::<Vec<_>>(),
@@ -3852,7 +3934,7 @@ mod tests {
         pool_with(&installs, "demo-tool", &[raw], &[("latest", raw)]);
         let wanted = asking("demo-tool", &["latest"]);
 
-        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true);
+        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true).gone;
 
         assert!(
             pruned.is_empty(),
@@ -3872,7 +3954,7 @@ mod tests {
         pool_with(&installs, "demo-tool", &["3.1.4"], &[("latest", "3.1.4")]);
         let wanted = asking("demo-tool", &["latest"]);
 
-        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true);
+        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true).gone;
 
         assert!(
             pruned.is_empty(),
@@ -3892,7 +3974,7 @@ mod tests {
         pool_with(&installs, "unmentioned", &["1.0.0"], &[]);
         let wanted = asking("other-tool", &["9.9.9"]);
 
-        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true);
+        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true).gone;
 
         assert!(
             pruned.is_empty(),
@@ -3915,7 +3997,7 @@ mod tests {
         );
         let wanted = asking("demo-tool", &["2.0.0"]);
 
-        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true);
+        let pruned = prune_stale_versions(tmp.path(), Path::new("installs"), &wanted, true).gone;
 
         assert_eq!(pruned.len(), 1);
         assert!(
@@ -3942,7 +4024,7 @@ mod tests {
     fn assert_the_sweep_stays_in(anchor: &Path, rel: &str, link: &Path, outside: &Path) {
         let wanted = victim_under(outside);
         for apply in [false, true] {
-            let pruned = prune_stale_versions(anchor, Path::new(rel), &wanted, apply);
+            let pruned = prune_stale_versions(anchor, Path::new(rel), &wanted, apply).gone;
             assert!(
                 pruned.is_empty(),
                 "a pool reached through a link must yield nothing (apply = {apply}), got {:?}",
@@ -4107,7 +4189,8 @@ mod tests {
             &[(".rustup", 4096), (".npm", 2048), (".config", 128)],
         );
 
-        let taken = drop_home_entries(&home, &[".rustup".to_string(), ".npm".to_string()], true);
+        let taken =
+            drop_home_entries(&home, &[".rustup".to_string(), ".npm".to_string()], true).gone;
 
         let named: Vec<&str> = taken.iter().map(|e| e.rel.as_str()).collect();
         assert_eq!(named, [".npm", ".rustup"]);
@@ -4129,7 +4212,7 @@ mod tests {
             &[(".local/share/pnpm", 4096), (".local/share/ours", 2048)],
         );
 
-        let taken = drop_home_entries(&home, &[".local/share/pnpm".to_string()], true);
+        let taken = drop_home_entries(&home, &[".local/share/pnpm".to_string()], true).gone;
 
         assert_eq!(
             taken.len(),
@@ -4154,7 +4237,8 @@ mod tests {
             &home,
             &["../outside".to_string(), ".escape".to_string()],
             true,
-        );
+        )
+        .gone;
 
         assert!(taken.is_empty(), "a name leaving the home was acted on");
         assert!(outside.join("keep.txt").exists());
@@ -4234,7 +4318,7 @@ mod tests {
         let tmp = TmpDir::new();
         let home = home_with(tmp.path(), &[(".npm", 2048), (".config", 128)]);
 
-        let taken = drop_home_entries(&home, &["./.npm".to_string()], true);
+        let taken = drop_home_entries(&home, &["./.npm".to_string()], true).gone;
 
         let named: Vec<&str> = taken.iter().map(|e| e.rel.as_str()).collect();
         assert_eq!(named, ["./.npm"]);
@@ -4274,7 +4358,8 @@ mod tests {
             &home,
             &[".local/share/pnpm".to_string(), ".local".to_string()],
             false,
-        );
+        )
+        .gone;
 
         let named: Vec<&str> = taken.iter().map(|e| e.rel.as_str()).collect();
         assert_eq!(named, [".local"]);
@@ -4286,10 +4371,199 @@ mod tests {
         let tmp = TmpDir::new();
         let home = home_with(tmp.path(), &[(".rustup", 4096)]);
 
-        let taken = drop_home_entries(&home, &[".rustup".to_string()], false);
+        let taken = drop_home_entries(&home, &[".rustup".to_string()], false).gone;
 
         assert_eq!(taken.len(), 1);
         assert!(home.join(".rustup/f").exists(), "a preview removed a tree");
+    }
+
+    /// What a sweep could not take is named beside what it took, and is still counted nowhere: a
+    /// removal its directory refuses, and a directory that cannot be looked into.
+    #[test]
+    fn a_sweep_names_what_it_could_not_take() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TmpDir::new();
+        let home = home_with(tmp.path(), &[(".cache/deep", 128), (".npm", 128)]);
+        let installs = home.join(".local/share/mise/installs");
+        pool_with(&installs, "demo-tool", &["1.0.0", "2.0.0"], &[]);
+        let mode = |at: &Path, m| {
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        // What the sweep says of `at` closed to `m`: how much it took, and its failures.
+        let with = |at: &Path, m, sweep: &dyn Fn() -> (usize, Vec<io::Error>)| {
+            mode(at, m);
+            let (gone, failed) = sweep();
+            mode(at, 0o700);
+            let failed: Vec<String> = failed.iter().map(|e| e.to_string()).collect();
+            (gone, failed.join("\n"))
+        };
+        mode(&home, 0o000);
+        let refused = std::fs::read_dir(&home).is_err();
+        mode(&home, 0o700);
+        if !refused {
+            skip_incapable!("running as root, which its own modes do not refuse");
+            return;
+        }
+        let reset = |apply| {
+            let home = &home;
+            move || {
+                let taken = reset_home(home, apply);
+                (taken.gone.len(), taken.failed)
+            }
+        };
+        let drop = || {
+            let rels = [".npm".to_string(), ".cache/deep".to_string()];
+            let taken = drop_home_entries(&home, &rels, true);
+            (taken.gone.len(), taken.failed)
+        };
+        let tools = || {
+            let taken = prune_app_tools(&home, &[], true);
+            (taken.gone.len(), taken.failed)
+        };
+        let versions = || {
+            let wanted = asking("demo-tool", &["2.0.0"]);
+            let at = Path::new(".local/share/mise/installs");
+            let taken = prune_stale_versions(&home, at, &wanted, true);
+            (taken.gone.len(), taken.failed)
+        };
+        for (what, at, m, sweep, gone, says) in [
+            (
+                "an unlisted home, previewed",
+                &home,
+                0o000,
+                &reset(false) as &dyn Fn() -> _,
+                0,
+                vec!["cannot read"],
+            ),
+            (
+                "a drop in it",
+                &home,
+                0o000,
+                &drop,
+                0,
+                vec![".npm", ".cache"],
+            ),
+            (
+                "a version its tool keeps",
+                &installs.join("demo-tool"),
+                0o500,
+                &versions,
+                0,
+                vec!["cannot remove `demo-tool@1.0.0`"],
+            ),
+            (
+                "a tool that is not listed",
+                &installs.join("demo-tool"),
+                0o000,
+                &versions,
+                0,
+                vec!["cannot read", "installs/demo-tool"],
+            ),
+            (
+                "a tool its pool keeps",
+                &installs,
+                0o500,
+                &tools,
+                0,
+                vec!["cannot remove `demo-tool`"],
+            ),
+            (
+                "a pool that is not listed",
+                &installs,
+                0o000,
+                &tools,
+                0,
+                vec!["cannot read", "mise/installs"],
+            ),
+            (
+                "an entry the home keeps",
+                &home,
+                0o500,
+                &reset(true),
+                0,
+                vec![
+                    "cannot remove `.cache`",
+                    "cannot remove `.local`",
+                    "cannot remove `.npm`",
+                ],
+            ),
+        ] {
+            let (took, failed) = with(at, m, sweep);
+            assert_eq!(took, gone, "{what}");
+            for part in says {
+                assert!(failed.contains(part), "{what}: {failed:?} without {part}");
+            }
+        }
+        assert_eq!(
+            reset(true)().0,
+            3,
+            "the entries are still there to be taken"
+        );
+    }
+
+    /// A link is an entry of its own: dropping it takes the link, at the link's size, and dropping
+    /// it with what it points at takes both. One that leads nowhere is taken as any other.
+    #[test]
+    fn drop_takes_a_link_and_not_what_it_points_at() {
+        let tmp = TmpDir::new();
+        let home = home_with(tmp.path(), &[("b", 65536)]);
+        for (link, to) in [("a", "b"), ("nowhere", "gone")] {
+            std::os::unix::fs::symlink(to, home.join(link)).unwrap();
+        }
+        let drop = |names: &[&str], apply| {
+            let rels: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let taken = drop_home_entries(&home, &rels, apply);
+            assert!(taken.failed.is_empty(), "{:?}", taken.failed);
+            taken.gone
+        };
+        let [link] = &drop(&["a"], false)[..] else {
+            panic!("the link alone is taken");
+        };
+        assert!(link.bytes < 65536, "a link announced as what it points at");
+        assert_eq!(drop(&["a", "nowhere"], true).len(), 2);
+        assert!(home.join("b/f").is_file(), "what the link pointed at went");
+        std::os::unix::fs::symlink("b", home.join("a")).unwrap();
+        assert_eq!(drop(&["a", "b"], true).len(), 2);
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+    }
+
+    /// The path of [`empty_a_home_wider_than_the_files_it_may_open`], for the process that runs it.
+    const WIDE_HOME: &str = concat!(
+        module_path!(),
+        "::empty_a_home_wider_than_the_files_it_may_open"
+    );
+
+    /// A home with more entries than a process may have files open is emptied whole, and sized whole.
+    /// In a process of its own, whose limit no other test shares.
+    #[test]
+    fn a_reset_empties_a_home_wider_than_the_files_it_may_open() {
+        let ran = crate::testutil::run_alone(WIDE_HOME);
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+    }
+
+    /// The process [`a_reset_empties_a_home_wider_than_the_files_it_may_open`] runs.
+    #[test]
+    #[ignore = "run in a process of its own by a_reset_empties_a_home_wider_than_the_files_it_may_open"]
+    fn empty_a_home_wider_than_the_files_it_may_open() {
+        crate::testutil::when_run_alone(|dir| {
+            let names: Vec<String> = (0..200).map(|n| format!("e{n:03}")).collect();
+            let entries: Vec<(&str, usize)> = names.iter().map(|n| (n.as_str(), 1)).collect();
+            let home = home_with(Path::new(dir), &entries);
+            let limit = libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 64,
+            };
+            // SAFETY: `limit` is a live, initialised `rlimit` for the duration of the call, which
+            // reads it.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let taken = reset_home(&home, true);
+            assert!(taken.failed.is_empty(), "{:?}", taken.failed);
+            assert_eq!(taken.gone.len(), names.len());
+            assert_eq!(std::fs::read_dir(&home)?.count(), 0);
+            Ok(())
+        });
     }
 
     #[test]
@@ -4301,7 +4575,7 @@ mod tests {
         );
         std::fs::write(home.join(".bash_history"), b"one line").unwrap();
 
-        let taken = reset_home(&home, true);
+        let taken = reset_home(&home, true).gone;
 
         let mut named: Vec<&str> = taken.iter().map(|e| e.rel.as_str()).collect();
         named.sort_unstable();
@@ -4319,7 +4593,7 @@ mod tests {
         let tmp = TmpDir::new();
         let home = home_with(tmp.path(), &[(".config", 128)]);
 
-        let taken = reset_home(&home, false);
+        let taken = reset_home(&home, false).gone;
 
         assert_eq!(taken.len(), 1);
         assert!(
@@ -4336,7 +4610,7 @@ mod tests {
         let raw = "r\x1b[31mx";
         let home = home_with(tmp.path(), &[(raw, 128)]);
 
-        let taken = reset_home(&home, true);
+        let taken = reset_home(&home, true).gone;
 
         assert_eq!(
             taken.iter().map(|e| e.rel.clone()).collect::<Vec<_>>(),
