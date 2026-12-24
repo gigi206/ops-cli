@@ -2062,8 +2062,9 @@ function drawFinished() {
   const box = h("section", { "aria-label": "Finished sessions" });
   const row = ({ pid, start, name, age, did, printed }) => h("div", { class: "ended" },
     h("b", {}, name), h("span", { class: "about" }, `process ${pid}, ${ago(age)}`),
-    did && h("a", { href: `#/activity/${pid}/${enc(start)}` }, "What it did"),
-    printed && h("a", { href: `#/activity/${pid}/${enc(start)}/output` }, "What it printed"));
+    h("span", { class: "reads" },
+      did && h("a", { href: `#/activity/${pid}/${enc(start)}` }, "What it did"),
+      printed && h("a", { href: `#/activity/${pid}/${enc(start)}/output` }, "What it printed")));
   const read = async () => {
     let list;
     try {
@@ -2116,6 +2117,9 @@ function drawGive(about, takes, silent, then) {
     try {
       const { note } = await call("give", { ...about, ...rule });
       await then();
+      rule.rule = "";
+      draw();
+      $("input", form).focus();
       toast(note ?? "It decides from now on", Boolean(note));
     } catch (error) {
       go.disabled = false;
@@ -2139,46 +2143,120 @@ function drawGive(about, takes, silent, then) {
 
 /** What a session runs: the programs of its command, then on request what sbx runs around them. Part
  * of what tells the two apart is chosen by the processes themselves, so what is set aside is counted. */
-function drawProcesses(processes) {
-  const tree = (rows) => h("pre", { class: "toml diff tree" }, rows.map(({ at, pid, command, own }) => h("div", { class: own ? "own" : null }, `${"  ".repeat(at)}${pid}  ${command}`)));
-  // A program starts a tree of its own where the process above it is of sbx.
-  let from = 0;
-  const programs = [];
-  for (const process of processes) {
-    if (process.own) { from = process.depth + 1; continue; }
-    from = Math.min(from, process.depth);
-    programs.push({ ...process, at: process.depth - from });
-  }
-  const around = processes.length - programs.length;
-  return [
-    programs.length ? tree(programs) : h("p", { class: "help" }, "Nothing of its own runs in it now."),
-    around > 0 && h("details", { class: "more" }, h("summary", {}, `With the ${count(around, "process", "processes")} of sbx around ${programs.length === 1 ? "it" : "them"}`), tree(processes.map((process) => ({ ...process, at: process.depth })))),
-  ];
+function processList() {
+  const tree = () => h("pre", { class: "toml diff tree" });
+  const fill = (into, rows) => into.replaceChildren(...rows.map(({ at, pid, command, own }) => h("div", { class: own ? "own" : null }, `${"  ".repeat(at)}${pid}  ${command}`)));
+  const [mine, all] = [tree(), tree()];
+  const none = h("p", { class: "help" }, "Nothing of its own runs in it now.");
+  const told = h("summary", {});
+  const around = h("details", { class: "more" }, told, all);
+  const deeper = h("p", { class: "hint" });
+  let drawn;
+  return {
+    els: [mine, none, around, deeper],
+    update(detail) {
+      const { processes } = detail;
+      const now = JSON.stringify([processes, detail.deeper]);
+      if (now === drawn) return;
+      drawn = now;
+      // A program starts a tree of its own where the process above it is of sbx.
+      let from = 0;
+      const programs = [];
+      for (const process of processes) {
+        if (process.own) { from = process.depth + 1; continue; }
+        from = Math.min(from, process.depth);
+        programs.push({ ...process, at: process.depth - from });
+      }
+      const others = processes.length - programs.length;
+      fill(mine, programs);
+      mine.hidden = !programs.length;
+      none.hidden = programs.length > 0;
+      told.textContent = `With the ${count(others, "process", "processes")} of sbx around ${programs.length === 1 ? "it" : "them"}`;
+      fill(all, processes.map((process) => ({ ...process, at: process.depth })));
+      around.hidden = !others;
+      deeper.textContent = `${count(detail.deeper, "process", "processes")} deeper than these.`;
+      deeper.hidden = !detail.deeper;
+    },
+  };
+}
+
+/** What each part was last drawn from. */
+const drawnFrom = new WeakMap();
+/** Fill `into` with what `draw` gives when what it stands on moved, and leave it as the person has it
+ * otherwise. */
+function redraw(into, key, draw) {
+  const now = JSON.stringify(key);
+  if (drawnFrom.get(into) === now) return;
+  drawnFrom.set(into, now);
+  into.replaceChildren(...[draw()].flat().filter(Boolean));
+}
+
+/** What a session is connected to now, whose activity is read at `activity`. */
+function openConnections(activity) {
+  const list = h("ul", { class: "given flows" });
+  const note = h("p", { class: "help" });
+  /** A row for each, whose words alone change while it stays open. */
+  const rows = [];
+  const say = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  return {
+    els: [list, note],
+    update({ open, unlisted, takes }, silent) {
+      const now = open ?? [];
+      now.forEach(({ host, port, proto, seconds, up, down }, i) => {
+        if (!rows[i]) {
+          const [to, how] = [h("code", {}), h("span", {})];
+          rows[i] = { to, how, el: h("li", {}, to, how) };
+          list.append(rows[i].el);
+        }
+        say(rows[i].to, visible(`${host}:${port}`));
+        say(rows[i].how, `${proto.toUpperCase()}, for ${span(seconds)}: ${size(up)} sent, ${size(down)} received`);
+      });
+      for (const { el } of rows.splice(now.length)) el.remove();
+      list.hidden = !now.length;
+      redraw(note, [unlisted, now.length > 0, Boolean(open), takes.network, silent], () =>
+        unlisted > 0 ? `${unlisted} more not listed.`
+          : now.length ? null
+          : open ? ["None. A short request is over before it shows here: ", h("a", { href: activity }, "its activity"), " lists them."]
+          : silent || takes.network ? `The session did not say them${silent && ` (${silent})`}.`
+          : "sbx does not filter its network, so it does not see its connections.");
+      note.hidden = !note.childNodes.length;
+    },
+  };
 }
 
 function sessionCard(session) {
   const about = { pid: session.pid, start: session.start };
   const age = h("span", { class: "about" });
   const asks = h("a", { href: "#/requests", hidden: true });
-  const found = h("div", {}, h("p", { class: "help" }, "Reading what it runs…"));
-  const show = async () => {
-    try {
-      const detail = await call("inside", about);
-      const unread = [...new Set(detail.unread)].join(", ");
-      found.replaceChildren(...[
-        h("h3", {}, "What it runs"),
-        ...drawProcesses(detail.processes),
-        detail.deeper > 0 && h("p", { class: "hint" }, `${count(detail.deeper, "process", "processes")} deeper than these.`),
-        h("h3", {}, "Rules given while it runs"),
-        detail.rules.length
-          ? h("ul", { class: "given" }, detail.rules.map(({ about: on, verdict, rule }) => h("li", {}, h("span", {}, `${VERDICTS[verdict]}${on === "programs" ? " the program" : ""}`), h("code", {}, rule))))
-          : !unread && h("p", { class: "help" }, "None. An answer given for the session shows here."),
-        unread && h("p", { class: "help" }, `The session did not say all of them (${unread}).`),
-        drawGive(about, detail.takes, unread, show),
-      ].filter(Boolean));
-    } catch (e) {
-      found.replaceChildren(h("p", {}, e.message));
-    }
+  const activity = `#/activity/${session.pid}/${enc(session.start)}`;
+  const reading = h("div", {}, h("p", { class: "help" }, "Reading what it runs…"));
+  const [runs, open] = [processList(), openConnections(activity)];
+  const rules = h("div", {});
+  const give = h("div", {});
+  const found = h("div", { hidden: true },
+    h("h3", {}, "What it runs"), runs.els,
+    h("h3", {}, "Connections open now"), open.els,
+    h("h3", {}, "Rules given while it runs"), rules, give);
+  const take = (detail) => {
+    const silent = [...new Set(detail.unread)].join(", ");
+    reading.replaceChildren();
+    found.hidden = false;
+    runs.update(detail);
+    open.update(detail, silent);
+    redraw(rules, [detail.rules, silent], () => [
+      detail.rules.length
+        ? h("ul", { class: "given" }, detail.rules.map(({ about: on, verdict, rule }) => h("li", {}, h("span", {}, `${VERDICTS[verdict]}${on === "programs" ? " the program" : ""}`), h("code", {}, rule))))
+        : !silent && h("p", { class: "help" }, "None. An answer given for the session shows here."),
+      silent && h("p", { class: "help" }, `The session did not say all of them (${silent}).`),
+    ]);
+    // One that stops answering for a while still takes what it took.
+    if (!silent || !drawnFrom.has(give)) redraw(give, detail.takes, () => drawGive(about, detail.takes, silent, async () => take(await call("inside", about))));
+  };
+  let turn = 0;
+  const follow = () => {
+    const mine = ++turn;
+    const over = () => mine !== turn || !el.open;
+    keepAsking("inside", found, () => about, (detail) => over() || take(detail), (why) => { if (!over()) reading.replaceChildren(unread(why)); });
   };
   const stop = async (e) => {
     const button = e.target;
@@ -2204,20 +2282,20 @@ function sessionCard(session) {
       inform("No shell was opened", [error.message]);
     }
   };
-  const el = h("details", { class: "entry", ontoggle: (e) => { if (e.target === el && el.open) show(); } },
+  const el = h("details", { class: "entry", ontoggle: (e) => { if (e.target === el && el.open) follow(); } },
     h("summary", {}, h("b", {}, session.name), asks, age),
     h("div", { class: "inside" },
       h("dl", { class: "facts" },
         h("dt", {}, "Project"), h("dd", { class: "mono" }, session.project),
         h("dt", {}, "Runs"), h("dd", {}, session.app ? `The app ${session.app}` : session.kind === "shell" ? "A shell" : "A command", session.detached ? ", in the background" : ", in a terminal"),
         h("dt", {}, "Process"), h("dd", { class: "mono" }, session.pid)),
-      found,
+      reading, found,
       h("div", { class: "row end" },
-        h("a", { class: "button", href: `#/activity/${session.pid}/${enc(session.start)}` }, "Follow what it does"),
-        session.detached && h("a", { class: "button", href: `#/activity/${session.pid}/${enc(session.start)}/output` }, "Read what it prints"),
-        session.tasks && h("a", { class: "button", href: `#/activity/${session.pid}/${enc(session.start)}/tasks` }, "Run its tasks"),
+        h("a", { class: "button", href: activity }, "Follow what it does"),
+        session.detached && h("a", { class: "button", href: `${activity}/output` }, "Read what it prints"),
+        session.tasks && h("a", { class: "button", href: `${activity}/tasks` }, "Run its tasks"),
         its, h("button", { class: "button", type: "button", onclick: shell }, "Open a shell in it"),
-        h("button", { class: "button", type: "button", onclick: show }, "Read again"), h("button", { class: "button danger", type: "button", onclick: stop }, "Stop it"))));
+        h("button", { class: "button danger", type: "button", onclick: stop }, "Stop it"))));
   return {
     el,
     update(next) {

@@ -459,6 +459,8 @@ label.button:has(:focus-visible) { outline: 2px solid var(--ink); outline-offset
 .facts dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
 .given li { display: flex; gap: 0.6rem; padding: 0.15rem 0; }
 .given code { color: var(--ink); overflow-wrap: anywhere; }
+.flows li { flex-wrap: wrap; gap: 0 0.75rem; }
+.flows span { color: var(--muted); font-variant-numeric: tabular-nums; }
 .entry > summary a { color: var(--waiting-strong); font-weight: 600; font-size: 0.9rem; }
 .diff { background: var(--stone); color: var(--stone-ink); border-radius: var(--radius); max-height: 32rem; margin-top: 0.6rem; }
 .tree div { white-space: pre; }
@@ -514,6 +516,7 @@ textarea.grows { min-height: 0; field-sizing: content; max-height: 16rem; }
 .ended { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.1rem 1rem; padding: 0.55rem 0.8rem; border-bottom: 1px solid var(--line); }
 .ended b { overflow-wrap: anywhere; }
 .ended .about { flex: 1; min-width: 9rem; color: var(--muted); font-size: 0.9rem; }
+.ended .reads { display: flex; flex-wrap: wrap; gap: 0.1rem 1rem; }
 .entries:has(> .ended) { gap: 0; border-top: 1px solid var(--line); }
 .entry > summary b { overflow-wrap: anywhere; }
 .entry > summary .about.bad, .hint.bad { color: var(--deny); }

@@ -9,8 +9,10 @@
 
 mod browser;
 
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use serde_json::Value as Json;
@@ -19,7 +21,7 @@ use self::browser::Browser;
 use super::api::tests::Desk;
 use super::counts::tests::counted;
 use super::finished::tests::Was;
-use super::live::tests::{Launched, Machine, registered};
+use super::live::tests::{Launched, Machine, bound, registered};
 use super::tasks::tests::{offers, task};
 use super::volume::Kept;
 use super::volume::tests::{able, unable, written};
@@ -1359,15 +1361,20 @@ fn what_a_session_does_and_prints_is_read_then_it_is_stopped() {
     stage.browser.fills("Rule", "ads.example.com");
     stage.browser.press("Enter");
     stage.browser.until(&format!(
-        "{own}.querySelector('.given')?.innerText.replace(/\\s+/g, ' ').includes('Refuses https://ads.example.com')"
+        "{own}.querySelector('.given:not(.flows)')?.innerText.replace(/\\s+/g, ' ').includes('Refuses https://ads.example.com')"
     ));
+    // The next one is typed at once.
+    stage
+        .browser
+        .until("sbx.field('Rule').value === '' && document.activeElement === sbx.field('Rule')");
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 
     // One that filters nothing is offered no rule to give it.
     let bare = card(child.id());
     unfolds(&mut stage.browser, child.id());
     stage.browser.until(&format!(
-        "{bare}.innerText.includes('there is no rule to give it')"
+        "{bare}.innerText.includes('there is no rule to give it') \
+         && {bare}.innerText.includes('sbx does not filter its network')"
     ));
 
     within(&mut stage.browser, child.id(), "Read what it prints");
@@ -1426,6 +1433,121 @@ fn what_sbx_runs_around_a_command_is_folded_under_it() {
          && {0}.querySelectorAll('.tree .own').length === 2",
         card(pid)
     ));
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+/// The card of a session follows it by itself while it is unfolded, and leaves alone what the person
+/// types and unfolds in it.
+#[test]
+fn an_unfolded_session_is_followed_under_what_the_person_does() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let machine = machine.insert(Machine::on(&desk.project()));
+        machine.data.path().to_path_buf()
+    }) else {
+        return;
+    };
+    let flows = &machine.as_ref().unwrap().flows;
+    let pid = std::process::id();
+    unfolds(&mut stage.browser, pid);
+    let card = card(pid);
+    stage.browser.until(&format!(
+        "{card}.innerText.includes('None. A short request is over')"
+    ));
+    stage.browser.fills("Rule", "api.te");
+    let around = format!("{card}.querySelector('.more > summary')");
+    stage.browser.clicks(&around);
+
+    flows.open(1, "db.internal", 5432, Proto::Tcp);
+    flows.count(1, 2048, 5);
+    let open = format!("{card}.querySelector('.flows').innerText");
+    stage.browser.until(&format!(
+        "/^db\\.internal:5432\\s+TCP, for \\d+ s: 2\\.0 KiB sent, 5 B received$/.test({open})"
+    ));
+    // The row stays the same one, with what is selected in it.
+    stage.browser.tells(&format!(
+        "getSelection().selectAllChildren({card}.querySelector('.flows code'))"
+    ));
+    flows.count(1, 4096, 5);
+    stage
+        .browser
+        .until(&format!("{open}.includes('4.0 KiB sent')"));
+    assert_eq!(
+        stage.browser.tells("getSelection().toString()"),
+        "db.internal:5432"
+    );
+    assert_eq!(
+        stage.browser.tells(&format!(
+            "[sbx.field('Rule').value, {card}.querySelector('.more').open, document.activeElement === {around}].join()"
+        )),
+        "api.te,true,true"
+    );
+    flows.close(1);
+    stage.browser.until(&format!(
+        "{open} === '' && {card}.innerText.includes('None. A short request is over')"
+    ));
+
+    // Nothing more is asked of it once it is folded.
+    let asked =
+        "performance.getEntriesByType('resource').filter((e) => e.name.endsWith('/inside')).length";
+    let past = |browser: &mut Browser| {
+        browser.tells(&format!(
+            "new Promise((done) => setTimeout(() => done({asked}), 1500))"
+        ))
+    };
+    let before = stage.browser.tells(asked);
+    stage.browser.until(&format!("{asked} > {before}"));
+    stage
+        .browser
+        .clicks(&format!("{card}.querySelector('summary')"));
+    let folded = past(&mut stage.browser);
+    assert_eq!(past(&mut stage.browser), folded);
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+/// A session that stops answering says nothing of what it holds, which is told as such, and what was
+/// being typed for it is still there once it answers again.
+#[test]
+fn a_session_that_stops_answering_loses_nothing_that_was_typed() {
+    let silent = Arc::new(AtomicBool::new(false));
+    let hushed = silent.clone();
+    let mut data = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let dir = data.insert(TmpDir::new()).path().to_path_buf();
+        let session = registered(&dir, &desk.project());
+        let socket = bound(&sandbox::control::control_socket(&dir, session.pid));
+        std::thread::spawn(move || {
+            let mut left = Vec::new();
+            for asked in socket.incoming().map_while(Result::ok) {
+                if hushed.load(Ordering::Relaxed) {
+                    left.push(asked);
+                    continue;
+                }
+                let _ = BufReader::new(&asked).read_line(&mut String::new());
+                let _ = (&asked).write_all(b"ok\n");
+            }
+        });
+        dir
+    }) else {
+        return;
+    };
+    let pid = std::process::id();
+    unfolds(&mut stage.browser, pid);
+    let says = |words: &str| format!("{}.innerText.includes({words:?})", card(pid));
+    stage
+        .browser
+        .until(&says("None. A short request is over before it shows here"));
+    stage.browser.fills("Rule", "api.te");
+    silent.store(true, Ordering::Relaxed);
+    stage
+        .browser
+        .until(&says("The session did not say them (no answer in time)."));
+    assert_eq!(stage.browser.tells("sbx.field('Rule').value"), "api.te");
+    silent.store(false, Ordering::Relaxed);
+    stage
+        .browser
+        .until(&says("None. A short request is over before it shows here"));
+    assert_eq!(stage.browser.tells("sbx.field('Rule').value"), "api.te");
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 

@@ -35,6 +35,10 @@ use crate::{diag, observe};
 /// is known of it without asking it.
 pub(super) const SAYS_WITHIN: Duration = Duration::from_secs(1);
 
+/// The most open connections of a session that are listed. The page asks for them every second, and
+/// what a session opens is chosen from inside its cage.
+const OPEN_MAX: usize = 200;
+
 /// Why a session did not answer, for a person: the system reports a wait that ran out as a resource
 /// that is unavailable.
 pub(super) fn silence(e: &io::Error) -> String {
@@ -251,6 +255,32 @@ pub(super) fn inside(data_dir: &Path, args: &OnSession) -> Answer {
     );
     // One that filters no network, or decides of no program, has nothing to be given a rule in.
     let takes = json!({ "network": network.is_ok(), "programs": programs.is_ok() });
+    // One that did not say its rules in time is not waited for a second time.
+    let mut open = None;
+    if network.is_ok() {
+        let socket = control::control_socket(data_dir, session.pid);
+        match control::read_flows_within(&socket, SAYS_WITHIN) {
+            Ok(flows) => open = Some(flows),
+            Err(e) => missing(e),
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis());
+    let connection = |flow: &control::FlowSnapshot| {
+        json!({
+            "host": diag::visible(&flow.host),
+            "port": flow.port,
+            "proto": flow.proto.as_str(),
+            "seconds": (now.saturating_sub(flow.start_epoch_ms) / 1000) as u64,
+            "up": flow.up,
+            "down": flow.down,
+        })
+    };
+    // None at all is not the same as none that is known.
+    let connections: Option<Vec<Json>> = open
+        .as_ref()
+        .map(|flows| flows.iter().take(OPEN_MAX).map(connection).collect());
     match network {
         Ok(held) => rules.extend(held.iter().map(|row| {
             let verdict = match row.kind {
@@ -272,6 +302,8 @@ pub(super) fn inside(data_dir: &Path, args: &OnSession) -> Answer {
     Ok(json!({
         "processes": processes,
         "deeper": tree.map_or(0, |tree| tree.deeper),
+        "open": connections,
+        "unlisted": open.map_or(0, |flows| flows.len().saturating_sub(OPEN_MAX)),
         "rules": rules,
         "takes": takes,
         "unread": unread,
@@ -816,6 +848,8 @@ pub(super) mod tests {
         /// What the session records of its connections, and of the programs it starts.
         pub(in crate::web) log: Arc<control::LogRing>,
         pub(in crate::web) execs: Arc<proc_control::ExecRing>,
+        /// What the session is connected to.
+        pub(in crate::web) flows: Arc<control::FlowRegistry>,
     }
 
     impl Machine {
@@ -832,13 +866,14 @@ pub(super) mod tests {
                 overlay: Arc::new(ProcOverlay::new()),
                 log: Arc::new(control::LogRing::new(4)),
                 execs: Arc::new(proc_control::ExecRing::new(4)),
+                flows: Arc::new(control::FlowRegistry::new()),
             };
             let me = registered(machine.data.path(), project);
             let planes = control::Planes {
                 state: machine.requests.clone(),
                 manual: Arc::new(control::ManualRules::new()),
                 log: machine.log.clone(),
-                flows: Arc::new(control::FlowRegistry::new()),
+                flows: machine.flows.clone(),
                 capture: None,
             };
             let listener = bound(&control::control_socket(machine.data.path(), me.pid));
@@ -1059,6 +1094,44 @@ pub(super) mod tests {
             ])
         );
         assert_eq!(detail["processes"][0]["pid"], session["pid"]);
+    }
+
+    /// What a session is connected to is what is open now, and no more of it than a page can hold.
+    #[test]
+    fn a_session_tells_what_it_is_connected_to_now() {
+        let machine = Machine::new();
+        let session = machine.get("live", json!({}))["sessions"][0].clone();
+        let inside = || {
+            let about = json!({ "pid": session["pid"], "start": session["start"] });
+            machine.get("inside", about)
+        };
+        assert_eq!(inside()["open"], json!([]));
+
+        machine
+            .flows
+            .open(0, "db.internal", 5432, control::Proto::Tcp);
+        machine.flows.count(0, 2048, 5);
+        let mut told = inside();
+        assert!(told["open"][0]["seconds"].take().as_u64().unwrap() < 60);
+        assert_eq!(
+            told["open"],
+            json!([{ "host": "db.internal", "port": 5432, "proto": "tcp", "seconds": null, "up": 2048, "down": 5 }])
+        );
+        assert_eq!(told["unlisted"], 0);
+
+        for id in 1..=OPEN_MAX as u64 {
+            machine
+                .flows
+                .open(id, "api.test", 443, control::Proto::Https);
+        }
+        let told = inside();
+        assert_eq!(told["open"].as_array().unwrap().len(), OPEN_MAX);
+        assert_eq!(told["unlisted"], 1);
+
+        for id in 0..=OPEN_MAX as u64 {
+            machine.flows.close(id);
+        }
+        assert_eq!(inside()["open"], json!([]));
     }
 
     /// What waits is let go before anything is shown, and the rule shown is for what that was.

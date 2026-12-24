@@ -450,7 +450,12 @@ pub(crate) struct SessionFlows {
 pub(crate) fn read_flows(socket: &Path) -> io::Result<Vec<FlowSnapshot>> {
     // A short timeout: `sbx net live` polls every session sequentially on a ~1s redraw, so a single
     // stuck session must not freeze the whole frame for long (a dead one is skipped on the connect).
-    let stream = connect(socket, Duration::from_secs(2))?;
+    read_flows_within(socket, Duration::from_secs(2))
+}
+
+/// [`read_flows`] with the session given `timeout` to answer.
+pub(crate) fn read_flows_within(socket: &Path, timeout: Duration) -> io::Result<Vec<FlowSnapshot>> {
+    let stream = connect(socket, timeout)?;
     (&stream).write_all(b"FLOWS\n")?;
     (&stream).flush()?;
     let mut flows = Vec::new();
