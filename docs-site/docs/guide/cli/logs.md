@@ -93,7 +93,9 @@ credential that could not be formed refuses the request rather than letting it l
 ## A feed that is not recording says so
 
 The lines above the events are the point of this view. A feed nothing stood up and a feed with
-nothing to say both come back empty, and only that line tells them apart.
+nothing to say both come back empty, and only that line tells them apart. `--json` does not write
+these lines: a feed that is not recording, and a finished session's record that stopped at its size
+cap, are not named there. Read the view once without `--json` to know which feeds answered.
 
 Most sessions record two or three. Each feed needs something to have been decided at launch:
 
