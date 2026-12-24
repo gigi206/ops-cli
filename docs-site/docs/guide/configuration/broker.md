@@ -221,7 +221,7 @@ the greeting reaches the cage, so the broker has to be able to rule on it.
 The plugin's manifest names the variables that must point at the broker, and `sbx` sets
 each of them. Two forms, because clients differ:
 
-- `cage_env`: the variable takes the **socket file** (`SSH_AUTH_SOCK`, `GPG_AGENT_SOCK`);
+- `cage_env`: the variable takes the **socket file** (`GPG_AGENT_SOCK`);
 - `cage_env_dir`: it takes the **directory holding it**, for a client that derives the
   file name itself. libpq reads `PGHOST` as a directory and looks for `.s.PGSQL.<port>`
   inside, so a broker for PostgreSQL uses this form and names the file with `socket_name`.

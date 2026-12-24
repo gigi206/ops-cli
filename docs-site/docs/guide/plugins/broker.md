@@ -44,7 +44,7 @@ host_greets = true                 # the host speaks first, before the cage asks
 inspect_replies = true             # also rule on what the host resource answers
 ```
 
-Seven rules a broker manifest is held to, each refused at load rather than at
+The rules a broker manifest is held to. All but the last are refused at load rather than at
 launch:
 
 - **`network` and `state` are refused.** `sbx` opens the connection for the
@@ -62,15 +62,14 @@ launch:
   (`SSH_AUTH_SOCK`, `PULSE_SERVER`, `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY`,
   `XDG_RUNTIME_DIR`): a broker that took one would stand in for that channel.
   Every name must be valid, and each named once across `cage_env` and
-  `cage_env_dir`.
+  `cage_env_dir`. At least one of `cage_env`, `cage_env_dir` or `at_host_path` is required: a
+  socket nothing points at serves no one.
   `socket_name` defaults to `<plugin>.sock`: a file name only, never a path (empty,
   `/`, `.`, `..` and control characters refused, the default included), and at most
   100 bytes, so a socket path can still hold a directory. Without `at_host_path` that
   directory is `/tmp/sbx-broker-<plugin>`, and the whole path must fit the 107 bytes a client
   can connect to. The plugin's own `name` is held
   to the same rule whatever `socket_name` says, since it names the broker's sockets too.
-- **`framing` is a closed set** implemented in `sbx`: `length-u32-be` (a four-byte
-  big-endian length, then the body, which carries the protocol's own type byte),
 - **`framing` is a closed set** implemented in `sbx`: `length-u32-be` (a four-byte
   big-endian length, then the body, which carries the protocol's own type byte),
   `line` (one message per line, the newline being the boundary rather than part of the
@@ -137,6 +136,74 @@ Read-only is a rule about writing to a filesystem: it does not narrow what a con
 socket carries, which is the premise the `brokers` grant itself rests on. A directory is
 that same grant one level up, since an agent socket is one entry inside one. What is left
 is what the field is for on this type: a configuration or data file the plugin reads.
+
+## The conversation
+
+`sbx` starts one plugin process per connection the cage opens, and talks to it in JSON, one object
+per line: what `sbx` writes arrives on the plugin's stdin, and each answer is one line on its
+stdout. Flush after every line. A field `sbx` does not know refuses the answer, so a misspelled
+name is an error rather than a silence.
+
+The handshake comes first, before `sbx` contacts the host resource:
+
+```json
+{"v": 1, "broker": "gpg-agent", "allow": ["decrypt"], "inspect_replies": true}
+```
+
+| Field | Meaning |
+|---|---|
+| `v` | the protocol version. A plugin that does not speak it declines |
+| `broker` | the plugin's own name |
+| `allow` | the policy the config declared, whose words are the plugin's to define |
+| `inspect_replies` | what the manifest declared |
+| `secret_marker` | present when the config gives this broker a credential: the text to write where the value belongs |
+
+The plugin accepts with `{"ok": true}`, or declines with
+`{"ok": false, "error": "<why>"}`, which refuses the connection.
+
+Then `sbx` asks about one frame at a time, and waits for its verdict:
+
+```json
+{"seq": 1, "dir": "up", "data": "474554494e464f"}
+```
+
+| Field | Meaning |
+|---|---|
+| `seq` | the exchange, `1` for the cage's first message. The greeting of a `host_greets` protocol is `0`. Every question of one exchange carries the same number |
+| `dir` | `up`, a frame from the cage; `down`, a frame from the host resource; `query-reply`, the answer to a query the plugin asked |
+| `data` | the frame, without its framing, in lowercase hexadecimal |
+
+The answer repeats `seq` and names a `verdict`:
+
+```json
+{"seq": 1, "verdict": "forward", "label": "GETINFO"}
+```
+
+| `verdict` | `data` | What `sbx` does |
+|---|---|---|
+| `forward` | optional | sends the frame on as it stands, or `data` in its place |
+| `reply` | required | answers the cage with `data`, and never contacts the host resource. On a `down` frame, gives the cage `data` in its place |
+| `deny` | optional | refuses. The cage gets `data`, else the manifest's `deny_frame`, else a closed connection |
+| `query` | required | puts `data` to the host resource and asks the plugin again, with its answer as a `query-reply`. Not available on a `down` frame |
+
+Three fields are optional:
+
+- `label` is the plugin's own account of the decision, shown in the
+  [`broker` feed](../cli/logs#the-two-plugin-feeds);
+- `more`, on a `down` frame, says the host resource has not finished answering, so `sbx` reads
+  another frame and asks about it. It is `false` when absent;
+- `expect_reply`, on a forwarded `up` frame, is `false` for a message the host resource answers with
+  nothing. It is `true` when absent.
+
+Every bound below refuses rather than truncates:
+
+- ten seconds to answer, for the handshake and for each question;
+- `max_frame` for the bytes `data` stands for, which may not be empty;
+- four queries for one frame;
+- 1024 frames, and 4 MiB, for the host resource's answer to one exchange.
+
+An answer that is late, malformed, or numbered for another exchange refuses the frame and ends the
+connection.
 
 ## See also
 
