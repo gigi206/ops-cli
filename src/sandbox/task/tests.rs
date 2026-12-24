@@ -1119,14 +1119,9 @@ fn a_script_commands_node_is_keyed_on_its_interpreter_folded() {
     );
 }
 
-/// A script whose `#!` line climbs with a `..` keys no node.
-///
-/// The line's word comes back as written, and a node key where a `..` remains is left to match
-/// nothing: folding it past a component that is a link would key a program other than the one the
-/// kernel runs, and grant it the node's list. Nor is the next link of the chain read through it, a
-/// `..` being no path a mapping of the cage can carry.
+/// A script whose `#!` line climbs with a `..` is keyed on the interpreter the kernel reaches by it.
 #[test]
-fn a_script_whose_line_climbs_keys_no_node() {
+fn a_script_whose_line_climbs_is_keyed_on_the_interpreter_it_leads_to() {
     use std::os::unix::fs::PermissionsExt;
     let root = crate::testutil::TmpDir::new();
     let mut task = task();
@@ -1145,8 +1140,8 @@ fn a_script_whose_line_climbs_keys_no_node() {
             &["/nix/store/demo/bin/sh".to_string()],
             "/nix/store/demo/bin/less"
         ),
-        crate::proc_policy::Verdict::Deny,
-        "a key that kept its `..` matches no caller"
+        crate::proc_policy::Verdict::Allow,
+        "the node governs the interpreter as the kernel reports it"
     );
 }
 
@@ -1508,7 +1503,8 @@ fn a_node_spelled_unfolded_is_keyed_folded() {
         "the node must govern the caller the kernel names"
     );
 
-    // A `..` is not folded into a key: past a link it would name another program.
+    // A `..` out of a directory that is not there is a path the kernel refuses: folding it would
+    // give a program the list of one that cannot run.
     let mut task = task.clone();
     task.exec = [(
         "/nix/store/demo/x/../bin/less".to_string(),
@@ -1525,7 +1521,7 @@ fn a_node_spelled_unfolded_is_keyed_folded() {
             "/nix/store/demo/bin/psql"
         ),
         crate::proc_policy::Verdict::Deny,
-        "a key holding `..` matches no caller"
+        "a path nothing runs by keys no program"
     );
 }
 
@@ -1927,6 +1923,142 @@ fn a_hosts_file_that_cannot_be_written_refuses_the_task() {
         err.contains(&planted.display().to_string()),
         "the message must name the file it could not write: {err}"
     );
+}
+
+/// An engine whose store lies away from `/nix/store`, as sbx's own does, with what programs of it
+/// are made of: links to another package by its absolute path in the cage, one of them to a script.
+fn engine_with_links_in_the_store(root: &Path, task: &TaskSpec) -> TaskEngine {
+    use std::os::unix::fs::PermissionsExt;
+    let engine = engine_with_store(root, &["node"], vec![task.clone()]);
+    let store = root.join("nix/store");
+    for dir in ["links/bin", "npm/lib"] {
+        std::fs::create_dir_all(store.join(dir)).unwrap();
+    }
+    let script = store.join("npm/lib/npm-cli.js");
+    std::fs::write(&script, "#!/nix/store/demo/bin/node\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (link, target) in [
+        ("links/bin/node", "/nix/store/demo/bin/node"),
+        ("links/bin/npm", "/nix/store/npm/lib/npm-cli.js"),
+        ("links/bin/gone", "/nix/store/gone/bin/gone"),
+        ("links/bin/loop", "loop"),
+    ] {
+        std::os::unix::fs::symlink(target, store.join(link)).unwrap();
+    }
+    engine
+}
+
+/// A program is on the task's path when the cage reaches a file by its name. The absolute links of
+/// a store lead through the cage's tree, where they name a file, and not through the host's, where
+/// they name nothing. The rule keeps the name asked for.
+#[test]
+fn a_program_linked_by_an_absolute_store_path_is_on_the_tasks_path() {
+    let root = crate::testutil::TmpDir::new();
+    let task = task();
+    let engine = engine_with_links_in_the_store(root.path(), &task);
+    let dirs = [PathBuf::from("/nix/store/links/bin")];
+    for name in ["node", "npm"] {
+        assert_eq!(
+            engine.resolve_spawn_entry(name, &dirs, &task),
+            Ok(format!("/nix/store/links/bin/{name}"))
+        );
+    }
+    for name in ["gone", "loop"] {
+        let refused = engine.resolve_spawn_entry(name, &dirs, &task).unwrap_err();
+        assert!(refused.contains("is not on this task's path"), "{refused}");
+    }
+    assert_eq!(
+        engine.entered_as("/nix/store/links/bin/npm", &task),
+        "/nix/store/demo/bin/node",
+        "a script reached through such a link is read for what runs it"
+    );
+}
+
+/// What the cage mounts at a path is what the path holds: a link sbx lays there leads where it was
+/// told to, and a file bound from a link of the host is that file, not a link into a tree the cage
+/// does not have.
+#[test]
+fn a_mount_answers_for_its_own_path() {
+    let root = crate::testutil::TmpDir::new();
+    let task = task();
+    let mut engine = engine_with_store(root.path(), &["bash"], vec![task.clone()]);
+    std::fs::write(root.join("elsewhere"), "").expect("a file of the host");
+    let link = root.join("link");
+    std::os::unix::fs::symlink(root.join("elsewhere"), &link).expect("a link of the host");
+    engine.base_mounts.push(Mount::RoBind {
+        src: link,
+        dest: "/usr/bin/tool".into(),
+    });
+    engine.base_mounts.push(Mount::Symlink {
+        target: "/nix/store/demo/bin/bash".into(),
+        dest: "/usr/bin/shell".into(),
+    });
+    for (asked, holds) in [
+        ("/usr/bin/tool", "/usr/bin/tool"),
+        ("/usr/bin/shell", "/nix/store/demo/bin/bash"),
+    ] {
+        assert_eq!(engine.canonical_incage(asked, &task), holds);
+    }
+}
+
+/// A pool tool is reached by a shim, a link to the `mise` of the store, and is on the task's path.
+/// Its node is the program every shim is: `mise`.
+#[test]
+fn a_pool_shim_is_on_the_tasks_path() {
+    let root = crate::testutil::TmpDir::new();
+    let mut task = task();
+    task.packages = vec!["mise:jq".to_string()];
+    let mut engine = engine_with_store(root.path(), &["mise"], vec![task.clone()]);
+    let pool = root.join("pool");
+    std::fs::create_dir_all(pool.join("shims")).unwrap();
+    std::os::unix::fs::symlink("/nix/store/demo/bin/mise", pool.join("shims/jq")).unwrap();
+    engine.pool = Some((pool, PathBuf::from("/nix/store/demo/bin/mise")));
+    let shims = Path::new(super::super::taskpool::POOL_INCAGE).join("shims");
+    let shim = shims.join("jq").display().to_string();
+    assert_eq!(
+        engine.resolve_spawn_entry("jq", &[shims], &task),
+        Ok(shim.clone())
+    );
+    assert_eq!(
+        engine.canonical_incage(&shim, &task),
+        "/nix/store/demo/bin/mise"
+    );
+}
+
+/// A node is keyed by the path the kernel names for the program, whose every component it
+/// resolved: a directory that is a link counts, as `/bin` is in a distribution, and a `..` leaves
+/// the directory the links before it led to.
+#[test]
+fn a_node_is_keyed_through_the_links_of_its_directories() {
+    let root = crate::testutil::TmpDir::new();
+    let task = task();
+    let mut engine = engine_with_store(root.path(), &[], vec![task.clone()]);
+    let image = root.join("image");
+    std::fs::create_dir_all(image.join("usr/bin")).unwrap();
+    std::fs::write(image.join("usr/bin/dash"), b"\x7fELF").unwrap();
+    for (link, target) in [
+        ("bin", "usr/bin"),
+        ("usr/bin/sh", "dash"),
+        ("opt", "/usr/bin"),
+    ] {
+        std::os::unix::fs::symlink(target, image.join(link)).unwrap();
+    }
+    engine.base_mounts.push(Mount::RoBind {
+        src: image,
+        dest: PathBuf::from("/"),
+    });
+    for spelled in [
+        "/bin/sh",
+        "/usr/bin/sh",
+        "/opt/../bin/sh",
+        "/bin/../../../opt/sh",
+    ] {
+        assert_eq!(
+            engine.canonical_incage(spelled, &task),
+            "/usr/bin/dash",
+            "{spelled}"
+        );
+    }
 }
 
 /// A cage path that climbs out of the mount it names has no host counterpart: joined onto the

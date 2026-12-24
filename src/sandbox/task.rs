@@ -1732,12 +1732,11 @@ impl TaskEngine {
         }
         for dir in path_dirs {
             let incage = dir.join(entry);
-            let Some(host) = self.host_path(&incage, task) else {
-                continue;
-            };
-            let executable = std::fs::metadata(&host)
-                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false);
+            // The file the cage reaches by the name, whose links lead through its own tree.
+            let executable = self
+                .resolve_incage(&incage, task)
+                .and_then(|file| std::fs::metadata(self.host_path(&file, task)?).ok())
+                .is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
             if executable {
                 return Ok(incage.to_string_lossy().into_owned());
             }
@@ -1754,58 +1753,84 @@ impl TaskEngine {
     }
 
     /// Resolve a cage path's symlinks **in cage space**, down to the path the kernel will report as
-    /// `/proc/<pid>/exe` for a process running it — which is how a caller is addressed.
+    /// `/proc/<pid>/exe` for a process running it — which is how a caller is addressed. `None` when
+    /// nothing can run by it: its links loop, or it climbs with a `..` out of a directory the cage
+    /// does not have.
     ///
     /// Cage space and not the host's, because the two disagree in both directions. A cage's `/bin/sh`
     /// is a symlink bubblewrap creates, so no host file answers for it; and a program built into a
-    /// per-project store sits at a host path that is not the path the cage runs it by. So each link
-    /// is read through whichever side knows it — the mount list for the names the cage synthesises,
-    /// the host file for everything the cage merely maps — and its target is read as a cage path
-    /// either way.
+    /// per-project store sits at a host path that is not the path the cage runs it by, where an
+    /// absolute link of that store names nothing on the host. So each link is read through whichever
+    /// side knows it — the mount list for the names the cage synthesises, the host file for
+    /// everything the cage merely maps — and its target is read as a cage path either way.
     ///
-    /// Only the final component is followed: a directory in the middle could be a symlink too, but
-    /// the paths here come from the cage's own `PATH` and its own mount list, which name directories
-    /// as the cage creates them.
-    fn canonical_incage(&self, incage: &str, task: &TaskSpec) -> String {
-        // Enough hops for a name that goes through the FHS shim and then a multi-call binary; past
-        // that a link is looping, and the unresolved path simply matches no caller — fail-closed.
-        const MAX_HOPS: usize = 8;
-        let mut cur = PathBuf::from(incage);
-        for _ in 0..MAX_HOPS {
-            let Some(target) = self.read_incage_link(&cur, task) else {
-                break;
-            };
-            cur = if target.is_absolute() {
-                target
-            } else {
-                match cur.parent() {
-                    Some(parent) => lexical_join(parent, &target),
-                    None => break,
+    /// Every component is followed, as the kernel follows them: under `distro`, `/bin` is itself a
+    /// link, to `usr/bin`. A `..` leaves the directory reached so far, which holds no link any more,
+    /// and stops at the root. A last name that is not there is kept as written.
+    fn resolve_incage(&self, incage: &Path, task: &TaskSpec) -> Option<PathBuf> {
+        use std::path::Component;
+        // What the kernel follows in one lookup before it answers `ELOOP`.
+        const MAX_LINKS: usize = 40;
+        let parts = |path: &Path| -> Vec<OsString> {
+            let parts = path.components().rev();
+            parts.map(|c| c.as_os_str().to_os_string()).collect()
+        };
+        let mut ahead = parts(incage);
+        let mut at = PathBuf::from("/");
+        let mut links = 0;
+        while let Some(part) = ahead.pop() {
+            match Path::new(&part).components().next() {
+                Some(Component::Normal(name)) => {
+                    let next = at.join(name);
+                    let Some(target) = self.read_incage_link(&next, task) else {
+                        at = next;
+                        continue;
+                    };
+                    links += 1;
+                    if links > MAX_LINKS {
+                        return None;
+                    }
+                    ahead.extend(parts(&target));
                 }
-            };
+                Some(Component::ParentDir) => {
+                    if !self.is_incage_dir(&at, task) {
+                        return None;
+                    }
+                    at.pop();
+                }
+                Some(Component::RootDir) => at = PathBuf::from("/"),
+                Some(Component::CurDir | Component::Prefix(_)) | None => {}
+            }
         }
-        // Folded like the target a rule meets, so a declaration spelled `//bin/sh` or `/bin/./sh`
-        // still keys the node `/proc/<pid>/exe` names. Not where a `..` remains: folding it past a
-        // component that is a link would key a program other than the one the kernel resolves, and
-        // grant it the node's list, so such a key is left to match nothing.
-        let spelled = cur.to_string_lossy();
-        if spelled.split('/').any(|part| part == "..") {
-            spelled.into_owned()
-        } else {
-            crate::proc_policy::lexical_path(&spelled).into_owned()
+        Some(at)
+    }
+
+    /// Whether the cage has a directory at `path`, which holds no link: one it maps, or one a mount
+    /// lies under.
+    fn is_incage_dir(&self, path: &Path, task: &TaskSpec) -> bool {
+        self.base_mounts.iter().any(|m| m.dest().starts_with(path))
+            || self.host_path(path, task).is_some_and(|dir| dir.is_dir())
+    }
+
+    /// [`Self::resolve_incage`] as the key of a node, which is compared with the path the supervisor
+    /// reads for a caller. A name nothing can run by is kept as written, and matches none.
+    fn canonical_incage(&self, incage: &str, task: &TaskSpec) -> String {
+        match self.resolve_incage(Path::new(incage), task) {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => incage.to_string(),
         }
     }
 
-    /// Read one cage path as a symlink, or `None` when it is not one.
+    /// Read one cage path as a symlink, or `None` when it is not one. What is mounted at the path
+    /// itself is not one either: a mount shows what its source led to.
     fn read_incage_link(&self, incage: &Path, task: &TaskSpec) -> Option<PathBuf> {
-        let synthesised = self.base_mounts.iter().find_map(|mount| match mount {
-            Mount::Symlink { target, dest } if dest == incage => Some(target.clone()),
-            _ => None,
-        });
-        match synthesised {
-            Some(target) => Some(target),
-            None => std::fs::read_link(self.host_path(incage, task)?).ok(),
+        if let Some(mount) = self.base_mounts.iter().find(|m| m.dest() == incage) {
+            return match mount {
+                Mount::Symlink { target, .. } => Some(target.clone()),
+                _ => None,
+            };
         }
+        std::fs::read_link(self.host_path(incage, task)?).ok()
     }
 
     /// Say so when a node names one of several programs that are the **same executable**, since its
@@ -1910,7 +1935,8 @@ impl TaskEngine {
     /// rest of the session. [`super::proc_enforce::script_head`] reads only a regular file, which is
     /// also the only kind the kernel runs.
     fn shebang_of(&self, incage: &str, task: &TaskSpec) -> Option<String> {
-        let host = self.host_path(Path::new(incage), task)?;
+        let file = self.resolve_incage(Path::new(incage), task)?;
+        let host = self.host_path(&file, task)?;
         let probe = super::proc_enforce::open_probe(&host).ok()?;
         let head = super::proc_enforce::script_head(&probe).ok()?;
         // One grammar for the whole product: the supervisor decides a notified `execve` against the
@@ -2026,8 +2052,7 @@ impl TaskEngine {
     }
 }
 
-/// Join a relative symlink target onto its directory, resolving `.` and `..` **lexically** — the
-/// path is a cage path, so there is no filesystem here to ask.
+/// Join a relative name onto the directory it is relative to, resolving `.` and `..` **lexically**.
 fn lexical_join(base: &Path, target: &Path) -> PathBuf {
     let mut out = base.to_path_buf();
     for part in target.components() {

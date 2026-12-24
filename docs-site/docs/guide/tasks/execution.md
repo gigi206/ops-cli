@@ -55,6 +55,21 @@ resolved path does not. Write an entry with a `/` and it is kept as you wrote it
 (`/nix/store/*/bin/git`). A name that is nowhere in the cage refuses the launch rather than becoming
 a rule that matches nothing.
 
+**A tool of the [task pool](#the-task-tool-pool) is two programs.** Its name on the `PATH` is a shim,
+which is `mise`, and `mise` then runs the tool itself. So the tool is listed too, by its path in the
+pool, whether it is the command or something the command runs:
+
+```toml
+[task.pick]
+cmd      = ["jq", ".name", "package.json"]
+packages = ["mise:jq"]
+spawn    = ["/opt/sbx/task-mise/installs/jq/*/jq"]
+```
+
+Without the entry the invocation reports `mise` as the program refused, with the path to list. A
+command that is not itself a pool tool lists the shim by name and gives `mise` its section:
+`spawn = ["jq"]`, then `[task.<name>.exec.jq]` with the path above.
+
 **A refusal is reported, never silent.** The `execve` comes back as an error to a program that
 decides for itself whether to mention it, and many say nothing at all, leaving an empty result and a
 success code. So the invocation reports what it refused, by name:
@@ -62,7 +77,7 @@ success code. So the invocation reports what it refused, by name:
 ```console
 $ sbx task run db-query -p 'sql=…'
 sbx: warning: the operation was not allowed to run:
-  /bin/sh
+  /nix/store/…-postgresql-17.6/bin/psql  ->  /bin/sh
 sbx: note: this operation declares `spawn`; list the target there when the caller is the command
        itself, and under `[task.<name>.exec.<caller>]` otherwise.
 ```
