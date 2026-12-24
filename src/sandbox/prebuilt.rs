@@ -1406,6 +1406,16 @@ enum Resolution {
     Url(String),
 }
 
+/// Why a roll has no sandbox to run a resolve command in.
+pub(crate) enum NoCage {
+    /// A dry run did not build it, since that would write something first. The reference is reported
+    /// as [`Upgrade::NotChecked`].
+    NotChecked(String),
+    /// It could not be built. The reference is reported as [`Upgrade::Failed`] with this reason,
+    /// rather than silently frozen at its current pin.
+    Failed(String),
+}
+
 /// Re-resolve a project's declared references for one backend and rewrite its per-project lock —
 /// pinning new ones, rolling changed ones forward, and pruning entries no longer declared (so a
 /// removed-then-readded package never reuses a stale pin). Resolution is best-effort per reference:
@@ -1427,10 +1437,8 @@ enum Resolution {
 /// pinned keeps that pin's hash rather than fetching the artefact again, so a change of URL is what
 /// makes it look at the bytes at all: content that moves behind an unchanged URL is never seen.
 ///
-/// `cage` is the sandbox resolve commands run in. When it is `None` because the host cannot
-/// sandbox, a resolver reference is reported as failed rather than silently frozen at its current
-/// pin. When it is `None` because a dry run would have had to pin a lock to build it, `unchecked`
-/// carries that reason and the reference is reported as [`Upgrade::NotChecked`].
+/// `cage` is the sandbox resolve commands run in, or why there is none, which decides what a
+/// resolver reference is reported as: see [`NoCage`].
 ///
 /// Under [`super::RollMode::DryRun`] nothing is downloaded and the lock is not written. A locator
 /// resolves to its URL only, so a URL that moved is reported as [`Upgrade::Moved`] and one that did
@@ -1444,8 +1452,7 @@ pub(crate) fn upgrade(
     layout: &Layout,
     project: &Path,
     cfg: &crate::config::Resolved,
-    cage: Option<&super::resolve::ResolveCage>,
-    unchecked: Option<&str>,
+    cage: Result<&super::resolve::ResolveCage, &NoCage>,
     only: Option<&str>,
     mode: super::RollMode,
 ) -> io::Result<Vec<Upgrade>> {
@@ -1497,18 +1504,19 @@ pub(crate) fn upgrade(
                 .map(Resolution::Url),
             // A resolver: re-run its command for the concrete URL. If it equals the stored pin's URL,
             // reuse the pinned hash rather than prefetching the (large) artefact again.
-            Ref::Resolve { .. } if cage.is_none() && unchecked.is_some() => {
-                outcomes.push(Upgrade::NotChecked {
-                    url: key,
-                    why: unchecked.unwrap_or_default().to_string(),
-                });
-                continue;
-            }
             Ref::Resolve { name, command } => match cage {
-                None => Err(io::Error::other(
-                    "cannot run the resolve command (no usable sandbox on this host)",
-                )),
-                Some(cage) => match super::resolve::resolve_url(
+                Err(NoCage::NotChecked(why)) => {
+                    outcomes.push(Upgrade::NotChecked {
+                        url: key,
+                        why: why.clone(),
+                    });
+                    continue;
+                }
+                Err(NoCage::Failed(why)) => Err(io::Error::other(format!(
+                    "cannot prepare the sandbox its resolve command runs in: {}",
+                    crate::diag::one_line(why)
+                ))),
+                Ok(cage) => match super::resolve::resolve_url(
                     cage,
                     name,
                     command,
@@ -1593,7 +1601,7 @@ pub(crate) fn upgrade(
 /// only when a `<backend>:resolve` package is actually declared, so a locator-only project keeps the
 /// cheap path (no base-userland build), then delegates to [`upgrade`].
 ///
-/// When the sandbox is needed but cannot be built, the `None` is handed to [`upgrade`] rather than
+/// When the sandbox is needed but cannot be built, the reason is handed to [`upgrade`] rather than
 /// short-circuiting: the resolver references are then reported as failed, which is the fail-closed
 /// reading. Skipping them would leave a project looking rolled while its resolvers stood still.
 pub(crate) fn upgrade_project(
@@ -1620,10 +1628,14 @@ pub(crate) fn upgrade_project(
         })
         .flatten();
     let held = match unchecked {
+        Some(why) => Err(NoCage::NotChecked(why)),
         None if has_resolve_ref(kind, cfg, only) => {
             super::resolve::UpgradeCage::build(nix, layout, project, cfg, mode)
+                .map_err(|e| NoCage::Failed(e.to_string()))
         }
-        _ => None,
+        None => Err(NoCage::Failed(
+            "none was built, as no resolve command is declared".to_string(),
+        )),
     };
     let cage = held.as_ref().map(super::resolve::UpgradeCage::as_cage);
     upgrade(
@@ -1632,8 +1644,7 @@ pub(crate) fn upgrade_project(
         layout,
         project,
         cfg,
-        cage.as_ref(),
-        unchecked.as_deref(),
+        cage.as_ref().map_err(|why| *why),
         only,
         mode,
     )
@@ -1974,6 +1985,9 @@ mod tests {
     use super::*;
     use crate::testutil::{TmpDir, resolved};
 
+    /// What a roll is given when no resolve command is declared.
+    static NO_CAGE: NoCage = NoCage::Failed(String::new());
+
     /// A backend that records what [`upgrade`] asked of it and answers with a canned pin, so the
     /// generic roll can be exercised without a nix engine or a network. It borrows `tarball:`'s
     /// config shape (the plainest of the three) and nothing else.
@@ -2069,8 +2083,7 @@ mod tests {
             &layout,
             project.path(),
             &cfg,
-            None,
-            None,
+            Err(&NO_CAGE),
             None,
             crate::sandbox::RollMode::Apply,
         )
@@ -2190,8 +2203,7 @@ mod tests {
             &layout,
             project.path(),
             &cfg,
-            None,
-            None,
+            Err(&NO_CAGE),
             None,
             crate::sandbox::RollMode::Apply,
         )
@@ -2277,8 +2289,7 @@ mod tests {
             &layout,
             project.path(),
             &cfg,
-            None,
-            None,
+            Err(&NO_CAGE),
             None,
             crate::sandbox::RollMode::Apply,
         )
@@ -2339,8 +2350,7 @@ mod tests {
                 &layout,
                 project.path(),
                 &cfg,
-                None,
-                None,
+                Err(&NO_CAGE),
                 None,
                 crate::sandbox::RollMode::Apply,
             )
@@ -2374,8 +2384,7 @@ mod tests {
             &layout,
             project.path(),
             &cfg,
-            None,
-            None,
+            Err(&NO_CAGE),
             None,
             crate::sandbox::RollMode::Apply,
         )
@@ -2479,8 +2488,7 @@ mod tests {
             &layout,
             project.path(),
             &cfg,
-            None,
-            None,
+            Err(&NO_CAGE),
             None,
             crate::sandbox::RollMode::DryRun,
         )
@@ -2533,14 +2541,14 @@ mod tests {
             vec![],
         );
         let why = "its resolve command's cage would first pin its base channel here";
+        let unbuilt = NoCage::NotChecked(why.to_string());
         let outcomes = upgrade(
             &kind,
             Path::new("/nonexistent/nix"),
             &layout,
             project.path(),
             &cfg,
-            None,
-            Some(why),
+            Err(&unbuilt),
             None,
             crate::sandbox::RollMode::DryRun,
         )

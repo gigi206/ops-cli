@@ -74,9 +74,9 @@ pub(crate) struct UpgradeCage {
 impl UpgradeCage {
     /// Assemble the resolver sandbox for `sbx upgrade`: the same hermetic base userland a launch
     /// gives a resolve command, plus the project's baseline `[packages]` bins. Not the launch cage's
-    /// whole `PATH` — see [`ResolveCage::bins`] for what is left out and why. Best-effort: `None`
-    /// when the host cannot resolve an engine or a sandbox, and the caller then reports each
-    /// resolver reference as un-rollable rather than silently frozen.
+    /// whole `PATH` — see [`ResolveCage::bins`] for what is left out and why. What could not be
+    /// prepared is the error: an engine, a lock, a channel, the base tools. The caller reports each
+    /// resolver reference as failed for that reason rather than silently frozen.
     ///
     /// Under [`crate::sandbox::RollMode::DryRun`] the baseline packages are not provisioned, since
     /// that can build or download them; a resolve command then has the base tools alone. The caller
@@ -87,26 +87,25 @@ impl UpgradeCage {
         project: &Path,
         cfg: &crate::config::Resolved,
         mode: crate::sandbox::RollMode,
-    ) -> Option<Self> {
-        let bwrap = crate::store::resolve_bwrap(Some(layout))?.path;
+    ) -> io::Result<Self> {
+        let bwrap = crate::store::try_resolve_bwrap(Some(layout))
+            .map_err(|miss| io::Error::other(miss.clause("bubblewrap (the sandbox engine)")))?
+            .path;
         // The project's channel, never an app's, and the reason is the CAGE rather than the roll.
         // `sbx upgrade --app` does narrow the prebuilt backends now, so an app's lock exists and
         // could be resolved against — but what runs in here is a resolver command asking a vendor
         // for a URL, under base tools and a shared network. Nothing it does depends on which
         // revision built its `curl`, so binding it to the named app's lock would buy a cage per app
         // and change no answer. A resolver command runs against the same base its project does.
-        let nixpkgs = super::launch::effective_lock_target(project, layout, cfg, None)
-            .ok()?
-            .resolve(nix, layout)
-            .ok()?;
+        let nixpkgs = super::launch::effective_lock_target(project, layout, cfg, None)?
+            .resolve(nix, layout)?;
         let engine_ref = crate::store::resolve_engine_ref(
             nix,
             layout,
             cfg.mise_engine.as_deref(),
             cfg.nixpkgs_global.as_deref(),
-        )
-        .ok()?;
-        let userland = super::fhs::resolve_userland(nix, layout, &nixpkgs, &engine_ref).ok()?;
+        )?;
+        let userland = super::fhs::resolve_userland(nix, layout, &nixpkgs, &engine_ref)?;
         let mut bins = userland.bin_paths.clone();
         // The project's baseline `[packages]` bins, so a resolve command using e.g. `jq` finds it
         // here as it does at launch. Best-effort — the base tools are always present regardless.
@@ -118,7 +117,7 @@ impl UpgradeCage {
         {
             bins.extend(p.bins);
         }
-        Some(UpgradeCage {
+        Ok(UpgradeCage {
             bwrap,
             store_src: crate::store::physical_path(layout, Path::new("/nix")),
             shell_bin: userland.shell_bin.clone(),

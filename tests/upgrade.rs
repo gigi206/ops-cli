@@ -674,6 +674,50 @@ fn a_mise_roll_whose_preparation_fails_is_a_failure_not_a_missing_sandbox() {
     assert_eq!(out.status.code(), Some(1), "{log}");
 }
 
+/// A `resolve` command whose sandbox could not be prepared is reported with what failed, here the
+/// lock of the channel its tools come from, and not as a host with no sandbox.
+#[test]
+fn a_resolve_command_whose_sandbox_cannot_be_prepared_names_what_failed() {
+    let (config, data, proj) = (TmpDir::new("upg"), TmpDir::new("upg"), TmpDir::new("upg"));
+    write_profile(
+        config.path(),
+        "reader",
+        "cmd = [\"reader\"]\n[packages]\ntool = \"tarball:resolve\"\n\
+         [tarball.tool]\nresolve = [\"echo\", \"https://example.com/tool.tar.gz\"]\n",
+    );
+    std::fs::create_dir_all(data.path().join("sbx/nixpkgs.lock")).unwrap();
+
+    // Nothing is fetched: the channels are resolved by a `nix` of the test's own.
+    let bin = TmpDir::new("nixb");
+    let out = sbx()
+        .args(["upgrade", "--app", "reader"])
+        .current_dir(proj.path())
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env("SBX_NIX_BIN", resolving_nix(bin.path()))
+        .env("FAKE_NIX_LOG", bin.path().join("asked"))
+        .output()
+        .expect("spawn sbx upgrade");
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    // A host with no nix or no usable data directory stops before any roll, and one with no
+    // bubblewrap before any lock: neither is the case under test.
+    if refused_before_any_roll(&log) || log.contains("bubblewrap (the sandbox engine)") {
+        skip_incapable!("skipping the unprepared resolve command: {log}");
+        return;
+    }
+    let said = log
+        .lines()
+        .find(|line| line.contains("its resolve command runs in"))
+        .unwrap_or_else(|| panic!("no reason is given:\n{log}"));
+    assert!(said.contains("nixpkgs.lock"), "{log}");
+    assert!(!log.contains("no usable sandbox"), "{log}");
+    assert_eq!(out.status.code(), Some(1), "{log}");
+}
+
 /// A `nix` stand-in that resolves every reference to a revision of its own, derived from the
 /// reference, and appends its arguments to the file `FAKE_NIX_LOG` names: which channel a roll
 /// wrote is then read off its lock, with no network.
