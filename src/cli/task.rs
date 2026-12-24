@@ -324,7 +324,7 @@ const NONE: &str = "-";
 
 /// Split one wire row into its `key=value` fields and its trailing free text. The description is
 /// always last and may itself contain `=`, so it is taken by position, not by parsing.
-fn split_fields(fields: &[String]) -> (BTreeMap<&str, &str>, String) {
+pub(crate) fn split_fields(fields: &[String]) -> (BTreeMap<&str, &str>, String) {
     match fields.split_last() {
         Some((tail, head)) => (key_values(head), tail.to_string()),
         None => (BTreeMap::new(), String::new()),
@@ -332,7 +332,7 @@ fn split_fields(fields: &[String]) -> (BTreeMap<&str, &str>, String) {
 }
 
 /// The `key=value` fields of one wire row, by key. A field without `=` is not one.
-fn key_values(fields: &[String]) -> BTreeMap<&str, &str> {
+pub(crate) fn key_values(fields: &[String]) -> BTreeMap<&str, &str> {
     fields.iter().filter_map(|f| f.split_once('=')).collect()
 }
 
@@ -357,6 +357,34 @@ fn secret_delivery(fields: &BTreeMap<&str, &str>, tail: String) -> (String, Stri
     match tail.strip_prefix("wire-injected for ") {
         Some(to) => (format!("wire -> {to}"), String::new()),
         None => ("env (raw)".to_string(), tail),
+    }
+}
+
+/// One `secrets` row, as a reader has it.
+pub(crate) struct CarriedSecret {
+    pub(crate) name: String,
+    /// The operation that carries it.
+    pub(crate) task: Option<String>,
+    /// How the command is given it: in its environment, or never, for one put on the wire.
+    pub(crate) delivery: String,
+    pub(crate) description: String,
+}
+
+impl CarriedSecret {
+    /// Read a row of the plane. The trailing field is the description, or the delivery note of an
+    /// injection, and may itself contain `=`, so the row is split by position rather than parsed.
+    pub(crate) fn from_row(row: &str) -> Self {
+        let mut fields = row.split('\t');
+        let name = fields.next().unwrap_or_default().to_string();
+        let rest: Vec<String> = fields.map(str::to_string).collect();
+        let (map, tail) = split_fields(&rest);
+        let (delivery, description) = secret_delivery(&map, tail);
+        CarriedSecret {
+            name,
+            task: map.get("task").map(|task| task.to_string()),
+            delivery,
+            description,
+        }
     }
 }
 
@@ -667,18 +695,12 @@ fn task_secrets(args: &[OsString]) -> ExitCode {
     let table: Vec<Vec<String>> = rows
         .iter()
         .map(|row| {
-            let mut fields = row.split('\t');
-            let name = fields.next().unwrap_or_default().to_string();
-            // The trailing field is the description (or, for an injection, the delivery note) and
-            // may itself contain `=`, so the row is split by position rather than parsed.
-            let rest: Vec<String> = fields.map(str::to_string).collect();
-            let (map, tail) = split_fields(&rest);
-            let (delivery, description) = secret_delivery(&map, tail);
+            let carried = CarriedSecret::from_row(row);
             vec![
-                name,
-                map.get("task").copied().unwrap_or(NONE).to_string(),
-                delivery,
-                description,
+                carried.name,
+                carried.task.unwrap_or_else(|| NONE.to_string()),
+                carried.delivery,
+                carried.description,
             ]
         })
         .collect();
@@ -1040,7 +1062,7 @@ pub(crate) fn exit_byte(exit: i32) -> u8 {
 /// JSON asked for one parseable thing on stdout, and a command that writes to stdout would otherwise
 /// interleave with it — so under `--json` stdout carries the document and nothing else.
 #[derive(serde::Serialize)]
-struct RunView<'a> {
+pub(crate) struct RunView<'a> {
     /// The operation invoked, as the caller named it. `null` only from `task result` when the
     /// session no longer knows which operation the invocation ran.
     task: Option<&'a str>,
@@ -1110,7 +1132,7 @@ struct RunRefusalView<'a> {
 /// invocation: every value is already substituted and redacted host-side by the time it arrives here,
 /// which is what makes encoding it safe — a credential containing a quote would survive escaping,
 /// and the needles that find it match raw bytes.
-fn run_view<'a>(name: Option<&'a str>, result: &'a client::RunResult) -> RunView<'a> {
+pub(crate) fn run_view<'a>(name: Option<&'a str>, result: &'a client::RunResult) -> RunView<'a> {
     RunView {
         task: name,
         // Drawn after admission, so a zero is the plane declining before any invocation existed.
@@ -1356,17 +1378,45 @@ fn task_show(args: &[OsString]) -> ExitCode {
     // name declared in several sessions — an id that collided was refused above.
     let also: Vec<String> = answers.iter().skip(1).map(|(p, _)| p.cell()).collect();
     plane.announce();
-    // Where a value came from, when it is not from the operation's own block. Not a row of its own:
-    // it says where the row it names got its value, which belongs beside that value rather than
-    // under it as a field a reader has to pair up by eye.
+    let shown = shown_fields(fields);
+    let width = shown.iter().map(|(k, _, _)| k.len()).max().unwrap_or(0);
+    let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
+    for (key, value, from) in &shown {
+        match from {
+            Some(from) => outln!(
+                "{}{key:<width$}{}  {value}  {}({from}){}",
+                pal.head,
+                pal.reset,
+                pal.dim,
+                pal.reset
+            ),
+            None => outln!("{}{key:<width$}{}  {value}", pal.head, pal.reset),
+        }
+    }
+    if !also.is_empty() {
+        diag::note(&format!(
+            "`{}` is also declared in session(s) {} — name one with `--session`",
+            diag::visible(&target),
+            also.join(", ")
+        ));
+    }
+    ExitCode::SUCCESS
+}
+
+/// What the plane says of one operation or one invocation, as a reader has it: each field under its
+/// label, with where its value came from when that is not the operation's own block.
+///
+/// The plane sends data and this side renders it, the same split the log has: an epoch crosses the
+/// wire, a time of day reaches the reader — and a field whose label names its unit loses the unit
+/// once the value carries it.
+pub(crate) fn shown_fields(fields: &[(String, String)]) -> Vec<(String, String, Option<&str>)> {
+    // Not a row of its own: it says where the row it names got its value, which belongs beside that
+    // value rather than under it as a field a reader has to pair up by eye.
     let provenance: BTreeMap<&str, &str> = fields
         .iter()
         .filter_map(|(key, value)| Some((key.strip_suffix("_from")?, value.as_str())))
         .collect();
-    // The plane sends data and this side renders it, the same split the log has: an epoch crosses
-    // the wire, a time of day reaches the reader — and a field whose label names its unit loses the
-    // unit once the value carries it.
-    let shown: Vec<(String, String, Option<&str>)> = fields
+    fields
         .iter()
         .filter(|(key, _)| !key.ends_with("_from"))
         .map(|(key, value)| {
@@ -1393,34 +1443,12 @@ fn task_show(args: &[OsString]) -> ExitCode {
             // side's presentation and the pairing is the plane's.
             (label, text, provenance.get(key.as_str()).copied())
         })
-        .collect();
-    let width = shown.iter().map(|(k, _, _)| k.len()).max().unwrap_or(0);
-    let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
-    for (key, value, from) in &shown {
-        match from {
-            Some(from) => outln!(
-                "{}{key:<width$}{}  {value}  {}({from}){}",
-                pal.head,
-                pal.reset,
-                pal.dim,
-                pal.reset
-            ),
-            None => outln!("{}{key:<width$}{}  {value}", pal.head, pal.reset),
-        }
-    }
-    if !also.is_empty() {
-        diag::note(&format!(
-            "`{}` is also declared in session(s) {} — name one with `--session`",
-            diag::visible(&target),
-            also.join(", ")
-        ));
-    }
-    ExitCode::SUCCESS
+        .collect()
 }
 
 /// A duration a person reads at a glance, at the scale an invocation actually takes: milliseconds
 /// under a second, then seconds, then minutes. `format_age` is for sessions, which live in hours.
-fn format_elapsed(ms: u64) -> String {
+pub(crate) fn format_elapsed(ms: u64) -> String {
     match ms {
         ms if ms < 1_000 => format!("{ms}ms"),
         ms if ms < 60_000 => format!("{}.{}s", ms / 1_000, (ms % 1_000) / 100),

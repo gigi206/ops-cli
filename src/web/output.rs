@@ -131,9 +131,25 @@ pub(super) fn read_ended(path: &Path, from: u64) -> io::Result<(String, bool)> {
     log.read_exact_at(&mut body, start)?;
     let cut = start > from;
     let body = if cut { from_a_line(&body) } else { &body };
-    let (mut text, read) = plain(body);
-    text.push_str(&readable(&body[read..]));
-    Ok((text, cut))
+    Ok((whole(body), cut))
+}
+
+/// The text of what a program printed, all of which is in `bytes`, and whether some of it is left
+/// out before that text.
+pub(super) fn printed(bytes: &[u8]) -> (String, bool) {
+    let cut = bytes.len() as u64 > READ_MAX;
+    let body = match cut {
+        true => from_a_line(&bytes[bytes.len() - READ_MAX as usize..]),
+        false => bytes,
+    };
+    (whole(body), cut)
+}
+
+/// `bytes` as text ([`plain`]), what ends inside a character or a sequence read as it is.
+fn whole(bytes: &[u8]) -> String {
+    let (mut text, read) = plain(bytes);
+    text.push_str(&readable(&bytes[read..]));
+    text
 }
 
 /// What is left of `log` from its first whole line on, for one that is cut before it: it then opens

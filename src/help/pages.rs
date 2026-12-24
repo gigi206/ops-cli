@@ -1612,6 +1612,8 @@ pub(super) const PAGES: &[Page] = &[
             it. What one does is followed as it happens, in the lines `sbx logs` shows, and so\n\
             is what a detached one prints, without its colours and cursor moves. Both are read\n\
             once it has ended too: what it did when it kept a record, and what it printed.\n\n\
+            The tasks a session declares are run from a form with their parameters, listed\n\
+            while they run, stopped, and what they printed is read, as `sbx task` does it.\n\n\
             `sbx upgrade` is run there too, for the project or for one app, or as a dry run\n\
             first. What it says is shown as it goes, and it can be stopped. `self` is left to\n\
             the terminal.\n\n\

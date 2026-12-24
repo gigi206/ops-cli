@@ -948,9 +948,13 @@ impl OutputDisposition {
 
 /// One declared parameter: the name a `{name}` placeholder in `cmd` refers to, the bound its value
 /// must satisfy, and an optional default (which is what makes it optional).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its serialized form is the one the task plane and the console give it in. A declaration is read
+/// by [`tasks`], in another.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TaskParam {
     pub(crate) name: String,
+    #[serde(flatten)]
     pub(crate) bound: ParamBound,
     /// The value used when the caller supplies none. `None` makes the parameter required — a
     /// missing value is an error, never an empty substitution (`psql -c ""` is a different
@@ -960,7 +964,8 @@ pub(crate) struct TaskParam {
 
 /// What a parameter's value must satisfy. Bounds are load-bearing, not ergonomics: a value loose
 /// enough to embed a comparison can rebuild an exit-status oracle over the credential.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum ParamBound {
     /// The whole value must match this regular expression. Kept as the source pattern (validated
     /// compilable here) and compiled at invocation, so the spec stays comparable and cloneable.

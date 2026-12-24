@@ -26,6 +26,7 @@ mod rules;
 mod runs;
 mod start;
 mod storage;
+mod tasks;
 mod terminal;
 mod told;
 

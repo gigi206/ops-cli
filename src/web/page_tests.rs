@@ -20,12 +20,14 @@ use super::api::tests::Desk;
 use super::counts::tests::counted;
 use super::finished::tests::Was;
 use super::live::tests::Machine;
+use super::tasks::tests::{offers, task};
 use super::*;
 use crate::sandbox;
 use crate::sandbox::control::{HttpVer, LogVerdict, Plane, Proto, RpcKind, Verdict};
 use crate::sandbox::egress_stats::StatKind;
 use crate::sandbox::fs_control::fs_control_dir;
 use crate::sandbox::lens::record_path;
+use crate::sandbox::task_control::tests::plane_at;
 use crate::session::{Kind, Registry, Session, SessionRuntime, read_start_ticks};
 use crate::testutil::TmpDir;
 
@@ -975,6 +977,116 @@ fn what_a_session_does_and_prints_is_read_then_it_is_stopped() {
     stage
         .browser
         .until("document.getElementById('s-observe.record')?.checkVisibility()");
+}
+
+/// A task of a session is run with what is typed for it, followed until it is over, and stopped.
+#[test]
+fn a_task_of_a_session_is_run_followed_and_stopped_from_the_page() {
+    let (mut machine, mut plane, mut other) = (None, None, None);
+    let Some(mut stage) = Stage::on(|desk| {
+        let machine = machine.insert(Machine::on(&desk.project()));
+        // It waits for the file named as its table, then says what it was given.
+        let cage = format!(
+            "table=${{@: -1}}\nuntil [ -e {}/\"${{table%%$'\\n'*}}\" ]; do sleep 0.05; done\n\
+             printf '%s=%s;' \"${{@: -2}}\"\n[ \"$table\" = users ] || {{ echo broken >&2; exit 3; }}",
+            desk.project().display()
+        );
+        let mut quiet = task("quiet");
+        quiet.params = Vec::new();
+        plane = offers(machine, vec![task("dump"), quiet], &cage);
+        let data = machine.data.path();
+        let child = asleep(data, desk.project(), "");
+        let its = plane_at(data, child.id(), vec![task("lint")], None);
+        other = Some((child, its));
+        data.into()
+    }) else {
+        return;
+    };
+    let Some(_plane) = plane else { return };
+    let (mut child, _its) = other.unwrap();
+    let browser = &mut stage.browser;
+    let entry = |of: &str| {
+        format!(
+            "[...document.querySelectorAll('.tasks .entry')].find((e) => e.querySelector('summary').innerText.includes({of:?}))"
+        )
+    };
+    within(browser, std::process::id(), "Run its tasks");
+    browser.until("sbx.text('.tasks').includes('None yet.')");
+    browser.until(&format!("Boolean({})", entry("What dump does")));
+    browser.clicks(&format!(
+        "{}.querySelector('summary')",
+        entry("What dump does")
+    ));
+    browser.until("sbx.text('.tasks .facts').includes('dump {depth} {table}')");
+    assert_eq!(browser.wrong(), Vec::<String>::new());
+
+    // What the session refuses is said beside the form, which keeps what is in it. The field left
+    // as it was is not sent: the task takes its default by itself.
+    browser.tells(
+        "{ const was = fetch; window.sent = []; window.fetch = (at, asked) => { if (at.endsWith('invoke')) sent.push(JSON.parse(asked.body)); return was(at, asked); }; true }",
+    );
+    browser.fills("table", "USERS");
+    browser.press("Enter");
+    browser.until(
+        "sbx.text('.tasks form .notice.bad').includes('does not match its declared pattern')",
+    );
+    browser.until(&format!("{}?.innerText.includes('Refused')", entry("#1")));
+    assert_eq!(
+        browser.tells("sent.map(({ params, env }) => ({ params, env }))"),
+        serde_json::json!([{ "params": { "table": "USERS" }, "env": {} }])
+    );
+
+    browser.fills("table", "users");
+    browser.picks("depth", "0");
+    browser.press("Enter");
+    let first = entry("#2");
+    browser.until(&format!(
+        "{first}?.open && {first}.innerText.includes('Running for')"
+    ));
+    std::fs::write(stage.desk.project().join("users"), "").unwrap();
+    browser.until(&format!(
+        "{first}.querySelector('.journal')?.innerText.includes('all=users;')"
+    ));
+    assert_eq!(
+        browser.tells(&format!("{first}.innerText.includes('Done in')")),
+        true
+    );
+    assert_eq!(browser.wrong(), Vec::<String>::new());
+
+    // The field holds lines, and a run that failed says so.
+    browser.clicks("sbx.field('table')");
+    browser.press("Shift+Enter");
+    browser.types("roles");
+    browser.press("Enter");
+    let second = entry("#3");
+    browser.until(&format!("{second}?.innerText.includes('Failed with 3')"));
+    browser.until(&format!(
+        "{second}.innerText.includes('Its errors') && {second}.innerText.includes('broken')"
+    ));
+
+    // One that would wait for ever is stopped where it is.
+    browser.fills("table", "nowhere");
+    browser.press("Enter");
+    let third = entry("#4");
+    browser.until(&format!("{third}?.innerText.includes('Running for')"));
+    browser.clicks(&format!("sbx.named('Stop it', {third})"));
+    browser.agrees("Stop it");
+    browser.until(&format!("{third}.innerText.includes('Stopped after')"));
+    let order =
+        browser.tells("[...document.querySelectorAll('.tasks .no')].map((n) => n.textContent)");
+    assert_eq!(order, serde_json::json!(["#4", "#3", "#2", "#1"]));
+    assert_eq!(browser.wrong(), Vec::<String>::new());
+
+    // A session that offers one task has it open, until it ends.
+    within(browser, child.id(), "Run its tasks");
+    browser.until("sbx.named('Run it') && sbx.text('.tasks').includes('What lint does')");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    browser.until("sbx.text('.tasks .notice').includes('This session has ended.')");
+    assert_eq!(
+        browser.tells("document.querySelector('.tasks form')"),
+        Json::Null
+    );
 }
 
 /// Narrowed to an app, to an address and to what was refused, then forgotten.

@@ -1302,7 +1302,7 @@ async function drawPage(stays = false) {
   marks = [];
   const page = $(".page");
   if (!page) return;
-  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), terminal: drawTerminal, requests: drawRequests, connections: drawConnections, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => ({ output: drawOutput, tasks: drawTasks }[route.view] ?? drawActivity)(), terminal: drawTerminal, requests: drawRequests, connections: drawConnections, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
   const turn = drawing;
   const content = await draw();
   // The person has gone to another page since, which this one must not take the place of.
@@ -1960,6 +1960,7 @@ function sessionCard(session) {
       h("div", { class: "row end" },
         h("a", { class: "button", href: `#/activity/${session.pid}/${enc(session.start)}` }, "Follow what it does"),
         session.detached && h("a", { class: "button", href: `#/activity/${session.pid}/${enc(session.start)}/output` }, "Read what it prints"),
+        session.tasks && h("a", { class: "button", href: `#/activity/${session.pid}/${enc(session.start)}/tasks` }, "Run its tasks"),
         its, h("button", { class: "button", type: "button", onclick: shell }, "Open a shell in it"),
         h("button", { class: "button", type: "button", onclick: show }, "Read again"), h("button", { class: "button danger", type: "button", onclick: stop }, "Stop it"))));
   return {
@@ -1987,20 +1988,23 @@ const LINES_MAX = 2000;
 /** Words sbx wrote for a terminal, with what it puts between backticks as code. */
 const coded = (text) => text.split("`").map((part, i) => (i % 2 ? h("code", {}, part) : part));
 
-/** The top of the pages about one session, which name each other when there are two. `lead` says
+/** The top of the pages about one session, which name each other when there are several. `lead` says
  * what is read there while the session runs, and `past` once it has ended. */
 function sessionHead(here, lead, past) {
   const { pid, start } = route;
   const title = h("h1", {}, nameOf(pid, start));
   const about = h("span", {}, lead);
-  const views = h("div", { class: "segments", role: "group", "aria-label": "What to read of it" },
-    [["", "Activity"], ["/output", "Output"]].map(([view, label]) => h("a", { href: `#/activity/${pid}/${enc(start)}${view}`, "aria-current": here === label ? "page" : null }, label)));
+  const view = (path, label) => h("a", { href: `#/activity/${pid}/${enc(start)}${path}`, "aria-current": here === label ? "page" : null }, label);
+  const [output, tasks] = [view("/output", "Output"), view("/tasks", "Tasks")];
+  const views = h("div", { class: "segments", role: "group", "aria-label": "What to read of it" }, view("", "Activity"), output, tasks);
   const update = (was) => {
     const session = sessionOf(pid, start);
     if (session ?? was) title.textContent = visible((session ?? was).name);
     if (was) about.textContent = past;
     // What a session prints is read here only when it has no terminal of its own.
-    views.hidden = here === "Activity" && !(session?.detached || was?.printed);
+    output.hidden = here !== "Output" && !(session?.detached || was?.printed);
+    tasks.hidden = here !== "Tasks" && !session?.tasks;
+    views.hidden = output.hidden && tasks.hidden;
   };
   update();
   return { update, el: [h("div", { class: "titled" }, title, views), h("p", { class: "lead" }, about, " ", h("a", { href: "#/sessions" }, "All sessions"))] };
@@ -2304,6 +2308,256 @@ function drawOutput() {
   }, (why, no) => { lost = why; refused = no; box.tell(); });
 
   return h("section", { class: "activity" }, head.el, tools, box.el, tally, state);
+}
+
+// ---------------------------------------------------------------- the tasks of a session
+
+/** What a session says of a task, by the label it gives each, in the order they are drawn. */
+const TASK_FACTS = {
+  declared: "Runs", spawn: "May start", network: "Reaches", packages: "Tools", output: "Leaves files in",
+  timeout: "Time limit", max_output: "Output kept", stdout: "Its output", stderr: "Its errors", "declared in": "Declared in",
+};
+/** What is drawn in another way than as one of them. */
+const TASK_TOLD = ["operation", "description", "parameters", "credentials", "env_allow"];
+
+function drawTaskFacts({ facts, secrets }) {
+  const rows = facts.filter(([label]) => !TASK_TOLD.includes(label)).map(([label, value, from]) => {
+    const started = label.endsWith(" spawns") && `${label.slice(0, -" spawns".length)} may start`;
+    const hides = label === "stdout" || label === "stderr";
+    return { label, name: TASK_FACTS[label] ?? (started || label), code: ["declared", "output"].includes(label), from,
+      // A stream that is shown needs no word.
+      value: hides ? value === "hide" && "Hidden from whoever runs it" : label === "max_output" ? `${size(Number(value))} of each stream` : value };
+  }).filter(({ value }) => value);
+  const order = Object.keys(TASK_FACTS);
+  const place = ({ label }) => (order.includes(label) ? order.indexOf(label) : order.indexOf("spawn") + 0.5);
+  rows.sort((a, b) => place(a) - place(b));
+  return h("dl", { class: "facts reach" },
+    rows.map(({ name, value, code, from }) => [h("dt", {}, name), h("dd", {}, code ? h("code", {}, value) : value, from && h("span", { class: "from" }, ` (${from})`))]),
+    secrets.length > 0 && [h("dt", {}, "Secrets"), h("dd", {}, secrets.map(({ name, to, description }) => h("div", {}, h("code", {}, name), to ? `, added to its requests to ${to}` : ", in its environment", description && `. ${description}`)))]);
+}
+
+/** A form that runs the task `name` of the session `about` with what is typed in it, then has `ran`
+ * shown its number. Any value may be a secret: it is held by its field alone. */
+function drawTaskForm(about, name, { params, env }, ran) {
+  const failed = h("div", { role: "status" });
+  const submits = (e) => {
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    form.requestSubmit();
+  };
+  const draw = (params, kind) => params.map(({ name: param, choices, pattern, default: held }) => {
+    const id = freshId();
+    const needed = kind === "params" && held === null;
+    const input = choices
+      ? h("select", { id, required: needed }, needed && h("option", { value: "" }, "Choose one"), choices.map((choice, i) => h("option", { value: i, selected: choice === held }, choice || "Nothing")))
+      : h("textarea", { id, class: "mono grows", rows: 1, required: needed, autocomplete: "off", autocapitalize: "off", spellcheck: "false", value: held ?? "", "aria-describedby": pattern ? `${id}-help` : null, onkeydown: submits });
+    // A field left as it was is not sent, and the task then takes its default.
+    const given = () => {
+      const value = choices ? choices[input.value] : input.value;
+      return value === (held ?? "") && !needed ? [] : [[param, value]];
+    };
+    return { kind, given, typed: !choices, el: h("div", { class: "field" },
+      h("div", { class: "field-head" }, h("label", { for: id }, param), needed && h("span", { class: "needed" }, "has to be filled")), input,
+      pattern && h("p", { class: "hint", id: `${id}-help` }, "It has to match ", h("code", {}, pattern), ".")) };
+  });
+  const fields = [...draw(params, "params"), ...draw(env.map((name) => ({ name, default: "" })), "env")];
+  const of = (kind) => fields.filter((field) => field.kind === kind);
+  const form = h("form", { onsubmit: async (e) => {
+    e.preventDefault();
+    const go = $("button", form);
+    go.disabled = true;
+    failed.replaceChildren();
+    try {
+      const [params, env] = ["params", "env"].map((kind) => Object.fromEntries(of(kind).flatMap(({ given }) => given())));
+      const { id } = await call("invoke", { ...about, task: name, params, env });
+      await ran(id);
+    } catch (error) {
+      failed.replaceChildren(unread(error.message));
+    }
+    go.disabled = false;
+  } },
+  params.length > 0 && h("div", { class: "fields" }, of("params").map(({ el }) => el)),
+  env.length > 0 && [h("h3", {}, "Variables it accepts"), h("p", { class: "help" }, "One left empty is not set."), h("div", { class: "fields" }, of("env").map(({ el }) => el))],
+  h("div", { class: "row end" }, fields.some(({ typed }) => typed) && h("p", { class: "hint" }, "Shift+Enter starts a new line."), h("button", { class: "button primary" }, "Run it")),
+  failed);
+  return form;
+}
+
+/** What a run left of one of its streams, of which only the end is drawn when it is long. */
+function drawLeft(label, stream, all) {
+  if (!stream) return h("p", { class: "help" }, `${label}: hidden by what declares the task.`);
+  if (!stream.text) return null;
+  const lines = stream.text.split("\n");
+  const cut = stream.cut || lines.length > LINES_MAX;
+  const log = h("div", { class: "diff journal printed", role: "group", "aria-label": label, tabindex: 0 });
+  lineWriter(log).write(lines.slice(-LINES_MAX).join("\n"));
+  return [h("h3", {}, label), cut && h("p", { class: "help" }, "Only its end is here. All of it is read with ", h("code", {}, all), "."), log];
+}
+
+/** The tasks a running session offers, and their runs. */
+function drawTasks() {
+  const { pid, start } = route;
+  const about = { pid, start };
+  const head = sessionHead("Tasks", "What it may have run by name, each time in a sandbox of its own. You can run one as well.", "What it could have run by name.");
+  const offers = h("div", { class: "entries" }, h("p", { class: "help" }, "Reading its tasks…"));
+  const runs = h("div", { class: "entries" });
+  const none = h("p", { class: "help" }, "None yet. Each run shows here, whoever asks for it.");
+  const earlier = h("p", { class: "hint", hidden: true });
+  const state = h("div", { class: "state", role: "status" });
+  const rows = new Map();
+  /** The runs asked for here, whose end is told. */
+  const mine = new Set();
+
+  const offer = ({ name, description, missing }) => {
+    const inside = h("div", { class: "inside" });
+    const read = async () => {
+      inside.replaceChildren(h("p", { class: "help" }, "Reading what it takes…"));
+      try {
+        const task = await call("task", { ...about, task: name });
+        inside.replaceChildren(...[
+          missing && h("div", { class: "notice" }, h("p", {}, "It fails until the tools it needs are installed: ", h("code", {}, missing), ".")),
+          drawTaskFacts(task),
+          drawTaskForm(about, name, task, ran),
+        ].filter(Boolean));
+      } catch (e) {
+        inside.replaceChildren(unread(e.message), h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: read }, "Read again")));
+      }
+    };
+    // Once: what is typed in it stays when it is folded.
+    const el = h("details", { class: "entry", ontoggle: (e) => { if (e.target === el && el.open && !inside.children.length) read(); } },
+      h("summary", {}, h("b", {}, name), h("span", { class: "about" }, description)), inside);
+    return el;
+  };
+
+  const readOffers = async () => {
+    try {
+      const { tasks } = await call("tasks", about);
+      offers.replaceChildren(...tasks.map(offer));
+      if (tasks.length === 1) offers.firstElementChild.open = true;
+    } catch (e) {
+      // What asks for the runs says that there is nothing to read here.
+      offers.replaceChildren(...(e.status === 409 ? [] : [unread(e.message), h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: readOffers }, "Read again"))]));
+    }
+  };
+
+  /** How a run goes, or went. */
+  const how = (run) => {
+    if (!run.state) return run.stopping ? "Stopping" : `Running for ${run.for}`;
+    if (run.state === "refused") return "Refused";
+    return `${{ finished: run.exit === 0 ? "Done in" : `Failed with ${run.exit} in`, stopped: "Stopped after", "timed out": "Out of time after" }[run.state]} ${run.for}`;
+  };
+  const result = async (row, inside) => {
+    const { run } = row;
+    inside.replaceChildren(h("p", { class: "help" }, "Reading what it left…"));
+    try {
+      const left = await call("result", { ...about, id: run.id });
+      const all = `sbx task result ${run.id} --session ${pid}`;
+      const printed = [drawLeft("What it printed", left.stdout, all), drawLeft("Its errors", left.stderr, all)];
+      inside.replaceChildren(...[
+        left.error && h("p", { class: "help" }, coded(left.error)),
+        !left.error && !printed.some(Boolean) && h("p", { class: "help" }, "It printed nothing."),
+        !left.error && printed,
+        left.truncated && h("p", { class: "help" }, "It printed more than its task keeps, and the rest is lost."),
+        left.redacted > 0 && h("p", { class: "help" }, `${count(left.redacted, "secret value was", "secret values were")} taken out of it.`),
+        left.output && h("p", { class: "help" }, `It left ${size(left.output.bytes)} in `, h("code", {}, left.output.path), ", as its session sees it."),
+        left.refused.length > 0 && h("div", { class: "notice" }, h("p", {}, "It was kept from starting:"), h("ul", {}, left.refused.map(({ caller, target }) => h("li", {}, h("code", {}, target), caller && [", asked for by ", h("code", {}, caller)])))),
+      ].flat(Infinity).filter(Boolean));
+    } catch (e) {
+      inside.replaceChildren(unread(e.message), h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: () => row.draw() }, "Read again")));
+    }
+  };
+  const halt = async (button, { id, task }) => {
+    if (!(await ask(`Stop this run of ${task}?`, "It ends where it is. What it printed so far is kept.", "Stop it"))) return;
+    button.disabled = true;
+    try {
+      const { now } = await call("halt", { ...about, id });
+      toast({ stopped: `Stopped ${task}`, stopping: `${task} is asked to stop`, finished: `${task} had already ended` }[now]);
+    } catch (error) {
+      button.disabled = false;
+      inform("It was not stopped", [error.message]);
+    }
+    await read();
+  };
+  const runRow = () => {
+    const says = h("span", { class: "about" });
+    const inside = h("div", { class: "inside" });
+    const [task, id] = [h("b", {}), h("span", { class: "no" })];
+    const row = {
+      el: h("details", { class: "entry", ontoggle: (e) => { if (e.target === row.el && row.el.open) row.draw(); } }, h("summary", {}, task, id, says), inside),
+      draw() {
+        const { run } = row;
+        if (run.state === "refused") inside.replaceChildren(h("p", {}, "It did not run: ", coded(run.refused), "."));
+        else if (!run.detached) inside.replaceChildren(h("p", { class: "help" }, "It was asked for in the sandbox, which is given what it prints."));
+        else if (!run.state) inside.replaceChildren(h("p", { class: "help" }, "What it prints is read here once it is over."));
+        else return result(row, inside);
+        if (!run.state) inside.append(h("div", { class: "row end" }, h("button", { class: "button danger", type: "button", onclick: (e) => halt(e.target, run) }, "Stop it")));
+      },
+      take(run) {
+        const was = row.run;
+        row.run = run;
+        const told = [how(run), run.state && ago((Date.now() - run.at) / 1000)].filter(Boolean).join(", ");
+        if (says.textContent !== told) says.textContent = told;
+        says.classList.toggle("bad", Boolean(run.state) && (run.state !== "finished" || run.exit !== 0));
+        if (!was) { task.textContent = visible(run.task); id.textContent = run.id === null ? "" : `#${run.id}`; }
+        if (was?.state === run.state) return;
+        if (was && row.el.open) row.draw();
+        if (was && mine.has(run.id)) toast(`${run.task}: ${how(run).toLowerCase()}`);
+      },
+    };
+    return row;
+  };
+
+  const take = (answer) => {
+    head.update();
+    if (answer.ended) {
+      offers.replaceChildren(h("p", { class: "help" }, "They went with it."));
+      say(state, h("div", { class: "notice" }, h("p", {}, "This session has ended.")));
+      return true;
+    }
+    // By its number, which it was given as it started, a run keeps its place when it is over. A
+    // request that was given none comes after the ones it was refused after.
+    let last = 0;
+    const placed = [...answer.over].reverse().map((run) => {
+      last = Math.max(last, run.id ?? 0);
+      return { run, key: run.id ?? `refused-${run.entry}`, place: run.id ?? last + 0.5 };
+    });
+    placed.push(...answer.running.map((run) => ({ run, key: run.id, place: run.id })));
+    placed.sort((a, b) => b.place - a.place || b.run.entry - a.run.entry);
+    const kept = new Set(placed.map(({ key }) => key));
+    for (const [key, { el }] of rows) if (!kept.has(key)) { el.remove(); rows.delete(key); }
+    placed.forEach(({ run, key }, i) => {
+      if (!rows.has(key)) rows.set(key, runRow());
+      const row = rows.get(key);
+      row.take(run);
+      if (runs.children[i] !== row.el) runs.insertBefore(row.el, runs.children[i] ?? null);
+    });
+    none.hidden = placed.length > 0;
+    earlier.hidden = !answer.earlier;
+    earlier.textContent = `${count(answer.earlier, "earlier run")} not shown.`;
+    say(state);
+    return false;
+  };
+  const read = async () => take(await call("invocations", about));
+  /** Show the run that was just asked for. */
+  const ran = async (id) => {
+    mine.add(id);
+    await read();
+    const row = rows.get(id);
+    if (!row) return;
+    row.el.open = true;
+    $("summary", row.el).focus({ preventScroll: true });
+    row.el.scrollIntoView({ block: "nearest" });
+  };
+
+  readOffers();
+  keepAsking("invocations", runs, () => about, take, (why) => {
+    none.hidden = true;
+    say(state, unread(why));
+  });
+  return h("section", { class: "tasks" }, head.el, state,
+    h("div", { class: "two" },
+      h("div", {}, h("h2", {}, "What it offers"), offers),
+      h("div", {}, h("h2", {}, "Runs"), none, runs, earlier)));
 }
 
 // ---------------------------------------------------------------- where the project connected

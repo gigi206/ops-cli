@@ -22,7 +22,7 @@ use super::reports::Reports;
 use super::runs::{Kind, Runs};
 use super::terminal::Terminals;
 use super::{clean, counts, finished, plugins, roll, start, storage};
-use super::{journal, live, output, reconcile, rules};
+use super::{journal, live, output, reconcile, rules, tasks};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, Shown, line_diff};
 use crate::config::manage::{self, ManageError};
@@ -437,6 +437,12 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "output" => on_data(body, data_dir, output::past),
         "stop" => on_data(body, data_dir, live::stop),
         "give" => on_data(body, data_dir, live::give),
+        "tasks" => on_data(body, data_dir, tasks::offered),
+        "task" => on_data(body, data_dir, tasks::one),
+        "invocations" => on_data(body, data_dir, tasks::invocations),
+        "invoke" => on_data(body, data_dir, tasks::invoke),
+        "result" => on_data(body, data_dir, tasks::result),
+        "halt" => on_data(body, data_dir, tasks::halt),
         "answer" => on_data(body, data_dir, live::answer),
         "counts" => on_data(body, data_dir, counts::counts),
         "clear" => on_data(body, data_dir, counts::clear),

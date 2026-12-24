@@ -350,6 +350,30 @@ writes again, such as a progress bar, is shown as it was written last. The scree
 program does not read well this way: [`sbx session logs`](session#logs) replays it in a terminal,
 with every byte as it was printed.
 
+### Tasks
+
+**Run its tasks**, in a session that declares [tasks](../tasks/), lists them on one side and their
+runs on the other. Opened, a task says what `sbx task show` and `sbx task secrets` do: the command
+it runs, its limits, what it reaches, and the names of the secrets it is given.
+
+Its form has a field for each [parameter](../tasks/parameters): the declared values to choose from,
+or a text and the pattern it has to match. A field left as it is takes the default of the task. The
+variables of `env_allow` have a field too. **Run it** does what
+[`sbx task run --detach`](task#--detach) does, and what the session refuses is said beside the form.
+
+A run is listed whoever asked for it, you or the program in the sandbox:
+
+- **Stop it** ends one that is running, as [`sbx task stop`](task#stop) does, after a confirmation.
+- What a run printed comes whole, once it is over, for one that was started detached. A session
+  keeps the results of the last 32.
+- What the program in the sandbox ran went to it, and is not read here. That it ran, how it ended
+  and how long it took are.
+- The latest 50 are listed. The [activity](#activity) of a session that keeps a record holds the
+  others, and outlives it.
+
+What you type for a task stays in its field. It may be a secret, and the console keeps it nowhere
+else.
+
 ## Connections
 
 The **Connections** page counts what [`sbx net stats`](net#sbx-net-stats) counts: for each address
@@ -544,6 +568,7 @@ user, root included, is refused.
   same answers and the same sessions, from the terminal.
 - [Run an agent in the background](../how-to/background-agent): the same, from the terminal.
 - [`sbx logs`](logs): what a session does, live or after it ended, from the terminal.
+- [`sbx task`](task): the same tasks and the same runs, from the terminal.
 - [`sbx test`](test), [`sbx secret check`](secret#check), [`sbx doctor`](doctor) and
   [`sbx search`](search): the same questions, from the terminal.
 - [Upgrading toolchains](../housekeeping/upgrade): what each kind of package does on an upgrade.

@@ -26,7 +26,7 @@ use crate::proc_policy;
 use crate::sandbox::proc_control::{self, proc_control_socket};
 use crate::sandbox::proc_enforce::ASK_TIMEOUT;
 use crate::sandbox::proclearn::rule_naming;
-use crate::sandbox::{self, ProcGranularity, control, lens};
+use crate::sandbox::{self, ProcGranularity, control, lens, task_control};
 use crate::session::{Registry, Session, StopOutcome};
 use crate::{diag, observe};
 
@@ -174,7 +174,7 @@ pub(super) fn now(data_dir: &Path) -> Answer {
         }
     }
     Ok(json!({
-        "sessions": sessions.iter().map(session_json).collect::<Vec<_>>(),
+        "sessions": sessions.iter().map(|s| session_json(data_dir, s)).collect::<Vec<_>>(),
         "requests": requests,
         "programs": programs,
         "unread": unread
@@ -185,7 +185,7 @@ pub(super) fn now(data_dir: &Path) -> Answer {
 }
 
 /// A session as the page lists it, under the name `sbx session ls` gives it.
-fn session_json(s: &Session) -> Json {
+fn session_json(data_dir: &Path, s: &Session) -> Json {
     json!({
         "pid": s.pid,
         "start": s.start_ticks.to_string(),
@@ -193,6 +193,8 @@ fn session_json(s: &Session) -> Json {
         "app": s.app(),
         "kind": s.kind.as_str(),
         "detached": s.detached,
+        // A launch stands that socket up for the tasks it declares, and for nothing else.
+        "tasks": task_control::log_socket(data_dir, s.pid).exists(),
         "age": age_seconds(s),
         "project": shown(&s.project),
     })

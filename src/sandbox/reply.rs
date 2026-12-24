@@ -278,7 +278,7 @@ mod tests {
     fn every_read_verb_reader_refuses_a_cut_answer() {
         use crate::sandbox::{control, fs_control, proc_control, task_control};
         type Reader = fn(&std::path::Path) -> io::Result<()>;
-        let readers: [(&str, Reader); 11] = [
+        let readers: [(&str, Reader); 12] = [
             ("lens LOG", |s| {
                 proc_control::read_exec_log(s, None).map(drop)
             }),
@@ -299,6 +299,10 @@ mod tests {
             ("task STATUS", |s| task_control::read_status(s).map(drop)),
             ("task INFO", |s| {
                 task_control::read_info(s, "sync").map(drop)
+            }),
+            ("task TAKES", |s| {
+                task_control::read_takes_within(s, "sync", std::time::Duration::from_secs(10))
+                    .map(drop)
             }),
             ("task LIST", |s| {
                 task_control::client::list(s, task_control::client::Reach::Host).map(drop)
