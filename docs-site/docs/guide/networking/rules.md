@@ -617,7 +617,8 @@ is just the one rule whose text does not show what it does.
 ## Groups
 
 An entry that starts with `@` is a **group reference**: it expands to the entries
-of a named [`[network.groups]`](groups) set defined in the global config:
+of a named [egress group](groups), a file of its own under `net-groups/` beside the global
+config:
 
 ```toml
 allow = ["@ci-hosts", "api.anthropic.com"]

@@ -379,11 +379,14 @@ this app default.
 
 `network` is a **security field**. Narrowing or widening the network is a
 confidentiality choice an untrusted project may not make, so the posture (and its
-rules, groups, `ask_timeout`, `stats`, and `default_methods`) is honored **only**
+rules, `ask_timeout`, `stats`, and `default_methods`) is honored **only**
 from:
 
 - the **global** config (trusted by its location), or
 - a **trusted** project `.sbx.toml` (blessed with [`sbx trust`](../concepts/trust)).
+
+An egress [group](groups) is global only: it is a file beside the global config, and no project,
+trusted or not, can define one.
 
 An untrusted project's `network` is **dropped with a warning**, and the cage keeps the
 posture of the layer below: your global config's, or the built-in default when it sets
