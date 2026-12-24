@@ -89,8 +89,10 @@ sbx run --net none -- ./x.sh   # the command line wins: the flag beats the varia
 export SBX_NET=nonee           # a typo is a hard error, exit 2, no launch
 ```
 
-A variable exported in a shell rc is the case the notice is for: it applies to every
-launch from that shell, long after you have forgotten it.
+A variable exported in a shell rc is the case the notice is for: it applies to every `sbx run` and
+`sbx app run` from that shell, long after you have forgotten it. `sbx config show` and `sbx test`
+read it too. `sbx mise` and `sbx upgrade` do not: to install a tool under another posture, write
+`sbx run --net … -- mise install …`.
 
 ## Engine override variables (host)
 
