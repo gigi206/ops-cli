@@ -940,7 +940,14 @@ impl Resolved {
                 self.accepts_fresh_releases.push(name);
             }
         }
+        let mut withheld = Vec::new();
         for pkg in app.packages {
+            // An app of an untrusted project adds a tool and never takes the baseline's away, as
+            // the project's own `[packages]` may not.
+            if tools::overrides_trusted(&self.packages, &pkg.name, pkg.state) {
+                withheld.push((pkg.name, pkg.state));
+                continue;
+            }
             upsert_package(
                 &mut self.packages,
                 pkg.name,
@@ -1040,6 +1047,14 @@ impl Resolved {
         // the *merged* posture still drops them.
         self.warnings.retain(|w| !is_secret_posture_warning(w));
         self.warnings.extend(app.warnings);
+        for (name, state) in withheld {
+            refuse_untrusted(
+                &mut self.warnings,
+                PROJECT_CONFIG,
+                &format!("the app's package `{name}` override of a trusted package"),
+                state,
+            );
+        }
         // Re-derive the effective credentials from the *declared* set (not the posture-cleared
         // `secrets`), so an app that opens a filtering posture inherits a baseline credential the
         // baseline posture would have cleared. App credentials fold through the same `(to, header)`
@@ -1481,7 +1496,6 @@ impl Resolved {
                 &load::FoldOrigin::NONE,
                 packages,
                 TrustState::Trusted,
-                false,
                 self.allow_insecure_http,
             );
         }
@@ -2430,7 +2444,6 @@ fn resolve(
         global.appimage,
         global.binary,
         TrustState::Trusted,
-        false,
         allow_insecure_http,
     );
     apply_fresh_releases(
@@ -2874,7 +2887,6 @@ fn resolve(
             proj.appimage,
             proj.binary,
             state,
-            false,
             allow_insecure_http,
         );
         apply_fresh_releases(

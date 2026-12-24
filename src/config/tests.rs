@@ -7264,10 +7264,9 @@ fn a_resolve_sentinel_in_both_packages_and_flakes_warns_and_the_inline_flake_sti
 
 #[test]
 fn apply_flakes_refuses_an_untrusted_override_of_a_trusted_tool() {
-    // The flagship integrity guard, at the tool granularity: with `protect_trusted`, an
-    // untrusted layer's inline flake may not replace a tool a trusted layer already supplied
-    // (else an untrusted project could swap a trusted app's tool for its own build), but it may
-    // add a new one.
+    // The integrity guard at tool granularity: an untrusted layer's inline flake may not replace a
+    // tool a trusted layer already supplied (else an untrusted project could swap a trusted app's
+    // tool for its own build), but it may add a new one.
     let mut out = vec![Package {
         name: "guarded".into(),
         backend: Backend::Nix("jq".into()),
@@ -7296,7 +7295,6 @@ fn apply_flakes_refuses_an_untrusted_override_of_a_trusted_tool() {
         &load::FoldOrigin::NONE,
         flakes,
         TrustState::Untrusted,
-        true,
     );
     // The trusted tool is untouched; the new one is added (untrusted, withheld at launch).
     assert_eq!(
@@ -7672,9 +7670,9 @@ fn an_untrusted_projects_tarball_resolve_is_stamped_untrusted() {
 
 #[test]
 fn apply_tarball_resolvers_refuses_an_untrusted_override_of_a_trusted_tool() {
-    // The flagship integrity guard at tool granularity: with `protect_trusted`, an untrusted
-    // layer's tarball resolver may not replace a tool a trusted layer already supplied, but may
-    // add a new one — so an untrusted project cannot swap a trusted app's tool for its own command.
+    // The integrity guard at tool granularity: an untrusted layer's tarball resolver may not
+    // replace a tool a trusted layer already supplied, but may add a new one — so an untrusted
+    // project cannot swap a trusted app's tool for its own command.
     let mut out = vec![Package {
         name: "guarded".into(),
         backend: Backend::Nix("jq".into()),
@@ -7706,7 +7704,6 @@ fn apply_tarball_resolvers_refuses_an_untrusted_override_of_a_trusted_tool() {
         tarball,
         &names,
         TrustState::Untrusted,
-        true,
         TARBALL_RESOLVE_SENTINEL,
         "tarball",
         load::Folded::Tarball,
@@ -7840,20 +7837,66 @@ fn a_resolve_with_no_sentinel_is_the_one_field_its_table_loses() {
     }
 }
 
+/// An untrusted project cannot take a trusted tool away, whatever form it declares the name in and
+/// whichever layer supplied the tool: the launch withholds the project's own entry, so an override
+/// would leave the cage without the tool. A name no trusted layer uses is still added, and a
+/// trusted project overrides as any later layer does.
+#[test]
+fn an_untrusted_project_cannot_take_a_trusted_tool_away() {
+    let global = "[packages]\njq = \"nix:jq\"\n";
+    let forms = [
+        "[packages]\njq = \"nix:evil\"\nmine = \"nix:mine\"\n",
+        "[packages]\njq = \"tarball:resolve\"\nmine = \"nix:mine\"\n\
+         [tarball.jq]\nresolve = [\"echo\", \"https://example.com/x.tar.gz\"]\n",
+        "[packages]\nmine = \"nix:mine\"\n[flakes.jq]\nflake = \"{ outputs = _: {}; }\"\n",
+    ];
+    for form in forms {
+        let of_app = form
+            .replace("[packages]", "[app.demo]\ncmd = \"x\"\n[app.demo.packages]")
+            .replace("[tarball.", "[app.demo.tarball.")
+            .replace("[flakes.", "[app.demo.flakes.");
+        for (project, app) in [(form, false), (of_app.as_str(), true)] {
+            for state in [
+                TrustState::Untrusted,
+                TrustState::Changed,
+                TrustState::Trusted,
+            ] {
+                let mut r = resolve_no_plugins(
+                    toml::from_str(global).unwrap(),
+                    Some((toml::from_str(project).unwrap(), state)),
+                );
+                if app {
+                    r.merge_app(r.apps["demo"].clone());
+                }
+                let said = r.warnings.iter().find(|w| w.contains("`jq` override"));
+                let jq = pkg(&r.packages, "jq").expect("the tool is there");
+                let mine = pkg(&r.packages, "mine").expect("a new name is added");
+                assert_eq!((jq.state, mine.state), (TrustState::Trusted, state));
+                let kept = jq.backend == Backend::Nix("jq".into());
+                if state == TrustState::Trusted {
+                    assert!(!kept && said.is_none(), "{project}: {said:?}");
+                } else {
+                    assert!(kept, "{project}: {:?}", jq.backend);
+                    let said = said.unwrap_or_else(|| panic!("{project}: {:?}", r.warnings));
+                    assert!(super::is_trust_drop(said), "{said}");
+                }
+            }
+        }
+    }
+}
+
 /// The **baseline** half of the guard `an_untrusted_project_cannot_repatch_a_trusted_apps_package`
-/// pins for `[app.*]`. The two baseline `apply_tools` call sites pass `protect_trusted = false`,
-/// because a baseline layer may legitimately decorate a package a layer below it declared — so that
-/// flag alone left the project layer free to re-patch a global package.
+/// pins for `[app.*]`.
 ///
 /// Every *other* contribution an untrusted layer makes is neutralised by being stamped:
 /// `apply_packages`/`apply_resolvers` hand `upsert_package` the layer's `TrustState`, and
 /// `Kind::packages`/`Kind::resolve_packages` withhold anything not `Trusted`. `libs` declares
-/// nothing, so it was stamped nowhere — it mutated `slot.libs` in place, left `slot.state` alone,
-/// and the package stayed trusted and was provisioned with the attacker's library set as the
-/// `buildInputs` its ELFs are autoPatchelf'd against.
+/// nothing, so it is stamped nowhere, and what it decorates stays trusted: without the guard the
+/// package is provisioned with the project's library set as the `buildInputs` its ELFs are
+/// autoPatchelf'd against.
 ///
-/// A cloned repo needed only the table, with no `[packages]` entry at all — and `apply_resolvers`
-/// suppresses its "no matching sentinel" warning for exactly that shape, so it was silent too.
+/// A cloned repo needs only the table, with no `[packages]` entry at all, and `apply_resolvers`
+/// has no "no matching sentinel" warning for exactly that shape, so the refusal has to be said here.
 #[test]
 fn an_untrusted_project_cannot_repatch_a_trusted_baseline_package() {
     let mut project = RawConfig::default();
@@ -7892,9 +7935,8 @@ fn an_untrusted_project_cannot_repatch_a_trusted_baseline_package() {
     );
 }
 
-/// The other side of the same guard: a *trusted* project may still decorate a baseline package,
-/// which is the ordinary reason `protect_trusted` is `false` on these call sites. Without this the
-/// fix above could be a blanket refusal.
+/// The other side of the same guard: a *trusted* project may still decorate a baseline package, so
+/// the guard is on the layer's trust and not a blanket refusal.
 #[test]
 fn a_trusted_project_may_still_decorate_a_baseline_package() {
     let mut project = RawConfig::default();
@@ -15846,9 +15888,9 @@ const OVERRIDING_PROJECT: &str = "\
 /// guard exists for, and calling that an override would describe something that did not happen.
 const TRUSTED_OVERRIDE_REFUSALS: &[&str] = &[
     "`use` of bundle(s) `demo-bundle`",
-    "package `demo-tool` override of a trusted app",
-    "inline flake `demo-flake` override of a trusted app",
-    "tarball resolver `demo-tar` override of a trusted app",
+    "package `demo-tool` override of a trusted package",
+    "inline flake `demo-flake` override of a trusted package",
+    "tarball resolver `demo-tar` override of a trusted package",
     "`cmd` for an app a trusted layer defines",
     "`contract` for an app a trusted layer defines",
     "`home_scope` for an app a trusted layer defines",
