@@ -53,7 +53,7 @@ fn splice_copy_tallies_both_directions() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let echo = thread::spawn(move || {
-        let (mut sock, _) = listener.accept().unwrap();
+        let mut sock = accept_one(&listener).expect("a connection");
         let mut buf = [0u8; 4096];
         while let Ok(n) = sock.read(&mut buf) {
             if n == 0 || sock.write_all(&buf[..n]).is_err() {
@@ -101,6 +101,39 @@ fn policy(entries: &[&str]) -> EgressPolicy {
     )
 }
 
+/// Connect to the proxy listening on `path`, each read and write waiting at most [`UPSTREAM_WAIT`]:
+/// a proxy that stopped answering fails the test that asked it instead of holding the run.
+fn connect_to(path: &std::path::Path) -> UnixStream {
+    let sock = UnixStream::connect(path).unwrap();
+    sock.set_read_timeout(Some(UPSTREAM_WAIT)).unwrap();
+    sock.set_write_timeout(Some(UPSTREAM_WAIT)).unwrap();
+    sock
+}
+
+/// The first connection an upstream stand-in is given, its reads bounded by [`UPSTREAM_WAIT`], or
+/// nothing once that long has passed without one.
+///
+/// Bounded because a test joins its stand-in before it reads what the client was answered. A proxy
+/// that refuses a request the test means it to forward connects to no upstream, and an unbounded
+/// wait would keep that refusal, and the reason in it, from ever being shown.
+fn accept_one(listener: &TcpListener) -> Option<TcpStream> {
+    listener.set_nonblocking(true).ok()?;
+    let deadline = Instant::now() + UPSTREAM_WAIT;
+    loop {
+        match listener.accept() {
+            Ok((sock, _)) => {
+                sock.set_nonblocking(false).ok()?;
+                sock.set_read_timeout(Some(UPSTREAM_WAIT)).ok()?;
+                return Some(sock);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// How long an upstream stand-in waits for the body a request head declares.
 const DECLARED_BODY_WAIT: Duration = Duration::from_secs(5);
 
@@ -144,7 +177,7 @@ fn spawn_upstream(
     let handle = thread::spawn(move || {
         // tolerate errors: a forged-upstream test makes the proxy's validation fail, which
         // aborts this side's handshake — that must not panic a detached thread.
-        let Ok((sock, _)) = listener.accept() else {
+        let Some(sock) = accept_one(&listener) else {
             return;
         };
         let Ok(conn) = ServerConnection::new(server_config) else {
@@ -185,7 +218,7 @@ fn spawn_upstream_idle(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
-        let Ok((sock, _)) = listener.accept() else {
+        let Some(sock) = accept_one(&listener) else {
             return;
         };
         let Ok(conn) = ServerConnection::new(server_config) else {
@@ -245,7 +278,7 @@ fn spawn_upstream_capturing_request(
     let (tx, rx) = std::sync::mpsc::channel();
     let (body_tx, body_rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        let Ok((sock, _)) = listener.accept() else {
+        let Some(sock) = accept_one(&listener) else {
             return;
         };
         let Ok(conn) = ServerConnection::new(server_config) else {
@@ -329,7 +362,7 @@ fn through_listening_proxy(
     connect_port: u16,
     request: &[u8],
 ) -> io::Result<String> {
-    let mut sock = UnixStream::connect(path).unwrap();
+    let mut sock = connect_to(path);
     write!(
         sock,
         "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
@@ -460,7 +493,7 @@ fn through_proxy_clean_close(
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock = UnixStream::connect(&path).unwrap();
+    let mut sock = connect_to(&path);
     write!(
         sock,
         "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
@@ -503,7 +536,7 @@ fn spawn_ws_upstream_closing() -> (SocketAddr, CertificateDer<'static>, thread::
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
-        let Ok((sock, _)) = listener.accept() else {
+        let Some(sock) = accept_one(&listener) else {
             return;
         };
         let Ok(conn) = ServerConnection::new(server_config) else {
@@ -550,7 +583,7 @@ fn spawn_ws_upstream_answering(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
-        let Ok((sock, _)) = listener.accept() else {
+        let Some(sock) = accept_one(&listener) else {
             return;
         };
         let Ok(conn) = ServerConnection::new(server_config) else {
@@ -620,7 +653,7 @@ fn through_proxy_websocket(
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock = UnixStream::connect(&path).unwrap();
+    let mut sock = connect_to(&path);
     write!(
         sock,
         "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
@@ -703,7 +736,7 @@ fn spawn_plain_upstream(
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        let Ok((mut sock, _)) = listener.accept() else {
+        let Some(mut sock) = accept_one(&listener) else {
             return;
         };
         let mut head = String::new();
@@ -743,9 +776,7 @@ fn through_cleartext(ctx: Arc<ProxyCtx>, request: &[u8]) -> io::Result<String> {
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock = UnixStream::connect(&path).unwrap();
-    // A proxy that goes on waiting fails the test that asked, rather than holding it.
-    sock.set_read_timeout(Some(UPSTREAM_WAIT)).unwrap();
+    let mut sock = connect_to(&path);
     sock.write_all(request)?;
     sock.flush().ok();
     let mut resp = String::new();
@@ -794,7 +825,7 @@ fn a_client_trusting_the_ca_handshakes_through_the_resolver() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let srv = thread::spawn(move || {
-        let (sock, _) = listener.accept().unwrap();
+        let sock = accept_one(&listener).expect("a connection");
         let conn = ServerConnection::new(server_config).unwrap();
         let mut tls = StreamOwned::new(conn, sock);
         let mut buf = [0u8; 64];
@@ -1054,7 +1085,7 @@ fn a_session_mute_overlay_suppresses_a_deny_like_a_config_mute() {
 fn a_streaming_response_that_idles_past_the_timeout_is_not_cut() {
     let (addr, upstream_ca, up) = spawn_upstream_idle(
         b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfirst-",
-        Duration::from_millis(500),
+        Duration::from_secs(3),
         b"second",
     );
     let mut roots = RootCertStore::empty();
@@ -1066,7 +1097,7 @@ fn a_streaming_response_that_idles_past_the_timeout_is_not_cut() {
         ProxyCtx::new(proxy_ca, policy(&["upstream.test:*"]))
             .unwrap()
             .with_upstream(upstream_cfg)
-            .with_timeout(Duration::from_millis(200))
+            .with_timeout(Duration::from_secs(1))
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
 
@@ -1472,7 +1503,7 @@ fn a_tunnel_whose_one_side_is_gone_ends_while_the_other_stays_open() {
         let addr = listener.local_addr().unwrap();
         let (ended, end) = std::sync::mpsc::channel();
         let up = thread::spawn(move || {
-            let (sock, _) = listener.accept().unwrap();
+            let sock = accept_one(&listener).expect("a connection");
             let mut tls = StreamOwned::new(ServerConnection::new(server_config).unwrap(), sock);
             read_head_until_blank(&mut tls).unwrap();
             tls.write_all(WS_OPENING).unwrap();
@@ -1503,7 +1534,7 @@ fn a_tunnel_whose_one_side_is_gone_ends_while_the_other_stays_open() {
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             );
         });
-        let mut sock = UnixStream::connect(&path).unwrap();
+        let mut sock = connect_to(&path);
         write!(
             sock,
             "CONNECT upstream.test:{} HTTP/1.1\r\n\r\n",
@@ -1868,7 +1899,7 @@ fn an_open_websocket_holds_no_body_budget() {
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock = UnixStream::connect(&path).unwrap();
+    let mut sock = connect_to(&path);
     write!(
         sock,
         "CONNECT upstream.test:{} HTTP/1.1\r\n\r\n",
@@ -1926,7 +1957,7 @@ fn spawn_ws_upstream_bulk(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
-        let Ok((sock, _)) = listener.accept() else {
+        let Some(sock) = accept_one(&listener) else {
             return;
         };
         let Ok(conn) = ServerConnection::new(server_config) else {
@@ -1974,7 +2005,7 @@ fn through_proxy_ws_bytes(
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock = UnixStream::connect(&path).unwrap();
+    let mut sock = connect_to(&path);
     write!(
         sock,
         "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
@@ -2048,7 +2079,7 @@ fn spawn_ws_upstream_burst_then_idle(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
-        let Ok((sock, _)) = listener.accept() else {
+        let Some(sock) = accept_one(&listener) else {
             return;
         };
         let Ok(conn) = ServerConnection::new(server_config) else {
@@ -2101,7 +2132,7 @@ fn through_proxy_ws_read_exact(
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock = UnixStream::connect(&path).unwrap();
+    let mut sock = connect_to(&path);
     write!(
         sock,
         "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
@@ -2125,8 +2156,6 @@ fn through_proxy_ws_read_exact(
     tls.flush().ok();
     let head = read_head_until_blank(&mut tls)?;
     assert!(head.contains("101 Switching Protocols"), "no 101: {head:?}");
-    // A stranded tail must surface as a timeout, not an indefinite hang.
-    tls.sock.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut buf = vec![0u8; n];
     tls.read_exact(&mut buf)?;
     Ok(buf)
@@ -3339,7 +3368,7 @@ fn an_absolute_form_websocket_handshake_opens_no_websocket() {
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock = UnixStream::connect(&path).unwrap();
+    let mut sock = connect_to(&path);
     let port = addr.port();
     sock.write_all(
         format!(
@@ -3885,7 +3914,7 @@ fn spawn_upstream_that_never_closes(
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let held = release.clone();
     thread::spawn(move || {
-        let Ok((sock, _)) = listener.accept() else {
+        let Some(sock) = accept_one(&listener) else {
             return;
         };
         let Ok(conn) = ServerConnection::new(server_config) else {
@@ -3905,7 +3934,7 @@ fn spawn_plain_upstream_that_never_closes(
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let held = release.clone();
     thread::spawn(move || {
-        if let Ok((sock, _)) = listener.accept() {
+        if let Some(sock) = accept_one(&listener) {
             answer_and_hold(sock, response, &held);
         }
     });
@@ -4251,7 +4280,7 @@ fn through_proxy_repeatedly(
     let client_config = Arc::new(client_tls(roots));
     let mut out = Vec::new();
     for request in requests {
-        let mut sock = UnixStream::connect(&path).unwrap();
+        let mut sock = connect_to(&path);
         write!(
             sock,
             "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
@@ -4762,8 +4791,6 @@ fn a_parked_connection_to_an_address_the_request_may_not_reach_is_not_reused() {
     let ctx = Arc::new(
         Arc::try_unwrap(ctx)
             .unwrap_or_else(|_| panic!("the context is not shared yet"))
-            // The public address is never answered here: the dial gives up on this bound.
-            .with_timeout(Duration::from_millis(300))
             .with_resolver(Box::new(move |_| {
                 Ok(vec![if resolved.fetch_add(1, Ordering::SeqCst) == 0 {
                     IpAddr::from([127, 0, 0, 1])
@@ -4772,6 +4799,7 @@ fn a_parked_connection_to_an_address_the_request_may_not_reach_is_not_reused() {
                 }])
             })),
     );
+    let judge = ctx.link.judge().unwrap();
     let got = through_proxy_repeatedly(
         ctx,
         proxy_ca_der,
@@ -4786,9 +4814,14 @@ fn a_parked_connection_to_an_address_the_request_may_not_reach_is_not_reused() {
     assert!(got[0].ends_with("hello"), "{:?}", got[0]);
     assert!(got[1].contains(" 502 "), "{:?}", got[1]);
     assert_eq!(
-        upstream.heads.lock().unwrap().len(),
+        upstream.heads().len(),
         1,
         "the second request never reached the connection the first left"
+    );
+    assert_eq!(
+        judge.dialed(),
+        [IpAddr::from([127, 0, 0, 1]), IpAddr::from([1, 2, 3, 4])],
+        "it asked for a connection of its own, to the address it may reach"
     );
 }
 
@@ -5073,7 +5106,7 @@ fn through_one_tunnel_paused(
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock = UnixStream::connect(&path).unwrap();
+    let mut sock = connect_to(&path);
     write!(
         sock,
         "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
@@ -5573,7 +5606,7 @@ fn a_trailing_dot_does_not_carry_an_ip_literal_past_the_connect_guard() {
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             );
         });
-        let mut sock = UnixStream::connect(&path).unwrap();
+        let mut sock = connect_to(&path);
         write!(sock, "CONNECT {authority}:443 HTTP/1.1\r\n\r\n").unwrap();
         sock.flush().unwrap();
         let reply = read_until_blank(&mut sock).unwrap();
@@ -5627,7 +5660,7 @@ fn a_connection_over_the_cap_is_told_why() {
     // One connection that is accepted and then holds its thread: the CONNECT is answered, and the
     // handler waits for a TLS ClientHello that never comes. Reading the `200` is what makes the
     // hold observable — the slot is taken before the handler is spawned.
-    let mut held = UnixStream::connect(&path).unwrap();
+    let mut held = connect_to(&path);
     write!(
         held,
         "CONNECT upstream.test:{} HTTP/1.1\r\n\r\n",
@@ -5638,7 +5671,7 @@ fn a_connection_over_the_cap_is_told_why() {
     let established = read_until_blank(&mut held).unwrap();
     assert!(established.contains("200 Connection established"));
 
-    let mut over = UnixStream::connect(&path).unwrap();
+    let mut over = connect_to(&path);
     // Written tolerantly, for the same reason the read below is: the cap is checked when the
     // connection is accepted, so the proxy can answer and close before this request is fully
     // written, and the write then reports a broken pipe. That is the refusal working, not a
@@ -5679,7 +5712,8 @@ fn a_connection_over_the_cap_is_told_why() {
 ///
 /// The tests above prove sbx serves a second request off a tunnel; this proves a client sends one,
 /// which is what turns a capability into a saving. `curl` is the client because it is the one every
-/// agent image has. Skipped where it is not installed.
+/// agent image has. Skipped where it is not installed, and run on its arguments alone: a `.curlrc`
+/// or a `NO_PROXY` of the user's could send it past the proxy.
 #[test]
 fn a_real_client_fetches_twice_down_one_tunnel() {
     use std::process::{Command, Stdio};
@@ -5690,6 +5724,7 @@ fn a_real_client_fetches_twice_down_one_tunnel() {
         .status()
         .is_err()
     {
+        skip_incapable!("skipping a_real_client_fetches_twice_down_one_tunnel: no curl on PATH");
         return;
     }
     let (addr, upstream_ca, upstream) =
@@ -5720,6 +5755,8 @@ fn a_real_client_fetches_twice_down_one_tunnel() {
     let (forwarder, tunnels) = spawn_counting_forwarder(&sock);
     let port = addr.port();
     let out = Command::new("curl")
+        // `-q` is read only as the first argument.
+        .args(["-q", "--noproxy", "", "--max-time", "60"])
         .args(["--silent", "--show-error", "--proxy"])
         .arg(format!("http://{forwarder}"))
         .arg("--cacert")
@@ -7025,7 +7062,7 @@ fn a_tunneled_head_that_never_finished_is_logged_against_its_host() {
                 .with_upstream(upstream_cfg)
                 .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
                 .unwrap()
-                .with_timeout(Duration::from_millis(200))
+                .with_timeout(Duration::from_secs(1))
                 .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
         );
 
@@ -7042,7 +7079,7 @@ fn a_tunneled_head_that_never_finished_is_logged_against_its_host() {
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             );
         });
-        let mut sock = UnixStream::connect(&path).unwrap();
+        let mut sock = connect_to(&path);
         write!(
             sock,
             "CONNECT upstream.test:{} HTTP/1.1\r\n\r\n",
@@ -7131,7 +7168,7 @@ fn a_tunneled_head_that_never_finished_is_logged_against_its_host() {
             .with_upstream(Arc::new(client_tls(roots2)))
             .with_events(crate::sandbox::proxy::events::for_log(quiet.clone(), None))
             .unwrap()
-            .with_timeout(Duration::from_millis(200))
+            .with_timeout(Duration::from_secs(1))
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
     let dir2 = TmpDir::new();
@@ -7145,7 +7182,7 @@ fn a_tunneled_head_that_never_finished_is_logged_against_its_host() {
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock2 = UnixStream::connect(&path2).unwrap();
+    let mut sock2 = connect_to(&path2);
     write!(
         sock2,
         "CONNECT upstream.test:{} HTTP/1.1\r\n\r\n",
@@ -7311,7 +7348,7 @@ fn tunnel_ended_as(
     );
     let (mut test_end, cage_end) = UnixStream::pair().unwrap();
     // The timeout the accept loop gives every client socket, shrunk so a silent client costs this
-    // test a fraction of a second.
+    // test little.
     cage_end.set_read_timeout(Some(timeout)).unwrap();
     let served = {
         let c = ctx.clone();
@@ -7396,15 +7433,21 @@ fn tunnel_ended_as(
 ///
 /// Nothing is written back to a client that never completed the handshake: there is no session to
 /// carry it, and trying would drive the handshake again and hold the thread for a second timeout.
-/// The bound on the elapsed time is what says so.
+/// The bound on the elapsed time is what says so, against a timeout long enough that the client's
+/// own share of that time cannot reach it.
 #[test]
 fn a_tunnel_whose_handshake_never_finished_is_logged_and_one_that_finished_is_not() {
-    let timeout = Duration::from_millis(400);
     for end in [
         HandshakeEnd::ClosesMidHandshake,
         HandshakeEnd::Silent,
         HandshakeEnd::AlertsAndStays,
     ] {
+        // Only the silent client is waited for. The other two stopped at once, so a timeout they
+        // cost nothing by is what a second wait would show against.
+        let timeout = match end {
+            HandshakeEnd::Silent => Duration::from_secs(1),
+            _ => Duration::from_secs(8),
+        };
         let (events, held) = tunnel_ended_as(end, timeout);
         assert_eq!(
             events.len(),
@@ -7418,8 +7461,8 @@ fn a_tunnel_whose_handshake_never_finished_is_logged_and_one_that_finished_is_no
         );
         assert_eq!(events[0].reason, "bad-request:head", "{end:?}");
         assert_eq!(events[0].host, "upstream.test", "{end:?}");
-        // The silent client is waited for once, which is the timeout doing its job. The other two
-        // stopped at once, so nothing should hold the thread for even one timeout.
+        // The silent client is waited for once, which is the timeout doing its job. Nothing should
+        // hold the thread for even one timeout behind the others.
         let allowed = match end {
             HandshakeEnd::Silent => 2 * timeout,
             _ => timeout,
@@ -7430,7 +7473,7 @@ fn a_tunnel_whose_handshake_never_finished_is_logged_and_one_that_finished_is_no
              into a handshake that never finished"
         );
     }
-    let (events, _) = tunnel_ended_as(HandshakeEnd::FinishesThenSilent, timeout);
+    let (events, _) = tunnel_ended_as(HandshakeEnd::FinishesThenSilent, Duration::from_secs(1));
     assert!(
         events.is_empty(),
         "a tunnel that finished its handshake and carried nothing is no attempt: {events:?}"
@@ -8098,7 +8141,7 @@ fn a_chunked_body_that_stops_arriving_is_refused_as_a_timeout_on_every_path() {
             .unwrap()
             .with_upstream(Arc::new(client_tls(roots)))
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])))
-            .with_timeout(Duration::from_millis(300));
+            .with_timeout(Duration::from_secs(1));
         // A signer that digests the body is what makes a plane hold it before anything is opened.
         let ctx = Arc::new(if held {
             ctx.with_injections(vec![digesting_injection()])
@@ -8154,24 +8197,37 @@ fn a_configured_body_ceiling_is_the_one_the_de_chunker_enforces() {
         "x".repeat(4096)
     );
     for (ceiling, refused) in [(1024_u64, true), (1024 * 1024, false)] {
+        let (addr, upstream_ca, _head, received) = spawn_upstream_capturing_request(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(upstream_ca).unwrap();
         let ca = Arc::new(Ca::ephemeral().unwrap());
         let der = ca.ca_cert_der();
         let ctx = Arc::new(
             ProxyCtx::new(ca, policy(&["host.test:*"]).with_body_max(Some(ceiling)))
                 .unwrap()
+                .with_upstream(Arc::new(client_tls(roots)))
                 // A signer that digests the body is what makes the de-chunker run *before* any
                 // upstream is opened, so what this reads is the ceiling and not the network.
                 .with_injections(vec![digesting_injection()])
                 .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
         );
-        let resp = through_proxy(ctx, der, "host.test", "host.test", 8443, chunk.as_bytes())
-            .unwrap_or_default();
-        assert_eq!(
-            resp.contains("bad-request:chunked"),
-            refused,
-            "a {ceiling}-byte ceiling must {} a 4 KiB body: {resp:?}",
-            if refused { "refuse" } else { "admit" }
-        );
+        let port = addr.port();
+        let resp =
+            through_proxy(ctx, der, "host.test", "host.test", port, chunk.as_bytes()).unwrap();
+        if refused {
+            assert!(
+                resp.contains("bad-request:chunked"),
+                "a {ceiling}-byte ceiling must refuse a 4 KiB body: {resp:?}"
+            );
+        } else {
+            assert!(
+                resp.ends_with("ok"),
+                "a {ceiling}-byte ceiling must admit a 4 KiB body: {resp:?}"
+            );
+            assert!(received.recv_timeout(UPSTREAM_WAIT).unwrap() == [b'x'; 4096]);
+        }
     }
 }
 
@@ -8326,8 +8382,8 @@ fn read_chunked_body_bounds_a_no_newline_size_line_flood() {
 /// doc's status table names each: a test asserting only `bad-request` would let them collapse into
 /// one another, or into nothing, and still pass. So each case asserts the token the table promises.
 ///
-/// All three are refused **before** policy and resolution — the resolver panics if reached — because
-/// a request whose framing is ambiguous has no single meaning to apply a policy to.
+/// Each is refused **before** policy and resolution — the resolver panics if reached — because a
+/// request whose framing is ambiguous has no single meaning to apply a policy to.
 ///
 /// One `Transfer-Encoding: chunked` is deliberately absent: it is de-chunked and re-framed rather
 /// than refused (see `a_chunked_request_body_is_dechunked_and_reframed_with_content_length`), which
@@ -8755,12 +8811,12 @@ fn a_manual_rule_decides_an_ask_without_parking() {
     );
 }
 
-/// A `--session` allow lives in the overlay, which the proxy consults **only** when the config
-/// policy returns Ask. A config *deny* returns DeniedBy first (before the overlay), so loading an
-/// overlay allow for a config-denied host must not let it through — the load-bearing security
+/// A `--session` allow lives in the overlay, whose rules are folded into the config policy under
+/// every posture ([`effective_policy`]). A deny wins over any allow of the folded policy, so loading
+/// an overlay allow for a config-denied host must not let it through — the load-bearing security
 /// property of the proactive-`--session` path. The resolver panics if reached (a deny refuses
-/// before resolving), so a regression that consulted the overlay first would blow up rather than
-/// silently pass.
+/// before resolving), so an overlay that outranked the config would blow up rather than silently
+/// pass.
 #[test]
 fn a_config_deny_is_not_overridable_by_a_session_overlay_allow() {
     use crate::sandbox::control::{ManualRules, Verdict};
@@ -8981,7 +9037,9 @@ fn answer_when_parked(
     state: &crate::sandbox::control::PendingState,
     verdict: crate::sandbox::control::Verdict,
 ) -> Option<String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // As long as the client of that request waits: an answerer that gave up sooner would leave a
+    // request parked a moment later with nobody to answer it.
+    let deadline = std::time::Instant::now() + UPSTREAM_WAIT;
     loop {
         if let Some(row) = state.list().first() {
             return state
@@ -10149,8 +10207,8 @@ fn an_outbound_secret_in_the_url_is_refused() {
 
 /// The stats classification: each refusal site records exactly the bucket its column means —
 /// `deny` for a rule / `ask` decision, `blocked` for a security guard. A mis-bucketed guard (an
-/// SSRF counted as a deny, say) would pass every other green test, so each of the seven refusal
-/// sites is pinned here. The `allow` site (counted only after a real upstream connects) is pinned
+/// SSRF counted as a deny, say) would pass every other green test, so the refusal sites are pinned
+/// one by one here. The `allow` site (counted only after a real upstream connects) is pinned
 /// in the happy-path test and the live allowlist e2e. The counter is keyed on the CONNECT host.
 #[test]
 fn each_refusal_site_records_its_stat_bucket_and_emits_a_log_event() {
@@ -10608,8 +10666,9 @@ fn run_with_injections_and_redactions(
 }
 
 /// Drive one request through the proxy against an upstream that answers `status_line`, with a
-/// refresher wired, and report the credential state afterwards. The refresher counts its calls, so
-/// a test can tell "was not consulted" from "was consulted and changed nothing".
+/// refresher wired, and report the credential state afterwards, once that answer has crossed the
+/// proxy. The refresher counts its calls, so a test can tell "was not consulted" from "was
+/// consulted and changed nothing".
 fn run_with_refresh(
     response: &'static [u8],
     injections: Vec<HeaderInjection>,
@@ -10656,13 +10715,22 @@ fn run_with_refresh(
             .with_shared_credentials(credentials.clone())
             .with_refresh(refresh),
     );
-    let _ = through_proxy(
+    let resp = through_proxy(
         ctx,
         proxy_ca_der,
         "host.test",
         "host.test",
         addr.port(),
         request,
+    )
+    .unwrap();
+    // The status is what the refresher would act on, so a refusal of the proxy's own in its place
+    // would leave every count at zero.
+    let status = response.split(|b| *b == b'\r').next().unwrap();
+    assert!(
+        resp.starts_with(std::str::from_utf8(status).unwrap())
+            && !resp.contains("X-Sbx-Egress-Reason"),
+        "the upstream's own answer reaches the client: {resp:?}"
     );
     (credentials, calls)
 }
@@ -11932,7 +12000,7 @@ fn spawn_raw_echo() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
-        if let Ok((mut sock, _)) = listener.accept() {
+        if let Some(mut sock) = accept_one(&listener) {
             let mut buf = [0u8; 4096];
             loop {
                 match sock.read(&mut buf) {
@@ -11980,9 +12048,7 @@ fn through_proxy_raw(
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock = UnixStream::connect(&path).unwrap();
-    sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-        .ok();
+    let mut sock = connect_to(&path);
     write!(
         sock,
         "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
@@ -12015,9 +12081,7 @@ fn splice_connect_reply(ctx: Arc<ProxyCtx>, connect_host: &str, connect_port: u1
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock = UnixStream::connect(&path).unwrap();
-    sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-        .ok();
+    let mut sock = connect_to(&path);
     write!(
         sock,
         "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
@@ -12098,9 +12162,7 @@ fn an_unroutable_non_connect_request_is_refused_and_logged() {
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock = UnixStream::connect(&path).unwrap();
-    sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-        .ok();
+    let mut sock = connect_to(&path);
     sock.write_all(b"GET /secret HTTP/1.1\r\nHost: host.test\r\n\r\n")
         .unwrap();
     sock.flush().unwrap();
@@ -12848,46 +12910,23 @@ fn a_request_body_over_the_cap_is_marked_truncated_and_still_forwarded_whole() {
     }
 }
 
-/// A launch that does not capture stores nothing at all — the default costs no memory and leaks
-/// no plaintext into the control plane.
+/// A launch that does not capture takes no copy of an exchange it logs — the default costs no memory
+/// and leaks no plaintext into the control plane. Every plane opens its capture through
+/// [`ProxyCtx::begin_capture`], and copies nothing without one.
 #[test]
-fn a_non_capturing_launch_files_nothing() {
-    use crate::sandbox::control::{LOG_RING_CAP, LogRing};
-    let (addr, upstream_ca, up) = spawn_upstream(
-        "upstream.test",
-        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-    );
-    let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
-    let proxy_ca_der = proxy_ca.ca_cert_der();
-    let mut roots = RootCertStore::empty();
-    roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(client_tls(roots));
-    let log = Arc::new(LogRing::new(LOG_RING_CAP));
-    let ctx = Arc::new(
-        ProxyCtx::new(proxy_ca, policy(&["upstream.test:*"]))
-            .unwrap()
-            .with_upstream(upstream_cfg)
-            .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
-            .unwrap()
-            .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
-    );
-    let _ = through_proxy(
-            ctx.clone(),
-            proxy_ca_der,
-            "upstream.test",
-            "upstream.test",
-            addr.port(),
-            b"POST /p HTTP/1.1\r\nHost: upstream.test\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret",
-        )
+fn a_launch_that_only_logs_opens_no_capture() {
+    use crate::sandbox::control::{CaptureLevel, LOG_RING_CAP, LogRing};
+    let ctx = || {
+        let ca = Arc::new(Ca::ephemeral().unwrap());
+        ProxyCtx::new(ca, policy(&["upstream.test:*"])).unwrap()
+    };
+    let log = || Arc::new(LogRing::new(LOG_RING_CAP));
+    let logging = ctx()
+        .with_events(crate::sandbox::proxy::events::for_log(log(), None))
         .unwrap();
-    up.join().unwrap();
-    assert!(
-        ctx.events.as_ref().unwrap().keeps().capture.is_none(),
-        "nothing is captured"
-    );
-    // The event is still logged — only the traffic is absent.
-    let events = log.snapshot(None, None, false).events;
-    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(logging.begin_capture(Some(1), "upstream.test").is_none());
+    let (capturing, _store) = capturing(ctx(), log(), CaptureLevel::Bodies, 8);
+    assert!(capturing.begin_capture(Some(1), "upstream.test").is_some());
 }
 
 /// A capturing ctx allowing a WebSocket upgrade to `upstream.test`, with the store it files its
@@ -12930,7 +12969,7 @@ fn spawn_leaking_ws_upstream(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
-        let Ok((sock, _)) = listener.accept() else {
+        let Some(sock) = accept_one(&listener) else {
             return;
         };
         let Ok(conn) = ServerConnection::new(server_config) else {
@@ -12982,7 +13021,7 @@ fn spawn_listening_ws_upstream() -> (
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        let Ok((sock, _)) = listener.accept() else {
+        let Some(sock) = accept_one(&listener) else {
             return;
         };
         let Ok(conn) = ServerConnection::new(server_config) else {
@@ -13029,7 +13068,7 @@ fn spawn_reporting_ws_upstream() -> (
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        let Ok((sock, _)) = listener.accept() else {
+        let Some(sock) = accept_one(&listener) else {
             return;
         };
         let Ok(conn) = ServerConnection::new(server_config) else {
@@ -13135,7 +13174,7 @@ fn a_credential_learned_after_a_tunnel_opens_is_scanned(declared_at_open: bool) 
             );
         });
     }
-    let mut sock = UnixStream::connect(&path).unwrap();
+    let mut sock = connect_to(&path);
     write!(
         sock,
         "CONNECT upstream.test:{} HTTP/1.1\r\n\r\n",
@@ -13246,7 +13285,7 @@ fn a_learned_credential_crosses_its_own_services_websocket_when_the_host_writes_
             );
         });
     }
-    let mut sock = UnixStream::connect(&path).unwrap();
+    let mut sock = connect_to(&path);
     write!(
         sock,
         "CONNECT upstream.test:{} HTTP/1.1\r\n\r\n",
@@ -13313,7 +13352,7 @@ fn ws_send_from_cage(
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock = UnixStream::connect(&path).unwrap();
+    let mut sock = connect_to(&path);
     write!(
         sock,
         "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
@@ -13392,7 +13431,7 @@ fn spawn_frame_ws_upstream() -> (SocketAddr, CertificateDer<'static>, thread::Jo
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
-        let Ok((sock, _)) = listener.accept() else {
+        let Some(sock) = accept_one(&listener) else {
             return;
         };
         let Ok(conn) = ServerConnection::new(server_config) else {
@@ -13446,7 +13485,7 @@ fn through_proxy_ws_frames(
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock = UnixStream::connect(&path).unwrap();
+    let mut sock = connect_to(&path);
     write!(
         sock,
         "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
@@ -13629,7 +13668,7 @@ fn spawn_held_ws_upstream() -> (
     let addr = listener.local_addr().unwrap();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let handle = thread::spawn(move || {
-        let Ok((sock, _)) = listener.accept() else {
+        let Some(sock) = accept_one(&listener) else {
             return;
         };
         let Ok(conn) = ServerConnection::new(server_config) else {
@@ -13695,7 +13734,7 @@ fn a_websocket_capture_is_filed_while_the_tunnel_is_still_open() {
     // upstream is released, so while this thread is alive the tunnel is provably open.
     let port = addr.port();
     let client = thread::spawn(move || -> String {
-        let mut sock = UnixStream::connect(&path).unwrap();
+        let mut sock = connect_to(&path);
         write!(sock, "CONNECT upstream.test:{port} HTTP/1.1\r\n\r\n").unwrap();
         sock.flush().unwrap();
         let _ = read_until_blank(&mut sock);
@@ -14227,7 +14266,7 @@ fn a_splice_whose_client_left_before_its_200_is_still_logged_as_allowed() {
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
-    let mut sock = UnixStream::connect(&path).unwrap();
+    let mut sock = connect_to(&path);
     write!(sock, "CONNECT splice.test:{} HTTP/1.1\r\n\r\n", echo.port()).unwrap();
     sock.flush().unwrap();
     drop(sock);

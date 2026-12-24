@@ -155,6 +155,9 @@ pub(crate) struct Judge {
     /// The questions being answered now.
     serving: AtomicUsize,
     grant_ttl: Duration,
+    /// Every address a connection was asked for, in order: see [`Self::dial`].
+    #[cfg(test)]
+    dialed: Mutex<Vec<IpAddr>>,
 }
 
 /// An operator's allow for a parked request to `host:port`.
@@ -216,6 +219,8 @@ impl Judge {
             cap,
             serving: AtomicUsize::new(0),
             grant_ttl: GRANT_TTL,
+            #[cfg(test)]
+            dialed: Mutex::new(Vec::new()),
         })
     }
 
@@ -310,16 +315,31 @@ impl Judge {
             None => self.resolved(asked)?,
         };
         let ips = permitted(&ips, &asked.host, deciding.as_ref())?;
-        let timeout = *read_locked(&self.timeout);
         // Walked in order from `from`. Every address on the list passed the guard just above, so
         // moving on from one that will not connect cannot reach one it refused: the walk is not a
         // second chance at the same question.
         for (at, ip) in ips.iter().enumerate().skip(from) {
-            if let Ok(stream) = dial_bounded(*ip, asked.port, timeout) {
+            if let Ok(stream) = self.dial(*ip, asked.port) {
                 return Ok((stream, at, ips.len()));
             }
         }
         Err(ConnectRefusal::Unreachable)
+    }
+
+    /// Open one connection to `ip:port`, within this judge's timeout.
+    ///
+    /// Under test an address off the loopback is noted and found unreachable without being dialed.
+    /// Tests resolve names to public addresses to put a request past the address guard, and none of
+    /// them may send a packet to the machine such an address belongs to.
+    fn dial(&self, ip: IpAddr, port: u16) -> io::Result<TcpStream> {
+        #[cfg(test)]
+        {
+            locked(&self.dialed).push(ip);
+            if !ip.is_loopback() {
+                return Err(io::ErrorKind::NetworkUnreachable.into());
+            }
+        }
+        dial_bounded(ip, port, *read_locked(&self.timeout))
     }
 
     /// The rule that decides `asked` under this judge's policy and overlay (the proxy's own
@@ -398,6 +418,11 @@ impl Judge {
     /// Bound a dial by `timeout` instead.
     pub(crate) fn set_timeout(&self, timeout: Duration) {
         *write_locked(&self.timeout) = timeout;
+    }
+
+    /// Every address a connection was asked for, in order.
+    pub(crate) fn dialed(&self) -> Vec<IpAddr> {
+        locked(&self.dialed).clone()
     }
 
     /// Answer at most `cap` questions at once.
@@ -738,14 +763,12 @@ mod tests {
     /// the subdomain rule are there so the refusal is seen whatever rule would have admitted it.
     #[test]
     fn a_host_no_plane_hands_on_is_refused_before_it_is_decided_or_resolved() {
-        // A judge that records every name it resolves, to an address routed nowhere which the
-        // guard opens to an exact rule alone: a host let through by mistake fails without a packet
-        // leaving the machine.
+        // A judge that records every name it resolves, to an address the guard opens to an exact
+        // rule alone.
         let recording = |rules: &[&str]| {
             let resolved = Arc::new(Mutex::new(Vec::<String>::new()));
             let seen = Arc::clone(&resolved);
             let judge = judge(rules, DefaultAction::Deny, vec![]);
-            judge.set_timeout(Duration::from_millis(50));
             judge.set_resolver(Arc::new(move |host: &str| {
                 locked(&seen).push(host.to_string());
                 Ok(vec![IpAddr::from([192, 0, 2, 1])])

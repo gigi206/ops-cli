@@ -6123,7 +6123,6 @@ mod tests {
     fn a_kept_connection_to_an_address_the_stream_may_not_reach_is_not_shared() {
         use crate::allowlist::classify;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
         let trace = Arc::new(H2Trace::default());
         let (addr, upstream_ca) = spawn_h2_upstream(
             2,
@@ -6142,16 +6141,13 @@ mod tests {
             ),
         );
         let resolved = AtomicUsize::new(0);
-        let ctx = ctx
-            // The public address is never answered here: the dial gives up on this bound.
-            .with_timeout(Duration::from_millis(300))
-            .with_resolver(Box::new(move |_| {
-                Ok(vec![if resolved.fetch_add(1, Ordering::SeqCst) == 0 {
-                    IpAddr::from([127, 0, 0, 1])
-                } else {
-                    IpAddr::from([1, 2, 3, 4])
-                }])
-            }));
+        let ctx = ctx.with_resolver(Box::new(move |_| {
+            Ok(vec![if resolved.fetch_add(1, Ordering::SeqCst) == 0 {
+                IpAddr::from([127, 0, 0, 1])
+            } else {
+                IpAddr::from([1, 2, 3, 4])
+            }])
+        }));
         let get = Request::builder()
             .method(Method::GET)
             .uri("https://grpc.test/pkg.Svc/Method")
@@ -6171,6 +6167,11 @@ mod tests {
             trace.seen.lock().unwrap().len(),
             1,
             "the second stream never reached the connection the first left"
+        );
+        assert_eq!(
+            ctx.link.judge().unwrap().dialed(),
+            [IpAddr::from([127, 0, 0, 1]), IpAddr::from([1, 2, 3, 4])],
+            "it asked for a connection of its own, to the address it may reach"
         );
     }
 
