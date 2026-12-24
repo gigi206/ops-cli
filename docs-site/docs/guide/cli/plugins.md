@@ -270,8 +270,9 @@ plugin directory placed by hand.
 ### Publish a store (operator side)
 
 ```sh
-sbx plugins store publish ./my-plugins --key ~/.sbx/store-key
-sbx plugins store publish ./my-plugins --key ~/.sbx/store-key --rev 7
+mkdir -p -m 700 ~/.config/my-store     # sbx generates the key file, not its directory
+sbx plugins store publish ./my-plugins --key ~/.config/my-store/signing.key
+sbx plugins store publish ./my-plugins --key ~/.config/my-store/signing.key --rev 7
 ```
 
 The signing key is the store's secret and never leaves the operator's host;
