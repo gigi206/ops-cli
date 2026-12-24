@@ -85,7 +85,8 @@ them, so sound still loads (see [`env`](env#precedence)).
 Everything is hermetic (the same pinned nixpkgs as the app, no host library path). The socket bind
 and `PULSE_SERVER` are firm; the client libraries and the ALSA shim are **best-effort**: if they
 cannot be provisioned (no network on a first launch), the app still runs, it simply finds no audio
-client and has no sound, rather than failing the launch.
+client and has no sound, rather than failing the launch. On a host with no sound server socket at
+either path, the launch warns, binds nothing and runs without audio.
 
 > **ALSA is not deprecated.** It is the Linux kernel sound layer that every audio server (PulseAudio,
 > PipeWire) runs on top of; `libasound` and the `alsa-plugins` pulse bridge are standard and
