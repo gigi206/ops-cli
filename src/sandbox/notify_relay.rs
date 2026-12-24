@@ -6,10 +6,10 @@
 //! bridges the gap: it runs **host-side**, in the supervisor's own process, connects both to the
 //! private bus (through the socket the portal exposes on a host path) and to the real host session
 //! bus, **owns `org.freedesktop.Notifications` on the private bus**, and forwards every call to the
-//! host daemon — re-emitting the host's `ActionInvoked` and `NotificationClosed` signals back onto
-//! the private bus so click-to-focus and notification actions work end to end. The notification id
-//! the host returns is passed through verbatim, so a signal carrying that id routes back to the
-//! right notification with no remapping.
+//! host daemon — re-emitting the host's `ActivationToken`, `ActionInvoked` and `NotificationClosed`
+//! signals back onto the private bus so click-to-focus and notification actions work end to end. The
+//! notification id the host returns is passed through verbatim, so a signal carrying that id routes
+//! back to the right notification with no remapping.
 //!
 //! **It runs in the supervisor, not in a caged helper.** The reasons, and what would change them,
 //! are written in [`crate::sandbox::selfcage`].
@@ -68,9 +68,9 @@
 //! - **Other applications' notifications.** `Notify`'s `replaces_id` and `CloseNotification` are
 //!   checked against the ids the host daemon actually returned for this cage's own calls
 //!   ([`OwnedIds`]), so the cage can neither overwrite nor dismiss a notification it never raised,
-//!   sbx's own refusal toasts included; and the host's `ActionInvoked`/`NotificationClosed` cross
-//!   back onto the private bus only for those same ids, so the rest of the desktop's notification
-//!   traffic is not a stream the cage can subscribe to.
+//!   sbx's own refusal toasts included; and the host's signals cross back onto the private bus only
+//!   for those same ids, so the rest of the desktop's notification traffic is not a stream the cage
+//!   can subscribe to.
 //! - **The host's machine id.** The calls the relay answers itself (`Peer`, `Introspectable`,
 //!   `Properties`) answer for the relay's own connection, which runs on the host:
 //!   `Peer.GetMachineId` is refused rather than answered, because the id it would read is the
@@ -429,6 +429,9 @@ impl HostBus for WindowsToasts {
 /// One of the host daemon's signals the relay carries back to the cage, reduced to its arguments.
 #[derive(Debug, PartialEq, Eq)]
 enum HostSignal {
+    /// `ActivationToken`: the id and the token, which the specification gives an app to activate its
+    /// window with. A daemon that sends one sends it before the click's `ActionInvoked`.
+    Token(u32, String),
     /// `ActionInvoked`: the id and the action key.
     Action(u32, String),
     /// `NotificationClosed`: the id and the reason.
@@ -441,6 +444,10 @@ impl HostSignal {
     fn of(msg: &Message) -> Option<HostSignal> {
         let header = msg.header();
         match header.member()?.as_str() {
+            "ActivationToken" => {
+                let (id, token): (u32, String) = msg.body().deserialize().ok()?;
+                Some(HostSignal::Token(id, token))
+            }
             "ActionInvoked" => {
                 let (id, key): (u32, String) = msg.body().deserialize().ok()?;
                 Some(HostSignal::Action(id, key))
@@ -457,7 +464,8 @@ impl HostSignal {
 /// The host daemon's signals as the relay reads them, in the order the daemon sent them.
 ///
 /// One stream rather than one per member, because the order is part of what the daemon says. A
-/// click on an action is `ActionInvoked` then `NotificationClosed`, and `notify-send --wait`, like
+/// click on an action is `ActivationToken`, `ActionInvoked`, then `NotificationClosed`: an app looks
+/// for the token as it handles the action, and `notify-send --wait`, like
 /// any client that waits on its notification, stops listening at the close: an action relayed after
 /// it reaches nobody. Two streams raced in one `select!` hand over whichever is ready first, which
 /// is either.
@@ -1053,6 +1061,18 @@ const OBJECT_INTROSPECTION: &str = r#"<node>
       <arg type="s" direction="out"/>
       <arg type="s" direction="out"/>
     </method>
+    <signal name="ActivationToken">
+      <arg name="id" type="u"/>
+      <arg name="activation_token" type="s"/>
+    </signal>
+    <signal name="ActionInvoked">
+      <arg name="id" type="u"/>
+      <arg name="action_key" type="s"/>
+    </signal>
+    <signal name="NotificationClosed">
+      <arg name="id" type="u"/>
+      <arg name="reason" type="u"/>
+    </signal>
   </interface>
 </node>
 "#;
@@ -1374,6 +1394,35 @@ async fn run(
     }
 }
 
+/// Pass `signal` on to the cage when it is about one of the cage's own notifications, answering
+/// whether the relay can go on: `false` when it could not be written (see [`emit_bounded`]).
+///
+/// The host daemon's signals are desktop-wide: they fire for every application on the user's
+/// session, not for this cage. A signal is emitted as a broadcast and the private bus lets any
+/// process receive it, so a foreign one relayed in is a live host→cage channel — which buttons a
+/// human is clicking elsewhere, and an id counter whose deltas count the desktop's notification
+/// volume. A close tells a watching agent whether a human dismissed a toast (reason 2) or it expired
+/// unread (reason 1), a presence-and-attention oracle, and one that answers for sbx's *own* refusal
+/// toasts, so the cage could tell whether its blocked request was seen before deciding what to try
+/// next. The set that decides `replaces_id` decides this too, at no functional cost: the cage's own
+/// click-to-focus and action buttons are precisely the owned ids.
+///
+/// The id crosses verbatim, for the app to match the signal to its own notification. A closed one
+/// names nothing from here on, whoever raised it, so it leaves the set either way.
+async fn pass_on(private: &zbus::Connection, ours: &OwnedIds, signal: HostSignal) -> bool {
+    match signal {
+        HostSignal::Token(id, token) => {
+            !ours.owns(id) || emit_bounded(private, "ActivationToken", &(id, token.as_str())).await
+        }
+        HostSignal::Action(id, key) => {
+            !ours.owns(id) || emit_bounded(private, "ActionInvoked", &(id, key.as_str())).await
+        }
+        HostSignal::Closed(id, reason) => {
+            !ours.closing(id) || emit_bounded(private, "NotificationClosed", &(id, reason)).await
+        }
+    }
+}
+
 /// [`run`] without the outer race: everything from the socket wait to the end of the pump.
 async fn relay(
     private_socket: PathBuf,
@@ -1474,38 +1523,23 @@ async fn relay(
             _ = shutdown.recv().fuse() => break,
             // The call loop ends once the private bus has gone, or a reply could not be written to it.
             () = serving => break,
-            sig = signals.next().fuse() => match sig {
-                Some(Some(HostSignal::Action(id, key))) => {
-                    // Verbatim id → the app matches the signal to its own notification.
-                    // The host daemon's signals are desktop-wide: they fire for every application on
-                    // the user's session, not for this cage. `emit_signal(None, …)` is a broadcast
-                    // and the private bus lets any process receive it, so a foreign signal relayed
-                    // in is a live host→cage channel — which buttons a human is clicking elsewhere,
-                    // and an id counter whose deltas count the desktop's notification volume. The
-                    // set that decides `replaces_id` decides this too, at no functional cost: the
-                    // cage's own click-to-focus and action buttons are precisely the owned ids.
-                    if ours.owns(id)
-                        && !emit_bounded(&private_conn, "ActionInvoked", &(id, key.as_str())).await
-                    {
-                        break;
-                    }
+            sig = signals.next().fuse() => {
+                // The daemon answers a `Notify` before it signals about the notification, so the
+                // answer has arrived when the signal has, and may not have been read: the call loop
+                // is polled first, for the id to be the cage's by the time the signal is ruled on.
+                if serving.as_mut().now_or_never().is_some() {
+                    break;
                 }
-                Some(Some(HostSignal::Closed(id, reason))) => {
-                    // Whoever raised it, this id now names nothing, so it leaves the set either way;
-                    // only the cage's own closures cross back. A desktop-wide close signal tells a
-                    // watching agent whether a human dismissed a toast (reason 2) or it expired
-                    // unread (reason 1) — a presence-and-attention oracle, and one that answers for
-                    // sbx's *own* refusal toasts, so the cage could tell whether its blocked request
-                    // was seen before deciding what to try next.
-                    if ours.closing(id)
-                        && !emit_bounded(&private_conn, "NotificationClosed", &(id, reason)).await
-                    {
-                        break;
+                match sig {
+                    Some(Some(signal)) => {
+                        if !pass_on(&private_conn, &ours, signal).await {
+                            break;
+                        }
                     }
+                    Some(None) => {}
+                    None => break,
                 }
-                Some(None) => {}
-                None => break,
-            },
+            }
         }
     }
     Ok(())
@@ -2803,6 +2837,12 @@ mod tests {
         }
         let object = introspection(OBJECT).expect("the object itself");
         assert!(object.contains("<method name=\"Notify\">"), "{object}");
+        for signal in ["ActivationToken", "ActionInvoked", "NotificationClosed"] {
+            assert!(
+                object.contains(&format!("<signal name=\"{signal}\">")),
+                "{object}"
+            );
+        }
         assert!(
             !object.contains("GetMachineId"),
             "a refused method is not advertised: {object}"
@@ -3071,14 +3111,15 @@ mod tests {
     }
 
     /// The daemon's signals for a notification the cage raised reach the cage with the id, the
-    /// action key and the reason the daemon sent, and in the order it sent them, driven end to end
-    /// through the relay's own startup. Its probe finds the daemon, so this is the path every host
-    /// with one takes.
+    /// token, the action key and the reason the daemon sent, and in the order it sent them, driven
+    /// end to end through the relay's own startup. Its probe finds the daemon, so this is the path
+    /// every host with one takes.
     ///
-    /// A click on an action is `ActionInvoked` then `NotificationClosed`, and a client waiting on
+    /// A click on an action is `ActivationToken`, `ActionInvoked` then `NotificationClosed`. The
+    /// app brings its window forward with the token as it handles the action, and a client waiting on
     /// its notification stops listening at the close, so an action delivered after it is lost. The
-    /// pairs are emitted back to back, faster than the relay passes them on, so both signals of a
-    /// pair are waiting at once: a relay that reads them from two streams hands over either first.
+    /// signals are emitted back to back, faster than the relay passes them on, so those of a click
+    /// are waiting at once: a relay that reads them from two streams hands over either first.
     #[test]
     fn a_daemons_signals_for_the_cages_own_notification_reach_the_cage() {
         const PAIRS: u32 = 20;
@@ -3111,7 +3152,28 @@ mod tests {
                 ids.push(id);
             }
 
+            // A token for a notification the cage never raised is another application's.
+            daemon
+                .emit_signal(
+                    None::<&str>,
+                    OBJECT,
+                    IFACE,
+                    "ActivationToken",
+                    &(FIRST_ID + PAIRS, "foreign"),
+                )
+                .await
+                .expect("the daemon emits");
             for &id in &ids {
+                daemon
+                    .emit_signal(
+                        None::<&str>,
+                        OBJECT,
+                        IFACE,
+                        "ActivationToken",
+                        &(id, format!("token-{id}")),
+                    )
+                    .await
+                    .expect("the daemon emits");
                 daemon
                     .emit_signal(
                         None::<&str>,
@@ -3135,6 +3197,14 @@ mod tests {
             }
 
             for &id in &ids {
+                let token = next_signal(&mut signals).await;
+                assert_eq!(
+                    token.header().member().map(|m| m.to_string()).as_deref(),
+                    Some("ActivationToken"),
+                    "notification {id}: the token comes before the action"
+                );
+                let (tid, token): (u32, String) = token.body().deserialize().unwrap();
+                assert_eq!((tid, token), (id, format!("token-{id}")));
                 let action = next_signal(&mut signals).await;
                 assert_eq!(
                     action.header().member().map(|m| m.to_string()).as_deref(),
@@ -3150,6 +3220,89 @@ mod tests {
                 );
                 let (cid, reason): (u32, u32) = close.body().deserialize().unwrap();
                 assert_eq!((cid, reason), (id, 2));
+            }
+        });
+    }
+
+    /// A host daemon on `conn` that reports each notification closed right behind the answer to its
+    /// `Notify`.
+    ///
+    /// Written out rather than served as an interface, whose method has returned before its answer
+    /// is sent: here the signal follows the answer on the wire with nothing between them.
+    async fn closes_at_once(conn: &zbus::Connection) {
+        let mut messages = MessageStream::from(conn);
+        let mut id = FIRST_ID;
+        while let Some(Ok(call)) = messages.next().await {
+            let header = call.header();
+            match header.member().map(|m| m.as_str()) {
+                Some("GetServerInformation") => conn
+                    .reply(&header, &("fake", "sbx-tests", "0", "1.2"))
+                    .await
+                    .expect("the daemon answers"),
+                Some("Notify") => {
+                    conn.reply(&header, &id).await.expect("the daemon answers");
+                    conn.emit_signal(
+                        None::<&str>,
+                        OBJECT,
+                        IFACE,
+                        "NotificationClosed",
+                        &(id, 3u32),
+                    )
+                    .await
+                    .expect("the daemon emits");
+                    id += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A close that comes right behind the answer to its `Notify` still reaches the cage, after the
+    /// id it names: the relay learns that the notification is the cage's from that answer, and a
+    /// signal ruled on first would be dropped as somebody else's. Repeated, since which of the two
+    /// the relay looks at first is a matter of timing.
+    #[test]
+    fn a_close_right_behind_the_answer_is_still_the_cages() {
+        const REPEATS: u32 = 200;
+        let dir = crate::testutil::TmpDir::new();
+        let (host, sock) = (dir.join("host"), dir.join("bus"));
+        let (Some(_host_bus), Some(_private_bus)) = (test_bus(&host), test_bus(&sock)) else {
+            skip_incapable!("skipping: no dbus-daemon on PATH");
+            return;
+        };
+        let host_address = address_of(&host);
+        zbus::block_on(async {
+            let daemon = connection::Builder::address(host_address.as_str())
+                .name(IFACE)
+                .build()
+                .await
+                .expect("the daemon owns the name");
+            let daemon = closes_at_once(&daemon).fuse();
+            let _relay =
+                NotifyRelay::start_on(sock.clone(), Some(host_address), Default::default());
+            let cage = async {
+                let app = cage_app(&sock).await;
+                let rule = MatchRule::builder()
+                    .msg_type(Type::Signal)
+                    .interface(IFACE)
+                    .build()
+                    .expect("a well-formed rule");
+                let mut signals = MessageStream::for_match_rule(rule, &app, None)
+                    .await
+                    .expect("the cage subscribes");
+                for _ in 0..REPEATS {
+                    let reply = call_notify(&app, 64).await.expect("the relay answers");
+                    let id: u32 = reply.body().deserialize().expect("an id");
+                    let closed = next_signal(&mut signals).await;
+                    let (closed, _): (u32, u32) = closed.body().deserialize().unwrap();
+                    assert_eq!(closed, id);
+                }
+            }
+            .fuse();
+            futures_util::pin_mut!(daemon, cage);
+            futures_util::select! {
+                () = daemon => panic!("the daemon stopped"),
+                () = cage => {}
             }
         });
     }
