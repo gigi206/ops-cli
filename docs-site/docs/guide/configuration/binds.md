@@ -33,7 +33,11 @@ See also: [Security model](../concepts/security-model) · [The trust gate](../co
 
 ## When you want one
 
-A cage starts from almost nothing: the hermetic base, `/nix`, and the project bound at its real path. Sometimes the tool inside needs one more host path: a shared dataset under `/opt/data`, a host certificate bundle, a scratch directory it may write through. That is what `binds` is for: one extra host path, visible at the same path inside, read-only unless the table form says `rw`.
+A cage starts from almost nothing: the hermetic base, `/nix`, and the project bound at its real
+path. Sometimes the tool inside needs one more host path: a shared dataset under `/opt/data`, a host
+certificate bundle, a scratch directory it may write through. That is what `binds` is for: one extra
+host path, visible inside at the path it [resolves to](#path-rules), read-only unless the table form
+says `rw`.
 
 If what you need is to hide a project file from the agent instead (a `.env`, a key, a `secrets/` tree), that is [`[fs]`](fs), which subtracts from the project tree rather than adding a host path.
 
@@ -141,10 +145,13 @@ names.
   best-effort bind), so a portable config referencing an optional path still works.
 - A leading `~`, `$HOME`, or `$XDG_RUNTIME_DIR` is expanded from your environment, so
   a portable config need not hard-code an absolute home path. **Any other `$VAR` is
-  refused**: no arbitrary environment interpolation. The expanded path is where the bind
-  appears in the cage too: `~/.x` is your host `~/.x` at that same path, not a directory
-  under the cage's `$HOME` (`/home/sandbox`), so a program that reads its settings from
-  its home does not see it there.
+  refused**: no arbitrary environment interpolation. `~/.x` is your host `~/.x` at its
+  host path in the cage too, not a directory under the cage's `$HOME` (`/home/sandbox`),
+  so a program that reads its settings from its home does not see it there.
+- The bind appears in the cage at the path it **resolves to**. A path with no symbolic link
+  on the way is found under its own name. One that goes through a link is found where the
+  link leads, and the declared name does not exist in the cage: declare the real path, and
+  point the program at it.
 - The load drops a relative path, and one that starts with another variable, with a
   warning. `sbx config set` and `add` refuse to write either, as they do a `mode` that is
   neither `"ro"` nor `"rw"`.
