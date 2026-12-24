@@ -604,3 +604,44 @@ fn a_cage_killed_by_a_signal_names_the_signal() {
         "{message}"
     );
 }
+
+/// The command a launch runs owns the launch's standard output, so what a build prints goes to
+/// standard error. Asked in a process of its own, whose two streams are not one.
+#[test]
+fn what_a_build_command_prints_stays_off_the_standard_output() {
+    let tmp = crate::testutil::TmpDir::new();
+    let ran = crate::testutil::alone(
+        concat!(module_path!(), "::a_build_command_that_prints"),
+        tmp.path(),
+    )
+    .output()
+    .unwrap();
+    let (out, err) = (
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr),
+    );
+    assert!(ran.status.success(), "{out}\n{err}");
+    assert!(err.contains("unpacking libfoo"), "{err}");
+    assert!(!out.contains("unpacking libfoo"), "{out}");
+}
+
+#[test]
+#[ignore = "run by what_a_build_command_prints_stays_off_the_standard_output"]
+fn a_build_command_that_prints() {
+    crate::testutil::when_run_alone(|dir| {
+        let dir = Path::new(dir);
+        let rootfs = dir.join("rootfs");
+        std::fs::create_dir_all(rootfs.join("bin"))?;
+        std::fs::write(rootfs.join("bin/sh"), b"")?;
+        let fake = stand_in(dir, "echo unpacking libfoo");
+        let ca = dir.join("ca.crt");
+        std::fs::write(&ca, b"")?;
+        let layout = crate::store::Layout::under(dir);
+        let network = crate::config::NetworkPolicy::Isolated;
+        let commands = ["true".to_string()];
+        run(
+            &rootfs,
+            &inert(&commands, &fake, &ca, &layout, dir, &network),
+        )
+    });
+}

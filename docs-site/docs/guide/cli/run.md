@@ -79,6 +79,11 @@ was preparing is finished, and the command is not run.
 - A **piped/non-tty** stdin, or `--detach`, keeps inherited stdio and propagates the
   exit status: the shape you want for scripts and CI.
 
+Standard output is the command's alone. What `sbx` prepares before it (a
+[`[distro] run`](../configuration/distro#building-your-own-userland) build, a bundle's
+[install steps](../configuration/bundles#the-install-step), a tool being installed) prints to
+standard error, so `sbx run -- cmd > file` writes only what `cmd` printed.
+
 Either way, only the three standard streams come from what started `sbx`. Any other
 descriptor it was started with (a shell's `exec 9<file`, a build tool's pipe) is closed
 before the launch, so it never reaches the cage, and a detached session holds none of them.

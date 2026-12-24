@@ -113,6 +113,9 @@ fn service_lines(name: &str, svc: &crate::config::ServiceSpec) -> String {
 /// is a degraded app, not a failed launch, which is the trade every hand-written `nohup` here
 /// already made.
 ///
+/// What an install step prints goes to standard error: the app's command alone writes the launch's
+/// standard output, and a reader of that one must not find an installer's log ahead of it.
+///
 /// The command's argv is passed as positional parameters rather than pasted in: an element holding a
 /// quote, a space or a `$` is data, and a shell that re-parsed it would read it as syntax.
 ///
@@ -129,8 +132,10 @@ pub(super) fn compose_startup_cmd(
 ) -> Vec<OsString> {
     let mut script = String::new();
     if !provisions.is_empty() {
-        script.push_str(&provision_chain(provisions));
-        script.push_str(" || exit $?\n");
+        script.push_str(&format!(
+            "{{ {}; }} >&2 || exit $?\n",
+            provision_chain(provisions)
+        ));
     }
     for (name, svc) in services {
         if svc.enable.iter().all(|cond| cond.holds(env)) {

@@ -294,6 +294,9 @@ fn one(
     let mut cage =
         crate::sandbox::launch::cage_command(ctx.bwrap, &spec, ctx.limits)?.into_command();
     cage.stdin(std::process::Stdio::null());
+    // What a command prints is about the build. The launch's standard output is the command's it was
+    // asked to run, and a reader of that one must not find a package manager's log ahead of it.
+    cage.stdout(std::io::stderr());
     // Through [`crate::sandbox::task::spawn_launcher`], which closes this process's copies of those
     // descriptors once bwrap holds its own: a command runs for minutes, and nothing here needs them
     // past the spawn.

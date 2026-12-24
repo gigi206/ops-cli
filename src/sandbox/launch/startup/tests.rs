@@ -23,7 +23,7 @@ fn install_steps_run_in_order_ahead_of_the_command_and_stop_the_chain_on_failure
     assert_eq!(out[0], OsString::from("bash"));
     assert_eq!(out[1], OsString::from("-c"));
     assert!(
-        script.starts_with("'bash' '-c' 'first-step' && 'second-step' || exit $?\n"),
+        script.starts_with("{ 'bash' '-c' 'first-step' && 'second-step'; } >&2 || exit $?\n"),
         "steps run in fold order, each still its own argv, and a failure ends the launch: \
          {script}"
     );
@@ -39,6 +39,41 @@ fn install_steps_run_in_order_ahead_of_the_command_and_stop_the_chain_on_failure
             OsString::from("agent"),
             OsString::from("--flag")
         ]
+    );
+}
+
+/// The script as a cage's bash runs it: the app's output is what the launch's standard output holds,
+/// and a step that fails still ends the launch with its own status.
+#[test]
+fn an_install_step_prints_beside_the_commands_output_not_into_it() {
+    let ran = |step: &str| {
+        let steps = [crate::config::BundleProvision {
+            bundle: "alpha".into(),
+            argv: vec!["bash".into(), "-c".into(), step.into()],
+        }];
+        let cmd = ["echo", "from the app"].map(OsString::from).to_vec();
+        let argv = compose_startup_cmd(&steps, &Default::default(), &[], cmd);
+        let out = std::process::Command::new("bash")
+            .args(&argv[1..])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert_eq!(
+        ran("echo installing"),
+        (
+            Some(0),
+            "from the app\n".to_string(),
+            "installing\n".to_string()
+        )
+    );
+    assert_eq!(
+        ran("echo broken; exit 7"),
+        (Some(7), String::new(), "broken\n".to_string())
     );
 }
 
@@ -65,7 +100,8 @@ fn an_install_step_argument_is_data_not_shell_syntax() {
     );
     let script = out[2].to_string_lossy().to_string();
     assert!(
-        script.starts_with("'installer' '--dir=/opt/a b' '$(whoami)' 'it'\\''s' || exit $?"),
+        script
+            .starts_with("{ 'installer' '--dir=/opt/a b' '$(whoami)' 'it'\\''s'; } >&2 || exit $?"),
         "every element is one quoted word, an interior quote closed and reopened: {script}"
     );
 }
@@ -128,7 +164,7 @@ fn a_failed_service_does_not_fail_the_launch_but_a_failed_install_does() {
         .to_string_lossy()
         .to_string();
     assert!(
-        script.contains("'install-it' || exit $?"),
+        script.contains("'install-it'; } >&2 || exit $?"),
         "the install chain ends the launch on failure: {script}"
     );
     assert_eq!(
