@@ -26,6 +26,7 @@ fn log_event(
         muted: false,
         status: None,
         amend_seq: None,
+        noted_seq: None,
         awaiting_capture: false,
         secrets_seen: Vec::new(),
     }

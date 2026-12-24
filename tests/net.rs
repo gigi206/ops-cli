@@ -4203,8 +4203,9 @@ fn a_followed_event_sent_again_with_its_status_is_marked_as_an_update() {
 
 /// `sbx net logs --follow` names itself on every read of a session, from the first one on, so a
 /// session that ends can wait for its next read: whether the listing that starts the follow found
-/// the session, or a later poll did. A follow that shows amendments also asks for them from that
-/// first read on (`amended=0`), and one that does not never asks.
+/// the session, or a later poll did. It also asks from that first read on for the amendments its
+/// view shows: all of them (`amended=0`) with a flag that shows a status, and with none only what
+/// every view shows (`noted=0`).
 #[test]
 fn a_follow_names_itself_on_every_read_of_a_session() {
     use std::io::{BufRead, BufReader, Write};
@@ -4286,16 +4287,18 @@ fn a_follow_names_itself_on_every_read_of_a_session() {
         for cmd in seeded_asked.iter().chain(&polled_asked) {
             assert!(cmd.split(' ').any(|t| t == name), "`{name}` in {cmd:?}");
             assert_eq!(
-                cmd.contains("amended="),
-                with_status,
-                "amendments asked for exactly when shown: {cmd:?}"
+                (cmd.contains("amended="), cmd.contains("noted=")),
+                (with_status, !with_status),
+                "the amendments asked for are the ones shown: {cmd:?}"
             );
         }
         for first in [&seeded_asked[0], &polled_asked[0]] {
             assert!(!first.contains("after="), "a first read: {first:?}");
-            if with_status {
-                assert!(first.contains("amended=0"), "{first:?}");
-            }
+            let asked = match with_status {
+                true => "amended=0",
+                false => "noted=0",
+            };
+            assert!(first.contains(asked), "{first:?}");
         }
         assert!(seeded_asked[1].contains("after=0"), "{seeded_asked:?}");
     }
@@ -4595,6 +4598,84 @@ fn follow_event(seq: u32, path: &str) -> String {
         "event seq={seq} at=1700000000000 port=443 verdict=allow proto=https reason=allowed \
          method=GET host=api.test path={path}\n"
     )
+}
+
+/// A secret seen crossing a WebSocket after the follow printed the tunnel's line is reported while
+/// the tunnel is open, with no flag asked for: the follow asks the session for it, and prints the
+/// tunnel's line again with the alert under it. So is one that crosses a tunnel `-n` left out of
+/// the opening listing.
+#[test]
+fn a_follow_reports_a_secret_that_crosses_a_tunnel_it_has_shown() {
+    let tunnel = follow_event(1, "/realtime");
+    let seen = format!("{tunnel}seen seq=1 way=out name=API_TOKEN\n");
+    let next = follow_event(2, "/next");
+    // What the opening listing holds, the flags, and the events the stream then prints: their
+    // number, whether each is an update, and whether each carries the alert.
+    type Shown = Vec<(u64, bool, bool)>;
+    let cases: [(String, u64, &[&str], Shown); 2] = [
+        (
+            tunnel.clone(),
+            1,
+            &[],
+            vec![(1, false, false), (1, true, true)],
+        ),
+        (
+            format!("{tunnel}{next}"),
+            2,
+            &["-n", "1"],
+            vec![(2, false, false), (1, true, true)],
+        ),
+    ];
+    for (listed, head, flags, shown) in cases {
+        for json in [false, true] {
+            let mut extra = flags.to_vec();
+            if json {
+                extra.push("--json");
+            }
+            let (stdout, stderr, asked) = follow_against(
+                &extra,
+                vec![FollowStandIn {
+                    pid: 55569,
+                    replies: vec![
+                        Some(format!("head={head}\namended=0\n{listed}ok\n")),
+                        Some(format!("head={head}\namended=1\n{seen}ok\n")),
+                    ],
+                    late: false,
+                }],
+            );
+            let second = &asked[0][1];
+            assert!(
+                second.contains(&format!("after={head} ")) && second.contains(" noted=0 "),
+                "{extra:?}: the read carries the cursor of what every view shows: {second}"
+            );
+            if json {
+                let objects: Shown = stdout
+                    .lines()
+                    .map(|l| {
+                        let o: serde_json::Value =
+                            serde_json::from_str(l).expect("one object per line");
+                        let named = o["secrets_seen"][0]["name"] == "API_TOKEN";
+                        (
+                            o["seq"].as_u64().unwrap(),
+                            o["update"].as_bool().unwrap(),
+                            named,
+                        )
+                    })
+                    .collect();
+                assert_eq!(objects, shown, "{extra:?}\n{stdout}\n{stderr}");
+            } else {
+                let lines: Vec<&str> = stdout.lines().collect();
+                let updated = lines
+                    .iter()
+                    .position(|l| l.contains("/realtime") && l.ends_with("update"))
+                    .unwrap_or_else(|| panic!("{extra:?}: no update:\n{stdout}\n{stderr}"));
+                assert!(
+                    lines[updated + 1].contains("! secret `API_TOKEN` crossed this websocket"),
+                    "{extra:?}: the alert is under the tunnel's line:\n{stdout}"
+                );
+            }
+        }
+    }
 }
 
 /// A session a poll finds that answers with an error is named on standard error, once, as the

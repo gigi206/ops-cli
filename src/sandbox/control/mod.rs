@@ -1009,6 +1009,11 @@ pub(crate) struct LogEvent {
     /// Server-side only — never sent over the wire (the reader tracks the ring's amend cursor from
     /// the `amended=` reply line).
     pub(crate) amend_seq: Option<u64>,
+    /// The amendment sequence of the last amendment every view shows ([`Amended::Noted`]): a
+    /// secret seen crossing the tunnel, or the program named as holding the connection. `None`
+    /// while there has been none, whatever a status or a capture has since done to `amend_seq`.
+    /// Server-side only.
+    pub(crate) noted_seq: Option<u64>,
     /// Whether a traffic capture is still being filled in for this exchange. While it is, an
     /// arriving status fills the field but does **not** amend: the capture is what completes the
     /// record, so the event is re-emitted exactly once, carrying everything. Server-side only.
@@ -1072,6 +1077,39 @@ pub(crate) struct SecretSighting {
     pub(crate) way: SecretWay,
 }
 
+/// Which amendments a `--follow` read asks for, past the amendment cursor its last read left it.
+///
+/// An amendment sends an event again, and is worth sending only to a view whose line it changes. A
+/// status and a capture are shown behind a flag; what is noted on the event itself is shown by
+/// every view. Both kinds are stamped from one counter, so one cursor serves either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Amended {
+    /// Every amendment, for a view that shows the status or the captured traffic. Asked for as
+    /// `amended=<cursor>`.
+    Any(u64),
+    /// Only what every view shows: a secret seen crossing a WebSocket, and the program named as
+    /// holding the connection. Asked for as `noted=<cursor>`.
+    Noted(u64),
+}
+
+impl Amended {
+    /// The same kind of amendments, past `cursor`.
+    fn past(self, cursor: u64) -> Self {
+        match self {
+            Amended::Any(_) => Amended::Any(cursor),
+            Amended::Noted(_) => Amended::Noted(cursor),
+        }
+    }
+
+    /// Whether this read asked for an amendment of `ev` it has not been given yet.
+    fn wants(self, ev: &LogEvent) -> bool {
+        match self {
+            Amended::Any(cursor) => ev.amend_seq.is_some_and(|s| s > cursor),
+            Amended::Noted(cursor) => ev.noted_seq.is_some_and(|s| s > cursor),
+        }
+    }
+}
+
 /// The result of a `LOG` query: the events past the caller's cursor, how many fell off the ring
 /// before that cursor (surfaced, not silently dropped — a bursty agent between `--follow` polls),
 /// the newest sequence number (the seq cursor to pass next time, even when `events` is empty), and
@@ -1124,8 +1162,9 @@ struct FollowRead {
     interval: Duration,
     /// The newest event sequence that read covered.
     head: u64,
-    /// The newest amendment sequence that read covered, for a reader that asks for amendments.
-    amend: Option<u64>,
+    /// The amendments that reader asks for, past the newest one that read covered. `None` for a
+    /// reader that asks for none.
+    amend: Option<Amended>,
 }
 
 // The same choice [`crate::sandbox::signer_control::SignerRing`] makes, for the same reason: a
@@ -1149,9 +1188,13 @@ struct LogInner {
     evicted_high: u64,
     muted_evicted: u64,
     muted_evicted_high: u64,
-    /// The next amendment sequence [`LogRing::set_status`] will stamp — a second monotonic counter,
-    /// bumped only when a status is filled in, so a follow reader can pick up retroactive statuses.
+    /// The next amendment sequence to stamp — a second monotonic counter, bumped only when an event
+    /// already in the ring changes, so a follow reader can pick up what arrived after it.
     next_amend: u64,
+    /// The newest amendment sequence stamped for what every view shows ([`Amended::Noted`]), or 0
+    /// while there has been none. [`LogRing::linger`] weighs it for a reader that asks for nothing
+    /// else.
+    noted_head: u64,
     events: VecDeque<LogEvent>,
     /// Muted refusals, kept out of the default view. A **separate** ring with the same cap so a
     /// chatty muted host can never evict a real event from `events`; merged in (by `seq`) only when
@@ -1170,6 +1213,7 @@ impl LogRing {
                 muted_evicted: 0,
                 muted_evicted_high: 0,
                 next_amend: 1,
+                noted_head: 0,
                 events: VecDeque::new(),
                 muted: VecDeque::new(),
             }),
@@ -1273,6 +1317,7 @@ impl LogRing {
             muted,
             status: None,
             amend_seq: None,
+            noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
             caller: None,
@@ -1426,6 +1471,8 @@ impl LogRing {
             }
             ev.caller = Some(exe.clone());
             ev.amend_seq = Some(g.next_amend);
+            ev.noted_seq = Some(g.next_amend);
+            g.noted_head = g.next_amend;
             g.next_amend += 1;
             self.record.as_ref().map(|_| format_caller_line(seq, &exe))
         };
@@ -1433,7 +1480,8 @@ impl LogRing {
     }
 
     /// Note that a configured secret was seen crossing the tunnel of event `seq`, and amend the
-    /// event so a `--follow` reader is told **while the tunnel is still open**.
+    /// event so a `--follow` reader is told **while the tunnel is still open**, whatever flags its
+    /// view was given ([`Amended::Noted`]).
     ///
     /// The amendment is unconditional, including while a capture is still filling: an alarm the user
     /// only learns about once the tunnel closes — which for a WebSocket may be hours — is not an
@@ -1469,6 +1517,8 @@ impl LogRing {
                 .map(|_| format_sighting_line(seq, &seen));
             ev.secrets_seen.push(seen);
             ev.amend_seq = Some(g.next_amend);
+            ev.noted_seq = Some(g.next_amend);
+            g.noted_head = g.next_amend;
             g.next_amend += 1;
             drop(guard);
             self.write_record(recorded);
@@ -1480,15 +1530,15 @@ impl LogRing {
     /// `after = Some(cursor)` is a follow read (events with `seq > cursor`, reporting how many between
     /// the cursor and the retained window were evicted unseen).
     ///
-    /// `after_amend = Some(a)` additionally RE-EMITS an already-seen event (`seq <= after`) whose
-    /// status was filled in since amendment cursor `a` — so a `--follow --with-status` reader sees a
-    /// status that arrives after it passed the event's `seq`. A brand-new event (`seq > after`) is
-    /// already included, so it is not re-emitted (no duplicate). `after_amend = None` (a tail read, or
-    /// an old reader that does not track the amend cursor) does no retroactive re-emission.
+    /// `after_amend` additionally RE-EMITS an already-seen event (`seq <= after`) amended since the
+    /// cursor it holds, for the amendments it asks for ([`Amended`]) — so a `--follow` reader sees
+    /// what arrives after it passed the event's `seq`. A brand-new event (`seq > after`) is already
+    /// included, so it is not re-emitted (no duplicate). `after_amend = None` (a tail read, or an
+    /// old reader that does not track the amend cursor) does no retroactive re-emission.
     pub(crate) fn snapshot(
         &self,
         after: Option<u64>,
-        after_amend: Option<u64>,
+        after_amend: Option<Amended>,
         include_muted: bool,
     ) -> LogSnapshot {
         let g = locked(&self.inner);
@@ -1508,9 +1558,9 @@ impl LogRing {
             events.extend(g.muted.iter().filter(|e| e.seq > cursor).cloned());
             events.sort_by_key(|e| e.seq);
         }
-        if let Some(a) = after_amend {
+        if let Some(asked) = after_amend {
             for e in g.events.iter() {
-                if e.seq <= cursor && e.amend_seq.is_some_and(|s| s > a) {
+                if e.seq <= cursor && asked.wants(e) {
                     events.push(e.clone());
                 }
             }
@@ -1562,21 +1612,21 @@ impl LogRing {
     }
 
     /// Note a `--follow` read: `reader` announced itself with the `interval` it polls at, and was
-    /// handed `snapshot`. `amendments` says whether the read asked for amendments, so that a status
-    /// or a capture the reader never shows is no reason to wait for it.
+    /// handed `snapshot`. `asked` is what amendments the read asked for, so that a status or a
+    /// capture the reader never shows is no reason to wait for it.
     pub(crate) fn followed(
         &self,
         reader: u32,
         interval: Duration,
         snapshot: &LogSnapshot,
-        amendments: bool,
+        asked: Option<Amended>,
     ) {
         let read = FollowRead {
             reader,
             at: Instant::now(),
             interval,
             head: snapshot.head,
-            amend: amendments.then_some(snapshot.amend_head),
+            amend: asked.map(|a| a.past(snapshot.amend_head)),
         };
         let mut followers = locked(&self.followers);
         match followers.iter_mut().find(|f| f.reader == reader) {
@@ -1609,16 +1659,20 @@ impl LogRing {
     /// wait.
     pub(crate) fn linger(&self, max: Duration) {
         let end = Instant::now() + max;
-        let (head, amend_head) = {
+        let (head, amend_head, noted_head) = {
             let g = locked(&self.inner);
-            (g.next_seq - 1, g.next_amend - 1)
+            (g.next_seq - 1, g.next_amend - 1, g.noted_head)
+        };
+        let behind = |asked: Amended| match asked {
+            Amended::Any(cursor) => cursor < amend_head,
+            Amended::Noted(cursor) => cursor < noted_head,
         };
         let mut followers = locked(&self.followers);
         loop {
             let now = Instant::now();
             let due = followers
                 .iter()
-                .filter(|f| f.head < head || f.amend.is_some_and(|a| a < amend_head))
+                .filter(|f| f.head < head || f.amend.is_some_and(behind))
                 .map(|f| f.at + f.interval + FOLLOW_SLACK)
                 .filter(|&due| due > now && due <= end)
                 .max();
@@ -2125,8 +2179,10 @@ fn dispatch(
         Some("LOG") => {
             // An optional `after=<seq>` makes this a follow read (events past the cursor, with the
             // eviction gap reported); absent, it is a tail read of the whole retained window. An
-            // optional `amended=<seq>` opts into retroactive status re-emission (a `--with-status`
-            // follow); an old reader that omits it gets today's behavior (no re-emission).
+            // optional `amended=<seq>` opts into the re-emission of every event completed since (a
+            // follow that shows the status or the traffic), and `noted=<seq>` into that of the
+            // events whose line changes in any view ([`Amended`]). An old reader that sends neither
+            // is sent no event twice.
             let mut after = None;
             let mut after_amend = None;
             let mut include_muted = false;
@@ -2145,7 +2201,12 @@ fn dispatch(
                     let Ok(seq) = v.parse() else {
                         return "err bad-request\n".to_string();
                     };
-                    after_amend = Some(seq);
+                    after_amend = Some(Amended::Any(seq));
+                } else if let Some(v) = token.strip_prefix("noted=") {
+                    let Ok(seq) = v.parse() else {
+                        return "err bad-request\n".to_string();
+                    };
+                    after_amend = Some(Amended::Noted(seq));
                 } else if let Some(v) = token.strip_prefix("follow=") {
                     // `sbx net logs --follow` — the reader's process id and poll interval in
                     // milliseconds, so the session can wait for its next read as it ends.
@@ -2167,7 +2228,7 @@ fn dispatch(
             let snapshot = log.snapshot(after, after_amend, include_muted);
             if let Some((reader, ms)) = follow {
                 let interval = Duration::from_millis(ms);
-                log.followed(reader, interval, &snapshot, after_amend.is_some());
+                log.followed(reader, interval, &snapshot, after_amend);
             }
             let mut out = String::new();
             if snapshot.dropped > 0 {
@@ -3679,6 +3740,7 @@ mod tests {
         for bad in [
             "LOG after=x",
             "LOG amended=",
+            "LOG noted=x",
             "LOG follow=1",
             "LOG follow=a:5",
         ] {
@@ -4979,7 +5041,7 @@ mod tests {
             Plane::Agent,
         );
         // A follow reader catches up: it has seen seq s1, with no amendment yet.
-        let seen = ring.snapshot(Some(s1), Some(0), false);
+        let seen = ring.snapshot(Some(s1), Some(Amended::Any(0)), false);
         assert!(seen.events.is_empty(), "nothing new past the head");
         let (seq_cursor, amend_cursor) = (seen.head, seen.amend_head);
 
@@ -4987,7 +5049,7 @@ mod tests {
         ring.set_status(s1, 200);
 
         // The next follow poll RE-EMITS the already-seen event, now carrying its status.
-        let after = ring.snapshot(Some(seq_cursor), Some(amend_cursor), false);
+        let after = ring.snapshot(Some(seq_cursor), Some(Amended::Any(amend_cursor)), false);
         assert_eq!(after.events.len(), 1, "the amended event resurfaces");
         assert_eq!(after.events[0].seq, s1);
         assert_eq!(after.events[0].status, Some(200));
@@ -5000,11 +5062,54 @@ mod tests {
         );
 
         // Once the reader advances its amend cursor, the amendment is not shown a second time.
-        let caught_up = ring.snapshot(Some(after.head), Some(after.amend_head), false);
+        let caught_up = ring.snapshot(
+            Some(after.head),
+            Some(Amended::Any(after.amend_head)),
+            false,
+        );
         assert!(
             caught_up.events.is_empty(),
             "an amendment resurfaces exactly once"
         );
+    }
+
+    /// A follow whose view shows neither a status nor the traffic is sent an event again for what
+    /// every view shows, a secret seen crossing the tunnel and the program that held the
+    /// connection, once each, and for nothing else.
+    #[test]
+    fn a_follow_with_no_flag_is_sent_again_only_what_every_view_shows() {
+        let ring = LogRing::new(8);
+        push_event(&ring, "ws.test", LogVerdict::Allow, "allowed");
+        push_event(&ring, "api.test", LogVerdict::Allow, "allowed");
+        let read = |cursor: u64| ring.snapshot(Some(2), Some(Amended::Noted(cursor)), false);
+        let shown = |snap: &LogSnapshot| snap.events.iter().map(|e| e.seq).collect::<Vec<_>>();
+
+        ring.set_status(1, 101);
+        ring.expect_capture(2);
+        ring.set_status(2, 200);
+        ring.capture_settled(2, true);
+        ring.capture_grew(1);
+        let quiet = read(0);
+        assert!(quiet.amend_head > 0, "the events were amended");
+        assert_eq!(shown(&quiet), [0u64; 0], "by nothing this follow shows");
+
+        ring.secret_seen(1, "API_TOKEN", SecretWay::Out);
+        let told = read(quiet.amend_head);
+        assert_eq!(shown(&told), [1], "a sighting sends the tunnel again");
+        assert_eq!(told.events[0].secrets_seen.len(), 1);
+        assert_eq!(shown(&read(told.amend_head)), [0u64; 0], "once");
+
+        ring.capture_grew(1);
+        assert_eq!(
+            shown(&read(told.amend_head)),
+            [0u64; 0],
+            "traffic that crosses after a sighting does not send it again"
+        );
+
+        ring.set_caller(2, "/bin/curl");
+        let named = read(told.amend_head);
+        assert_eq!(shown(&named), [2], "so does the program that held it");
+        assert_eq!(named.events[0].caller.as_deref(), Some("/bin/curl"));
     }
 
     /// A session that ends waits for a `--follow` reader that has not read its last change, and the
@@ -5014,7 +5119,7 @@ mod tests {
         let ring = Arc::new(LogRing::new(LOG_RING_CAP));
         let interval = Duration::from_millis(900);
         let first = ring.snapshot(None, None, false);
-        ring.followed(7, interval, &first, false);
+        ring.followed(7, interval, &first, None);
         push_event(&ring, "last.test", LogVerdict::Allow, "allowed");
         let cursor = first.head;
         // Taken before the reader starts its sleep, so the read cannot land sooner than 100 ms
@@ -5025,7 +5130,7 @@ mod tests {
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(100));
                 let next = ring.snapshot(Some(cursor), None, false);
-                ring.followed(7, interval, &next, false);
+                ring.followed(7, interval, &next, None);
                 next.events.len()
             })
         };
@@ -5047,19 +5152,25 @@ mod tests {
     /// longer.
     #[test]
     fn linger_waits_for_an_amendment_the_follower_shows_until_its_read_was_due() {
-        let ring = LogRing::new(LOG_RING_CAP);
-        push_event(&ring, "a.test", LogVerdict::Allow, "allowed");
-        let snap = ring.snapshot(None, None, false);
-        let interval = Duration::from_millis(100);
-        ring.followed(1, interval, &snap, true);
-        ring.set_status(snap.head, 200);
-        let begun = Instant::now();
-        ring.linger(LINGER_MAX);
-        let took = begun.elapsed();
-        assert!(
-            took + Duration::from_millis(50) >= interval + FOLLOW_SLACK && took < LINGER_MAX,
-            "the wait runs to the read that was due: {took:?}"
-        );
+        // A status for a follower that shows one, and a sighting for one that shows no status.
+        for asked in [Amended::Any(0), Amended::Noted(0)] {
+            let ring = LogRing::new(LOG_RING_CAP);
+            push_event(&ring, "a.test", LogVerdict::Allow, "allowed");
+            let snap = ring.snapshot(None, None, false);
+            let interval = Duration::from_millis(100);
+            ring.followed(1, interval, &snap, Some(asked));
+            match asked {
+                Amended::Any(_) => ring.set_status(snap.head, 200),
+                Amended::Noted(_) => ring.secret_seen(snap.head, "API_TOKEN", SecretWay::Out),
+            }
+            let begun = Instant::now();
+            ring.linger(LINGER_MAX);
+            let took = begun.elapsed();
+            assert!(
+                took + Duration::from_millis(50) >= interval + FOLLOW_SLACK && took < LINGER_MAX,
+                "{asked:?}: the wait runs to the read that was due: {took:?}"
+            );
+        }
     }
 
     /// A session does not wait when no follower has anything left to read: with no follower, with
@@ -5077,25 +5188,27 @@ mod tests {
         push_event(&ring, "a.test", LogVerdict::Allow, "allowed");
         assert!(quick(&ring), "no follower");
         let snap = ring.snapshot(None, None, false);
-        ring.followed(1, Duration::from_secs(1), &snap, true);
+        ring.followed(1, Duration::from_secs(1), &snap, Some(Amended::Any(0)));
         assert!(quick(&ring), "a follower that has read everything");
 
         let ring = LogRing::new(LOG_RING_CAP);
         push_event(&ring, "a.test", LogVerdict::Allow, "allowed");
         let snap = ring.snapshot(None, None, false);
-        ring.followed(1, Duration::from_secs(1), &snap, false);
+        ring.secret_seen(snap.head, "API_TOKEN", SecretWay::Out);
+        let snap = ring.snapshot(None, None, false);
+        ring.followed(1, Duration::from_secs(1), &snap, Some(Amended::Noted(0)));
         ring.set_status(snap.head, 200);
         assert!(quick(&ring), "a status the follower does not show");
 
         let ring = LogRing::new(LOG_RING_CAP);
         let snap = ring.snapshot(None, None, false);
-        ring.followed(1, LINGER_MAX * 2, &snap, false);
+        ring.followed(1, LINGER_MAX * 2, &snap, None);
         push_event(&ring, "a.test", LogVerdict::Allow, "allowed");
         assert!(quick(&ring), "a follower whose next read is past the bound");
 
         let ring = LogRing::new(LOG_RING_CAP);
         let snap = ring.snapshot(None, None, false);
-        ring.followed(1, Duration::from_millis(1), &snap, false);
+        ring.followed(1, Duration::from_millis(1), &snap, None);
         thread::sleep(FOLLOW_SLACK + Duration::from_millis(50));
         push_event(&ring, "a.test", LogVerdict::Allow, "allowed");
         assert!(quick(&ring), "a follower whose read is overdue has stopped");
@@ -5109,10 +5222,10 @@ mod tests {
         let snap = ring.snapshot(None, None, false);
         let readers = FOLLOWERS_MAX as u32 + 3;
         for reader in 0..readers {
-            ring.followed(reader, Duration::from_secs(1), &snap, false);
+            ring.followed(reader, Duration::from_secs(1), &snap, None);
             thread::sleep(Duration::from_millis(1));
         }
-        ring.followed(readers - 1, Duration::from_secs(1), &snap, false);
+        ring.followed(readers - 1, Duration::from_secs(1), &snap, None);
         let followers = locked(&ring.followers);
         assert_eq!(followers.len(), FOLLOWERS_MAX);
         assert_eq!(
@@ -5162,6 +5275,17 @@ mod tests {
         );
         assert!(out.contains("event seq=1"), "{out}");
         dispatch("LOG follow=77:250", &state, &manual, &log, &flows, None);
+        // A follow with no flag: the status that amended the event is nothing it shows, and a
+        // sighting is.
+        let noted = "LOG after=1 noted=0 follow=88:500";
+        let out = dispatch(noted, &state, &manual, &log, &flows, None);
+        assert!(!out.contains("event seq=1"), "{out}");
+        log.secret_seen(1, "API_TOKEN", SecretWay::Out);
+        let out = dispatch(noted, &state, &manual, &log, &flows, None);
+        assert!(
+            out.contains("event seq=1") && out.contains("name=API_TOKEN"),
+            "{out}"
+        );
         let followers = locked(&log.followers);
         let shown = |reader: u32| {
             followers
@@ -5169,8 +5293,15 @@ mod tests {
                 .find(|f| f.reader == reader)
                 .map(|f| (f.interval, f.head, f.amend))
         };
-        assert_eq!(shown(4242), Some((Duration::from_secs(1), 1, Some(1))));
+        assert_eq!(
+            shown(4242),
+            Some((Duration::from_secs(1), 1, Some(Amended::Any(1))))
+        );
         assert_eq!(shown(77), Some((Duration::from_millis(250), 1, None)));
+        assert_eq!(
+            shown(88),
+            Some((Duration::from_millis(500), 1, Some(Amended::Noted(2))))
+        );
     }
 
     #[test]

@@ -586,8 +586,14 @@ A line that shows an event again is tagged `update`, so it reads as the same exc
 and not as a second request. Under `--json`, every object of the stream carries
 `update` (`true` on such a line) and `seq`, the event's number in its session, which
 with `pid` pairs an update with the event's first line. Leaving the updates out
-counts each request once. An event the opening listing left out (under `-n`) is not
-shown later as an update either.
+counts each request once.
+
+A follow shows an event again only for what its view shows. A status needs
+`--with-status` and the traffic `--with-headers` or `--with-body`; with none of them, an
+event is shown again for a [secret seen crossing its WebSocket](#a-secret-crossing-a-websocket)
+or for the [program that made the request](#which-program-made-the-request), and for nothing
+else. An event the opening listing left out (under `-n`) is not shown later as an update
+either, unless a secret has been seen crossing its tunnel.
 
 A session that ends while a follow reads it waits for that follow's next read before
 its log goes, so what arrived since the last read is shown rather than lost with the

@@ -508,6 +508,7 @@ mod tests {
             muted: false,
             status: None,
             amend_seq: None,
+            noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
         }
@@ -1407,6 +1408,7 @@ mod tests {
             status: None,
             plane: crate::sandbox::control::Plane::Agent,
             amend_seq: None,
+            noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
         };

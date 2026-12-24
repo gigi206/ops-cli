@@ -53,11 +53,16 @@ impl LogView {
         self.with_headers || self.with_body
     }
 
-    /// Whether this view shows what arrives after an event: its status under `--with-status`, or
-    /// its traffic under `--with-headers`/`--with-body`. Only such a follow asks a session to send
-    /// an event again once it is amended.
-    fn shows_amendments(&self) -> bool {
-        self.with_status || self.wants_capture()
+    /// What a follow asks a session to send again once it arrives after the event, past the
+    /// amendment cursor `cursor`: everything under `--with-status`, `--with-headers` or
+    /// `--with-body`, and otherwise only what every view shows, a secret seen crossing the tunnel
+    /// and the program that held the connection. A completion this view does not show would repeat
+    /// the line unchanged.
+    fn amended_past(&self, cursor: u64) -> sandbox::control::Amended {
+        match self.with_status || self.wants_capture() {
+            true => sandbox::control::Amended::Any(cursor),
+            false => sandbox::control::Amended::Noted(cursor),
+        }
     }
 }
 
@@ -327,8 +332,8 @@ fn warn_unanswered_logs(unread: &[(u32, std::io::Error)]) {
 /// ends (its control socket vanishes) is noted once; a new one is picked up. Runs until interrupted
 /// (Ctrl-C); the append shape is pipe-friendly (unlike `pending watch`'s in-place redraw), so it
 /// needs no terminal. The `--follow` NDJSON stream (`--json`) emits one event object per line. An
-/// event the session sends again once its status or traffic arrived is marked as such
-/// ([`render_followed`]).
+/// event the session sends again once its status, its traffic or a sighting arrived is marked as
+/// such ([`render_followed`]).
 fn net_logs_follow(data_dir: &Path, view: &LogView, pal: &style::Palette) -> ExitCode {
     use std::collections::HashMap;
     use std::fmt::Write as _;
@@ -339,14 +344,15 @@ fn net_logs_follow(data_dir: &Path, view: &LogView, pal: &style::Palette) -> Exi
     let follow = sandbox::control::Follow {
         reader: std::process::id(),
         interval,
-        amendments: view.shows_amendments(),
+        amended: view.amended_past(0),
     };
-    // A per-session cursor: the last seq already shown, plus the amendment cursor (for retroactive
-    // status) and the incarnation the session named. Seeded from the initial listing so the follow
-    // only ever appends genuinely new events.
+    // A per-session cursor: the last seq already shown, plus the amendment cursor (for what arrives
+    // after an event) and the incarnation the session named. Seeded from the initial listing so the
+    // follow only ever appends genuinely new events.
     let mut cursor: HashMap<u32, (u64, u64, Option<u64>)> = HashMap::new();
     // Per session the listing started, the oldest event it printed: `-n` keeps older ones out of
-    // it, and an update of an event this stream never printed is not printed either.
+    // it, and an update of an event this stream never printed is not printed either, unless it
+    // carries a secret seen crossing that event's tunnel.
     let mut printed_from: HashMap<u32, u64> = HashMap::new();
     let (dim, r) = (pal.dim, pal.reset);
     let ctx_of = |ctx: &[(u32, PathBuf, String)], pid: u32| {
@@ -474,19 +480,15 @@ fn net_logs_follow(data_dir: &Path, view: &LogView, pal: &style::Palette) -> Exi
         for pid in pids {
             let entry = cursor.get(&pid).copied();
             let after = entry.map(|(seq, _, _)| seq);
-            // Request retroactive re-emission only when something amended is actually shown — a
-            // status under `--with-status`, or the traffic under `--with-headers`/`--with-body`.
-            // Otherwise the completion is invisible and re-showing the line would be pure
-            // duplication. Both arrive as ONE amendment per exchange, so an event is re-shown once.
+            // Ask again only for what this view shows (`LogView::amended_past`). A status and the
+            // traffic arrive as ONE amendment per exchange, so an event is re-shown once for them.
             // A session read for the first time is asked from amendment 0, which re-sends nothing
-            // and tells it this follow shows amendments.
-            let after_amend = view
-                .shows_amendments()
-                .then(|| entry.map_or(0, |(_, amend, _)| amend));
+            // and tells it what this follow shows.
+            let after_amend = view.amended_past(entry.map_or(0, |(_, amend, _)| amend));
             let snap = match sandbox::control::read_log(
                 &sandbox::control::control_socket(data_dir, pid),
                 after,
-                after_amend,
+                Some(after_amend),
                 view.all,
                 view.wants_capture(),
                 Some(follow),
@@ -555,7 +557,9 @@ fn net_logs_follow(data_dir: &Path, view: &LogView, pal: &style::Palette) -> Exi
                 snap.events
                     .iter()
                     .filter(|e| event_passes_filters(e, view))
-                    .filter(|e| !(is_update(e, after) && e.seq < oldest))
+                    .filter(|e| {
+                        !is_update(e, after) || e.seq >= oldest || !e.secrets_seen.is_empty()
+                    })
                     .collect()
             };
             if !new.is_empty() {

@@ -2645,7 +2645,9 @@ mod tests {
     /// goes, so the event that arrived since that follow's last read reaches it.
     #[test]
     fn dropping_the_guard_gives_a_follow_its_next_read() {
-        use crate::sandbox::control::{Follow, HttpVer, LogVerdict, Proto, RpcKind, read_log};
+        use crate::sandbox::control::{
+            Amended, Follow, HttpVer, LogVerdict, Proto, RpcKind, read_log,
+        };
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
         std::fs::create_dir_all(layout.data_dir()).unwrap();
@@ -2674,7 +2676,7 @@ mod tests {
         let follow = Follow {
             reader: 4242,
             interval: std::time::Duration::from_millis(300),
-            amendments: false,
+            amended: Amended::Noted(0),
         };
         let first = read_log(&socket, None, None, false, false, Some(follow)).expect("first read");
         guard.event_log().push(
@@ -2741,7 +2743,7 @@ mod tests {
         .expect("start with the session's ring");
         let interval = std::time::Duration::from_millis(900);
         let snap = shared.snapshot(None, None, false);
-        shared.followed(4242, interval, &snap, false);
+        shared.followed(4242, interval, &snap, None);
         shared.push(
             false,
             "task.test",

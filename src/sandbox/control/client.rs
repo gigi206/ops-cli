@@ -252,9 +252,9 @@ pub(crate) struct Follow {
     pub(crate) reader: u32,
     /// How often it reads each session.
     pub(crate) interval: Duration,
-    /// Whether it shows amendments (a status, a capture), and so asks for them from its first read
-    /// of a session on.
-    pub(crate) amendments: bool,
+    /// The amendments it shows, as it asks for them on its first read of a session: past a cursor
+    /// of 0.
+    pub(crate) amended: Amended,
 }
 
 /// Query one session's control socket for its recent egress events (`LOG`, or `LOG after=<seq>` for a
@@ -265,7 +265,7 @@ pub(crate) struct Follow {
 pub(crate) fn read_log(
     socket: &Path,
     after: Option<u64>,
-    after_amend: Option<u64>,
+    after_amend: Option<Amended>,
     include_muted: bool,
     with_capture: bool,
     follow: Option<Follow>,
@@ -286,7 +286,7 @@ pub(crate) fn read_log(
 pub(crate) fn read_log_within(
     socket: &Path,
     after: Option<u64>,
-    after_amend: Option<u64>,
+    after_amend: Option<Amended>,
     include_muted: bool,
     with_capture: bool,
     follow: Option<Follow>,
@@ -297,9 +297,11 @@ pub(crate) fn read_log_within(
     if let Some(seq) = after {
         cmd.push_str(&format!(" after={seq}"));
     }
-    // Only sent for a `--with-status` follow; an older session ignores the token (no re-emission).
-    if let Some(a) = after_amend {
-        cmd.push_str(&format!(" amended={a}"));
+    // Only sent for a follow. A session older than a token ignores it, and re-emits nothing.
+    match after_amend {
+        Some(Amended::Any(a)) => cmd.push_str(&format!(" amended={a}")),
+        Some(Amended::Noted(a)) => cmd.push_str(&format!(" noted={a}")),
+        None => {}
     }
     // `--all` — ask the session to fold its muted (`dontaudit`) ring in; an older session ignores
     // the token (it has no muted ring) and returns its normal view.
@@ -416,16 +418,16 @@ fn parse_capture_line(line: &str) -> Option<(u64, CapturePart, CaptureBytes)> {
 /// and one that was reached and did not answer in full is named in [`Swept::unread`]. Sessions are
 /// returned ordered by pid for stable output.
 ///
-/// `follow` names the `--follow` reader this listing seeds. One that shows amendments asks for them
-/// from this first read on (`amended=0`, which re-sends nothing, since no event is at or behind a
-/// cursor of 0), so a session that ends before the follow reads it again still waits for it.
+/// `follow` names the `--follow` reader this listing seeds. It asks for the amendments it shows
+/// from this first read on (past a cursor of 0, which re-sends nothing, since no event is at or
+/// behind it), so a session that ends before the follow reads it again still waits for it.
 pub(crate) fn log_all(
     data_dir: &Path,
     include_muted: bool,
     with_capture: bool,
     follow: Option<Follow>,
 ) -> Swept<SessionLog> {
-    let after_amend = follow.filter(|f| f.amendments).map(|_| 0);
+    let after_amend = follow.map(|f| f.amended);
     sweep(data_dir, |pid, socket| {
         let snapshot = read_log(
             socket,
@@ -693,6 +695,7 @@ fn parse_event_line(line: &str) -> Option<LogEvent> {
         status,
         // Amend bookkeeping is server-side; a parsed (client-side) event never carries it.
         amend_seq: None,
+        noted_seq: None,
         awaiting_capture: false,
         secrets_seen: Vec::new(),
         caller: None,
@@ -1318,6 +1321,7 @@ mod tests {
             // A captured upstream status round-trips on the wire alongside the query path.
             status: Some(200),
             amend_seq: None,
+            noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
         };
@@ -1348,6 +1352,7 @@ mod tests {
             muted: false,
             status: None,
             amend_seq: None,
+            noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
         };
@@ -1389,6 +1394,7 @@ mod tests {
                 muted: verdict == LogVerdict::Deny,
                 status: None,
                 amend_seq: None,
+                noted_seq: None,
                 awaiting_capture: false,
                 secrets_seen: Vec::new(),
             };
@@ -1449,6 +1455,7 @@ mod tests {
             muted: false,
             status: Some(101),
             amend_seq: None,
+            noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
         };
@@ -1492,6 +1499,7 @@ mod tests {
             muted: false,
             status: None,
             amend_seq: None,
+            noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
         };

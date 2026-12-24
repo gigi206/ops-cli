@@ -951,7 +951,9 @@ impl Drop for Settle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::control::{CAPTURE_PARTS, CaptureBytes, CaptureLevel, LOG_RING_CAP};
+    use crate::sandbox::control::{
+        Amended, CAPTURE_PARTS, CaptureBytes, CaptureLevel, LOG_RING_CAP,
+    };
     use crate::sandbox::signer_control::SIGNER_RING_CAP;
     use crate::testutil::{TmpDir, Trickle};
     use proptest::prelude::{Just, Strategy, any, prop_oneof};
@@ -1178,7 +1180,7 @@ mod tests {
         events.send(ProxyEvent::CaptureExpected { id });
         events.send(ProxyEvent::Status { id, status: 200 });
         events.flush();
-        let pending = ring.snapshot(Some(2), Some(0), false);
+        let pending = ring.snapshot(Some(2), Some(Amended::Any(0)), false);
         assert!(
             pending.events.is_empty(),
             "the status waits for the capture"
@@ -1196,7 +1198,7 @@ mod tests {
         events.flush();
         let (found, _) = store.get(&[2]);
         assert_eq!(found.len(), 1, "filed under the ring's number");
-        let released = ring.snapshot(Some(2), Some(0), false).events;
+        let released = ring.snapshot(Some(2), Some(Amended::Any(0)), false).events;
         assert_eq!(released.len(), 1);
         assert_eq!(released[0].status, Some(200));
     }
