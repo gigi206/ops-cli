@@ -266,10 +266,14 @@ consumers refuse a rollback). A publish refuses an empty tree, a subdirectory wi
 a `plugin.toml`, two plugins sharing one name, an executable its owner may not execute
 (git keeps that executable bit and no other, so no clone could run it), and a field a
 consumer would refuse (such as a description carrying one of the characters above),
-named by plugin and field; an omitted `--rev` continues the sequence (`1`, then `+1`). It writes
+named by plugin and field. In a git repository it also refuses the files git ignores under
+`plugins/`, a `__pycache__` or an editor's leftovers: the digest would cover them and no clone
+would hold them, so every consumer would refuse the plugin. An omitted `--rev` continues the
+sequence (`1`, then `+1`) from the catalogue already there, and one that states no `rev` is refused
+rather than counted from zero; a `--rev` below it is stamped with a warning. It writes
 `.gitattributes` (`* -text`) so the signed bytes survive a clone verbatim. The four
 root files it writes (`catalogue.toml`, `catalogue.toml.sig`, `pubkey`,
-`.gitattributes`) are written themselves: one that is a symlink, or anything but a
+`.gitattributes`) are replaced whole, never emptied first: one that is a symlink, or anything but a
 regular file, is refused rather than followed, so a tree that came from someone else
 cannot have a publish write over a file outside it. The refusal comes before a key is
 generated or any of the four is written, so the tree is left as it was. The

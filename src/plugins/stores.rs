@@ -411,6 +411,7 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
     if listed.is_empty() {
         return Err("refusing to publish — no plugins found under `plugins/`".to_string());
     }
+    refuse_what_git_ignores(&dir)?;
 
     // Build the catalogue: each plugin pinned by the digest of its own subdirectory (`dir_digest`,
     // the exact function a consumer reproduces at install time).
@@ -492,14 +493,25 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
     }
 
     // The root files are checked before the revision is read, the key touched, or any of them
-    // written, so a refused publish leaves the tree and the key as they were. `overwrite` refuses
-    // the same shapes at the open, which is the guard; this is what makes the refusal come first.
+    // written, so a refused publish leaves the tree and the key as they were. `overwrite` asks the
+    // same again before each write; this is what makes the refusal come first.
     for name in ROOT_FILES {
         refuse_unwritable(&dir.join(name))?;
     }
 
     let rev = match rev {
-        Some(r) => r,
+        Some(given) => {
+            // Asked for by number, so it is stamped, and what it costs is said.
+            if let Ok(Some(present)) = present_rev(&dir)
+                && given < present
+            {
+                crate::diag::warn(&format!(
+                    "revision {given} is below the {present} the tree's `{CATALOGUE}` carries: a \
+                     consumer that has fetched revision {present} refuses this one as a rollback"
+                ));
+            }
+            given
+        }
         None => next_rev(&dir)?,
     };
     let catalogue = crate::plugins::catalogue::Catalogue {
@@ -529,8 +541,7 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
         .map_err(|_| "the signing key produced a public key of the wrong length".to_string())?;
     let signature = keypair.sign(bytes.as_bytes());
 
-    // The four store-root artifacts, overwriting any from a prior publish. These are the operator's
-    // repository files (to be committed), not sbx's owner-only cache, so a plain write is correct.
+    // The four store-root artifacts, replacing any from a prior publish.
     overwrite(&dir.join(CATALOGUE), bytes.as_bytes())?;
     overwrite(
         &dir.join(CATALOGUE_SIG),
@@ -579,26 +590,115 @@ fn subdirs_without_manifest(plugins_dir: &Path) -> Result<Vec<String>, String> {
 }
 
 /// The revision to stamp when none is given: one past the existing catalogue's, or 1 for a first
-/// publish. A present-but-unparseable catalogue is an error (a silent default could roll the store
-/// backwards and a consumer's anti-rollback would then refuse the update).
+/// publish.
+fn next_rev(dir: &Path) -> Result<u64, String> {
+    present_rev(dir)?
+        .map_or(Some(1), |rev| rev.checked_add(1))
+        .ok_or_else(|| "the catalogue revision is at its maximum".to_string())
+}
+
+/// The revision the tree's own catalogue carries, or `None` before a first publish. One that is
+/// there and does not say is an error, whether it does not parse or states no `rev`, as a file
+/// emptied by a write cut short does not: a silent default could roll the store backwards, and a
+/// consumer's anti-rollback would then refuse the update.
 ///
 /// Read through [`read_store_file_if_present`], so a `catalogue.toml` that is a link is refused
-/// here as [`overwrite`] refuses it: followed, it would stamp the revision of whatever file it
-/// names, and a link to `/dev/zero` would be read until the host ran out of memory.
-fn next_rev(dir: &Path) -> Result<u64, String> {
+/// here as [`refuse_unwritable`] refuses it: followed, it would answer the revision of whatever
+/// file it names, and a link to `/dev/zero` would be read until the host ran out of memory.
+fn present_rev(dir: &Path) -> Result<Option<u64>, String> {
     let Some(bytes) = read_store_file_if_present(&dir.join(CATALOGUE), CATALOGUE)? else {
-        return Ok(1);
+        return Ok(None);
     };
-    let existing = crate::plugins::catalogue::Catalogue::parse(&bytes).map_err(|e| {
+    let unknown = |why: &str| {
         format!(
-            "cannot determine the next revision: the existing `{CATALOGUE}` does not parse \
-             ({e}) — pass an explicit `--rev`"
+            "cannot determine the next revision: the existing `{CATALOGUE}` {why} — pass an \
+             explicit `--rev`, past every revision already published"
         )
-    })?;
-    existing
-        .rev
-        .checked_add(1)
-        .ok_or_else(|| "the catalogue revision is at its maximum".to_string())
+    };
+    let existing = crate::plugins::catalogue::Catalogue::parse(&bytes)
+        .map_err(|e| unknown(&format!("does not parse ({e})")))?;
+    let stated = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .is_some_and(|table| table.contains_key("rev"));
+    if !stated {
+        return Err(unknown("states no `rev`"));
+    }
+    Ok(Some(existing.rev))
+}
+
+/// How long git may take to list the files it ignores in a store's repository.
+const LS_FILES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The files under `plugins/` that git ignores in the repository `dir` is the top of, as paths in
+/// it, or none when it is the top of none: a store is cloned whole, so its root is a repository's,
+/// and a tree not under git yet has nothing ignored.
+///
+/// The operator's own git configuration is read, unlike for a clone, since `core.excludesFile` is
+/// where an editor's leftovers are most often ignored. The repository's is read with it, and the
+/// one setting there that would have this listing run a program is turned off on the command line.
+fn ignored_by_git(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    if std::fs::symlink_metadata(dir.join(".git")).is_err() {
+        return Ok(Vec::new());
+    }
+    let git = crate::store::resolve_git().ok_or("no git found on PATH")?;
+    let mut cmd = git_command(&git);
+    cmd.env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_NOSYSTEM")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "core.fsmonitor=false", "ls-files", "-z"])
+        .args(["--others", "--ignored", "--exclude-standard"])
+        .args(["--", "plugins"]);
+    let out = crate::sandbox::resolver::output_within(&mut cmd, LS_FILES_DEADLINE, "git ls-files")
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(crate::sandbox::resolver::one_line(&out.stderr));
+    }
+    Ok(out
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+        .collect())
+}
+
+/// Refuse to sign a tree holding files git ignores. The digest covers every file a plugin's
+/// directory holds, and a clone brings only what git records, so a plugin signed with one of them
+/// would match its digest in no clone and be refused by every consumer.
+///
+/// git that cannot answer is said and does not stop the publish, which needs no git otherwise.
+fn refuse_what_git_ignores(dir: &Path) -> Result<(), String> {
+    const NAMED: usize = 10;
+    let ignored = match ignored_by_git(dir) {
+        Ok(ignored) => ignored,
+        Err(why) => {
+            crate::diag::warn(&format!(
+                "cannot tell which files under `plugins/` git ignores ({why}): one it ignores is \
+                 signed and reaches no clone of the store, whose consumers then refuse the plugin"
+            ));
+            return Ok(());
+        }
+    };
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    let mut named: Vec<String> = ignored
+        .iter()
+        .take(NAMED)
+        .map(|path| crate::diag::visible_path(path))
+        .collect();
+    if ignored.len() > NAMED {
+        named.push(format!("and {} more", ignored.len() - NAMED));
+    }
+    Err(format!(
+        "refusing to publish — git ignores these files under `plugins/`, so no clone of the store \
+         would hold them, and a plugin signed with them would be refused by every consumer: {} \
+         (delete them, or have git record them with `git add -f`)",
+        named.join(", ")
+    ))
 }
 
 /// Reuse the Ed25519 signing key at `path`, or generate and persist a fresh one if the file does
@@ -646,68 +746,39 @@ fn write_private_key(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Write (or overwrite) one of the operator's store-repository files. Unlike the owner-only cache
-/// writer, these are public files destined for git, so an existing one is rewritten in place.
+/// Write (or replace) one of the operator's store-repository files. Unlike the owner-only cache
+/// writer, these are public files destined for git, so they get the mode the umask gives.
 ///
-/// The file itself is written, never what it links to. A publish runs over a tree that may come
+/// Replaced by a rename and never emptied first: the next publish counts its revision from the
+/// catalogue it finds, so a write cut short must leave the previous one.
+///
+/// The file itself is replaced, never what it links to. A publish runs over a tree that may come
 /// from someone else — a contributor's branch, a cloned repository — and git carries a symlink as
 /// faithfully as a file: a `catalogue.toml -> ~/.bashrc` would have the publish write the catalogue
-/// over the operator's file. `O_NOFOLLOW` refuses a link at the leaf, `O_NONBLOCK` keeps a FIFO
-/// from holding the open until a reader comes, and the descriptor must be a regular file before
-/// anything is truncated.
+/// over the operator's file. A link is refused, and one put there after that is replaced.
 fn overwrite(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    // The tree is the one the operator named: a line break in its path is written out.
-    let unwritable =
-        |e: std::io::Error| format!("cannot write {}: {e}", crate::diag::visible_path(path));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| match e.raw_os_error() {
-            Some(libc::ELOOP) => a_link_is_not_written(path),
-            _ => unwritable(e),
-        })?;
-    let meta = f.metadata().map_err(unwritable)?;
-    if !meta.file_type().is_file() {
-        return Err(only_a_file_is_written(path));
-    }
-    f.set_len(0)
-        .and_then(|()| f.write_all(bytes))
-        .map_err(unwritable)
+    refuse_unwritable(path)?;
+    crate::sandbox::atomicfile::write_atomic_into_existing_dir(path, bytes, None)
+        .map_err(|e| format!("cannot write {}: {e}", crate::diag::visible_path(path)))
 }
 
-/// Refuse, before a publish touches anything, a root file [`overwrite`] would refuse at its open:
-/// a symlink, or anything present that is not a regular file. An absent one is fine, the publish
-/// creates it.
+/// Refuse a root file that is a symlink, or anything present that is not a regular file. An absent
+/// one is fine, the publish creates it.
 fn refuse_unwritable(path: &Path) -> Result<(), String> {
+    // The tree is the one the operator named: a line break in its path is written out.
+    let shown = crate::diag::visible_path(path);
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("cannot write {}: {e}", path.display())),
-        Ok(meta) if meta.file_type().is_symlink() => Err(a_link_is_not_written(path)),
-        Ok(meta) if !meta.file_type().is_file() => Err(only_a_file_is_written(path)),
+        Err(e) => Err(format!("cannot write {shown}: {e}")),
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing to write {shown}: it is a symlink, and a publish writes the store's own \
+             files, never where a link in the tree points"
+        )),
+        Ok(meta) if !meta.file_type().is_file() => Err(format!(
+            "refusing to write {shown}: it is not a regular file"
+        )),
         Ok(_) => Ok(()),
     }
-}
-
-/// The refusal of a root file that is a symlink, worded once for [`refuse_unwritable`] and
-/// [`overwrite`].
-fn a_link_is_not_written(path: &Path) -> String {
-    format!(
-        "refusing to write {}: it is a symlink, and a publish writes the store's own files, never \
-         where a link in the tree points",
-        crate::diag::visible_path(path)
-    )
-}
-
-/// The refusal of a root file that is present but not a regular file, worded once for both.
-fn only_a_file_is_written(path: &Path) -> String {
-    format!(
-        "refusing to write {}: it is not a regular file",
-        crate::diag::visible_path(path)
-    )
 }
 
 /// A configured remote store as recorded in its owner-only cache: where it is fetched from,
@@ -3949,9 +4020,96 @@ mod tests {
         assert!(touched.is_empty(), "{touched:#?}");
     }
 
-    /// The opens behind a publish are the guard that holds whatever comes between its check and its
-    /// write: the writer neither follows a link nor waits on a FIFO for a reader, and the reader
-    /// does not wait on one for a writer. Every shape is checked before the test fails.
+    /// The revision continues from what the tree's catalogue states. One that states none, as a file
+    /// emptied by a write cut short, or does not parse, is refused rather than counted from zero,
+    /// which every consumer past the first revision would refuse as a rollback.
+    #[test]
+    fn a_catalogue_that_states_no_revision_is_not_counted_from_zero() {
+        let repo = crate::testutil::TmpDir::new();
+        write_source_plugin(repo.path(), "pass", "secret-store");
+        let key = repo.path().join("store.key");
+        let at = repo.path().join(CATALOGUE);
+        assert_eq!(publish(repo.path(), &key, None).unwrap().rev, 1);
+        assert_eq!(publish(repo.path(), &key, None).unwrap().rev, 2);
+        for left in ["", "[plugin]\n", "rev = "] {
+            std::fs::write(&at, left).unwrap();
+            let err = publish(repo.path(), &key, None).expect_err(left);
+            assert!(err.contains("pass an explicit `--rev`"), "{left:?}: {err}");
+            assert_eq!(std::fs::read_to_string(&at).unwrap(), left);
+        }
+        assert_eq!(publish(repo.path(), &key, Some(3)).unwrap().rev, 3);
+        std::fs::write(&at, "rev = 0\n").unwrap();
+        assert_eq!(publish(repo.path(), &key, None).unwrap().rev, 1);
+    }
+
+    /// A publish replaces its files and does not empty them first: what held the previous catalogue
+    /// still holds all of it, so a write cut short leaves a revision to count from.
+    #[test]
+    fn a_publish_never_empties_the_previous_catalogue() {
+        let repo = crate::testutil::TmpDir::new();
+        write_source_plugin(repo.path(), "pass", "secret-store");
+        let key = repo.path().join("store.key");
+        publish(repo.path(), &key, Some(1)).unwrap();
+        let kept = crate::testutil::TmpDir::new();
+        let mut before = Vec::new();
+        for name in ROOT_FILES {
+            let file = repo.path().join(name);
+            before.push(std::fs::read(&file).unwrap());
+            std::fs::hard_link(&file, kept.path().join(name)).unwrap();
+        }
+        publish(repo.path(), &key, Some(2)).unwrap();
+        for (name, before) in ROOT_FILES.into_iter().zip(before) {
+            assert_eq!(
+                std::fs::read(kept.path().join(name)).unwrap(),
+                before,
+                "{name} was rewritten in place"
+            );
+        }
+    }
+
+    /// A file git ignores is in the digest and in no clone, so a publish names it and signs nothing.
+    /// One git was told to record anyway is delivered, and a tree that is no repository, or sits in
+    /// a larger one, has nothing to answer for.
+    #[test]
+    fn a_publish_refuses_the_files_git_would_not_deliver() {
+        let Some(git) = crate::store::resolve_git() else {
+            skip_incapable!("skipping: no git on PATH");
+            return;
+        };
+        let outer = crate::testutil::TmpDir::new();
+        let repo = outer.path().join("store");
+        write_source_plugin(&repo, "pass", "secret-store");
+        let cache = repo.join("plugins/pass/cache");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(cache.join("m.pyc"), "compiled").unwrap();
+        std::fs::write(repo.join(".gitignore"), "*.pyc\n").unwrap();
+        let key = outer.path().join("store.key");
+
+        publish(&repo, &key, None).expect("a tree under no git");
+        git_run(&git, outer.path(), &["init", "-q"]);
+        publish(&repo, &key, None).expect("a directory of a larger repository");
+        git_run(&git, &repo, &["init", "-q"]);
+        let before = std::fs::read(repo.join(CATALOGUE)).unwrap();
+        // Whether the plugin is new to git or already recorded.
+        for recorded in [false, true] {
+            if recorded {
+                git_run(&git, &repo, &["add", "plugins"]);
+            }
+            let err = publish(&repo, &key, None).expect_err("an ignored file");
+            assert!(err.contains("plugins/pass/cache/m.pyc"), "{err}");
+            assert_eq!(std::fs::read(repo.join(CATALOGUE)).unwrap(), before);
+        }
+        for i in 0..12 {
+            std::fs::write(cache.join(format!("n{i}.pyc")), "compiled").unwrap();
+        }
+        let err = publish(&repo, &key, None).expect_err("ignored files");
+        assert!(err.contains("and 3 more"), "{err}");
+        git_run(&git, &repo, &["add", "-f", "plugins"]);
+        publish(&repo, &key, None).expect("every file is recorded");
+    }
+
+    /// The writer behind a publish neither follows a link nor waits on a FIFO for a reader, and the
+    /// reader does not wait on one for a writer. Every shape is checked before the test fails.
     #[test]
     fn a_root_file_is_opened_neither_through_a_link_nor_waiting_on_a_fifo() {
         let dir = crate::testutil::TmpDir::new();

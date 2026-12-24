@@ -3882,12 +3882,16 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--rev <n>",
-                "the catalogue revision (monotonic; consumers refuse a rollback)",
+                "the catalogue revision (monotonic; consumers refuse a rollback); one past the \
+                 existing catalogue's when omitted",
             ),
         ],
         details: "The producing counterpart of `store add` — an operator tool, never reachable from\n\
             a cage. The signing key is the store's secret and never leaves the operator's\n\
-            host; the public key it prints is what consumers pin.",
+            host; the public key it prints is what consumers pin.\n\
+            \n\
+            In a git repository, a file under `plugins/` that git ignores is refused by name: it\n\
+            would be signed and reach no clone, so every consumer would refuse the plugin.",
     },
     Page {
         path: &["plugins", "store", "update"],
