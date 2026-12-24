@@ -453,12 +453,22 @@ fn the_daemon_writes_the_readiness_its_parent_reads() {
 
 /// A daemon whose parent is gone learns it from the byte it cannot deliver, which is what stops it
 /// from running the command of a launch interrupted while it was being prepared.
+///
+/// Asked again until the reading end is gone: a process another test forks holds a copy of it until
+/// its `exec`, and the byte is delivered meanwhile.
 #[test]
 fn a_daemon_whose_parent_is_gone_is_not_ready() {
     use std::os::fd::AsRawFd as _;
     let (read, write) = std::io::pipe().unwrap();
     drop(read);
-    assert!(!signal_detach_ready(write.as_raw_fd(), true));
+    let started = std::time::Instant::now();
+    while signal_detach_ready(write.as_raw_fd(), true) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the daemon counts itself ready with no parent to read it"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// What a detached launch says of its session log names the log's path, which is under the data
