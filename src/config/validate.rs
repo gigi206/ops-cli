@@ -456,6 +456,7 @@ pub(super) fn validate_proc(
         ProcField::Mode(m) => (Some(m), Vec::new(), Vec::new()),
         ProcField::Table(t) => (t.mode, t.allow, t.deny),
     };
+    let named_mode = mode_str.is_some();
     let mode = match mode_str {
         Some(m) => match ProcMode::parse(&m) {
             Some(pm) => pm,
@@ -477,7 +478,66 @@ pub(super) fn validate_proc(
         None => parent.mode,
     };
     warn_on_path_shaped_proc_rules(warnings, source_label, mode, &allow, &deny);
-    Some(ProcPolicy::new(mode, &allow, &deny))
+    let policy = ProcPolicy::new(mode, &allow, &deny);
+    if !named_mode && !mode.enforcing() && !(policy.allow.is_empty() && policy.deny.is_empty()) {
+        warnings.push(format!(
+            "{source_label}: this `[proc]` table lists rules and names no `mode`, so it runs under \
+             `{}`, which enforces none of them — write `mode = \"enforce\"` in it to block what \
+             `deny` lists, or `mode = \"ask\"` to be asked about the rest too",
+            mode.as_str()
+        ));
+    }
+    let dropped = proc_deny_rules_replaced(parent, &policy);
+    if !dropped.is_empty() {
+        warnings.push(replaced_proc_deny_note(source_label, &dropped, parent.mode));
+    }
+    Some(policy)
+}
+
+/// The `deny` rules of `below` that `laid`, the `[proc]` laid over it, no longer enforces, as they
+/// were written. A `[proc]` replaces the one under it, lists included, so each names a program the
+/// layer below blocked and this posture lets run. None when `below` enforced nothing. A rule a
+/// `deny` of `laid` covers is kept, where the mode of `laid` enforces one.
+fn proc_deny_rules_replaced(
+    below: &crate::proc_policy::ProcPolicy,
+    laid: &crate::proc_policy::ProcPolicy,
+) -> Vec<String> {
+    if !below.enforcing() {
+        return Vec::new();
+    }
+    below
+        .deny
+        .iter()
+        .filter(|rule| !(laid.enforcing() && laid.still_denies(rule)))
+        .map(|rule| rule.as_str().to_string())
+        .collect()
+}
+
+/// Said where a `[proc]` replaces the one below it, for the `deny` rules it leaves behind: the
+/// exec counterpart of [`replaced_deny_note`], with the mode they were enforced under.
+fn replaced_proc_deny_note(
+    source_label: &str,
+    entries: &[String],
+    mode: crate::proc_policy::ProcMode,
+) -> String {
+    let mode = mode.as_str();
+    let keep = if source_label == OVERRIDE_SOURCE {
+        format!(" for this launch, restate them through `--config`, beside `mode = \"{mode}\"`")
+    } else {
+        format!(
+            ", re-declare them under `deny` in a `[proc]` table here, beside `mode = \"{mode}\"`"
+        )
+    };
+    format!(
+        "{}. To keep them{keep}",
+        replaced_deny_fact(
+            source_label,
+            "proc",
+            "rules the layer below carried",
+            "what runs here",
+            entries
+        )
+    )
 }
 
 /// Warn about `[proc]` rules written as a **path** rather than as a basename, where the shape
@@ -874,7 +934,7 @@ pub(super) fn replaced_deny_note(
 ) -> String {
     format!(
         "{}. To keep them, re-declare them under `deny` in a `[network]` table here",
-        replaced_deny_fact(source_label, whose, whom, entries)
+        replaced_deny_fact(source_label, "network", whose, whom, entries)
     )
 }
 
@@ -887,6 +947,7 @@ pub(super) fn override_replaced_deny_note(source_label: &str, entries: &[String]
         "{}. To keep them for this launch, restate them through `--config`",
         replaced_deny_fact(
             source_label,
+            "network",
             "rules the layer below carried",
             "this launch",
             entries
@@ -894,15 +955,21 @@ pub(super) fn override_replaced_deny_note(source_label: &str, entries: &[String]
     )
 }
 
-/// The sentence both notes on replaced `deny` entries open with: what replaced them, where they
-/// were written, what no longer has them, and each entry, made visible.
-fn replaced_deny_fact(source_label: &str, whose: &str, whom: &str, entries: &[String]) -> String {
+/// The sentence every note on replaced `deny` entries opens with: the `field` that replaced them,
+/// where they were written, what no longer has them, and each entry, made visible.
+fn replaced_deny_fact(
+    source_label: &str,
+    field: &str,
+    whose: &str,
+    whom: &str,
+    entries: &[String],
+) -> String {
     let list: Vec<String> = entries
         .iter()
         .map(|entry| format!("`{}`", crate::diag::visible(entry)))
         .collect();
     format!(
-        "{source_label}: this `network` posture replaces the one below it rather than adding to \
+        "{source_label}: this `{field}` posture replaces the one below it rather than adding to \
          it, so `deny` {whose} do not apply to {whom}: {}",
         list.join(", ")
     )
@@ -1372,9 +1439,9 @@ pub(super) fn validate_network_table(
     }
     // What declaring a table costs, said where it happens. The policy above was *rebuilt* from this
     // table's keys — only an omitted `mode` is inherited — so a setting the layer below carried and
-    // this one does not reverts to the built-in value. Every other layered table amends (`[limits]`
-    // merges field by field, `seccomp`/`forward`/`devices`/`ssh_agent`/`fs` union, `[notify]`
-    // inherits per event), so a reader has no reason to expect this one to replace.
+    // this one does not reverts to the built-in value. Every other layered table but `[proc]` amends
+    // (`[limits]` merges field by field, `seccomp`/`forward`/`devices`/`ssh_agent`/`fs` union,
+    // `[notify]` inherits per event), so a reader has no reason to expect this one to replace.
     //
     // It is warned rather than merged because the rules a table declares are its own by design, and
     // because the layer that loses a setting is usually not the one that wrote it: `sbx net allow

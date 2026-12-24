@@ -1027,7 +1027,7 @@ fn proc_grants(
         );
     }
     for rule in &before.deny {
-        if !after.deny.contains(rule) {
+        if !after.still_denies(rule) {
             push(
                 "proc",
                 format!("deny {}", rule.as_str()),

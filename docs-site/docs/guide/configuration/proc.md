@@ -20,10 +20,25 @@ nor loosen the enforcement of its own agent. It can be set on the baseline **or*
 ([`[app.<name>.proc]`](apps)); an app's policy replaces the baseline's for that app.
 
 A table without a `mode` keeps its `allow`/`deny` lists and inherits the posture from the
-parent layer. An unrecognized `mode` **stops the launch**, naming it: sbx will not guess, and
+parent layer. When that posture is `off` or `observe`, none of its rules is enforced, and `sbx`
+warns about it. An unrecognized `mode` **stops the launch**, naming it: sbx will not guess, and
 leaving the table out would keep the parent posture, so a misspelled `enforce` over a global
 `off` would run the lens off. An app's unrecognized `mode` stops that app's launch alone, and
 `sbx config show` still answers.
+
+## Layering
+
+A `[proc]` **replaces** the one of the layer below, its `allow` and `deny` lists included: only an
+omitted `mode` carries down. A trusted project's, an app profile's or a one-shot override's
+therefore lets run what the layer below blocked, unless it blocks it too. `sbx` names each `deny`
+rule left behind that way. With `mode = "enforce"` and `deny = ["curl"]` in the global config, and
+`deny = ["ssh"]` alone in the project's table:
+
+```text
+sbx: warning: .sbx.toml: this `proc` posture replaces the one below it rather than adding to it, so `deny` rules the layer below carried do not apply to what runs here: `curl`. To keep them, re-declare them under `deny` in a `[proc]` table here, beside `mode = "enforce"`
+```
+
+Nothing is said for a rule the new table keeps, or covers with a wider one (`cur*` covers `curl`).
 
 ## Why observe or enforce exec
 

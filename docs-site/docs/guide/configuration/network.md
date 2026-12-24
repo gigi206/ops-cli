@@ -798,10 +798,10 @@ folded in.
 An `[app.network]` written for this table declares an app named `network` instead; with no
 command it cannot launch, and sbx says so on every launch.
 
-Every other layered table composes instead of replacing: [`[limits]`](limits) merges field by
-field, [`[fs]`](fs), [`forward`](../networking/forward), [`[devices]`](devices), [`[seccomp]`](seccomp)
-and [`[ssh_agent]`](ssh-agent) union their entries, and [`[notify]`](notify) inherits per
-event.
+Every other layered table composes instead of replacing, [`[proc]`](proc#layering) excepted:
+[`[limits]`](limits) merges field by field, [`[fs]`](fs), [`forward`](../networking/forward),
+[`[devices]`](devices), [`[seccomp]`](seccomp) and [`[ssh_agent]`](ssh-agent) union their entries,
+and [`[notify]`](notify) inherits per event.
 
 ## Hosts that are one service (`shared_credential`)
 

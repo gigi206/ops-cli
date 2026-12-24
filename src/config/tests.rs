@@ -3818,6 +3818,124 @@ fn a_path_shaped_proc_rule_is_warned_about_in_the_direction_that_matters() {
     );
 }
 
+/// A `[proc]` replaces the one below it, lists included, so a program the layer below blocked runs
+/// under the new one: each such `deny` rule is named, by a trusted project, an app profile and a
+/// one-shot override alike. A rule the new posture keeps or covers with a wider one is not named,
+/// unless its mode enforces nothing; nor is anything under an untrusted project, which is inert, or
+/// over a posture that enforced nothing.
+#[test]
+fn a_proc_deny_rule_a_layer_above_drops_is_named() {
+    let parse = |text: &str| schema::parse(text.as_bytes()).expect("the config parses");
+    const GLOBAL: &str = "[proc]\nmode = \"enforce\"\ndeny = [\"curl\", \"/opt/x/run\"]\n";
+    let said = |warnings: &[String]| -> Vec<String> {
+        let of_proc = |w: &&String| w.contains("this `proc` posture replaces the one below it");
+        warnings.iter().filter(of_proc).cloned().collect()
+    };
+    let project = |global: &str, project: &str, state| {
+        said(&resolve_no_plugins(parse(global), Some((parse(project), state))).warnings)
+    };
+    const BOTH: &str = "do not apply to what runs here: `curl`, `/opt/x/run`. To keep them";
+
+    let mut got = Vec::new();
+    for own in [
+        "[proc]\ndeny = [\"ssh\"]\n",
+        "[proc]\nmode = \"ask\"\n",
+        "proc = \"off\"\n",
+        "[proc]\nmode = \"observe\"\ndeny = [\"curl\", \"/opt/x/run\"]\n",
+    ] {
+        got.push((
+            own,
+            ".sbx.toml: ",
+            project(GLOBAL, own, TrustState::Trusted),
+        ));
+    }
+    let profile = "cmd = \"demo\"\n[proc]\nmode = \"enforce\"\ndeny = [\"ssh\"]\n";
+    let mut raw = parse(GLOBAL);
+    raw.app.insert(
+        "demo".to_string(),
+        schema::parse_app(profile.as_bytes()).expect("the profile parses"),
+    );
+    let app = resolve_no_plugins(raw, None).apps.remove("demo").unwrap();
+    got.push((profile, "apps/demo.toml: ", said(&app.warnings)));
+    let mut launch = resolve_no_plugins(parse(GLOBAL), None);
+    launch
+        .apply_override(Override::for_test(parse("proc = \"enforce\"\n")), None)
+        .expect("the override applies");
+    got.push(("--proc enforce", "override: ", said(&launch.warnings)));
+    for (own, from, said) in &got {
+        assert!(
+            said.len() == 1 && said[0].starts_with(from) && said[0].contains(BOTH),
+            "{own}: {said:?}"
+        );
+        let through = said[0].contains("restate them through `--config`");
+        assert_eq!(through, *from == "override: ", "{own}: {said:?}");
+    }
+
+    for (global, own, state) in [
+        (
+            GLOBAL,
+            "[proc]\ndeny = [\"cur?\", \"run\"]\n",
+            TrustState::Trusted,
+        ),
+        (GLOBAL, "[proc]\ndeny = [\"ssh\"]\n", TrustState::Untrusted),
+        (
+            "[proc]\nmode = \"observe\"\ndeny = [\"curl\"]\n",
+            "proc = \"off\"\n",
+            TrustState::Trusted,
+        ),
+    ] {
+        let said = project(global, own, state);
+        assert!(said.is_empty(), "{own}: {said:?}");
+    }
+    let narrower = project(
+        "[proc]\nmode = \"enforce\"\ndeny = [\"cur*\", \"git\"]\n",
+        "[proc]\ndeny = [\"cur?\", \"/usr/bin/git\", \"./*\"]\n",
+        TrustState::Trusted,
+    );
+    assert!(
+        narrower.len() == 1 && narrower[0].contains(": `cur*`, `git`."),
+        "a rule that is not covered whole is named: {narrower:?}"
+    );
+}
+
+/// A `[proc]` that lists rules and names no `mode` takes the mode below it, and under `off` or
+/// `observe` none of its rules is enforced: said, with what to write. Nothing is said when the mode
+/// it takes enforces, when it names its mode, whatever it is, or when it lists nothing.
+#[test]
+fn a_proc_table_whose_rules_nothing_enforces_says_so() {
+    let parse = |text: &str| schema::parse(text.as_bytes()).expect("the config parses");
+    let said = |global: &str, project: &str| {
+        let resolved =
+            resolve_no_plugins(parse(global), Some((parse(project), TrustState::Trusted)));
+        let of_mode = |w: &String| w.contains("lists rules and names no `mode`");
+        resolved
+            .warnings
+            .into_iter()
+            .filter(of_mode)
+            .collect::<Vec<_>>()
+    };
+    let alone = said("[proc]\ndeny = [\"curl\"]\n", "");
+    assert!(
+        alone.len() == 1 && alone[0].contains("runs under `off`"),
+        "{alone:?}"
+    );
+    let watched = said("proc = \"observe\"\n", "[proc]\nallow = [\"git\"]\n");
+    assert!(
+        watched.len() == 1
+            && watched[0].starts_with(".sbx.toml: ")
+            && watched[0].contains("runs under `observe`"),
+        "{watched:?}"
+    );
+    for (global, project) in [
+        ("proc = \"enforce\"\n", "[proc]\ndeny = [\"curl\"]\n"),
+        ("[proc]\nmode = \"off\"\ndeny = [\"curl\"]\n", ""),
+        ("[proc]\ndeny = [\" \"]\n", ""),
+    ] {
+        let said = said(global, project);
+        assert!(said.is_empty(), "{global:?} {project:?}: {said:?}");
+    }
+}
+
 #[test]
 fn proc_is_trusted_gated_and_the_app_overlay_replaces_the_baseline() {
     use crate::config::schema::{ProcField, ProcTable};

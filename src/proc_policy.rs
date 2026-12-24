@@ -155,6 +155,20 @@ impl ProcRule {
         self.on_path
     }
 
+    /// Whether every target `other` matches is one this rule matches: the same rule, or a wider one
+    /// over a rule that names a single target. Two globs that overlap are not compared, so a wider
+    /// one is then not recognised, which over-tells rather than under-tells.
+    fn covers(&self, other: &ProcRule) -> bool {
+        if self.on_path == other.on_path && self.pattern == other.pattern {
+            return true;
+        }
+        let one_target = !other.pattern.contains(['*', '?']);
+        // A path rule speaks of one place and a basename rule of every place.
+        one_target
+            && (other.on_path || !self.on_path)
+            && self.matches(&other.pattern, basename(&other.pattern))
+    }
+
     /// Whether this rule matches an exec target. A path rule globs the whole `path`; a basename rule
     /// globs the final component.
     ///
@@ -297,6 +311,12 @@ impl ProcPolicy {
             deny: compile(deny),
             graph: None,
         }
+    }
+
+    /// Whether one of this policy's own `deny` rules covers `rule`, so that a policy replacing one
+    /// that carried it still refuses what it names.
+    pub(crate) fn still_denies(&self, rule: &ProcRule) -> bool {
+        self.deny.iter().any(|kept| kept.covers(rule))
     }
 
     /// Whether enforcement is in effect (`enforce`/`ask`).
