@@ -944,7 +944,7 @@ fn derivation_expr(
     const TEMPLATE: &str = r#"let pkgs = (builtins.getFlake "@NIXPKGS@").legacyPackages.@SYSTEM@;
 in pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
   name = "@NAME@";
-  src = pkgs.fetchurl { name = "@NAME@-download"; url = "@URL@"; hash = "@HASH@"; };
+  src = pkgs.fetchurl { name = "@DOWNLOAD@"; url = "@URL@"; hash = "@HASH@"; };
   nativeBuildInputs = with pkgs; [ dpkg makeWrapper autoPatchelfHook ];
   buildInputs = with pkgs; [ @LIBS@ ];
   autoPatchelfIgnoreMissingDeps = [ "libc.musl-x86_64.so.1" ];
@@ -988,6 +988,7 @@ in pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
         .replace("@URL@", url)
         .replace("@HASH@", hash)
         .replace("@NAME@", name)
+        .replace("@DOWNLOAD@", &prebuilt::prefetch_name(url))
 }
 
 /// The `deb:` backend — the two decisions [`prebuilt::Kind`] leaves to it are its locator forms (a

@@ -122,7 +122,7 @@ fn derivation_expr(
     const TEMPLATE: &str = r#"let pkgs = (builtins.getFlake "@NIXPKGS@").legacyPackages.@SYSTEM@;
 in pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
   name = "@NAME@";
-  src = pkgs.fetchurl { name = "@NAME@-download"; url = "@URL@"; hash = "@HASH@"; };
+  src = pkgs.fetchurl { name = "@DOWNLOAD@"; url = "@URL@"; hash = "@HASH@"; };
   nativeBuildInputs = with pkgs; [ gzip gnutar makeWrapper autoPatchelfHook ];
   buildInputs = with pkgs; [ @LIBS@ ];
   # Ignore ALL unresolved deps (not just the musl loader the `deb:` backend lists). A raw vendor
@@ -187,6 +187,7 @@ in pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
         .replace("@URL@", url)
         .replace("@HASH@", hash)
         .replace("@NAME@", name)
+        .replace("@DOWNLOAD@", &prebuilt::prefetch_name(url))
 }
 
 /// The `tarball:` backend — the two decisions [`prebuilt::Kind`] leaves to it are its locator form (a

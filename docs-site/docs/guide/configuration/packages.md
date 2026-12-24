@@ -623,13 +623,14 @@ install the tree it points at instead of the tree the archive ships. `atomic-age
 example, its release tarball unpacking into `linux-x64/`. `deb:` and `appimage:` do not hoist,
 because a single directory at their root means something else.
 
-The second shape has one wrinkle worth knowing. An archive whose *own* root is an FHS tree (the
-`bin/<tool>` + `share/` layout a self-contained CLI with man pages ships in) lands its program on
-exactly `$out/bin/<name>`, which is where the generated wrapper is written. Wrapping it in place
-would have `makeWrapper` overwrite the binary it wraps, so the program is **moved to
-`$out/libexec/<name>` first** and wrapped from there; a `bin/<name>` that is a symlink into the tree
-is resolved instead of moved. Either way the `cmd` a profile writes is still the `[packages]` key.
-`devin` is the shipped example of that layout.
+One wrinkle is worth knowing. An archive whose *own* root is an FHS tree (the `bin/<tool>` +
+`share/` layout a self-contained CLI with man pages ships in) lands its program on exactly
+`$out/bin/<name>`, which is where the generated wrapper is written. Wrapping it in place would have
+`makeWrapper` overwrite the binary it wraps, so the program is **moved to `$out/libexec/<name>`
+first** (`$out/usr/libexec/<name>` when `bin` is a link to `usr/bin`) and wrapped from there, or kept
+in its directory as `.<name>-wrapped` when the archive has a file of its own at that path. A `bin/<name>` that is a symlink into the tree is replaced by the wrapper, and
+the program it leads to stays where it is. This holds for a program `main` names too. Either way the
+`cmd` a profile writes is still the `[packages]` key. `devin` is the shipped example of that layout.
 
 Two forms:
 

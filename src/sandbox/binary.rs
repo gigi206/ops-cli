@@ -122,7 +122,7 @@ fn derivation_expr(
     const TEMPLATE: &str = r#"let pkgs = (builtins.getFlake "@NIXPKGS@").legacyPackages.@SYSTEM@;
 in pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
   name = "@NAME@";
-  src = pkgs.fetchurl { name = "@NAME@-download"; url = "@URL@"; hash = "@HASH@"; };
+  src = pkgs.fetchurl { name = "@DOWNLOAD@"; url = "@URL@"; hash = "@HASH@"; };
   nativeBuildInputs = with pkgs; [ makeWrapper autoPatchelfHook ];
   buildInputs = with pkgs; [ @LIBS@ ];
   # Ignore unresolved deps, as the other prebuilt backends do: a vendor binary commonly links
@@ -155,6 +155,7 @@ in pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
         .replace("@URL@", url)
         .replace("@HASH@", hash)
         .replace("@NAME@", name)
+        .replace("@DOWNLOAD@", &prebuilt::prefetch_name(url))
 }
 
 /// The `binary:` backend — the two decisions [`prebuilt::Kind`] leaves to it are its locator form (a
@@ -303,9 +304,12 @@ mod tests {
         );
         assert!(expr.contains("meta.mainProgram = \"demo-app\";"));
 
-        // The download is given a name of sbx's choosing: a URL with no extension ends in a
-        // version-stamped segment nix would otherwise refuse as a store-path name.
-        assert!(expr.contains("name = \"demo-app-download\";"), "{expr}");
+        // The download carries the name its prefetch gave it, so the build takes the file already in
+        // the store.
+        assert!(
+            expr.contains("pkgs.fetchurl { name = \"demo-1.2.3-linux-x86_64\";"),
+            "{expr}"
+        );
     }
 
     /// The lock this backend writes is its own. Its name spells the on-disk state, so a rename

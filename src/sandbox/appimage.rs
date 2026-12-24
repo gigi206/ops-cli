@@ -167,7 +167,7 @@ fn derivation_expr(
     extracted = pkgs.appimageTools.extract {
       pname = "@NAME@";
       version = "0";
-      src = pkgs.fetchurl { name = "@NAME@-download"; url = "@URL@"; hash = "@HASH@"; };
+      src = pkgs.fetchurl { name = "@DOWNLOAD@"; url = "@URL@"; hash = "@HASH@"; };
     };
 in pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
   name = "@NAME@";
@@ -208,6 +208,7 @@ in pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
         .replace("@URL@", url)
         .replace("@HASH@", hash)
         .replace("@NAME@", name)
+        .replace("@DOWNLOAD@", &prebuilt::prefetch_name(url))
 }
 
 /// The `appimage:` backend — the two decisions [`prebuilt::Kind`] leaves to it are its locator forms

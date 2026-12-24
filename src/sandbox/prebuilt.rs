@@ -99,10 +99,7 @@ pub(crate) const ELECTRON_LIBS: &[&str] = &[
 /// That search excludes the wrapper's own destination, `$out/bin/<name>`, because `makeWrapper`
 /// writes there — but an archive whose *own* root is an FHS tree (`bin/<name>` + `share/`, the
 /// shape a self-contained CLI with man pages ships in) lands its program on exactly that path, and
-/// dropping it would refuse a perfectly unambiguous layout. So it gets its own arm: the program is
-/// moved to `$out/libexec/<name>` and wrapped from there, which frees the destination instead of
-/// overwriting the binary being wrapped. A `bin/<name>` that is a *symlink* into the tree is
-/// resolved rather than moved, since the wrapper may replace the link without touching its target.
+/// dropping it would refuse a perfectly unambiguous layout. So it gets its own arm.
 ///
 /// The last pass covers the plainest shape a vendor ships: an archive whose root holds one executable
 /// and nothing else to choose from — a self-contained CLI rather than a desktop bundle. It applies
@@ -110,6 +107,15 @@ pub(crate) const ELECTRON_LIBS: &[&str] = &[
 /// picking the first of them is how a build silently wraps the wrong program. The search is
 /// deliberately `-maxdepth 1`, so an archive that unpacks into a versioned sub-directory fails here
 /// with a message naming what it found rather than reaching in and guessing.
+///
+/// Whichever pass answered, the program may be the very file the wrapper is written to, and
+/// `makeWrapper` writes through a redirection: it follows a link and empties what it finds there,
+/// leaving a wrapper that starts itself. So the destination is freed first. A program that sits on
+/// it is moved to the `libexec` beside its own directory, `$out/libexec/<name>` for a plain `bin` and
+/// `$out/usr/libexec/<name>` for a `bin` that is a link to `usr/bin`: at the same depth, so what it
+/// reads through `../` is still found. When the archive has a file of its own there, the program
+/// stays in its directory as `.<name>-wrapped`. A destination that is a *symlink* is removed, once
+/// the program it may lead to has been resolved.
 ///
 /// Beyond `LD_LIBRARY_PATH`, the wrapper prefixes three runtime lookup paths from the same
 /// `buildInputs`: `GST_PLUGIN_SYSTEM_PATH_1_0` (`lib/gstreamer-1.0`), `GIO_EXTRA_MODULES`
@@ -145,13 +151,7 @@ pub(crate) const LAUNCHER_WRAP: &str = r#"    declared="@MAIN@"
       if [ -n "$named" ] && [ "$(printf '%s\n' "$named" | wc -l)" -eq 1 ]; then
         main=$named
       elif [ -x "$out/bin/@NAME@" ]; then
-        if [ -L "$out/bin/@NAME@" ]; then
-          main=$(readlink -f "$out/bin/@NAME@")
-        else
-          mkdir -p $out/libexec
-          mv "$out/bin/@NAME@" "$out/libexec/@NAME@"
-          main=$out/libexec/@NAME@
-        fi
+        main=$out/bin/@NAME@
       else
         cands=$(find $out -maxdepth 1 -type f -executable \
           ! -name 'AppRun' ! -name 'chrome-sandbox' ! -name 'chrome_crashpad_handler' \
@@ -164,7 +164,18 @@ pub(crate) const LAUNCHER_WRAP: &str = r#"    declared="@MAIN@"
     fi
     fi
     mkdir -p $out/bin
-    makeWrapper "$main" "$out/bin/@NAME@" \
+    dest=$out/bin/@NAME@
+    if [ -L "$dest" ]; then
+      main=$(readlink -f "$main")
+      rm "$dest"
+    elif [ "$main" -ef "$dest" ]; then
+      beside=$(dirname "$(readlink -f "$dest")")
+      main=$(dirname "$beside")/libexec/@NAME@
+      if [ -e "$main" ] || [ -L "$main" ]; then main=$beside/.@NAME@-wrapped; fi
+      mkdir -p "$(dirname "$main")"
+      mv "$dest" "$main"
+    fi
+    makeWrapper "$main" "$dest" \
       --prefix LD_LIBRARY_PATH : "@LDPREFIX@" \
       --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "@GSTPREFIX@" \
       --prefix GIO_EXTRA_MODULES : "@GIOPREFIX@" \
@@ -448,11 +459,14 @@ pub(crate) fn pinned_hashes(cwd: &Path, lock_file: &str) -> BTreeMap<String, Str
 /// name set (`[A-Za-z0-9+._?=-]`, every other byte → `-`). `nix store prefetch-file` otherwise
 /// derives the store name from the URL and **percent-decodes** it — so a vendor filename carrying an
 /// encoded space (`My%20App.tar.gz` → `My App.tar.gz`) yields an illegal store name (a space) and the
-/// prefetch fails. The name is cosmetic (only labels the fetched store
-/// entry; the returned hash is content-addressed and the generated derivation re-fetches by hash), so
-/// a lossy sanitization is safe; an empty segment falls back to `source`. Leading dots are dropped
-/// too, since a store name may not begin with one, and the name is cut to [`PREFETCH_NAME_MAX`]
+/// prefetch fails. The name says nothing about the contents, which the hash decides, so a lossy
+/// sanitization is safe; an empty segment falls back to `source`. Leading dots are dropped too,
+/// since a store name may not begin with one, and the name is cut to [`PREFETCH_NAME_MAX`]
 /// characters, well inside the store's own limit.
+///
+/// It is part of the store path all the same: a fixed-output path is made from the hash **and** the
+/// name. Each generated derivation therefore asks for its download under this same name, which is
+/// what lets the build take the file the pin was made from instead of downloading it again.
 pub(crate) fn prefetch_name(url: &str) -> String {
     let base = url.rsplit('/').next().unwrap_or("").trim();
     let name: String = base
@@ -1653,8 +1667,8 @@ pub(crate) fn upgrade_project(
 #[cfg(test)]
 mod tests {
 
-    /// Every backend's `fetchurl` names its own download, and this counts the four rather than
-    /// trusting them to agree.
+    /// Every backend's `fetchurl` names its download as the prefetch that pinned it did, and this
+    /// reads the four rather than trusting them to agree.
     ///
     /// `fetchurl` derives a store-path name from the URL's last segment when it is not given one,
     /// and a store-path name may not carry a `%`. The URL validators accept percent-encoding
@@ -1662,11 +1676,10 @@ mod tests {
     /// pins correctly and then fails to build on **every** launch, which is the worst shape a
     /// failure can take: the pin is written, the lock looks healthy, and nothing works.
     ///
-    /// Only `binary:` carried a `name`. It is the backend whose URLs have no extension, so it met
-    /// the problem first and fixed it alone, which is exactly how three siblings keep a defect that
-    /// one of them has already solved.
+    /// Any other legal name builds, and downloads the file a second time: the store path is made
+    /// from the name as well as the hash, so nix does not see that it already holds it.
     #[test]
-    fn every_prebuilt_backend_names_the_download_it_fetches() {
+    fn every_prebuilt_backend_names_the_download_as_its_prefetch_did() {
         for (backend, source) in [
             ("binary", include_str!("binary.rs")),
             ("tarball", include_str!("tarball.rs")),
@@ -1688,12 +1701,14 @@ mod tests {
             );
             for fetch in fetches {
                 assert!(
-                    fetch.contains("name ="),
-                    "{backend} lets `fetchurl` derive the store name from the URL: a \
-                     percent-encoded URL pins and then fails to build forever. Pass \
-                     `name = \"@NAME@-download\"` as `binary.rs` does: {fetch}"
+                    fetch.contains("name = \"@DOWNLOAD@\";"),
+                    "{backend} does not name its download `@DOWNLOAD@`: {fetch}"
                 );
             }
+            assert!(
+                production.contains(".replace(\"@DOWNLOAD@\", &prebuilt::prefetch_name(url))"),
+                "{backend} does not fill `@DOWNLOAD@` with the name of its prefetch"
+            );
         }
     }
 
@@ -3107,7 +3122,9 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
     /// The assertions above pin the snippet's *text*; this runs it. `makeWrapper` is a shell
     /// function printing its source and destination, and the nix interpolations are filled with
     /// plain paths — everything else (the `find` passes, the counting, the refusals) is the shipped
-    /// snippet verbatim, so a layout that breaks here breaks a real build.
+    /// snippet verbatim, so a layout that breaks here breaks a real build. The function writes its
+    /// destination as nixpkgs' does, through a redirection that follows a link, so a program left
+    /// where the wrapper goes is lost here as it would be there.
     fn wrap_on(tree: &std::path::Path, files: &[(&str, bool)]) -> Result<String, String> {
         wrap_tree(tree, files, None, "")
     }
@@ -3150,6 +3167,7 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(target, &path).unwrap();
         }
+        let shipped = "#!/bin/sh\n";
         let snippet = launcher_wrap("demo-app", "/lib", main)
             .replace(GST_SEARCH_PATH, "/gst")
             .replace(GIO_SEARCH_PATH, "/gio")
@@ -3160,8 +3178,9 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
         // names what it finds below `.`, while `readlink -f` names its answer absolutely, so a
         // wrapped `./` is read back as the tree's own path and the expectations name the tree.
         std::fs::create_dir_all(tree).unwrap();
-        let script =
-            format!("set -e\nout=.\nmakeWrapper() {{ echo \"WRAPPED $1\"; }}\n{snippet}\n");
+        let script = format!(
+            "set -e\nout=.\nmakeWrapper() {{ echo \"WRAPPED $1\"; echo wrapper > \"$2\"; }}\n{snippet}\n"
+        );
         // Under the builder's own `set -eo pipefail`, so the count's cut-off producer is covered.
         let out = std::process::Command::new("bash")
             .arg("-c")
@@ -3171,6 +3190,16 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
             .expect("bash runs");
         if out.status.success() {
             let wrapped = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let program = tree.join(wrapped.trim_start_matches("WRAPPED "));
+            assert_eq!(
+                std::fs::read_to_string(&program).unwrap(),
+                shipped,
+                "the wrapper was written over the program it starts"
+            );
+            assert_eq!(
+                std::fs::read_to_string(tree.join("bin/demo-app")).unwrap(),
+                "wrapper\n"
+            );
             Ok(wrapped.replace("WRAPPED ./", &format!("WRAPPED {}/", tree.display())))
         } else {
             Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
@@ -3241,15 +3270,10 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
             ),
             Ok(format!("WRAPPED {}/libexec/demo-app", collide.display()))
         );
-        assert!(
-            !collide.join("bin/demo-app").exists(),
-            "the program must be moved off the wrapper's destination, not copied"
-        );
 
-        // (f) The same shape, but `bin/<name>` is a symlink into the tree: the link is resolved
-        // rather than moved, since the wrapper may replace a link without touching its target.
+        // (f) The same shape, but `bin/<name>` is a symlink into the tree: the program it leads to
+        // is wrapped where it is, and the link gives its place to the wrapper.
         let linked = tmp.join("linked");
-        std::fs::create_dir_all(linked.join("bin")).unwrap();
         assert_eq!(
             wrap_on_with_link(
                 &linked,
@@ -3258,6 +3282,44 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
                 "../libexec/demo-app",
             ),
             Ok(format!("WRAPPED {}/libexec/demo-app", linked.display()))
+        );
+
+        // (g) `bin` itself is a link to `usr/bin`, so the program found there is the destination
+        // under another name. It is set aside at the depth it was at.
+        let merged = tmp.join("merged");
+        assert_eq!(
+            wrap_on_with_link(&merged, &[("usr/bin/demo-app", true)], "bin", "usr/bin"),
+            Ok(format!("WRAPPED {}/usr/libexec/demo-app", merged.display()))
+        );
+
+        // (h) An Electron bundle with a `bin/<name>` link to its launcher.
+        let bundle = tmp.join("bundle");
+        assert_eq!(
+            wrap_on_with_link(
+                &bundle,
+                &[
+                    ("lib/demo/resources/app.asar", false),
+                    ("lib/demo/demo", true)
+                ],
+                "bin/demo-app",
+                "../lib/demo/demo",
+            ),
+            Ok(format!("WRAPPED {}/lib/demo/demo", bundle.display()))
+        );
+
+        // (i) `libexec/<name>` is taken by the archive's own file, which `bin/<name>` may well
+        // start: it is left alone, and the program is set aside in `bin`.
+        let both = tmp.join("both");
+        assert_eq!(
+            wrap_on(
+                &both,
+                &[("bin/demo-app", true), ("libexec/demo-app", false)]
+            ),
+            Ok(format!("WRAPPED {}/bin/.demo-app-wrapped", both.display()))
+        );
+        assert_eq!(
+            std::fs::read_to_string(both.join("libexec/demo-app")).unwrap(),
+            "#!/bin/sh\n"
         );
     }
 
@@ -3295,6 +3357,17 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
         assert_eq!(
             wrap_on_with_main(&named, files, "demo-app"),
             Ok(format!("WRAPPED {}/demo-app", named.display()))
+        );
+
+        // Declared, and sitting where the wrapper goes.
+        let placed = tmp.join("placed");
+        assert_eq!(
+            wrap_on_with_main(
+                &placed,
+                &[("bin/demo-app", true), ("bin/node", true)],
+                "bin/demo-app"
+            ),
+            Ok(format!("WRAPPED {}/libexec/demo-app", placed.display()))
         );
 
         // A nested path is what a vendor's `<slug>/bin/<tool>` layout needs once the hoist has run.
