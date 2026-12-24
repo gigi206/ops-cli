@@ -333,6 +333,21 @@ async fn stream(
         );
         return;
     }
+    // A target the upstream may read otherwise than the policy does is not decided, as on the
+    // HTTP/1.1 planes.
+    if let Some(why) = super::refused_target(&path) {
+        ctx.push_log(
+            Proto::Https,
+            connect_host,
+            port,
+            Some(method.as_str()),
+            Some(&path),
+            LogVerdict::Blocked,
+            "bad-request",
+        );
+        let _ = refuse_with_detail(respond, StatusCode::BAD_REQUEST, "bad-request", why);
+        return;
+    }
     // Per-stream domain-fronting re-check: a client may send a different `:authority` per stream
     // over one h2 tunnel, so bind every stream to the CONNECT host (== the SNI checked above) and
     // port, through the check the HTTP/1.1 `Host` goes through too.
@@ -5276,6 +5291,101 @@ mod tests {
             });
     }
 
+    /// The status and the reason one stream for `uri` is answered with, inside a tunnel opened to
+    /// `grpc.test`, which the policy allows. The resolver answers the cloud-metadata address, which the
+    /// address guard always refuses, so a stream that passes every check before it comes back
+    /// `403 ssrf-blocked`.
+    fn answered(uri: &str) -> (StatusCode, String) {
+        use crate::allowlist::classify;
+        use crate::sandbox::control::{LOG_RING_CAP, LogRing};
+        use std::time::Duration;
+
+        let ctx = ProxyCtx::new(
+            Arc::new(super::super::Ca::ephemeral().unwrap()),
+            EgressPolicy::new(vec![classify("grpc.test:*").unwrap()], vec![]),
+        )
+        .unwrap()
+        .with_events(crate::sandbox::proxy::events::for_log(
+            Arc::new(LogRing::new(LOG_RING_CAP)),
+            None,
+        ))
+        .unwrap()
+        // the cloud-metadata address: refused by the address guard whatever the rule says
+        .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])])));
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+                let client = async {
+                    let (mut send, conn) = h2::client::handshake(client_io).await.unwrap();
+                    let driver = tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let req = Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .unwrap();
+                    let (resp, _body) = send.send_request(req, true).unwrap();
+                    let resp = resp.await.unwrap();
+                    let reason = resp
+                        .headers()
+                        .get("x-sbx-egress-reason")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    let status = resp.status();
+                    driver.abort();
+                    (status, reason)
+                };
+                let proxy = async {
+                    let mut conn = h2::server::handshake(server_io).await.unwrap();
+                    let (req, respond) = conn.accept().await.unwrap().unwrap();
+                    stream(req, respond, "grpc.test", 443, &ctx, &super::super::Who::nobody(), &UpstreamPool::default())
+                        .await;
+                    while conn.accept().await.is_some() {}
+                };
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    tokio::select! {
+                        answer = client => answer,
+                        () = proxy => panic!("the proxy leg ended before the client had its answer"),
+                    }
+                })
+                .await
+                .expect("the in-memory h2 exchange must not stall")
+            })
+    }
+
+    /// A stream whose `:path` a server may read otherwise than the policy does is refused as a request
+    /// line carrying it is on the HTTP/1.1 planes ([`super::super::refused_target`]).
+    #[test]
+    fn a_stream_target_read_two_ways_is_refused_before_any_verdict() {
+        for uri in [
+            "https://grpc.test/public/..\\admin",
+            "https://grpc.test/admin//../users",
+        ] {
+            assert_eq!(
+                answered(uri),
+                (StatusCode::BAD_REQUEST, "bad-request".to_string()),
+                "{uri}"
+            );
+        }
+        for uri in [
+            "https://grpc.test/public/../admin",
+            "https://grpc.test/public?at=c:\\x",
+        ] {
+            assert_eq!(
+                answered(uri),
+                (StatusCode::FORBIDDEN, "ssrf-blocked".to_string()),
+                "{uri}"
+            );
+        }
+    }
+
     /// The `:authority` sbx authorizes has to be the `:authority` sbx forwards.
     ///
     /// The gate reduced it to `Authority::host()`, which drops the userinfo and the port both, while
@@ -5292,71 +5402,6 @@ mod tests {
     /// for the other, and the last case proves the gate still admits the tunnel's own authority.
     #[test]
     fn a_stream_authority_carrying_userinfo_or_another_port_is_refused_as_host_mismatch() {
-        use crate::allowlist::classify;
-        use crate::sandbox::control::{LOG_RING_CAP, LogRing};
-        use std::time::Duration;
-
-        fn answered(uri: &str) -> (StatusCode, String) {
-            let ctx = ProxyCtx::new(
-                Arc::new(super::super::Ca::ephemeral().unwrap()),
-                EgressPolicy::new(vec![classify("grpc.test:*").unwrap()], vec![]),
-            )
-            .unwrap()
-            .with_events(crate::sandbox::proxy::events::for_log(
-                Arc::new(LogRing::new(LOG_RING_CAP)),
-                None,
-            ))
-            .unwrap()
-            // the cloud-metadata address: refused by the address guard whatever the rule says
-            .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])])));
-
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-                    let client = async {
-                        let (mut send, conn) = h2::client::handshake(client_io).await.unwrap();
-                        let driver = tokio::spawn(async move {
-                            let _ = conn.await;
-                        });
-                        let req = Request::builder()
-                            .method(Method::POST)
-                            .uri(uri)
-                            .header("content-type", "application/grpc")
-                            .body(())
-                            .unwrap();
-                        let (resp, _body) = send.send_request(req, true).unwrap();
-                        let resp = resp.await.unwrap();
-                        let reason = resp
-                            .headers()
-                            .get("x-sbx-egress-reason")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or_default()
-                            .to_string();
-                        let status = resp.status();
-                        driver.abort();
-                        (status, reason)
-                    };
-                    let proxy = async {
-                        let mut conn = h2::server::handshake(server_io).await.unwrap();
-                        let (req, respond) = conn.accept().await.unwrap().unwrap();
-                        stream(req, respond, "grpc.test", 443, &ctx, &super::super::Who::nobody(), &UpstreamPool::default())
-                            .await;
-                        while conn.accept().await.is_some() {}
-                    };
-                    tokio::time::timeout(Duration::from_secs(30), async {
-                        tokio::select! {
-                            answer = client => answer,
-                            () = proxy => panic!("the proxy leg ended before the client had its answer"),
-                        }
-                    })
-                    .await
-                    .expect("the in-memory h2 exchange must not stall")
-                })
-        }
-
         for uri in [
             // The userinfo dodge: everything before the `@` is what `host()` throws away and what
             // the rebuilt request still carries.

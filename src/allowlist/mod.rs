@@ -736,6 +736,10 @@ fn path_matches(req_segs: &[String], rule_path: &str, subtree: bool) -> bool {
 /// proxy's planes refuse a request line carrying a raw `#`, HTTP/2 drops it, and `sbx test net`
 /// tests a URL without it.
 ///
+/// **A `..` takes back the segment these rules leave before it**, and a server that applies them in
+/// another order takes back another. A request on which the two disagree is refused before it is
+/// decided ([`reads_two_ways`]).
+///
 /// **The parameters are cut after decoding, and that is a deliberate over-normalization.** A
 /// literal `%3B` in a path decodes to a character this function then treats as a delimiter, so
 /// `/secret%3Bx` canonicalizes to `secret` although a server reading it literally would serve a
@@ -760,8 +764,7 @@ pub(crate) fn canonical_segments(target: &str) -> Vec<String> {
     let decoded = percent_decode(path);
     let mut out: Vec<String> = Vec::new();
     for seg in decoded.split('/') {
-        let seg = seg.split(';').next().unwrap_or("");
-        match seg {
+        match without_parameters(seg) {
             "" | "." => {}
             ".." => {
                 out.pop();
@@ -770,6 +773,63 @@ pub(crate) fn canonical_segments(target: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// A path segment without its `;parameters`.
+fn without_parameters(segment: &str) -> &str {
+    segment.split(';').next().unwrap_or("")
+}
+
+/// Whether servers differ on the resource a target names, by the segment a `..` in it takes back.
+///
+/// [`canonical_segments`] decodes, splits, then drops the empty segments and the parameters before
+/// it resolves a `..`. A server may split before it decodes, let a `..` take back an empty segment,
+/// as RFC 3986 and the URL standard have it, or read `..;x` as a name. `/admin//../users` is then
+/// `/admin/users` where the policy reads `/users`, and `/admin%2f..%2fpublic` and
+/// `/admin/..;/public` stay under `/admin` where it reads `/public`.
+///
+/// Every reading is taken and what it leaves is written as [`canonical_segments`] writes it, so one
+/// that differs only in how a segment is spelled, as `/a//b/` or `@scope%2fname`, is no difference.
+/// A server that resolves no `..` at all is not among them: it names a resource by the text of the
+/// path, and a request it receives with a `..` names none that a rule does.
+pub(crate) fn reads_two_ways(target: &str) -> bool {
+    let path = target.split(['?', '#']).next().unwrap_or("");
+    let decoded = percent_decode(path);
+    if !decoded.contains("..") {
+        return false;
+    }
+    let canonical = canonical_segments(target);
+    let split_first: Vec<String> = path.split('/').map(percent_decode).collect();
+    let split_first: Vec<&str> = split_first.iter().map(String::as_str).collect();
+    let decoded_first: Vec<&str> = decoded.split('/').collect();
+    let left = |segments: &[&str], empty_counts: bool, parameters_count: bool| {
+        let mut left: Vec<&str> = Vec::new();
+        for &seg in segments {
+            let name = if parameters_count {
+                seg
+            } else {
+                without_parameters(seg)
+            };
+            match name {
+                "." => {}
+                "" if !empty_counts => {}
+                ".." => {
+                    left.pop();
+                }
+                _ => left.push(seg),
+            }
+        }
+        left.iter()
+            .flat_map(|seg| seg.split('/'))
+            .map(without_parameters)
+            .filter(|seg| !matches!(*seg, "" | "."))
+            .eq(canonical.iter().map(String::as_str))
+    };
+    [&split_first, &decoded_first].into_iter().any(|segments| {
+        [(false, false), (false, true), (true, false), (true, true)]
+            .into_iter()
+            .any(|(empty, parameters)| !left(segments, empty, parameters))
+    })
 }
 
 /// Percent-decode a string once: `%XX` (two hex digits) becomes that byte; a stray `%`

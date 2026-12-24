@@ -195,9 +195,8 @@ pub(super) fn serve_tunneled_request(
             "the tunneled request target must be origin-form (a path)",
         );
     }
-    // A raw `#` is a fragment, which a request never carries (`carries_fragment`): the upstream would
-    // serve the resource before it, judged with it.
-    if super::carries_fragment(&itarget) {
+    // A target the upstream may read otherwise than the policy does is not decided.
+    if let Some(why) = super::refused_target(&itarget) {
         ctx.push_log(
             crate::sandbox::control::Proto::Https,
             connect_host,
@@ -207,12 +206,7 @@ pub(super) fn serve_tunneled_request(
             crate::sandbox::control::LogVerdict::Blocked,
             "bad-request",
         );
-        return respond_refusal_tls(
-            &mut br,
-            "400 Bad Request",
-            "bad-request",
-            super::FRAGMENT_REFUSED,
-        );
+        return respond_refusal_tls(&mut br, "400 Bad Request", "bad-request", why);
     }
     // Anti request-smuggling, fail-closed, through the check every inspected plane shares: a byte
     // another parser could frame by, a coding this proxy does not forward, a duplicated

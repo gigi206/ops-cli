@@ -9615,15 +9615,16 @@ fn a_url_in_the_query_is_not_absolute_form() {
     );
 }
 
-/// A target carrying a raw `#` is refused `400 bad-request` before any verdict, on the tunnel and
-/// on the absolute-form planes: a fragment is no part of a request, and the upstream would serve the
-/// resource before it, judged with it. An encoded `%23` is a byte of the path and passes.
+/// A target the upstream may read otherwise than the policy does is refused `400 bad-request` before
+/// any verdict, on the tunnel and on the absolute-form planes, with a sentence naming what is wrong:
+/// a raw `#`, a raw `\` in the path, a `..` that servers resolve differently. An encoded `%23` or
+/// `%5C` is a byte of the path and passes, as does a `\` in the query and an ordinary `..`.
 ///
 /// Teeth: the resolver answers the cloud-metadata address, which the SSRF guard always refuses, so
 /// a target that passes the check comes back `403 ssrf-blocked` rather than `400 bad-request`. Each
 /// target is checked on each plane on its own, and every one answered the other way is named.
 #[test]
-fn a_target_carrying_a_fragment_is_refused_on_every_plane_that_relays_it() {
+fn a_target_an_upstream_may_read_otherwise_is_refused_on_every_plane() {
     let tunneled = |target: &str| {
         let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
         let proxy_ca_der = proxy_ca.ca_cert_der();
@@ -9660,17 +9661,23 @@ fn a_target_carrying_a_fragment_is_refused_on_every_plane_that_relays_it() {
     };
     let mut wrong = Vec::new();
     for (target, refused) in [
-        ("/a#t", true),
-        ("/a?q=1#t", true),
-        ("/#", true),
-        ("/a%23t", false),
+        ("/a#t", Some("fragment")),
+        ("/a?q=1#t", Some("fragment")),
+        ("/#", Some("fragment")),
+        ("/a%23t", None),
+        ("/public/..\\admin/users", Some("%5C")),
+        ("/.\\admin/users", Some("%5C")),
+        ("/a%5Ct", None),
+        ("/a?at=c:\\t", None),
+        ("/admin//../users", Some("resolve differently")),
+        ("/public/../users", None),
     ] {
         for (plane, resp) in [
             ("tunnel", tunneled(target)),
             ("absolute-form", absolute(target)),
         ] {
-            let answered = if refused {
-                resp.contains("400") && resp.contains("bad-request") && resp.contains("fragment")
+            let answered = if let Some(word) = refused {
+                resp.contains("400") && resp.contains("bad-request") && resp.contains(word)
             } else {
                 resp.contains("403") && resp.contains("ssrf-blocked")
             };

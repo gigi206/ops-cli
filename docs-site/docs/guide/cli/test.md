@@ -151,6 +151,19 @@ cannot read is decided by the mode's default.
 So a script that passes here may still be refused in the cage for its interpreter, and the way to
 see that is the feed: [`sbx proc logs`](proc#logs) on an observed session.
 
+## Paths that servers read differently
+
+The proxy answers `400 bad-request`, whatever the rules say, to a path that the server could read
+otherwise than the policy did: a raw `\`, or a `..` whose effect depends on the server
+(see [architecture](../networking/architecture)). `sbx test net` reports it as refused and says why:
+
+```
+$ sbx test net https://api.example.com/admin//../users
+network: deny (allowlist — only listed and built-in hosts reach)
+DENIED   https://api.example.com/admin//../users
+  the proxy answers `400 bad-request` ahead of the allowlist: the request target carries a `..` that servers resolve differently, after an empty segment (`//`), an encoded `/` or a `;`; send the path it resolves to
+```
+
 ## Private and internal addresses
 
 A permitted request meets one more check on the wire: the proxy resolves the host and

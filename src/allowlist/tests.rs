@@ -1495,6 +1495,45 @@ fn a_url_deny_cannot_be_dodged_for_the_same_resource() {
     );
 }
 
+/// A target is read two ways when what a `..` takes back depends on the order a server decodes,
+/// splits and drops in, and only then: segments spelled otherwise with no `..` to act on them, or
+/// a `..` after a plain one, name one resource for every server.
+#[test]
+fn a_target_reads_two_ways_when_a_dot_dot_takes_back_another_segment() {
+    for target in [
+        "/admin//../users",
+        "/admin%2f..%2fpublic/x",
+        "/admin/..;/public/x",
+        "/admin/..;v=1/public/x?q=/../",
+        "/admin%2F/../users",
+        "/admin/;x/../users",
+        "/admin/.;x/../users",
+        "/a%2fb/../c",
+        "/admin/%2e%2e;/public",
+    ] {
+        assert!(reads_two_ways(target), "{target}");
+    }
+    for target in [
+        "/",
+        "*",
+        "",
+        "/a//b/",
+        "/a;v=1/b",
+        "/@scope%2fname",
+        "/x/../y",
+        "/x/%2e%2e/y",
+        "/x/./../y/",
+        "/../x",
+        "//../x",
+        "/a//b/../c",
+        "/a;v=1/../b",
+        "/a...b/..c",
+        "/a?next=/x//../y",
+    ] {
+        assert!(!reads_two_ways(target), "{target}");
+    }
+}
+
 #[test]
 fn canonical_segments_normalizes_the_path() {
     assert_eq!(canonical_segments("/a/b/c"), ["a", "b", "c"]);

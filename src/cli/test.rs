@@ -385,6 +385,11 @@ fn render_sent_url_verdict(
         o.push_str(&render_ip_literal_refusal(&shown, &host, port, named, pal));
         return Ok(o);
     }
+    // Decided ahead of the policy too, on every plane.
+    if let Some(why) = sandbox::refused_target(&path) {
+        o.push_str(&render_refused_target(&shown, why, pal));
+        return Ok(o);
+    }
     let decision = if clear {
         effective.explain_clear(&host, port, &path, method)
     } else {
@@ -662,6 +667,17 @@ fn render_ip_literal_refusal(
         );
     }
     o
+}
+
+/// Render the wire's answer for a target no plane decides ([`sandbox::refused_target`]), shaped like
+/// [`render_ip_literal_refusal`]: `why` is the sentence the proxy answers with.
+fn render_refused_target(target: &str, why: &str, pal: &style::Palette) -> String {
+    let (n, err, r) = (pal.name, pal.err, pal.reset);
+    let reason = format!("the proxy answers `400 bad-request` ahead of the allowlist: {why}");
+    format!(
+        "{err}DENIED{r}   {n}{target}{r}\n  {}\n",
+        style::dim_prose(&reason, pal)
+    )
 }
 
 /// The post-resolution address guard's verdict for a target whose host is an **IP literal**, or
@@ -1649,6 +1665,35 @@ mod tests {
             out.contains("note: the fragment `#frag` stays with the client and is not sent"),
             "the line names what was left out: {out}"
         );
+    }
+
+    /// A URL whose path a server may read otherwise than the policy does is reported as the proxy
+    /// answers it, on either plane, whatever a rule says of it.
+    #[test]
+    fn a_target_read_two_ways_is_reported_as_the_proxy_refuses_it() {
+        let p = style::Palette::plain();
+        let policy = allowlist::EgressPolicy::new(
+            vec![
+                allowlist::classify("x.test/public/*").unwrap(),
+                allowlist::classify("http://x.test/public/*").unwrap(),
+            ],
+            Vec::new(),
+        );
+        let verdict = |url: &str| {
+            render_url_verdict(url, &policy, &policy, "GET", &[], &p).expect("the URL parses")
+        };
+        for scheme in ["https", "http"] {
+            for path in ["/public/..\\admin", "/admin%2f..%2fpublic/x"] {
+                let out = verdict(&format!("{scheme}://x.test{path}"));
+                assert!(
+                    out.starts_with(&format!("DENIED   {scheme}://x.test{path}\n"))
+                        && out.contains("the proxy answers `400 bad-request`"),
+                    "{out}"
+                );
+            }
+            let out = verdict(&format!("{scheme}://x.test/public/a/../b"));
+            assert!(out.starts_with("ALLOWED"), "{out}");
+        }
     }
 
     /// The refusal above is only worth having if the command consults it. The reported defect was

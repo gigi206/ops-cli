@@ -595,6 +595,15 @@ it as one too (see [Rules](rules)).
 HTTP/2 drops a fragment when it reads `:path`, so a request there is decided and sent without
 one.
 
+Two more are refused the same way on every inspected plane, HTTP/2 included, since the target is
+relayed as the client wrote it and servers do not agree on the resource it names:
+
+- a raw `\` in the path, which a server that parses a URL as a browser does reads as a `/`. One
+  that belongs to the path is written `%5C`, and one in the query is left alone;
+- a `..` whose effect depends on the server: after an empty segment (`/admin//../users`), beside an
+  encoded slash (`/admin%2f..%2fpublic`), or with a parameter (`/admin/..;/public`). An ordinary
+  one, as in `/a/../b`, is resolved and decided.
+
 ### The SSRF guard
 
 Upstream connections are opened on the host, with full network reach, so an allowlisted

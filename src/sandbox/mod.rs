@@ -227,7 +227,7 @@ pub(crate) use projectstore::reflink_verdict;
 pub(crate) use projectstore::{ProjectStoreLock, hold_store_of_lock};
 pub(crate) use proxy::child::main as run_proxy;
 pub(crate) use proxy::{
-    AddrRefusal, builtin_allow_rules, header_name_eq, ip_refusal, names_exact_host,
+    AddrRefusal, builtin_allow_rules, header_name_eq, ip_refusal, names_exact_host, refused_target,
     union_with_builtin,
 };
 pub(crate) use search::run as search;
