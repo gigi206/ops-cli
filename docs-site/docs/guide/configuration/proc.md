@@ -50,7 +50,7 @@ Egress controls where an agent may connect; `[proc]` controls what it may run. A
 
 | Mode | What it does |
 |---|---|
-| `off` (default) | no capture, no enforcement |
+| `off` (default) | no enforcement, and no capture unless `--observe` or an [`[fs] scan`](fs#scan-closing-a-file-by-what-it-holds) asks for it |
 | `observe` | capture spawns via a cheap `/proc` poll (`sbx proc logs`), no blocking, the same feed as [`--observe`](../cli/run#observing-a-run---observe) |
 | `enforce` | **block** a `deny` exec target before the syscall runs; everything else runs (a denylist) |
 | `ask` | block `deny`, run `allow`, and **park** an unmatched target for a live [`sbx proc pending`](../cli/proc#pending) decision |

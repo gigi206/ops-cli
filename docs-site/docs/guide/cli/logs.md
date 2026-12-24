@@ -99,7 +99,7 @@ Most sessions record two or three. Each feed needs something to have been decide
 
 | Feed | Needs |
 |---|---|
-| `proc` | observation on: [`sbx run --observe`](run#observing-a-run---observe), or a [`[proc] mode`](../configuration/proc) of `observe`, `enforce` or `ask` |
+| `proc` | observation on: [`sbx run --observe`](run#observing-a-run---observe), or a [`[proc] mode`](../configuration/proc) of `observe`, `enforce` or `ask`, or an [`[fs] scan`](../configuration/fs#scan-closing-a-file-by-what-it-holds) |
 | `fs` | observation on: [`sbx run --observe`](run#observing-a-run---observe) |
 | `net` | a filtering [`[network] mode`](../configuration/network) (`deny`, `allow` or `ask`) |
 | `ssh` | an [`[ssh_agent] allow`](../configuration/ssh-agent) grant |

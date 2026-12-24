@@ -19,7 +19,7 @@ question and each read with the same `<id>`: the session's pid, as
 
 | Feed | Question | Reader | Needs |
 |---|---|---|---|
-| **exec** | what did it run? | [`sbx proc logs`](../cli/proc#logs), [`sbx proc ls`](../cli/proc#ls) | [`--observe`](../cli/run#observing-a-run---observe), or `[proc] mode = enforce`/`ask` |
+| **exec** | what did it run? | [`sbx proc logs`](../cli/proc#logs), [`sbx proc ls`](../cli/proc#ls) | [`--observe`](../cli/run#observing-a-run---observe), or a [`[proc] mode`](../configuration/proc) of `observe`, `enforce` or `ask` |
 | **filesystem** | what did it write? | [`sbx fs logs`](../cli/fs#logs) | `--observe` |
 | **egress** | where did it go? | [`sbx net logs`](../cli/net#sbx-net-logs), [`sbx net live`](../cli/net#sbx-net-live) | a filtering network posture |
 | **ssh-agent** | what did it ask your keys to sign? | [`sbx ssh-agent logs`](../cli/ssh-agent#logs) | an [`[ssh_agent] allow`](../configuration/ssh-agent) grant |
