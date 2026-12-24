@@ -67,8 +67,8 @@ pub(crate) struct EnvVar {
 impl EnvVar {
     /// Pin `key` to `value` until the guard is dropped.
     ///
-    /// A variable [`fixture_root`] is resolved from is refused: a test that makes its fixture
-    /// meanwhile holds no lock, and would make it under the pinned value.
+    /// A variable [`fixture_root`] is resolved from is refused: the test that makes the first
+    /// fixture of the run holds no lock, and would resolve the root from the pinned value.
     pub(crate) fn set(key: &'static str, value: impl AsRef<OsStr>) -> Self {
         assert_env_locked(key);
         assert!(
@@ -86,9 +86,11 @@ impl EnvVar {
     }
 
     /// Pin `key` to *unset* until the guard is dropped — what a test asserting the absent
-    /// case needs, since the variable may be set in the environment the run inherited.
+    /// case needs, since the variable may be set in the environment the run inherited. The root of
+    /// the fixtures is resolved first, from that environment.
     pub(crate) fn unset(key: &'static str) -> Self {
         assert_env_locked(key);
+        fixture_root();
         let guard = Self {
             key,
             prior: std::env::var_os(key),
@@ -2120,6 +2122,20 @@ mod fixture_root_tests {
             super::fixture_root_from(env(&[("XDG_CACHE_HOME", "/c"), ("HOME", "/home/u")])),
             Path::new("/c/sbx/test-tmp")
         );
+    }
+
+    /// The fixtures of a run share one root, whatever a test does to the environment meanwhile.
+    #[test]
+    fn the_root_is_resolved_once() {
+        let _lock = super::env_lock();
+        let root = super::fixture_root();
+        let _unset = ["SBX_TEST_TMPDIR", "XDG_CACHE_HOME", "HOME"].map(super::EnvVar::unset);
+        assert_ne!(
+            super::fixture_root_path(),
+            root,
+            "the environment names another root"
+        );
+        assert_eq!(super::fixture_root(), root);
     }
 
     #[test]

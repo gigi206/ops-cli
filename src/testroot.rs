@@ -23,23 +23,28 @@
 // the moment the root has to move, and a root that means two different places is worse than one
 // nobody can change.
 
-/// The directory under which every fixture tree is created.
+/// The directory under which every fixture tree is created, resolved once: a test that takes `HOME`
+/// away for its own case would otherwise move the fixtures the others make meanwhile to the
+/// fallback, a longer path a Unix socket may not fit.
 ///
 /// Keep the per-fixture tag a caller appends to this short: a launch's egress proxy binds a Unix
 /// socket under the data dir, and `sun_path` caps the whole path at 108 bytes, most of which this
 /// tree already spends.
 fn fixture_root() -> std::path::PathBuf {
-    let root = fixture_root_path();
     // Once per module that includes this text, which is up to three times in a suite that also
     // pulls in the shared `common` module: the sweep is idempotent and costs one `read_dir` each,
     // so the repetition is left rather than coordinated across modules that cannot see each other.
     //
-    // Reached from here because a test binary has no entry point of its own to hang it on, and
+    // Swept from here because a test binary has no entry point of its own to hang it on, and
     // every fixture goes through this function. It runs before the caller creates its own
     // directory, so the run doing the sweeping never offers itself up to it.
-    static SWEPT: std::sync::Once = std::sync::Once::new();
-    SWEPT.call_once(|| sweep_in(&root, std::path::Path::new("/proc")));
-    root
+    static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root = fixture_root_path();
+        sweep_in(&root, std::path::Path::new("/proc"));
+        root
+    })
+    .clone()
 }
 
 /// The root itself, with no sweep — what [`fixture_root`] resolves and what the sweep is handed.
