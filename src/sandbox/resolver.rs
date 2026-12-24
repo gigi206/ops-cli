@@ -87,9 +87,6 @@ pub(crate) fn state_dir(plugin: &ResolverPlugin) -> Option<PathBuf> {
     state_dir_of(&plugin.dir)
 }
 
-/// Run `plugin` to resolve `reff`, returning its raw stdout on success (the caller classifies
-/// empty-as-absent). Fails closed: a non-zero exit, a runner that cannot spawn, or non-UTF-8
-/// output is a hard error naming the resolver — never the secret, and never the resolver's stdout.
 /// One plugin's cage, described independently of which *kind* of plugin asked for it.
 ///
 /// A resolver and a broker differ in what they are run for, never in what a cage owes them: the
@@ -454,29 +451,67 @@ fn deadline_for(brokers: &[super::broker::Reachable]) -> std::time::Duration {
 /// `read_to_end` on a pipe grows sbx at the speed of the writer.
 const MAX_RESOLUTION_BYTES: usize = crate::plugins::broker::MAX_FRAME_CEILING;
 
+/// What a command's two readers sent back, as [`collect`] puts it together.
+struct Collected {
+    /// The command's stdout, or why it could not be read.
+    answer: io::Result<Vec<u8>>,
+    stderr: Vec<u8>,
+    /// Whether both readers were heard from in time.
+    read_both: bool,
+}
+
+/// Wait for what the two readers of a command send ([`drain`]), each time for no longer than `left`
+/// says there is.
+///
+/// An answer that was not read is an error and never an empty one, which a caller takes for a value
+/// that is not there. The other stream is a diagnostic: what of it could not be read is left out.
+fn collect(
+    rx: &std::sync::mpsc::Receiver<(bool, io::Result<Vec<u8>>)>,
+    left: impl Fn() -> std::time::Duration,
+) -> Collected {
+    let mut got = Collected {
+        answer: Err(io::Error::other("its reader ended without one")),
+        stderr: Vec::new(),
+        read_both: true,
+    };
+    for _ in 0..2 {
+        match rx.recv_timeout(left()) {
+            Ok((true, read)) => got.answer = read,
+            Ok((false, read)) => got.stderr = read.unwrap_or_default(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                got.read_both = false;
+                break;
+            }
+        }
+    }
+    got
+}
+
 /// Read one of a child's pipes on its own thread, handing the bytes back over `tx`.
 ///
 /// Two pipes need two readers: a process that fills stderr while sbx is reading stdout would
 /// otherwise block on a pipe nobody is draining, and sbx would block on the one it is draining —
 /// a deadlock neither side can see. Reading on threads sbx does not have to join is also what
-/// lets a bounded wait *be* bounded: the reader is abandoned, not waited for.
+/// lets a bounded wait *be* bounded: the reader is abandoned, not waited for. A read that fails is
+/// sent as the failure it is, since the bytes before it are not the answer.
 fn drain<R: io::Read + Send + 'static>(
     pipe: R,
     is_stdout: bool,
-    tx: std::sync::mpsc::Sender<(bool, Vec<u8>)>,
+    tx: std::sync::mpsc::Sender<(bool, io::Result<Vec<u8>>)>,
 ) {
     std::thread::spawn(move || {
         use std::io::Read;
         let mut buf = Vec::new();
         // One byte past the ceiling, so a stream that sits exactly on it stays readable and only
         // the stream that crosses it is refused.
-        let _ = pipe
+        let read = pipe
             .take(MAX_RESOLUTION_BYTES as u64 + 1)
             .read_to_end(&mut buf);
         // The read end closes here, which is what keeps an over-long answer from becoming a
         // timeout: a process still writing takes EPIPE and stops, instead of blocking on a pipe
         // nobody is draining until the deadline runs out.
-        let _ = tx.send((is_stdout, buf));
+        let _ = tx.send((is_stdout, read.map(|_| buf)));
     });
 }
 
@@ -575,6 +610,14 @@ fn output_within_armed_by(
     // rather than making the collection below wait out the deadline for a message never coming.
     drop(tx);
 
+    // The pid is a group id and not a process here, and it cannot have been reused: the child is
+    // not reaped until `wait` below, which every call comes before.
+    let end_group = || {
+        // SAFETY: a negative argument to `kill` names a process group. `leads_group`, which each
+        // call is under, has established that the group is this child's own, so the signal reaches
+        // what the child started and nothing sbx did not spawn.
+        unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+    };
     let exited = crate::session::wait_for_exit(pidfd, deadline);
     if !exited {
         let _ = crate::session::send_signal(pidfd, libc::SIGKILL);
@@ -583,40 +626,52 @@ fn output_within_armed_by(
             // what they started. Measured on `git clone`: SIGKILL on git leaves the
             // `git-remote-https` helper it forked running, still blocked on the connection that
             // caused the timeout, with nothing left to notice its parent is gone. A caller that
-            // asked for its own group gets the group. The pid is a group id and not a process
-            // here, and it cannot have been reused: the child is not reaped until `wait` below.
-            // SAFETY: a negative argument to `kill` names a process group. `leads_group` has
-            // established that the group is this child's own, so the signal reaches what the
-            // child started and nothing sbx did not spawn.
-            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+            // asked for its own group gets the group.
+            end_group();
         }
     }
     crate::session::close_fd(pidfd);
-    // Immediate either way: the poll said the process is gone, or SIGKILL just made it so.
-    let status = child.wait()?;
 
     // Collect what the readers have, against what is left of the same deadline — the bound covers
     // reading the answer, not only producing it.
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let mut read_both = true;
-    for _ in 0..2 {
-        let left = deadline.saturating_sub(started.elapsed());
-        match rx.recv_timeout(left) {
-            Ok((true, bytes)) => stdout = bytes,
-            Ok((false, bytes)) => stderr = bytes,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                read_both = false;
-                break;
-            }
-        }
+    let Collected {
+        answer,
+        stderr,
+        read_both,
+    } = collect(&rx, || deadline.saturating_sub(started.elapsed()));
+
+    if exited && !read_both && leads_group {
+        // The command is gone and something it started holds its output open: what its caller asked
+        // to have ended with it.
+        end_group();
     }
+    // Immediate either way: the poll said the process is gone, or SIGKILL just made it so.
+    let status = child.wait()?;
 
     // A process exiting on its own in the instant the poll timed out is not a timeout: SIGKILL is
-    // the one exit no program produces for itself, so the signal is proof of what sbx did. The
-    // second half is the pipe that never closed — the answer was not read in time, whoever is
-    // still holding the descriptor.
+    // the one exit no program produces for itself, so the signal is proof of what sbx did.
+    if !exited && status.signal() == Some(libc::SIGKILL) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "{what} did not answer within {} seconds and was killed",
+                deadline.as_secs()
+            ),
+        ));
+    }
+    // The pipe that never closed: the answer was not read in time, whoever is still holding the
+    // descriptor.
+    if !read_both {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "{what} ended, but something it started kept its output open past {} seconds",
+                deadline.as_secs()
+            ),
+        ));
+    }
+    let stdout = answer
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot read the answer of {what}: {e}")))?;
     // What the process said is the value, so an answer past the ceiling is refused rather than
     // truncated: half a secret is not a smaller secret. An over-long *stderr* is not a failure: it
     // is a diagnostic, not the answer, so it stops at the ceiling and the run carries on. Showing
@@ -626,15 +681,6 @@ fn output_within_armed_by(
             "{what} answered with more than {MAX_RESOLUTION_BYTES} bytes"
         )));
     }
-    if (!exited && status.signal() == Some(libc::SIGKILL)) || !read_both {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "{what} did not answer within {} seconds and was killed",
-                deadline.as_secs()
-            ),
-        ));
-    }
     Ok(std::process::Output {
         status,
         stdout,
@@ -643,7 +689,9 @@ fn output_within_armed_by(
 }
 
 /// Run `plugin` to resolve `reff`, returning its raw stdout on success (the caller classifies
-/// empty-as-absent). The run is bounded — see [`deadline_for`].
+/// empty-as-absent). The run is bounded — see [`deadline_for`]. Fails closed: a non-zero exit, a
+/// runner that cannot spawn, or non-UTF-8 output is a hard error naming the resolver — never the
+/// secret, and never the resolver's stdout.
 pub(crate) fn run(
     bwrap: &Path,
     plugin: &ResolverPlugin,
@@ -785,7 +833,7 @@ fn resolve_allow_env(keys: &[String]) -> Vec<(String, String)> {
             Ok(v) => out.push((key.clone(), v)),
             Err(std::env::VarError::NotPresent) => {}
             Err(std::env::VarError::NotUnicode(_)) => {
-                crate::diag::warn(&format!(
+                warn_once(&format!(
                     "not passing ${key} to a resolver plugin — its value is not valid Unicode"
                 ));
             }
@@ -816,7 +864,9 @@ fn resolve_brokers<'a>(plugin: &CagePlan<'a>) -> Vec<&'a super::broker::Reachabl
     out
 }
 
-/// Emit a warning the first time this process is asked to. The state is the message itself, so two
+/// Emit a warning the first time this process is asked to: what is wrong with a plugin's grant or
+/// its programs is asked again for each secret, and again for a refresh in the middle of a session.
+/// The state is the message itself, so two
 /// callers that would say the same thing say it once and two that differ both speak.
 fn warn_once(message: &str) {
     use std::collections::BTreeSet;
@@ -863,7 +913,7 @@ fn apply_host_env(
             if let Some(why) = unbindable(value) {
                 // The value is the config's to spell, line feed included, and a warning keeps line
                 // breaks: it is written the way `diag::visible` writes it, on the warning's line.
-                crate::diag::warn(&format!(
+                warn_once(&format!(
                     "not passing ${key} to the `{called}` plugin — the value `{}` configured for it \
                      {why}, so there is nothing in the cage for it to name",
                     crate::diag::visible(value)
@@ -896,7 +946,7 @@ fn resolve_env_paths(keys: &[String]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (key, value) in resolve_allow_env(keys) {
         if let Some(why) = unbindable(&value) {
-            crate::diag::warn(&format!(
+            warn_once(&format!(
                 "not binding ${key} for a resolver plugin — its value `{}` {why}",
                 crate::diag::visible(&value)
             ));
@@ -921,6 +971,18 @@ pub(crate) fn unbindable(value: &str) -> Option<&'static str> {
     }
 }
 
+/// Where a host keeps the certificates a TLS client trusts, `/etc/ssl` and what the files there
+/// link to: Fedora and its kin keep them under `/etc/pki`, which their own tools read directly, Arch
+/// under `/etc/ca-certificates`, openSUSE under `/var/lib`. Each holds public certificates alone, so
+/// binding one shows a plugin nothing the host keeps to itself.
+const HOST_CERTIFICATES: &[&str] = &[
+    "/etc/ssl",
+    "/etc/pki/tls/certs",
+    "/etc/pki/ca-trust/extracted",
+    "/etc/ca-certificates/extracted",
+    "/var/lib/ca-certificates",
+];
+
 /// Locate every program the manifest declares, on **sbx's own `PATH`** — the one the user's
 /// shell hands us, so a tool found by the user is found by the resolver, whatever installed it.
 /// Returns each name with the path to bind, or fails closed naming what is missing.
@@ -939,29 +1001,10 @@ pub(crate) fn unbindable(value: &str) -> Option<&'static str> {
 /// `sbx plugins install` already built is used instead. Only the out-link is read here — a launch
 /// never builds — so the fallback costs one `readlink` and never stalls a secret on a nix build.
 fn resolve_programs(plugin: &CagePlan<'_>) -> io::Result<Vec<Program>> {
-    // The installed directory's name, which is the key provisioned out-links are filed under, not
-    // the manifest `name` the remedy also cites. `None` for a directory name that is not UTF-8,
-    // which no `sbx plugins install` produces: such a plugin has no provisioned programs to find.
-    let dir_name = plugin.dir.file_name().and_then(|n| n.to_str());
     let mut out = Vec::with_capacity(plugin.grant.programs.len());
     for name in &plugin.grant.programs {
-        if let Some(path) = locate_program(name) {
-            out.push(Program {
-                name: name.clone(),
-                path,
-                origin: Origin::Host,
-            });
-            continue;
-        }
-        if let Some(path) = dir_name
-            .zip(crate::store::Layout::from_env())
-            .and_then(|(dir_name, l)| crate::plugins::programs::provisioned(&l, dir_name, name))
-        {
-            out.push(Program {
-                name: name.clone(),
-                path,
-                origin: Origin::Provisioned,
-            });
+        if let Some(found) = find_program(plugin.dir, name) {
+            out.push(found);
             continue;
         }
         // Both answers are exhausted, so this is the terminal state: name the two remedies, since
@@ -982,6 +1025,28 @@ fn resolve_programs(plugin: &CagePlan<'_>) -> io::Result<Vec<Program>> {
         ));
     }
     Ok(out)
+}
+
+/// Where the program `name` of the plugin installed at `dir` is found: on `PATH`, or else among the
+/// ones built for that plugin. `None` when neither has it.
+fn find_program(dir: &Path, name: &str) -> Option<Program> {
+    if let Some(path) = locate_program(name) {
+        return Some(Program {
+            name: name.to_string(),
+            path,
+            origin: Origin::Host,
+        });
+    }
+    // The installed directory's name is the key provisioned out-links are filed under, not the
+    // manifest's `name`. It is `None` when it is not UTF-8, which no `sbx plugins install`
+    // produces: such a plugin has no provisioned programs to find.
+    let dir_name = dir.file_name().and_then(|n| n.to_str())?;
+    let layout = crate::store::Layout::from_env()?;
+    crate::plugins::programs::provisioned(&layout, dir_name, name).map(|path| Program {
+        name: name.to_string(),
+        path,
+        origin: Origin::Provisioned,
+    })
 }
 
 /// A declared program, resolved, with **how** it was found.
@@ -1028,24 +1093,18 @@ impl Program {
     }
 }
 
-/// How many store paths a launch would bind for these declared programs, or `None` when none of
-/// them lives in the nix store and no closure is involved.
+/// How many store paths a launch would bind for these declared programs of the plugin installed at
+/// `dir`, or `None` when none of them lives in the nix store and no closure is involved.
 ///
 /// For `sbx plugins info`. A closure is the one part of a grant a reader cannot infer from the
 /// manifest, which names no store path at all, so leaving it off the inspection view would hide
 /// the largest thing a launch binds. Resolved exactly as a launch resolves it. An error is
 /// reported as no closure rather than failing the inspection: `info` describes a grant, and a
 /// launch is where an unreadable closure has to be fatal.
-pub(crate) fn nix_closure_paths(programs: &[String]) -> Option<usize> {
+pub(crate) fn nix_closure_paths(dir: &Path, programs: &[String]) -> Option<usize> {
     let resolved: Vec<Program> = programs
         .iter()
-        .filter_map(|n| {
-            locate_program(n).map(|p| Program {
-                name: n.clone(),
-                path: p,
-                origin: Origin::Host,
-            })
-        })
+        .filter_map(|name| find_program(dir, name))
         .collect();
     if !resolved.iter().any(|p| p.path.starts_with(NIX_STORE)) {
         return None;
@@ -1282,7 +1341,7 @@ pub(crate) fn locate_program(name: &str) -> Option<PathBuf> {
         };
         match crate::store::host_exec_verdict(meta.uid(), meta.mode(), euid) {
             Ok(()) => usable.push(cand),
-            Err(why) => crate::diag::warn(&passed_over(&cand, name, &why)),
+            Err(why) => warn_once(&passed_over(&cand, name, &why)),
         }
     }
 
@@ -1292,7 +1351,7 @@ pub(crate) fn locate_program(name: &str) -> Option<PathBuf> {
     // manifest can express and no error message explains.
     if let Some(loadable) = usable.iter().find(|p| cage_can_load(p)) {
         if usable.first() != Some(loadable) {
-            crate::diag::warn(&preferred_over(name, loadable, &usable[0]));
+            warn_once(&preferred_over(name, loadable, &usable[0]));
         }
         return Some(loadable.clone());
     }
@@ -1300,7 +1359,7 @@ pub(crate) fn locate_program(name: &str) -> Option<PathBuf> {
     // self-contained bundle runs fine, and refusing here would break a working setup on a guess —
     // but say what will break if it does not, since the loader's own message will not.
     let first = usable.into_iter().next()?;
-    crate::diag::warn(&outside_userland(name, &first));
+    warn_once(&outside_userland(name, &first));
     Some(first)
 }
 
@@ -1451,9 +1510,6 @@ fn cage_spec(
         });
     }
 
-    // A network grant shares the host network and binds the DNS + TLS files a resolver needs to
-    // reach a remote secret store; without it the cage gets an empty network namespace (no egress
-    // at all — fail-closed). The files are `try`, so a host missing one does not fail the launch.
     // The private state directory, writable, for a plugin that declared it. Bound rather than
     // created inside the cage so it outlives the run: what a rotating credential's resolver writes
     // here is the only copy of the token that buys the next one.
@@ -1466,13 +1522,14 @@ fn cage_spec(
         });
     }
 
+    // A network grant shares the host network and binds the DNS + TLS files a resolver needs to
+    // reach a remote secret store; without it the cage gets an empty network namespace (no egress
+    // at all — fail-closed). The files are `try`, so a host missing one does not fail the launch.
     let net = if plugin.grant.network {
-        for f in [
-            "/etc/resolv.conf",
-            "/etc/nsswitch.conf",
-            "/etc/hosts",
-            "/etc/ssl",
-        ] {
+        for f in ["/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/hosts"]
+            .iter()
+            .chain(HOST_CERTIFICATES)
+        {
             mounts.push(ro_try(f));
         }
         NetPolicy::Shared
@@ -2074,7 +2131,9 @@ mod tests {
             "network grant shares the net"
         );
         assert!(contains_pair(&argv, "--ro-bind-try", "/etc/resolv.conf"));
-        assert!(contains_pair(&argv, "--ro-bind-try", "/etc/ssl"));
+        for certificates in HOST_CERTIFICATES {
+            assert!(contains_pair(&argv, "--ro-bind-try", certificates));
+        }
     }
 
     #[test]
@@ -3089,6 +3148,67 @@ printf 'run-%s' "$n""#,
             "the call waited on a pipe nothing was going to close: {:?}",
             started.elapsed()
         );
+    }
+
+    /// A command that ended while something it started holds its output is not said to have been
+    /// killed, and what it left goes with it when the caller gave it a group of its own.
+    #[test]
+    fn a_command_that_ended_with_its_output_held_open_is_told_apart_from_a_killed_one() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = TmpDir::new();
+        for grouped in [false, true] {
+            let left = dir.join(if grouped { "grouped" } else { "alone" });
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(format!(
+                "sleep 60 & echo $! > {}; echo said",
+                crate::testutil::sh_word(&left)
+            ));
+            if grouped {
+                cmd.process_group(0);
+            }
+            let err = output_within(&mut cmd, std::time::Duration::from_secs(1), "the probe")
+                .expect_err("its output never closed");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+            assert!(err.to_string().contains("kept its output open"), "{err}");
+            assert!(!err.to_string().contains("killed"), "{err}");
+            let pid: u32 = std::fs::read_to_string(&left)
+                .expect("the pid it left")
+                .trim()
+                .parse()
+                .expect("a pid");
+            let gone = (0..100).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                !crate::session::pid_is_live(pid)
+            });
+            assert_eq!(gone, grouped, "what the command started");
+            // SAFETY: the `sleep` this test started, still alive when it was not ended above.
+            if !gone {
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// An answer that could not be read is an error, never the empty answer a caller takes for a
+    /// value that is not there.
+    #[test]
+    fn a_read_that_fails_is_not_an_empty_answer() {
+        struct Fails;
+        impl io::Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+        }
+        let soon = || std::time::Duration::from_secs(10);
+        let (tx, rx) = std::sync::mpsc::channel();
+        drain(Fails, true, tx.clone());
+        drain(&b"said"[..], false, tx);
+        let got = collect(&rx, soon);
+        assert_eq!(got.answer.unwrap_err().raw_os_error(), Some(libc::EIO));
+        assert_eq!((got.stderr, got.read_both), (b"said".to_vec(), true));
+        // A reader that ended without sending anything.
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        assert!(collect(&rx, soon).answer.is_err());
     }
 
     /// A command that outlives its deadline is killed, not merely left behind.

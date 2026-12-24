@@ -51,6 +51,12 @@ brokers     = []                   # broker plugins whose fenced socket replaces
 - `[sandbox]` declares only the resolver-specific extra; the runner supplies the
   structural environment (a minimal `PATH`, a read-only host userland, `HOME`,
   and, under `network`, DNS/TLS files) on top of it.
+- Under `network` the plugin connects **directly**. The proxy variables of the shell
+  that runs sbx (`https_proxy` and its siblings) are not passed on: on a host that
+  reaches the outside only through a proxy, a plugin gets them by naming them in
+  `allow_env`. The certificates it trusts are the host's, read from `/etc/ssl` and from
+  where Fedora, Arch and openSUSE keep what that directory links to. On a host whose
+  links lead anywhere else, NixOS for one, it finds none.
 - `state` grants the plugin a private **writable** directory that survives the
   run, and is the only thing in the cage that does (`HOME` is a tmpfs that dies
   with it). It exists for one situation: a credential whose refresh token is

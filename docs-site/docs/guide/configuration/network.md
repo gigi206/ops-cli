@@ -616,7 +616,9 @@ host's own network, and no rule here applies to them:
   [`[packages]`](packages)) is arbitrary code you declare, and it runs in its own
   hermetic sandbox **sharing the host's network**, because its job is to reach a
   vendor's download API. It is honored only from a trusted layer, and only on a cold
-  pin: a warm launch reuses the pin offline and runs nothing.
+  pin: a warm launch reuses the pin offline and runs nothing. It connects directly: the
+  proxy variables of your shell are not handed to it, so a command that needs a proxy to
+  reach the outside names it itself.
 - **Fetching what a package names.** The download of a `.deb`, `.AppImage`, tarball
   or nixpkgs closure is host-side too, and is bounded by the URL validation and the
   content hash recorded in the lock file rather than by an allowlist rule.

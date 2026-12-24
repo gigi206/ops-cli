@@ -1307,11 +1307,15 @@ fn every_way_out_a_listing_names_removes_the_plugin_it_stands_beside() {
 
 /// A `nix` that builds without a network: `build` places a package holding `bin/sbxnosuchprog` in
 /// the store it is given, and links it where it is told to. The channel is pinned under `home`, so
-/// nothing has to be resolved. Answers the variable that puts it in the place of the machine's.
+/// nothing has to be resolved. Beside it stands the `nix-store` sbx asks what a package needs, two
+/// store paths for any. Answers the variable that puts it in the place of the machine's.
 fn building_nix(dir: &Path, home: &Path) -> (&'static str, PathBuf) {
     let nix = dir.join("nix");
     let script = r#"#!/bin/sh
 out=/nix/store/00000000000000000000000000000000-prog
+case "$0" in
+*/nix-store) echo "$out"; echo /nix/store/11111111111111111111111111111111-lib; exit ;;
+esac
 while [ $# -gt 0 ]; do
     case "$1" in
     --store) store=$2; shift ;;
@@ -1327,7 +1331,7 @@ mkdir -p "$store$out/bin" && : > "$store$out/bin/sbxnosuchprog" && ln -sfn "$out
     let written = Command::new("/bin/sh")
         .args([
             "-c",
-            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\" && ln -s nix \"$2-store\"",
             "sh",
         ])
         .arg(script)
@@ -1415,6 +1419,58 @@ fn an_upgrade_builds_the_programs_configured_for_the_plugin() {
         "{code}: {out}{err}"
     );
     assert_eq!(std::fs::read_to_string(&token).unwrap(), "kept");
+}
+
+/// `sbx plugins info` counts the store paths a program sbx built needs, which a launch binds as it
+/// does a host program's, and says once why a program on `PATH` was passed over, though the page
+/// looks it up more than once.
+#[test]
+fn the_page_of_a_plugin_accounts_for_a_program_sbx_built_and_repeats_no_warning() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = TmpDir::new("plugins");
+    let src = TmpDir::new("plugins");
+    let source = local_plugin(src.path(), "kp", "kp");
+    let manifest = source.join("plugin.toml");
+    let mut text = std::fs::read_to_string(&manifest).unwrap();
+    text.push_str("[sandbox]\nprograms = [\"sbxnosuchprog\"]\n");
+    std::fs::write(&manifest, text).unwrap();
+    std::fs::create_dir_all(home.path().join("sbx")).unwrap();
+    std::fs::write(
+        home.path().join("sbx/sbx.toml"),
+        "[plugin.kp]\nprograms = { sbxnosuchprog = \"nix:hello\" }\n",
+    )
+    .unwrap();
+    let (nix_bin, nix) = building_nix(src.path(), home.path());
+    ok(sbx(&["plugins", "install"], home.path())
+        .arg(&source)
+        .env(nix_bin, &nix));
+
+    let open = src.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::write(open.join("sbxnosuchprog"), "").unwrap();
+    std::fs::set_permissions(
+        open.join("sbxnosuchprog"),
+        std::fs::Permissions::from_mode(0o777),
+    )
+    .unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(open.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let (code, out, err) = both(
+        sbx(&["plugins", "info", "kp"], home.path())
+            .env(nix_bin, &nix)
+            .env("PATH", path),
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("(provisioned)"), "{out}{err}");
+    assert!(out.contains("nix closure: 2 store paths"), "{out}{err}");
+    let said = err
+        .lines()
+        .filter(|line| line.contains("for the program `sbxnosuchprog`"))
+        .count();
+    assert_eq!(said, 1, "{err}");
 }
 
 /// The way to build a program `[plugin.<name>] programs` configures after the install works. `sbx
