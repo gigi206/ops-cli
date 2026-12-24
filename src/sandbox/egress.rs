@@ -4374,21 +4374,31 @@ mod tests {
             "the relative spelling really does reach the planted binary"
         );
 
+        // In front of the run's own entries, in both arms: the first match wins there, and the
+        // programs other tests start meanwhile are still found behind it.
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let ahead = |planted: &Path| {
+            let mut path = planted.as_os_str().to_os_string();
+            path.push(":");
+            path.push(&inherited);
+            path
+        };
+
+        // A host that has a `sops` of its own answers with its refusal of a file that is not
+        // encrypted; the planted one would have answered with a value.
+        let host_has_one = crate::pathfind::find_on_path("sops").is_some();
         let refused = {
-            let _path = EnvVar::set("PATH", &relative);
+            let _path = EnvVar::set("PATH", ahead(&relative));
             read()
         };
         let err = refused.expect_err("a relative entry never names the decrypting binary");
-        assert!(err.to_string().contains("not on PATH"), "{err}");
+        assert!(
+            host_has_one || err.to_string().contains("not on PATH"),
+            "{err}"
+        );
 
-        // The witness: the same file, named absolutely, is found and run. The host's own entries
-        // stay behind it, since the planted script's shebang needs an interpreter and first match
-        // wins in front of them anyway.
-        let inherited = std::env::var_os("PATH").unwrap_or_default();
-        let mut witness = dir.path().as_os_str().to_os_string();
-        witness.push(":");
-        witness.push(&inherited);
-        let _path = EnvVar::set("PATH", &witness);
+        // The witness: the same file, named absolutely, is found and run.
+        let _path = EnvVar::set("PATH", ahead(dir.path()));
         // Retried on a transient
         // spawn failure for the reason `run_sops_retrying_spawn` documents.
         let mut found = read();

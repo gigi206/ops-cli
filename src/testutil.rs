@@ -68,13 +68,24 @@ impl EnvVar {
     /// Pin `key` to `value` until the guard is dropped.
     ///
     /// A variable [`fixture_root`] is resolved from is refused: the test that makes the first
-    /// fixture of the run holds no lock, and would resolve the root from the pinned value.
+    /// fixture of the run holds no lock, and would resolve the root from the pinned value. So is a
+    /// `PATH` that drops an entry of the run's own: a test that starts a program holds no lock
+    /// either, and finds it on the pinned value.
     pub(crate) fn set(key: &'static str, value: impl AsRef<OsStr>) -> Self {
         assert_env_locked(key);
         assert!(
             !["SBX_TEST_TMPDIR", "XDG_CACHE_HOME", "HOME"].contains(&key),
             "`{key}` pinned to a value: the fixtures other tests make meanwhile would go there"
         );
+        if key == "PATH" {
+            let pinned: Vec<PathBuf> = std::env::split_paths(value.as_ref()).collect();
+            let own = std::env::var_os("PATH").unwrap_or_default();
+            assert!(
+                std::env::split_paths(&own).all(|entry| pinned.contains(&entry)),
+                "`PATH` pinned without an entry of the run's own: the programs other tests start \
+                 meanwhile are looked up there"
+            );
+        }
         let guard = Self {
             key,
             prior: std::env::var_os(key),
@@ -87,9 +98,14 @@ impl EnvVar {
 
     /// Pin `key` to *unset* until the guard is dropped — what a test asserting the absent
     /// case needs, since the variable may be set in the environment the run inherited. The root of
-    /// the fixtures is resolved first, from that environment.
+    /// the fixtures is resolved first, from that environment. `PATH` is refused, as a value that
+    /// drops an entry of it is in [`Self::set`].
     pub(crate) fn unset(key: &'static str) -> Self {
         assert_env_locked(key);
+        assert_ne!(
+            key, "PATH",
+            "`PATH` unset: the programs other tests start meanwhile are looked up there"
+        );
         fixture_root();
         let guard = Self {
             key,
@@ -2136,6 +2152,27 @@ mod fixture_root_tests {
             "the environment names another root"
         );
         assert_eq!(super::fixture_root(), root);
+    }
+
+    /// What a test does to `PATH` leaves every program the others start where they find it: an
+    /// entry may be added in front, and none of the run's own may go.
+    #[test]
+    fn a_pinned_path_keeps_the_entries_of_the_run() {
+        let _lock = super::env_lock();
+        let own = std::env::var_os("PATH").expect("the run has a PATH");
+        let mut added = std::ffi::OsString::from("/added:");
+        added.push(&own);
+        drop(super::EnvVar::set("PATH", &added));
+        for refused in [
+            std::panic::catch_unwind(|| drop(super::EnvVar::set("PATH", "/added"))),
+            std::panic::catch_unwind(|| drop(super::EnvVar::unset("PATH"))),
+        ] {
+            assert!(
+                refused.is_err(),
+                "a PATH without the run's entries is pinned"
+            );
+        }
+        assert_eq!(std::env::var_os("PATH"), Some(own));
     }
 
     #[test]
