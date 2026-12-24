@@ -73,7 +73,8 @@ A mask is a **mount**, and a cage's mounts are fixed when it is built. `[fs]` re
 there is no live overlay to load a mask into the way
 [`sbx proc deny --session`](proc#--session-load-a-rule-into-a-running-session) does, and nothing for
 a `rules` verb to list: what its two siblings' `rules` shows is exactly that overlay. The effective
-masks and the layer each came from are already in [`sbx config show`](config#sbx-config-show).
+masks are already in [`sbx config show`](config#sbx-config-show), and those of one file under its
+`--global` or `--local`.
 
 To close a path in a session that is already running, add the mask and relaunch. To cover a file
 that appears or changes **mid-session**, reach for
