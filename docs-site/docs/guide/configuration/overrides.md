@@ -9,8 +9,8 @@ without editing a file. It is carried on the command line (or the environment) a
 the **authoritative final word**: it beats a trusted project config *and* an app's own
 posture. The exceptions are declarations that belong in a reviewed config rather than on
 a command line (`distro`, `[task]`, `[plugin.*]`, `[broker.*]`, `accepts_fresh_releases`,
-the `flakes` and resolver tables, `[apps]`, `[app.*]`, `[bundle.*]`, `[mise]`, `[network] groups`),
-and each is named in a notice before the launch: see below.
+the `flakes` and resolver tables, `[apps]`, `[app.*]`, `[bundle.*]`, `[mise]`, `mise_files`,
+`[network] groups`), and each is named in a notice before the launch: see below.
 
 See also: [Configuration overview](../configuration/) · [`sbx run`](../cli/run) · [`sbx app`](../cli/app) · [Environment variables](../reference/environment-variables).
 
@@ -31,7 +31,8 @@ field. Repeatable (later wins). A few declarations are not one-shot launch field
 ignored in a blob: the `distro` userland, `[task]` operations, `[plugin.*]` / `[broker.*]`
 plugin bindings, `accepts_fresh_releases`, and the `flakes` / `tarball` / `deb` / `appimage` /
 `binary` resolver tables belong in a config that is read and reviewed, not assembled on a
-command line. So do `[apps]`, `[app.*]`, `[bundle.*]`, `[mise]` and a `groups` table under `[network]`.
+command line. So do `[apps]`, `[app.*]`, `[bundle.*]`, `[mise]`, `mise_files` and a `groups` table
+under `[network]`.
 
 **Every one of them is named in a notice before the launch.** A blob that declares nothing else
 governs nothing, and there is no file to re-read afterwards to find out why, so the notice is the
@@ -63,8 +64,10 @@ quote shows what the file holds without driving the terminal.
 
 A blob is also refused (exit 2), before it changes anything, when it carries a restriction sbx
 cannot apply: an `[fs]` entry or `scan` pattern the grammar refuses or an `[fs]` key it does
-not know, a `network.deny` entry it cannot classify or that names a group nobody defined, a
-`network` or `proc` mode or a `gui` posture it does not know. An override must be exact, and
+not know, a `network.deny` or `network.reserve` entry it cannot classify, or that names a group
+nobody defined or a group that left out entries of its own, a reservation whose `by` names no
+program, a faulty `[secret]` entry whose `by_other` refuses the other programs, a `network` or
+`proc` mode or a `gui` posture it does not know. An override must be exact, and
 the launch would otherwise run without that restriction.
 
 ### Typed flags: one field each
@@ -117,11 +120,12 @@ is a slip worth naming rather than a posture worth launching.
 
 #### `--fs`: the one override that adds instead of replacing
 
-Every other typed flag names a single setting, so a later tier wins and the precedence line
-below settles it. `--fs` names an **entry in a list**, and `[fs]` unions across every layer
-because a mask can only take access away. So `--fs` adds to whatever the config files already
-closed, `SBX_FS` and `--fs` accumulate with each other rather than the flag beating the
-variable, and no spelling of either lifts a mask.
+Most typed flags name a single setting, so a later tier wins and the precedence line below
+settles it. `--fs` names an **entry in a list**: it adds to whatever the config files already
+closed, and `SBX_FS` and `--fs` accumulate with each other rather than the flag beating the
+variable. The other flags that fill a list add up in the same way, so a forgotten
+`SBX_SECCOMP=ptrace` still holds under `--seccomp unshare`. What is particular to `--fs` is that a
+mask can only take access away: no spelling of the flag or of the variable lifts one.
 
 That is also why `[fs]` is the one security table honored from an untrusted project: there is
 nothing to gate when a field cannot grant. The override is still the more-trusted layer, it
@@ -276,12 +280,14 @@ A rule the override restates, or covers with a wider `deny`, is not named, nor a
 
 The `allow=`/`deny=` **list shorthands** build the common one-shot egress shapes:
 
-- `allow=host1,host2` → a default-**deny** allowlist (only `host1,host2` reach).
+- `allow=host1,host2` → a default-**deny** allowlist: `host1,host2` and the read-only
+  [built-in self-equip set](../networking/modes#the-built-in-self-equip-set) reach, which a `deny`
+  rule can carve back out.
 - `deny=host1,host2` → a default-**allow** denylist (everything except `host1,host2`).
 
 The bare word and the list form of the same word therefore mean the **opposite** of
-each other: `--net allow` opens by default, `--net allow=host1` restricts egress to `host1`.
-This is the config's own collision (`mode = "allow"` versus `allow = […]` in a
+each other: `--net allow` opens by default, `--net allow=host1` restricts egress to `host1` and the
+built-in set. This is the config's own collision (`mode = "allow"` versus `allow = […]` in a
 `[network]` table), kept rather than respelled so one vocabulary covers both surfaces.
 
 Because the posture exists on the flag, a catch-all is never needed to open a run:
@@ -346,7 +352,7 @@ a collection is **unioned** (see below).
 One uniform rule across all four tiers:
 
 - **Scalars** (`nixpkgs`, `timezone`, `network`, `gui`, `gpu`, `audio`, `dbus`, `proc`,
-  `notify`, `allow_insecure_http`, `[redact] min_len`) are
+  `notify`, `allow_insecure_http`, `[redact] min_len`, `[observe] record`) are
   **replaced** by the highest tier that sets them.
 - **Collections** (`env`, `packages`, `binds`, `forward`, `limits`, `seccomp`,
   `devices`, `[fs]`, `open`, `service`, `ssh_agent`, `secret`) are **unioned**, the higher tier winning per key/entry: so `--bind` *adds*
@@ -362,8 +368,9 @@ on which tier was written first rather than on which one ranks higher.
 An override's secrets are resolved through the override's own `defaults` alone. Those of the
 config files do not carry into it, unlike a project's, which start from the global ones: a
 secret copied from a file into `--config` may need the `type`, the `header` or the resolver it
-took from there. One that misses any of them is left out with a warning naming what to add, so
-write them on the entry:
+took from there. One that misses any of them is left out, and the configured credential it would
+have replaced goes with it; a warning names what to add. With a `by_other` other than `"bare"`, the
+launch is refused instead ([`[secret]`](secret#a-secret-entrys-fields)). So write them on the entry:
 
 ```sh
 sbx run --config 'secret."api.example.com" = { from = "env://TOKEN", header = "Authorization", type = "bearer" }'
@@ -408,10 +415,14 @@ posture:
   `9200:9119:8787`, or a port of `0`, alone or on either side of a remap) is a **hard
   error**. A flag has nothing else to save, and the alternative is worse than a dropped
   entry: the launch would come up with the forward silently missing and the port you meant
-  to publish answering nothing. A bad entry in a config *file* still warns and skips,
-  because there one typo must not void a whole layer.
+  to publish answering nothing. A bad entry in a config *file*, or in a `--config` blob, still
+  warns and skips, because there one typo must not void a whole layer.
 
 ## Environment footgun notice
+
+The override variables are read by `sbx run`, `sbx app run`, `sbx test` and
+`sbx config show`. `sbx mise` and `sbx upgrade` take no override and say nothing of one: to install
+a tool under another posture for once, write `sbx run --net <posture> -- mise install <tool>`.
 
 The environment *can* set security fields, but each security field sourced from the
 **environment** prints a stderr notice: guarding against a stale `SBX_NET=shared` in
@@ -428,14 +439,15 @@ and `timezone` is not a security field.
 ## What `sbx config show` reflects
 
 `sbx config show` reflects the **ambient** override (the `SBX_*` environment, not the
-CLI flags, which are per-command), tagging affected values `(override)`. A
-set-but-invalid ambient override surfaces as an error note (the baseline stands for
-display), and one that does not parse at all (the case a launch refuses outright)
-says so rather than rendering the baseline as if the variable were not set. The
-per-app view (`--app <name>`) folds it in too, in the order a launch does: after the app's own
-layer. A field or an entry both set shows the override's value, and the variables, binds,
-packages and credentials an override sets are listed with the same `(override)` tag, apart from
-the app's own. So `config show` never lies about what a launch in this environment would do.
+CLI flags, which are per-command), tagging affected values `(override)`. The `nixpkgs:` line is the
+exception: it reads `(project pin)` for a value that comes from `SBX_NIXPKGS`. A set-but-invalid
+ambient override surfaces as an error note (the baseline stands for display), and one that does not
+parse at all (the case a launch refuses outright) says so rather than rendering the baseline as if
+the variable were not set. The per-app view (`--app <name>`) folds it in too, in the order a launch
+does: after the app's own layer. A field or an entry both set shows the override's value, and the
+variables, binds, packages and credentials an override sets are listed with the same `(override)`
+tag, apart from the app's own. So `config show` never lies about what a launch in this environment
+would do.
 
 ## Residuals
 
