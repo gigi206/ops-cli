@@ -11342,6 +11342,7 @@ mod tests {
         let _lock = env_lock();
         let home = TmpDir::new();
         let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let _data = EnvVar::set("SBX_DATA_DIR", home.join("data"));
         let layer = home.path().join(".sbx.toml");
         let files = [
             (layer.clone(), "task"),
@@ -11693,6 +11694,7 @@ mod tests {
         let _lock = env_lock();
         let home = TmpDir::new();
         let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let _data = EnvVar::set("SBX_DATA_DIR", home.join("data"));
         let layer = home.path().join(".sbx.toml");
         let global = home.path().join("sbx/sbx.toml");
         let file = crate::diag::visible_path(&layer);

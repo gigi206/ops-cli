@@ -139,6 +139,12 @@ include!("testurl.rs");
 // suites.
 include!("testgit.rs");
 
+/// Whether `path` lies under the root of the fixtures, and so is a test's own rather than one of
+/// whoever runs the suite.
+pub(crate) fn is_a_fixtures(path: &Path) -> bool {
+    path.starts_with(fixture_root())
+}
+
 /// A unique temp directory that removes itself on drop, so tests leave nothing
 /// behind (cleanup runs on panic-unwind too, not just on success).
 pub(crate) struct TmpDir(PathBuf);

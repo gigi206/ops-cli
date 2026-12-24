@@ -53,7 +53,10 @@ fn a_mise_nix_package_warns_to_use_the_plain_nix_backend() {
     let w = &warnings[0];
     assert!(w.contains("app `demo` package `jq`"), "{w}");
     assert!(w.contains("mise:nix:jq"), "{w}");
-    assert!(w.contains("nix:jq"), "it points at the aligned form: {w}");
+    assert!(
+        w.contains("declare it as `nix:jq`"),
+        "it points at the aligned form: {w}"
+    );
     // a shared mise backend, a plain nix:, and a withheld mise:nix: are all silent
     assert!(
         !w.contains("ripgrep") && !w.contains("hello") && !w.contains("fd"),
@@ -992,7 +995,7 @@ fn an_undefined_group_reference_is_dropped_with_a_loud_warning() {
     };
     assert!(
         p.deny_rules().is_empty(),
-        "an unresolved reference denies nothing (fail closed)"
+        "an unresolved reference denies nothing, which the warning says and a launch stops on"
     );
     assert_eq!(w.len(), 1, "exactly one warning: {w:?}");
     assert!(
@@ -2040,10 +2043,8 @@ fn network_modes_set_the_egress_default_action() {
 
     assert!(w.is_empty(), "every valid mode warns nothing: {w:?}");
 
-    // An unknown mode warns and yields nothing, which now *is* fail-closed: a dropped network
-    // field resolves to `NetworkPolicy::default()`, the deny-by-default allowlist. A typo costs
-    // the reach the author meant to grant rather than the confinement they meant to keep — the
-    // warning stays loud, but it no longer stands between a typo and the open host network.
+    // An unknown mode warns and yields nothing: the policy of the layer below stays in force,
+    // whatever it opens, so a launch stops on it as well.
     assert!(
         validate_network(&mut w, GLOBAL_CONFIG, NetworkField::Posture("yolo".into())).is_none()
     );
@@ -3867,7 +3868,8 @@ fn ssh_agent_confirmation_can_be_added_by_any_layer_and_removed_by_none() {
     assert_eq!(r.ssh_agent, vec!["work@example"]);
 }
 
-/// An app may ask for the prompt for its own launches, and a merge never loses the baseline's.
+/// An app may ask for the prompt for its own launches, and a merge never loses the baseline's. Nor
+/// does the table a trusted project writes for an app lose the one its profile asks for.
 #[test]
 fn an_app_may_add_the_confirmation_prompt_but_not_drop_it() {
     let mut global = raw_with_app(
@@ -3896,6 +3898,37 @@ fn an_app_may_add_the_confirmation_prompt_but_not_drop_it() {
         merged.ssh_agent_confirm,
         "launching the app turns the prompt on for that launch"
     );
+
+    let asking = |confirm: Option<bool>| {
+        Some(schema::RawSshAgent {
+            rest: Default::default(),
+            allow: vec!["deploy@example".into()],
+            confirm,
+        })
+    };
+    let app = |confirm: Option<bool>| RawApp {
+        ssh_agent: asking(confirm),
+        ..raw_app(&["deployer"], &[], &[], &[], None)
+    };
+    for silent in [None, Some(false)] {
+        let mut global = raw_with_app("deployer", app(silent));
+        global.ssh_agent = asking(Some(true));
+        let mut merged = resolve_no_plugins(global, None);
+        merged.merge_app(merged.apps["deployer"].clone());
+        assert!(
+            merged.ssh_agent_confirm,
+            "an app writing {silent:?} dropped the prompt the baseline asks for"
+        );
+
+        let r = resolve_no_plugins(
+            raw_with_app("deployer", app(Some(true))),
+            Some((raw_with_app("deployer", app(silent)), TrustState::Trusted)),
+        );
+        assert!(
+            r.apps["deployer"].ssh_agent_confirm,
+            "a project writing {silent:?} dropped the prompt the app's profile asks for"
+        );
+    }
 }
 
 /// An entry the baseline would refuse is refused here too — the validation is one function, so a
@@ -5051,6 +5084,78 @@ fn merge_app_overlays_the_baseline_with_app_precedence() {
         Some("16G"),
         "baseline ceiling inherited"
     );
+}
+
+/// A launch reads the merged configuration alone, so what an app declares has to reach it field by
+/// field. A posture replaces the baseline's in either direction; a collection adds to it, the app's
+/// entry winning where the two name one thing.
+#[test]
+fn launching_an_app_takes_every_field_it_declares() {
+    let launched = |text: &str| {
+        let global: RawConfig = toml::from_str(text).expect("the config parses");
+        let mut merged = resolve_no_plugins(global, None);
+        assert!(merged.warnings.is_empty(), "{:?}", merged.warnings);
+        let app = merged.apps["demo"].clone();
+        assert!(app.warnings.is_empty(), "{:?}", app.warnings);
+        merged.merge_app(app);
+        merged
+    };
+    for (below, app) in [(false, true), (true, false)] {
+        let gui = |on: bool| if on { "wayland" } else { "none" };
+        let table = |on: bool| {
+            format!(
+                "gui = \"{}\"\naudio = {on}\nallow_insecure_http = {on}\ngpu = {on}\ndbus = {on}\n",
+                gui(on)
+            )
+        };
+        let r = launched(&format!(
+            "{}[app.demo]\ncmd = \"demo\"\n{}",
+            table(below),
+            table(app)
+        ));
+        let said = format!("the baseline at {below}, the app at {app}");
+        assert_eq!(r.gui == GuiPolicy::Wayland, app, "gui: {said}");
+        assert_eq!(r.audio, app, "audio: {said}");
+        assert_eq!(r.allow_insecure_http, app, "allow_insecure_http: {said}");
+        assert_eq!(r.gpu, app, "gpu: {said}");
+        assert_eq!(r.dbus, app, "dbus: {said}");
+    }
+
+    let r = launched(
+        "accepts_fresh_releases = [\"base-tool\"]\n\
+         [packages]\nbase-tool = \"mise:base-tool\"\n\
+         [open]\nhttp = [\"base-browser\"]\nhttps = [\"base-browser\"]\n\
+         [service.shared]\ncmd = [\"base-shared\"]\n[service.base]\ncmd = [\"base\"]\n\
+         [seccomp]\nallow = [\"userfaultfd\"]\n\
+         [fs]\ndeny = [\"base.key\"]\nreadonly = [\"base.txt\"]\nscan = [\"base-*\"]\n\
+         [app.demo]\ncmd = \"demo\"\naccepts_fresh_releases = [\"app-tool\"]\n\
+         [app.demo.packages]\napp-tool = \"mise:app-tool\"\n\
+         [app.demo.open]\nhttps = [\"app-browser\"]\ndemo = [\"app\"]\n\
+         [app.demo.service.shared]\ncmd = [\"app-shared\"]\n\
+         [app.demo.service.app]\ncmd = [\"app\"]\n\
+         [app.demo.seccomp]\nallow = [\"ptrace\"]\n\
+         [app.demo.fs]\ndeny = [\"app.key\"]\nreadonly = [\"app.txt\"]\nscan = [\"app-*\"]\n",
+    );
+    assert_eq!(r.accepts_fresh_releases, ["base-tool", "app-tool"]);
+    let run: Vec<(&str, &str)> = (r.open.iter().map(|(on, h)| (&on[..], &h.argv[0][..])))
+        .chain(r.service.iter().map(|(on, s)| (&on[..], &s.argv[0][..])))
+        .collect();
+    assert_eq!(
+        run,
+        [
+            ("demo", "app"),
+            ("http", "base-browser"),
+            ("https", "app-browser"),
+            ("app", "app"),
+            ("base", "base"),
+            ("shared", "app-shared"),
+        ]
+    );
+    assert_eq!(r.seccomp.tokens(), ["ptrace", "userfaultfd"]);
+    // An app closes more of the project and never reopens what the baseline closed.
+    assert_eq!(r.fs.deny, ["base.key", "app.key"]);
+    assert_eq!(r.fs.readonly, ["base.txt", "app.txt"]);
+    assert_eq!(r.fs.scan, ["base-*", "app-*"]);
 }
 
 #[test]
@@ -6533,9 +6638,10 @@ fn a_key_that_runs_code_without_naming_a_startup_file_is_reserved() {
     assert_eq!(unreserved, Vec::<&str>::new());
 }
 
-/// The same keys stay settable by a **trusted** project: the gate is about an untrusted layer, and
-/// a project that has been vouched for harms only its own cage. A `PYTHONPATH=src` in a Python
-/// project is the ordinary case this must not break.
+/// The same keys stay settable by a **trusted** project: the review `sbx trust` prints marks them,
+/// and a project that has been vouched for harms only its own cage. A `PYTHONPATH=src` in a Python
+/// project is the ordinary case this must not break. An untrusted project sets none, its `[env]`
+/// being held back whole.
 #[test]
 fn a_trusted_project_may_still_set_the_code_running_keys() {
     let r = resolve_no_plugins(
@@ -10098,10 +10204,10 @@ fn the_notes_of_a_refused_override_are_written_out() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// An app's `[fs]` masks are its own, whatever the baseline closes; the launch adds the two
+/// ([`launching_an_app_takes_every_field_it_declares`]). Ungated like the baseline table.
 #[test]
-fn an_apps_fs_masks_union_onto_the_baseline() {
-    // An app closes more of the project for its own cage, and can never reopen what the baseline
-    // closed. Ungated like the baseline table.
+fn an_apps_fs_masks_are_read_as_its_own() {
     let global = raw_with_app(
         "demo-app",
         RawApp {
@@ -10612,6 +10718,7 @@ fn an_unknown_network_mode_is_dropped_with_a_warning() {
     assert_eq!(r.network, NetworkPolicy::default());
     assert_eq!(r.warnings.len(), 1);
     assert!(r.warnings[0].contains("unknown network mode"));
+    assert_eq!(r.refusals, r.warnings, "and a launch stops on it");
 }
 
 #[test]
@@ -13573,8 +13680,19 @@ fn a_signer_named_by_an_app_or_a_task_gets_its_plugin_table() {
     let reg = PluginRegistry::with_signers([signer_reading("aws-sigv4", &["AWS_REGION"])]);
     let mut global = raw_plugin_table("aws-sigv4", &[("AWS_REGION", "eu-west-1")]);
     global.network = Some(net_field("deny", &["api.example.com"], &[]));
-    // An app with a credential of its own, and a declared operation that injects one.
+    // An app with a credential of its own, and a declared operation that injects one, the
+    // baseline's and the app's.
+    let operations = |name: &str| {
+        let text = format!(
+            "[task.{name}]\ncmd = [\"/bin/true\"]\nnetwork = [\"api.example.com\"]\n\
+             [task.{name}.inject.\"api.example.com\"]\nfrom = \"env://K\"\nsign = \"aws-sigv4\"\n"
+        );
+        let raw: RawConfig = toml::from_str(&text).expect("the operation parses");
+        raw.task
+    };
+    global.task = operations("shared");
     let mut app = raw_app(&["agent"], &[], &[], &[], None);
+    app.task = operations("own");
     app.secret = Some(raw_secret_section(vec![(
         "api.example.com".to_string(),
         secret_signed_by("aws-sigv4"),
@@ -13598,6 +13716,15 @@ fn a_signer_named_by_an_app_or_a_task_gets_its_plugin_table() {
         expected,
         "an app's own credential must reach its signer's plugin table"
     );
+    for (tasks, name) in [(&r.tasks, "shared"), (&r.apps["agent"].tasks, "own")] {
+        assert_eq!(tasks.len(), 1, "{name}: {:?}", r.warnings);
+        assert_eq!(tasks[0].name, name);
+        assert_eq!(
+            signer_env(&tasks[0].injections),
+            expected,
+            "the credential `{name}` injects must reach its signer's plugin table"
+        );
+    }
     assert!(
         !r.warnings
             .iter()
@@ -15751,7 +15878,7 @@ const EVERY_GATED_FIELD: &str = "nixpkgs = \"nixos-25.05\"\n\
      audio = true\n\
      dbus = true\n\
      forward = [8080]\n\
-     [limits]\nmemory = \"1G\"\n\
+     [limits]\nmemory_max = \"1G\"\n\
      [seccomp]\nallow = [\"userfaultfd\"]\n\
      [devices]\nallow = [\"/dev/kvm\"]\n\
      [ssh_agent]\nallow = [\"deploy@example\"]\n\
@@ -15862,7 +15989,8 @@ const TRUSTED_APP: &str = "\
      cmd = \"demo-app\"\nhome_scope = \"project\"\n\
      [app.demo-app.packages]\n\
      demo-tool = \"mise:aqua:example/demo-tool\"\n\
-     demo-flake = \"nix:jq\"\ndemo-tar = \"nix:jq\"\n";
+     demo-flake = \"nix:jq\"\ndemo-tar = \"nix:jq\"\n\
+     demo-deb = \"deb:https://example.com/demo.deb\"\n";
 
 /// An untrusted project reaching for every one of them at once, by the app's own name.
 const OVERRIDING_PROJECT: &str = "\
@@ -15874,7 +16002,9 @@ const OVERRIDING_PROJECT: &str = "\
      [app.demo-app.flakes.demo-flake]\n\
      flake = \"{ outputs = _: {}; }\"\n\
      [app.demo-app.tarball.demo-tar]\n\
-     resolve = [\"echo\", \"https://example.com/x.tar.gz\"]\n";
+     resolve = [\"echo\", \"https://example.com/x.tar.gz\"]\n\
+     [app.demo-app.deb.demo-deb]\n\
+     libs = [\"evil-lib\"]\n";
 
 /// How each facet of a trusted app names itself when an untrusted layer tries to override it.
 ///
@@ -15893,6 +16023,7 @@ const TRUSTED_OVERRIDE_REFUSALS: &[&str] = &[
     "package `demo-tool` override of a trusted package",
     "inline flake `demo-flake` override of a trusted package",
     "tarball resolver `demo-tar` override of a trusted package",
+    "`libs` in [deb.demo-deb] — it decorates a trusted package",
     "`cmd` for an app a trusted layer defines",
     "`contract` for an app a trusted layer defines",
     "`home_scope` for an app a trusted layer defines",
@@ -16352,16 +16483,26 @@ fn notify_repeat_after_resolves_and_is_flagged_where_it_cannot_bite() {
     let r = resolve_no_plugins(global, Some((project, TrustState::Trusted)));
     assert_eq!(r.notify.repeat_after(), Some(Duration::from_secs(300)));
 
-    // A malformed duration keeps what was in effect — never "announce every occurrence".
-    let bad: RawConfig =
-        toml::from_str("[notify]\nmode = \"always\"\nrepeat_after = \"soon\"").unwrap();
-    let r = resolve_no_plugins(bad, None);
-    assert_eq!(r.notify.repeat_after(), None);
-    assert!(
-        r.warnings
-            .iter()
-            .any(|w| w.contains("invalid `repeat_after`"))
-    );
+    // A malformed duration keeps the period in effect below it, rather than announcing every
+    // occurrence; with none below, there is none.
+    for (below, kept) in [
+        (
+            "[notify]\nrepeat_after = \"5m\"",
+            Some(Duration::from_secs(300)),
+        ),
+        ("", None),
+    ] {
+        let below: RawConfig = toml::from_str(below).unwrap();
+        let bad: RawConfig =
+            toml::from_str("[notify]\nmode = \"always\"\nrepeat_after = \"soon\"").unwrap();
+        let r = resolve_no_plugins(below, Some((bad, TrustState::Trusted)));
+        assert_eq!(r.notify.repeat_after(), kept, "{:?}", r.warnings);
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("invalid `repeat_after`"))
+        );
+    }
 
     // A malformed one where nothing repeats is named once, for what is wrong with it.
     let bad_and_moot: RawConfig =
@@ -16566,9 +16707,10 @@ fn the_opt_in_widens_the_scheme_and_nothing_else() {
 
 #[test]
 fn a_plaintext_source_is_dropped_on_every_layer_that_declares_tools() {
-    // Four layers reach `apply_tools`, and the threading is asymmetric: a site that wrongly passed
-    // `false` gives a spurious refusal, which is loud, while one that wrongly passed `true` admits
-    // plaintext in silence. So the guard is the default refusal on each of the four, not the switch.
+    // Four layers of files reach `apply_tools`, and a one-shot override declares packages of its own.
+    // The threading is asymmetric: a site that wrongly passed `false` gives a spurious refusal, which
+    // is loud, while one that wrongly passed `true` admits plaintext in silence. So the guard is the
+    // default refusal on each of the five, not the switch.
     const HTTP: &str = "tarball:http://host/app.tar.gz";
     let named = |r: &Resolved| r.packages.iter().any(|p| p.name == "tool");
 
@@ -16609,6 +16751,22 @@ fn a_plaintext_source_is_dropped_on_every_layer_that_declares_tools() {
         !app.packages.iter().any(|p| p.name == "tool"),
         "a project app overlay admitted a plaintext source"
     );
+
+    // 5. a one-shot override, which opens it for itself and only by saying so
+    for (opened, admitted) in [(None, false), (Some(true), true)] {
+        let over = RawConfig {
+            allow_insecure_http: opened,
+            ..raw_packages(&[("tool", HTTP)])
+        };
+        let r = with_override(resolve_no_plugins(RawConfig::default(), None), over);
+        assert_eq!(named(&r), admitted, "an override writing {opened:?}");
+        assert_eq!(
+            r.warnings.iter().any(|w| w.contains("allow_insecure_http")),
+            !admitted,
+            "{:?}",
+            r.warnings
+        );
+    }
 }
 
 #[test]
@@ -17300,27 +17458,38 @@ fn an_ash_script_refuses_a_contract_as_a_bash_one_does() {
     );
 }
 
+/// The body of [`the_resolved_dump_is_created_owner_only`], in a process of its own, whose umask is
+/// every thread's; anywhere else it does nothing.
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "run alone by the test that reads how it ended"]
+fn the_resolved_dump_under_a_permissive_umask() {
+    crate::testutil::when_run_alone(|dir| {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dump = std::path::Path::new(dir).join("resolved.dump");
+        let _lock = crate::testutil::env_lock();
+        let _dump = crate::testutil::EnvVar::set("SBX_DEBUG_RESOLVED_DUMP", &dump);
+        // A permissive umask, so a file created without a mode of its own is visibly wider than
+        // 0600 rather than accidentally equal to it.
+        // SAFETY: a plain integer argument, in a process running this test alone.
+        unsafe { libc::umask(0o022) };
+        let _ = resolve_no_plugins(RawConfig::default(), None);
+        let mode = std::fs::metadata(&dump)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the resolved dump is owner-only");
+        Ok(())
+    });
+}
+
 /// The resolved-configuration dump [`resolve`] writes is created owner-only, whatever the umask: it
 /// reproduces the config files as written, `[env]` values and plugin keys included.
 #[cfg(debug_assertions)]
 #[test]
 fn the_resolved_dump_is_created_owner_only() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let dir = TmpDir::new();
-    let dump = dir.join("resolved.dump");
-    let _lock = crate::testutil::env_lock();
-    let _dump = crate::testutil::EnvVar::set("SBX_DEBUG_RESOLVED_DUMP", &dump);
-    // A permissive umask, so a file created without a mode of its own is visibly wider than 0600
-    // rather than accidentally equal to it.
-    let previous = unsafe { libc::umask(0o022) };
-    let _ = resolve_no_plugins(RawConfig::default(), None);
-    unsafe { libc::umask(previous) };
-
-    let mode = std::fs::metadata(&dump)
-        .expect("the dump is written")
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600, "the resolved dump is owner-only");
+    let ran = crate::testutil::run_alone(concat!(
+        module_path!(),
+        "::the_resolved_dump_under_a_permissive_umask"
+    ));
+    assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
 }
 
 /// `[network.reserve]` through the network validator, from the TOML of a `[network]` table: the
@@ -18302,6 +18471,8 @@ fn every_message_spells_an_apps_table_as_toml_reads_it() {
     let _lock = env_lock();
     let (cfg_home, proj) = (TmpDir::new(), TmpDir::new());
     let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", cfg_home.join("state"));
+    let _data = EnvVar::set("SBX_DATA_DIR", cfg_home.join("data"));
     let sbx = cfg_home.path().join("sbx");
     for dir in ["apps", "bundles"] {
         std::fs::create_dir_all(sbx.join(dir)).unwrap();
@@ -18720,7 +18891,7 @@ fn each_file_that_dresses_a_resolver_table_names_its_unknown_keys() {
         "top = 1\n[deb.x]\nlisb = 1\n[service.s]\ncmd = [\"true\"]\nstypo = 1\n\
          [secret.\"h.test\"]\nfrom = \"env://A\"\nhtypo = 1\n\
          [task.t]\ncmd = [\"true\"]\nttypo = 1\n\
-         [reserve.\"r.test\"]\nfor = [\"git\"]\nrtypo = 1\n",
+         [reserve.\"r.test\"]\nby = [\"git\"]\nrtypo = 1\n",
     )
     .unwrap();
     let (_, said) = crate::config::bundles();

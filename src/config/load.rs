@@ -3945,6 +3945,7 @@ mod tests {
         let root = TmpDir::new();
         let _config = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", root.join("config"));
         let _state = crate::testutil::EnvVar::set("XDG_STATE_HOME", root.join("state"));
+        let _data = crate::testutil::EnvVar::set("SBX_DATA_DIR", root.join("data"));
         let config = root.join(PROJECT_CONFIG);
         std::fs::write(&config, "[packages]\njq = \"nix:jq\"\n").unwrap();
         let aside = |global, project| SetAside { global, project };

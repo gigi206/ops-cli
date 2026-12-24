@@ -289,6 +289,12 @@ fn volume_refusal(miss: &VolumeMiss, default_dir: &Path) -> (String, String) {
 /// directory, so a process whose environment names another one resolves that one afresh rather
 /// than being answered for the first.
 fn follow_volume(default_dir: &Path) -> Option<Result<PathBuf, VolumeMiss>> {
+    // A unit test that names no data directory of its own resolves the one of whoever runs the
+    // suite, and following a pointer from there would mount their volume. Only a fixture's is.
+    #[cfg(test)]
+    if !crate::testutil::is_a_fixtures(default_dir) {
+        return None;
+    }
     type Resolved = Option<(PathBuf, Option<Result<PathBuf, VolumeMiss>>)>;
     static RESOLVED: std::sync::Mutex<Resolved> = std::sync::Mutex::new(None);
     let mut resolved = crate::sandbox::locks::locked(&RESOLVED);
@@ -873,6 +879,38 @@ mod tests {
             "the second directory's own pointer is read"
         );
         assert_eq!(follow_volume(&plain), None);
+    }
+
+    /// The body of [`a_test_follows_no_pointer_outside_the_fixtures`], in a process of its own whose
+    /// fixtures are rooted beside the directory it asks about; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone by the test that reads how it ended"]
+    fn a_pointer_is_met_outside_the_fixtures() {
+        crate::testutil::when_run_alone(|outside| {
+            let (outside, within) = (Path::new(outside), TmpDir::new());
+            for dir in [outside, within.path()] {
+                // A pointer that cannot be read: a directory where the file belongs.
+                std::fs::create_dir_all(dir.join(crate::storage::POINTER))?;
+            }
+            assert_eq!(follow_volume(outside), None);
+            assert!(matches!(follow_volume(within.path()), Some(Err(_))));
+            Ok(())
+        });
+    }
+
+    /// The suite never mounts the volume of whoever runs it: a test that isolates no data directory
+    /// resolves theirs, whose pointer is left alone.
+    #[test]
+    fn a_test_follows_no_pointer_outside_the_fixtures() {
+        let entry = concat!(module_path!(), "::a_pointer_is_met_outside_the_fixtures");
+        let dir = TmpDir::new();
+        let ran = crate::testutil::run_within(
+            crate::testutil::alone(entry, dir.join("outside"))
+                .env("SBX_TEST_TMPDIR", dir.join("fixtures"))
+                .stdin(std::process::Stdio::null()),
+            entry,
+        );
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
     }
 
     /// The refusal of a volume pointer that could not be followed claims only what is known. A
