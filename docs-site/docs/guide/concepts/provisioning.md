@@ -125,10 +125,11 @@ project's own writable store rather than mutating the host:
 
 ```sh
 sbx mise install nix:jq                 # build jq into the project's store
-sbx mise use -g aqua:BurntSushi/ripgrep # install and activate a tool (on PATH next launch)
+sbx mise use -g aqua:BurntSushi/ripgrep # install and activate a tool (on PATH at the next `sbx run`)
 ```
 
-A tool installed with `mise use` is auto-on-PATH in later launches; a bare
+A tool installed with `mise use` is auto-on-PATH in later `sbx run` launches, not in an app's, which
+has a home of its own; a bare
 `sbx mise install` installs it but leaves it reachable only through `mise exec`. See
 [`tools` configuration](../configuration/tools) and the
 [`sbx mise` reference](../cli/mise).

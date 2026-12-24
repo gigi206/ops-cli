@@ -126,8 +126,9 @@ sbx mise install nix:jq                 # build into the project's own store
 sbx mise use -g aqua:BurntSushi/ripgrep # activate (auto-on-PATH next launch)
 ```
 
-A tool the agent **activates** (`mise use`) is auto-on-`PATH` in later launches; a
-bare `mise install` (not activated) stays reachable via `mise exec`/`mise which`. See
+A tool the agent **activates** (`mise use`) is auto-on-`PATH` in later launches of the same home: an
+app has [a home of its own](../cli/mise) and does not see what `sbx mise` activates. A bare
+`mise install` (not activated) stays reachable via `mise exec`/`mise which`. See
 [`sbx mise`](../cli/mise) and [Provisioning](../concepts/provisioning).
 
 ## Examples
