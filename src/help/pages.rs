@@ -1672,8 +1672,7 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             --app <name> addresses an app's config: inline (a project .sbx.toml) it reads\n\
             app.<name>.<key>; with -g it reads the top-level key from the app's profile file\n\
-            (apps/<name>.toml). An app name containing a `.` is edited with `sbx config edit`\n\
-            instead.",
+            (apps/<name>.toml).",
     },
     Page {
         path: &["config", "set"],
@@ -1713,8 +1712,7 @@ pub(super) const PAGES: &[Page] = &[
             --app <name> addresses an app's config: inline (a project .sbx.toml) it writes\n\
             app.<name>.<key>; with -g it writes the top-level key into the app's profile file\n\
             (apps/<name>.toml, created if absent). So `set network ask --app demo -g` sets a\n\
-            global app's posture, and `set network.mode ask --app demo -g` tunes its table. An\n\
-            app name containing a `.` is edited with `sbx config edit` instead.\n\
+            global app's posture, and `set network.mode ask --app demo -g` tunes its table.\n\
             \n\
             The trust gate hashes the whole file, so any edit re-arms it: after writing a project\n\
             file you had trusted, a launch stops until you run `sbx trust`. Pass --trust to\n\
@@ -1727,8 +1725,8 @@ pub(super) const PAGES: &[Page] = &[
             file the .sbx.toml here links to is written under the trust of that .sbx.toml. No\n\
             trust is recorded for any other -c file not named .sbx.toml, since a launch reads a\n\
             marker only for a project's .sbx.toml: a write there says so, and --trust records\n\
-            nothing. A timezone and a mask of [fs] need no trust. Array and table fields\n\
-            (binds, an allowlist, secrets, apps) are edited with `sbx config edit`.",
+            nothing. A timezone and a mask of [fs] need no trust. A record with several fields, or a\n\
+            multi-line flake, is easier to write in `sbx config edit`.",
     },
     Page {
         path: &["config", "add"],
@@ -1841,8 +1839,7 @@ pub(super) const PAGES: &[Page] = &[
             --app <name> addresses an app's config: inline (a project .sbx.toml) it removes\n\
             app.<name>.<key>; with -g it removes the top-level key from the app's profile file\n\
             (apps/<name>.toml). So `unset network.mode --app demo -g` drops a global app's mode,\n\
-            leaving a table that inherits it from the parent layer. An app name containing a `.`\n\
-            is edited with `sbx config edit` instead.",
+            leaving a table that inherits it from the parent layer.",
     },
     Page {
         path: &["config", "path"],
@@ -2006,7 +2003,7 @@ pub(super) const PAGES: &[Page] = &[
             flag.)\n\
             \n\
             A posture left entirely at its default is not printed: it says the same thing for\n\
-            every app on the machine, and ten such lines crowd out the few fields that tell this\n\
+            every app on the machine, and eleven such lines crowd out the few fields that tell this\n\
             app from another. They are named together on one line — at their default: proc, gui,\n\
             … — so nothing is hidden without being listed, and --details prints them all in\n\
             place.\n\
