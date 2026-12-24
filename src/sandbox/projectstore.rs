@@ -1179,8 +1179,8 @@ fn load_db_once(
     // non-zero after draining (dump exits 0), and a `load` that dies *early* makes `dump` then hit
     // EPIPE and also fail — checking dump first there would misattribute the death to dump and
     // discard load's captured root cause. A bare dump failure is reported only when load itself did
-    // not fail, which for a truncated/failed dump is effectively never; retrying it (the message
-    // still names `--load-db`) is bounded and harmless.
+    // not fail, which for a truncated/failed dump is effectively never. It does not name
+    // `--load-db`, so it is not retried.
     if !load.status.success() {
         return Err(load_db_failure(&load.stderr));
     }
@@ -1208,10 +1208,14 @@ fn load_db_failure(stderr: &[u8]) -> io::Error {
 /// Run `load` reading what `dump` writes, its stderr captured, and return how `dump` exited and what
 /// `load` left. `dump`'s stderr is the caller's.
 ///
-/// The reader consumes the pipe directly, so a large dump never blocks on a full pipe buffer, and
-/// the writer is waited for once the reader has finished. It is waited for on every path: a `load`
-/// that cannot be started reads nothing, so `dump` is killed and then reaped rather than left
-/// running, or unreaped once it ends.
+/// The reader consumes the pipe directly, and the writer is waited for once the reader has finished.
+/// This process keeps no copy of the reading end by then: `load`'s command holds one for as long as
+/// it lives, so it is dropped first. A reader that never reads, it would leave a `dump` larger than
+/// the pipe holds waiting for room forever after a `load` that ended early, where the kernel tells a
+/// writer nobody reads that it is so (`EPIPE`).
+///
+/// The writer is waited for on every path: a `load` that cannot be started reads nothing, so `dump`
+/// is killed and then reaped rather than left running, or unreaped once it ends.
 fn run_piped(
     mut dump: std::process::Command,
     mut load: std::process::Command,
@@ -1227,11 +1231,12 @@ fn run_piped(
                   takes the handle first"
     )]
     let dump_out = dump.stdout.take().expect("stdout was requested as a pipe");
-    let load = match load
+    let ran = load
         .stdin(Stdio::from(dump_out))
         .stderr(Stdio::piped())
-        .output()
-    {
+        .output();
+    drop(load);
+    let load = match ran {
         Ok(load) => load,
         Err(e) => {
             let _ = dump.kill();
@@ -3335,6 +3340,35 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
         let left = children_named(name);
         assert!(left.is_empty(), "the dump is still a child, pid {left:?}");
+    }
+
+    /// A reader that ends before it has read what the writer has left to say is a failure with a
+    /// reason, not a wait for a pipe nobody empties. The writer makes small writes of more than a
+    /// pipe holds.
+    #[test]
+    fn a_reader_that_ends_early_leaves_its_reason_and_no_wait() {
+        let shell = |script: &str| {
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.args(["-c", script]);
+            sh
+        };
+        let dump = shell(
+            "i=0; while [ $i -lt 4000 ]; do echo a registration of a store path, one of many; \
+             i=$((i + 1)); done",
+        );
+        let load = shell("echo the database is not one >&2; exit 1");
+        let (_, load) = crate::testutil::returns_within(
+            std::time::Duration::from_secs(30),
+            "a dump whose reader ended early",
+            move || run_piped(dump, load),
+        )
+        .unwrap();
+        assert_eq!(load.status.code(), Some(1));
+        assert_eq!(
+            load_db_failure(&load.stderr).to_string(),
+            "nix-store --load-db failed (it sees the project's store at `/project`): the database \
+             is not one"
+        );
     }
 
     /// The pids of this process's children named `comm`, a child that has ended and is not reaped
