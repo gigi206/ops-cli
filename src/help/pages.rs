@@ -2811,7 +2811,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--drop <entry>",
-                "take this entry of each home, named as `sbx app show` lists it (repeatable)",
+                "also take this entry of each home, named as `sbx app show` lists it (repeatable)",
             ),
             (
                 "--reset",
@@ -2828,8 +2828,8 @@ pub(super) const PAGES: &[Page] = &[
             covered. Declared tools, the app's login/session state, and any `nix:`/`deb:`/`flake:`\n\
             build are left untouched. To remove the whole home instead, see `sbx app rm --purge`.\n\
             \n\
-            `--drop <entry>` takes one entry of each home, named relative to the home exactly as\n\
-            `sbx app show` lists it (`.rustup`, `.local/share/pnpm`). Nothing about the name is\n\
+            `--drop <entry>` also takes one entry of each home, named relative to the home exactly\n\
+            as `sbx app show` lists it (`.rustup`, `.local/share/pnpm`). Nothing about the name is\n\
             interpreted: what a directory holds is yours to judge, which is why `show` lists a home\n\
             rather than sorting it — an app's own data and a package manager's downloads sit side by\n\
             side and their names do not tell them apart. A name that resolves outside the home is\n\
@@ -2891,21 +2891,21 @@ pub(super) const PAGES: &[Page] = &[
             ("--json", "emit the detail as a JSON document for scripting"),
         ],
         details: "The realized-on-disk detail for one app: its profile source, its isolated home(s) with\n\
-            on-disk size (and the mise-tools share broken out), and each declared package annotated\n\
-            with whether it is actually installed. A `mise:` tool is read from the app's home; a\n\
-            `deb:`/`appimage:`/`tarball:`/`binary:` build lives in the per-project nix store, so it\n\
-            is reported as pinned in N project tree(s) (see `sbx projects show`); a `nix:` or remote\n\
-            `flake:` package as built in the N tree(s) where this app's own launch built it; an\n\
-            inline `[flakes.<name>]` one by the out-link its build leaves in the home. A place\n\
-            those trees are read from that cannot be read is an error naming it, not a package\n\
-            reported `not installed`. A package a launch would not provision because an untrusted\n\
-            layer declared it reads `withheld`, distinct from `not installed`. Every size in the\n\
-            disk breakdown is the size of the **data** held, not the space removing it returns: a\n\
-            compressing volume stored those bytes smaller, and a block shared with another tree\n\
-            survives until its last reference goes; `sbx storage status` reports what the volume\n\
-            holds. Read-only: no trust gate, no launch, no network. For the app's *declared*\n\
-            configuration with provenance, see `sbx config show --app <name>`; for the full\n\
-            realized state of a project tree, `sbx projects show <id>`.",
+            on-disk size (and what each one holds, largest first), and each declared package\n\
+            annotated with whether it is actually installed. A `mise:` tool is read from the app's\n\
+            home; a `deb:`/`appimage:`/`tarball:`/`binary:` build lives in the per-project nix\n\
+            store, so it is reported as pinned in N project tree(s) (see `sbx projects show`); a\n\
+            `nix:` or remote `flake:` package as built in the N tree(s) where this app's own launch\n\
+            built it; an inline `[flakes.<name>]` one by the out-link its build leaves in the home.\n\
+            A place those trees are read from that cannot be read is an error naming it, not a\n\
+            package reported `not installed`. A package a launch would not provision because an\n\
+            untrusted layer declared it reads `withheld`, distinct from `not installed`. Every size\n\
+            in the disk breakdown is the size of the **data** held, not the space removing it\n\
+            returns: a compressing volume stored those bytes smaller, and a block shared with\n\
+            another tree survives until its last reference goes; `sbx storage status` reports what\n\
+            the volume holds. Read-only: no trust gate, no launch, no network. For the app's\n\
+            *declared* configuration with provenance, see `sbx config show --app <name>`; for the\n\
+            full realized state of a project tree, `sbx projects show <id>`.",
     },
     // ---- test subcommands ---------------------------------------------------------
     Page {
@@ -3041,7 +3041,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["bundle"],
-        synopsis: "sbx bundle [<name>…] [--json] | sbx bundle export|import …",
+        synopsis: "sbx bundle [<name>…] [--json] | sbx bundle export|import|rm …",
         summary: "list reusable tool bundles, or show one in full",
         options: &[
             (
@@ -3061,8 +3061,8 @@ pub(super) const PAGES: &[Page] = &[
             `audio`, `dbus`, `proc`, `home_scope`) — using one can add a tool, its environment, its\n\
             egress and its credential, never widen what the cage exposes of the host. Bundles are\n\
             global-only (like egress groups), so this command has no scope flag: each bundle is a file\n\
-            under `bundles/<name>.toml` beside the global config, named by that file. Read-only\n\
-            (except `import`), no launch, no nix.",
+            under `bundles/<name>.toml` beside the global config, named by that file. `import` and\n\
+            `rm` change it; the listing and `export` only read it. No launch, no nix.",
     },
     Page {
         path: &["bundle", "export"],
