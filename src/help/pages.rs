@@ -845,12 +845,12 @@ pub(super) const PAGES: &[Page] = &[
             mask by mounting over the path inside the cage, so the host file is never modified,\n\
             moved, or copied.\n\
             \n\
-            `[fs]` is the one security table honored from an untrusted project too: it can only\n\
-            close a path of the project that declares it, and there is no syntax for reopening one.\n\
-            Layers union, so `sbx fs undeny` widens only within the layer it edits, and\n\
-            `sbx config show` prints the effective masks with the layer each came from. A single\n\
-            launch takes one in a `--config` blob, and one declared operation may read through a\n\
-            mask with `[task.<name>] unmask`.\n\
+            These masks are honored from an untrusted project too: they can only close a path of the\n\
+            project that declares them. The two keys of `[fs]` that widen, `git_writable` and\n\
+            `scan_max_kb`, need a trusted layer. Layers union, so `sbx fs undeny` widens only within\n\
+            the layer it edits, and `sbx config show` prints the effective masks, `--global` and\n\
+            `--local` those of one file. A single launch takes one with `--fs deny=<path>`, and one\n\
+            declared operation may read through a mask with `[task.<name>] unmask`.\n\
             \n\
             Unlike its two siblings this family has no `rules` verb and no `--session` form. A mask\n\
             is a mount and a cage's mounts are fixed when it is built, so there is no live overlay to\n\
@@ -886,8 +886,8 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             Layers union and no layer can undo one below it, so this only ever adds. Writing the\n\
             project config re-trusts it (it must be absent or already trusted first) — the gate is\n\
-            about the re-trust, which covers the whole file, not about the mask: `[fs]` is the one\n\
-            security table honored from an untrusted project, because it can only take access away.",
+            about the re-trust, which covers the whole file, not about the mask: a mask is honored\n\
+            from an untrusted project, because it can only take access away.",
     },
     Page {
         path: &["fs", "undeny"],
@@ -896,7 +896,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<path>",
-                "the deny entry to remove — an exact-string match of what was written, as `sbx config show` lists it",
+                "the deny entry to remove — an exact-string match of what the file holds (`sbx config show` lists the normalized form, `prod.key` for `./prod.key`)",
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
@@ -946,7 +946,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<path>",
-                "the readonly entry to remove — an exact-string match of what was written, as `sbx config show` lists it",
+                "the readonly entry to remove — an exact-string match of what the file holds (`sbx config show` lists the normalized form, `prod.key` for `./prod.key`)",
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
@@ -988,8 +988,8 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             Scope: only the project tree is watched. The per-project nix store and the app home are\n\
             excluded as provisioning/state noise, build/VCS/vendor trees (`.git`, `node_modules`,\n\
-            `target`, `.venv`) are filtered out, and the cage's `/tmp` is a private tmpfs invisible to\n\
-            the host. Precise per-syscall capture (and blocking) is a later increment.",
+            `target`, `.venv`) are filtered out, and the cage's `/tmp` is a private tmpfs invisible\n\
+            to the host.",
     },
     Page {
         path: &["ssh-agent"],
@@ -2958,8 +2958,9 @@ pub(super) const PAGES: &[Page] = &[
             so `deny` and `readonly` apply from an untrusted project too. The two gated keys are\n\
             `scan_max_kb`, which raises how much of a file the content lens reads past, and\n\
             `git_writable`, which lifts the read-only default on what git reads in the project\n\
-            (`.git/hooks/`, `.git/config`, a `.git` file). Those defaults, and the project config\n\
-            and its mise files, are reported as protected by sbx itself. No launch, no nix.",
+            (`.git/hooks/`, `.git/config`, a `.git` file, `.git/modules/`). Those defaults, and the\n\
+            project config and its mise files, are reported as protected by sbx itself. No launch,\n\
+            no nix.",
     },
     Page {
         path: &["test", "proc"],
