@@ -300,6 +300,95 @@ fn a_busybox_held_open_for_writing_is_waited_out_rather_than_refused() {
     assert_eq!(held, busybox_runs_alone(&bwrap, tmp.path()));
 }
 
+/// An image made of nothing but a busybox and the directories a build cage mounts on, or `None` once
+/// the skip is said: `checking` names what is then not checked.
+fn busybox_image(bwrap: &Path, rootfs: &Path, checking: &str) -> Option<()> {
+    for dir in ["bin", "proc", "dev", "tmp", "etc"] {
+        std::fs::create_dir_all(rootfs.join(dir)).unwrap();
+    }
+    let Some(busybox) = crate::pathfind::find_on_path("busybox") else {
+        skip_incapable!("skipping {checking}: need busybox for a minimal image");
+        return None;
+    };
+    std::fs::copy(&busybox, rootfs.join("bin/busybox")).unwrap();
+    std::os::unix::fs::symlink("busybox", rootfs.join("bin/sh")).unwrap();
+    if let Err(said) = busybox_runs_alone(bwrap, rootfs) {
+        skip_incapable!("skipping {checking}: need a statically linked busybox ({said})");
+        return None;
+    }
+    Some(())
+}
+
+/// A distribution's `ca-certificates` package renames the bundle it assembled onto the standard
+/// name, which nothing may be mounted on for that to succeed. Before it does, a command has roots
+/// there to check a server against.
+#[test]
+fn a_command_finds_ca_roots_and_can_put_its_own_in_their_place() {
+    let Some(bwrap) = bwrap() else {
+        skip_incapable!("skipping the CA roots check: need bwrap and a usable userns");
+        return;
+    };
+    let tmp = crate::testutil::TmpDir::new();
+    let rootfs = tmp.join("rootfs");
+    if busybox_image(&bwrap, &rootfs, "the CA roots check").is_none() {
+        return;
+    }
+    let ca = tmp.join("ca.crt");
+    std::fs::write(&ca, b"sbx's roots\n").unwrap();
+    let layout = crate::store::Layout::under(tmp.path());
+    let network = crate::config::NetworkPolicy::Isolated;
+    let commands = [
+        "/bin/busybox cp /etc/ssl/certs/ca-certificates.crt /before",
+        "echo its own > /etc/ssl/certs/new",
+        "/bin/busybox mv -f /etc/ssl/certs/new /etc/ssl/certs/ca-certificates.crt",
+    ]
+    .map(String::from);
+    run(
+        &rootfs,
+        &inert(&commands, &bwrap, &ca, &layout, tmp.path(), &network),
+    )
+    .expect("the package's own bundle replaces sbx's");
+    let read = |path: &str| std::fs::read_to_string(rootfs.join(path)).unwrap();
+    assert_eq!(read("before"), "sbx's roots\n");
+    assert_eq!(read("etc/ssl/certs/ca-certificates.crt"), "its own\n");
+}
+
+/// Roots an image has are its own, a link among them, and one whose directory is a link is not
+/// written through: the link leads out of the tree, onto the host.
+#[test]
+fn ca_roots_go_only_where_an_image_has_none() {
+    let tmp = crate::testutil::TmpDir::new();
+    let ca = tmp.join("ca.crt");
+    std::fs::write(&ca, b"sbx's roots\n").unwrap();
+    let image = |name: &str| {
+        let certs = tmp.join(name).join("etc/ssl/certs");
+        std::fs::create_dir_all(&certs).unwrap();
+        (tmp.join(name), certs.join("ca-certificates.crt"))
+    };
+
+    let (bare, roots) = image("bare");
+    give_ca_roots(&bare, &ca).unwrap();
+    assert_eq!(std::fs::read(&roots).unwrap(), b"sbx's roots\n");
+
+    let (its_own, roots) = image("its-own");
+    std::fs::write(&roots, b"its own\n").unwrap();
+    give_ca_roots(&its_own, &ca).unwrap();
+    assert_eq!(std::fs::read(&roots).unwrap(), b"its own\n");
+
+    let outside = tmp.join("outside");
+    let (linked, roots) = image("linked");
+    std::os::unix::fs::symlink(&outside, &roots).unwrap();
+    give_ca_roots(&linked, &ca).unwrap();
+    assert!(!outside.exists(), "the link was written through");
+
+    std::fs::create_dir(&outside).unwrap();
+    let above = tmp.join("above");
+    std::fs::create_dir_all(above.join("etc/ssl")).unwrap();
+    std::os::unix::fs::symlink(&outside, above.join("etc/ssl/certs")).unwrap();
+    give_ca_roots(&above, &ca).unwrap();
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}
+
 #[test]
 fn a_build_cage_cannot_see_the_project() {
     // A build is not a launch. A command that could read the project could carry it into an image
@@ -313,19 +402,7 @@ fn a_build_cage_cannot_see_the_project() {
     let project = crate::testutil::TmpDir::new();
     std::fs::write(project.path().join("SECRET"), b"private\n").unwrap();
     let rootfs = tmp.join("rootfs");
-    for dir in ["bin", "proc", "dev", "tmp", "etc"] {
-        std::fs::create_dir_all(rootfs.join(dir)).unwrap();
-    }
-    let Some(busybox) = crate::pathfind::find_on_path("busybox") else {
-        skip_incapable!("skipping the build isolation check: need busybox for a minimal image");
-        return;
-    };
-    std::fs::copy(&busybox, rootfs.join("bin/busybox")).unwrap();
-    std::os::unix::fs::symlink("busybox", rootfs.join("bin/sh")).unwrap();
-    if let Err(said) = busybox_runs_alone(&bwrap, &rootfs) {
-        skip_incapable!(
-            "skipping the build isolation check: need a statically linked busybox ({said})"
-        );
+    if busybox_image(&bwrap, &rootfs, "the build isolation check").is_none() {
         return;
     }
 

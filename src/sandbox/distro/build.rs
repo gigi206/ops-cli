@@ -44,6 +44,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::sandbox::binds::{CAGE_CA_BUNDLE, DISTRO_BIN_DIRS};
+use crate::sandbox::cagedir;
 use crate::sandbox::spec::{Mount, NetPolicy, SandboxSpec};
 
 /// The wall-clock ceiling on one command. Generous, because installing a toolchain legitimately
@@ -57,6 +58,10 @@ const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 /// How often the runner checks for exit while enforcing [`BUILD_TIMEOUT`].
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
+/// Where a distribution's TLS clients look for certificate roots, as the directory in the tree and the
+/// file in it.
+const CA_ROOTS: (&str, &str) = ("etc/ssl/certs", "ca-certificates.crt");
+
 /// What a build needs from the launch that asked for it.
 ///
 /// Assembled by the caller because every field is something only a launch knows, and passing them
@@ -67,9 +72,9 @@ pub(crate) struct Context<'a> {
     pub(crate) commands: &'a [String],
     /// The `bwrap` this host launches cages with.
     pub(crate) bwrap: &'a Path,
-    /// sbx's own CA bundle, bound at the standard certificate paths so a command that fetches over
-    /// TLS has roots to check against. Under an allowlist it is also what the proxy's own
-    /// certificate is paired with.
+    /// sbx's own CA bundle, bound at [`CAGE_CA_BUNDLE`] and written into an image that has no roots of
+    /// its own ([`give_ca_roots`]), so a command that fetches over TLS has some to check against.
+    /// Under an allowlist it is also what the proxy's own certificate is paired with.
     pub(crate) ca_bundle: &'a Path,
     /// The egress the launch declared, applied unchanged.
     pub(crate) network: &'a crate::config::NetworkPolicy,
@@ -117,6 +122,8 @@ pub(crate) fn run(rootfs: &Path, ctx: &Context<'_>) -> io::Result<()> {
         ));
     }
 
+    give_ca_roots(rootfs, ctx.ca_bundle)?;
+
     // One proxy for the whole list rather than one per command: it is the *launch's* policy being
     // enforced, not each command's, and standing one up per command would multiply sockets under
     // the data directory for no property gained.
@@ -157,6 +164,36 @@ pub(crate) fn run(rootfs: &Path, ctx: &Context<'_>) -> io::Result<()> {
     Ok(())
 }
 
+/// Write sbx's certificate roots into an image that carries none at [`CA_ROOTS`], for a command that
+/// fetches over TLS.
+///
+/// A file of the tree rather than a mount over that name. A distribution's own `ca-certificates`
+/// package ends by renaming the bundle it assembled onto it, and the kernel refuses a rename onto a
+/// name something is mounted on (`EBUSY`), so every package that depends on it would fail to install.
+/// What is written is the public bundle, the same for every project the tree is shared by: the
+/// certificate of a build's proxy is bound elsewhere, and a launch mounts over this name.
+///
+/// An entry the image already has is left alone, a link included. So is an image that has a link
+/// above it: writing would follow it, and
+/// [`crate::sandbox::binds::create_distro_mountpoints`] says so once the commands have run, which
+/// are what can put a directory there.
+fn give_ca_roots(rootfs: &Path, ca_bundle: &Path) -> io::Result<()> {
+    let (dir, name) = CA_ROOTS;
+    let context =
+        |e: io::Error| io::Error::new(e.kind(), format!("cannot write `/{dir}/{name}`: {e}"));
+    let held = match cagedir::hold_under(rootfs, dir, 0o755) {
+        Ok(held) => held,
+        Err(e) if cagedir::wrong_kind_found(&e).is_some() => return Ok(()),
+        Err(e) => return Err(context(e)),
+    };
+    let mut roots = std::fs::File::open(ca_bundle).map_err(context)?;
+    match std::fs::File::create_new(cagedir::entry(&held, name.as_ref())?) {
+        Ok(mut file) => io::copy(&mut roots, &mut file).map(drop).map_err(context),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(context(e)),
+    }
+}
+
 /// Run one command, bounded.
 fn one(
     rootfs: &Path,
@@ -179,15 +216,13 @@ fn one(
         Mount::Tmpfs {
             dest: PathBuf::from("/tmp"),
         },
-        // Names to resolve and roots to check them against. Without the first, no command that
-        // downloads gets past DNS; without the second, none gets past the TLS handshake.
+        // Names to resolve and roots to check them against ([`give_ca_roots`] for the other place a
+        // client looks). Without the first, no command that downloads gets past DNS; without the
+        // second, none gets past the TLS handshake. The resolver stays a mount, although a command
+        // cannot then replace it: written into the tree, one host's would reach every launch.
         Mount::RoBindTry {
             src: PathBuf::from("/etc/resolv.conf"),
             dest: PathBuf::from("/etc/resolv.conf"),
-        },
-        Mount::RoBind {
-            src: ctx.ca_bundle.to_path_buf(),
-            dest: PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
         },
         Mount::RoBind {
             src: ctx.ca_bundle.to_path_buf(),

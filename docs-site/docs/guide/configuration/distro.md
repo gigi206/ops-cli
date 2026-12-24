@@ -132,8 +132,11 @@ sbx upgrade — distribution image
 
 ### What the build sees
 
-The tree, writable, and the minimum around it: a `/proc`, a `/dev`, a `/tmp`, the resolver
-configuration and the certificate roots. Not `/nix`, not a home, and above all **not the
+The tree, writable, and the minimum around it: a `/proc`, a `/dev`, a `/tmp`, the host's
+resolver configuration and certificate roots. An image that has no
+`/etc/ssl/certs/ca-certificates.crt` is given one, a file of the tree that the distribution's own
+`ca-certificates` package replaces when a command installs it. `/etc/resolv.conf` is mounted, so a
+command that replaces that file fails. Not `/nix`, not a home, and above all **not the
 project**: a build is not a launch, and a command that could read the project could carry it
 into an image other projects then share. No `[secret]` injection reaches it either.
 
@@ -259,8 +262,15 @@ A symlink *above* one of those paths is a different matter, and the unpack stops
 image whose `/etc` is a link, or that a `[distro] run` step leaves as one, would have every
 file `sbx` adds under it written wherever the link points, on the host and outside the tree.
 The layers are already refused this for their own members, and the paths `sbx` adds get the
-same answer. Every base image names these as real directories, so an image this refuses is
-one worth looking at.
+same answer. Most base images name these as real directories. openSUSE's does not: its
+`/etc/ssl/certs` is a link, so the unpack stops there and says so. A `[distro] run` step that puts
+a directory in its place gives a userland `sbx` can use:
+
+```toml
+[distro]
+from = "oci:registry.opensuse.org/opensuse/tumbleweed:latest"
+run  = ["rm /etc/ssl/certs && mkdir /etc/ssl/certs"]
+```
 
 ### How much an image may unpack to
 
