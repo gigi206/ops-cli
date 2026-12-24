@@ -443,6 +443,7 @@ description  Dump the reporting tables
 declared     /nix/store/…/pg_dump --schema-only {schema}
 declared in  project
 parameters   schema
+{schema}     matching ^[a-z_]+$; required
 timeout      60m00s
 max_output   65536  (sbx default)
 stdout       show
@@ -456,6 +457,11 @@ For an invocation that is over it reports what the log kept, how it ended, when,
 then the same declaration, because an invocation *is* its declaration plus what one run of it did.
 Naming an operation rather than an id gives the declaration alone.
 
+A field the declaration leaves out has no line, and neither has an empty one, but for `spawn = []`:
+it confines the command to itself, so it reads `(nothing beside the command)`. A line per parameter
+says what its value must satisfy. The variables the declaration fixes in `env` are shown by name
+(`env names`), never with their value.
+
 A [detached](#--detach) invocation reads as `state detached` while it runs, and once it is over its
 state is how it *ended* (`finished`, `stopped`, `timed out`) with a separate `detached yes` line, detaching is orthogonal to how an invocation ends, and that line is what says its result went to
 [`result`](#result) rather than to a caller.
@@ -463,7 +469,7 @@ state is how it *ended* (`finished`, `stopped`, `timed out`) with a separate `de
 **`declared in` is always here**, unlike the [listing's column](#list) which appears only when the
 rows disagree: a reader asking about *one* operation is often asking exactly that.
 
-**A value the operation did not set itself says where it came from**, in parentheses beside it. An
+**A ceiling the operation did not set itself says where it came from**, in parentheses beside it. An
 operation is composed of its own `[task.<name>]` block plus whatever
 [`[task.defaults]`](../configuration/task) it inherits, and those can live in different files, `declared in project` with a ceiling from your global `sbx.toml` is an ordinary situation, and being
 told only the block would send you to edit a file that does not contain the value you are reading:

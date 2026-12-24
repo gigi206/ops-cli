@@ -47,7 +47,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use crate::allowlist::{DefaultAction, EgressPolicy, Layer, Methods, Rule, RuleKind};
-use crate::config::{Bind, NetworkPolicy, ParamBound, TaskSpec};
+use crate::config::{Bind, NetworkPolicy, TaskSpec};
 use crate::proc_policy::{ProcMode, ProcPolicy};
 use crate::sandbox::fsmask::Expanded;
 
@@ -717,13 +717,7 @@ pub(crate) fn operations_section(tasks: &[TaskSpec]) -> String {
         }
         out.push('\n');
         for param in &task.params {
-            let bound = match &param.bound {
-                ParamBound::Pattern(p) => format!("matching {}", code(p)),
-                ParamBound::Choices(c) => format!(
-                    "one of {}",
-                    c.iter().map(|v| code(v)).collect::<Vec<_>>().join(", ")
-                ),
-            };
+            let bound = param.bound.describe(code);
             let required = match &param.default {
                 Some(d) => format!(", default {}", code(d)),
                 None => ", required".to_string(),
@@ -1393,7 +1387,7 @@ socket lacks the privilege it needs. Test connectivity with a TCP/HTTPS request,
 mod tests {
     use super::*;
     use crate::allowlist::{DefaultAction, EgressPolicy};
-    use crate::config::NetworkPolicy;
+    use crate::config::{NetworkPolicy, ParamBound};
     use std::path::PathBuf;
 
     /// Rules as a configuration writes them, for the destinations a run withdrew.

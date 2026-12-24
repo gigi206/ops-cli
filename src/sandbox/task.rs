@@ -2385,6 +2385,9 @@ fn shell_line(argv: &[String]) -> String {
         .join(" ")
 }
 
+/// How `sbx task show` reads `spawn = []`, which confines the command to itself.
+const NOTHING_ELSE: &str = "(nothing beside the command)";
+
 /// The declaration an invocation runs under, as ordered fields. Credential **names** only — a value
 /// is resolved per invocation and never kept, and the name is what a substituted value is reported
 /// as if it ever reaches the output.
@@ -2403,15 +2406,7 @@ fn declared_fields(task: &TaskSpec) -> Vec<(String, String)> {
         ("declared in".to_string(), task.origin.label()),
         (
             "parameters".to_string(),
-            list(
-                task.params
-                    .iter()
-                    .map(|p| match &p.default {
-                        Some(d) => format!("{} (default {d})", p.name),
-                        None => p.name.clone(),
-                    })
-                    .collect(),
-            ),
+            list(task.params.iter().map(|p| p.name.clone()).collect()),
         ),
         ("timeout_s".to_string(), task.timeout.as_secs().to_string()),
         // A ceiling the task did not set itself says which `[task.defaults]` it came from. Its own
@@ -2456,12 +2451,29 @@ fn declared_fields(task: &TaskSpec) -> Vec<(String, String)> {
         ("packages".to_string(), list(task.packages.clone())),
         (
             "spawn".to_string(),
+            // An empty list is the strictest form and an absent one is no supervision at all, so
+            // only the second may leave no line.
             match &task.spawn {
+                Some(names) if names.is_empty() => NOTHING_ELSE.to_string(),
                 Some(names) => list(names.clone()),
                 None => String::new(),
             },
         ),
+        ("unmask".to_string(), list(task.unmask.clone())),
+        // The names alone, and the key says so: a value is the declaration's to show, and may be
+        // one its author would not read out.
+        (
+            "env names".to_string(),
+            list(task.env.keys().cloned().collect()),
+        ),
         ("env_allow".to_string(), list(task.env_allow.clone())),
+        (
+            "nonce".to_string(),
+            match task.nonce {
+                true => "yes".to_string(),
+                false => String::new(),
+            },
+        ),
     ];
     // One row per program that has a node, keyed by the program so the rows read as the chain they
     // are — `spawn` says what the command may run, `git spawns` what git may run in turn. Placed
@@ -2473,6 +2485,19 @@ fn declared_fields(task: &TaskSpec) -> Vec<(String, String)> {
             .iter()
             .map(|(program, entries)| (format!("{program} spawns"), list(entries.clone())));
         out.splice(at + 1..at + 1, nodes);
+    }
+    // One row per parameter too, for what its value must satisfy: a pattern or a list of choices
+    // carries the comma the names are joined by.
+    if let Some(at) = out.iter().position(|(k, _)| k == "parameters") {
+        let bounds = task.params.iter().map(|p| {
+            let bound = p.bound.describe(str::to_string);
+            let says = match &p.default {
+                Some(d) => format!("{bound}; default {d}"),
+                None => format!("{bound}; required"),
+            };
+            (format!("{{{}}}", p.name), says)
+        });
+        out.splice(at + 1..at + 1, bounds);
     }
     // An empty field is left out rather than shown as a blank: this is read as prose, and a page of
     // "network:" with nothing after it says less than its absence does.

@@ -2614,3 +2614,52 @@ fn a_task_cage_names_the_project_to_its_mise_as_ignored() {
         );
     }
 }
+
+/// `sbx task show` holds a declaration in full: what each parameter's value must satisfy, whether
+/// the command may run anything beside itself, the masks lifted for it, and the names of its fixed
+/// variables, whose values stay out.
+#[test]
+fn a_declaration_is_shown_with_its_bounds_and_its_confinement() {
+    use crate::config::{ParamBound, TaskParam};
+    let mut spec = task();
+    spec.params = vec![
+        TaskParam {
+            name: "table".into(),
+            bound: ParamBound::Pattern("^[a-z]+$".into()),
+            default: None,
+        },
+        TaskParam {
+            name: "at".into(),
+            bound: ParamBound::Choices(vec!["staging".into(), "prod".into()]),
+            default: Some("staging".into()),
+        },
+    ];
+    spec.unmask = vec![".pgpass".into()];
+    spec.env = [("PGAPPNAME".to_string(), "not-for-show".to_string())].into();
+    spec.nonce = true;
+    spec.spawn = Some(Vec::new());
+    let fields = declared_fields(&spec);
+    let field = |key: &str| {
+        let found = fields.iter().find(|(k, _)| k == key);
+        found.map(|(_, v)| v.as_str())
+    };
+    assert_eq!(field("parameters"), Some("table, at"));
+    assert_eq!(field("{table}"), Some("matching ^[a-z]+$; required"));
+    assert_eq!(field("{at}"), Some("one of staging, prod; default staging"));
+    assert_eq!(field("spawn"), Some(NOTHING_ELSE));
+    assert_eq!(field("unmask"), Some(".pgpass"));
+    assert_eq!(field("env names"), Some("PGAPPNAME"));
+    assert_eq!(field("nonce"), Some("yes"));
+    assert!(
+        fields.iter().all(|(_, v)| !v.contains("not-for-show")),
+        "{fields:?}"
+    );
+
+    spec.spawn = None;
+    spec.nonce = false;
+    let absent = declared_fields(&spec);
+    assert!(
+        absent.iter().all(|(k, _)| k != "spawn" && k != "nonce"),
+        "no supervision and no nonce are not said as one: {absent:?}"
+    );
+}
