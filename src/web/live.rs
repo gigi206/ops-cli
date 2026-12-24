@@ -112,9 +112,13 @@ enum Said {
     Programs(Vec<proc_control::ParkedView>),
 }
 
-/// What runs now, and what waits. A session that was reached and did not say what it has parked is
-/// named in `unread`, so that the page never takes it for one with nothing parked.
-pub(super) fn now(data_dir: &Path) -> Answer {
+/// What runs now, and what waits, under `data_dir` or, with none, nowhere. A session that was reached
+/// and did not say what it has parked is named in `unread`, so that the page never takes it for one
+/// with nothing parked.
+pub(super) fn now(data_dir: Option<&Path>) -> Answer {
+    let Some(data_dir) = data_dir else {
+        return Ok(json!({ "sessions": [], "requests": [], "programs": [], "unread": [] }));
+    };
     let sessions = live_sessions(data_dir)?;
     // A session can hold requests with no record of it, and is then found by its socket alone.
     let holding = control::session_pids(data_dir);
@@ -1300,7 +1304,7 @@ pub(super) mod tests {
         let silent = [1 << 30, (1 << 30) + 1, (1 << 30) + 2, (1 << 30) + 3];
         let _held = silent.map(|pid| bound(&control::control_socket(data.path(), pid)));
         let asked = Instant::now();
-        let Ok(now) = now(data.path()) else {
+        let Ok(now) = now(Some(data.path())) else {
             panic!("the sessions are listed");
         };
         assert!(asked.elapsed() < SAYS_WITHIN * 3, "{:?}", asked.elapsed());

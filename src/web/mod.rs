@@ -30,6 +30,7 @@ mod storage;
 mod tasks;
 mod terminal;
 mod told;
+mod volume;
 
 use std::io::{BufRead as _, IsTerminal as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -126,7 +127,8 @@ pub(crate) fn serve(port: u16, open: bool, project: PathBuf) -> ExitCode {
         project,
         state: api::State::new(
             crate::store::Layout::from_env().map(|layout| layout.data_dir().to_path_buf()),
-        ),
+        )
+        .keeping(volume::Kept::here()),
         answering: AtomicUsize::new(0),
         stranger_told: AtomicBool::new(false),
     });

@@ -21,6 +21,8 @@ use super::counts::tests::counted;
 use super::finished::tests::Was;
 use super::live::tests::Machine;
 use super::tasks::tests::{offers, task};
+use super::volume::Kept;
+use super::volume::tests::{able, unable, written};
 use super::*;
 use crate::sandbox;
 use crate::sandbox::control::{HttpVer, LogVerdict, Plane, Proto, RpcKind, Verdict};
@@ -79,7 +81,8 @@ impl Stage {
         })
     }
 
-    /// [`Self::open`], on the data directory `sets` answers.
+    /// [`Self::open`], on the data directory `sets` answers, which is the plain one unless a record
+    /// in that of the desk names a volume.
     fn on(sets: impl FnOnce(&Desk) -> PathBuf) -> Option<Self> {
         let Some(exe) = browser::installed() else {
             skip_incapable!("skipping a test of the console's page: no Chrome is on PATH");
@@ -88,11 +91,21 @@ impl Stage {
         let place = Place::take();
         let desk = Desk::new();
         let data = sets(&desk);
+        let lacks = if desk.project().join("unable").exists() {
+            unable
+        } else {
+            able
+        };
+        let base = match crate::storage::read_pointer(&desk.data_dir()) {
+            Ok(None) => data.clone(),
+            _ => desk.data_dir(),
+        };
+        let kept = Kept::under(base, written, lacks);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let console = Arc::new(Console {
             gate: Gate::new(listener.local_addr().unwrap().port()),
             project: desk.project(),
-            state: api::State::starting_with(Some(data), "/bin/sh".into()),
+            state: api::State::starting_with(Some(data), "/bin/sh".into()).keeping(kept),
             answering: AtomicUsize::new(0),
             stranger_told: AtomicBool::new(false),
         });
@@ -1668,4 +1681,162 @@ esac"#
         store.display(),
         key(&kept)
     ));
+}
+
+/// A `sbx storage` that keeps its records as the real one does, with the folder the volume is on
+/// written in its file. `$plain` is the plain directory.
+const STORAGE: &str = r#"
+plain=$(cat plain)
+echo "asked: $*"
+case "$1" in
+  init) echo out > "$3" ;;
+  migrate|use) echo "$plain-in-it" > "$3"; printf 'image = "%s"\n' "$3" > "$plain/storage.toml" ;;
+  unuse) rm "$plain/storage.toml" ;;
+  down) echo out > v.btrfs; rm -r "$plain-in-it" ;;
+  up) [ ! -e stuck ] || { echo "no loop device"; exit 1; }; echo "$plain-in-it" > v.btrfs; mkdir "$plain-in-it" ;;
+esac"#;
+
+fn keeps_records(desk: &Desk) {
+    std::fs::create_dir_all(desk.data_dir()).unwrap();
+    std::fs::write(desk.project().join("storage"), STORAGE).unwrap();
+    std::fs::write(
+        desk.project().join("plain"),
+        desk.data_dir().to_str().unwrap(),
+    )
+    .unwrap();
+}
+
+/// The strip every page has once the data is somewhere else, as it reads.
+const STRIP: &str = "(document.querySelector('.moved:not([hidden])')?.innerText ?? '')";
+
+#[test]
+fn a_volume_is_created_and_the_data_moved_into_it_from_the_page() {
+    let Some(mut stage) = Stage::open(|desk| {
+        keeps_records(desk);
+        std::fs::create_dir(desk.data_dir().join("store")).unwrap();
+    }) else {
+        return;
+    };
+    let image = stage.desk.project().join("v.btrfs").display().to_string();
+    let plain = stage.desk.data_dir().display().to_string();
+    let page = &mut stage.browser;
+    page.goes("#/storage");
+    page.fills("File", "v.btrfs");
+    page.presses("Create it");
+    page.reads("give the image's absolute path");
+    page.fills("File", &image);
+    page.fills("It can grow to", "20G");
+    page.clicks(
+        "[...document.querySelectorAll('.page summary')].find((el) => el.textContent === 'Less common')",
+    );
+    page.fills("Label", "mine");
+    page.clicks("document.querySelector('.more input[type=checkbox]')");
+    assert_eq!(page.wrong(), Vec::<String>::new());
+    page.presses("Create it");
+    page.reads("The volume is created");
+    page.reads(&format!(
+        "asked: init --image {image} --size 20G --label mine --metadata-dup"
+    ));
+
+    // The folder holds data, which the volume would hide: it goes with it.
+    page.presses("Have sbx use it…");
+    page.until("sbx.text('dialog h2') === 'Move the data into the volume?'");
+    page.until(&format!("sbx.text('dialog').includes({plain:?})"));
+    assert_eq!(page.wrong(), Vec::<String>::new());
+    page.agrees("Move it");
+    page.reads("The data is in the volume");
+    page.reads(&format!("asked: migrate --image {image}"));
+
+    // This console reads the former place, and says so wherever the person goes.
+    page.until(&format!("{STRIP}.includes('run sbx web again')"));
+    page.goes("#/sessions");
+    page.until(&format!("{STRIP}.includes('run sbx web again')"));
+    assert_eq!(page.wrong(), Vec::<String>::new());
+    page.sized(375, 820, false);
+    assert_eq!(page.wrong(), Vec::<String>::new());
+    page.sized(1280, 820, false);
+    page.goes("#/storage");
+    page.presses("Done");
+    page.reads("Nothing is lost");
+    assert_eq!(
+        page.tells("document.querySelectorAll('.page button').length"),
+        0
+    );
+}
+
+#[test]
+fn an_empty_folder_gives_way_to_a_volume_that_exists() {
+    let Some(mut stage) = Stage::open(|desk| {
+        keeps_records(desk);
+        std::fs::write(desk.project().join("unable"), "").unwrap();
+    }) else {
+        return;
+    };
+    let image = stage.desk.project().join("v.btrfs").display().to_string();
+    let page = &mut stage.browser;
+    page.goes("#/storage");
+    // It can be tried all the same: the person may know more than what was looked at.
+    page.reads("This machine cannot mount one: loop devices are unavailable (/dev/loop-control).");
+    page.sized(375, 820, true);
+    assert_eq!(page.wrong(), Vec::<String>::new());
+    page.sized(1280, 820, false);
+    page.presses("One that exists");
+    page.fills("File", &image);
+    page.presses("Use it…");
+    page.until("sbx.text('dialog h2') === 'Keep the data in the volume?'");
+    page.agrees("Cancel");
+    page.until("!sbx.named('Use it…').disabled");
+    page.presses("Use it…");
+    page.agrees("Use it");
+    page.reads("sbx keeps its data in the volume");
+    page.reads(&format!("asked: use --image {image}"));
+}
+
+#[test]
+fn a_volume_is_detached_mounted_again_and_left_from_the_page() {
+    let Some(mut stage) = Stage::on(|desk| {
+        keeps_records(desk);
+        let (image, on) = (
+            desk.project().join("v.btrfs"),
+            format!("{}-in-it", desk.data_dir().display()),
+        );
+        std::fs::write(&image, &on).unwrap();
+        crate::storage::write_pointer(&desk.data_dir(), &image).unwrap();
+        std::fs::create_dir_all(&on).unwrap();
+        on.into()
+    }) else {
+        return;
+    };
+    let project = stage.desk.project();
+    let page = &mut stage.browser;
+    page.goes("#/storage");
+    page.presses("Detach the volume…");
+    page.agrees("Detach it");
+    page.reads("The volume is detached");
+    page.reads("asked: down");
+    page.until(&format!("{STRIP}.includes('not mounted')"));
+    page.goes("#/sessions");
+    page.clicks("document.querySelector('.moved a')");
+    page.presses("Done");
+    page.until("sbx.named('Mount the volume')");
+    assert_eq!(page.wrong(), Vec::<String>::new());
+    std::fs::write(project.join("stuck"), "").unwrap();
+    page.presses("Mount the volume");
+    page.reads("The volume was not mounted");
+    page.reads("no loop device");
+    std::fs::remove_file(project.join("stuck")).unwrap();
+    page.presses("Back");
+    page.presses("Mount the volume");
+    page.reads("The volume is mounted");
+    page.until(&format!("{STRIP} === ''"));
+    page.presses("Done");
+
+    // What was read before is read again, with nothing to start anew.
+    page.presses("Go back to a plain folder…");
+    page.until("sbx.text('dialog').includes('It holds nothing')");
+    assert_eq!(page.wrong(), Vec::<String>::new());
+    page.agrees("Go back");
+    page.reads("sbx keeps its data in the plain folder");
+    page.reads("asked: unuse");
+    page.until(&format!("{STRIP}.includes('run sbx web again')"));
 }

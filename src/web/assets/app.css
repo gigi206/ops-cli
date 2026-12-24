@@ -155,7 +155,7 @@ textarea { resize: vertical; min-height: 9rem; line-height: 1.55; }
 /* The frame: a bar, the map, the page, and the file beside it. */
 .shell {
   display: grid;
-  grid-template: "bar bar bar" 3.5rem "map page file" 1fr / 14.5rem minmax(0, 1fr) minmax(21rem, 27vw);
+  grid-template: "bar bar bar" 3.5rem "note note note" auto "map page file" 1fr / 14.5rem minmax(0, 1fr) minmax(21rem, 27vw);
   height: 100vh;
   height: 100dvh;
 }
@@ -182,6 +182,8 @@ kbd { font: 500 0.75rem var(--mono); color: var(--muted); border: 1px solid var(
 a.trust { text-decoration: none; }
 .trust.waits { background: var(--waiting-soft); color: var(--waiting-strong); font-weight: 600; }
 .menu-button { display: none; }
+.moved { grid-area: note; background: var(--waiting-soft); color: var(--waiting-strong); padding: 0.55rem 1.1rem; overflow-wrap: anywhere; }
+.moved a { color: inherit; margin-left: 0.6rem; }
 
 .map { grid-area: map; overflow-y: auto; padding: 1rem 0.75rem 2rem; border-right: 1px solid var(--line); }
 .map section + section { margin-top: 1.15rem; }
@@ -228,6 +230,7 @@ a.trust { text-decoration: none; }
 /* One setting. */
 .fields { margin-top: 1.9rem; display: grid; gap: 1.75rem; }
 .fields > div > .fields { margin-top: 0; }
+.go .notice { margin: 0 0 1rem; }
 /* Short fields side by side where there is room for two. */
 .duo { grid-template-columns: repeat(auto-fit, minmax(min(17rem, 100%), 1fr)); gap: 1.35rem 1.5rem; align-items: start; }
 .duo > .whole { grid-column: 1 / -1; }
@@ -594,7 +597,7 @@ dialog > input:focus { outline: none; border-color: var(--line-strong); }
 @media (pointer: coarse) { .touch ~ .hint { display: none; } }
 .terminal.rung { animation: rung 0.35s; }
 /* With the window to itself, all that stands beside it is one row. */
-[data-full] :is(.bar, .map, .ink-pane, .sheet-button), [data-full] .activity > :is(.lead, .hint) { display: none; }
+[data-full] :is(.bar, .moved, .map, .ink-pane, .sheet-button), [data-full] .activity > :is(.lead, .hint) { display: none; }
 html[data-full] .shell { grid-template: "page" 1fr / minmax(0, 1fr); }
 [data-full] .page:has(> .activity) { padding: 0.45rem 0.6rem 0.5rem; background: var(--stone); color: var(--stone-ink); }
 [data-full] .titled { flex-wrap: nowrap; }
@@ -617,7 +620,7 @@ html[data-full] .shell { grid-template: "page" 1fr / minmax(0, 1fr); }
 .toast :focus-visible { outline-color: var(--paper); }
 
 @media (max-width: 1080px) {
-  .shell, .shell.no-file { grid-template: "bar bar" 3.5rem "map page" 1fr / 13rem minmax(0, 1fr); }
+  .shell, .shell.no-file { grid-template: "bar bar" 3.5rem "note note" auto "map page" 1fr / 13rem minmax(0, 1fr); }
   .ink-pane { position: fixed; inset: auto 0 0 0; height: min(72vh, 40rem); z-index: 5; translate: 0 100%; transition: translate 0.18s ease-out; visibility: hidden; border-top: 1px solid var(--stone-line); }
   .ink-pane.open { translate: 0 0; visibility: visible; }
   .close-sheet { display: inline-flex; }
@@ -625,7 +628,7 @@ html[data-full] .shell { grid-template: "page" 1fr / minmax(0, 1fr); }
 }
 @media (max-width: 720px) {
   .facts.reach { grid-template-columns: 6.5rem 1fr; }
-  .shell, .shell.no-file { grid-template: "bar" 3.5rem "page" 1fr / minmax(0, 1fr); }
+  .shell, .shell.no-file { grid-template: "bar" 3.5rem "note" auto "page" 1fr / minmax(0, 1fr); }
   .menu-button { display: inline-flex; }
   .map { position: fixed; inset: 3.5rem auto 0 0; width: min(17rem, 85vw); background: var(--paper); z-index: 6; translate: -100% 0; visibility: hidden; transition: translate 0.18s ease-out; }
   .map.open { translate: 0 0; visibility: visible; }

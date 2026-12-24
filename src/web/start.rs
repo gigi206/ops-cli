@@ -19,6 +19,7 @@ use super::http::Response;
 use super::live::OnSession;
 use super::runs::{Asked, Ended, Kind, Runs, Seen};
 use super::terminal::{self, Size, Terminals};
+use super::volume::Kept;
 use super::{live, output};
 use crate::cli::app::launch_args;
 use crate::cli::session::last_header_at;
@@ -123,7 +124,7 @@ pub(super) struct Attach {
 }
 
 /// Start a session, or say why nothing was run.
-pub(super) fn start(runs: &Runs, terminals: &Terminals, args: &Start) -> Answer {
+pub(super) fn start(runs: &Runs, terminals: &Terminals, kept: &Kept, args: &Start) -> Answer {
     let unfit = |why: &str| Err(Response::refusal(422, why));
     let project = project_dir(&args.project)?;
     let first = args.words.first();
@@ -165,12 +166,20 @@ pub(super) fn start(runs: &Runs, terminals: &Terminals, args: &Start) -> Answer 
     flags.extend(once.map(|(flag, value)| format!("{flag}={value}")));
     let words = launch_args(args.app.as_deref(), &args.words, &flags);
     if let Some(size) = args.terminal {
+        // It would run from a place the data is leaving.
+        if runs.under_way(Kind::Volume) {
+            let why = "the volume of sbx is being changed: start it once that has ended";
+            return Err(Response::refusal(409, why));
+        }
         let id = terminals.open(terminal::Asked {
             project,
             what,
             of,
             args: words,
             size,
+            // The first launch in a terminal adopts a volume, where this console would not find its
+            // session. A directory that is named is kept.
+            data_dir: kept.plain().map(Path::to_path_buf),
         })?;
         return Ok(json!({ "terminal": id }));
     }
@@ -202,6 +211,7 @@ pub(super) fn attach(data_dir: &Path, terminals: &Terminals, args: &Attach) -> A
         of: json!({ "session": session.pid, "start": session.start_ticks.to_string() }),
         args: ["session", "attach", &pid].map(OsString::from).into(),
         size: args.terminal,
+        data_dir: None,
     })?;
     Ok(json!({ "terminal": id }))
 }

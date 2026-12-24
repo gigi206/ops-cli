@@ -1626,7 +1626,9 @@ pub(super) const PAGES: &[Page] = &[
             nothing uses any more is looked for, then removed when you agree, as `sbx gc`,\n\
             `sbx projects rm` and `sbx app prune` do it. What the home of an app holds is\n\
             listed, one part of it is removed, or the app with all of it, as `sbx app rm\n\
-            --purge` does it. Moving the data or its volume is left to `sbx storage`.\n\n\
+            --purge` does it. The data is moved into a volume, which is also detached\n\
+            and left, as `sbx storage` does it: the console has to be started again once the\n\
+            data is somewhere else.\n\n\
             The plugins are listed with what each may reach, installed from a signed store or\n\
             from a directory, brought to the version their store lists, and removed, as\n\
             `sbx plugins` does it. A store is given the new key its author tells, and a\n\

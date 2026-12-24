@@ -125,6 +125,71 @@ pub(crate) fn storage_cmd(args: &[OsString]) -> ExitCode {
     }
 }
 
+/// Whether the data directory `dir` holds data, which adopting a volume would hide.
+pub(crate) fn holds_data(dir: &Path) -> bool {
+    !occupied_subtrees(dir).is_empty()
+}
+
+/// What a caller of [`storage_args`] asks of a volume, named by its file.
+#[derive(Clone, Copy)]
+pub(crate) enum Ask<'a> {
+    /// Create one that can grow to `size`, whose metadata is written `twice` or once.
+    Create {
+        image: &'a str,
+        size: &'a str,
+        label: Option<&'a str>,
+        twice: bool,
+    },
+    /// Copy the data into it, and keep it there from then on.
+    Migrate(&'a str),
+    /// Keep the data in it from now on.
+    Use(&'a str),
+    /// Keep the data in the plain directory again.
+    Unuse,
+    /// Mount the one that is followed.
+    Up,
+    /// Unmount and detach the one that is followed.
+    Down,
+}
+
+/// The arguments of `sbx` that do what is asked, for a process that runs it, or what is wrong with
+/// a path, a size or a label in it: none of them can be taken for an option. The verbs still judge
+/// what they are given.
+pub(crate) fn storage_args(ask: Ask<'_>) -> Result<Vec<OsString>, String> {
+    let file = |image: &str| {
+        storage::pointer_can_name(Path::new(image))?;
+        Ok::<_, String>(vec!["--image".to_string(), image.to_string()])
+    };
+    let (verb, options) = match ask {
+        Ask::Create {
+            image,
+            size,
+            label,
+            twice,
+        } => {
+            storage::parse_size(size)?;
+            let mut options = file(image)?;
+            options.extend(["--size".into(), size.into()]);
+            if let Some(label) = label {
+                storage::check_label(label)?;
+                if label.starts_with('-') {
+                    return Err("a label does not begin with a dash".to_string());
+                }
+                options.extend(["--label".into(), label.into()]);
+            }
+            options.extend(twice.then(|| "--metadata-dup".into()));
+            ("init", options)
+        }
+        Ask::Migrate(image) => ("migrate", file(image)?),
+        Ask::Use(image) => ("use", file(image)?),
+        Ask::Unuse => ("unuse", Vec::new()),
+        Ask::Up => ("up", Vec::new()),
+        Ask::Down => ("down", Vec::new()),
+    };
+    let line = ["storage".to_string(), verb.to_string()].into_iter();
+    Ok(line.chain(options).map(OsString::from).collect())
+}
+
 /// Pull the options these verbs share out of an argument list.
 #[derive(Debug)]
 struct Opts {
@@ -136,13 +201,26 @@ struct Opts {
     force: bool,
 }
 
+/// The options each verb of `sbx storage` reads.
+const READ_BY: &[(&str, &[&str])] = &[
+    ("init", &["--image", "--size", "--label", "--metadata-dup"]),
+    ("status", &["--image", "--json"]),
+    ("up", &["--image"]),
+    ("down", &["--image"]),
+    ("use", &["--image", "--force"]),
+    ("migrate", &["--image", "--force"]),
+    ("unuse", &[]),
+];
+
 /// Parse the options of one `storage` verb, admitting only the ones that verb reads.
 ///
 /// The options are shared by the parser and were accepted by every verb, so `sbx storage use
 /// --size 50G` exited 0 having ignored the size, and `sbx storage status --force` was taken for a
 /// command. An option a verb never reads is a question about a different verb, and answering it
 /// with silence reads as agreement.
-fn parse_opts_for(args: Vec<OsString>, verb: &str, permitted: &[&str]) -> Result<Opts, String> {
+fn parse_opts_for(args: Vec<OsString>, verb: &str) -> Result<Opts, String> {
+    let reads = READ_BY.iter().find(|(name, _)| *name == verb);
+    let permitted = reads.map_or(&[][..], |(_, options)| *options);
     let opts = parse_opts(args)?;
     for (flag, present) in [
         ("--image", opts.image.is_some()),
@@ -255,11 +333,7 @@ const FOLLOWED_IMAGE_GONE: &str = "sbx is set to use it, and every command that 
      stops until the image is back; `sbx storage unuse` goes back to the plain directory";
 
 fn init(args: Vec<OsString>) -> ExitCode {
-    let opts = match parse_opts_for(
-        args,
-        "init",
-        &["--image", "--size", "--label", "--metadata-dup"],
-    ) {
+    let opts = match parse_opts_for(args, "init") {
         Ok(o) => o,
         Err(e) => return fail_usage(e),
     };
@@ -318,7 +392,7 @@ fn init(args: Vec<OsString>) -> ExitCode {
 }
 
 fn up(args: Vec<OsString>) -> ExitCode {
-    let opts = match parse_opts_for(args, "up", &["--image"]) {
+    let opts = match parse_opts_for(args, "up") {
         Ok(o) => o,
         Err(e) => return fail_usage(e),
     };
@@ -354,7 +428,7 @@ fn up(args: Vec<OsString>) -> ExitCode {
 }
 
 fn down(args: Vec<OsString>) -> ExitCode {
-    let opts = match parse_opts_for(args, "down", &["--image"]) {
+    let opts = match parse_opts_for(args, "down") {
         Ok(o) => o,
         Err(e) => return fail_usage(e),
     };
@@ -396,7 +470,7 @@ fn down(args: Vec<OsString>) -> ExitCode {
 /// `sbx storage use`: record that sbx's data lives in the volume, so every later command
 /// mounts and follows it with nothing to remember.
 fn use_volume(args: Vec<OsString>) -> ExitCode {
-    let opts = match parse_opts_for(args, "use", &["--image", "--force"]) {
+    let opts = match parse_opts_for(args, "use") {
         Ok(o) => o,
         Err(e) => return fail_usage(e),
     };
@@ -504,7 +578,7 @@ fn use_refusal(dir: &Path, image: &Path, force: bool) -> Option<String> {
 /// single atomic write; and only then is the original set aside, under a name that says what
 /// it is. An interruption before the switch leaves the installation exactly as it was.
 fn migrate(args: Vec<OsString>) -> ExitCode {
-    let opts = match parse_opts_for(args, "migrate", &["--image", "--force"]) {
+    let opts = match parse_opts_for(args, "migrate") {
         Ok(o) => o,
         Err(e) => return fail_usage(e),
     };
@@ -860,7 +934,7 @@ fn move_entries(dir: &Path, to: &Path, skip: &[&str]) -> std::io::Result<bool> {
 fn unuse_volume(args: Vec<OsString>) -> ExitCode {
     // Parsed for its validation alone: `unuse` clears the pointer wherever it is, so none of
     // the shared options bear on it — but a mistyped one must still be an error, not ignored.
-    if let Err(e) = parse_opts_for(args, "unuse", &[]) {
+    if let Err(e) = parse_opts_for(args, "unuse") {
         return fail_usage(e);
     }
     let dir = match default_dir() {
@@ -1137,7 +1211,7 @@ pub(crate) fn status_view(image: Option<PathBuf>) -> Result<StatusView, String> 
 }
 
 fn status(args: Vec<OsString>) -> ExitCode {
-    let opts = match parse_opts_for(args, "status", &["--image", "--json"]) {
+    let opts = match parse_opts_for(args, "status") {
         Ok(o) => o,
         Err(e) => return fail_usage(e),
     };
@@ -1585,6 +1659,66 @@ fn adopt_refusal(default_dir: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Each verb reads back what was asked, and takes the options it is given.
+    #[test]
+    fn what_is_built_for_a_verb_is_what_it_reads() {
+        let image = "/work/v.btrfs";
+        let read = |ask: Ask<'_>| {
+            let line = storage_args(ask).unwrap();
+            assert_eq!(line[0], "storage");
+            let verb = line[1].to_str().unwrap().to_owned();
+            (parse_opts_for(line[2..].to_vec(), &verb).unwrap(), verb)
+        };
+        for (label, twice) in [(None, false), (Some("mine"), true)] {
+            let ask = Ask::Create {
+                image,
+                size: "20G",
+                label,
+                twice,
+            };
+            let (opts, verb) = read(ask);
+            assert_eq!(verb, "init");
+            assert_eq!(opts.image.as_deref(), Some(Path::new(image)));
+            assert_eq!(opts.size.as_deref(), Some("20G"));
+            assert_eq!((opts.label.as_deref(), opts.metadata_dup), (label, twice));
+        }
+        for (ask, is) in [(Ask::Migrate(image), "migrate"), (Ask::Use(image), "use")] {
+            let (opts, verb) = read(ask);
+            assert_eq!(verb, is);
+            assert_eq!(opts.image.as_deref(), Some(Path::new(image)));
+        }
+        for (ask, is) in [(Ask::Unuse, "unuse"), (Ask::Up, "up"), (Ask::Down, "down")] {
+            assert_eq!(read(ask).1, is);
+        }
+    }
+
+    #[test]
+    fn what_no_verb_could_take_builds_nothing() {
+        let create = |image, size, label| {
+            storage_args(Ask::Create {
+                image,
+                size,
+                label,
+                twice: false,
+            })
+        };
+        for refused in [
+            storage_args(Ask::Use("v.btrfs")),
+            storage_args(Ask::Use("--force")),
+            storage_args(Ask::Migrate("")),
+            storage_args(Ask::Migrate("/work/a\"b")),
+            create("v.btrfs", "20G", None),
+            create("/v", "--force", None),
+            create("/v", "", None),
+            create("/v", "1", None),
+            create("/v", "20G", Some("--metadata-dup")),
+            create("/v", "20G", Some("")),
+            create("/v", "20G", Some("a/b")),
+        ] {
+            assert!(refused.is_err(), "{refused:?}");
+        }
+    }
+
     /// The paths these pages print are written out. The data directory is where the environment
     /// puts it and the image is the one `--image` named, so a line break, an escape sequence or a
     /// line separator in either would start a line, or reach the terminal, as sbx's own. One row per
@@ -2028,22 +2162,22 @@ mod tests {
     fn a_verb_refuses_an_option_it_does_not_read() {
         let v = |a: &[&str]| -> Vec<OsString> { a.iter().map(OsString::from).collect() };
 
-        let err = parse_opts_for(v(&["--size", "50G"]), "use", &["--image", "--force"])
-            .expect_err("`use` does not read a size");
+        let err =
+            parse_opts_for(v(&["--size", "50G"]), "use").expect_err("`use` does not read a size");
         assert!(
             err.contains("--size") && err.contains("storage use"),
             "{err}"
         );
         assert!(
-            parse_opts_for(v(&["--force"]), "status", &["--image", "--json"]).is_err(),
+            parse_opts_for(v(&["--force"]), "status").is_err(),
             "`status` does not act on anything, so it takes no `--force`"
         );
         assert!(
-            parse_opts_for(v(&["--image", "/vol/a"]), "unuse", &[]).is_err(),
+            parse_opts_for(v(&["--image", "/vol/a"]), "unuse").is_err(),
             "`unuse` reads no option at all"
         );
         assert!(
-            parse_opts_for(v(&["--metadata-dup"]), "use", &["--image", "--force"]).is_err(),
+            parse_opts_for(v(&["--metadata-dup"]), "use").is_err(),
             "the metadata profile is chosen when a volume is formatted, which `use` never does"
         );
 
@@ -2051,14 +2185,13 @@ mod tests {
         let o = parse_opts_for(
             v(&["--image", "/vol/a", "--size", "50G", "--metadata-dup"]),
             "init",
-            &["--image", "--size", "--label", "--metadata-dup"],
         )
         .expect("`init` reads all four");
         assert_eq!(
             (o.image.as_deref(), o.size.as_deref(), o.metadata_dup),
             (Some(Path::new("/vol/a")), Some("50G"), true)
         );
-        assert!(parse_opts_for(v(&["--json"]), "status", &["--image", "--json"]).is_ok());
+        assert!(parse_opts_for(v(&["--json"]), "status").is_ok());
     }
 
     #[test]

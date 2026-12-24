@@ -513,8 +513,39 @@ what you had measured. A check can be stopped, but a removal goes on to its end.
 - The console frees room for one thing at a time, and not while a session is being started, an
   upgrade is under way or a [plugin](#plugins) or its store is being changed.
 
-What stays in the terminal: [`sbx storage`](storage), which moves the data and its volume, and the
-sizes each part [holds alone](store#what-each-subtree-holds-alone---shared).
+What stays in the terminal: the sizes each part
+[holds alone](store#what-each-subtree-holds-alone---shared).
+
+### The volume
+
+The data can be kept in a [volume](storage): one file, compressed, that grows with what is written in
+it. **A volume for the data**, at the end of the page, creates one and has `sbx` use it.
+
+| Button | What it runs |
+|---|---|
+| **Create it** | [`sbx storage init`](storage#adopting-a-volume), with the file, the size and the label you give |
+| **Move the data into it**, when the folder holds data | [`sbx storage migrate`](storage#adopting-a-volume) |
+| **Use it**, when it holds none | [`sbx storage use`](storage#adopting-a-volume) |
+| **Go back to a plain folder** | [`sbx storage unuse`](storage#releasing-it) |
+| **Detach the volume** | [`sbx storage down`](storage#releasing-it) |
+| **Mount the volume**, once it is detached | [`sbx storage up`](storage#mounting-is-automatic) |
+
+- The data stays where it is while a session runs or a terminal of the page is open: stop them first.
+- The page never passes `--force`. A volume that holds data already, or a folder whose data would be
+  left behind, is refused, and is settled from a terminal.
+- A session started in a terminal of the page never has a volume
+  [adopted for it](storage#adopted-on-first-launch), as the first one of a terminal can: this console
+  would not find it there. It is created here when you ask for it.
+- Going back to a plain folder moves nothing: the volume keeps what it holds.
+- Moving the data copies and checks all of it, which can take minutes. Until then the former folder
+  is the one in use, and it is set aside afterwards, not deleted.
+- With [`SBX_DATA_DIR`](../reference/environment-variables#sbx_data_dir) set, the console reads the
+  folder it names and offers no volume.
+
+A console reads the data from the place it finds when it starts. Once the data is somewhere else,
+whether you moved it from the page or from a terminal, every page says so and the console refuses
+what needs the data. Stop it with `Ctrl-C` where it runs, then run `sbx web` again. After a volume is
+detached, mounting it is enough.
 
 ## Plugins
 

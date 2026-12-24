@@ -68,6 +68,8 @@ pub(super) enum Kind {
     Clean,
     /// To install, change or remove a plugin or a store.
     Plugins,
+    /// To change the volume the data is kept in.
+    Volume,
 }
 
 /// What this console has run, of which it holds the last of each kind.
@@ -165,7 +167,7 @@ impl Runs {
         if let Some(last) = held.last.values().find(|last| last.ended().is_none()) {
             let still = match last.kind {
                 Kind::Launch => "still being started",
-                Kind::Roll | Kind::Clean | Kind::Plugins => "still under way",
+                Kind::Roll | Kind::Clean | Kind::Plugins | Kind::Volume => "still under way",
             };
             return Err(Response::refusal(
                 409,
@@ -265,6 +267,11 @@ impl Runs {
                 "why": status.map_or_else(Clone::clone, ToString::to_string),
             }))
         })
+    }
+
+    /// Whether something of `kind` is under way.
+    pub(super) fn under_way(&self, kind: Kind) -> bool {
+        self.last(kind).is_some_and(|run| run.ended().is_none())
     }
 
     /// The last run of `kind` in a word, for the other pages: what it is, and whether it is under
@@ -378,6 +385,7 @@ pub(super) mod tests {
     use std::time::Duration;
 
     use super::super::api::{State, call};
+    use super::super::volume::Kept;
     use super::*;
     use crate::testutil::TmpDir;
 
@@ -397,12 +405,24 @@ pub(super) mod tests {
             std::fs::create_dir_all(tmp.path().join("shop")).unwrap();
             for verb in [
                 "run", "app", "upgrade", "gc", "projects", "store", "plugins", "search", "test",
-                "secret", "doctor",
+                "secret", "doctor", "storage",
             ] {
                 std::fs::write(tmp.path().join("shop").join(verb), script).unwrap();
             }
             let state = State::starting_with(Some(tmp.path().join("data")), "/bin/sh".into());
             Bench { tmp, state }
+        }
+
+        /// The bench, with its data where `kept` says.
+        pub(in crate::web) fn keeping(self, kept: Kept) -> Self {
+            let state = self.state.keeping(kept);
+            Bench { state, ..self }
+        }
+
+        /// The bench, whose console found its data in `data_dir` when it started.
+        pub(in crate::web) fn reading(self, data_dir: Option<PathBuf>) -> Self {
+            let state = self.state.reading(data_dir);
+            Bench { state, ..self }
         }
 
         pub(in crate::web) fn project(&self) -> PathBuf {

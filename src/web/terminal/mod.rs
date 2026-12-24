@@ -67,6 +67,8 @@ pub(super) struct Asked {
     pub(super) of: Json,
     pub(super) args: Vec<OsString>,
     pub(super) size: Size,
+    /// The data directory it uses, when it is not left to find it.
+    pub(super) data_dir: Option<PathBuf>,
 }
 
 /// The terminal a call is about.
@@ -174,6 +176,12 @@ impl Terminals {
     fn named(&self, id: u64) -> Result<Arc<Terminal>, Response> {
         (locked(&self.held).all.get(&id).cloned())
             .ok_or_else(|| Response::refusal(404, "this terminal is closed"))
+    }
+
+    /// Whether what one of them runs has not ended.
+    pub(super) fn any_open(&self) -> bool {
+        let held = locked(&self.held);
+        held.all.values().any(|one| !locked(&one.state).over)
     }
 
     /// The terminals, for the pages that list what runs.
@@ -290,6 +298,7 @@ impl Terminal {
         let mut command = Command::new(exe);
         command
             .args(&asked.args)
+            .envs(asked.data_dir.map(|dir| ("SBX_DATA_DIR", dir)))
             .current_dir(&asked.project)
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
@@ -495,6 +504,7 @@ mod tests {
                 columns: 40,
                 rows: 5,
             },
+            data_dir: None,
         };
         terminals.open(asked).map_err(|refusal| refusal.status())
     }

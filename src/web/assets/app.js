@@ -1200,6 +1200,7 @@ function drawFrame() {
       h("div", { class: "spacer" }),
       h("button", { class: "button finder", type: "button", onclick: find, "aria-label": "Find a setting" }, h("b", { "aria-hidden": "true" }, "Find"), h("span", {}, "Find a setting"), h("kbd", {}, "Ctrl K")),
       themeButton()),
+    h("div", { class: "moved", role: "status", hidden: true }),
     h("nav", { class: "map", id: "map", "aria-label": "Settings" }),
     h("main", { class: "page", tabindex: "-1" }),
     pane),
@@ -1222,7 +1223,7 @@ function drawMap() {
       link("#/trust", "Trust", route.page === "trust", overview.trust && overview.trust !== "trusted" && h("span", { class: "dot", title: "Waits for you" })),
       link("#/checks", "Checks", route.page === "checks"),
       link("#/upgrade", "Upgrades", route.page === "upgrade", h("span", { class: "count", "data-live": "rolling" })),
-      link("#/storage", "Storage", route.page === "storage", h("span", { class: "count", "data-live": "cleaning" }))),
+      link("#/storage", "Storage", route.page === "storage", ["cleaning", "moving"].map((run) => h("span", { class: "count", "data-live": run })))),
     h("section", {}, h("h2", {}, "Running"),
       link("#/sessions", "Sessions", ["sessions", "activity", "start", "terminal"].includes(route.page), h("span", { class: "count", "data-live": "sessions" })),
       link("#/requests", "Requests", route.page === "requests", h("span", { class: "count", "data-live": "requests" })),
@@ -1271,7 +1272,7 @@ async function drawRoute() {
     await drawPage();
   } catch (e) {
     if (turn !== drawing || !token) return;
-    $(".page")?.replaceChildren(h("div", { class: "notice bad" }, h("h2", {}, "This page could not be read"), h("p", {}, e.message)));
+    $(".page")?.replaceChildren(h("div", { class: "notice bad" }, h("h2", {}, "This page could not be read"), h("p", {}, coded(e.message))));
   }
   if (turn === drawing) drawFile();
 }
@@ -1712,7 +1713,7 @@ function drawWaiting() {
   const silent = live?.unread.length ?? 0;
   const number = (name, n) => { const at = $(`[data-live="${name}"]`); if (at) at.replaceChildren(n ? String(n) : ""); };
   number("sessions", live?.sessions.length);
-  for (const run of ["rolling", "cleaning", "acting"]) number(run, live?.[run] && (live[run].ended ? "ended" : "under way"));
+  for (const run of ["rolling", "cleaning", "moving", "acting"]) number(run, live?.[run] && (live[run].ended ? "ended" : "under way"));
   number("requests", waiting || (silent && "?"));
   $('[data-live="requests"]')?.classList.toggle("waits", waiting + silent > 0);
   const chip = $(".asks");
@@ -1737,8 +1738,20 @@ const drawn = new Map();
 /** When what is on screen has stood still long enough to be what a click was meant for. */
 let steadyFrom = 0;
 
+/** Say on every page that the data is not where this console reads it, for as long as that lasts. */
+function drawMoved() {
+  const strip = $(".moved");
+  if (!strip) return;
+  const { how, why } = live?.moved ?? {};
+  strip.hidden = !how;
+  // Storage is where the link leads.
+  const leads = how && how !== "elsewhere" && route.page !== "storage";
+  say(strip, how && coded(why), leads && h("a", { href: "#/storage" }, "See what can be done"));
+}
+
 function drawLive() {
   drawWaiting();
+  drawMoved();
   terminalHead?.();
   const box = $(".live");
   if (!box) return;
@@ -2228,7 +2241,7 @@ function lineBox(label, fits, empty) {
 
 /** A line that says some are missing where it is: `holds` of them. */
 const gap = (words, holds) => Object.assign(h("div", { class: "gap" }, words), { holds });
-const unread = (why) => why && h("div", { class: "notice bad" }, h("p", {}, why));
+const unread = (why) => why && h("div", { class: "notice bad" }, h("p", {}, coded(why)));
 
 /** Wait for `ms`, or until the person looks at the page again. */
 function pause(ms) {
@@ -2253,7 +2266,7 @@ function keepAsking(name, log, args, take, lost, soon = 0) {
     } catch (e) {
       if (!log.isConnected || !token) return;
       const refused = e.status === 400 || e.status === 409;
-      lost(refused ? `There is nothing to read here: ${e.message}.` : `This may be out of date. ${e.message}`, refused);
+      lost(refused ? `There is nothing to read here: ${e.message.replace(/\.$/, "")}.` : `This may be out of date. ${e.message}`, refused);
       if (refused) return;
       wait = 5000;
     }
@@ -4004,9 +4017,11 @@ const TREES = { live: "in use", dead: "project gone", markerless: "project unkno
 const FIRST = 8;
 
 async function drawStorage() {
-  const { run } = await call("cleaning", {});
+  const [{ run: moving }, { run }] = await Promise.all([call("moving", {}), call("cleaning", {})]);
+  if (moving) return drawMoving(moving);
   if (run) return drawCleaning(run);
   const [place, measured] = await Promise.all([call("storage", {}), call("measured", {})]);
+  if (place.moved) return [h("h1", {}, "Storage"), drawAway(place.moved)];
   const { dir, free, volume, image, trim } = place;
   const parts = { whole: h("div", {}), trees: h("div", {}), apps: h("div", {}) };
   const draws = { whole: drawPlaces, trees: drawTrees, apps: drawHomes };
@@ -4067,8 +4082,103 @@ async function drawStorage() {
     drawSweeps(),
     parts.trees,
     parts.apps,
-    h("p", { class: "hint section-title" }, "Where sbx keeps its data is changed from a terminal, with ", h("code", {}, "sbx storage"), "."),
+    drawVolume(place),
   ];
+}
+
+/** Run the verb of `sbx storage` in `of`, and turn the page to how it goes. */
+const move = (of) => turnTo("#/storage", call("volume", { project, of }));
+/** A button that has the data kept another way, once the person agrees. */
+const moves = (label, of, lose, kind) => acts(label, of, lose, kind, move);
+const AGAIN = "This console then reads the place the data has left: stop it with Ctrl-C where it runs, and run `sbx web` again.";
+const GIVE_UP = { title: "Go back to a plain folder?", yes: "Go back" };
+
+/** What can be done about data that is not where this console reads it, which every page tells. */
+function drawAway({ how }) {
+  const say = {
+    elsewhere: "Nothing is lost, and nothing can be done from here: this console answers from the place it found when it started.",
+    detached: "Mount it to go on from where you were. If its file or its disk is gone, sbx can go back to a plain folder, which holds only what was there before.",
+    unknown: "Repair what is named above. Going back to a plain folder drops the record of the volume, and leaves what the volume holds.",
+  }[how];
+  return [
+    h("p", { class: "lead" }, say),
+    how !== "elsewhere" && h("div", { class: "row end" },
+      how === "detached" && moves("Mount the volume", { what: "up" }, undefined, "primary"),
+      moves("Go back to a plain folder…", { what: "unuse" }, { ...GIVE_UP, text: ["What the volume holds stays in it, and nothing reads it until sbx is told to use it again.", coded(AGAIN)] })),
+  ];
+}
+
+/** Have the data kept in the volume of the file `image`: moved into it when the plain folder `holds`
+ * some, which would be left behind otherwise. */
+async function adopt(image, { dir, holds }) {
+  const sure = holds
+    ? await ask("Move the data into the volume?", [
+      ["Everything in ", h("code", {}, dir), " is copied into the volume and checked, and only then used from there. The folder is set aside beside it and not deleted, so the disk needs room for both."],
+      "It can take minutes, during which this page starts nothing.", coded(AGAIN)], "Move it")
+    : await ask("Keep the data in the volume?", ["sbx holds nothing yet, so nothing is moved: what your sessions download goes in the volume from now on.", coded(AGAIN)], "Use it");
+  if (sure) await move({ what: holds ? "migrate" : "use", image });
+}
+
+/** Whether the data is in a volume, and what changes that. */
+function drawVolume({ volumes }) {
+  const title = h("h2", { class: "section-title" }, "A volume for the data");
+  const what = "A volume is one file that holds everything sbx keeps. It is compressed, it grows with what is written in it, and what your projects have in common is stored once.";
+  if (!volumes) return [title, h("p", { class: "help" }, "This console reads the folder ", h("code", {}, "SBX_DATA_DIR"), " names, whatever a volume holds.")];
+  const { followed, dir, holds, image, exists, blocker } = volumes;
+  if (followed) {
+    return [title, h("p", { class: "help" }, what),
+      h("div", { class: "row" },
+        moves("Go back to a plain folder…", { what: "unuse" }, { ...GIVE_UP, text: [
+          ["sbx keeps its data in ", h("code", {}, dir), holds ? " again, with what that folder holds already." : " again. It holds nothing: what your sessions need is downloaded again."],
+          "The volume stays as it is, with your logins and your projects in it, and nothing reads it until sbx is told to use it again.", coded(AGAIN)] }),
+        moves("Detach the volume…", { what: "down" }, { title: "Detach the volume?", yes: "Detach it", text: "Its file can then be copied or moved, or its disk unplugged. Nothing here reads the data until the volume is mounted again, which this page or the next command does." }))];
+  }
+  const box = h("div", {});
+  holding.image ??= image ?? "";
+  holding.from ??= exists ? "exists" : "new";
+  const segment = (label, from) => h("button", { type: "button", "aria-pressed": String(holding.from === from), onclick: () => { holding.from = from; draw(); $(`[aria-pressed="true"]`, box).focus(); } }, label);
+  const file = (help) => typed(holding, "image", "File", help, { placeholder: "/path/to/the/volume.btrfs" });
+  const draw = () => box.replaceChildren(
+    h("div", { class: "segments choice", role: "group", "aria-label": "Which volume" }, segment("A new one", "new"), segment("One that exists", "exists")),
+    holding.from === "new"
+      ? actForm([
+        file("Its full path. It has to be on a disk that stays plugged in."),
+        typed(holding, "size", "It can grow to", "The file takes only what is written in it: 200G, 1T."),
+        h("details", { class: "more" }, h("summary", {}, "Less common"), h("div", { class: "fields" },
+          typed(holding, "label", "Label", "Names the folder it is mounted on. sbx-storage when it is empty.", { placeholder: "sbx-storage" }),
+          h("label", { class: "switch" }, h("input", { type: "checkbox", checked: holding.twice, onchange: (e) => { holding.twice = e.target.checked; } }), "Write its metadata twice: more room, and a damaged block is repaired from its copy"))),
+      ], h("button", { class: "button" }, "Create it"), () => ({ what: "create", image: holding.image.trim(), size: holding.size.trim(), label: holding.label.trim() || null, twice: holding.twice }), move)
+      : actForm([file("Its full path.")], h("button", { class: "button" }, holds ? "Move the data into it…" : "Use it…"), () => adopt(holding.image.trim(), volumes), () => {}));
+  draw();
+  return [title, h("p", { class: "help" }, what), blocker && h("div", { class: "notice waits" }, h("p", {}, `This machine cannot mount one: ${blocker}.`)), box];
+}
+
+/** What is said of each verb of `sbx storage`: while it runs, once it is done, and when it did not end
+ * well. */
+const VOLUME = {
+  create: { goes: "Creating the volume", done: "The volume is created", then: "It is empty, and sbx does not use it yet.", failed: "The volume was not created" },
+  migrate: { goes: "Moving the data into the volume", done: "The data is in the volume", then: "What it said tells where the former folder was set aside. Delete it once you are satisfied.", failed: "The data was not moved", why: "What it said tells why. The former folder is still the one in use." },
+  use: { goes: "Taking the volume into use", done: "sbx keeps its data in the volume", failed: "The volume is not used" },
+  unuse: { goes: "Going back to the plain folder", done: "sbx keeps its data in the plain folder", failed: "The volume is still used" },
+  up: { goes: "Mounting the volume", done: "The volume is mounted", failed: "The volume was not mounted" },
+  down: { goes: "Detaching the volume", done: "The volume is detached", failed: "The volume was not detached" },
+};
+
+/** How a verb of `sbx storage` goes. */
+function drawMoving(moving) {
+  const { id, of } = moving;
+  const say = VOLUME[of.what];
+  const goes = ({ state: how, code, why }, run, { button, over, going }) => {
+    const done = button(code === 0 ? "Done" : "Back", async () => {
+      if (code === 0 && of.what === "create") holding.from = "exists";
+      await leaveRun(id, "#/storage");
+    });
+    if (how === "under way") return [say.goes, () => going(false)];
+    if (code !== 0) return [say.failed, () => over("bad", [`${say.why ?? "What it said tells why."} (${why})`], done)];
+    const next = of.what === "create" && button("Have sbx use it…", async () => adopt(of.image, (await call("storage", {})).volumes), "primary");
+    return [say.done, () => over(run.warned.length ? "waits" : "", say.then ? [say.then] : [], ...[next, done].filter(Boolean))];
+  };
+  return drawRun("moving", moving, goes);
 }
 
 const ago = (seconds) => (seconds < 60 ? "just now" : `${span(seconds)} ago`);
@@ -4280,20 +4390,23 @@ const PLUGIN_KINDS = { resolver: ({ scheme }) => `reads ${scheme}:// credentials
 const PLUGIN_CHANGED = { modified: "changed since it was installed", unreadable: "its files cannot be read" };
 /** What was last typed to add a store or a plugin, kept so that what failed is corrected and not typed again. */
 const adding = { from: "store", name: "", url: "", key: "", dir: "" };
+/** What was last typed of a volume. */
+const holding = { from: undefined, image: undefined, size: "200G", label: "", twice: false };
 /** What was last typed to sign a store. */
 const signing = { dir: "", keyFile: "", rev: "" };
 
 /** Run the plugin verb `of` from the project `at`, and turn the page to how it goes. */
 const act = (at, of) => turnTo("#/plugins", call("act", { project: at, of }));
 
-/** A button that runs the plugin verb `of`, once the person agrees when there is something to `lose`. */
-function acts(label, of, lose, kind = "") {
+/** A button that has `run` do `of`, a plugin verb unless told otherwise, once the person agrees when
+ * there is something to `lose`. */
+function acts(label, of, lose, kind = "", run = (what) => act(project, what)) {
   return h("button", { class: `button ${kind}`, type: "button", onclick: async (e) => {
     const button = e.currentTarget;
     if (lose && !(await ask(lose.title, lose.text, lose.yes))) return;
     button.disabled = true;
     try {
-      await act(project, of);
+      await run(of);
     } catch (error) {
       button.disabled = false;
       inform("Nothing was done", [coded(error.message)]);
@@ -4431,8 +4544,9 @@ function typed(at, name, label, help, props) {
     h("input", { id, class: "mono", type: "text", autocomplete: "off", autocapitalize: "off", spellcheck: "false", value: at[name], ...props, oninput: (e) => { at[name] = e.target.value; props?.oninput?.(); } }));
 }
 
-/** A form that runs the plugin verb `of()` gives, if any, and says beside itself why it could not. */
-function actForm(fields, go, of) {
+/** A form that has `run` do what `of()` gives, if anything, which is a plugin verb unless told
+ * otherwise. It says beside itself why it could not. */
+function actForm(fields, go, of, run = (what) => act(project, what)) {
   const failed = h("div", { role: "status" });
   return h("form", { class: "fields", onsubmit: async (e) => {
     e.preventDefault();
@@ -4440,12 +4554,12 @@ function actForm(fields, go, of) {
     failed.replaceChildren();
     try {
       const what = await of();
-      if (what) await act(project, what);
+      if (what) await run(what);
     } catch (error) {
       failed.replaceChildren(unread(error.message));
     }
     go.disabled = false;
-  } }, fields, failed, h("div", { class: "row" }, go));
+  } }, fields, h("div", { class: "go" }, failed, h("div", { class: "row" }, go)));
 }
 
 /** Where the key of a store trusted by the one it ships is confirmed: that key is not offered as the answer. */

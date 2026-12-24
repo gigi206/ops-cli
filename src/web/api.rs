@@ -21,6 +21,7 @@ use super::http::Response;
 use super::reports::Reports;
 use super::runs::{Kind, Runs};
 use super::terminal::Terminals;
+use super::volume::{self, Kept};
 use super::{carry, clean, counts, finished, plugins, roll, start, storage};
 use super::{journal, live, output, reconcile, rules, tasks};
 use crate::cli::config::LaunchRefusals;
@@ -380,6 +381,8 @@ struct Effective {
 pub(super) struct State {
     /// The data directory, for the projects sbx has launched and the sessions that run.
     data_dir: Option<PathBuf>,
+    /// Whether that is still where the data is.
+    kept: Kept,
     /// The `sbx` that is asked and run.
     exe: PathBuf,
     runs: Runs,
@@ -398,6 +401,7 @@ impl State {
     pub(super) fn starting_with(data_dir: Option<PathBuf>, exe: PathBuf) -> Self {
         State {
             data_dir,
+            kept: Kept::named(),
             runs: Runs::with(exe.clone()),
             reports: Reports::with(exe.clone()),
             checks: Checks::with(&exe),
@@ -405,13 +409,68 @@ impl State {
             exe,
         }
     }
+
+    /// The same, with its data where `kept` says.
+    pub(super) fn keeping(self, kept: Kept) -> Self {
+        State { kept, ..self }
+    }
+
+    /// The same, which found its data in `data_dir`.
+    #[cfg(test)]
+    pub(super) fn reading(self, data_dir: Option<PathBuf>) -> Self {
+        State { data_dir, ..self }
+    }
 }
+
+/// The calls that are answered wherever the data is: those about the settings, which are kept apart
+/// from it, those that follow or end what was started here, and those that tell where the data is or
+/// bring it back. `overview` and `effective` add the projects and the plugins found where the data
+/// was. The progress of a launch is not among them: it ends in a session, which is listed with the
+/// data.
+const ANYWHERE: &[&str] = &[
+    "overview",
+    "document",
+    "preview",
+    "apply",
+    "remove",
+    "import",
+    "export",
+    "review",
+    "approve",
+    "revoke",
+    "effective",
+    "rules",
+    "live",
+    "stop",
+    "screen",
+    "type",
+    "fit",
+    "close",
+    "rolling",
+    "storage",
+    "measured",
+    "unmeasure",
+    "asked",
+    "unask",
+    "cleaning",
+    "acting",
+    "volume",
+    "moving",
+    "interrupt",
+    "leave",
+];
 
 /// Answer the call `name`, or `None` when there is none by that name.
 pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
     let data_dir = state.data_dir.as_deref();
     let (runs, reports, checks) = (&state.runs, &state.reports, &state.checks);
     let terminals = &state.terminals;
+    let moved = || state.kept.moved(data_dir);
+    if !ANYWHERE.contains(&name)
+        && let Some(moved) = moved()
+    {
+        return Some(moved.refusal());
+    }
     let answer = match name {
         "overview" => read(body).and_then(|args| overview(&args, data_dir)),
         "document" => read(body).and_then(|args| document(&args)),
@@ -426,14 +485,24 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "revoke" => read(body).and_then(|args| revoke(&args)),
         "effective" => read(body).and_then(|args| effective(&args)),
         "rules" => read(body).and_then(|args| rules::describe(&args)),
-        "live" => held_dir(data_dir).and_then(live::now).map(|mut now| {
-            now["starting"] = start::last(runs);
-            now["rolling"] = runs.in_a_word(Kind::Roll);
-            now["cleaning"] = runs.in_a_word(Kind::Clean);
-            now["acting"] = runs.in_a_word(Kind::Plugins);
-            now["terminals"] = terminals.listed();
-            now
-        }),
+        "live" => {
+            let moved = moved();
+            // A volume that could not be mounted leaves this console with no directory, and is told.
+            let at = match moved {
+                None => held_dir(data_dir).map(Some),
+                Some(_) => Ok(data_dir),
+            };
+            at.and_then(live::now).map(|mut now| {
+                now["starting"] = start::last(runs);
+                now["rolling"] = runs.in_a_word(Kind::Roll);
+                now["cleaning"] = runs.in_a_word(Kind::Clean);
+                now["acting"] = runs.in_a_word(Kind::Plugins);
+                now["moving"] = runs.in_a_word(Kind::Volume);
+                now["moved"] = json!(moved.map(|moved| moved.told()));
+                now["terminals"] = terminals.listed();
+                now
+            })
+        }
         "inside" => on_data(body, data_dir, live::inside),
         "journal" => on_data(body, data_dir, journal::since),
         "finished" => on_data(body, data_dir, finished::finished),
@@ -449,7 +518,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "answer" => on_data(body, data_dir, live::answer),
         "counts" => on_data(body, data_dir, counts::counts),
         "clear" => on_data(body, data_dir, counts::clear),
-        "start" => read(body).and_then(|args| start::start(runs, terminals, &args)),
+        "start" => read(body).and_then(|args| start::start(runs, terminals, &state.kept, &args)),
         "starting" => on_data(body, data_dir, |at, seen| start::progress(at, runs, seen)),
         "attach" => on_data(body, data_dir, |at, args| {
             start::attach(at, terminals, args)
@@ -461,7 +530,14 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "upgrades" => read(body).and_then(|args| roll::choices(&args)),
         "roll" => read(body).and_then(|args| roll::roll(runs, &args)),
         "rolling" => read(body).and_then(|args| runs.follow(Kind::Roll, &args)),
-        "storage" => held_dir(data_dir).and_then(storage::place),
+        "storage" => match moved() {
+            Some(moved) => Ok(json!({ "moved": moved.told() })),
+            None => held_dir(data_dir).and_then(|at| storage::place(at, &state.kept)),
+        },
+        "volume" => {
+            read(body).and_then(|args| volume::act(data_dir, &state.kept, runs, terminals, &args))
+        }
+        "moving" => read(body).and_then(|args| runs.follow(Kind::Volume, &args)),
         "measure" => read(body).and_then(|args| storage::measure(reports, &args)),
         "measured" => Ok(reports.told()),
         "unmeasure" => Ok(reports.stop()),
