@@ -50,8 +50,11 @@ for into rules:
 ```sh
 sbx app run claude --net-learn
 sbx net pending watch
-sbx net pending allow 12345.7@9657137 --save   # writes the rule into the project config
+sbx net pending allow 12345.7@9657137 --save -a claude   # writes the rule into the project config
 ```
+
+`-a` writes the rule under `[app.claude.network]`. Without it the rule goes to the project's own
+`[network]`, which an app whose profile has a `[network]` of its own does not read.
 
 The learn workflow end to end: [Ask mode](../networking/ask).
 
