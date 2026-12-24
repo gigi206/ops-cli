@@ -176,17 +176,41 @@ fn parse_ppid(stat: &str) -> Option<u32> {
     after.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// The argv of `pid` from `/proc/<pid>/cmdline` (NUL-separated), trailing empty
-/// field dropped. Empty for a kernel thread or a process whose cmdline is
-/// unreadable — the renderer falls back to `comm` there.
+/// The argv of `pid` from `/proc/<pid>/cmdline` ([`argv_of`]). Empty for a kernel
+/// thread or a process whose cmdline is unreadable — the renderer falls back to
+/// `comm` there.
 fn read_cmdline(pid: u32) -> Vec<String> {
-    let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+    std::fs::read(format!("/proc/{pid}/cmdline")).map_or_else(|_| Vec::new(), |raw| argv_of(&raw))
+}
+
+/// The arguments a `/proc/<pid>/cmdline` holds, each ended by a NUL. Pure.
+///
+/// An empty argument is kept where it stands: `grep "" file` and `grep file` are two commands. The
+/// NULs the text ends in are all dropped, whatever their number: a process that wrote a shorter
+/// title over its own argv leaves the rest of it as NULs, and those are no arguments. So an empty
+/// argument at the very end of a command is not told from them, and is the one that does not show.
+pub(crate) fn argv_of(raw: &[u8]) -> Vec<String> {
+    let Some(last) = raw.iter().rposition(|&b| b != 0) else {
         return Vec::new();
     };
-    raw.split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
+    raw[..=last]
+        .split(|&b| b == 0)
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect()
+}
+
+/// A process as one line of text: its arguments joined by a space, an empty one written `''` so that
+/// it is seen, or `[comm]` when it has none (a kernel thread, or a cmdline that could not be read).
+/// Not sanitised: whoever shows it does that. Pure.
+pub(crate) fn command_line(comm: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        return format!("[{comm}]");
+    }
+    let shown: Vec<&str> = args
+        .iter()
+        .map(|arg| if arg.is_empty() { "''" } else { arg })
+        .collect();
+    shown.join(" ")
 }
 
 /// Render the tree as an indented human view (does not include a header line —
@@ -216,12 +240,7 @@ pub(crate) fn render_human(tree: &ProcTree) -> String {
 /// none, since the serialiser escapes what it emits.
 fn render_node(n: &ProcNode, depth: usize, out: &mut String) {
     let indent = "  ".repeat(depth + 1);
-    let cmd = if n.args.is_empty() {
-        format!("[{}]", n.comm)
-    } else {
-        n.args.join(" ")
-    };
-    let cmd = crate::sandbox::sanitize(&cmd);
+    let cmd = crate::sandbox::sanitize(&command_line(&n.comm, &n.args));
     out.push_str(&format!("{indent}{}  {}\n", n.pid, truncate(&cmd, 120)));
     for c in &n.children {
         render_node(c, depth + 1, out);
@@ -277,6 +296,33 @@ mod tests {
         let shown = table.get(&named.pid).map(|i| (i.ppid, i.comm.as_str()));
         let me = std::process::id();
         assert_eq!(shown, Some((me, "abcdefghijklmn\u{fffd}")));
+    }
+
+    /// An empty argument is one, in the JSON and on the line a person reads. The NULs a process that
+    /// rewrote its title leaves at the end are none, however many.
+    #[test]
+    fn an_empty_argument_is_kept_and_a_titles_padding_is_not() {
+        assert_eq!(argv_of(b"grep\0\0file\0"), ["grep", "", "file"]);
+        assert_eq!(argv_of(b"grep\0file\0"), ["grep", "file"]);
+        assert_eq!(argv_of(b"daemon: idle\0\0\0\0"), ["daemon: idle"]);
+        assert_eq!(argv_of(b"no terminator"), ["no terminator"]);
+        assert!(argv_of(b"\0\0").is_empty() && argv_of(b"").is_empty());
+
+        let node = |args: &[u8]| ProcNode {
+            pid: 7,
+            comm: "grep".to_string(),
+            args: argv_of(args),
+            children: Vec::new(),
+        };
+        let kept = node(b"grep\0\0file\0");
+        assert_eq!(
+            to_json(&kept)["args"],
+            serde_json::json!(["grep", "", "file"])
+        );
+        let mut shown = String::new();
+        render_node(&kept, 0, &mut shown);
+        render_node(&node(b""), 0, &mut shown);
+        assert_eq!(shown, "  7  grep '' file\n  7  [grep]\n");
     }
 
     #[test]

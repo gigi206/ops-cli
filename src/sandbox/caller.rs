@@ -158,12 +158,7 @@ fn carries_from_argv(argv: &[String]) -> Option<Carries> {
 /// What the relay `pid` carries, from its command line ([`carries_from_argv`]).
 fn relay_carries(pid: u32) -> Option<Carries> {
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let argv: Vec<String> = cmdline
-        .split(|b| *b == 0)
-        .filter(|arg| !arg.is_empty())
-        .map(|arg| String::from_utf8_lossy(arg).into_owned())
-        .collect();
-    carries_from_argv(&argv)
+    carries_from_argv(&crate::observe::argv_of(&cmdline))
 }
 
 /// Where a relay leads, from the socket the walk reached it by.
@@ -820,6 +815,16 @@ mod tests {
         assert_eq!(
             carries(&["-t", "5", "-", "PROXY:127.0.0.1:h:1,proxyport=18043"]),
             Some(Carries::Stdio)
+        );
+        // An empty address is one of the two, not one to look past to the option before it.
+        let read = |raw: &[u8]| carries_from_argv(&crate::observe::argv_of(raw));
+        assert_eq!(
+            read(b"socat\0TCP-LISTEN:4022,fork\0PROXY:127.0.0.1:h:1\0"),
+            Some(Carries::Accepted)
+        );
+        assert_eq!(
+            read(b"socat\0TCP-LISTEN:4022,fork\0\0PROXY:127.0.0.1:h:1\0"),
+            None
         );
         // Its bytes from elsewhere: standard error, a descriptor, a file, a second listener.
         for other in [

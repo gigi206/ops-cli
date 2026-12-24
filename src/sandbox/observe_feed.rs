@@ -85,18 +85,12 @@ fn descendant_pids(table: &BTreeMap<u32, ProcInfo>, root: u32) -> Vec<u32> {
     out
 }
 
-/// The command shown for a process: its argv joined, or `[comm]` when the argv is empty (a kernel
-/// thread or an unreadable cmdline). Sanitised before it leaves here — the value feeds both the
+/// The command shown for a process ([`observe::command_line`]). Sanitised before it leaves here — the value feeds both the
 /// line-based control wire and the stderr feed, so control characters (an argv carrying a newline)
 /// are replaced with a space, and the result is length-capped, so a hostile argv can neither inject a
 /// forged event line nor bloat the ring.
 fn command_of(info: &ProcInfo) -> String {
-    let raw = if info.args.is_empty() {
-        format!("[{}]", info.comm)
-    } else {
-        info.args.join(" ")
-    };
-    sanitize(&raw)
+    sanitize(&observe::command_line(&info.comm, &info.args))
 }
 
 /// The most characters [`sanitize`] keeps of a value; a longer one keeps one fewer and ends in `…`.
