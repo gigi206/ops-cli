@@ -56,9 +56,9 @@ notify; until it is allowed, nothing is shown, and the stderr line is still prin
 The two files are the same drawing in the two fills it comes in, one for a light desktop and one
 for a dark one. Which is sent is decided per notification, from the desktop portal's appearance
 setting, so switching your desktop between light and dark is followed rather than fixed at launch.
-A desktop with no portal, one that does not answer, or a data directory that cannot be written all
-fall back to the theme's own warning icon: the refusal is still announced, and still reads as a
-warning.
+A desktop with no portal, or one that does not answer, gets the light one. A data directory that
+cannot be written falls back to the theme's own warning icon: the refusal is still announced, and
+still reads as a warning.
 
 ## Which sandbox it came from
 
@@ -68,13 +68,16 @@ beside the icon:
 ```
 sbx · kiro@ops-cli[48213]
   Blocked: api.example.com:443
-  no rule in the network policy allows this host · allow it: sbx net allow api.example.com
+  no rule in the network policy allows this host · allow it: sbx net allow api.example.com --app kiro
 ```
 
 - `kiro`, the app, when the launch is one (absent for a bare `sbx run`);
 - `ops-cli`: the project's directory name;
 - `48213`, the launching sbx **pid**, the same one [`sbx session ls`](../cli/session) lists and
   that [`sbx session attach`](../cli/session#attach) and [`sbx session stop`](../cli/session#stop) take.
+
+On a Mac this line is the note's subtitle. Under WSL a toast shows PowerShell as its sender and does
+not name the session: the stderr line printed with it does.
 
 It names the application rather than riding the summary because a desktop **truncates the summary
 to one line** and shows the application name whole. With two or three sandboxes running at once,
@@ -93,7 +96,7 @@ and by the shape of the subject itself.
 Falling back to stderr keeps the session, since a terminal has no application line to carry it:
 
 ```
-sbx: kiro@ops-cli[48213]: Blocked: api.example.com:443: no rule in the network policy allows this host
+sbx: warning: kiro@ops-cli[48213]: Blocked: api.example.com:443: no rule in the network policy allows this host · allow it: sbx net allow api.example.com --app kiro
 ```
 
 ## Modes
@@ -195,8 +198,12 @@ mean "never told about this", which is the exact failure this field exists to pr
   What sbx can announce is what sbx itself decided.
 - **A `mute`d request.** A [`mute`](network) (`dontaudit`) rule says "stop telling me about this
   one"; honouring that for the log while still raising a toast would defeat the point.
-- **An `ask` you already answered.** Under the interactive posture you were asked about that exact
-  request; a second, after-the-fact "it was denied" would be pure noise.
+- **An `ask` that ended in a refusal.** You refused it, or it timed out with nobody answering: the
+  notice printed on stderr when the request parked stands for the announcement. A request refused
+  because too many were already parked is not announced either, and prints no notice:
+  `sbx net logs` shows it. With [`ask_notice = false`](../networking/ask) there is no notice, and a
+  refused network `ask` is announced like any other refusal. A refused [`[proc]`](proc) `ask` never
+  is.
 - **Anything past 1024 distinct problems in one session.** Which problem a notification is
   about includes its subject, and the subject is chosen by the code in the cage: a loop reaching for
   a thousand different hostnames is a thousand different problems, under `once` exactly as under
@@ -210,7 +217,8 @@ mean "never told about this", which is the exact failure this field exists to pr
 ## When a fix is suggested
 
 A notification for a host that **nothing allowed** carries the copy-paste command that allows it
-(`sbx net allow <host>`, scoped to the app when the launch is an `sbx app`).
+(`sbx net allow <host>`, scoped to the app when the launch is an `sbx app`). A `trust` one carries
+`sbx trust`.
 
 A refusal on a **security** ground never does: not for an explicit `deny` rule you wrote, and not
 for a credential leak or an SSRF target. Telling you to allow a request that was stopped *because it
