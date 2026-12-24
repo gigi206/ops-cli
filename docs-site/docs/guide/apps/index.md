@@ -59,14 +59,13 @@ by the project.
 
 Two integrity gates enforce it: an untrusted project cannot override a trusted app's
 [`cmd`](../configuration/apps#layering-and-gating) (which would run attacker code
-under the app's posture), nor flip a trusted app's [`home_scope`](home) from
-`"project"` to `"global"` (which would route an untrusted run into a shared home). Its
+under the app's posture), nor set a trusted app's [`home_scope`](home) (which could route an
+untrusted run into a shared home). Its
 `packages` are protected the same way.
 
 ## Declaring an app
 
-- **Inline**, a `[app.<name>]` table in a project `.sbx.toml` (or the global
-  `sbx.toml`, though a *global* app is best kept as a profile file). See
+- **Inline**, a `[app.<name>]` table in a project `.sbx.toml`. See
   [`[app.<name>]`](../configuration/apps).
 - **A profile file**: a standalone `apps/<name>.toml`, imported with
   [`sbx app import`](../cli/app). This is the portable form. See

@@ -58,9 +58,9 @@ project kept apart from another.
 ## `home_scope` is integrity-gated
 
 `home_scope` is an integrity field. An untrusted project may set the scope of *its own*
-app but **may not flip a trusted app from `"project"` to `"global"`**: that would route
-an untrusted run into the home a trusted run shares (a contamination vector). The safe
-direction (`"global"` → `"project"`, more isolation) is allowed. See
+app but **not that of a trusted app**, in either direction: `"global"` would route
+an untrusted run into the home a trusted run shares (a contamination vector), and a profile that
+names no scope keeps the default rather than the project's word for it. See
 [`[app.<name>]` gating](../configuration/apps#layering-and-gating).
 
 ## What is per-app vs per-project
