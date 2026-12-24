@@ -1,12 +1,12 @@
 ---
 sidebar_label: "Background agent"
-description: "Launch an agent detached, read its four observation feeds, step inside the live cage, and end it."
+description: "Launch an agent detached, read what it prints and does, step inside the live cage, and end it."
 ---
 
 # Run an agent in the background and check on it
 
 An autonomous agent that runs for an hour should not hold a terminal for an hour. This
-recipe launches one detached, then uses the four observation surfaces to answer the
+recipe launches one detached, then uses four views of it to answer the
 only questions that matter while it works: is it alive, what is it saying, what is it
 doing, and where is it going.
 
@@ -20,8 +20,8 @@ sbx app run claude-code --detach --observe
 ```
 
 `--detach` registers a background session and prints its id; `--observe` turns on the
-process and filesystem lenses, which cost nothing when nobody reads them but cannot be
-switched on later. If you forget it, the session still runs: you simply get output and
+process and filesystem lenses, which cost little (a `/proc` poll, and one inotify watch per project
+directory) and cannot be switched on later. If you forget it, the session still runs: you simply get output and
 egress, not exec and writes.
 
 The [web console](../cli/web#start-a-session) starts the same session from a form, then shows what
@@ -45,6 +45,9 @@ sbx fs logs <id> -f          # what it wrote           (needs --observe)
 sbx net logs -f              # where it went
 ```
 
+A session has seven feeds in all, and [`sbx logs <id>`](../cli/logs) shows the ones it records in
+one column of time.
+
 One distinction is worth internalising before you rely on it: `session logs` reads what
 the agent *printed*, and that survives on disk for a detached session. The other three
 read what it *did*, and they live in the supervisor's memory: when the session exits,
@@ -59,8 +62,9 @@ sbx session attach <id>              # a shell inside the live cage
 sbx session attach <id> -- ps aux    # …or one question, answered
 ```
 
-`attach` joins the running cage's namespaces and re-applies its confinement, so the
-shell you get is never a wider hole than the agent it joins.
+`attach` joins the running cage's namespaces and re-applies its syscall and privilege confinement.
+The session's `[proc]` and `[fs] scan` rules and its resource limits do **not** cover the shell you
+get: see [`attach`](../cli/session#attach).
 
 ## 5. End it
 
