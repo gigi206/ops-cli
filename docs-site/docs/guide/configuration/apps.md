@@ -320,7 +320,7 @@ An app name is 1–64 characters of `[A-Za-z0-9._-]`, does not begin with `-`, a
 not `.`/`..`: because the name keys an on-disk home directory and profile file, an unsafe
 name is dropped (fail-closed). A leading `-` is refused because every `sbx app` verb reads
 such an argument as an option, so the app could never be named on the command line, not
-even to remove it; `sbx app import` of a file whose name begins with `-` takes `--as <name>`.
+even to remove it; `sbx app import` of a file whose name begins with `-` takes\n`--as <new-name>`.
 A name that coincides with a `sbx app` verb (`run`, `show`, `import`, `rm`, …) is usable:
 launching always goes through `sbx app run <name>`, so the app is never confused with the
 subcommand.

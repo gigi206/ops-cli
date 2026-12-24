@@ -67,6 +67,13 @@ enum ParsedArgs {
     Error(String),
 }
 
+/// Whether `flag` is one this verb reads with its value in the same word, as `--app=<name>`, asked of
+/// the parser itself.
+pub(crate) fn reads_inline_value(flag: &str) -> bool {
+    let word = OsString::from(format!("{flag}=x"));
+    !matches!(parse_upgrade_args(&[word]), ParsedArgs::Error(_))
+}
+
 /// Parse an optional target word and an optional `--project <path>`, in any order. Pure — no I/O —
 /// so the grammar (default target, duplicate/second-token rejection, the `--project`/`--project=`
 /// value forms) is unit-tested without invoking nix or the sandbox. A present-but-unrecognized

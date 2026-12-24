@@ -42,7 +42,8 @@ const DESC_WIDTH: usize = 64;
 
 /// The one line that is an instruction rather than a value: the word under the cursor is a
 /// path sbx cannot enumerate. The scripts see it and answer with the shell's own file
-/// completion for that word.
+/// completion for that word. Where the value opens with a character that is no part of the path, the
+/// `@` of `@over.toml`, the line carries it in place of a description, and the path is what follows.
 const FILES: &str = "__sbx_files__";
 
 /// `sbx completion <shell>` — emit the completion script for `bash` or `zsh` on stdout.
@@ -214,10 +215,10 @@ fn candidates(words: &[String]) -> Vec<(String, String)> {
         // `--net=deny` means the word under the cursor is the value of `--net`, asked in
         // line. Any other `-`-prefixed word is the flag itself.
         if let Some((flag, want)) = cur.split_once('=') {
-            let Some(kind) = flag_value_kind(flag, &path) else {
-                return Vec::new();
-            };
-            return value_candidates(&kind, want);
+            return flag_value_kind(flag, &path)
+                .filter(|_| reads_inline_value(flag, &path))
+                .map(|kind| value_candidates(&kind, want))
+                .unwrap_or_default();
         }
         let mut flags = flag_menu(&path);
         flags.retain(|(name, _)| name.starts_with(cur));
@@ -227,12 +228,12 @@ fn candidates(words: &[String]) -> Vec<(String, String)> {
         // A flag's value: its cells where sbx can name them, else nothing — never the page's own
         // flags or subcommands, which the parser would read as that value.
         cursor_value_kind(&path, &before[tail_at..])
-            .map(|kind| value_candidates(&kind, cur))
+            .map(|kind| operand_candidates(&kind, cur))
             .unwrap_or_default()
     } else if let Some(kind) = cursor_value_kind(&path, &before[tail_at..]) {
         // The page's own verbs share the menu with the value: `sbx bundle <TAB>`
         // offers export|import alongside the bundle names. The prefix filters both halves.
-        let mut merged = value_candidates(&kind, cur);
+        let mut merged = operand_candidates(&kind, cur);
         for (name, summary) in help::subcommands_of(&path) {
             if name.starts_with(cur) && !merged.iter().any(|(n, _)| n == name) {
                 merged.push((name.to_string(), summary.to_string()));
@@ -262,6 +263,15 @@ fn candidates(words: &[String]) -> Vec<(String, String)> {
         names.sort_by(|a, b| a.0.cmp(&b.0));
         names
     }
+}
+
+/// [`value_candidates`] for a word of its own ahead of any `--`: one that reads as an option there is
+/// left out. A project's config names its tasks and its rules, and `[task."--detach"]` in a cloned
+/// one would otherwise complete to the flag.
+fn operand_candidates(kind: &ValueKind, cur: &str) -> Vec<(String, String)> {
+    let mut found = value_candidates(kind, cur);
+    found.retain(|(name, _)| !name.starts_with('-'));
+    found
 }
 
 /// The option names a command path accepts, deduplicated and blessed with the `--help`
@@ -302,8 +312,12 @@ enum ValueKind {
     PluginKeys,
     /// The plugins of a store named earlier on the same line.
     Catalogue(String),
-    /// An application: an imported profile or an installed app home.
+    /// An application: an imported profile, an installed app home, or one the project's config
+    /// declares in an `[app.<name>]` of its own.
     Apps,
+    /// What `app rm` takes: a profile, or a home with `--purge`. An app the project alone declares
+    /// is edited in its config, so it is not offered there.
+    RemovableApps,
     Projects,
     /// A live `[task.<name>]` declaration.
     Tasks,
@@ -333,6 +347,9 @@ enum ValueKind {
     Literal(Vec<String>),
     /// A path the shell completes for itself (see [`FILES`]).
     Files,
+    /// A value written out, or the path of a file holding it behind an `@`: the path is completed,
+    /// and the value is the caller's to type.
+    FileRef,
 }
 
 /// Which list of a config file a removal verb takes its rule out of.
@@ -340,6 +357,7 @@ enum ValueKind {
 enum RuleList {
     Egress(config::manage::EgressList),
     Proc(config::manage::ProcList),
+    Fs(config::manage::FsList),
 }
 
 /// The list a removal verb takes a rule out of, if this page is one.
@@ -348,13 +366,15 @@ enum RuleList {
 /// completing it from the rules already written would offer exactly the words that cannot be
 /// meant — and a removal is the mirror case, where the only valid argument is one of them.
 fn removal_list(path: &[&str]) -> Option<RuleList> {
-    use config::manage::{EgressList, ProcList};
+    use config::manage::{EgressList, FsList, ProcList};
     Some(match path {
         ["net", "unallow"] => RuleList::Egress(EgressList::Allow),
         ["net", "undeny"] => RuleList::Egress(EgressList::Deny),
         ["net", "unmute"] => RuleList::Egress(EgressList::Mute),
         ["proc", "unallow"] => RuleList::Proc(ProcList::Allow),
         ["proc", "undeny"] => RuleList::Proc(ProcList::Deny),
+        ["fs", "undeny"] => RuleList::Fs(FsList::Deny),
+        ["fs", "unreadonly"] => RuleList::Fs(FsList::Readonly),
         _ => return None,
     })
 }
@@ -366,6 +386,7 @@ fn rule_values(which: RuleList, app: Option<&str>) -> Vec<(String, String)> {
         let found = match which {
             RuleList::Egress(list) => config::manage::egress_rules_in(&path, key, list),
             RuleList::Proc(list) => config::manage::proc_rules_in(&path, key, list),
+            RuleList::Fs(list) => config::manage::fs_masks_in(&path, key, list),
         };
         out.extend(found.into_iter().map(|rule| (rule, String::new())));
     }
@@ -414,6 +435,19 @@ fn value_candidates(kind: &ValueKind, prefix: &str) -> Vec<(String, String)> {
         // The oracle cannot decide a path; the shell owns file completion for it. The
         // prefix filtering is then the script's job, so the marker is unconditional.
         Files => return vec![(FILES.to_string(), String::new())],
+        // Before the `@`, the menu holds that character alone, since a word that does not begin with
+        // it is the value itself. A `~` behind it is a name like another to sbx, and the shell
+        // leaves it as it is there, so a path under the home written that way names no file.
+        FileRef => {
+            return match prefix.strip_prefix('@') {
+                Some(path) if path.starts_with('~') => Vec::new(),
+                Some(_) => vec![(FILES.to_string(), "@".to_string())],
+                None if prefix.is_empty() => {
+                    vec![("@".to_string(), "a file to read the value from".to_string())]
+                }
+                None => Vec::new(),
+            };
+        }
         _ => registry_values(kind),
     };
     out.retain(|(name, _)| name.starts_with(prefix));
@@ -495,10 +529,16 @@ fn registry_values(kind: &ValueKind) -> Vec<(String, String)> {
                 }
             }
         }
-        Apps => {
-            // The imported profiles and the installed app homes, unioned: what `sbx app
-            // run` accepts.
+        Apps | RemovableApps => {
+            // The imported profiles, the installed app homes and the apps the project declares,
+            // unioned: what `sbx app run` accepts.
             let mut names: Vec<String> = Vec::new();
+            if matches!(kind, Apps)
+                && let Some(project) = project_config_file()
+            {
+                names.extend(config::manage::tables_in(&project, "app"));
+                names.retain(|name| config::is_valid_app_name(name));
+            }
             if let Some(dir) = config::profiles_dir()
                 && let Ok(entries) = std::fs::read_dir(dir)
             {
@@ -604,7 +644,7 @@ fn registry_values(kind: &ValueKind) -> Vec<(String, String)> {
         // These name no registry — `value_candidates` answers them without coming here.
         // Answering nothing rather than panicking is what keeps the promise above: a panic
         // would write to stderr, in the middle of the user's prompt.
-        Files | Literal(_) | Rules { .. } | ConfigKeys { .. } | Bundles | Groups => {}
+        Files | FileRef | Literal(_) | Rules { .. } | ConfigKeys { .. } | Bundles | Groups => {}
     }
     out
 }
@@ -641,31 +681,18 @@ fn asked_at_once<T: Send + 'static>(asks: Vec<Ask<T>>, budget: std::time::Durati
 /// The tasks the project's and the global config files declare, each by its `[task.<name>]`: the
 /// entries of `[task]`, whose `defaults` is the section's own settings rather than an entry.
 ///
-/// Read through the safety gate a launch reads them through
-/// ([`config::safety::read_safe_bytes`]), and parsed. A header then reads as the task it declares
-/// however it is spelled — a trailing comment, spaces around a dot, a quoted key — and neither a line
-/// inside a multi-line string nor a table nested in a task passes for one. A file that gate refuses
-/// offers nothing, and it opens without blocking, so a FIFO standing in for a config is refused
-/// rather than left to stall the prompt. No trust and no resolution: each file is read on its own.
+/// Read through the safety gate a launch reads them through, and parsed
+/// ([`config::manage::tables_in`]). A header then reads as the task it declares however it is
+/// spelled — a trailing comment, spaces around a dot, a quoted key — and neither a line inside a
+/// multi-line string nor a table nested in a task passes for one. A file that gate refuses offers
+/// nothing, and it opens without blocking, so a FIFO standing in for a config is refused rather than
+/// left to stall the prompt. No trust and no resolution: each file is read on its own.
 fn declared_tasks() -> Vec<String> {
-    let mut names = Vec::new();
-    for path in config_files() {
-        let Some(doc) = config::safety::read_safe_bytes(&path)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
-        else {
-            continue;
-        };
-        if let Some(section) = doc.get("task").and_then(toml_edit::Item::as_table_like) {
-            for (name, entry) in section.iter() {
-                if name != "defaults" && entry.is_table_like() {
-                    names.push(name.to_string());
-                }
-            }
-        }
-    }
-    names
+    let files = config_files();
+    let names = files
+        .iter()
+        .flat_map(|path| config::manage::tables_in(path, "task"));
+    names.filter(|name| name != "defaults").collect()
 }
 
 /// The keys a `config` verb takes on this line that begin with `start`
@@ -908,8 +935,9 @@ fn is_literal(tok: &str) -> bool {
 /// Which value vocabulary a metavariable's name is, in the context of its page. The
 /// pages where the name means a different registry are settled here too.
 fn kind_of_metavar(name: &str, path: &[&str]) -> Option<ValueKind> {
-    // A removal verb's `<rule>`: the app is filled in by the caller, which sees the line.
-    if name == "rule"
+    // A removal verb's `<rule>`, or the `<path>` of a mask, which is matched against what the file
+    // holds and not against the tree: the app is filled in by the caller, which sees the line.
+    if (name == "rule" || name == "path")
         && let Some(which) = removal_list(path)
     {
         return Some(ValueKind::Rules { which, app: None });
@@ -938,6 +966,9 @@ fn kind_of_metavar(name: &str, path: &[&str]) -> Option<ValueKind> {
     if path.starts_with(&["net", "groups"]) && name == "name" {
         // `net groups [<name>…]`, `net groups export [<name>…]`: an egress group.
         return Some(ValueKind::Groups);
+    }
+    if path == ["app", "rm"] && name == "name" {
+        return Some(ValueKind::RemovableApps);
     }
     if name == "key" {
         // `config get|set|add|rm|unset <key>`: a key each verb takes by a shape of its own, read
@@ -1182,6 +1213,23 @@ fn cursor_value_kind(path: &[&str], before: &[String]) -> Option<ValueKind> {
 // The value of a flag.
 // -----------------------------------------------------------------------------------
 
+/// Whether this page's parser reads the value of `flag` written against it, as `--flag=value`. The
+/// launch flags and those of `upgrade` are each read by one parser, which is asked; elsewhere a flag
+/// reads one where its row spells it so (`--net-learn[=level]`), and the word would be refused whole
+/// anywhere else.
+fn reads_inline_value(flag: &str, path: &[&str]) -> bool {
+    let fused = |(row, _): &(&str, &str)| flag_tail(row, flag).is_some_and(tail_is_fused);
+    let parsed = match path {
+        ["run"] | ["app", "run"] => {
+            let mut word = vec![OsString::from(format!("{flag}="))];
+            crate::take_override_flag(&mut word, &mut config::CliOverrides::default(), "").is_some()
+        }
+        ["upgrade"] => super::upgrade::reads_inline_value(flag),
+        _ => false,
+    };
+    parsed || help::options_of(path).iter().any(fused)
+}
+
 /// The value kind a documented flag takes — its `<value>` metavariable or its inline
 /// `[=cell|cell]` list — or `None` when the flag takes no value. Postures the table
 /// spells symbolically get their real cell list here, mirroring the parser.
@@ -1213,7 +1261,7 @@ fn flag_value_kind(flag: &str, path: &[&str]) -> Option<ValueKind> {
         if let Some(name) = metavar_of(tail) {
             if name == "toml" || name == "hex" {
                 // `--config <toml|@file>`: the file half is a path the shell completes.
-                return Some(ValueKind::Files);
+                return Some(ValueKind::FileRef);
             }
             if let Some(cells) = alternation_cells(tail) {
                 return Some(ValueKind::Literal(cells));
@@ -1430,8 +1478,8 @@ fn describe(desc: &str) -> String {
 /// [`FILES`] marker asks for them.
 ///
 /// Beyond forwarding words, this script undoes bash's own word splitting: readline cuts the
-/// line on `$COMP_WORDBREAKS`, whose default holds `:` and `=`, and both characters live
-/// *inside* words of sbx's grammar (`api.example.com:443`, `--net=allow`). See
+/// line on `$COMP_WORDBREAKS`, whose default holds `:`, `=` and `@`, and the three live
+/// *inside* words of sbx's grammar (`api.example.com:443`, `--net=allow`, `1234.5@678`). See
 /// `the_bash_script_rejoins_a_word_split_on_a_word_break_character`. And it quotes what it
 /// inserts, since bash puts a reply on the line as written and expands it when the line runs:
 /// see `the_bash_script_inserts_a_candidate_quoted_against_expansion`.
@@ -1440,25 +1488,33 @@ const BASH: &str = r#"# bash completion for sbx. Generated by `sbx completion ba
 # The command tree lives in the binary, not here: this function forwards the words typed
 # so far and renders what comes back, so it cannot go stale as sbx grows verbs.
 _sbx_complete() {
-    local cand cur head lead breaks part prev i quoted
+    local cand note cur head lead breaks part prev rest gap open i quoted
     local -a typed
     COMPREPLY=()
-    # bash splits the line on $COMP_WORDBREAKS, which by default holds `:` and `=`. Both sit
-    # inside words of sbx's own grammar (an egress rule is `host:port`, a flag's value may be
-    # written `--net=allow`), so such a word arrives in three pieces: the oracle would be asked
-    # about the fragment after the last break, and the stray `:` would count as an operand.
-    # Neither character is ever a word of the grammar on its own, so the pieces are rejoined.
+    # bash splits the line on $COMP_WORDBREAKS, which by default holds `:`, `=` and `@`. All
+    # three sit inside words of sbx's own grammar (an egress rule is `host:port`, a flag's value
+    # may be written `--net=allow`, a parked request is `1234.5@678`), so such a word arrives in
+    # pieces, a run of these characters being one: the oracle would be asked about the fragment
+    # after the last break, and the stray `:` would count as an operand. The pieces are
+    # rejoined, unless the line holds a space before one: a word may begin with a break, as the
+    # value of `--config @over.toml` does.
     breaks=""
-    [[ $COMP_WORDBREAKS == *:* ]] && breaks=":"
-    [[ $COMP_WORDBREAKS == *=* ]] && breaks+="="
+    for part in : = @; do
+        [[ $COMP_WORDBREAKS == *"$part"* ]] && breaks+=$part
+    done
     typed=()
     prev=""
+    rest=${COMP_LINE-}
+    rest=${rest#*"${COMP_WORDS[0]-}"}
     # The word under the cursor is included explicitly: it is empty when the cursor sits after
     # a space, and that empty trailing word is what asks sbx for the unfiltered list.
     for ((i = 1; i <= COMP_CWORD; i++)); do
         part=${COMP_WORDS[i]-}
-        if [[ ${#typed[@]} -gt 0 && -n $breaks ]] &&
-            [[ ( ${#part} -eq 1 && $breaks == *"$part"* ) || ( ${#prev} -eq 1 && $breaks == *"$prev"* ) ]]; then
+        gap=${rest%%[![:space:]]*}
+        rest=${rest#"$gap"}
+        rest=${rest#"$part"}
+        if [[ ${#typed[@]} -gt 0 && -n $breaks && -z $gap ]] &&
+            [[ ( -n $part && -z ${part//[$breaks]/} ) || ( -n $prev && -z ${prev//[$breaks]/} ) ]]; then
             typed[${#typed[@]} - 1]+=$part
         else
             typed+=("$part")
@@ -1471,49 +1527,77 @@ _sbx_complete() {
     cur=""
     ((${#typed[@]})) && cur=${typed[${#typed[@]} - 1]}
     # Readline replaces only the text after the last break character, so a candidate carrying
-    # the whole word would repeat the half bash keeps on the line.
+    # the whole word would repeat the half bash keeps on the line. An `@` is replaced with what
+    # follows it: bash counts it among the characters that open a word.
     head=""
     for ((i = ${#cur} - 1; i >= 0; i--)); do
         part=${cur:i:1}
         if [[ -n $breaks && $breaks == *"$part"* ]]; then
-            head=${cur:0:i+1}
+            head=${cur:0:i}
+            [[ $part == @ ]] || head+=$part
             break
         fi
     done
-    # The mirror case: a fused `--flag=value` whose `=` this shell does not break on is
-    # replaced whole, so the flag half has to be handed back with the value sbx answers.
+    # sbx answers `--flag=value` with the value alone, so the flag half is handed back with it.
+    # What readline keeps of the two is taken off below, all of the flag where it breaks on `=`.
     lead=""
-    [[ -z $head && $cur == -*=* ]] && lead="${cur%%=*}="
-    while IFS=$'\t' read -r cand _; do
+    [[ $cur == -*=* ]] && lead="${cur%%=*}="
+    open=""
+    while IFS=$'\t' read -r cand note; do
         if [[ $cand == "__sbx_files__" ]]; then
-            # sbx refuses to guess at a path: this word is the shell's to complete.
+            # sbx refuses to guess at a path: this word is the shell's to complete, past the flag
+            # it is the value of and the `@` that says it is one.
+            lead+=$note
             # `mapfile` reads one name per line, so a name holding a space stays a single
-            # candidate (word splitting would offer each half as its own); `-o filenames`
-            # is what has bash quote it and mark a directory as one.
-            compopt -o filenames 2>/dev/null
-            mapfile -t COMPREPLY < <(compgen -f -- "$cur")
-            ((${#COMPREPLY[@]})) && COMPREPLY=("${COMPREPLY[@]#"$head"}")
-            return 0
+            # candidate (word splitting would offer each half as its own).
+            mapfile -t COMPREPLY < <(compgen -f -- "${cur#"$lead"}")
+            if [[ ${#head} -ge ${#lead} ]]; then
+                # A reply that is the path itself, or its end: `-o filenames` is what has bash
+                # quote it and mark a directory as one.
+                compopt -o filenames 2>/dev/null
+                for ((i = 0; i < ${#COMPREPLY[@]}; i++)); do
+                    part=$lead${COMPREPLY[i]}
+                    COMPREPLY[i]=${part#"$head"}
+                done
+            else
+                # Behind an `@` or a flag it is no path bash can look up, so both are done here.
+                for ((i = 0; i < ${#COMPREPLY[@]}; i++)); do
+                    part=${COMPREPLY[i]}
+                    [[ -d ${part/#\~/$HOME} ]] && part+=/ && open=1
+                    part=$lead$part
+                    _sbx_quote "${part#"$head"}"
+                    COMPREPLY[i]=$quoted
+                done
+            fi
+            break
         fi
         # bash inserts a reply as written, and a rule is full of what the shell expands when the
         # line runs: the `*` of `*.example.com` would turn into the files it matches, the braces
-        # of `{GET,HEAD}host` into two words. So those characters are escaped, after the half
-        # already on the line is taken off the reply, since that half is matched as typed. They
-        # are the only ones left to escape: a candidate holding anything else the shell reads (a
-        # quote, `$`, `(`, a space) is never offered. `printf %q` would write a non-ASCII word in
-        # its `$'...'` form outside a UTF-8 locale, which a shared prefix leaves open on the line.
+        # of `{GET,HEAD}host` into two words. So it is quoted, after the half already on the line
+        # is taken off the reply, since that half is matched as typed.
         if [ -n "$cand" ]; then
-            part=${cand#"$head"}
-            quoted=""
-            for ((i = 0; i < ${#part}; i++)); do
-                case ${part:i:1} in
-                [][*?{}~]) quoted+="\\${part:i:1}" ;;
-                *) quoted+=${part:i:1} ;;
-                esac
-            done
-            COMPREPLY+=("$lead$quoted")
+            part=$lead$cand
+            _sbx_quote "${part#"$head"}"
+            COMPREPLY+=("$quoted")
+            [[ $cand == *[=@] ]] && open=1
         fi
     done < <(sbx __complete -- "${typed[@]}" 2>/dev/null)
+    # What follows `memory_max=`, `@` or a directory belongs to the same word, so no space is put
+    # after it. With more than one reply bash adds none.
+    if [[ -n $open && ${#COMPREPLY[@]} -eq 1 ]]; then
+        compopt -o nospace 2>/dev/null
+    fi
+}
+# Set `quoted`, which the caller holds, to $1 with a backslash before each character the shell acts
+# on. `printf %q` would write a non-ASCII word in its `$'...'` form outside a UTF-8 locale, which a
+# shared prefix leaves open on the line.
+_sbx_quote() {
+    local i acts=$' \t[]*?{}~\'"`$\\&;|<>()!#'
+    quoted=""
+    for ((i = 0; i < ${#1}; i++)); do
+        [[ $acts == *"${1:i:1}"* ]] && quoted+="\\"
+        quoted+=${1:i:1}
+    done
 }
 complete -F _sbx_complete sbx
 "#;
@@ -1529,14 +1613,24 @@ const ZSH: &str = r#"#compdef sbx
 # so far and renders what comes back, which cannot go stale as sbx grows verbs.
 _sbx() {
     local cand desc
-    local -a typed cands
+    local -a typed cands open
     # Everything after the program name, up to the word under the cursor. `(@)` inside
     # the quotes keeps that word when it is empty, which is what asks for the unfiltered
-    # list.
-    typed=("${(@)words[2,CURRENT]}")
+    # list, and `(Q)` takes off the quoting of a word an earlier Tab inserted
+    # (`\*.example.com`), so sbx is asked about the word it stands for.
+    typed=("${(@Q)words[2,CURRENT]}")
+    # sbx answers `--flag=value` with the value alone, so the flag half is set aside: what is
+    # matched and replaced is the rest of the word.
+    if [[ $typed[-1] == -*=* ]]; then
+        compset -P 1 '*='
+    fi
     while IFS=$'\t' read -r cand desc; do
         if [[ $cand == "__sbx_files__" ]]; then
-            # sbx refuses to guess: the path under the cursor is the shell's to complete.
+            # sbx refuses to guess: the path under the cursor is the shell's to complete, past
+            # the `@` that says it is one.
+            if [[ -n $desc ]]; then
+                compset -P "$desc"
+            fi
             _files
             return 0
         fi
@@ -1549,14 +1643,19 @@ _sbx() {
         # `api.example.com` as the word to insert and `443` as its description, and Tab
         # completed a rule nobody typed. The value half is escaped here; the description
         # is everything after the separator and needs none.
-        if [[ -n $desc ]]; then
-            cands+=("${cand//:/\\:}:${desc}")
+        desc="${cand//:/\\:}${desc:+:$desc}"
+        # What follows `memory_max=` or `@` belongs to the same word, so no space is put after it.
+        if [[ $cand == *[=@] ]]; then
+            open+=("$desc")
         else
-            cands+=("${cand//:/\\:}")
+            cands+=("$desc")
         fi
     done < <(sbx __complete -- "${typed[@]}" 2>/dev/null)
     if (( ${#cands} )); then
         _describe -t sbx-candidates 'sbx' cands
+    fi
+    if (( ${#open} )); then
+        _describe -t sbx-open-candidates 'sbx' open -S ''
     fi
 }
 
@@ -2054,7 +2153,6 @@ mod tests {
 
         // A flag that takes a file hands the word to the shell — including one whose
         // metavariable carries its own grammar, `--bind <path[:ro|:rw]>`.
-        assert_eq!(names_at(&["run", "--config"], ""), [FILES]);
         assert_eq!(names_at(&["run", "--bind"], ""), [FILES]);
         assert_eq!(
             names_at(&["plugins", "store", "publish", "--key"], ""),
@@ -2070,8 +2168,81 @@ mod tests {
             names_at(&["run", "--notify"], ""),
             ["always", "off", "once"]
         );
-        // ... but a two-shape alternation is not a menu: `<toml|@file>` is a path.
-        assert_eq!(names_at(&["run", "--config"], ""), [FILES]);
+    }
+
+    /// `<toml|@file>` and `<hex|@file>` name a file only behind an `@`: a path offered without it
+    /// would be read as the value itself, and refused. The marker carries the `@`, so the shell
+    /// looks up what follows it.
+    #[test]
+    fn a_value_that_may_be_a_file_is_completed_behind_its_at_sign() {
+        let row = |name: &str, desc: &str| (name.to_string(), desc.to_string());
+        let sign = row("@", "a file to read the value from");
+        let key = |verb| ["plugins", "store", verb, "--key"];
+        for path in [
+            &["run", "--config"][..],
+            &["app", "run", "--config"],
+            &key("add"),
+            &key("verify"),
+            &key("rekey"),
+        ] {
+            assert_eq!(
+                candidates(&at(path, "")),
+                std::slice::from_ref(&sign),
+                "{path:?}"
+            );
+            assert_eq!(candidates(&at(path, "@ov")), [row(FILES, "@")], "{path:?}");
+            // The value written out, and a home the shell leaves unexpanded behind the `@`.
+            for typed in ["net", "@~/over.toml"] {
+                assert_eq!(
+                    names_at(path, typed),
+                    Vec::<String>::new(),
+                    "{path:?} {typed}"
+                );
+            }
+        }
+    }
+
+    /// `--flag=value` is one word to the parser of a launch and to a flag whose row writes its value
+    /// so. Any other flag written that way is refused whole, and completing its value would offer a
+    /// line the verb does not take.
+    #[test]
+    fn a_value_written_against_its_flag_is_completed_where_it_is_read() {
+        for (path, typed, wants) in [
+            (&["run"][..], "--net=sh", &["shared"][..]),
+            (&["app", "run"], "--limit=memory_h", &["memory_high="]),
+            (&["run"], "--config=", &["@"]),
+            (&["run"], "--bind=/e", &[FILES]),
+            (&["app", "run"], "--net-learn=do", &["domain"]),
+            (&["upgrade"], "--project=/e", &[FILES]),
+            (&["upgrade"], "--dry-run=", &[]),
+            (&["net", "logs"], "--verdict=al", &[]),
+            (&["config", "show"], "--app=", &[]),
+            (&["net", "rules"], "--source=", &[]),
+        ] {
+            assert_eq!(names_at(path, typed), wants, "{path:?} {typed}");
+        }
+    }
+
+    /// The name `--as` gives is one to file the import under, so none that exists is offered.
+    #[test]
+    fn the_name_an_import_is_filed_under_is_not_completed() {
+        let _lock = env_lock();
+        let tmp = TmpDir::new();
+        let _config_home = EnvVar::set("XDG_CONFIG_HOME", tmp.path());
+        let _data = EnvVar::set("SBX_DATA_DIR", tmp.join("data"));
+        for dir in ["apps", "bundles", "net-groups"] {
+            let dir = tmp.join("sbx").join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("held.toml"), "").unwrap();
+        }
+        for verb in [
+            &["app", "import"][..],
+            &["bundle", "import"],
+            &["net", "groups", "import"],
+        ] {
+            let typed: Vec<&str> = verb.iter().copied().chain(["f", "--as"]).collect();
+            assert_eq!(names_at(&typed, ""), Vec::<String>::new(), "{verb:?}");
+        }
     }
 
     #[test]
@@ -2153,7 +2324,8 @@ mod tests {
         std::fs::write(
             tmp.join("sbx").join("sbx.toml"),
             "[network]\nmode = \"allow\"\nallow = [\"api.example.com\"]\ndeny = [\"evil.example.com\"]\n\
-             [proc]\nmode = \"ask\"\nallow = [\"/usr/bin/git\"]\n",
+             [proc]\nmode = \"ask\"\nallow = [\"/usr/bin/git\"]\n\
+             [fs]\ndeny = [\"keys/*.pem\"]\nreadonly = [\"vendor\"]\n",
         )
         .unwrap();
         std::fs::write(
@@ -2168,6 +2340,12 @@ mod tests {
         assert!(names_at(&["net", "unallow"], "").contains(&"api.example.com".to_string()));
         assert!(names_at(&["net", "undeny"], "").contains(&"evil.example.com".to_string()));
         assert!(names_at(&["proc", "unallow"], "").contains(&"/usr/bin/git".to_string()));
+        // A mask is matched against what the file holds and not against the tree, so the files the
+        // shell would offer are not what these take.
+        for (verb, mask) in [("undeny", "keys/*.pem"), ("unreadonly", "vendor")] {
+            assert_eq!(names_at(&["fs", verb], ""), [mask]);
+        }
+        assert_eq!(names_at(&["fs", "deny"], ""), [FILES]);
         assert!(
             !names_at(&["net", "unallow"], "").contains(&"evil.example.com".to_string()),
             "`unallow` must not offer a rule from the deny list"
@@ -3294,22 +3472,19 @@ mod tests {
             !ZSH.contains(r#"cands+=("$cand")"#),
             "the description-less push splits on the same colon and needs the same escape"
         );
-        assert_eq!(
-            ZSH.matches(r#"${cand//:/\\:}"#).count(),
-            2,
-            "both pushes escape the value half"
-        );
         // The description is the remainder after the separator, so it is left alone — and it is
         // colon-free anyway only by accident, never by rule.
-        assert!(ZSH.contains(r#"cands+=("${cand//:/\\:}:${desc}")"#));
+        assert!(ZSH.contains(r#"desc="${cand//:/\\:}${desc:+:$desc}""#));
         // And a candidate really can carry one, or this would be guarding nothing.
         assert!(insertable("api.example.com:443"));
         assert!(insertable("re:token"));
     }
 
     /// bash cuts the line into `COMP_WORDS` on `$COMP_WORDBREAKS` before a completion function
-    /// runs, and its default set holds `:` and `=` — both of which live *inside* words of sbx's
-    /// own grammar: an egress rule is `host:port`, and a flag's value may be written `--net=allow`.
+    /// runs, and its default set holds `:`, `=` and `@`, which live *inside* words of sbx's own
+    /// grammar: an egress rule is `host:port`, a flag's value may be written `--net=allow`, and a
+    /// parked request is `1234.5@678`.
+    ///
     /// The word under the cursor therefore reached the oracle as nothing but its last fragment,
     /// while the stray break character was counted as an operand and pushed the page past its own
     /// slots. zsh splits on neither, so the two shells answered differently for one keystroke.
@@ -3324,23 +3499,49 @@ mod tests {
         let asked = tmp.join("asked");
         std::fs::write(&script, BASH).expect("the emitted script");
         let driver = r#"
-sbx() { printf '%s\n' "$@" > @asked@; printf 'api.example.com:443\tan egress rule\n'; }
+sbx() { printf '%s\n' "$@" > @asked@; printf "$answer\tan egress rule\n"; }
 source @script@
 run() {
+    COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
     COMPREPLY=()
     _sbx_complete
     printf 'ASKED:%s\n' "$(tr '\n' '|' < @asked@)"
     printf 'REPLY:%s\n' "${COMPREPLY[*]}"
 }
+answer=api.example.com:443
 # The default breaks: bash hands `api.example.com:44` over as three words.
 COMP_WORDBREAKS=$' \t\n"\'@><=;|&(:'
+COMP_LINE='sbx net unallow api.example.com:44'
 COMP_WORDS=(sbx net unallow api.example.com : 44)
-COMP_CWORD=5
+run
+# A run of break characters is one word of the split.
+COMP_LINE='sbx net unallow tcp://[::1]:4'
+COMP_WORDS=(sbx net unallow tcp : //[ :: 1] : 4)
+answer='tcp://[::1]:443'
+run
+# A parked request, of which bash replaces the `@` with what follows it.
+COMP_LINE='sbx net pending allow 12.3@4'
+COMP_WORDS=(sbx net pending allow 12.3 @ 4)
+answer=12.3@456
+run
+# A word that begins with a break is a word of its own where a space stands before it.
+COMP_LINE='X=@1 sbx run --config  @ov'
+COMP_WORDS=(sbx run --config @ ov)
+answer=@over
+run
+COMP_LINE='sbx run --config=@ov'
+COMP_WORDS=(sbx run --config =@ ov)
+answer=@over
 run
 # A shell that does not break on the colon sends the word whole, and keeps it whole.
 COMP_WORDBREAKS=$' \t\n'
+COMP_LINE='sbx net unallow api.example.com:44'
 COMP_WORDS=(sbx net unallow api.example.com:44)
-COMP_CWORD=3
+answer=api.example.com:443
+run
+COMP_LINE='sbx run --net=al'
+COMP_WORDS=(sbx run --net=al)
+answer=allow
 run
 "#
         .replace("@script@", &crate::testutil::sh_word(&script))
@@ -3366,8 +3567,18 @@ run
             [
                 "ASKED:__complete|--|net|unallow|api.example.com:44|",
                 "REPLY:443",
+                "ASKED:__complete|--|net|unallow|tcp://[::1]:4|",
+                "REPLY:443",
+                "ASKED:__complete|--|net|pending|allow|12.3@4|",
+                "REPLY:@456",
+                "ASKED:__complete|--|run|--config|@ov|",
+                "REPLY:@over",
+                "ASKED:__complete|--|run|--config=@ov|",
+                "REPLY:@over",
                 "ASKED:__complete|--|net|unallow|api.example.com:44|",
                 "REPLY:api.example.com:443",
+                "ASKED:__complete|--|run|--net=al|",
+                "REPLY:--net=allow",
             ],
             "stderr: {}",
             String::from_utf8_lossy(&out.stderr)

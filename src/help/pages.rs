@@ -3117,12 +3117,12 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["bundle", "import"],
-        synopsis: "sbx bundle import <file> [--as <name>] [-f|--force]",
+        synopsis: "sbx bundle import <file> [--as <new-name>] [-f|--force]",
         summary: "file a bundle under bundles/<name>.toml",
         options: &[
             ("<file>", "a bundle file (e.g. from `sbx bundle export`)"),
             (
-                "--as <name>",
+                "--as <new-name>",
                 "file it under <name> instead of the source file's name",
             ),
             (
@@ -3131,7 +3131,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
         ],
         details: "Copies the file into `bundles/<name>.toml` beside the global config, where the loader\n\
-            reads it. The name comes from the file — its own stem, or `--as <name>` — so one name\n\
+            reads it. The name comes from the file — its own stem, or `--as <new-name>` — so one name\n\
             lives in one place; the bytes are copied verbatim, so the author's comments survive.\n\
             Bundles are global-only, and that directory is trusted by location — the deliberate\n\
             command is the consent (an agent in the cage cannot run it), so there is no prompt.\n\
@@ -3193,12 +3193,12 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["net", "groups", "import"],
-        synopsis: "sbx net groups import <file> [--as <name>] [-f|--force]",
+        synopsis: "sbx net groups import <file> [--as <new-name>] [-f|--force]",
         summary: "file an egress group under net-groups/<name>.toml",
         options: &[
             ("<file>", "a group file (e.g. from `sbx net groups export`)"),
             (
-                "--as <name>",
+                "--as <new-name>",
                 "file it under <name> instead of the source file's name",
             ),
             (
@@ -3207,7 +3207,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
         ],
         details: "Copies the file into `net-groups/<name>.toml` beside the global config, where the loader\n\
-            reads it. The name comes from the file — its own stem, or `--as <name>` — and the bytes\n\
+            reads it. The name comes from the file — its own stem, or `--as <new-name>` — and the bytes\n\
             are copied verbatim, so the author's comments survive. Groups are global-only, and that\n\
             directory is trusted by location — the deliberate command is the consent (an agent in the\n\
             cage cannot run it), so there is no prompt. A name that already exists is refused\n\

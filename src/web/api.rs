@@ -469,28 +469,12 @@ fn overview(args: &OnProject, data_dir: Option<&Path>) -> Answer {
             .map(|store| state_word(trust::state(&store, &entry))),
         "projects": launched_projects(data_dir, &project),
         "apps": names.apps,
-        "here": apps_declared_in(&entry),
+        // An app that no file of the apps directory holds has its settings there alone.
+        "here": config::manage::tables_in(&entry, "app"),
         "bundles": names.bundles,
         "groups": names.groups,
         "warnings": visible(&warnings),
     }))
-}
-
-/// The apps the project config at `entry` has a table for: one that no file of the apps directory
-/// holds has its settings there alone.
-fn apps_declared_in(entry: &Path) -> Vec<String> {
-    let doc = config::safety::read_safe_bytes(entry)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok());
-    let apps = doc
-        .as_ref()
-        .and_then(|doc| doc.get("app"))
-        .and_then(toml_edit::Item::as_table_like);
-    apps.into_iter()
-        .flat_map(|apps| apps.iter())
-        .map(|(name, _)| name.to_string())
-        .collect()
 }
 
 /// The projects sbx has launched whose directory is still there, and `current`, in path order. A

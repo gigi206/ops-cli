@@ -272,7 +272,7 @@ cage cannot run it, and the profile stays inert until `sbx app run <name>`. See
 [Portable profiles](../apps/profiles).
 
 `import` reads the same flags as [`sbx bundle import`](bundle#sbx-bundle-import) and
-`sbx net groups import`: `--as <name>` may be written `--as=<name>`, and a `--` ends the flags,
+`sbx net groups import`: `--as <new-name>` may be written `--as=<new-name>`, and a `--` ends the flags,
 so a file whose name begins with `-` can still be read. Its app is named with `--as`, since an
 app name may not begin with `-` ([name validation](../configuration/apps#name-validation)). Nor can
 a profile be named `.sbx`: a `.sbx.toml` is a project's config wherever it sits, `apps/` included,

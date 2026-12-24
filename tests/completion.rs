@@ -12,10 +12,12 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
+use common::pty::{Pty, Reaped, controlled_through};
 use common::{sbx, sbx_command, sh, sh_word, stdout_of, walk};
 
 /// The directory holding the test binary, so a driven shell finds `sbx` on its `PATH` —
@@ -406,10 +408,10 @@ fn a_path_position_completes_files_in_a_real_bash() {
             .collect()
     };
 
-    // `--config <toml|@file>` names a path sbx cannot enumerate, so the marker hands the
+    // `--bind <path[:ro|:rw]>` names a path sbx cannot enumerate, so the marker hands the
     // word to bash. One file, one candidate — the space must not split it in two.
     assert_eq!(
-        drive(&["sbx", "run", "--config", "spaced"], 3),
+        drive(&["sbx", "run", "--bind", "spaced"], 3),
         ["spaced name.toml"]
     );
     // Past a `--` the line belongs to the launched command. Answering nothing there would
@@ -440,7 +442,7 @@ fn a_path_position_reaches_zshs_own_file_completion() {
         _describe() {{ local n=${{@[-1]}}; local -a a; a=( ${{(P)n}} ); print -rl -- ${{a%%:*}} }}
         source {script}
         drive() {{ words=(sbx "$@"); CURRENT=${{#words}}; _sbx }}
-        print -r -- "config=$(drive run --config spa)"
+        print -r -- "bind=$(drive run --bind spa)"
         print -r -- "dashdash=$(drive run -- ls pl)"
         print -r -- "verb=$(drive comp)"
         "#,
@@ -451,8 +453,8 @@ fn a_path_position_reaches_zshs_own_file_completion() {
     let says = |line: &str| stdout.lines().any(|l| l == line);
     // A path a flag names, and every word past a `--`, are zsh's to complete.
     assert!(
-        says("config=FILES"),
-        "`--config` did not reach _files:\n{stdout}\n{}",
+        says("bind=FILES"),
+        "`--bind` did not reach _files:\n{stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
@@ -466,6 +468,226 @@ fn a_path_position_reaches_zshs_own_file_completion() {
         !stdout.contains("__sbx_files__"),
         "the marker leaked into the menu:\n{stdout}"
     );
+}
+
+/// An app only the project's config declares is one every verb but `app rm` takes. A cloned
+/// repository writes that file, so a name in it that reads as an option is not offered.
+#[test]
+fn what_the_project_declares_is_offered_where_it_is_taken() {
+    let dir = scratch("declared");
+    let apps = dir.join("config/sbx/apps");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::write(apps.join("imported.toml"), "").unwrap();
+    std::fs::write(
+        dir.join(".sbx.toml"),
+        "[app.ours]\ncmd = \"sh\"\n[app.\"--purge\"]\ncmd = \"sh\"\n[app.\"a/b\"]\n\
+         [task.build]\ncmd = \"sh\"\n[task.\"--detach\"]\ncmd = \"sh\"\n\
+         [network]\nmode = \"deny\"\nallow = [\"--all\", \"a.test\"]\n",
+    )
+    .unwrap();
+    for (typed, wants) in [
+        (&["app", "run", ""][..], &["imported", "ours"][..]),
+        (&["app", "show", ""], &["imported", "ours"]),
+        (&["net", "rules", "--app", ""], &["imported", "ours"]),
+        (&["app", "rm", ""], &["imported"]),
+        (&["task", "run", ""], &["build"]),
+        (&["net", "unallow", ""], &["a.test"]),
+        // Past a `--` nothing is read as an option, so the rule is one the verb takes.
+        (&["net", "unallow", "--", ""], &["--all", "a.test"]),
+    ] {
+        let out = sbx_command(&["__complete", "--"])
+            .args(typed)
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .output()
+            .expect("spawn sbx");
+        let said = stdout_of(&out);
+        let names: Vec<_> = said
+            .lines()
+            .filter_map(|line| line.split('\t').next())
+            .collect();
+        assert_eq!(names, wants, "{typed:?}");
+    }
+}
+
+/// A value written against its flag is completed where the verb reads that form, and a verb whose
+/// parser gains or loses it is one the oracle has to follow. So wherever the oracle has an answer
+/// behind `--flag ` and none behind `--flag=`, the verb itself is asked, and refuses the word.
+#[test]
+fn a_flag_completed_with_no_value_against_it_is_one_the_verb_refuses_there() {
+    let dir = scratch("inline");
+    std::fs::write(dir.join(".sbx.toml"), "[app.ours]\ncmd = \"sh\"\n").unwrap();
+    let run = |words: &[&str]| {
+        let mut command = sbx_command(words);
+        command
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .stdin(std::process::Stdio::null());
+        command.output().expect("spawn sbx")
+    };
+    let offered = |path: &[&str], cursor: &[&str]| -> Vec<String> {
+        let out = run(&[&["__complete", "--"], path, cursor].concat());
+        let names = stdout_of(&out);
+        let names = names.lines().filter_map(|line| line.split('\t').next());
+        names.map(str::to_string).collect()
+    };
+    let (mut asked, mut completed) = (0, Vec::new());
+    for path in walk() {
+        let path: Vec<&str> = path.iter().map(String::as_str).collect();
+        if path[0] == "help" {
+            continue;
+        }
+        for flag in offered(&path, &["--"]) {
+            let line = format!("{} {flag}=", path.join(" "));
+            if !offered(&path, &[&format!("{flag}=")]).is_empty() {
+                completed.push(line);
+            } else if flag != "--help" && !offered(&path, &[&flag, ""]).is_empty() {
+                let out = run(&[&path[..], &[&format!("{flag}=x")]].concat());
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(2), "`sbx {line}x` was read: {said}");
+                // Refused as a word, not for the value it carries.
+                let refused =
+                    said.contains(&format!("{flag}=x")) || said.contains("takes no value");
+                assert!(refused, "`sbx {line}x`: {said}");
+                asked += 1;
+            }
+        }
+    }
+    assert!(asked > 100, "only {asked} flags were asked about");
+    for line in ["run --net=", "app run --config=", "upgrade --app="] {
+        assert!(completed.iter().any(|done| done == line), "{completed:?}");
+    }
+}
+
+/// The line a Tab leaves in `shell`, an interactive one under a terminal, for each of `typed`. The
+/// shell sources the script it is given, in a project of its own.
+fn lines_after_a_tab(shell: &str, before: &str, typed: &[&str]) -> Vec<String> {
+    let dir = scratch(shell);
+    let project = dir.join("project");
+    std::fs::create_dir_all(project.join("sub")).unwrap();
+    for file in ["over.toml", "spaced $name.toml", "sub/inner.toml"] {
+        std::fs::write(project.join(file), "").unwrap();
+    }
+    std::fs::write(
+        project.join(".sbx.toml"),
+        "[app.ours]\ncmd = \"sh\"\n[fs]\ndeny = [\"~/.keys\", \"certs/*.pem\"]\n\
+         [network]\nmode = \"deny\"\nallow = [\"*.one.test\", \"*.two.test\", \"api.test:443\"]\n",
+    )
+    .unwrap();
+    let mut pty = Pty::open(None);
+    let mut command = Command::new(shell);
+    let path = std::env::var("PATH").unwrap_or_default();
+    common::pin_inherited_environment(&mut command)
+        .args(match shell {
+            "bash" => &["--norc", "--noprofile", "-i"][..],
+            _ => &["-f", "-i"],
+        })
+        .current_dir(&project)
+        .env("PATH", format!("{}:{path}", bin_dir().display()))
+        .env("HOME", dir.path())
+        .env("INPUTRC", "/dev/null")
+        .env("TERM", "dumb")
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio());
+    controlled_through(&mut command, 0);
+    let _shell = Reaped(command.spawn().expect("spawn the shell"));
+    drop(command);
+    pty.release_slave();
+
+    // Ctrl-G prints the line as the shell holds it.
+    let setup = match shell {
+        "bash" => {
+            "source <(sbx completion bash)\n\
+             bind -x '\"\\C-g\": printf \"\\nHELD<%s>\\n\" \"$READLINE_LINE\"'\n"
+        }
+        _ => {
+            "unsetopt beep; autoload -U compinit; compinit -u -d ./dump\n\
+             source <(sbx completion zsh)\n\
+             held() { print; print -r -- \"HELD<$BUFFER>\"; zle redisplay }\n\
+             zle -N held; bindkey '^G' held; bindkey '^U' kill-whole-line\n"
+        }
+    };
+    let by = Instant::now() + Duration::from_secs(120);
+    let mut out = Vec::new();
+    pty.send(format!("{before}\n{setup}echo REA\"\"DY\n").as_bytes());
+    let ready = |out: &[u8]| String::from_utf8_lossy(out).contains("READY");
+    let up = pty.read_until(&mut out, by, ready);
+    assert!(up, "{shell}: {}", String::from_utf8_lossy(&out));
+    let held = |out: &[u8]| {
+        let text = String::from_utf8_lossy(out).into_owned();
+        let line = text.split("\nHELD<").nth(1)?.split_once(">\r")?.0;
+        Some(line.to_string())
+    };
+    typed
+        .iter()
+        .map(|line| {
+            out.clear();
+            pty.send(format!("{line}\t\x07").as_bytes());
+            pty.read_until(&mut out, by, |out| held(out).is_some());
+            pty.send(b"\x15");
+            held(&out)
+                .unwrap_or_else(|| panic!("{shell}, `{line}`: {}", String::from_utf8_lossy(&out)))
+        })
+        .collect()
+}
+
+/// What a Tab leaves on the line is what the verb then reads, so it is asserted in the shells
+/// themselves: how a line is cut into words, how much of the word under the cursor a candidate
+/// replaces, what is quoted and whether a space follows are theirs, and none of them shows in what a
+/// driven function hands back.
+#[test]
+fn a_tab_leaves_the_line_the_verb_reads() {
+    // The line typed, then the line held.
+    let cases = [
+        ("sbx run --config ", "sbx run --config @"),
+        ("sbx run --config ove", "sbx run --config ove"),
+        ("sbx run --config @ove", "sbx run --config @over.toml "),
+        ("sbx run --config=@ove", "sbx run --config=@over.toml "),
+        ("sbx run --config @su", "sbx run --config @sub/"),
+        (
+            "sbx run --config=@sub/",
+            "sbx run --config=@sub/inner.toml ",
+        ),
+        (
+            "sbx run --config @sp",
+            "sbx run --config @spaced\\ \\$name.toml ",
+        ),
+        ("sbx run --bind=su", "sbx run --bind=sub/"),
+        ("sbx run --bind sp", "sbx run --bind spaced\\ \\$name.toml "),
+        ("sbx run --net=sh", "sbx run --net=shared "),
+        ("sbx run --limit memory_h", "sbx run --limit memory_high="),
+        ("sbx run --limit=memory_h", "sbx run --limit=memory_high="),
+        ("sbx net unallow *.on", "sbx net unallow \\*.one.test "),
+        ("sbx net unallow \\*.on", "sbx net unallow \\*.one.test "),
+        (
+            "sbx net unallow api.test:4",
+            "sbx net unallow api.test:443 ",
+        ),
+        ("sbx fs undeny ~/.k", "sbx fs undeny \\~/.keys "),
+        ("sbx fs undeny cer", "sbx fs undeny certs/\\*.pem "),
+        ("sbx app run ou", "sbx app run ours "),
+        ("sbx net logs --verdict=al", "sbx net logs --verdict=al"),
+    ];
+    let typed = cases.map(|(typed, _)| typed);
+    // bash cuts the line on `$COMP_WORDBREAKS`, which some take `:`, `=` and `@` out of.
+    let uncut = "COMP_WORDBREAKS=$' \\t\\n'";
+    for (shell, before) in [("bash", ""), ("bash", uncut), ("zsh", "")] {
+        if !shell_available(shell) {
+            skip_incapable!("skipping {shell}'s own completion: {shell} is not installed");
+            continue;
+        }
+        let held = lines_after_a_tab(shell, before, &typed);
+        for ((typed, wants), held) in cases.iter().zip(&held) {
+            assert_eq!(held, wants, "{shell} {before}, `{typed}`");
+        }
+    }
 }
 
 #[test]
