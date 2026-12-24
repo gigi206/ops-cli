@@ -18,11 +18,14 @@
 //! outage that matters, and the finding here is durable by nature — a vendor that stopped
 //! publishing stays stopped. Read a red as "go look", not as "the tree is broken".
 //!
-//! **What it checks.** The three resolutions that answer "can this package still be found":
-//! `github:` prebuilt locators (an asset for this architecture in the latest release),
+//! **What it checks.** The four resolutions that answer "can this package still be found":
+//! `github:` prebuilt locators (an asset for this architecture in the latest release), `deb:apt:`
+//! indexes (still served, and naming a `.deb` for this architecture that is served too),
 //! `<backend>:resolve` commands (they still print a URL, and it is served), and `mise:` specs (mise
 //! still names a version). The last needs a mise, which the scheduled run provides through
-//! `SBX_CATALOGUE_MISE`; without one those specs are reported **unchecked**, never as passing.
+//! `SBX_CATALOGUE_MISE`; without one those specs are reported **unchecked**, never as passing, and
+//! so are the locators that name no vendor to ask ([`Check::NotAsked`]). A locator of any other
+//! form fails the ordinary suite until it is given a check, or a reason to have none.
 //!
 //! **What calibrated it, and it was not a fabricated mutation.** The first armed run reported
 //! exactly two packages broken — `amp` and `deepseek-harness` — and nothing else, out of the
@@ -50,6 +53,9 @@ enum Check {
     /// A `deb:github:<owner>/<repo>` or `appimage:github:…` locator: the latest release must carry
     /// an asset for this architecture.
     GithubAsset { repo: String, ext: &'static str },
+    /// A `deb:apt:<index>` locator: the index must still be served, and the `.deb` a launch would
+    /// take from it as well.
+    AptIndex { declared: String },
     /// A `<backend>:resolve` command: it must still print a URL, and that URL must be served.
     Resolver { argv: Vec<String> },
     /// A `mise:` token: mise must still name a version for it.
@@ -59,6 +65,45 @@ enum Check {
     /// freshness delay resolves under that exemption and nowhere else. Asking without it reports a
     /// working app as broken, which is how this arm was written the first time.
     MiseSpec { token: String, fresh: bool },
+    /// A locator this run asks no vendor about, and why.
+    NotAsked { locator: String, why: &'static str },
+}
+
+/// The check the package `name`, declared as `locator`, implies: `None` for a `<backend>:resolve`,
+/// whose command is read from its own table. An error for a form no arm knows, so a backend added
+/// to the catalogue is never passed over without a word.
+fn check_of(name: &str, locator: &str, fresh: bool) -> Result<Option<Check>, String> {
+    let github = |repo: &str, ext| Check::GithubAsset {
+        repo: repo.to_string(),
+        ext,
+    };
+    let not_asked = |why| Check::NotAsked {
+        locator: locator.to_string(),
+        why,
+    };
+    let (backend, rest) = locator.split_once(':').unwrap_or((locator, ""));
+    Ok(Some(match (backend, rest) {
+        ("deb" | "appimage" | "tarball" | "binary", "resolve") => return Ok(None),
+        ("mise", token) => Check::MiseSpec {
+            token: token.to_string(),
+            fresh,
+        },
+        ("nix", _) => not_asked("an attribute of the pinned nixpkgs, which no vendor serves"),
+        ("flake", _) => not_asked("a flake, which only nix resolves"),
+        ("deb", rest) if let Some(repo) = rest.strip_prefix("github:") => github(repo, ".deb"),
+        ("appimage", rest) if let Some(repo) = rest.strip_prefix("github:") => {
+            github(repo, ".appimage")
+        }
+        ("deb", rest) if let Some(index) = rest.strip_prefix("apt:") => Check::AptIndex {
+            declared: index.to_string(),
+        },
+        _ => {
+            return Err(format!(
+                "`{name} = \"{locator}\"` has no freshness check: give its form one, or a reason \
+                 to have none"
+            ));
+        }
+    }))
 }
 
 /// Every check the shipped catalogue implies, keyed by the profile that declares it.
@@ -86,31 +131,9 @@ fn shipped_checks() -> Vec<(String, Check)> {
                 ),
             };
             for (name, locator) in &packages {
-                if let Some(spec) = locator.strip_prefix("mise:") {
-                    out.push((
-                        stem.clone(),
-                        Check::MiseSpec {
-                            token: spec.into(),
-                            fresh: exempt.contains(name),
-                        },
-                    ));
-                } else if let Some(repo) = locator.strip_prefix("deb:github:") {
-                    out.push((
-                        stem.clone(),
-                        Check::GithubAsset {
-                            repo: repo.into(),
-                            ext: ".deb",
-                        },
-                    ));
-                } else if let Some(repo) = locator.strip_prefix("appimage:github:") {
-                    out.push((
-                        stem.clone(),
-                        Check::GithubAsset {
-                            repo: repo.into(),
-                            ext: ".appimage",
-                        },
-                    ));
-                }
+                let check = check_of(name, locator, exempt.contains(name))
+                    .unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+                out.extend(check.map(|check| (stem.clone(), check)));
             }
             for table in resolvers {
                 for entry in table.values() {
@@ -234,18 +257,38 @@ fn resolver_failure(profile: &str, argv: &[String]) -> Option<String> {
     // Printing a URL is half the contract; the other half is that a vendor still serves it. A
     // resolver reading a stale manifest passes the first and fails the second, which is the shape a
     // vendor migration takes.
-    let head = vec![
-        "curl".to_string(),
-        "-fsSIL".to_string(),
-        "--max-time".to_string(),
-        "60".to_string(),
-        "-o".to_string(),
-        "/dev/null".to_string(),
-        said.out,
-    ];
-    run(&head)
-        .err()
-        .map(|e| format!("{profile}: its resolver's URL is not served: {e}"))
+    unserved(&said.out).map(|e| format!("{profile}: its resolver's URL is not served: {e}"))
+}
+
+/// Why `url` is not served, or `None` when it is.
+fn unserved(url: &str) -> Option<String> {
+    let head = ["curl", "-fsSIL", "--max-time", "60", "-o", "/dev/null", url];
+    run(&head.map(str::to_string)).err()
+}
+
+/// Why `profile`'s apt index no longer gives a `.deb`, or `None` when the one a launch on this
+/// machine would take from it is served. The selection is the launch's own
+/// ([`super::deb::select_apt_url`]).
+fn apt_failure(profile: &str, declared: &str) -> Option<String> {
+    let index = super::deb::index_for_host_arch(declared);
+    let get = ["curl", "-fsSL", "--max-time", "60", &index];
+    let body = match run(&get.map(str::to_string)) {
+        Ok(said) => said.out,
+        Err(e) => {
+            return Some(format!(
+                "{profile}: the apt index {index} is not served: {e}"
+            ));
+        }
+    };
+    match super::deb::select_apt_url(&index, &body, false) {
+        Err(why) => Some(format!("{profile}: {why}")),
+        Ok(pick) => unserved(&pick.url).map(|e| {
+            format!(
+                "{profile}: the `.deb` its apt index names is not served: {}: {e}",
+                pick.url
+            )
+        }),
+    }
 }
 
 /// The latest release of `repo`, as GitHub returns it.
@@ -319,15 +362,20 @@ fn every_shipped_package_still_resolves_at_its_vendor() {
     }
     let mise = std::env::var("SBX_CATALOGUE_MISE").ok();
     let checks = shipped_checks();
+    let asked = checks
+        .iter()
+        .filter(|(_, check)| !matches!(check, Check::NotAsked { .. }))
+        .count();
     assert!(
-        checks.len() > 40,
+        asked > 40,
         "the catalogue scan found only {} check(s), so it has stopped matching the profiles' shape \
          and this run would pass vacuously",
-        checks.len()
+        asked
     );
 
     let mut failed: Vec<String> = Vec::new();
     let mut unchecked: Vec<String> = Vec::new();
+    let mut not_asked: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut seen: BTreeMap<String, ()> = BTreeMap::new();
     for (profile, check) in &checks {
         match check {
@@ -349,6 +397,17 @@ fn every_shipped_package_still_resolves_at_its_vendor() {
                     }
                     Ok(_) => {}
                 }
+            }
+            Check::AptIndex { declared } => {
+                if seen.insert(format!("apt:{declared}"), ()).is_none() {
+                    failed.extend(apt_failure(profile, declared));
+                }
+            }
+            Check::NotAsked { locator, why } => {
+                not_asked
+                    .entry(why)
+                    .or_default()
+                    .push(format!("{profile}: {locator}"));
             }
             Check::Resolver { argv } => {
                 let key = format!("resolve:{}", argv.join(" "));
@@ -380,6 +439,13 @@ fn every_shipped_package_still_resolves_at_its_vendor() {
         }
     }
 
+    for (why, locators) in &not_asked {
+        eprintln!(
+            "catalogue: {} package(s) were NOT checked ({why}):\n  {}",
+            locators.len(),
+            locators.join("\n  ")
+        );
+    }
     if !unchecked.is_empty() {
         eprintln!(
             "catalogue: {} `mise:` spec(s) were NOT checked, because SBX_CATALOGUE_MISE named no \
@@ -394,6 +460,26 @@ fn every_shipped_package_still_resolves_at_its_vendor() {
         failed.len(),
         failed.join("\n  ")
     );
+}
+
+/// Every package the catalogue ships is asked about, or said not to be and why: one of a form the
+/// run does not know is refused here, offline, rather than left out of a run that stays green once
+/// its vendor is gone.
+#[test]
+fn every_shipped_package_has_a_check_or_a_reason_to_have_none() {
+    let checks = shipped_checks();
+    for profile in ["claude-desktop", "codex-desktop"] {
+        assert!(
+            checks
+                .iter()
+                .any(|(p, check)| p == profile && matches!(check, Check::AptIndex { .. })),
+            "{profile} is installed from an apt index, and nothing asks after it"
+        );
+    }
+    for unknown in ["deb:https://h/x.deb", "npm:x", "tarball:github:o/r", "x"] {
+        let why = check_of("demo", unknown, false).expect_err(unknown);
+        assert!(why.contains(unknown), "{why}");
+    }
 }
 
 /// A resolution that exits 0 with no answer says why on its error stream alone, as a resolver

@@ -121,7 +121,8 @@ brokers     = []                   # broker plugins whose fenced socket replaces
   socket. Only `~`, `$HOME` and `$XDG_RUNTIME_DIR` are expanded; any other `$` is
   refused, a literal must be absolute, no entry may climb with `..` (here and in
   `mask_paths`: what a grant reaches has to be known before it is mounted), and a
-  variable that is not set drops just that entry with a warning. `HOME` in the cage is a private tmpfs, so a tool that derives a
+  variable that is not set to an absolute path drops just that entry with a
+  warning. `HOME` in the cage is a private tmpfs, so a tool that derives a
   location from it (a password store, a GnuPG keyring, a token file) looks where
   nothing exists: bind the host path and point the tool at it. Naming `PATH` in `allow_env` has no effect; the structural value wins.
   - On a **broker** or a **signer** the entry must be a regular file. A socket, a
@@ -142,6 +143,9 @@ brokers     = []                   # broker plugins whose fenced socket replaces
   - A mask can only ever *subtract*, so unlike the other grant fields it needs no
     trust of its own: the widest thing a manifest can do with one is hide
     something from itself.
+  - A mask whose variable is not set cannot be placed, and dropping it would show
+    the plugin what it hides. So the plugin is refused, unless nothing is granted
+    to it at all.
   - It is applied after every bind, since a filesystem laid down first would
     simply be covered by the bind that follows it. The masked path exists inside
     the cage and is empty, rather than being absent, so a tool that stats it

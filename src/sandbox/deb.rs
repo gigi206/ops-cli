@@ -75,7 +75,7 @@ enum DebSource {
 /// that happens to carry the word is untouched. A URL with no `/dists/` segment is returned
 /// verbatim: a repository laid out some other way offers nothing to be sure about, and
 /// [`resolve_apt_deb_url`] refuses it by name a moment later anyway.
-fn index_for_host_arch(packages_url: &str) -> String {
+pub(super) fn index_for_host_arch(packages_url: &str) -> String {
     let Some(at) = packages_url.find("/dists/") else {
         return packages_url.to_string();
     };
@@ -199,10 +199,8 @@ fn locate(
 /// package — the one network+derivation step `deb:apt:` adds over a direct `deb:` URL, kept as a
 /// seam so it is testable against a real index without the heavy `.deb` prefetch. Fetches the index
 /// (fresh past the cache on `sbx upgrade`), **checks it against the repository's signed `Release`**
-/// ([`attest_index`]), selects the newest version, resolves its `Filename:`
-/// against the repo root, and **re-validates that derived URL through [`is_valid_deb_url`](crate::config::is_valid_deb_url)** — the
-/// index is remote-controlled, so this is the injection boundary before the URL is fetched or
-/// interpolated into the generated derivation. Fail-closed at every step.
+/// ([`attest_index`]), and selects the newest version's URL ([`select_apt_url`]). Fail-closed at
+/// every step.
 fn resolve_apt_deb_url(
     nix: &Path,
     layout: &Layout,
@@ -222,24 +220,11 @@ fn resolve_apt_deb_url(
              repository promised"
         ));
     }
-    let (version, filename, sha256) = select_latest_apt_deb(&index).map_err(|e| {
-        io::Error::other(format!(
-            "the apt Packages index at {packages_url} could not be resolved: {e}"
-        ))
-    })?;
-    let root = apt_repo_root(packages_url).ok_or_else(|| {
-        io::Error::other(format!(
-            "the apt Packages URL must contain a `/dists/` segment to locate the repo root: \
-             {packages_url}"
-        ))
-    })?;
-    let url = format!("{root}/{}", filename.trim_start_matches('/'));
-    if !crate::config::is_valid_deb_url(&url, allow_insecure_http) {
-        return Err(io::Error::other(format!(
-            "the apt index at {packages_url} selected a `.deb` URL (version {version}) that is not \
-             a valid `.deb` URL: {url}"
-        )));
-    }
+    let AptPick {
+        url,
+        version,
+        sha256,
+    } = select_apt_url(packages_url, &index, allow_insecure_http).map_err(io::Error::other)?;
     // The digest travels only out of an **attested** index. On the unpinned first-pin path it is
     // worth no more than the index carrying it, and passing it would dress trust-on-first-use up as
     // attestation — the very reading the old warning invited.
@@ -251,13 +236,54 @@ fn resolve_apt_deb_url(
     let expected = match &attested {
         Attested::Yes => Some(sha256.ok_or_else(|| {
             io::Error::other(format!(
-                "the attested apt index at {packages_url} publishes no `SHA256:` for `{filename}` \
+                "the attested apt index at {packages_url} publishes no `SHA256:` for {url} \
                  (version {version}), so its signature cannot reach the `.deb` it names"
             ))
         })?),
         Attested::Unpinned(_) => None,
     };
     Ok((url, expected))
+}
+
+/// What a `Packages` index selects for this host.
+pub(super) struct AptPick {
+    pub(super) url: String,
+    version: String,
+    /// The digest the index publishes for the file, or `None` when it publishes none.
+    sha256: Option<String>,
+}
+
+/// The `.deb` that `index`, the body served at `packages_url`, selects: its newest version's
+/// `Filename:` resolved against the repo root, and that derived URL **re-validated through
+/// [`is_valid_deb_url`](crate::config::is_valid_deb_url)** — the index is remote-controlled, so this
+/// is the injection boundary before the URL is fetched or interpolated into the generated
+/// derivation. Fetches nothing, so the catalogue's freshness check asks the launch's own question.
+pub(super) fn select_apt_url(
+    packages_url: &str,
+    index: &str,
+    allow_insecure_http: bool,
+) -> Result<AptPick, String> {
+    let (version, filename, sha256) = select_latest_apt_deb(index).map_err(|e| {
+        format!("the apt Packages index at {packages_url} could not be resolved: {e}")
+    })?;
+    let root = apt_repo_root(packages_url).ok_or_else(|| {
+        format!(
+            "the apt Packages URL must contain a `/dists/` segment to locate the repo root: \
+             {packages_url}"
+        )
+    })?;
+    let url = format!("{root}/{}", filename.trim_start_matches('/'));
+    if !crate::config::is_valid_deb_url(&url, allow_insecure_http) {
+        return Err(format!(
+            "the apt index at {packages_url} selected a `.deb` URL (version {version}) that is not \
+             a valid `.deb` URL: {url}"
+        ));
+    }
+    Ok(AptPick {
+        url,
+        version,
+        sha256,
+    })
 }
 
 /// The root of the suite whose `Packages` a locator names, where an apt repository publishes the

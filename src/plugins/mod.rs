@@ -1336,14 +1336,26 @@ fn admit_manifest(dir: &Path, raw: RawManifest, exp: &Expansion) -> Result<Plugi
     }
     let mut allow_paths = Vec::with_capacity(raw.sandbox.allow_paths.len());
     for entry in &raw.sandbox.allow_paths {
-        if let Some(p) = expand_allow_path("allow_paths", entry, exp)? {
-            allow_paths.push(p);
+        match expand_allow_path("allow_paths", entry, exp)? {
+            Some(p) => allow_paths.push(p),
+            None => crate::diag::warn(&not_binding(entry)),
         }
     }
     let mut mask_paths = Vec::with_capacity(raw.sandbox.mask_paths.len());
     for entry in &raw.sandbox.mask_paths {
-        if let Some(p) = expand_allow_path("mask_paths", entry, exp)? {
-            mask_paths.push(p);
+        match expand_allow_path("mask_paths", entry, exp)? {
+            Some(p) => mask_paths.push(p),
+            // Dropping a grant shows the plugin less, and dropping a mask shows it more: what the
+            // entry hides may sit in a path granted by another name. With nothing granted, there is
+            // nothing to hide.
+            None if allow_paths.is_empty() && raw.sandbox.allow_env_paths.is_empty() => {}
+            None => {
+                return Err(format!(
+                    "`mask_paths` entry `{entry}` cannot be placed, since {} is not set to an \
+                     absolute path, and the plugin would be shown what it hides",
+                    leading_variable(entry)
+                ));
+            }
         }
     }
     for key in &raw.sandbox.allow_env {
@@ -1550,7 +1562,9 @@ fn resolve_exec(dir: &Path, exec: &str) -> Result<PathBuf, String> {
             }
         }
     }
-    Ok(dir.join(rel))
+    // Rebuilt from its components, which is what every check here and at a launch reads: a trailing
+    // slash is none of them, and a path that kept one passes them all and then does not execute.
+    Ok(dir.join(rel.components().collect::<PathBuf>()))
 }
 
 /// Validate a `programs` entry: a bare executable **name**, never a path. It is used twice, and
@@ -1580,7 +1594,7 @@ pub(crate) fn validate_program_name(name: &str) -> Result<(), String> {
 }
 
 /// The home and runtime directories used to expand a leading `~`/`$HOME`/`$XDG_RUNTIME_DIR` in
-/// an `allow_paths` entry.
+/// an `allow_paths` or a `mask_paths` entry.
 #[derive(Debug, Default)]
 struct Expansion {
     home: Option<PathBuf>,
@@ -1589,9 +1603,22 @@ struct Expansion {
 
 impl Expansion {
     fn from_env() -> Self {
+        Self::new(
+            std::env::var_os("HOME"),
+            std::env::var_os("XDG_RUNTIME_DIR"),
+        )
+    }
+
+    /// From the values the two variables hold. An empty or a relative one counts as unset: what it
+    /// would expand to is relative as well, and a mount would read it from the directory sbx runs
+    /// in, which is most often the project's.
+    fn new(home: Option<std::ffi::OsString>, runtime: Option<std::ffi::OsString>) -> Self {
+        let absolute = |value: Option<std::ffi::OsString>| {
+            value.map(PathBuf::from).filter(|path| path.is_absolute())
+        };
         Self {
-            home: std::env::var_os("HOME").map(PathBuf::from),
-            runtime: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            home: absolute(home),
+            runtime: absolute(runtime),
         }
     }
 }
@@ -1599,7 +1626,9 @@ impl Expansion {
 /// Expand an `allow_paths` entry to an absolute host path. A leading `~` or `$HOME` expands to
 /// the home directory and a leading `$XDG_RUNTIME_DIR` to the runtime directory (the gpg-agent
 /// socket and similar runtime sockets live there); **any other `$` is rejected** — there is no
-/// arbitrary environment interpolation into a bind path. A literal path must be absolute.
+/// arbitrary environment interpolation into a bind path. A literal path must be absolute. `None`
+/// when the variable is not set, which each caller answers for: what a grant and a mask do then
+/// are opposites.
 ///
 /// This shares its expandable-prefix set with the config layer's `binds` expander
 /// (`config::expand_bind_path`) so the user sees one variable vocabulary, but the two differ
@@ -1641,26 +1670,21 @@ fn expand_allow_path(field: &str, raw: &str, exp: &Expansion) -> Result<Option<P
         return Err(unsupported());
     }
     let base = match head {
-        // An unset variable **drops the entry** rather than refusing the plugin, which is the
+        // An unset variable **drops a grant** rather than refusing the plugin, which is the
         // same answer the mount already gives: every grant path is a `--ro-bind-try`, so a path
-        // that is not there is skipped. Refusing here made the two disagree, and disabled a whole
-        // plugin over one optional path — `$XDG_RUNTIME_DIR` is unset under cron, a session-less
-        // ssh or a container, and that is exactly where GnuPG puts its agent socket inside
-        // `$GNUPGHOME` instead, a path the same manifest already binds. Dropping is also the
-        // fail-closed direction: the cage gets less, never more.
+        // that is not there is skipped. Refusing would disable a whole plugin over one optional
+        // path — `$XDG_RUNTIME_DIR` is unset under cron, a session-less ssh or a container, and
+        // that is exactly where GnuPG puts its agent socket inside `$GNUPGHOME` instead, a path the
+        // same manifest already binds. Dropping is also the fail-closed direction there: the cage
+        // gets less, never more. A mask is the other way round, and is not dropped
+        // ([`admit_manifest`]).
         "~" | "$HOME" => match exp.home.clone() {
             Some(h) => h,
-            None => {
-                crate::diag::warn(&not_binding(raw, "$HOME"));
-                return Ok(None);
-            }
+            None => return Ok(None),
         },
         "$XDG_RUNTIME_DIR" => match exp.runtime.clone() {
             Some(r) => r,
-            None => {
-                crate::diag::warn(&not_binding(raw, "$XDG_RUNTIME_DIR"));
-                return Ok(None);
-            }
+            None => return Ok(None),
         },
         other => {
             if other.contains('$') {
@@ -1679,14 +1703,23 @@ fn expand_allow_path(field: &str, raw: &str, exp: &Expansion) -> Result<Option<P
     })
 }
 
-/// The warning for a grant entry dropped because the variable it starts with, `var`, is not set.
-/// The entry is the manifest's text, and a TOML string may carry a line break, so it is written
-/// out.
-fn not_binding(raw: &str, var: &str) -> String {
+/// The warning for a grant entry dropped because the variable it starts with is not set. The entry
+/// is the manifest's text, and a TOML string may carry a line break, so it is written out.
+fn not_binding(raw: &str) -> String {
     format!(
-        "plugins: not binding `{}` — {var} is not set",
-        crate::diag::visible(raw)
+        "plugins: not binding `{}` — {} is not set to an absolute path",
+        crate::diag::visible(raw),
+        leading_variable(raw)
     )
+}
+
+/// The variable a grant entry that [`expand_allow_path`] could not expand starts with.
+fn leading_variable(raw: &str) -> &'static str {
+    if raw.starts_with("$XDG_RUNTIME_DIR") {
+        "$XDG_RUNTIME_DIR"
+    } else {
+        "$HOME"
+    }
 }
 
 /// A POSIX-ish environment variable name: a non-empty run of letters, digits, and `_` not starting
@@ -4236,6 +4269,80 @@ mod tests {
         assert!(expand_allow_path("allow_paths", "$SECRET_DIR/x", &exp).is_err());
     }
 
+    /// A variable that is empty or relative counts as unset: expanded, `$XDG_RUNTIME_DIR/s` would be
+    /// `s`, which a mount reads from the directory sbx runs in.
+    #[test]
+    fn an_empty_or_relative_variable_counts_as_unset() {
+        for value in ["", "run/user", "./x"] {
+            let exp = Expansion::new(Some(value.into()), Some(value.into()));
+            for entry in ["~/s", "$HOME", "$XDG_RUNTIME_DIR/s"] {
+                assert_eq!(
+                    expand_allow_path("allow_paths", entry, &exp),
+                    Ok(None),
+                    "{entry} with {value:?}"
+                );
+            }
+        }
+        let exp = Expansion::new(Some("/h".into()), Some("/r".into()));
+        for (entry, at) in [("~/s", "/h/s"), ("$XDG_RUNTIME_DIR/s", "/r/s")] {
+            assert_eq!(
+                expand_allow_path("allow_paths", entry, &exp),
+                Ok(Some(PathBuf::from(at)))
+            );
+        }
+    }
+
+    /// A mask whose variable is not set cannot be placed, and the plugin that would then be shown
+    /// what it hides is refused, whether what it is granted is a path or a variable's. One granted
+    /// nothing has nothing to hide, and a grant alone is dropped.
+    #[test]
+    fn a_mask_that_cannot_be_placed_refuses_the_plugin_that_is_granted_anything() {
+        let exp = Expansion::new(None, Some("/run/user/1000".into()));
+        let mask = "mask_paths = [\"~/.gnupg/private-keys-v1.d\"]\n";
+        let mut wrong = Vec::new();
+        for (grants, admitted) in [
+            (format!("allow_paths = [\"/srv/gnupg\"]\n{mask}"), false),
+            (format!("allow_env_paths = [\"GNUPGHOME\"]\n{mask}"), false),
+            (format!("allow_paths = [\"~/.gnupg\"]\n{mask}"), true),
+            (mask.to_string(), true),
+            (
+                "allow_paths = [\"~/.gnupg\", \"/srv/x\"]\n".to_string(),
+                true,
+            ),
+        ] {
+            let root = crate::testutil::TmpDir::new();
+            write_plugin(
+                root.path(),
+                "pass",
+                &format!(
+                    "type = \"resolver\"\nscheme = \"pass\"\nexec = \"resolve\"\n[sandbox]\n{grants}"
+                ),
+            );
+            let mut warnings = Vec::new();
+            let registry = PluginRegistry::load_with(root.path(), &exp, &mut warnings);
+            let named = warnings
+                .iter()
+                .any(|w| w.contains("`mask_paths` entry") && w.contains("$HOME"));
+            if registry.resolver("pass").is_some() != admitted || named == admitted {
+                wrong.push(format!("{grants}: {warnings:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The path kept is the one every check reads, component by component: a trailing slash passes
+    /// them all, and an executable named with one does not execute.
+    #[test]
+    fn an_executable_named_with_a_trailing_slash_is_the_file_it_names() {
+        for exec in ["bin/run", "bin/run/", "bin//run", "bin/run/."] {
+            assert_eq!(
+                resolve_exec(Path::new("/p"), exec).map(PathBuf::into_os_string),
+                Ok("/p/bin/run".into()),
+                "{exec}"
+            );
+        }
+    }
+
     #[test]
     fn a_bare_home_or_runtime_token_expands() {
         let exp = Expansion {
@@ -4951,13 +5058,10 @@ mod tests {
                 "is claimed by more than one plugin",
                 warned("is claimed by more than one plugin"),
             ),
-            (
-                "$HOME is not set",
-                not_binding(&format!("~/x\n{forged}"), "$HOME"),
-            ),
+            ("$HOME is not set", not_binding(&format!("~/x\n{forged}"))),
             (
                 "$XDG_RUNTIME_DIR is not set",
-                not_binding(&format!("$XDG_RUNTIME_DIR/x\n{forged}"), "$XDG_RUNTIME_DIR"),
+                not_binding(&format!("$XDG_RUNTIME_DIR/x\n{forged}")),
             ),
         ];
         let failed: Vec<&(&str, String)> = said
