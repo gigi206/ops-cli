@@ -492,7 +492,8 @@ body as it arrives, however large. Two kinds do not, and this is their ceiling.
 
 A `Transfer-Encoding: chunked` request is buffered whole, because the proxy replaces its
 framing with a length the upstream can trust rather than forwarding chunked framing it
-would have to vouch for. And a request whose destination has a
+would have to vouch for. (To a cleartext `http://` destination it is refused instead, `400`
+`bad-request:transfer-encoding`: send a `Content-Length` there.) And a request whose destination has a
 [signer](secret#sign-a-credential-computed-from-the-request) that covers the payload is
 held, because the digest has to exist before the signature does.
 

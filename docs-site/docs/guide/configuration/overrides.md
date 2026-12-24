@@ -291,9 +291,8 @@ built-in set. This is the config's own collision (`mode = "allow"` versus `allow
 `[network]` table), kept rather than respelled so one vocabulary covers both surfaces.
 
 Because the posture exists on the flag, a catch-all is never needed to open a run:
-`--net allow` reaches what `--net 'allow=re:.*'` reaches
-([the difference](../networking/modes#which-of-the-two-filtering-forms-to-prefer) is
-what `sbx net logs` records). An `allow=` naming **no** host stays a hard error rather
+`--net allow` reaches what `--net 'allow=re:.*'` reaches, and `sbx net logs` records the
+two alike. An `allow=` naming **no** host stays a hard error rather
 than a silent all-deny. Carve-out lists on top of a posture need a `--config` blob's
 `[network]` table.
 

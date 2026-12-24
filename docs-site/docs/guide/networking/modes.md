@@ -306,8 +306,9 @@ allowed, trusted project or not, so a cage can always equip a toolchain:
   publishes them
 
 These are the *version-resolution, verification and nix-source* hosts both self-equip
-front-ends (in-cage nix and the `mise:` backends) need, whatever the tool. The per-tool *artifact* hosts (npm, a
-release host) are **not** in this set: a profile that fetches from them must list
+front-ends (in-cage nix and the `mise:` backends) need, whatever the tool. GitHub's
+release downloads come with them. The other per-tool *artifact* hosts (npm, a vendor's
+own download host) are **not** in this set: a profile that fetches from them must list
 them explicitly. The whole set is shown in `sbx config` (and in
 [`sbx net rules --source builtin`](observability)), so it is never a silent
 allowance, and a `deny` rule can carve any of it back out.
@@ -350,8 +351,9 @@ none: the `sbx config` verb that writes the table says so, and so does the revie
 follows the layer chain: an app takes the baseline's mode, a project takes the
 global's.
 
-The `stats` field inherits the same way: a layer that does not mention it leaves the
-inherited value unchanged. `ask_notice` does not: a `[network]` table that replaces the
+The `stats` field passes from the global config to a project the same way: a layer that does
+not mention it leaves the inherited value unchanged. An app's table cannot set it. `ask_notice`
+does not: a `[network]` table that replaces the
 layer below resets it to its default (see
 [what a table does not inherit](../configuration/network#what-a-table-does-not-inherit)).
 
