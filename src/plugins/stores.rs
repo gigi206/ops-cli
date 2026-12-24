@@ -1531,11 +1531,22 @@ fn read_file(path: &Path) -> Result<Vec<u8>, String> {
 /// (a newline produces a file that fails to parse on the next read), and each kind rewrites
 /// what names the store: `plugins store info`, and the message that asks for its trust anchor,
 /// where an override lays the URL out as another one.
-fn validate_url(url: &str) -> Result<(), String> {
+pub(crate) fn validate_url(url: &str) -> Result<(), String> {
     if url.is_empty() {
         return Err("the store URL is empty".to_string());
     }
     crate::diag::kept_to_its_line(url).map_err(|why| format!("the store URL {why}"))
+}
+
+/// A store's `url` as a listing shows it: without the user name and the password it may hold, which
+/// open the repository it names. git leaves them out of what it says of a fetch too.
+pub(crate) fn shown_url(url: &str) -> String {
+    let without = url.split_once("://").and_then(|(scheme, rest)| {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (_, host) = rest[..end].rsplit_once('@')?;
+        Some(format!("{scheme}://{host}{}", &rest[end..]))
+    });
+    without.unwrap_or_else(|| url.to_string())
 }
 
 /// The `store.toml` recording a configured store's origin and trust anchor: the git URL it is
@@ -2281,6 +2292,24 @@ mod tests {
             assert!(validate_url(&format!("https://example.com/{c}s.git")).is_err());
         }
         assert!(validate_url("https://example.com/\u{5d0}.git").is_ok());
+    }
+
+    #[test]
+    fn an_address_is_shown_without_what_opens_it() {
+        for (url, shown) in [
+            ("https://me:t0ken@h.test/x.git", "https://h.test/x.git"),
+            (
+                "https://t0ken@h.test:8443/x.git",
+                "https://h.test:8443/x.git",
+            ),
+            ("https://me:a@b@h.test", "https://h.test"),
+            ("https://h.test/a@b/x.git", "https://h.test/a@b/x.git"),
+            ("https://h.test?at=a@b", "https://h.test?at=a@b"),
+            ("file:///srv/me:x@h/store", "file:///srv/me:x@h/store"),
+            ("/srv/me:x@h/store", "/srv/me:x@h/store"),
+        ] {
+            assert_eq!(shown_url(url), shown, "{url}");
+        }
     }
 
     #[test]

@@ -2238,6 +2238,69 @@ pub(crate) fn apps_using_bundle(bundle: &str) -> (Vec<String>, Vec<String>) {
     (users, warnings)
 }
 
+/// What names the network group `group` as `@<group>` in its rules, among the settings of every
+/// project, the app profiles, the bundles and the project at `project`; and what the read of them
+/// warned of, as [`apps_using_bundle`] gives it and for the same reason.
+pub(crate) fn naming_net_group(group: &str, project: &Path) -> (Vec<String>, Vec<String>) {
+    let is = |entry: &String| super::group_ref(entry) == Some(group);
+    let ruled = |field: &Option<NetworkField>| match field {
+        Some(NetworkField::Table(table)) => {
+            let lists = [&table.allow, &table.deny, &table.mute];
+            lists
+                .into_iter()
+                .flatten()
+                .chain(table.reserve.keys())
+                .any(is)
+        }
+        _ => false,
+    };
+    let mut unread = Vec::new();
+    let mut users = Vec::new();
+    let files = [
+        (global_path(), "the settings of every project", ""),
+        (
+            Some(project.join(PROJECT_CONFIG)),
+            "this project",
+            " in this project",
+        ),
+    ];
+    for (path, whole, place) in files {
+        // What else is wrong with the file is told wherever it is shown.
+        let read = path.map_or(Ok(None), |path| read_layer(&path, &mut Vec::new()));
+        let layer = match read {
+            Ok(layer) => layer.unwrap_or_default(),
+            Err(why) => {
+                unread.push(format!("ignoring {why}"));
+                continue;
+            }
+        };
+        let every_app = layer.apps.as_ref().and_then(|apps| apps.network.as_ref());
+        let of_the_apps = every_app.is_some_and(|table| {
+            let lists = [&table.allow, &table.deny, &table.mute];
+            lists.into_iter().flatten().any(is)
+        });
+        if ruled(&layer.network) || of_the_apps {
+            users.push(whole.to_string());
+        }
+        let apps = layer.app.iter().filter(|(_, app)| ruled(&app.network));
+        users.extend(apps.map(|(name, _)| format!("the app {name}{place}")));
+    }
+    let profiles = read_profile_apps(&mut unread);
+    let apps = profiles.iter().filter(|(_, app)| ruled(&app.network));
+    users.extend(apps.map(|(name, _)| format!("the app {name}")));
+    let bundles = read_dir_bundles(&mut unread);
+    let named = bundles.iter().filter(|(_, bundle)| {
+        let lists = [&bundle.allow, &bundle.deny, &bundle.mute];
+        lists
+            .into_iter()
+            .flatten()
+            .chain(bundle.reserve.keys())
+            .any(is)
+    });
+    users.extend(named.map(|(name, _)| format!("the bundle {name}")));
+    (users, unread)
+}
+
 /// Read every `<name>.toml` profile under `dir`, keyed by its filename stem (the app name). Each
 /// file is a standalone top-level [`schema::RawApp`], trusted by location. Infallible, like the
 /// rest of [`mod@load`]: an absent directory yields nothing; an unsafe, unparseable, or
@@ -2301,6 +2364,33 @@ const GROUP_FILES: FileKind = FileKind {
     name_kind: "group name",
     name_ok: super::is_valid_group_name,
 };
+
+/// The names the files of the config directory carry, each family in name order, for a caller that
+/// lists what there is to edit: a file is named whether or not it reads.
+#[derive(Debug, Default)]
+pub(crate) struct ConfigFileNames {
+    pub(crate) apps: Vec<String>,
+    pub(crate) bundles: Vec<String>,
+    pub(crate) groups: Vec<String>,
+}
+
+/// [`ConfigFileNames`] as the directory stands, and what the listing had to leave out.
+pub(crate) fn config_file_names() -> (ConfigFileNames, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut names = |dir: Option<PathBuf>, kind: &FileKind| -> Vec<String> {
+        dir.map(|dir| named_toml_files(&dir, kind, &mut warnings))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    };
+    let found = ConfigFileNames {
+        apps: names(profiles_dir(), &APP_FILES),
+        bundles: names(bundles_dir(), &BUNDLE_FILES),
+        groups: names(net_groups_dir(), &GROUP_FILES),
+    };
+    (found, warnings)
+}
 
 /// Every `<name>.toml` under `dir` whose stem is a usable name for `kind`, paired with its path and
 /// returned in sorted order so warnings are deterministic.
@@ -5737,5 +5827,32 @@ mod tests {
         }
         let app = settle_under("network = \"shared\"\n", &reserving_bundle("git"), None);
         assert!(app.refusals.is_empty(), "{:?}", app.refusals);
+    }
+
+    #[test]
+    fn the_files_of_the_config_directory_are_named_by_family() {
+        let _lock = crate::testutil::env_lock();
+        let tmp = crate::testutil::TmpDir::new();
+        let _config = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", tmp.path());
+        assert!(
+            config_file_names().0.apps.is_empty(),
+            "nothing is there yet"
+        );
+        for (dir, file) in [
+            ("apps", "zed.toml"),
+            ("apps", "aider.toml"),
+            ("apps", "notes.md"),
+            ("bundles", "rust.toml"),
+            ("net-groups", "npm.toml"),
+        ] {
+            let dir = tmp.join("sbx").join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let (names, warnings) = config_file_names();
+        assert_eq!(names.apps, ["aider", "zed"]);
+        assert_eq!(names.bundles, ["rust"]);
+        assert_eq!(names.groups, ["npm"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }

@@ -38,6 +38,7 @@ use edit::{
 };
 use render::render_config;
 
+pub(crate) use edit::LaunchRefusals;
 pub(super) use edit::key_file;
 
 /// `sbx config [--json]` and the management verbs `check`/`get`/`set`/`unset`/`path`. With no verb it

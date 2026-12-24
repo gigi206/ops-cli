@@ -361,6 +361,8 @@ fn a_verb_that_acts_names_the_argument_it_refuses() {
         (&["config", "rm", "env.X", "1", "zzz"], "sbx config rm"),
         (&["config", "unset", "env.X", "zzz"], "sbx config unset"),
         (&["session", "attach", "1", "zzz"], "sbx session attach"),
+        (&["web", "zzz"], "sbx web"),
+        (&["web", "--no-open", "--opne"], "sbx web"),
     ];
     let mut silent = Vec::new();
     for (args, usage) in cases {
@@ -696,6 +698,7 @@ fn a_token_a_parser_refuses_is_written_out() {
         (&["session", "stop", flag], "unknown option"),
         (&["help", flag], "help: unknown option"),
         (&["path", flag], "path: unknown argument"),
+        (&["web", flag], "web: unexpected argument"),
         (&["proc", "rules", word], "proc rules: unexpected argument"),
         (
             &["proc", "pending", "allow", "999999.1", word],

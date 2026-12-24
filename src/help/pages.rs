@@ -415,9 +415,12 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["search"],
-        synopsis: "sbx search <query>",
+        synopsis: "sbx search <query> [--json]",
         summary: "discover the nix: tools a project can declare, via nixhub",
-        options: &[],
+        options: &[(
+            "--json",
+            "emit every match, and the versions of the package the query names, as a document",
+        )],
         details: "Queries nixhub for tools to declare. A fuzzy query lists matches; a query that\n\
             names a package exactly leads with that package's versions and the lines to\n\
             declare it in `[tools]` or `[packages]`. Host-side and read-only — it resolves\n\
@@ -1574,6 +1577,54 @@ pub(super) const PAGES: &[Page] = &[
         details: "Revokes a config's trust, so its security-relevant fields stop applying until it\n\
             is trusted again. A file trusted by location, or one no trust is recorded for (see\n\
             `sbx trust`), has none to revoke, and the answer says so.",
+    },
+    Page {
+        path: &["web"],
+        synopsis: "sbx web [--port <port>] [--no-open]",
+        summary: "configure sandboxes, check what they allow, start them, upgrade them, free the room they take, install plugins and answer what they ask, from a browser on this machine",
+        options: &[
+            (
+                "--port <port>",
+                "the port to listen on, 1 to 65535 (default: one that is free)",
+            ),
+            ("--no-open", "print the link without opening a browser"),
+        ],
+        details: "Serves a page on 127.0.0.1 for as long as the command runs, prints the link to it\n\
+            and opens it in the desktop's browser; Ctrl-C stops it, and nothing listens\n\
+            otherwise. It opens on the project of the current directory.\n\n\
+            Every setting of the project, of the global config, of the apps, the bundles and\n\
+            the egress groups has its form there. The file is shown beside it as it would be\n\
+            written, comments kept, with what is refused and what the change grants, and it is\n\
+            written when you save. A project's config is trusted as `sbx trust` does it: over\n\
+            contents the page showed, and no others. A credential is written as the reference\n\
+            that finds it, and its value is never shown. A tool is found by name, as\n\
+            `sbx search` does it, and added to the packages.\n\n\
+            Before anything starts, the page answers what `sbx test`, `sbx secret check` and\n\
+            `sbx doctor` do: whether an address, a file or a program is allowed, whether the\n\
+            credentials are found, which reads them, and whether this machine can run a\n\
+            sandbox.\n\n\
+            A command or an app is started there as a detached session of the project, which goes\n\
+            on when the console stops. The sessions of the machine are listed, with what each\n\
+            runs, and can be stopped. What one does is followed as it happens, in the lines\n\
+            `sbx logs` shows, and so is what a detached one prints, without its colours and\n\
+            cursor moves.\n\n\
+            `sbx upgrade` is run there too, for the project or for one app, or as a dry run\n\
+            first. What it says is shown as it goes, and it can be stopped. `self` is left to\n\
+            the terminal.\n\n\
+            What the data directory holds is measured on request, by project and by app. What\n\
+            nothing uses any more is looked for, then removed when you agree, as `sbx gc`,\n\
+            `sbx projects rm` and `sbx app prune` do it. Moving the data or its volume is left\n\
+            to `sbx storage`.\n\n\
+            The plugins are listed with what each may reach, installed from a signed store or\n\
+            from a directory, brought to the version their store lists, and removed, as\n\
+            `sbx plugins` does it. A new key for a store, and publishing one, are left to the\n\
+            terminal.\n\n\
+            What a session waits for you to decide, a network request or a program under\n\
+            `mode = \"ask\"`, is allowed or denied for once, for the session or for good. The last\n\
+            answers for the session at once, then shows the rule that does so for later launches\n\
+            and the line it takes in the project's config, written when you save it.\n\n\
+            The link opens one session, once, within two minutes; Enter in the terminal prints\n\
+            another. The page answers the user who started it alone, at that address alone.",
     },
     Page {
         path: &["config"],
@@ -2916,8 +2967,8 @@ pub(super) const PAGES: &[Page] = &[
         details: "Reports ALLOWED/DENIED/PARKED against the effective `[proc]` policy a launch\n\
             enforces, and names the mode that decides an unmatched program. The verdict comes from\n\
             the same function the supervisor calls on a real `execve`, so it cannot drift from the\n\
-            wire. Reflects the trust gate (an untrusted project's policy is dropped). No launch, no\n\
-            nix.\n\
+            wire. Under `off` and `observe` every program runs, so there is no verdict to give.\n\
+            Reflects the trust gate (an untrusted project's policy is dropped). No launch, no nix.\n\
             \n\
             What it cannot answer is the part that needs a live process. On a real `execve` the\n\
             supervisor resolves the target through the calling process's own `/proc` entry, follows\n\
@@ -3404,13 +3455,15 @@ pub(super) const PAGES: &[Page] = &[
             ("-g, --global", "with --save: write the global sbx.toml"),
             (
                 "-a, --app <name>",
-                "scope to an app: with `<id>` assert the id is that app's session; with `--all` limit the drain to it; with `--save` write under its `[app.<name>.network]`",
+                "scope to an app: with `<id>` assert the id is that app's session; with `--all` limit the drain to it; with `--save` write under its `[app.<name>.network]`, which an app with a `[network]` of its own needs",
             ),
         ],
         details: "Unblocks the parked request — and every identical retry, same method and URL —\n\
             letting it proceed. `--session` remembers the exact host:port for the running session,\n\
-            whatever the method (it is not re-asked, except about a WebSocket upgrade, which only a\n\
-            rule naming `{WS}` admits); `--save` persists an allow rule so the host is pre-decided next launch. The\n\
+            whatever the method, so it is not re-asked; `--save` persists an allow rule for the same\n\
+            host:port, so later launches allow the request. An app reads a rule with no method as its\n\
+            `default_methods`, so the rule saved for a method they leave out is `{*} <host>`, which\n\
+            covers them all. A WebSocket upgrade never parks: only a rule naming `{WS}` admits one. The\n\
             unblock sticks even if a save fails. A saved rule meets the same grammar `sbx net allow`\n\
             applies, so a destination no rule can be written for is refused (exit 2) and nothing is\n\
             written. The two combine; the id addresses one request of one live session. A session that\n\
@@ -3423,7 +3476,8 @@ pub(super) const PAGES: &[Page] = &[
             with `--session`, and with `--save`: `--all --save` (default `--local`) drains only the\n\
             *current project's* sessions and saves each host to the project config — never machine-wide,\n\
             so one project's requests can never land in another's config; `--all --save --global` drains\n\
-            across sessions and saves to the global config. A `--local` save pre-flights the trust gate\n\
+            across sessions and saves to the global config. A drain saves each host alone, which covers\n\
+            port 443 and, in an app, its `default_methods`. A `--local` save pre-flights the trust gate\n\
             before the (irreversible) drain. A session the drain reached that did not answer it in full\n\
             is named, and the drain exits 2: what it answered there is not known.",
     },
@@ -3452,25 +3506,26 @@ pub(super) const PAGES: &[Page] = &[
             ("-g, --global", "with --save: write the global sbx.toml"),
             (
                 "-a, --app <name>",
-                "scope to an app: with `<id>` assert the id is that app's session; with `--all` limit the drain to it; with `--save` write under its `[app.<name>.network]`",
+                "scope to an app: with `<id>` assert the id is that app's session; with `--all` limit the drain to it; with `--save` write under its `[app.<name>.network]`, which an app with a `[network]` of its own needs",
             ),
         ],
         details: "Refuses the parked request — and every identical retry, same method and URL — (the proxy\n\
             returns a 403 to the cage). `--session` remembers the host:port as denied for the running\n\
-            session (it is not re-asked); `--save` persists a deny rule so the host is auto-denied\n\
-            next launch. The answer sticks even if a save fails. A saved rule meets the same grammar\n\
-            `sbx net deny` applies, so a destination no rule can be written for is refused (exit 2)\n\
-            and nothing is written. A session that did not give its answer in full is named, and the\n\
-            command exits 2: whether the request was answered is not known.\n\
+            session (it is not re-asked); `--save` persists a deny rule for the same host:port, so\n\
+            later launches deny it. The answer sticks even if a save fails. A saved rule meets the\n\
+            same grammar `sbx net deny` applies, so a destination no rule can be written for is\n\
+            refused (exit 2) and nothing is written. A session that did not give its answer in full is\n\
+            named, and the command exits 2: whether the request was answered is not known.\n\
             \n\
             `--all` instead drains every request parked across every reachable session at once — or,\n\
             with `-a <app>`, only that app's session(s). A point-in-time bulk deny (one parked after\n\
             the drain still waits), reported per session. It composes with `--session`, and with\n\
             `--save`: `--all --save` (default `--local`) drains only the *current project's* sessions\n\
             and saves each host to the project config; `--all --save --global` drains across sessions\n\
-            and saves to the global config. A `--local` save pre-flights the trust gate before the\n\
-            (irreversible) drain. A session the drain reached that did not answer it in full is named,\n\
-            and the drain exits 2: what it answered there is not known.",
+            and saves to the global config. A drain saves each host alone, which covers port 443. A\n\
+            `--local` save pre-flights the trust gate before the (irreversible) drain. A session the\n\
+            drain reached that did not answer it in full is named, and the drain exits 2: what it\n\
+            answered there is not known.",
     },
     Page {
         path: &["net", "stats"],

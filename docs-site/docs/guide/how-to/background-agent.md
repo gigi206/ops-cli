@@ -24,6 +24,9 @@ process and filesystem lenses, which cost nothing when nobody reads them but can
 switched on later. If you forget it, the session still runs: you simply get output and
 egress, not exec and writes.
 
+The [web console](../cli/web#start-a-session) starts the same session from a form, then shows what
+it prints and does.
+
 ## 2. Find it again
 
 ```sh

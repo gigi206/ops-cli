@@ -70,7 +70,8 @@ killed session self-heals rather than lingering. An app session shows its app na
 can tell which sessions are agents. `sbx session list` is an accepted alias.
 
 Sessions are created by [`sbx run --detach`](run), [`sbx app run --detach`](app), and
-interactive [`sbx run`](run) / [`sbx app`](app) launches. The registry is
+interactive [`sbx run`](run) / [`sbx app`](app) launches. The [web console](web#start-a-session)
+starts detached ones. The registry is
 liveness-validated by `(pid, start_time)` to defeat pid reuse. See
 [Sessions](../housekeeping/sessions).
 
@@ -160,7 +161,8 @@ the same way on the first poll that cannot read it.
 Unchanged means unescaped. The colours, cursor moves and redraws an agent's interface is made of
 replay as it drew them, and so does any other control sequence the agent printed: your terminal
 acts on it exactly as it would have in a foreground session, where the agent writes to it directly.
-`sbx session logs <id> | cat -v` shows those sequences as text.
+`sbx session logs <id> | cat -v` shows those sequences as text, and the
+[web console](web#output) shows the output of a running session without them.
 
 Logs are keyed by PID and appended to, so a PID the kernel later reuses writes into the same
 file. A header line separates the sessions and only the most recent one is shown; pass `--all`
@@ -286,6 +288,9 @@ the whole cage subtree. Either ids or `--all` is required, not both.
 A bare `--` ends the options: everything after it is read as an id, even `--all`
 (no session answers to `--all`, so `sbx session stop -- --all` reports an unknown session
 rather than stopping everything).
+
+The **Sessions** page of the [web console](web#sessions) stops a session the same way, with the
+default delay.
 
 `--all` targets every session, interactive shells included. An interactive session stopped this
 way gives its terminal back before it ends: that terminal reads `sbx: this session was asked to

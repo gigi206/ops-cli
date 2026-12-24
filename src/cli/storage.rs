@@ -993,8 +993,9 @@ fn active_backing_kind(adopted: Option<&Path>) -> String {
     format!("local ({fs})")
 }
 
+/// The volume of an image, and whether sbx reads its data from it.
 #[derive(serde::Serialize)]
-struct StatusView {
+pub(crate) struct StatusView {
     image: PathBuf,
     /// What sbx's data directory is backed by right now — `"local (<fs>)"` or `"volume (<fs>)"`.
     #[serde(rename = "type")]
@@ -1037,26 +1038,40 @@ struct StatusView {
     in_use: bool,
 }
 
-fn status(args: Vec<OsString>) -> ExitCode {
-    let opts = match parse_opts_for(args, "status", &["--image", "--json"]) {
-        Ok(o) => o,
-        Err(e) => return fail_usage(e),
-    };
+impl StatusView {
+    /// Whether sbx reads its data from this volume now.
+    pub(crate) fn is_in_use(&self) -> bool {
+        self.in_use
+    }
+
+    /// The image, a file of the host.
+    pub(crate) fn image(&self) -> &Path {
+        &self.image
+    }
+
+    /// The command that returns to the host what the image holds beyond its live data, when that is
+    /// worth one that needs root. A tool that suggests one for a few megabytes every single run
+    /// teaches the reader to skip the line, and the kernel's own queue covers the small change
+    /// without being asked.
+    pub(crate) fn trim_command(&self) -> Option<String> {
+        const WORTH_TRIMMING: u64 = 1 << 30;
+        self.reclaimable_bytes
+            .filter(|gap| *gap >= WORTH_TRIMMING)?;
+        let mount_point = self.mount_point.as_deref()?;
+        Some(format!("sudo fstrim {}", shown_path(mount_point)))
+    }
+}
+
+/// What `sbx storage status` reports, on `image` or on the volume sbx uses.
+pub(crate) fn status_view(image: Option<PathBuf>) -> Result<StatusView, String> {
     // Read from the pointer rather than from the live layout: `status` must say what sbx
     // will do next time, which stands even when the volume happens to be unmounted now.
     let adopted = default_dir().ok().and_then(|d| followed_image(&d));
-    let resolved = match (opts.image, &adopted) {
-        (None, Some(followed)) => Ok(followed.clone()),
-        (named, _) => image_path(named),
+    let image = match (image, &adopted) {
+        (None, Some(followed)) => followed.clone(),
+        (named, _) => image_path(named)?,
     };
-    let image = match resolved {
-        Ok(p) => p,
-        Err(e) => return fail(e),
-    };
-    let st = match storage::state(&image) {
-        Ok(s) => s,
-        Err(e) => return fail(e),
-    };
+    let st = storage::state(&image).map_err(|e| e.to_string())?;
     let is_adopted = adopted.as_deref() == Some(image.as_path());
     let mut view = StatusView {
         kind: active_backing_kind(adopted.as_deref()),
@@ -1118,7 +1133,18 @@ fn status(args: Vec<OsString>) -> ExitCode {
         }
         _ => {}
     }
+    Ok(view)
+}
 
+fn status(args: Vec<OsString>) -> ExitCode {
+    let opts = match parse_opts_for(args, "status", &["--image", "--json"]) {
+        Ok(o) => o,
+        Err(e) => return fail_usage(e),
+    };
+    let view = match status_view(opts.image) {
+        Ok(view) => view,
+        Err(e) => return fail(e),
+    };
     if opts.json {
         match serde_json::to_string_pretty(&view) {
             Ok(s) => crate::cli::print_document(&format!("{s}\n")),
@@ -1310,19 +1336,13 @@ fn render(v: &StatusView) {
         }
     }
 
-    // Only worth a root command past a certain size. A tool that suggests one for a few
-    // megabytes every single run teaches the reader to skip the line — and the kernel's own
-    // queue covers the small change without being asked.
-    const WORTH_TRIMMING: u64 = 1 << 30;
-    let worth_trimming = v.reclaimable_bytes.is_some_and(|gap| gap >= WORTH_TRIMMING);
-    if let Some(mp) = v.mount_point.as_ref().filter(|_| worth_trimming) {
+    if let Some(trim) = v.trim_command() {
         outln!(
             "\n{}",
             style::dim_prose(
                 &format!(
-                    "return it now with `sudo fstrim {}`; left alone, only the part already \
-                     on the way back goes home.",
-                    shown_path(mp)
+                    "return it now with `{trim}`; left alone, only the part already on the way \
+                     back goes home."
                 ),
                 &pal
             )

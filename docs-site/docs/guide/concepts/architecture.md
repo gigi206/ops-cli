@@ -510,9 +510,12 @@ Of the secret sources in the project, a `sops` file is decrypted only as the byt
 | Module | What it reads | Command |
 |---|---|---|
 | `src/sandbox/attach.rs` | the environment and `/proc` entries of the process it joins | `sbx session attach` |
-| `src/cli/session.rs`, `src/sandbox/launch/detach.rs` | a detached session's log, for the lines that head each run | `sbx session logs` |
+| `src/cli/session.rs`, `src/sandbox/launch/detach.rs`, `src/web/output.rs` | a detached session's log, for the lines that head each run, and in the console for the escape sequences it takes out | `sbx session logs`, `sbx web` |
+| `src/web/runs.rs`, `src/web/output.rs`, `src/web/told.rs` | what the `sbx` commands run from the console say, the output of the steps they run in a cage included, shown as text and, for a launch, searched for the session it announces | `sbx web` |
 | `src/cli/proc.rs`, `src/observe.rs` | the command lines of the cage's processes | `sbx proc ls`, `sbx proc live` |
-| `src/sandbox/inspect.rs`, `src/cli/app.rs`, `src/sandbox/projects.rs` | the app homes and install pools, their tools and their entries | `sbx app show`, `sbx app list`, `sbx projects show` |
+| `src/sandbox/inspect.rs`, `src/cli/app.rs`, `src/sandbox/projects.rs` | the app homes and install pools, their tools and their entries | `sbx app show`, `sbx app list`, `sbx projects show`, `sbx web` |
+| `src/web/http.rs`, `auth.rs`, `src/sandbox/proxy/wire.rs` | the requests that reach its loopback port, which a cage on `network = "shared"` can make too: past the head and the size of the body, nothing is read of one that carries no session | `sbx web` |
+| `src/web/live.rs`, `src/web/always.rs`, `src/web/journal.rs`, `src/sandbox/control/`, `src/sandbox/proc_control.rs` | the requests and the programs a session has parked and the events its feeds hold, whose hosts, paths and names the cage chose, and the command lines of its processes | `sbx web`, `sbx net pending`, `sbx proc pending` |
 
 ### In what reads an earlier session's work
 
@@ -521,7 +524,8 @@ A cage writes the project, its store, its home and its pools, and a later comman
 | Module | What it reads | When |
 |---|---|---|
 | `src/config/load.rs`, `src/config/safety.rs`, `src/trust.rs` | the project's `.sbx.toml`, the mise files beside it, and the `sops` files it names | every command that loads the configuration |
-| `src/cli/trust.rs` | the same files, shown for approval | `sbx trust` |
+| `src/cli/trust.rs` | the same files, shown for approval | `sbx trust`, `sbx web` |
+| `src/web/api.rs`, `src/web/reconcile.rs`, `src/web/rules/mod.rs`, `src/web/rules/network.rs`, `src/web/rules/groups.rs`, `src/web/rules/programs.rs`, `src/web/rules/files.rs`, `src/web/rules/system.rs`, `src/web/rules/tasks.rs` | the project's `.sbx.toml`, edited as text and as values, and the entries of its lists, described one by one | `sbx web` |
 | `src/sandbox/mise.rs` | what mise answers for the project's environment, from a cage of its own, over the approved bytes | a launch of a trusted project that has a mise file |
 | `src/sandbox/fsmask.rs` | the git configuration of the project and of its submodules, through the host's `git`, their git indexes, and the `.git` files that point at their repositories, at launch and again when a session that protects `.git` ends | a launch in a git repository, or with `[fs]` entries |
 | `src/sandbox/contract.rs` | the names of project files a mask matched, written into the in-cage contract | a launch with masks |

@@ -18,6 +18,7 @@
 //! plugin installed before origins were recorded, and it must never be able to break a listing.
 
 use super::ensure_owner_only;
+use super::stores::shown_url;
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -85,12 +86,24 @@ impl Origin {
                 store,
                 url: Some(url),
                 ..
-            } => format!("store '{store}' ({})", visible(url)),
+            } => format!("store '{store}' ({})", visible(&shown_url(url))),
             Origin::Store { store, .. } => format!("store '{store}'"),
             Origin::Unknown => {
                 "unknown (installed before sbx recorded plugin origins, or placed by hand)"
                     .to_string()
             }
+        }
+    }
+
+    /// The record as the `--json` of a listing says it: its `kind`, and what that kind recorded.
+    pub(crate) fn document(&self) -> serde_json::Value {
+        match self {
+            Origin::Local { path, .. } => serde_json::json!({ "kind": "local", "path": path }),
+            Origin::Store { store, url, .. } => {
+                let url = url.as_deref().map(shown_url);
+                serde_json::json!({ "kind": "store", "store": store, "url": url })
+            }
+            Origin::Unknown => serde_json::json!({ "kind": "unknown" }),
         }
     }
 

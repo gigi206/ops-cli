@@ -80,8 +80,8 @@ credential apart and put it back together with builtins alone, and nothing they 
 `execve` to decide. The same is true if `cmd` is itself a shell script.
 (The warned set is `sh`, `bash`, `dash`, `zsh`, `ksh`, `fish`, `env`, `python`, `python3`,
 `perl`, `ruby`, `node`, `awk`, `gawk`, `xargs`, each under a versioned name too, such as
-`python3.14`, `perl5.40.1` or `ruby3.3`, and a pattern that admits one, such as `python3.*` or
-`py*`.)
+`python3.14`, `perl5.40.1` or `ruby3.3`, and a path pattern that admits one, such as
+`/nix/store/*/bin/py*`.)
 
 ## What each program may run in turn: `[exec.<program>]`
 
@@ -129,6 +129,8 @@ plausibly runs.
 | `[exec.git.ssh]` | a program is the whole address |
 | `[exec.git] spawn = []` | that is what having no section already means |
 | `[exec."git*"]` | a caller is one executable, so two patterns matching it would both claim it |
+| `spawn = ["git*"]`, on the task or in a section | an entry with no `/` is looked up as a name, as it is written, so no program answers to it. Write the pattern as a path, `/nix/store/*/bin/git*` |
+| `spawn = ["."]` or `spawn = [".."]`, on the task or in a section | it is a directory, and the list names programs |
 | `spawn = { git = [...] }` or `spawn = ["git", { ssh = [...] }]` | the per-parent graph: parsed only to be refused by name, since the filter governs the whole tree at any depth |
 
 Each costs the whole task, so `sbx config set` and `sbx config add` refuse to write one, with the
@@ -136,8 +138,9 @@ same reason, and so do `sbx config unset` and `sbx config rm` for a `spawn` entr
 still needs: take the section out first. A graph is written from the command down, `spawn` and then
 the sections it reaches.
 
-A pattern may still appear in a `spawn` list, where the answer is only yes or no. It just cannot
-*address* a node, the program it admits then has no section, and may run nothing.
+A pattern written as a path (`/nix/store/*/bin/git`) may still appear in a `spawn` list, where the
+answer is only yes or no. It just cannot *address* a node, the program it admits then has no section,
+and may run nothing.
 
 **Several names, one binary.** A caller is addressed by the executable it **is**, and some programs
 are one file behind many names: every coreutils tool is a symlink to `coreutils`, and `/bin/sh` is

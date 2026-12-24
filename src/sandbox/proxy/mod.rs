@@ -249,6 +249,9 @@ pub(crate) use wire::header_name_eq;
 // Re-exported for the same reason: a credential and a signer's answer are admitted by the rule a
 // request head is read by, so what one plane would refuse is refused before any plane writes it.
 pub(crate) use wire::carries_control_byte;
+// Re-exported for the console `sbx web` serves, whose requests are read by the proxy's own parser
+// rather than by a second one.
+pub(crate) use wire::{ServedRequest, served_request};
 
 /// Serve the egress proxy on `listener` (the host end of the cage's bound socket), one thread per
 /// connection. Each accepted stream gets the per-socket timeouts before it is handled, so a slow
@@ -812,11 +815,12 @@ impl PolicyRefusal {
 /// they were told to write; a bare `sbx net allow host` for a cleartext refusal is worse still, since
 /// it writes an `https`/443 rule that cannot open the clear at all.
 ///
-/// One function for all three sites, the two refusal bodies and the desktop notification the
-/// supervisor words from what the [`ProxyCtx::outcome_l7`] chokepoint reports
-/// ([`events::ProxyEvent::Refusal`]), because the notification is the channel that exists
-/// precisely because the agent may never surface the `403` body, and the two must not tell the
-/// user to run different commands about the same refusal. Same shape as the `host_token` net-learn
+/// One function for the two refusal bodies and the desktop notification the supervisor words from
+/// what the [`ProxyCtx::outcome_l7`] chokepoint reports ([`events::ProxyEvent::Refusal`]), because
+/// the notification is the channel that exists precisely because the agent may never surface the
+/// `403` body, and the two must not tell the user to run different commands about the same refusal.
+/// The rule saved with the answer to a parked request, by `sbx net pending` or from `sbx web`, is
+/// spelled here as well. Same shape as the `host_token` net-learn
 /// synthesizes its candidate rules with, which learns from these very refusals — the three must not
 /// drift.
 ///
@@ -824,7 +828,7 @@ impl PolicyRefusal {
 /// take the inspected-TLS spelling: neither ever reaches a `denied-default` suggestion (a raw splice
 /// is decided on host:port before any scheme is known, and `Other` names no transport), so this is
 /// the harmless answer rather than a case worth a fourth spelling.
-fn rule_destination(proto: super::control::Proto, host: &str, port: u16) -> String {
+pub(crate) fn rule_destination(proto: super::control::Proto, host: &str, port: u16) -> String {
     let (scheme, default_port) = match proto {
         super::control::Proto::Http => ("http://", 80),
         _ => ("", 443),

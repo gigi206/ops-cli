@@ -461,6 +461,31 @@ fn tcp_rows(pid: u32) -> Vec<TcpRow> {
         .collect()
 }
 
+/// The uid that owns the client's end of a TCP connection made on this machine, from `client` to
+/// `server`, or `None` when no table of this process's network namespace holds that end, or when
+/// the client has closed it.
+///
+/// A loopback port carries no owner: any user of the machine can connect to it. The kernel does
+/// record who holds each socket, so a server that answers one user alone can ask it.
+pub(crate) fn uid_of_client(client: SocketAddr, server: SocketAddr) -> Option<u32> {
+    ["tcp", "tcp6"]
+        .iter()
+        .filter_map(|table| std::fs::read_to_string(format!("/proc/self/net/{table}")).ok())
+        .find_map(|text| uid_in_table(&text, client, server))
+}
+
+/// The uid column of the row of `text`, a `/proc/net/tcp` or `tcp6` table, for the socket from
+/// `client` to `server`. The row of a socket nobody holds any more has 0 for its uid and for its
+/// inode, whoever held it, so it tells of no user.
+fn uid_in_table(text: &str, client: SocketAddr, server: SocketAddr) -> Option<u32> {
+    text.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let ends = (parse_addr(fields.get(1)?)?, parse_addr(fields.get(2)?)?);
+        let held = ends == (client, server) && *fields.get(9)? != "0";
+        held.then(|| fields.get(7)?.parse().ok())?
+    })
+}
+
 /// An address as a `/proc/net/tcp` table writes it: the IP in hexadecimal, as 32-bit words in host
 /// byte order, a colon, and the port. An IPv4 address mapped into IPv6 reads as the IPv4 one, so a
 /// socket is compared in one spelling whichever table it is in.
@@ -1050,5 +1075,32 @@ mod tests {
         let _ = client.wait();
         let caller = caller.expect("the tap's client is named");
         assert_eq!(caller.pid, client.id());
+    }
+
+    #[test]
+    fn the_uid_of_a_client_is_read_off_its_own_row() {
+        // The server's end of the connection and the listener carry another uid than the client's.
+        let table = TABLE.replace("1000        0 333", "1001        0 333");
+        assert_eq!(uid_in_table(&table, lo(43210), lo(18043)), Some(1001));
+        assert_eq!(uid_in_table(&table, lo(18043), lo(43210)), Some(1000));
+        assert_eq!(uid_in_table(&table, lo(43211), lo(18043)), None);
+        assert_eq!(uid_in_table("", lo(43210), lo(18043)), None);
+        // The same row once the client has closed its end: root's uid, and no inode.
+        let gone = TABLE.replace("1000        0 333", "   0        0 0");
+        assert_ne!(gone, TABLE);
+        assert_eq!(uid_in_table(&gone, lo(43210), lo(18043)), None);
+    }
+
+    #[test]
+    fn the_uid_of_a_connection_made_here_is_this_processs() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let server = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(server).unwrap();
+        // SAFETY: `geteuid` takes nothing, writes nothing and cannot fail.
+        let own = unsafe { libc::geteuid() };
+        assert_eq!(
+            uid_of_client(client.local_addr().unwrap(), server),
+            Some(own)
+        );
     }
 }

@@ -33,17 +33,23 @@ use std::process::Command;
 /// The caller must keep the returned `File` alive until bwrap has read it. No seal is applied or
 /// needed — the file is written, rewound, and read once.
 pub(super) fn write(name: &CStr, bytes: &[u8]) -> io::Result<File> {
+    let mut file = empty(name)?;
+    file.write_all(bytes)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
+}
+
+/// An anonymous in-memory file that holds nothing yet, for a command sbx runs to write what it says
+/// in. Unlike a pipe, it has no reader whose end stops the writer, and none the writer waits for.
+pub(crate) fn empty(name: &CStr) -> io::Result<File> {
     // SAFETY: the name is a valid NUL-terminated C string. `MFD_CLOEXEC` keeps the descriptor out
-    // of every exec but the one `inherit_across_exec` prepares.
+    // of every exec it is not prepared for.
     let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: memfd_create returned an owned descriptor we wrap exactly once.
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    file.write_all(bytes)?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file)
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 /// Write `bytes` into an anonymous in-memory file, rewound, to be handed to another process over a

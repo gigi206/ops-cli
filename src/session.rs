@@ -242,61 +242,67 @@ impl Session {
         )
     }
 
-    /// Stop this session's process: SIGTERM, then SIGKILL if it has not exited within `grace`.
-    ///
-    /// Signalling goes through a **pidfd**, not a bare pid, for two reasons that matter here. A
-    /// pidfd pins one exact process: the pid is read once after opening to confirm it is the
-    /// incarnation we recorded (the same `(pid, start_ticks)` guard the registry uses), and from
-    /// then on the kernel cannot reuse that pid behind our back, so a stop can never signal an
-    /// unrelated process. And a pidfd becomes *readable* when its process terminates, so the grace
-    /// window is a `poll` on that descriptor rather than a poll of `/proc`: the exit is reported as
-    /// it happens, for the pinned process alone.
-    ///
-    /// The cage is torn down by killing not only the recorded process but its whole descendant
-    /// subtree. Killing the recorded pid alone is *not* reliable: on the allowlist path it is a
-    /// supervisor whose death is meant to cascade to bubblewrap through `--die-with-parent`, but
-    /// when the cage runs inside a transient systemd resource-limit scope that parent-death cascade
-    /// is racy and can leave the agent running. So the stop snapshots the subtree first and SIGKILLs
-    /// any survivor directly — killing bubblewrap (pid 1 of the cage's pid namespace) makes the
-    /// kernel reap everything left inside it. The exec path (recorded pid == bubblewrap) is covered
-    /// by the same sweep.
+    /// Stop this session's process and its cage ([`stop_process`]).
     pub(crate) fn stop(&self, grace: Duration) -> StopOutcome {
-        // Only `ESRCH` says the process is gone. Every other refusal means this stop could not get
-        // a handle on a process that may still be running, and reporting "already gone" there
-        // would be both a false statement and a lost session: the caller drops the record on every
-        // outcome but this one, so a live cage would stop being listable — or nameable to a second
-        // attempt. This is the rule [`pid_is_live`] already states for `kill(2)` (an unexpected
-        // errno is inconclusive, never "dead"), applied to the one liveness answer in this module
-        // that read every failure as absence.
-        let pidfd = match open_pidfd(self.pid) {
-            Ok(fd) => fd,
-            Err(libc::ESRCH) => return StopOutcome::AlreadyGone,
-            Err(errno) => return StopOutcome::NotSignalled(errno),
-        };
-        // Confirm the pinned process is the one we recorded: the pid could have been reused
-        // between listing and the open. Once confirmed, the held fd keeps it pinned.
-        //
-        // A start time that cannot be read counts as gone here, and only here: the pidfd is proof
-        // the process existed a moment ago, so `/proc/<pid>/stat` being absent now means it exited
-        // and was reaped — not that this stop failed to look. The residual is an entry that exists
-        // but cannot be opened (descriptors exhausted between the two calls); it stays folded into
-        // "gone" because the open a line above just succeeded, and telling it apart would need an
-        // outcome of its own for a window one syscall wide.
-        if read_start_ticks(self.pid) != Some(self.start_ticks) {
-            close_fd(pidfd);
-            return StopOutcome::AlreadyGone;
-        }
-        // Snapshot the cage members now, while the recorded process is still pinned. Two sources,
-        // unioned: the ppid subtree of the recorded process, and — the reliable one — the members of
-        // the cage's transient systemd scope, read from its cgroup. The subtree alone is racy: the
-        // resource-limit scope can reparent the cage out of the launcher's subtree (onto the systemd
-        // user manager), so `descendants` may miss it and leave the agent running after the launcher
-        // is signalled. The scope's cgroup lists exactly the cage's processes regardless of parentage.
-        let cage = union_cage_members(descendants(self.pid), scope_members(self.pid));
-        let outcome = stop_pinned(pidfd, &cage, grace);
-        close_fd(pidfd);
-        outcome
+        stop_process(self.pid, self.start_ticks, grace)
     }
+}
+
+/// Stop the process `pid` started at `start_ticks`, and the cage it runs: SIGTERM, then SIGKILL if
+/// it has not exited within `grace`.
+///
+/// Signalling goes through a **pidfd**, not a bare pid, for two reasons that matter here. A
+/// pidfd pins one exact process: the pid is read once after opening to confirm it is the
+/// incarnation we recorded (the same `(pid, start_ticks)` guard the registry uses), and from
+/// then on the kernel cannot reuse that pid behind our back, so a stop can never signal an
+/// unrelated process. And a pidfd becomes *readable* when its process terminates, so the grace
+/// window is a `poll` on that descriptor rather than a poll of `/proc`: the exit is reported as
+/// it happens, for the pinned process alone.
+///
+/// The cage is torn down by killing not only the recorded process but its whole descendant
+/// subtree. Killing the recorded pid alone is *not* reliable: on the allowlist path it is a
+/// supervisor whose death is meant to cascade to bubblewrap through `--die-with-parent`, but
+/// when the cage runs inside a transient systemd resource-limit scope that parent-death cascade
+/// is racy and can leave the agent running. So the stop snapshots the subtree first and SIGKILLs
+/// any survivor directly — killing bubblewrap (pid 1 of the cage's pid namespace) makes the
+/// kernel reap everything left inside it. The exec path (recorded pid == bubblewrap) is covered
+/// by the same sweep.
+pub(crate) fn stop_process(pid: u32, start_ticks: u64, grace: Duration) -> StopOutcome {
+    // Only `ESRCH` says the process is gone. Every other refusal means this stop could not get
+    // a handle on a process that may still be running, and reporting "already gone" there
+    // would be both a false statement and a lost session: the caller drops the record on every
+    // outcome but this one, so a live cage would stop being listable — or nameable to a second
+    // attempt. This is the rule [`pid_is_live`] already states for `kill(2)` (an unexpected
+    // errno is inconclusive, never "dead"), applied to the one liveness answer in this module
+    // that read every failure as absence.
+    let pidfd = match open_pidfd(pid) {
+        Ok(fd) => fd,
+        Err(libc::ESRCH) => return StopOutcome::AlreadyGone,
+        Err(errno) => return StopOutcome::NotSignalled(errno),
+    };
+    // Confirm the pinned process is the one we recorded: the pid could have been reused
+    // between listing and the open. Once confirmed, the held fd keeps it pinned.
+    //
+    // A start time that cannot be read counts as gone here, and only here: the pidfd is proof
+    // the process existed a moment ago, so `/proc/<pid>/stat` being absent now means it exited
+    // and was reaped — not that this stop failed to look. The residual is an entry that exists
+    // but cannot be opened (descriptors exhausted between the two calls); it stays folded into
+    // "gone" because the open a line above just succeeded, and telling it apart would need an
+    // outcome of its own for a window one syscall wide.
+    if read_start_ticks(pid) != Some(start_ticks) {
+        close_fd(pidfd);
+        return StopOutcome::AlreadyGone;
+    }
+    // Snapshot the cage members now, while the recorded process is still pinned. Two sources,
+    // unioned: the ppid subtree of the recorded process, and — the reliable one — the members of
+    // the cage's transient systemd scope, read from its cgroup. The subtree alone is racy: the
+    // resource-limit scope can reparent the cage out of the launcher's subtree (onto the systemd
+    // user manager), so `descendants` may miss it and leave the agent running after the launcher
+    // is signalled. The scope's cgroup lists exactly the cage's processes regardless of parentage.
+    let cage = union_cage_members(descendants(pid), scope_members(pid));
+    let outcome = stop_pinned(pidfd, &cage, grace);
+    close_fd(pidfd);
+    outcome
 }
 
 /// The one live session `id` names, or `Err` with the ones it could have meant.

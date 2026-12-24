@@ -1744,7 +1744,7 @@ impl TaskEngine {
         }
         // A bare entry is a name, so a glob in one matches no file and would otherwise be reported
         // as simply absent — blaming the lookup for what is really the form.
-        let hint = if entry.contains('*') || entry.contains('?') {
+        let hint = if crate::config::tasks::pattern_without_a_path(entry) {
             " — a bare entry is a program name, not a pattern; a glob has to be written as a path \
              (`/nix/store/*/bin/tool`)"
         } else {

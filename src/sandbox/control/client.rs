@@ -5,6 +5,9 @@
 //! never the server state.
 
 use super::*;
+// Every verb below goes through the one connect the lenses use: it is bounded, and refuses a server
+// outside this PID namespace.
+use crate::sandbox::lens::connect;
 
 /// The egress control directory under the data dir, where the per-session control sockets live.
 pub(crate) fn control_dir(data_dir: &Path) -> PathBuf {
@@ -14,18 +17,6 @@ pub(crate) fn control_dir(data_dir: &Path) -> PathBuf {
 /// The control socket path for a session pid.
 pub(crate) fn control_socket(data_dir: &Path, pid: u32) -> PathBuf {
     control_dir(data_dir).join(format!("control-{pid}.sock"))
-}
-
-/// Connect to a session's control socket, with `timeout` on reads and writes, refusing one whose
-/// server runs outside this PID namespace ([`crate::sandbox::peer`]): every verb below either acts on
-/// the session or reports what it answers, and a socket a cage could put in the egress directory,
-/// should a view of it ever be writable, would otherwise receive the first and write the second.
-fn connect(socket: &Path, timeout: Duration) -> io::Result<UnixStream> {
-    let stream = UnixStream::connect(socket)?;
-    super::super::peer::check_server(&stream)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    Ok(stream)
 }
 
 /// Whether a connect error means the session is not there: no socket, or one nobody serves any
@@ -279,7 +270,29 @@ pub(crate) fn read_log(
     with_capture: bool,
     follow: Option<Follow>,
 ) -> io::Result<LogSnapshot> {
-    let stream = connect(socket, Duration::from_secs(10))?;
+    read_log_within(
+        socket,
+        after,
+        after_amend,
+        include_muted,
+        with_capture,
+        follow,
+        Duration::from_secs(10),
+    )
+}
+
+/// [`read_log`] with the session given `timeout` to answer, for a caller that must not wait as long
+/// on a slow one.
+pub(crate) fn read_log_within(
+    socket: &Path,
+    after: Option<u64>,
+    after_amend: Option<u64>,
+    include_muted: bool,
+    with_capture: bool,
+    follow: Option<Follow>,
+    timeout: Duration,
+) -> io::Result<LogSnapshot> {
+    let stream = connect(socket, timeout)?;
     let mut cmd = String::from("LOG");
     if let Some(seq) = after {
         cmd.push_str(&format!(" after={seq}"));
@@ -923,7 +936,17 @@ fn send_remember(data_dir: &Path, pid: u32, verb: &str, rule: &str) -> io::Resul
 /// Query a session's live manual rules (`RULES`) — the runtime rules added by `--session` answers.
 /// A connect error (the session is gone) propagates so the caller can skip it.
 pub(crate) fn query_manual(data_dir: &Path, pid: u32) -> io::Result<Vec<ManualRuleRow>> {
-    let stream = connect(&control_socket(data_dir, pid), Duration::from_secs(10))?;
+    query_manual_within(data_dir, pid, Duration::from_secs(10))
+}
+
+/// [`query_manual`] with the session given `timeout` to answer, for a caller that must not wait as
+/// long on a slow one.
+pub(crate) fn query_manual_within(
+    data_dir: &Path,
+    pid: u32,
+    timeout: Duration,
+) -> io::Result<Vec<ManualRuleRow>> {
+    let stream = connect(&control_socket(data_dir, pid), timeout)?;
     (&stream).write_all(b"RULES\n")?;
     (&stream).flush()?;
     let mut rules = Vec::new();

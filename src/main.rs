@@ -96,6 +96,7 @@ mod style;
 mod testutil;
 mod trust;
 mod version;
+mod web;
 
 use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal;

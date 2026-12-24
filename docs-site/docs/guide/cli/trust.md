@@ -14,6 +14,8 @@ honored until the file changes again. Trust is bound to the file's contents, so 
 edit re-arms the gate, and a project changed since it was trusted stops a launch until
 it is re-approved: see [the trust gate](../concepts/trust#free-fields-vs-security-fields).
 
+The [web console](web) shows the same review and records the same approval.
+
 | Option | Meaning |
 |---|---|
 | `[path]` | the config to act on (default `./.sbx.toml`) |

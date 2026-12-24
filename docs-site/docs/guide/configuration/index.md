@@ -24,6 +24,8 @@ then a [one-shot override](overrides) as the final word. Use
 [`sbx config show`](../cli/config) to see the resolved result, with each value
 tagged by the layer it came from.
 
+Every field has a form in the [web console](../cli/web), `sbx web`, which writes the same files.
+
 ## Global defaults: what applies everywhere
 
 The **global** config (`~/.config/sbx/sbx.toml`) is the one place to declare

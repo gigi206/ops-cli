@@ -824,7 +824,7 @@ pub(super) fn parse_secret_ref(
 ///
 /// The refusal leaves the text out: what is written with no scheme may be the secret itself, pasted
 /// where its reference goes, and the message reaches a terminal and a detached session's log.
-fn split_ref(reff: &str) -> Result<(&str, &str), String> {
+pub(crate) fn split_ref(reff: &str) -> Result<(&str, &str), String> {
     reff.split_once("://").ok_or_else(|| {
         "a secret source needs a scheme, e.g. `env://VAR` or `file:///abs/path`, and what is \
          written has none (it is not shown here, since it may be the secret itself)"

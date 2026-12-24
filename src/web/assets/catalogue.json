@@ -1,0 +1,322 @@
+{
+  "sections": [
+    {"id": "command", "title": "Command", "group": "App", "summary": "What starts, and what it is made of.", "fields": ["cmd", "use", "contract", "home_scope"]},
+    {"id": "network", "title": "Network", "group": "Access", "summary": "Where the sandbox may connect, and who may connect to it.", "fields": ["network", "entries", "allow", "deny", "mute", "reserve", "shared_credential", "forward"]},
+    {"id": "files", "title": "Files", "group": "Access", "summary": "What it sees of this machine, and what it does not see of the project.", "fields": ["binds", "fs"]},
+    {"id": "programs", "title": "Programs", "group": "Access", "summary": "What it may run, and how much of the machine it may take.", "fields": ["proc", "limits", "seccomp", "devices"]},
+    {"id": "credentials", "title": "Credentials", "group": "Access", "summary": "What it signs in with, without holding it.", "fields": ["secret", "ssh_agent", "redact"]},
+    {"id": "packages", "title": "Packages", "group": "Contents", "summary": "The tools installed in the sandbox, and where they come from.", "fields": ["packages", "provision", "nixpkgs", "mise", "mise_files", "accepts_fresh_releases", "allow_insecure_http", "tarball", "deb", "appimage", "binary", "flakes"]},
+    {"id": "environment", "title": "Environment", "group": "Contents", "summary": "The system its programs find.", "fields": ["env", "timezone", "distro"]},
+    {"id": "desktop", "title": "Desktop", "group": "Contents", "summary": "Windows, sound and the graphics card.", "fields": ["gui", "gpu", "audio", "dbus"]},
+    {"id": "services", "title": "Services", "group": "Contents", "summary": "What runs beside the app, and what opens its links.", "fields": ["service", "open"]},
+    {"id": "tasks", "title": "Tasks", "group": "Contents", "summary": "Commands the agent may ask for, with rights of their own.", "fields": ["task"]},
+    {"id": "alerts", "title": "Alerts", "group": "Follow-up", "summary": "What sbx tells you, and what it keeps.", "fields": ["notify", "observe"]},
+    {"id": "shared", "title": "Shared by apps", "group": "Follow-up", "summary": "What every app launched from this project gets.", "fields": ["apps"]},
+    {"id": "plugins", "title": "Plugin settings", "group": "Follow-up", "summary": "What installed plugins are given.", "fields": ["plugin", "broker"]}
+  ],
+  "types": {
+    "RawConfig": { "fields": [
+      {"key": "network", "kind": "table", "label": "Network access", "type": "NetworkTable"},
+      {"key": "forward", "kind": "ports", "label": "Ports opened to this machine", "help": "A port of the sandbox reached from your browser: 3000, or 9200:9119 for host:sandbox.", "placeholder": "3000"},
+      {"key": "apps", "kind": "table", "label": "Shared by every app of the project", "type": "RawApps", "only": "project"},
+      {"key": "binds", "kind": "entries", "label": "Folders and files shared from this machine", "help": "Paths of the host the sandbox sees, at the same place.", "type": "RawBindTable", "add": "Share a path"},
+      {"key": "fs", "kind": "table", "label": "Closed project files", "type": "RawFs"},
+      {"key": "proc", "kind": "table", "label": "Programs that may run", "type": "ProcTable"},
+      {"key": "seccomp", "kind": "table", "label": "System calls", "type": "RawSeccomp"},
+      {"key": "limits", "kind": "table", "label": "Limits", "type": "RawLimits"},
+      {"key": "devices", "kind": "table", "label": "Devices", "type": "RawDevices"},
+      {"key": "secret", "kind": "table", "label": "Credentials added to requests", "help": "sbx adds them on the way out. The sandbox never sees their value.", "type": "RawSecretSection"},
+      {"key": "ssh_agent", "kind": "table", "label": "SSH keys", "type": "RawSshAgent"},
+      {"key": "redact", "kind": "table", "label": "Hiding credentials in what is shown", "type": "RawRedact"},
+      {"key": "packages", "kind": "pairs", "label": "Packages", "help": "Tools to install, each from a source: nix:ripgrep, mise:node@24, flake:…, deb:…, appimage:…, tarball:…, binary:…", "keyLabel": "Name", "valueLabel": "Source", "keyPlaceholder": "ripgrep", "placeholder": "nix:ripgrep"},
+      {"key": "accepts_fresh_releases", "kind": "words", "label": "Accept releases at once", "help": "Packages exempt from the waiting period new releases go through.", "placeholder": "claude-code", "advanced": true},
+      {"key": "allow_insecure_http", "kind": "switch", "label": "Allow downloads over plain HTTP", "help": "Lets a package be fetched without encryption.", "default": false, "advanced": true},
+      {"key": "nixpkgs", "kind": "text", "label": "Nixpkgs source", "help": "The channel, branch or revision nix packages come from.", "placeholder": "nixos-unstable"},
+      {"key": "mise", "kind": "table", "label": "Mise", "type": "RawMise", "only": "global"},
+      {"key": "mise_files", "kind": "words", "label": "Other mise files", "help": "Mise files outside the usual names, read by this project and covered by its trust.", "placeholder": "tools/mise.toml", "only": "project", "advanced": true},
+      {"key": "flakes", "kind": "tables", "label": "Nix flakes written here", "help": "A flake.nix kept in this file, for a package whose source is flake:<name>.", "type": "RawInlineFlake", "keyLabel": "Name", "add": "Add a flake", "advanced": true},
+      {"key": "tarball", "kind": "tables", "label": "Tarball lookups", "help": "How to find the newest release of a package whose source is tarball:resolve.", "type": "RawResolve", "keyLabel": "Package", "add": "Add a lookup", "advanced": true},
+      {"key": "deb", "kind": "tables", "label": "Debian package lookups", "help": "How to find the newest release of a package whose source is deb:resolve.", "type": "RawResolve", "keyLabel": "Package", "add": "Add a lookup", "advanced": true},
+      {"key": "appimage", "kind": "tables", "label": "AppImage lookups", "help": "How to find the newest release of a package whose source is appimage:resolve.", "type": "RawResolve", "keyLabel": "Package", "add": "Add a lookup", "advanced": true},
+      {"key": "binary", "kind": "tables", "label": "Single-file program lookups", "help": "How to find the newest release of a package whose source is binary:resolve.", "type": "RawResolve", "keyLabel": "Package", "add": "Add a lookup", "advanced": true},
+      {"key": "env", "kind": "pairs", "label": "Environment variables", "help": "Variables every program in the sandbox sees.", "keyLabel": "Variable", "valueLabel": "Value", "keyPlaceholder": "EDITOR", "placeholder": "vim"},
+      {"key": "timezone", "kind": "text", "label": "Time zone", "help": "The zone programs read the clock in.", "placeholder": "Europe/Paris", "default": "UTC"},
+      {"key": "distro", "kind": "table", "label": "Base system", "type": "DistroTable"},
+      {"key": "gui", "kind": "choice", "label": "Windows", "help": "Whether apps may draw windows.", "options": [{"value": "none", "label": "No display", "help": "Nothing can open a window."}, {"value": "offscreen", "label": "Hidden display", "help": "Programs that need a display run, and nobody sees them."}, {"value": "wayland", "label": "On your desktop", "help": "Windows open beside yours."}], "default": "none"},
+      {"key": "gpu", "kind": "switch", "label": "Graphics card", "help": "Hardware rendering and compute.", "default": false},
+      {"key": "audio", "kind": "switch", "label": "Sound and microphone", "help": "Opens both: a program that can play can also record.", "default": false},
+      {"key": "dbus", "kind": "switch", "label": "Desktop services", "help": "A private bus with file dialogs, notifications and theme, apart from the one of your session. It needs windows on your desktop: without them it does not start.", "default": false},
+      {"key": "service", "kind": "tables", "label": "Background services", "help": "Processes started before the app, in the same sandbox, and stopped with it.", "type": "RawServiceTable", "keyLabel": "Name", "keyPlaceholder": "gateway", "add": "Add a service"},
+      {"key": "open", "kind": "tables", "label": "Link handlers", "help": "What opens a link inside the sandbox, by its scheme: https, or an app's own.", "type": "RawOpenTable", "keyLabel": "Scheme", "keyPlaceholder": "https", "add": "Add a handler"},
+      {"key": "task", "kind": "table", "label": "Tasks", "help": "Commands the agent may ask for by name, run outside its own sandbox with only what each one declares.", "type": "RawTaskSection"},
+      {"key": "notify", "kind": "table", "label": "Desktop notifications", "type": "NotifyTable"},
+      {"key": "observe", "kind": "table", "label": "Records", "type": "RawObserve"},
+      {"key": "app", "kind": "tables", "label": "Apps of this project", "help": "Apps declared here, or changes this project makes to an installed app.", "type": "RawApp", "keyLabel": "Name", "add": "Add an app"},
+      {"key": "plugin", "kind": "tables", "label": "Plugin settings", "help": "What an installed plugin is given: variables it reads, programs it needs.", "type": "RawPluginConfig", "keyLabel": "Plugin", "add": "Configure a plugin"},
+      {"key": "broker", "kind": "tables", "label": "Brokers", "help": "Services of this machine reached through a plugin that filters what is asked of them.", "type": "RawBrokerConfig", "keyLabel": "Broker", "add": "Add a broker"}
+    ]},
+    "RawApp": { "fields": [
+      {"key": "cmd", "kind": "argv", "label": "Command", "help": "The program and its arguments, one per line. No shell reads them.", "placeholder": "claude"},
+      {"key": "use", "kind": "words", "label": "Bundles", "help": "Ready-made sets of packages, network rules and settings. A later one wins over an earlier one, and the app over all.", "placeholder": "claude-code", "suggest": "bundles", "ordered": true},
+      {"key": "contract", "kind": "table", "label": "Tell the agent about its sandbox", "type": "RawContract"},
+      {"key": "home_scope", "kind": "choice", "label": "Home folder", "help": "Where the app keeps its login, settings and history.", "options": [{"value": "global", "label": "One for every project"}, {"value": "project", "label": "One per project"}], "default": "global"},
+      {"key": "network", "kind": "table", "label": "Network access", "type": "NetworkTable"},
+      {"key": "forward", "kind": "ports", "label": "Ports opened to this machine", "help": "A port of the sandbox reached from your browser: 3000, or 9200:9119 for host:sandbox.", "placeholder": "3000"},
+      {"key": "binds", "kind": "entries", "label": "Folders and files shared from this machine", "help": "Paths of the host the sandbox sees, at the same place.", "type": "RawBindTable", "add": "Share a path"},
+      {"key": "fs", "kind": "table", "label": "Closed project files", "type": "RawFs"},
+      {"key": "proc", "kind": "table", "label": "Programs that may run", "type": "ProcTable"},
+      {"key": "seccomp", "kind": "table", "label": "System calls", "type": "RawSeccomp"},
+      {"key": "limits", "kind": "table", "label": "Limits", "type": "RawLimits"},
+      {"key": "devices", "kind": "table", "label": "Devices", "type": "RawDevices"},
+      {"key": "secret", "kind": "table", "label": "Credentials added to requests", "help": "sbx adds them on the way out. The sandbox never sees their value.", "type": "RawSecretSection"},
+      {"key": "ssh_agent", "kind": "table", "label": "SSH keys", "type": "RawSshAgent"},
+      {"key": "packages", "kind": "pairs", "label": "Packages", "help": "Tools to install, each from a source: nix:ripgrep, mise:node@24, flake:…, deb:…, appimage:…, tarball:…, binary:…", "keyLabel": "Name", "valueLabel": "Source", "keyPlaceholder": "ripgrep", "placeholder": "nix:ripgrep"},
+      {"key": "accepts_fresh_releases", "kind": "words", "label": "Accept releases at once", "help": "Packages exempt from the waiting period new releases go through.", "placeholder": "claude-code", "advanced": true},
+      {"key": "allow_insecure_http", "kind": "switch", "label": "Allow downloads over plain HTTP", "help": "Lets a package be fetched without encryption.", "default": false, "advanced": true},
+      {"key": "flakes", "kind": "tables", "label": "Nix flakes written here", "help": "A flake.nix kept in this file, for a package whose source is flake:<name>.", "type": "RawInlineFlake", "keyLabel": "Name", "add": "Add a flake", "advanced": true},
+      {"key": "tarball", "kind": "tables", "label": "Tarball lookups", "help": "How to find the newest release of a package whose source is tarball:resolve.", "type": "RawResolve", "keyLabel": "Package", "add": "Add a lookup", "advanced": true},
+      {"key": "deb", "kind": "tables", "label": "Debian package lookups", "help": "How to find the newest release of a package whose source is deb:resolve.", "type": "RawResolve", "keyLabel": "Package", "add": "Add a lookup", "advanced": true},
+      {"key": "appimage", "kind": "tables", "label": "AppImage lookups", "help": "How to find the newest release of a package whose source is appimage:resolve.", "type": "RawResolve", "keyLabel": "Package", "add": "Add a lookup", "advanced": true},
+      {"key": "binary", "kind": "tables", "label": "Single-file program lookups", "help": "How to find the newest release of a package whose source is binary:resolve.", "type": "RawResolve", "keyLabel": "Package", "add": "Add a lookup", "advanced": true},
+      {"key": "env", "kind": "pairs", "label": "Environment variables", "help": "Variables this app sees, over those every program sees.", "keyLabel": "Variable", "valueLabel": "Value", "keyPlaceholder": "EDITOR", "placeholder": "vim"},
+      {"key": "gui", "kind": "choice", "label": "Windows", "help": "Whether apps may draw windows.", "options": [{"value": "none", "label": "No display", "help": "Nothing can open a window."}, {"value": "offscreen", "label": "Hidden display", "help": "Programs that need a display run, and nobody sees them."}, {"value": "wayland", "label": "On your desktop", "help": "Windows open beside yours."}], "default": "none"},
+      {"key": "gpu", "kind": "switch", "label": "Graphics card", "help": "Hardware rendering and compute.", "default": false},
+      {"key": "audio", "kind": "switch", "label": "Sound and microphone", "help": "Opens both: a program that can play can also record.", "default": false},
+      {"key": "dbus", "kind": "switch", "label": "Desktop services", "help": "A private bus with file dialogs, notifications and theme, apart from the one of your session. It needs windows on your desktop: without them it does not start.", "default": false},
+      {"key": "service", "kind": "tables", "label": "Background services", "help": "Processes started before the app, in the same sandbox, and stopped with it.", "type": "RawServiceTable", "keyLabel": "Name", "keyPlaceholder": "gateway", "add": "Add a service"},
+      {"key": "open", "kind": "tables", "label": "Link handlers", "help": "What opens a link inside the sandbox, by its scheme: https, or an app's own.", "type": "RawOpenTable", "keyLabel": "Scheme", "keyPlaceholder": "https", "add": "Add a handler"},
+      {"key": "task", "kind": "table", "label": "Tasks", "help": "Commands the agent may ask for by name, run outside its own sandbox with only what each one declares.", "type": "RawTaskSection"},
+      {"key": "notify", "kind": "table", "label": "Desktop notifications", "type": "NotifyTable"}
+    ]},
+    "RawBundle": { "fields": [
+      {"key": "allow", "kind": "words", "label": "Allowed", "help": "Destinations the tool needs.", "placeholder": "api.github.com", "rule": "network"},
+      {"key": "deny", "kind": "words", "label": "Refused", "help": "Destinations refused to any app that uses the bundle.", "placeholder": "*.example.com", "rule": "network"},
+      {"key": "mute", "kind": "words", "label": "Kept out of the log", "help": "Refused destinations that the default log leaves out. They stay refused and counted.", "placeholder": "telemetry.example.com", "rule": "network"},
+      {"key": "shared_credential", "kind": "groups", "label": "Hosts that are one service", "help": "A credential the sandbox got by signing in on one host of a group may travel to the others.", "placeholder": "claude.ai"},
+      {"key": "reserve", "kind": "tables", "label": "Reserved destinations", "help": "Destinations only the named programs may reach, even when a wider rule allows them.", "type": "RawReserve", "keyLabel": "Destination", "keyPlaceholder": "codeload.github.com", "add": "Reserve a destination"},
+      {"key": "packages", "kind": "pairs", "label": "Packages", "help": "Tools to install, each from a source: nix:ripgrep, mise:node@24, flake:…, deb:…, appimage:…, tarball:…, binary:…", "keyLabel": "Name", "valueLabel": "Source", "keyPlaceholder": "ripgrep", "placeholder": "nix:ripgrep"},
+      {"key": "accepts_fresh_releases", "kind": "words", "label": "Accept releases at once", "help": "Packages exempt from the waiting period new releases go through.", "placeholder": "claude-code", "advanced": true},
+      {"key": "provision", "kind": "argv", "label": "Install step", "help": "A command run in the sandbox before the app, at every start, to finish the install. Have it do nothing once that is done. One argument per line.", "placeholder": "sh"},
+      {"key": "flakes", "kind": "tables", "label": "Nix flakes written here", "help": "A flake.nix kept in this file, for a package whose source is flake:<name>.", "type": "RawInlineFlake", "keyLabel": "Name", "add": "Add a flake", "advanced": true},
+      {"key": "tarball", "kind": "tables", "label": "Tarball lookups", "help": "How to find the newest release of a package whose source is tarball:resolve.", "type": "RawResolve", "keyLabel": "Package", "add": "Add a lookup", "advanced": true},
+      {"key": "deb", "kind": "tables", "label": "Debian package lookups", "help": "How to find the newest release of a package whose source is deb:resolve.", "type": "RawResolve", "keyLabel": "Package", "add": "Add a lookup", "advanced": true},
+      {"key": "appimage", "kind": "tables", "label": "AppImage lookups", "help": "How to find the newest release of a package whose source is appimage:resolve.", "type": "RawResolve", "keyLabel": "Package", "add": "Add a lookup", "advanced": true},
+      {"key": "binary", "kind": "tables", "label": "Single-file program lookups", "help": "How to find the newest release of a package whose source is binary:resolve.", "type": "RawResolve", "keyLabel": "Package", "add": "Add a lookup", "advanced": true},
+      {"key": "env", "kind": "pairs", "label": "Environment variables", "help": "Variables the tool reads.", "keyLabel": "Variable", "valueLabel": "Value", "keyPlaceholder": "EDITOR", "placeholder": "vim"},
+      {"key": "secret", "kind": "table", "label": "Credentials added to requests", "help": "sbx adds them on the way out. The sandbox never sees their value.", "type": "RawSecretSection"},
+      {"key": "service", "kind": "tables", "label": "Background services", "help": "Processes started before the app, in the same sandbox, and stopped with it.", "type": "RawServiceTable", "keyLabel": "Name", "keyPlaceholder": "gateway", "add": "Add a service"},
+      {"key": "open", "kind": "tables", "label": "Link handlers", "help": "What opens a link inside the sandbox, by its scheme: https, or an app's own.", "type": "RawOpenTable", "keyLabel": "Scheme", "keyPlaceholder": "https", "add": "Add a handler"},
+      {"key": "task", "kind": "table", "label": "Tasks", "help": "Commands the agent may ask for by name, run outside its own sandbox with only what each one declares.", "type": "RawTaskSection"}
+    ]},
+    "RawGroupFile": { "fields": [
+      {"key": "entries", "kind": "words", "label": "Destinations", "help": "What @name stands for in a list of rules, which decides what becomes of them. A group cannot name another group.", "placeholder": "registry.npmjs.org", "rule": "groups"}
+    ]},
+    "RawApps": { "fields": [
+      {"key": "read_project_pool", "kind": "switch", "label": "Apps may use the project's tools", "help": "Installed apps read the mise tools that sbx run installed for this project. On once the project is trusted.", "default": true},
+      {"key": "share_install_pools", "kind": "switch", "label": "Apps share their installs", "help": "Two apps of the project that need the same mise tool install it once.", "default": false},
+      {"key": "network", "kind": "table", "label": "Rules added to every app", "type": "RawAppsNetwork"}
+    ]},
+    "RawAppsNetwork": { "fields": [
+      {"key": "allow", "kind": "words", "label": "Allowed", "help": "Added to what each app may reach.", "placeholder": "api.github.com", "rule": "network"},
+      {"key": "deny", "kind": "words", "label": "Refused", "help": "Added to what each app may not reach.", "placeholder": "*.example.com", "rule": "network"},
+      {"key": "mute", "kind": "words", "label": "Kept out of the log", "help": "Refused destinations that the default log leaves out. They stay refused and counted.", "placeholder": "telemetry.example.com", "rule": "network"}
+    ]},
+    "NetworkTable": { "shorthand": "mode", "fields": [
+      {"key": "mode", "kind": "choice", "label": "What the sandbox may reach", "options": [{"value": "none", "label": "Nothing", "help": "No network at all."}, {"value": "deny", "label": "Only what is allowed", "help": "Every destination is refused unless a rule allows it."}, {"value": "ask", "label": "Ask me", "help": "A destination no rule covers waits for your answer."}, {"value": "allow", "label": "Everything but what is refused", "help": "Every destination is open unless a rule refuses it."}, {"value": "shared", "label": "This machine's network", "help": "No filtering: the sandbox also reaches services on this machine."}], "default": "deny"},
+      {"key": "allow", "kind": "words", "label": "Allowed", "help": "Destinations the sandbox may reach.", "placeholder": "api.github.com", "rule": "network"},
+      {"key": "deny", "kind": "words", "label": "Refused", "help": "Destinations it may never reach. A refusal wins over anything allowed.", "placeholder": "*.example.com", "rule": "network"},
+      {"key": "mute", "kind": "words", "label": "Kept out of the log", "help": "Refused destinations that the default log leaves out. They stay refused and counted.", "placeholder": "telemetry.example.com", "rule": "network"},
+      {"key": "default_methods", "kind": "words", "label": "Methods a rule allows by itself", "help": "For an app, a rule that names no method allows these. * allows them all.", "placeholder": "GET", "default": "GET, HEAD", "in": "app", "advanced": true},
+      {"key": "reserve", "kind": "tables", "label": "Reserved destinations", "help": "Destinations only the named programs may reach, even when a wider rule allows them.", "type": "RawReserve", "keyLabel": "Destination", "keyPlaceholder": "codeload.github.com", "add": "Reserve a destination"},
+      {"key": "shared_credential", "kind": "groups", "label": "Hosts that are one service", "help": "A credential the sandbox got by signing in on one host of a group may travel to the others.", "placeholder": "claude.ai"},
+      {"key": "ask_timeout", "kind": "text", "label": "Wait for an answer at most", "help": "How long a destination waits before it is refused. Unset, without end.", "placeholder": "90s", "group": "Questions"},
+      {"key": "ask_notice", "kind": "switch", "label": "Say in the terminal that a request waits", "default": true, "group": "Questions"},
+      {"key": "capture", "kind": "choice", "label": "Keep a copy of the traffic", "help": "What the network log keeps of each inspected exchange.", "options": [{"value": "off", "label": "Nothing"}, {"value": "headers", "label": "Headers"}, {"value": "bodies", "label": "Headers and bodies"}], "default": "off", "group": "Records"},
+      {"key": "capture_max_kb", "kind": "number", "label": "Most kept of one body, in KiB", "help": "Read only when bodies are kept.", "default": 8, "min": 1, "max": 1024, "group": "Records"},
+      {"key": "stats", "kind": "switch", "label": "Count decisions per host", "default": true, "in": "base", "group": "Records"},
+      {"key": "websocket_secret", "kind": "choice", "label": "A credential seen leaving through a WebSocket", "options": [{"value": "warn", "label": "Record it"}, {"value": "block", "label": "Record it and close the connection"}], "default": "warn", "group": "Records"},
+      {"key": "http2", "kind": "words", "label": "Hosts spoken to in HTTP/2", "help": "For gRPC. A host here that also answers HTTP/1.1 clients fails them.", "placeholder": "grpc.example.com", "group": "Connections"},
+      {"key": "dns_cache_ttl", "kind": "number", "label": "Remember an address for, in seconds", "help": "0 looks it up each time.", "default": 60, "min": 0, "group": "Connections"},
+      {"key": "pool", "kind": "switch", "label": "Reuse connections", "default": true, "group": "Connections"},
+      {"key": "idle_timeout", "kind": "text", "label": "Close an idle connection after", "placeholder": "10s", "default": "10s", "group": "Connections"},
+      {"key": "max_connections", "kind": "number", "label": "Connections at once, at most", "default": 512, "min": 1, "group": "Connections"},
+      {"key": "body_max_mb", "kind": "number", "label": "Largest request body held in memory, in MiB", "default": 64, "min": 1, "group": "Connections"},
+      {"key": "ca_roots", "kind": "switch", "label": "Give the sandbox the public certificates too", "help": "Off, it is given the certificate of this session alone.", "default": true, "group": "Connections"}
+    ]},
+    "RawReserve": { "fields": [
+      {"key": "by", "kind": "words", "label": "Programs that may reach it", "help": "A program name, its full path in the sandbox, or sha256:<hex>.", "placeholder": "git"}
+    ]},
+    "RawBindTable": { "shorthand": "path", "fields": [
+      {"key": "path", "kind": "text", "label": "Path", "placeholder": "/home/you/datasets"},
+      {"key": "mode", "kind": "choice", "label": "Access", "options": [{"value": "ro", "label": "Read only"}, {"value": "rw", "label": "Read and write"}], "default": "ro"}
+    ]},
+    "RawFs": { "fields": [
+      {"key": "deny", "kind": "words", "label": "Unreadable", "help": "Project files and folders the sandbox may not open.", "placeholder": ".env", "rule": "files"},
+      {"key": "readonly", "kind": "words", "label": "Read only", "help": "Project files it may read and not change.", "placeholder": "package-lock.json", "rule": "files"},
+      {"key": "scan", "kind": "words", "label": "Unreadable by content", "help": "Patterns that close any project file holding a match.", "placeholder": "AKIA[0-9A-Z]{16}", "rule": "files"},
+      {"key": "scan_max_kb", "kind": "number", "label": "Read at most this much of each file, in KiB", "help": "For the search by content. Where several files set it, the largest is used.", "min": 1, "advanced": true},
+      {"key": "git_writable", "kind": "switch", "label": "The sandbox may change git hooks and git settings", "help": "A hook written there runs on this machine at your next git command.", "default": false}
+    ]},
+    "ProcTable": { "shorthand": "mode", "fields": [
+      {"key": "mode", "kind": "choice", "label": "Control", "options": [{"value": "off", "label": "None", "help": "Anything runs, and nothing is recorded."}, {"value": "observe", "label": "Record only", "help": "Anything runs, and what ran is listed."}, {"value": "enforce", "label": "Block what is refused", "help": "Everything else runs."}, {"value": "ask", "label": "Ask me", "help": "A program no rule covers waits for your answer."}], "default": "off"},
+      {"key": "allow", "kind": "words", "label": "Allowed programs", "placeholder": "git", "rule": "programs"},
+      {"key": "deny", "kind": "words", "label": "Refused programs", "placeholder": "curl", "rule": "programs"}
+    ]},
+    "RawSeccomp": { "fields": [
+      {"key": "allow", "kind": "words", "label": "System calls given back", "help": "The sandbox refuses the most dangerous ones. A debugger needs ptrace.", "placeholder": "ptrace", "rule": "syscalls"}
+    ]},
+    "RawDevices": { "fields": [
+      {"key": "allow", "kind": "words", "label": "Devices of this machine", "placeholder": "/dev/kvm", "rule": "devices"}
+    ]},
+    "RawLimits": { "fields": [
+      {"key": "memory_high", "kind": "limit", "label": "Slow down above this much memory", "help": "A share of the machine, a size such as 8G, or infinity.", "placeholder": "80%", "default": "80%"},
+      {"key": "memory_max", "kind": "limit", "label": "Stop above this much memory", "placeholder": "90%", "default": "90%"},
+      {"key": "tasks_max", "kind": "limit", "label": "Processes at most", "placeholder": "16384", "default": "16384"}
+    ]},
+    "RawSshAgent": { "fields": [
+      {"key": "allow", "kind": "words", "label": "Keys the sandbox may sign with", "help": "A key's comment or its fingerprint. The key itself stays with your agent.", "placeholder": "deploy@example.com"},
+      {"key": "confirm", "kind": "switch", "label": "Ask me before each signature", "help": "Once the settings of every project, a project or an app turn it on, nothing else turns it off.", "default": false}
+    ]},
+    "RawRedact": { "fields": [
+      {"key": "min_len", "kind": "number", "label": "Shortest credential to look for, in bytes", "help": "Shorter ones are left alone, since they match ordinary text.", "default": 8, "min": 1}
+    ]},
+    "RawObserve": { "fields": [
+      {"key": "record", "kind": "switch", "label": "Keep records on disk", "help": "What each session reached and ran, kept after it ends.", "default": false}
+    ]},
+    "RawMise": { "fields": [
+      {"key": "engine", "kind": "text", "label": "Where mise itself comes from", "help": "A nixpkgs channel, a revision, or a flake. Unset, the nixpkgs source.", "placeholder": "nixos-unstable"}
+    ]},
+    "RawPluginConfig": { "fields": [
+      {"key": "env", "kind": "pairs", "label": "Variables", "keyLabel": "Variable", "valueLabel": "Value"},
+      {"key": "programs", "kind": "pairs", "label": "Programs it needs", "keyLabel": "Program", "valueLabel": "Source", "placeholder": "nix:keepassxc"}
+    ]},
+    "RawBrokerConfig": { "fields": [
+      {"key": "socket", "kind": "text", "label": "Socket on this machine", "placeholder": "$XDG_RUNTIME_DIR/gnupg/S.gpg-agent", "only": "global"},
+      {"key": "allow", "kind": "words", "label": "What may be asked", "help": "Handed to the plugin as written: see its own page for the words it knows."},
+      {"key": "secret", "kind": "oneormany", "label": "Credential it uses", "help": "env://NAME, file:///path, sops://file#key, or a resolver plugin's scheme. Several are tried in order.", "placeholder": "env://TOKEN", "only": "global"}
+    ]},
+    "DistroTable": { "shorthand": "image", "fields": [
+      {"key": "image", "kind": "text", "label": "Image", "help": "A published image, used as it is.", "placeholder": "oci:docker.io/library/debian:13"},
+      {"key": "from", "kind": "text", "label": "Image to build on", "help": "Used with the commands below, in place of the image above.", "placeholder": "oci:docker.io/library/debian:13"},
+      {"key": "run", "kind": "argv", "label": "Commands that build it", "help": "One per line, each read by the image's own shell.", "placeholder": "apt-get install -y build-essential", "listOnly": true},
+      {"key": "auth", "kind": "text", "label": "Registry credential", "help": "Where to read user:password from. env://NAME, file:///path, sops://file#key, or a resolver plugin's scheme.", "placeholder": "env://REGISTRY_AUTH"}
+    ]},
+    "RawContract": { "fields": [
+      {"key": "arg", "kind": "text", "label": "Option that takes a file", "help": "Added to the command, followed by the path of a summary of what the sandbox allows.", "placeholder": "--append-system-prompt-file"},
+      {"key": "toml_key", "kind": "text", "label": "Setting that takes the text", "help": "For a program told through a setting: the option is then given setting=text.", "placeholder": "developer_instructions", "advanced": true}
+    ]},
+    "RawOpenTable": { "shorthand": "cmd", "fields": [
+      {"key": "cmd", "kind": "argv", "label": "Command", "help": "One argument per line. The link is added last.", "placeholder": "chromium"},
+      {"key": "mode", "kind": "choice", "label": "How it runs", "options": [{"value": "exec", "label": "The caller waits for it"}, {"value": "detach", "label": "In the background"}], "default": "exec"}
+    ]},
+    "RawServiceTable": { "shorthand": "cmd", "fields": [
+      {"key": "cmd", "kind": "argv", "label": "Command", "help": "One argument per line.", "placeholder": "chroma"},
+      {"key": "ready", "kind": "table", "label": "Wait until it answers", "type": "RawServiceReady"},
+      {"key": "enable", "kind": "onetable", "label": "Start only when", "help": "Every condition must hold.", "type": "RawEnableCond", "add": "Add a condition"}
+    ]},
+    "RawServiceReady": { "fields": [
+      {"key": "tcp", "kind": "number", "label": "Port it listens on", "min": 1, "max": 65535, "placeholder": "8100", "required": true},
+      {"key": "timeout", "kind": "text", "label": "Give up after", "help": "The app then starts anyway.", "placeholder": "30s", "default": "15s"}
+    ]},
+    "RawEnableCond": { "fields": [
+      {"key": "env", "kind": "text", "label": "Variable", "placeholder": "WITH_GATEWAY"},
+      {"key": "is", "kind": "oneormany", "label": "Is one of", "placeholder": "1"},
+      {"key": "not", "kind": "oneormany", "label": "Is none of", "help": "An unset variable is empty.", "placeholder": "0"}
+    ]},
+    "RawInlineFlake": { "fields": [
+      {"key": "flake", "kind": "code", "label": "flake.nix", "required": true},
+      {"key": "attr", "kind": "text", "label": "Output to build", "placeholder": "default", "default": "default"}
+    ]},
+    "RawResolve": { "fields": [
+      {"key": "resolve", "kind": "argv", "label": "Command that prints the newest address", "help": "One argument per line. It prints one https address and nothing else.", "placeholder": "sh", "listOnly": true},
+      {"key": "libs", "kind": "words", "label": "Libraries it needs", "help": "Nixpkgs attributes added to the usual desktop ones.", "placeholder": "webkitgtk_4_1"},
+      {"key": "main", "kind": "text", "label": "Program inside the archive", "help": "When the archive holds several.", "placeholder": "cursor-agent"}
+    ]},
+    "RawSecretSection": { "fields": [
+      {"key": "*", "kind": "tables", "label": "By destination", "type": "RawHostSecret", "many": true, "reserved": ["defaults"], "keyLabel": "Host", "keyPlaceholder": "api.github.com", "add": "Add a credential"},
+      {"key": "defaults", "kind": "table", "label": "How short names are found", "type": "RawSecretDefaults", "group": "Defaults"}
+    ]},
+    "RawHostSecret": { "fields": [
+      {"key": "from", "kind": "oneormany", "label": "Where the value is read", "help": "env://NAME, file:///path, sops://file#key, or a resolver plugin's scheme. Several are tried in order.", "placeholder": "env://GITHUB_TOKEN"},
+      {"key": "key", "kind": "text", "label": "Or a short name", "help": "Found through the defaults below. Used in place of the source above.", "placeholder": "github_token"},
+      {"key": "header", "kind": "text", "label": "Header", "placeholder": "Authorization"},
+      {"key": "type", "kind": "choice", "label": "Written as", "options": [{"value": "bearer", "label": "Bearer token"}, {"value": "basic", "label": "Basic, from user:password"}, {"value": "raw", "label": "The value alone"}]},
+      {"key": "prefix", "kind": "text", "label": "Text before the value", "help": "Replaces the one its form gives.", "advanced": true},
+      {"key": "sign", "kind": "text", "label": "Signer plugin", "help": "Signs each request in place of a fixed value.", "advanced": true},
+      {"key": "optional", "kind": "switch", "label": "Start without it when it cannot be read", "help": "Its destination is then refused.", "default": false},
+      {"key": "by", "kind": "words", "label": "Only for these programs", "help": "A program name, its full path in the sandbox, or sha256:<hex>.", "placeholder": "gh"},
+      {"key": "by_other", "kind": "choice", "label": "A request from another program", "options": [{"value": "bare", "label": "Goes without the credential"}, {"value": "deny", "label": "Is refused"}], "default": "bare"},
+      {"key": "name", "kind": "text", "label": "Name", "help": "Shown in the list of credentials.", "placeholder": "github"},
+      {"key": "description", "kind": "text", "label": "Description"},
+      {"key": "kind", "kind": "text", "label": "Kind", "placeholder": "http-header", "default": "http-header", "advanced": true}
+    ]},
+    "RawSecretDefaults": { "fields": [
+      {"key": "order", "kind": "words", "label": "Sources, in order", "placeholder": "env", "ordered": true},
+      {"key": "header", "kind": "text", "label": "Header", "placeholder": "Authorization"},
+      {"key": "type", "kind": "choice", "label": "Written as", "options": [{"value": "bearer", "label": "Bearer token"}, {"value": "basic", "label": "Basic, from user:password"}, {"value": "raw", "label": "The value alone"}]},
+      {"key": "env", "kind": "table", "label": "Environment variables", "type": "RawEnvDefaults"},
+      {"key": "file", "kind": "table", "label": "Files", "type": "RawFileDefaults"},
+      {"key": "sops", "kind": "table", "label": "Sops file", "type": "RawSopsDefaults"},
+      {"key": "resolver", "kind": "tables", "label": "Resolver plugins", "type": "RawResolverDefaults", "keyLabel": "Scheme", "keyPlaceholder": "keepassxc", "add": "Add a resolver"}
+    ]},
+    "RawEnvDefaults": { "fields": [
+      {"key": "case", "kind": "choice", "label": "Case of the variable", "options": [{"value": "asis", "label": "As the name is written"}, {"value": "upper", "label": "Upper case"}, {"value": "lower", "label": "Lower case"}], "default": "asis"}
+    ]},
+    "RawFileDefaults": { "fields": [
+      {"key": "dir", "kind": "text", "label": "Folder", "placeholder": "/home/you/.secrets", "required": true}
+    ]},
+    "RawSopsDefaults": { "fields": [
+      {"key": "file", "kind": "text", "label": "File", "placeholder": "secrets.enc.yaml", "required": true}
+    ]},
+    "RawResolverDefaults": { "fields": [
+      {"key": "locator", "kind": "text", "label": "Where a name is found", "help": "{key} stands for the name.", "placeholder": "agents.kdbx/{key}"}
+    ]},
+    "RawTaskSection": { "fields": [
+      {"key": "*", "kind": "tables", "label": "Tasks", "type": "RawTask", "reserved": ["defaults"], "keyLabel": "Name", "keyPlaceholder": "db-query", "add": "Add a task"},
+      {"key": "defaults", "kind": "table", "label": "What a task gets when it does not say", "type": "RawTaskDefaults", "in": "base", "group": "Defaults"}
+    ]},
+    "RawTaskDefaults": { "fields": [
+      {"key": "timeout", "kind": "text", "label": "Stop it after", "placeholder": "30s"},
+      {"key": "max_output", "kind": "text", "label": "Output kept at most", "placeholder": "64KiB"},
+      {"key": "nonce", "kind": "switch", "label": "Tag hidden credentials with a mark of their own", "help": "A hidden value then cannot be mistaken for text the command printed."}
+    ]},
+    "RawTask": { "fields": [
+      {"key": "description", "kind": "text", "label": "What it does", "help": "The agent chooses a task by this line."},
+      {"key": "cmd", "kind": "argv", "label": "Command", "help": "One argument per line. {name} is replaced by a parameter.", "placeholder": "psql", "listOnly": true},
+      {"key": "params", "kind": "tables", "label": "Parameters", "help": "What the caller may fill in, and within which bounds.", "type": "RawTaskParamTable", "keyLabel": "Name", "keyPlaceholder": "table", "add": "Add a parameter"},
+      {"key": "network", "kind": "words", "label": "Destinations it may reach", "help": "None, no network.", "placeholder": "tcp://db.internal:5432", "rule": "tasks"},
+      {"key": "secret", "kind": "tables", "label": "Credentials in its environment", "type": "RawTaskSecretTable", "keyLabel": "Variable", "keyPlaceholder": "PGPASSWORD", "add": "Add a credential"},
+      {"key": "inject", "kind": "tables", "label": "Credentials added to its requests", "help": "The task never sees their value.", "type": "RawHostSecret", "many": true, "keyLabel": "Host", "keyPlaceholder": "api.example.com", "add": "Add a credential"},
+      {"key": "env", "kind": "pairs", "label": "Environment variables", "keyLabel": "Variable", "valueLabel": "Value"},
+      {"key": "env_allow", "kind": "words", "label": "Variables the caller may set", "help": "Their values are not checked.", "placeholder": "LANG"},
+      {"key": "packages", "kind": "words", "label": "Mise tools it needs", "placeholder": "mise:jq"},
+      {"key": "unmask", "kind": "words", "label": "Closed project files it may read", "help": "Entries of the unreadable list, opened for this task alone.", "placeholder": "config/prod.key", "rule": "tasks"},
+      {"key": "output", "kind": "switch", "label": "Give it a folder whose files are kept", "default": false},
+      {"key": "stdout", "kind": "choice", "label": "Output", "options": [{"value": "show", "label": "Given to the caller"}, {"value": "hide", "label": "Withheld"}], "default": "show"},
+      {"key": "stderr", "kind": "choice", "label": "Error output", "options": [{"value": "show", "label": "Given to the caller"}, {"value": "hide", "label": "Withheld"}], "default": "show"},
+      {"key": "timeout", "kind": "text", "label": "Stop it after", "placeholder": "30s"},
+      {"key": "max_output", "kind": "text", "label": "Output kept at most", "placeholder": "64KiB"},
+      {"key": "spawn", "kind": "programs", "label": "Programs the command may run", "help": "Left unset, anything. An empty list, nothing but the command.", "placeholder": "git", "rule": "tasks"},
+      {"key": "exec", "kind": "tables", "label": "What those programs may run in turn", "type": "RawTaskExecNode", "keyLabel": "Program", "add": "Add a program", "advanced": true}
+    ]},
+    "RawTaskExecNode": { "fields": [
+      {"key": "spawn", "kind": "programs", "label": "May run", "placeholder": "git-remote-https", "rule": "tasks"}
+    ]},
+    "RawTaskParamTable": { "shorthand": "match", "fields": [
+      {"key": "match", "kind": "text", "label": "Pattern the whole value matches", "placeholder": "^[a-z_]+$"},
+      {"key": "enum", "kind": "words", "label": "Or one of these values"},
+      {"key": "default", "kind": "text", "label": "Value when none is given", "help": "Makes the parameter optional."}
+    ]},
+    "RawTaskSecretTable": { "shorthand": "from", "fields": [
+      {"key": "from", "kind": "oneormany", "label": "Where the value is read", "help": "env://NAME, file:///path, sops://file#key, or a resolver plugin's scheme.", "placeholder": "env://PGPASSWORD"},
+      {"key": "key", "kind": "text", "label": "Or a short name", "help": "Found through the credential defaults.", "placeholder": "db.password"},
+      {"key": "encode", "kind": "choice", "label": "Written as", "options": [{"value": "raw", "label": "The value alone"}, {"value": "base64", "label": "Base64"}, {"value": "url", "label": "Encoded for an address"}, {"value": "json-string", "label": "JSON text"}], "default": "raw"},
+      {"key": "description", "kind": "text", "label": "Description"}
+    ]},
+    "NotifyTable": { "shorthand": "mode", "fields": [
+      {"key": "mode", "kind": "choice", "label": "When something is refused, notify me", "options": [{"value": "off", "label": "Never", "help": "The refusal still happens and is still recorded."}, {"value": "once", "label": "The first time", "help": "Then nothing for the same problem."}, {"value": "always", "label": "Every time", "help": "A repeat updates the notification already shown."}], "default": "always"},
+      {"key": "events", "kind": "events", "label": "For each kind of refusal", "options": [{"value": "network", "label": "Network requests"}, {"value": "proc", "label": "Programs"}, {"value": "ssh_agent", "label": "SSH keys"}, {"value": "task", "label": "Tasks"}, {"value": "trust", "label": "Settings held back by trust"}], "modes": [{"value": "off", "label": "Never"}, {"value": "once", "label": "The first time"}, {"value": "always", "label": "Every time"}]},
+      {"key": "repeat_after", "kind": "text", "label": "Repeat the same one after", "help": "With every time only.", "placeholder": "5m"}
+    ]}
+  }
+}

@@ -98,6 +98,20 @@ pub(super) fn launch_detached(
     }
 }
 
+/// Have `command` run away from the terminal of the process that runs it, in a session of its own:
+/// nothing it starts can ask a question there, and an interrupt typed there does not reach it.
+pub(crate) fn away_from_the_terminal(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: `setsid` is async-signal-safe and is all the closure calls: it neither allocates nor
+    // takes a lock between the fork and the exec.
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+}
+
 /// The daemon body. Detaches from the controlling terminal, builds and registers the cage with
 /// its output still on the terminal (so setup errors are visible), signals readiness, then
 /// redirects to the session log and runs the cage. Never returns: every path ends in `exec`
@@ -314,6 +328,17 @@ fn started_announcement(label: &str, child: libc::pid_t, log: &Path) -> String {
     )
 }
 
+/// The pid [`started_announcement`] names in `said`, what a detached launch wrote on its way to a
+/// session. The launcher writes it once the session runs, after all else, so the last one is read.
+pub(crate) fn announced_session(said: &str) -> Option<u32> {
+    said.lines().rev().find_map(|line| {
+        let (_, session) = line
+            .strip_prefix("sbx: started `")?
+            .split_once("` as detached session ")?;
+        session.split_once(" (logs: ")?.0.parse().ok()
+    })
+}
+
 /// The verbs the parent names after announcing detached session `child`.
 ///
 /// `sbx session logs` takes the id explicitly and the registry drops a session's record the moment
@@ -498,14 +523,36 @@ fn open_detach_log(path: &Path) -> io::Result<File> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    // A session stopped in the middle of a line leaves it open, and a header is read only as a line
+    // of its own.
+    let own_line = if ends_inside_a_line(path) { "\n" } else { "" };
     // Best-effort: a header that cannot be written costs the reader its session split, which is a
     // degraded listing — never a reason to refuse a session that is otherwise ready to run.
     let _ = writeln!(
         file,
-        "{SESSION_LOG_HEADER_OPEN}{} started={started}{SESSION_LOG_HEADER_CLOSE}",
+        "{own_line}{SESSION_LOG_HEADER_OPEN}{} started={started}{SESSION_LOG_HEADER_CLOSE}",
         std::process::id()
     );
     Ok(file)
+}
+
+/// Whether the log at `path` ends on a line that is not finished. One that cannot be read is taken
+/// for one that does: an empty line is the lesser fault.
+///
+/// It is read through a handle of its own. The one [`open_detach_log`] returns becomes the
+/// session's output, inside the cage, and must not let it read what an earlier session printed.
+fn ends_inside_a_line(path: &Path) -> bool {
+    use std::os::unix::fs::FileExt as _;
+    let last = || {
+        let log = File::open(path)?;
+        let Some(at) = log.metadata()?.len().checked_sub(1) else {
+            return Ok(b'\n');
+        };
+        let mut last = [0];
+        log.read_exact_at(&mut last, at)?;
+        io::Result::Ok(last[0])
+    };
+    last().map_or(true, |byte| byte != b'\n')
 }
 
 /// Note in a detached session's log what the trust gate dropped from its launch.

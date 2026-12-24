@@ -26,6 +26,7 @@ pub(crate) mod test;
 pub(crate) mod trust;
 pub(crate) mod upgrade;
 pub(crate) mod upgrade_self;
+pub(crate) mod web;
 
 use crate::diag;
 use std::ffi::{OsStr, OsString};
@@ -1153,6 +1154,7 @@ pub(crate) fn dispatch(name: &str, rest: Vec<OsString>) -> ExitCode {
         "trust" => trust::trust_cmd(rest),
         "untrust" => trust::untrust_cmd(rest),
         "config" => config::config_cmd(&rest),
+        "web" => web::web_cmd(&rest),
         "upgrade" => upgrade::upgrade_cmd(&rest),
         "gc" => gc::run(&rest),
         "projects" | "project" => projects::projects_cmd(&rest),

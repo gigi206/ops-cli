@@ -1640,12 +1640,16 @@ fn serve_host(
 const PLANE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const _: () = assert!(PLANE_IO_TIMEOUT.as_millis() > super::task::STOP_GRACE.as_millis());
 
-/// Connect to one of the plane's sockets for a verb that executes nothing, both directions bounded
-/// by [`PLANE_IO_TIMEOUT`].
-fn connect_bounded(socket: &Path) -> io::Result<UnixStream> {
-    let stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(PLANE_IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(PLANE_IO_TIMEOUT))?;
+/// Connect to one of the plane's sockets for a verb that executes nothing, with `timeout` on the
+/// connect and on each read and write.
+///
+/// The connect is bounded too because a plain one sleeps for as long as the listener's backlog is
+/// full ([`super::broker::connect_unix_within`]), and a plane that stopped accepting never empties
+/// it.
+fn connect_bounded(socket: &Path, timeout: std::time::Duration) -> io::Result<UnixStream> {
+    let stream = super::broker::connect_unix_within(socket, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     Ok(stream)
 }
 
@@ -1659,15 +1663,15 @@ fn connect_bounded(socket: &Path) -> io::Result<UnixStream> {
 /// socket is checked the same way when it is reached from the host ([`client::Reach`]); reached
 /// from inside the cage, through the socket the environment names, its server is outside the
 /// cage's namespace by design.
-fn connect_host(socket: &Path) -> io::Result<UnixStream> {
-    let stream = connect_bounded(socket)?;
+fn connect_host(socket: &Path, timeout: std::time::Duration) -> io::Result<UnixStream> {
+    let stream = connect_bounded(socket, timeout)?;
     super::peer::check_server(&stream)?;
     Ok(stream)
 }
 
 /// Ask a session's host-only socket one thing and read the whole answer.
 fn ask_host(socket: &Path, command: &str) -> io::Result<Vec<String>> {
-    let mut stream = connect_host(socket)?;
+    let mut stream = connect_host(socket, PLANE_IO_TIMEOUT)?;
     writeln!(stream, "{command}")?;
     stream.flush()?;
     let mut text = String::new();
@@ -1678,7 +1682,16 @@ fn ask_host(socket: &Path, command: &str) -> io::Result<Vec<String>> {
 /// Ask a session's host-only socket a verb that only reads, and take its answer only once it is
 /// whole ([`super::reply`]): the lines before the closing `ok`, or a cut answer as an error.
 fn read_host(socket: &Path, command: &str) -> io::Result<Vec<String>> {
-    let mut stream = connect_host(socket)?;
+    read_host_within(socket, command, PLANE_IO_TIMEOUT)
+}
+
+/// [`read_host`] with the session given `timeout` to answer.
+fn read_host_within(
+    socket: &Path,
+    command: &str,
+    timeout: std::time::Duration,
+) -> io::Result<Vec<String>> {
+    let mut stream = connect_host(socket, timeout)?;
     writeln!(stream, "{command}")?;
     stream.flush()?;
     super::reply::answer(BufReader::new(stream)).collect()
@@ -1723,11 +1736,21 @@ pub(crate) fn read_entries(
     socket: &Path,
     after: Option<u64>,
 ) -> io::Result<(Vec<LogEntry>, u64, u64)> {
+    read_entries_within(socket, after, PLANE_IO_TIMEOUT)
+}
+
+/// [`read_entries`] with the session given `timeout` to answer, for a caller that must not wait as
+/// long on a slow one.
+pub(crate) fn read_entries_within(
+    socket: &Path,
+    after: Option<u64>,
+    timeout: std::time::Duration,
+) -> io::Result<(Vec<LogEntry>, u64, u64)> {
     let command = match after {
         Some(cursor) => format!("LOG after={cursor}"),
         None => "LOG".to_string(),
     };
-    let lines = read_host(socket, &command)?;
+    let lines = read_host_within(socket, &command, timeout)?;
     let mut entries = Vec::new();
     let mut dropped = 0;
     let mut head = 0;
@@ -2105,7 +2128,7 @@ pub(crate) mod client {
 
     /// Collect what a detached invocation produced, in the same shape [`run`] returns.
     pub(crate) fn result(socket: &Path, id: u64) -> io::Result<RunResult> {
-        let mut stream = connect_host(socket)?;
+        let mut stream = connect_host(socket, PLANE_IO_TIMEOUT)?;
         writeln!(stream, "RESULT {id}")?;
         stream.flush()?;
         let mut raw = Vec::new();
@@ -2259,7 +2282,7 @@ pub(crate) mod client {
         command: &str,
         payload: &[String],
     ) -> io::Result<Vec<String>> {
-        let mut stream = connect_bounded(socket)?;
+        let mut stream = connect_bounded(socket, PLANE_IO_TIMEOUT)?;
         reach.check(&stream)?;
         writeln!(stream, "{command}")?;
         for line in payload {

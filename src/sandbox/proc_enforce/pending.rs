@@ -19,7 +19,7 @@ pub(crate) const ASK_PENDING_CAP: usize = 256;
 /// bound is load-bearing: a parked `execve` blocks its process, and a parent `wait`ing on it would
 /// otherwise hang the whole tree — the timeout releases it (with `EPERM`, fail-closed) so the tree
 /// makes progress. A live `sbx proc allow`/`deny` decides it well within this window.
-pub(super) const ASK_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const ASK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How often the receive loop looks for a parked `execve` that has run out of time.
 ///
@@ -81,7 +81,7 @@ impl PendingExec {
     /// another. A cage could hide a park behind a forged one, or paint rows the operator never had.
     /// Sanitising is idempotent, so the ring's copy of the same string is unaffected; the verdict
     /// itself was reached on the raw path, above.
-    pub(super) fn park(&self, notif_fd: libc::c_int, id: u64, pid: u32, path: &str) {
+    pub(crate) fn park(&self, notif_fd: libc::c_int, id: u64, pid: u32, path: &str) {
         use std::os::unix::io::FromRawFd;
         let path = crate::sandbox::sanitize(path);
         // SAFETY: notif_fd is the supervisor's live notification descriptor; the copy belongs to the

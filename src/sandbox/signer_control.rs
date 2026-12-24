@@ -109,9 +109,6 @@ impl super::lens::Event for SignerEvent {
     }
 }
 
-/// The result of a `LOG` query over this lens. See [`super::lens::Snapshot`].
-pub(crate) type SignerSnapshot = super::lens::Snapshot<SignerEvent>;
-
 /// A bounded ring of one session's recent signatures, shared between the proxy's request threads and
 /// the control serve thread.
 pub(crate) struct SignerRing(super::lens::Ring<SignerEvent>);
@@ -223,7 +220,7 @@ impl SignerRing {
     /// comes in by, where its detail is sanitised and capped, and a `Deref` to it would open a
     /// second door, through which an event would arrive uncleaned.
     #[cfg(test)]
-    pub(crate) fn snapshot(&self, after: Option<u64>) -> SignerSnapshot {
+    pub(crate) fn snapshot(&self, after: Option<u64>) -> super::lens::Snapshot<SignerEvent> {
         self.0.snapshot(after)
     }
 }
@@ -306,12 +303,6 @@ pub(crate) fn signer_control_dir(data_dir: &Path) -> PathBuf {
 /// a path inside any cage.
 pub(crate) fn signer_control_socket(data_dir: &Path, pid: u32) -> PathBuf {
     super::lens::control_socket(&signer_control_dir(data_dir), pid)
-}
-
-/// Query one session's signatures. A session whose socket is absent (no signer declared, or a dead
-/// launch) fails the connect, which the caller distinguishes from an empty log.
-pub(crate) fn read_signer_log(socket: &Path, after: Option<u64>) -> io::Result<SignerSnapshot> {
-    super::lens::read_log(socket, after)
 }
 
 #[cfg(test)]

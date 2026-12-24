@@ -904,7 +904,10 @@ fn proc_test(args: &[OsString]) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         crate::proc_policy::ProcMode::Observe => {
-            "observe (every program runs; execs are recorded, not decided)"
+            outln!(
+                "{h}proc{scope}:{r} observe — every program runs; execs are recorded, not decided"
+            );
+            return ExitCode::SUCCESS;
         }
         crate::proc_policy::ProcMode::Enforce => "enforce (denylist — everything not denied runs)",
         crate::proc_policy::ProcMode::Ask => {
