@@ -25,6 +25,7 @@
   --surface: #ffffff;
   --line: #e6ddd1;
   --line-strong: #cfc4b5;
+  --edge: #8f8372;
   --ink: #1c1a17;
   --body: #4a443c;
   --muted: #6b6257;
@@ -57,6 +58,7 @@
   --surface: #201c16;
   --line: #302a23;
   --line-strong: #4b4238;
+  --edge: #85796a;
   --ink: #f5efe7;
   --body: #c8beaf;
   --muted: #a89d8e;
@@ -123,11 +125,11 @@ input:not([type]), input[type="text"], input[type="number"], input[type="search"
   width: 100%;
   background: var(--surface);
   color: var(--ink);
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--edge);
   border-radius: var(--radius);
   padding: 0.42rem 0.65rem;
 }
-input::placeholder, textarea::placeholder { color: var(--muted); opacity: 0.75; }
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 input:focus, select:focus, textarea:focus { outline: 2px solid var(--ink); outline-offset: -1px; border-color: transparent; }
 input:invalid { border-color: var(--deny); }
 input.mono, textarea.mono { font-size: 0.875rem; }
@@ -183,12 +185,14 @@ a.trust { text-decoration: none; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--waiting); flex: none; }
 
 .page { grid-area: page; overflow-y: auto; padding: 1.75rem clamp(1.25rem, 4vw, 3.25rem) 6rem; scroll-padding: 2rem; }
+/* Taken by the keyboard when what it was on is gone: there is nothing of its own to show. */
+.page:focus { outline: none; }
 .page > * { max-width: 46rem; }
 .lead { color: var(--muted); margin-top: 0.35rem; max-width: 60ch; }
 
 /* Whose settings are being edited. */
 .scope { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-bottom: 1.6rem; }
-.segments { display: inline-flex; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
+.segments { display: inline-flex; border: 1px solid var(--edge); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
 .segments button, .segments a {
   border: 0;
   background: none;
@@ -196,6 +200,8 @@ a.trust { text-decoration: none; }
   color: var(--body);
   text-decoration: none;
 }
+/* What cuts at its rounded corners would cut the ring too. */
+.segments :focus-visible, .list :focus-visible, .options select:focus-visible { outline-offset: -2px; }
 .segments > * + * { border-left: 1px solid var(--line); }
 .segments > :hover:not([aria-pressed="true"], [aria-current]) { background: var(--hover); }
 .segments [aria-pressed="true"], .segments [aria-current] { background: var(--ink); color: var(--paper); font-weight: 500; }
@@ -210,6 +216,7 @@ a.trust { text-decoration: none; }
 .field-head label, .field-head .name { color: var(--ink); font-weight: 600; }
 .field-head .key { color: var(--muted); font-size: 0.78rem; margin-left: auto; }
 .field-head .dot { align-self: center; }
+.field-head .needed { color: var(--muted); font-size: 0.87rem; }
 .help { color: var(--muted); font-size: 0.93rem; max-width: 62ch; margin: 0 0 0.5rem; }
 .hint { color: var(--muted); font-size: 0.87rem; margin-top: 0.35rem; }
 .field.found { animation: found 1.6s ease-out; border-radius: var(--radius); }
@@ -245,7 +252,7 @@ a.trust { text-decoration: none; }
 .more > .fields { margin: 0.35rem 0 1.4rem; }
 
 /* A choice whose options need a word each. */
-.options { display: grid; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
+.options { display: grid; border: 1px solid var(--edge); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
 .option { display: grid; grid-template-columns: auto 1fr auto; gap: 0 0.7rem; padding: 0.55rem 0.8rem; cursor: pointer; align-items: baseline; }
 .option + .option { border-top: 1px solid var(--line); }
 .option:hover { background: var(--hover); }
@@ -256,19 +263,22 @@ a.trust { text-decoration: none; }
 .option .from { color: var(--muted); font-size: 0.85rem; }
 
 .switch { display: inline-flex; align-items: center; gap: 0.6rem; cursor: pointer; }
-.switch input { appearance: none; width: 2.3rem; height: 1.3rem; border-radius: 1rem; background: var(--line-strong); position: relative; margin: 0; cursor: pointer; transition: background 0.12s; }
+.switch input { appearance: none; width: 2.3rem; height: 1.3rem; border-radius: 1rem; background: var(--edge); position: relative; margin: 0; cursor: pointer; transition: background 0.12s; }
 .switch input::after { content: ""; position: absolute; inset: 3px auto 3px 3px; aspect-ratio: 1; border-radius: 50%; background: var(--surface); transition: translate 0.12s; }
 .switch input:checked { background: var(--ink); }
 .switch input:checked::after { translate: 1rem 0; background: var(--paper); }
-.switch.unset input { opacity: 0.55; }
+/* Not set here: the outline of the switch, on what applies instead. */
+.switch.unset input, .switch.unset input:checked { background: none; box-shadow: inset 0 0 0 1px var(--edge); }
+.switch.unset input::after, .switch.unset input:checked::after { background: var(--edge); }
 
 /* Lists. */
-.list { border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
+.list { border: 1px solid var(--edge); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
 .list li { display: flex; align-items: center; border-bottom: 1px solid var(--line); }
 .list li:hover { background: var(--hover); }
 .list input { border: 0; border-radius: 0; background: none; }
 .list .quiet { flex: none; margin-right: 0.3rem; }
 .list .add { display: flex; }
+.list li:first-child .up { display: none; }
 .list ul { max-height: 22rem; overflow-y: auto; }
 .pairs li, .pairs .add { display: grid; grid-template-columns: minmax(7rem, 2fr) 3fr 4.4rem; }
 .pairs input + input { border-left: 1px solid var(--line); }
@@ -306,6 +316,7 @@ a.trust { text-decoration: none; }
 /* The file: what will be written, as it will be written. */
 .ink-pane { grid-area: file; background: var(--stone); color: var(--stone-ink); display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
 .ink-pane header { padding: 0.95rem 1.1rem 0.7rem; }
+.close-sheet { display: none; float: right; }
 .ink-pane h2 { color: var(--stone-ink); font: 500 0.95rem var(--mono); letter-spacing: 0; }
 .ink-pane .where { color: var(--stone-muted); font: 400 0.76rem/1.4 var(--mono); overflow-wrap: anywhere; margin-top: 0.25rem; }
 .ink-pane .tabs { display: flex; gap: 0.2rem; margin-top: 0.75rem; }
@@ -369,6 +380,7 @@ a.trust { text-decoration: none; }
 .names { columns: 13rem auto; column-gap: 1.2rem; margin-top: 1rem; }
 .names a { display: block; padding: 0.28rem 0.5rem; border-radius: 5px; text-decoration: none; break-inside: avoid; font: 400 0.88rem/1.5 var(--mono); overflow-wrap: anywhere; }
 .names a:hover { background: var(--hover); }
+.names small { color: var(--muted); font-family: var(--sans); }
 .section-title { margin-top: 2.4rem; }
 
 /* What runs, and what waits for an answer. */
@@ -471,7 +483,7 @@ a.trust { text-decoration: none; }
 .journal:not([data-empty=""])::after { content: attr(data-empty); display: block; padding: 0 1.1rem; color: var(--stone-muted); }
 .journal.printed { width: 100%; max-height: 16rem; }
 .latest { position: absolute; right: 1.1rem; bottom: 0.9rem; }
-.state .hint:empty { display: none; }
+.tally .hint:empty { display: none; }
 .activity .notice { margin-top: 0.8rem; }
 .activity .more { margin-top: 0.9rem; }
 .activity .facts { padding-bottom: 0.9rem; }
@@ -486,18 +498,23 @@ dialog > input:focus { outline: none; border-color: var(--line-strong); }
 .results { max-height: 50vh; overflow-y: auto; padding: 0.4rem; }
 .results button { display: grid; grid-template-columns: 1fr auto; gap: 0 1rem; width: 100%; border: 0; background: none; text-align: left; padding: 0.5rem 0.7rem; border-radius: 6px; color: var(--ink); }
 .results button small { color: var(--muted); }
-.results [aria-selected="true"], .results button:hover { background: var(--chosen); }
+.results [aria-selected="true"], .results [aria-current], .results button:hover { background: var(--chosen); }
 .ask { padding: 1.3rem 1.4rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.8rem; overflow-wrap: anywhere; }
 .rule { width: min(46rem, calc(100vw - 2rem)); }
 .rule .diff { margin: 0; max-height: 16rem; padding: 0.4rem 0 0.8rem; }
 .rule h3 { font-size: 1rem; }
 .rule li { padding: 0.12rem 0; }
-.toast { position: fixed; bottom: 1.4rem; left: 50%; translate: -50% 0; background: var(--ink); color: var(--paper); padding: 0.6rem 1.05rem; border-radius: var(--radius); z-index: 9; max-width: calc(100vw - 2rem); }
+.toasts { position: fixed; bottom: 1.4rem; left: 50%; translate: -50% 0; z-index: 9; width: max-content; max-width: calc(100vw - 2rem); }
+.toast { background: var(--ink); color: var(--paper); padding: 0.6rem 1.05rem; border-radius: var(--radius); display: flex; align-items: center; gap: 0.8rem; }
+.toast .quiet { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.toast .quiet:hover { background: none; }
+.toast :focus-visible { outline-color: var(--paper); }
 
 @media (max-width: 1080px) {
   .shell, .shell.no-file { grid-template: "bar bar" 3.5rem "map page" 1fr / 13rem minmax(0, 1fr); }
   .ink-pane { position: fixed; inset: auto 0 0 0; height: min(72vh, 40rem); z-index: 5; translate: 0 100%; transition: translate 0.18s ease-out; visibility: hidden; border-top: 1px solid var(--stone-line); }
   .ink-pane.open { translate: 0 0; visibility: visible; }
+  .close-sheet { display: inline-flex; }
   .sheet-button { display: inline-flex; position: fixed; right: 1.1rem; bottom: 1.1rem; z-index: 4; }
 }
 @media (max-width: 720px) {

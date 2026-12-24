@@ -37,6 +37,14 @@ const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 let serial = 0;
 const freshId = () => `c${++serial}`;
 
+/** Have `box` hold `kids`, unless it does already: what a screen reader reads out as it changes is
+ * read out once. */
+function say(box, ...kids) {
+  const next = [...h("div", {}, ...kids).childNodes];
+  const same = next.length === box.childNodes.length && next.every((kid, i) => kid.isEqualNode(box.childNodes[i]));
+  if (!same) box.replaceChildren(...next);
+}
+
 // ---------------------------------------------------------------- the server
 
 let token = sessionStorage.getItem("sbx-session");
@@ -91,11 +99,10 @@ class Draft {
 
   async load() {
     this.file = await call("document", { project, target: this.target });
-    this.value = this.file.value ?? {};
-    this.laidOn = undefined;
-    this.asText = this.file.value === null ? this.file.text : undefined;
+    this.drop();
     this.outcome = undefined;
     this.problem = undefined;
+    this.told = true;
     return this;
   }
 
@@ -111,16 +118,43 @@ class Draft {
   }
 
   changed() {
+    this.told = false;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => this.preview(), 180);
     drawMarks();
   }
 
+  /** Read the file again. What was changed here is kept, on the file as it is now when it holds what
+   * it held, and is told as refused when it does not. */
+  async look() {
+    const now = await call("document", { project, target: this.target });
+    const { file } = this;
+    if (now.base === file.base && now.trust === file.trust) return;
+    const kept = this.touched;
+    if (!kept || now.base === file.base) this.file = now;
+    if (!kept) this.drop();
+    await this.preview();
+  }
+
+  /** Have the outcome be the one of the last change, whatever came while it was asked for. */
+  async settle() {
+    while (!this.told) await this.preview();
+  }
+
+  /** Take the file's own values back. */
+  drop() {
+    this.value = this.file.value ?? {};
+    this.laidOn = undefined;
+    this.asText = this.file.value === null ? this.file.text : undefined;
+  }
+
   async preview() {
     clearTimeout(this.timer);
     const turn = (this.turn = (this.turn ?? 0) + 1);
+    this.told = false;
     if (!this.touched) {
       this.outcome = this.problem = undefined;
+      this.told = true;
       return drawFile();
     }
     const edit = { project, target: this.target, base: this.file.base };
@@ -136,13 +170,15 @@ class Draft {
       this.outcome = undefined;
       this.problem = e;
     }
+    this.told = true;
     drawFile();
   }
 }
 
 async function draftOf(target) {
   const key = keyOf(target);
-  if (!drafts.has(key)) drafts.set(key, await new Draft(target).load());
+  if (drafts.has(key)) await drafts.get(key).look();
+  else drafts.set(key, await new Draft(target).load());
   return drafts.get(key);
 }
 
@@ -192,10 +228,16 @@ function openSlot(slot, shorthand) {
     },
   };
 }
+/** The saved entry the one at `index` of `held` comes from: the same one wherever it stood, or else
+ * the one of that place when no other entry is it. */
+function savedOf(held, saved, index) {
+  const twin = saved.find((was) => same(was, held[index]));
+  return twin ?? (held.some((other) => same(other, saved[index])) ? undefined : saved[index]);
+}
 function itemSlot(list, index) {
   return {
     get: () => list.get()[index],
-    was: () => undefined,
+    was: () => savedOf(list.get(), list.was(), index),
     set: (value) => list.set(list.get().map((held, i) => (i === index ? value ?? {} : held))),
   };
 }
@@ -208,7 +250,8 @@ let marks = [];
 let resolved;
 
 function drawMarks() {
-  marks = marks.filter(({ dot }) => dot.isConnected);
+  // One that is not in the page yet is on its way there.
+  marks = marks.filter((mark) => { mark.seen ||= mark.dot.isConnected; return mark.dot.isConnected || !mark.seen; });
   for (const { dot, reset, turn, slot, rules, retell } of marks) {
     dot.hidden = same(slot.get(), slot.was());
     if (reset) reset.hidden = slot.get() === undefined;
@@ -223,6 +266,10 @@ const ORIGINS = { Default: "default", Global: "set for every project", Project: 
 /** The value a launch takes for `path` when it is not set here, and who set it. */
 function inherited(field, slot, path) {
   const view = resolved;
+  const rules = view?.network?.Allowlist;
+  const events = [...new Set(view?.notify?.events.map(([, mode]) => mode))];
+  /** Of these only the whole table is told who set it, and what it leaves out is told as nothing. */
+  const ofTable = (value, origin) => [value ?? field.default, same(value ?? field.default, field.default) ? "Default" : origin === "Default" ? "Global" : origin];
   const known = view && {
     "network.mode": () => [networkMode(view.network), view.network_origin],
     "proc.mode": () => [view.proc.mode, view.proc_origin],
@@ -233,6 +280,16 @@ function inherited(field, slot, path) {
     "observe.record": () => [view.observe_record, view.observe_record_origin],
     "nixpkgs": () => [view.nixpkgs.source, view.nixpkgs.origin === "default" ? "Default" : "Global"],
     "gui": () => [String(view.gui).toLowerCase(), view.gui_origin],
+    "home_scope": () => [view.home_scope?.split(" ")[0], view.home_scope_origin],
+    "ssh_agent.confirm": () => ofTable(view.ssh_agent_confirm, view.ssh_agent_confirm_origin ?? "elsewhere"),
+    "fs.git_writable": () => ofTable(view.fs_git_writable, view.fs_origin === "Inherited" ? "Inherited" : "elsewhere"),
+    "fs.scan_max_kb": () => ofTable(view.fs_scan_max_kb, view.fs_origin === "Inherited" ? "Inherited" : "elsewhere"),
+    "notify.mode": () => (events.length === 1 ? ofTable(events[0], view.notify_origin) : []),
+    "notify.repeat_after": () => ofTable(view.notify?.repeat_after || undefined, view.notify_origin),
+    "network.stats": () => [view.egress_stats, view.egress_stats_origin],
+    "network.idle_timeout": () => ofTable(rules?.idle_timeout && `${rules.idle_timeout}s`, view.network_origin),
+    ...Object.fromEntries(["ask_timeout", "ask_notice", "capture", "capture_max_kb", "websocket_secret", "dns_cache_ttl", "pool", "max_connections", "body_max_mb", "ca_roots"]
+      .map((key) => [`network.${key}`, () => ofTable(rules?.[key], view.network_origin)])),
   }[path.join(".")];
   const [value, origin] = known?.() ??
     (view && path.length === 1 && `${path[0]}_origin` in view ? [view[path[0]], view[`${path[0]}_origin`]] : []);
@@ -241,8 +298,11 @@ function inherited(field, slot, path) {
   }
   // The saved file sets it here, so what stands below is not known before the change is saved.
   if (slot.was() !== undefined) return slot.get() === undefined ? { value, from: "as saved", passing: true } : { from: "" };
-  // What an app takes from its own side is resolved as one, whichever of its files says it.
-  const ofTheApp = origin === "Global" && route.scope.kind !== "project";
+  // Under a project stand the settings of every project alone: what its own table leaves out is
+  // theirs, or the default. What an app takes from its own side is resolved as one, whichever of its
+  // files says it.
+  if (route.scope.kind === "project") return { value, from: ORIGINS[origin === "Default" || (origin === "Project" && same(value, field.default)) ? "Default" : "Global"] };
+  const ofTheApp = origin === "Global";
   return { value, from: ofTheApp ? "set by the app or a bundle it uses" : ORIGINS[origin] ?? "set elsewhere" };
 }
 function networkMode(view) {
@@ -250,13 +310,20 @@ function networkMode(view) {
   return String(view?.Allowlist?.default_action ?? "deny").toLowerCase();
 }
 
+/** The settings made of several controls, which their title names as a group: it is not one more way
+ * to press the first of them. */
+const GROUPS = ["choice", "groups", "programs", "events", "entries", "onetable", "table", "tables"];
+/** The id of the words under the title of `field`, drawn under `id`, when it has some. */
+const helpOf = (field, id) => id && field.help && `${id}-help`;
+
 function drawField(field, slot, path) {
   const id = freshId();
   const dot = h("span", { class: "dot", title: "Not saved yet", hidden: true });
   const own = childSlot(slot, field.key);
   const titled = field.kind === "table" || field.kind === "tables";
   const holder = h("div", {});
-  const name = titled ? h("h2", { class: "name" }, field.label) : h("label", {}, field.label);
+  const grouped = GROUPS.includes(field.kind);
+  const name = titled ? h("h2", { class: "name", id: `${id}-name` }, field.label) : grouped ? h("span", { class: "name", id: `${id}-name` }, field.label) : h("label", { id: `${id}-name` }, field.label);
   const place = path.join(".");
   let retell;
   const rules = () => rulesOf(field, own.get());
@@ -267,8 +334,12 @@ function drawField(field, slot, path) {
     const read = reads() && ruleList(field, rules(), () => readBy(field, slot, path));
     retell = read?.tell;
     holder.replaceChildren(read ? read.list : CONTROLS[field.kind](field, own, path, id));
-    // Rules that are read hold no control for the label to name.
-    if (!titled) name.htmlFor = reads() ? "" : id;
+    if (!grouped) {
+      // Rules that are read, and a list that holds tables, are no one control for the label to name.
+      const one = $(`#${id}`, holder);
+      name.htmlFor = one ? id : "";
+      for (const [as, is] of [["role", "group"], ["aria-labelledby", `${id}-name`]]) one ? holder.removeAttribute(as) : holder.setAttribute(as, is);
+    }
     if (turn) {
       turn.textContent = reads() ? "Edit" : "Done";
       turn.setAttribute("aria-label", `${turn.textContent}: ${field.label}`);
@@ -280,15 +351,17 @@ function drawField(field, slot, path) {
   });
   const reset = titled ? null : h("button", {
     class: "quiet", type: "button", hidden: true, title: "Take this setting out of the file",
-    onclick: () => { own.set(undefined); draw(); drawMarks(); },
+    onclick: () => { own.set(undefined); draw(); drawMarks(); goOn(holder); },
   }, "Unset");
-  marks.push({ dot, reset, turn, slot: own, rules, retell: () => retell?.() });
+  const rest = () => JSON.stringify(inherited(field, own, path));
+  marks.push({ dot, reset, turn, slot: own, rules, retell: () => retell?.(), rest, stood: rest(), draw });
   draw();
-  const text = field.help;
-  return h("div", { class: `field${titled ? " block" : ""}`, id: `s-${place}`, role: titled ? "group" : null },
+  // A radio group is told as one where it is, with the same name.
+  const radios = field.kind === "choice" && field.options.some((option) => option.help);
+  return h("div", { class: `field${titled ? " block" : ""}`, id: `s-${place}`, ...(grouped && !radios && { role: "group", "aria-labelledby": `${id}-name`, "aria-describedby": helpOf(field, id) }) },
     h("div", { class: "field-head" },
-      name, dot, turn, reset, h("code", { class: "key" }, field.key)),
-    text && h("p", { class: "help" }, text),
+      name, field.required && h("span", { class: "needed" }, "has to be filled"), dot, turn, reset, h("code", { class: "key" }, field.key)),
+    field.help && h("p", { class: "help", id: helpOf(field, id) }, field.help),
     holder);
 }
 
@@ -297,8 +370,8 @@ function drawFields(type, slot, path, only) {
   const inApp = route.scope && ["app", "here"].includes(route.scope.kind);
   const shown = catalogue.types[type].fields.filter((field) =>
     (!only || only.includes(field.key)) &&
-    (!field.only || field.only === route.scope.kind || (field.only === "project" && route.scope.kind === "here")) &&
-    (field.in !== "app" || inApp));
+    (!field.only || field.only === route.scope.kind) &&
+    (field.in !== "app" || inApp) && (field.in !== "base" || !route.scope || ["project", "global"].includes(route.scope.kind)));
   const drawn = (field) => field.key === "*"
     ? drawNamed(field, slot, path)
     : drawField(field, slot, [...path, field.key]);
@@ -330,6 +403,24 @@ function unknownKeys(type, slot, only) {
 // ---------------------------------------------------------------- controls
 
 const parseLimit = (text) => (/^\d+$/.test(text) ? Number(text) : text);
+const isPlain = (value) => typeof value !== "object" || value === null;
+
+/** Whether a mouse button or a finger is down. */
+let pressed = false;
+addEventListener("pointerdown", () => { pressed = true; }, true);
+for (const over of ["pointerup", "pointercancel"]) addEventListener(over, () => { pressed = false; }, true);
+/** Do `act` once a press under way has reached what it is on: a line put in the page before that
+ * would move it from under the pointer. */
+function afterPress(act) {
+  if (!pressed) return act();
+  const over = () => { removeEventListener("pointerup", over, true); removeEventListener("pointercancel", over, true); setTimeout(act); };
+  addEventListener("pointerup", over, true);
+  addEventListener("pointercancel", over, true);
+}
+/** Run `take` when the focus leaves `box`, and not when it leaves the window alone. */
+function onLeaving(box, take) {
+  box.addEventListener("focusout", (e) => { if (document.hasFocus() && !box.contains(e.relatedTarget)) take(); });
+}
 
 function lineInput(props, get, set) {
   return h("input", { type: "text", autocomplete: "off", spellcheck: "false", ...props, value: get() ?? "", oninput: (e) => set(e.target.value) });
@@ -340,41 +431,46 @@ const CONTROLS = {
     if (slot.get() !== undefined && typeof slot.get() === "object") return elsewhere();
     const rest = inherited(field, slot, path);
     return h("div", {},
-      lineInput({ id, class: "mono", placeholder: field.placeholder }, () => slot.get(), (text) => slot.set(text === "" ? undefined : text)),
+      lineInput({ id, "aria-describedby": helpOf(field, id), class: "mono", placeholder: field.placeholder }, () => slot.get(), (text) => slot.set(text === "" ? undefined : text)),
       rest.value !== undefined && h("p", { class: "hint" }, `Unset: ${rest.value} (${rest.from})`));
   },
   limit(field, slot, path, id) {
+    if (!isPlain(slot.get())) return elsewhere();
     const rest = inherited(field, slot, path);
     return h("div", {},
-      lineInput({ id, class: "mono", placeholder: field.placeholder }, () => slot.get(), (text) => slot.set(text === "" ? undefined : parseLimit(text.trim()))),
+      lineInput({ id, "aria-describedby": helpOf(field, id), class: "mono", placeholder: field.placeholder }, () => slot.get(), (text) => slot.set(text === "" ? undefined : parseLimit(text.trim()))),
       rest.value !== undefined && h("p", { class: "hint" }, `Unset: ${rest.value} (${rest.from})`));
   },
   number(field, slot, path, id) {
+    if (!["undefined", "number"].includes(typeof slot.get())) return elsewhere();
     const rest = inherited(field, slot, path);
     return h("div", {},
       h("input", {
-        id, type: "number", class: "mono", min: field.min, max: field.max, step: 1, placeholder: field.placeholder ?? rest.value, value: slot.get() ?? "",
+        id, "aria-describedby": helpOf(field, id), type: "number", class: "mono", min: field.min, max: field.max, step: 1, placeholder: field.placeholder ?? rest.value, value: slot.get() ?? "",
         oninput: (e) => slot.set(e.target.value === "" ? undefined : Math.trunc(Number(e.target.value))),
       }),
       rest.value !== undefined && h("p", { class: "hint" }, `Unset: ${rest.value} (${rest.from})`));
   },
   code(field, slot, path, id) {
-    return h("textarea", { id, class: "mono", spellcheck: "false", value: slot.get() ?? "", oninput: (e) => slot.set(e.target.value === "" ? undefined : e.target.value) });
+    if (!isPlain(slot.get())) return elsewhere();
+    return h("textarea", { id, "aria-describedby": helpOf(field, id), class: "mono", spellcheck: "false", value: slot.get() ?? "", oninput: (e) => slot.set(e.target.value === "" ? undefined : e.target.value) });
   },
   switch(field, slot, path, id) {
+    if (!["undefined", "boolean"].includes(typeof slot.get())) return elsewhere();
     const rest = inherited(field, slot, path);
     const box = h("div", {});
     const draw = () => {
       const held = slot.get();
       const on = held ?? rest.value ?? false;
       box.replaceChildren(h("label", { class: `switch${held === undefined ? " unset" : ""}` },
-        h("input", { id, type: "checkbox", role: "switch", checked: on === true, onchange: (e) => { slot.set(e.target.checked); draw(); $("input", box).focus(); } }),
+        h("input", { id, "aria-describedby": helpOf(field, id), type: "checkbox", role: "switch", checked: on === true, onchange: (e) => { slot.set(e.target.checked); draw(); $("input", box).focus(); } }),
         h("span", {}, on ? "On" : "Off", held === undefined && rest.from && h("span", { class: "hint" }, ` (${rest.from})`))));
     };
     draw();
     return box;
   },
   choice(field, slot, path, id) {
+    if (!isPlain(slot.get())) return elsewhere();
     const rest = inherited(field, slot, path);
     const wordy = field.options.some((option) => option.help);
     const box = h("div", {});
@@ -385,16 +481,16 @@ const CONTROLS = {
       const known = held === undefined || field.options.some((option) => option.value === held);
       box.replaceChildren(
         wordy
-          ? h("div", { class: "options", role: "radiogroup" }, field.options.map((option, i) =>
+          ? h("div", { class: "options", role: "radiogroup", "aria-labelledby": `${id}-name`, "aria-describedby": helpOf(field, id) }, field.options.map((option, i) =>
               h("label", { class: `option${option.value === held ? " chosen" : ""}` },
-                h("input", { id: i === 0 ? id : null, type: "radio", name: id, checked: option.value === held, onchange: () => { pick(option.value); $("input:checked", box).focus(); } }),
-                h("b", {}, option.label),
-                h("span", { class: "from" }, from(option) && `In effect, ${rest.from}`),
-                option.help && h("small", {}, option.help))))
-          : h("div", { class: "segments", id }, field.options.map((option) =>
+                h("input", { type: "radio", name: id, "aria-labelledby": `${id}-${i}`, "aria-describedby": `${id}-${i}-from${option.help ? ` ${id}-${i}-help` : ""}`, checked: option.value === held, onchange: () => { pick(option.value); $("input:checked", box).focus(); } }),
+                h("b", { id: `${id}-${i}` }, option.label),
+                h("span", { class: "from", id: `${id}-${i}-from` }, from(option) && `In effect, ${rest.from}`),
+                option.help && h("small", { id: `${id}-${i}-help` }, option.help))))
+          : h("div", { class: "segments" }, field.options.map((option) =>
               h("button", {
                 type: "button", "aria-pressed": String(option.value === held), "data-inherited": from(option), title: from(option) ? `In effect, ${rest.from}` : null,
-                onclick: () => pick(option.value),
+                onclick: () => { pick(option.value); $(`[aria-pressed="true"]`, box).focus(); },
               }, option.label))),
         known ? "" : h("p", { class: "hint" }, "The file holds ", h("code", {}, String(held)), ", which is none of these."));
     };
@@ -415,7 +511,8 @@ const CONTROLS = {
       slot.set(!list.length ? undefined : list.length === 1 && !Array.isArray(slot.get()) ? list[0] : list));
   },
   ports(field, slot, path, id) {
-    return wordList(field, id, () => slot.get()?.map(String), (list) => slot.set(list.length ? list.map(parseLimit) : undefined));
+    const held = () => (Array.isArray(slot.get()) && slot.get().every(isPlain) ? slot.get().map(String) : slot.get());
+    return wordList(field, id, held, (list) => slot.set(list.length ? list.map(parseLimit) : undefined));
   },
   programs(field, slot, path, id) {
     const box = h("div", {});
@@ -424,7 +521,7 @@ const CONTROLS = {
       if (held !== undefined && typeof held !== "string" && !(Array.isArray(held) && held.every((v) => typeof v === "string"))) return box.replaceChildren(elsewhere());
       box.replaceChildren(
         h("label", { class: "switch" },
-          h("input", { type: "checkbox", role: "switch", checked: held !== undefined, onchange: (e) => { slot.set(e.target.checked ? [] : undefined); draw(); } }),
+          h("input", { type: "checkbox", role: "switch", checked: held !== undefined, onchange: (e) => { slot.set(e.target.checked ? [] : undefined); draw(); goOn(box); } }),
           h("span", {}, "Only the programs listed here")),
         held !== undefined && h("div", { class: "end" }, wordList(field, id, () => (typeof held === "string" ? [slot.get()].flat() : slot.get()), (list) => slot.set(list))));
     };
@@ -432,49 +529,64 @@ const CONTROLS = {
     return box;
   },
   groups(field, slot, path, id) {
+    if (slot.get() !== undefined && !Array.isArray(slot.get())) return elsewhere();
     const box = h("div", { class: "entries" });
     const draw = () => box.replaceChildren(
       ...(slot.get() ?? []).map((_, i) => wordList(field, null, () => slot.get()[i], (list) => {
         const groups = slot.get().map((group, at) => (at === i ? list : group)).filter((group) => group.length);
         const gone = groups.length !== slot.get().length;
         slot.set(groups.length ? groups : undefined);
-        if (gone) draw();
+        if (gone) { draw(); goOn(box.lastElementChild); }
       })),
-      h("div", {}, h("button", { class: "button", id, type: "button", onclick: () => { slot.set([...(slot.get() ?? []), [""]]); draw(); } }, "Add a group")));
+      h("div", {}, h("button", { class: "button", id, type: "button", onclick: () => { slot.set([...(slot.get() ?? []), [""]]); draw(); goOn(box.children[slot.get().length - 1]); } }, "Add a group")));
     draw();
     return box;
   },
   pairs(field, slot, path, id) {
-    const box = h("div", { class: "list pairs" });
+    if (slot.get() !== undefined && !isTable(slot.get())) return elsewhere();
+    const pairs = () => Object.entries(slot.get() ?? {});
     const write = (pairs) => slot.set(pairs.length ? Object.fromEntries(pairs) : undefined);
-    const draw = (focus) => {
-      const pairs = () => Object.entries(slot.get() ?? {});
-      const key = h("input", { id, class: "mono", "aria-label": field.keyLabel, placeholder: field.keyPlaceholder ?? field.keyLabel, spellcheck: "false" });
-      const value = h("input", { class: "mono", "aria-label": field.valueLabel, placeholder: field.placeholder ?? field.valueLabel, spellcheck: "false" });
-      const add = () => {
-        const name = key.value.trim();
-        if (!name) return key.focus();
-        write([...pairs().filter(([held]) => held !== name), [name, value.value]]);
-        draw(true);
-      };
-      for (const input of [key, value]) input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } });
-      box.replaceChildren(
-        h("ul", {}, pairs().map(([name, held], i) => h("li", {},
-          h("input", {
-            class: "mono", "aria-label": field.keyLabel, spellcheck: "false", value: name,
-            onchange: (e) => {
-              const renamed = e.target.value.trim();
-              if (renamed && !pairs().some(([other], at) => other === renamed && at !== i)) write(pairs().map((pair, at) => (at === i ? [renamed, pair[1]] : pair)));
-              draw();
-            },
-          }),
-          lineInput({ class: "mono", "aria-label": `${field.valueLabel} of ${name}` }, () => held, (text) => write(pairs().map((pair, at) => (at === i ? [pair[0], text] : pair)))),
-          h("button", { class: "quiet", type: "button", "aria-label": `Remove ${name}`, onclick: () => { write(pairs().filter((_, at) => at !== i)); draw(true); } }, "Remove")))),
-        h("div", { class: "add" }, key, value, h("button", { class: "quiet", type: "button", onclick: add }, "Add")));
-      if (focus) key.focus();
+    const key = h("input", { id, class: "mono", "aria-label": field.keyLabel, "aria-describedby": helpOf(field, id), placeholder: field.keyPlaceholder ?? field.keyLabel, spellcheck: "false", "data-adds": "" });
+    const value = h("input", { class: "mono", "aria-label": field.valueLabel, placeholder: field.placeholder ?? field.valueLabel, spellcheck: "false", "data-adds": "" });
+    const lines = h("ul", {});
+    const line = (name, held) => {
+      const first = h("input", {
+        class: "mono", "aria-label": field.keyLabel, spellcheck: "false", value: name,
+        onchange: (e) => {
+          const renamed = e.target.value.trim();
+          if (renamed && !pairs().some(([other]) => other === renamed)) {
+            write(pairs().map((pair) => (pair[0] === name ? [renamed, pair[1]] : pair)));
+            name = renamed;
+          }
+          e.target.value = name;
+          call();
+        },
+      });
+      const second = isPlain(held)
+        ? lineInput({ class: "mono" }, () => held, (text) => write(pairs().map((pair) => (pair[0] === name ? [name, text] : pair))))
+        : elsewhere();
+      const remove = h("button", { class: "quiet", type: "button", onclick: () => { write(pairs().filter(([other]) => other !== name)); takeOut(li, key); } }, "Remove");
+      const li = Object.assign(h("li", {}, first, second, remove), { named: () => name });
+      const call = () => { second.setAttribute("aria-label", visible(`${field.valueLabel} of ${name}`)); remove.setAttribute("aria-label", visible(`Remove ${name}`)); };
+      call();
+      return li;
     };
-    draw();
-    return box;
+    const add = () => {
+      const [name, text] = [key.value.trim(), value.value];
+      if (!name) return;
+      key.value = value.value = "";
+      write([...pairs().filter(([held]) => held !== name), [name, text]]);
+      afterPress(() => {
+        [...lines.children].find((li) => li.named() === name)?.remove();
+        lines.append(line(name, text));
+      });
+    };
+    const adding = h("div", { class: "add" }, key, value, h("button", { class: "quiet", type: "button", onclick: () => { add(); key.focus(); } }, "Add"));
+    for (const input of [key, value]) input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); add(); key.focus(); } });
+    // A name alone is left there: its value may be on its way, and saving asks for it.
+    onLeaving(adding, () => { if (value.value) add(); });
+    lines.append(...pairs().map(([name, held]) => line(name, held)));
+    return h("div", { class: "list pairs" }, lines, adding);
   },
   table(field, slot, path) {
     const type = catalogue.types[field.type];
@@ -485,20 +597,21 @@ const CONTROLS = {
     return namedEntries(field, slot, path, []);
   },
   entries(field, slot, path) {
-    return itemEntries(field, () => slot.get() ?? [], (list) => slot.set(list.length ? list : undefined), path);
+    if (slot.get() !== undefined && !Array.isArray(slot.get())) return elsewhere();
+    return itemEntries(field, { get: () => slot.get() ?? [], was: () => listed(slot.was()), set: (list) => slot.set(list.length ? list : undefined) }, path);
   },
   onetable(field, slot, path) {
-    const held = () => (isTable(slot.get()) ? [slot.get()] : slot.get() ?? []);
-    return itemEntries(field, held, (list) => slot.set(!list.length ? undefined : list.length === 1 && !Array.isArray(slot.get()) ? list[0] : list), path);
+    if (slot.get() !== undefined && isPlain(slot.get())) return elsewhere();
+    return itemEntries(field, { get: () => listed(slot.get()), was: () => listed(slot.was()), set: (list) => slot.set(!list.length ? undefined : list.length === 1 && !Array.isArray(slot.get()) ? list[0] : list) }, path);
   },
   events(field, slot) {
-    const box = h("div", { class: "options" });
+    if (slot.get() !== undefined && isPlain(slot.get())) return elsewhere();
     const modeOf = (event) => {
       const held = slot.get();
       if (Array.isArray(held)) return held.includes(event) ? undefined : "off";
       return held?.[event];
     };
-    const draw = () => box.replaceChildren(...field.options.map(({ value: event, label }) =>
+    return h("div", { class: "options" }, field.options.map(({ value: event, label }) =>
       h("label", { class: "option" }, h("span", {}), h("b", {}, label),
         h("select", {
           onchange: (e) => {
@@ -507,52 +620,90 @@ const CONTROLS = {
             if (e.target.value) modes[event] = e.target.value;
             else delete modes[event];
             slot.set(Object.keys(modes).length ? modes : undefined);
-            draw();
           },
         }, h("option", { value: "" }, "As above"), field.modes.map((mode) => h("option", { value: mode.value, selected: modeOf(event) === mode.value }, mode.label))))));
-    draw();
-    return box;
   },
 };
 
 const elsewhere = () => h("p", { class: "hint" }, "This is written in a form this page does not edit. Change it in the text of the file.");
+/** The entries a setting holds, which one alone may be written without a list around it. */
+const listed = (value) => (Array.isArray(value) ? value : isTable(value) ? [value] : []);
+/** Have the keyboard go on from the first control of `el`, when the one it was on was drawn again. */
+const goOn = (el) => $("input, select, textarea, summary, .button, .segments button", el)?.focus();
+/** Take `li` out of its list, and have the keyboard go on from the line next to it, or from `add`. */
+function takeOut(li, add) {
+  const next = li.nextElementSibling ?? li.previousElementSibling;
+  li.remove();
+  (next?.querySelector("button:last-child") ?? add).focus();
+}
 
 /** A list of short texts: one per line, a last line to add one, and as many as are pasted. */
 function wordList(field, id, get, set) {
-  const box = h("div", { class: "list" });
   const list = () => (Array.isArray(get()) ? get() : []);
-  if (get() !== undefined && !Array.isArray(get())) return elsewhere();
+  if (get() !== undefined && !(Array.isArray(get()) && get().every(isPlain))) return elsewhere();
   const names = field.suggest === "bundles" ? overview.bundles : null;
   const options = names && freshId();
-  const draw = (focus) => {
-    const add = h("input", { id, class: "mono", placeholder: list().length ? "Add another" : field.placeholder ? `Add, for example ${field.placeholder}` : "Add", "aria-label": `Add to ${field.label}`, spellcheck: "false", list: options });
-    const take = () => {
-      const given = field.long ? [add.value].filter(Boolean) : [add.value.trim()].filter(Boolean);
-      if (given.length) { set([...list(), ...given]); draw(true); }
+  // A line stands where its word does in the list, so each finds its word by where it is.
+  const lines = h("ul", {});
+  const at = (li) => [...lines.children].indexOf(li);
+  const line = (held) => {
+    const change = (e) => set(list().map((word, i) => (i === at(li) ? e.target.value : word)));
+    const drop = () => { set(list().filter((_, i) => i !== at(li))); takeOut(li, add); };
+    const up = () => {
+      const [i, next] = [at(li), list().slice()];
+      if (!i) return;
+      [next[i - 1], next[i]] = [next[i], next[i - 1]];
+      set(next);
+      li.previousElementSibling.before(li);
+      number();
+      // The first line has nowhere to go up to, and shows no button for it.
+      li.querySelector(at(li) ? ".up" : "button:last-child").focus();
     };
-    add.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); take(); } });
-    add.addEventListener("change", () => { if (add.isConnected) take(); });
-    add.addEventListener("paste", (e) => {
-      const lines = e.clipboardData.getData("text").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-      if (lines.length > 1 && !add.value) { e.preventDefault(); set([...list(), ...lines]); draw(true); }
+    const word = typeof held === "string" && held.includes("\n")
+      ? h("textarea", { class: "mono", spellcheck: "false", value: held, oninput: change })
+      : h("input", { class: "mono", spellcheck: "false", value: held, oninput: change });
+    // A word taken out letter by letter takes its line with it.
+    word.addEventListener("focusout", () => {
+      if (document.hasFocus()) afterPress(() => { if (li.isConnected && !word.value) { set(list().filter((_, i) => i !== at(li))); li.remove(); number(); } });
     });
-    box.replaceChildren(
-      list().length > 0 && h("ul", {}, list().map((held, i) => {
-        const change = (text) => set(list().map((word, at) => (at === i ? text : word)));
-        const multiline = typeof held === "string" && held.includes("\n");
-        return h("li", {},
-          multiline
-            ? h("textarea", { class: "mono", spellcheck: "false", "aria-label": `${field.label}, ${i + 1}`, value: held, oninput: (e) => change(e.target.value) })
-            : h("input", { class: "mono", spellcheck: "false", "aria-label": `${field.label}, ${i + 1}`, value: held, oninput: (e) => change(e.target.value), onchange: (e) => { if (e.target.value === "") { set(list().filter((_, at) => at !== i)); draw(); } } }),
-          field.ordered && i > 0 && h("button", { class: "quiet", type: "button", "aria-label": `Move ${held} up`, onclick: () => { const next = list().slice(); [next[i - 1], next[i]] = [next[i], next[i - 1]]; set(next); draw(); } }, "Up"),
-          h("button", { class: "quiet", type: "button", "aria-label": `Remove ${held}`, onclick: () => { set(list().filter((_, at) => at !== i)); draw(true); } }, "Remove"));
-      })) || "",
-      h("div", { class: "add" }, add),
-      names ? h("datalist", { id: options }, names.map((name) => h("option", { value: name }))) : "");
-    if (focus) add.focus();
+    const li = h("li", {}, word,
+      field.ordered && h("button", { class: "quiet up", type: "button", onclick: up }, "Up"),
+      h("button", { class: "quiet", type: "button", onclick: () => { drop(); number(); } }, "Remove"));
+    return li;
   };
-  draw();
-  return box;
+  /** Name what each line holds and does, by its place. */
+  const number = () => {
+    [...lines.children].forEach((li, i) => {
+      const [word, ...buttons] = li.children;
+      word.setAttribute("aria-label", `${field.label}, ${i + 1}`);
+      for (const button of buttons) button.setAttribute("aria-label", visible(button.matches(".up") ? `Move ${word.value} up` : `Remove ${word.value}`));
+    });
+    add.placeholder = lines.children.length ? "Add another" : field.placeholder ? `Add, for example ${field.placeholder}` : "Add";
+  };
+  const put = (words) => {
+    set([...list(), ...words]);
+    afterPress(() => {
+      lines.append(...words.map(line));
+      number();
+      lines.lastElementChild.scrollIntoView({ block: "nearest" });
+    });
+  };
+  const add = h("input", { id, class: "mono", "aria-label": `Add to ${field.label}`, "aria-describedby": helpOf(field, id), spellcheck: "false", list: options, "data-adds": "" });
+  const take = () => {
+    const word = field.long ? add.value : add.value.trim();
+    // Emptied first: a field taken out of the page tells once more that it changed.
+    add.value = "";
+    if (word) put([word]);
+  };
+  add.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); take(); } });
+  onLeaving(add, take);
+  add.addEventListener("paste", (e) => {
+    const words = e.clipboardData.getData("text").split(/\r?\n/).map((word) => word.trim()).filter(Boolean);
+    if (words.length > 1 && !add.value) { e.preventDefault(); put(words); }
+  });
+  lines.append(...list().map(line));
+  number();
+  return h("div", { class: "list" }, lines, h("div", { class: "add" }, add), names && h("datalist", { id: options }, names.map((name) => h("option", { value: name }))));
 }
 
 // ---------------------------------------------------------------- rules, to read
@@ -656,16 +807,19 @@ function about(value) {
 
 /** The entries of a table whose names the writer chooses. */
 function namedEntries(field, slot, path, reserved) {
+  if (slot.get() !== undefined && !isTable(slot.get())) return elsewhere();
   const box = h("div", { class: "entries" });
+  const { shorthand } = catalogue.types[field.type];
   const names = () => Object.keys(slot.get() ?? {}).filter((name) => !reserved.includes(name));
   const draw = (opened) => {
-    const input = h("input", { class: "mono", "aria-label": field.keyLabel, placeholder: field.keyPlaceholder ?? field.keyLabel, spellcheck: "false" });
+    const input = h("input", { class: "mono", "aria-label": field.keyLabel, placeholder: field.keyPlaceholder ?? field.keyLabel, spellcheck: "false", "data-adds": "" });
     const add = (e) => {
       e.preventDefault();
       const name = input.value.trim();
       if (!name || reserved.includes(name)) return input.focus();
       if (!names().includes(name)) slot.set({ ...(slot.get() ?? {}), [name]: {} });
       draw(name);
+      goOn($("details[open] > .inside", box));
     };
     box.replaceChildren(
       ...names().map((name) => {
@@ -677,18 +831,26 @@ function namedEntries(field, slot, path, reserved) {
           if (!entry.open) line.textContent = about(own.get());
         } }, h("summary", {}, h("code", {}, name), line), inside);
         const fill = () => {
+          const held = own.get();
           inside.replaceChildren(
-            field.type === "RawApp"
-              ? h("p", {}, h("a", { href: linkTo({ kind: "here", name }, "command") }, "Open the settings of this app"))
-              : field.many ? credentials(field, own, [...path, name]) : drawFields(field.type, openSlot(own, catalogue.types[field.type].shorthand), [...path, name]),
+            field.many && !isPlain(held) ? credentials(field, own, [...path, name])
+              : isTable(held) || shorthand ? drawFields(field.type, openSlot(own, shorthand), [...path, name])
+                : elsewhere(),
             h("div", { class: "row end" },
-              h("button", { class: "button danger", type: "button", onclick: () => { const { [name]: _, ...rest } = slot.get(); slot.set(Object.keys(rest).length ? rest : undefined); draw(); } }, `Remove ${name}`)));
+              h("button", { class: "button danger", type: "button", onclick: () => {
+                const { [name]: _, ...rest } = slot.get();
+                const at = names().indexOf(name);
+                slot.set(Object.keys(rest).length ? rest : undefined);
+                draw();
+                goOn(box.children[at]);
+              } }, `Remove ${name}`)));
           drawMarks();
         };
         if (name === opened) fill();
         return entry;
       }),
       h("form", { class: "row", onsubmit: add }, input, h("button", { class: "button" }, field.add ?? "Add")));
+    if (box.isConnected) drawMarks();
   };
   draw();
   return box;
@@ -708,28 +870,33 @@ function credentials(field, slot, path) {
   const list = () => (Array.isArray(slot.get()) ? slot.get() : [slot.get() ?? {}]);
   const items = {
     get: list,
+    was: () => listed(slot.was()),
     set: (held) => slot.set(held.length === 1 && !Array.isArray(slot.get()) ? held[0] : held),
   };
-  const draw = () => box.replaceChildren(
-    ...list().map((_, i) => h("div", { class: "credential" },
-      drawFields(field.type, itemSlot(items, i), path),
-      list().length > 1 && h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: () => { items.set(list().filter((_, at) => at !== i)); draw(); } }, "Remove this credential")))),
-    h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: () => { slot.set([...list(), {}]); draw(); } }, "Add another for this host")));
+  const draw = () => {
+    box.replaceChildren(
+      ...list().map((_, i) => h("div", { class: "credential" },
+        drawFields(field.type, itemSlot(items, i), [...path, i]),
+        list().length > 1 && h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: () => { items.set(list().filter((_, at) => at !== i)); draw(); goOn(box.children[i]); } }, "Remove this credential")))),
+      h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: () => { slot.set([...list(), {}]); draw(); goOn(box.children[list().length - 1]); } }, "Add another for this host")));
+    if (box.isConnected) drawMarks();
+  };
   draw();
   return box;
 }
 
 /** A list of small tables. */
-function itemEntries(field, get, set, path) {
+function itemEntries(field, items, path) {
+  const { get, set } = items;
   const box = h("div", { class: "entries" });
-  const shorthand = catalogue.types[field.type].shorthand;
-  const items = { get, set };
+  const { shorthand } = catalogue.types[field.type];
   const draw = () => {
     box.replaceChildren(
       ...get().map((_, i) => h("div", { class: "entry" }, h("div", { class: "inside" },
-        drawFields(field.type, openSlot(itemSlot(items, i), shorthand), path),
-        h("div", { class: "row end" }, h("button", { class: "button danger", type: "button", onclick: () => { set(get().filter((_, at) => at !== i)); draw(); } }, "Remove"))))),
-      h("div", {}, h("button", { class: "button", type: "button", onclick: () => { set([...get(), shorthand ? "" : {}]); draw(); } }, field.add ?? "Add")));
+        drawFields(field.type, openSlot(itemSlot(items, i), shorthand), [...path, i]),
+        h("div", { class: "row end" }, h("button", { class: "button danger", type: "button", onclick: () => { set(get().filter((_, at) => at !== i)); draw(); goOn(box.children[i]); } }, "Remove"))))),
+      h("div", {}, h("button", { class: "button", type: "button", onclick: () => { set([...get(), shorthand ? "" : {}]); draw(); goOn(box.children[get().length - 1]); } }, field.add ?? "Add")));
+    if (box.isConnected) drawMarks();
   };
   draw();
   return box;
@@ -788,9 +955,25 @@ function drawCounts() {
   if (button) button.textContent = draft?.touched ? "Review and save" : "Show the file";
 }
 
+/** Slide the file over the page or away, where there is no room for the two. */
+function showFile(open) {
+  const pane = $(".ink-pane");
+  if (!pane || pane.classList.contains("open") === open) return;
+  pane.classList.toggle("open", open);
+  $(".sheet-button").setAttribute("aria-expanded", String(open));
+  $(open ? ".close-sheet" : ".sheet-button").focus();
+}
+
+/** Draw the file beside the form, and leave the keyboard on the button it was on there. */
 function drawFile() {
   const pane = $(".ink-pane");
   if (!pane) return;
+  const on = pane.contains(document.activeElement) && document.activeElement.textContent;
+  drawPane(pane);
+  if (on && document.activeElement === document.body) [...pane.querySelectorAll("button")].find((button) => button.textContent === on)?.focus();
+}
+
+function drawPane(pane) {
   const draft = currentDraft();
   $(".shell").classList.toggle("no-file", !draft);
   pane.hidden = !draft;
@@ -800,7 +983,7 @@ function drawFile() {
   const { file, outcome } = draft;
   const writing = draft.asText !== undefined;
   const view = fileTab ?? (draft.touched ? "changes" : "whole");
-  const tab = (id, label) => h("button", { type: "button", "aria-pressed": String(!writing && view === id), onclick: () => { if (!writing || leaveText(draft)) { fileTab = id; drawFile(); } } }, label);
+  const tab = (id, label) => h("button", { type: "button", "aria-pressed": String(!writing && view === id), onclick: async () => { if (!writing || (await leaveText(draft))) { fileTab = id; drawFile(); } } }, label);
   const held = $("textarea", pane);
   if (writing && held?.dataset.of === keyOf(draft.target)) {
     $(".verdict", pane).replaceWith(drawVerdict(draft));
@@ -810,18 +993,19 @@ function drawFile() {
   const text = outcome?.text ?? file.text;
   pane.replaceChildren(
     h("header", {},
+      h("button", { class: "button close-sheet", type: "button", onclick: () => showFile(false) }, "Close"),
       h("h2", {}, file.path.split("/").pop()),
       h("p", { class: "where" }, file.path, file.link && `, a link to ${file.link}`),
       h("div", { class: "tabs" },
         tab("changes", "Changes"), tab("whole", "Whole file"),
-        h("button", { type: "button", "aria-pressed": String(writing), onclick: () => { if (!writing) { draft.asText = outcome?.text ?? file.text; drawFile(); drawPage(); $("textarea", pane)?.focus(); } } }, "Edit as text"))),
+        h("button", { type: "button", "aria-pressed": String(writing), onclick: () => writing || editText(draft) }, "Edit as text"))),
     writing
       ? h("textarea", { "data-of": keyOf(draft.target), "aria-label": "Text of the file", spellcheck: "false", value: draft.asText, oninput: (e) => { draft.asText = e.target.value; draft.changed(); } })
       : view === "whole"
         ? (text ? h("pre", { class: "toml" }, text.replace(/\n$/, "").split("\n").map(tomlLine)) : h("p", { class: "toml empty" }, "The file does not exist yet."))
         : outcome?.diff.length
           ? h("pre", { class: "toml" }, drawDiff(outcome.diff))
-          : h("p", { class: "toml empty" }, draft.touched ? "Working out the change…" : "Nothing changed yet. What you change on the left shows here as it will be written."),
+          : h("p", { class: "toml empty" }, draft.problem ? "" : draft.touched ? "Working out the change…" : "Nothing changed yet. What you change on the left shows here as it will be written."),
     drawVerdict(draft),
     drawActions(draft));
 }
@@ -829,8 +1013,10 @@ function drawFile() {
 function drawVerdict(draft) {
   const { outcome, problem, file } = draft;
   if (problem) {
+    // What the server did not refuse, it may take at the next try: a save that failed has its button.
+    const again = problem.status === 409 ? ["Load the file again", () => reload(draft)] : !outcome && !(problem.status < 500) && ["Try again", () => draft.preview()];
     return h("div", { class: "verdict" }, told("This cannot be written", [problem.message], true),
-      problem.status === 409 && h("div", {}, h("button", { class: "button", type: "button", onclick: () => reload(draft) }, "Load the file again")));
+      again && h("div", {}, h("button", { class: "button", type: "button", onclick: again[1] }, again[0])));
   }
   return h("div", { class: "verdict" },
     !outcome && file.unreadable && told("The file does not read as TOML", [file.unreadable], true),
@@ -846,22 +1032,34 @@ function drawVerdict(draft) {
 }
 
 function drawActions(draft) {
-  const { outcome, file } = draft;
-  const ready = draft.touched && outcome && !outcome.refused.length;
+  const { outcome, problem, file } = draft;
+  // While a change is looked at, saving waits for what is told of it.
+  const ready = draft.touched && (!problem || (outcome && problem.status !== 409)) && !outcome?.refused.length;
   const save = (label, trust, primary) => h("button", { class: `button${primary ? " primary" : ""}`, type: "button", disabled: !ready, onclick: (e) => write(draft, trust, e.target) }, label);
   const others = [...drafts.values()].filter((other) => other !== draft && other.touched);
   return h("footer", {},
     file.gated && outcome?.may_trust ? [save("Save and trust", true, true), save("Save only", false)] : save("Save", false, true),
-    draft.touched && h("button", { class: "button", type: "button", onclick: () => { draft.value = draft.file.value ?? {}; draft.laidOn = undefined; draft.asText = undefined; if (draft.file.value === null) draft.asText = draft.file.text; $("textarea", $(".ink-pane"))?.remove(); draft.preview(); drawPage(); } }, "Discard"),
+    draft.touched && h("button", { class: "button", type: "button", onclick: () => { draft.drop(); $("textarea", $(".ink-pane"))?.remove(); draft.preview(); drawPage(); } }, "Discard"),
     file.gated && draft.touched && outcome && !outcome.may_trust && h("p", { class: "others" }, `Saved without trust: ${outcome.why_untrusted}. You can review and trust it after.`),
     others.length > 0 && h("p", { class: "others" }, "Also changed and not saved: ", others.flatMap((other, i) => [i > 0 && ", ", h("a", { href: linkTo(scopeOf(other.target), null) }, other.target.name ?? other.file.path.split("/").pop())])));
 }
 const scopeOf = (target) => (target.kind === "project" ? { kind: "project" } : target);
 
+/** Have the file be edited as text, with what the forms changed in it. */
+async function editText(draft) {
+  await draft.settle();
+  if (draft.touched && !draft.outcome) return toast("What you changed cannot be written yet. Correct it, or discard it.");
+  draft.asText = draft.outcome?.text ?? draft.file.text;
+  drawFile();
+  await drawPage();
+  $(".ink-pane textarea")?.focus();
+}
+
 /** Go back to the forms: they are laid on the text as it was edited. */
-function leaveText(draft) {
+async function leaveText(draft) {
+  await draft.settle();
   if (draft.asText === draft.file.text && draft.file.value !== null) {
-    draft.asText = undefined;
+    draft.drop();
   } else {
     if (!draft.outcome?.value || draft.outcome.text !== draft.asText) {
       toast("The forms come back once the text reads as TOML.");
@@ -884,23 +1082,64 @@ async function reload(draft) {
   drawPage();
 }
 
+/** What is typed in a line of the page that adds something, and was not added. */
+const unadded = () => [...document.querySelectorAll(".page [data-adds]")].find((input) => input.value.trim());
+
+/** What a person was shown of a change before it is trusted with it. */
+const shownOf = (outcome) => outcome && [outcome.refused, outcome.stops, outcome.grants];
+
 async function write(draft, trust, button) {
+  const typed = unadded();
+  if (typed) {
+    showFile(false);
+    typed.focus();
+    return inform("Nothing is saved yet", [`“${typed.value.trim()}” is typed and not added. Add it, or clear it, then save.`]);
+  }
   button.disabled = true;
+  const shown = shownOf(draft.outcome);
+  await draft.settle();
+  const { outcome } = draft;
+  if (!draft.touched || !outcome || outcome.refused.length) return drawFile();
+  if (trust && !same(shown, shownOf(outcome))) {
+    drawFile();
+    return toast("Your last change is in what this grants now. Read it, then save.", true);
+  }
+  // Nothing is typed in a form that is about to be read again.
+  const shell = $(".shell");
+  shell.inert = true;
   try {
-    const done = await call("apply", { project, target: draft.target, base: draft.file.base, text: draft.outcome.text, trust });
+    const text = draft.asText !== undefined;
+    const done = await call("apply", { project, target: draft.target, base: draft.file.base, text: outcome.text, trust });
     await draft.load();
     $("textarea", $(".ink-pane"))?.remove();
-    overview = await call("overview", { project });
-    resolved = undefined;
-    drawFrame();
-    await drawRoute();
-    const said = [...done.stops.map((stop) => `A launch now stops: ${stop}`), ...done.notes];
+    await readOverview();
+    if (text) await drawRoute();
+    else await drawSaved();
+    const said = [...done.stops.map((stop) => `A launch now stops: ${stop}`), ...done.notes.filter((note) => !outcome.notes.includes(note))];
     if (said.length) inform(done.trusted ? "Saved and trusted" : "Saved", said);
-    else toast(done.trusted ? "Saved and trusted" : overview.trust === "changed" && draft.file.gated ? "Saved. A launch stops until you approve it." : draft.file.gated ? "Saved. Review it to trust it." : "Saved");
+    else if (done.trusted || !draft.file.gated) toast(done.trusted ? "Saved and trusted" : "Saved");
+    else toast(overview.trust === "changed" ? "Saved. A launch stops until you approve it." : "Saved. Review it to trust it.", true);
   } catch (e) {
     draft.problem = e;
     drawFile();
+  } finally {
+    shell.inert = false;
   }
+  // The button is drawn anew: the keyboard goes on from the page.
+  if (document.activeElement === document.body) $(".page")?.focus({ preventScroll: true });
+}
+
+/** Draw what a save changes of the page on screen, and leave the rest where it is. */
+async function drawSaved() {
+  await resolve();
+  for (const mark of marks) {
+    const stands = mark.rest();
+    if (stands !== mark.stood) mark.draw();
+    mark.stood = stands;
+  }
+  $(".page .waiting-trust")?.replaceWith(drawWaits(currentDraft()));
+  drawMarks();
+  drawFile();
 }
 
 // ---------------------------------------------------------------- pages
@@ -923,23 +1162,47 @@ function sectionsOf(scope) {
     section.fields.includes(field.key) && (!field.only || field.only === scope.kind)));
 }
 
+/** Read again what the bar, the map and the lists of names stand on: whether any of it moved. */
+async function readOverview() {
+  const now = await call("overview", { project });
+  if (same(now, overview)) return false;
+  overview = now;
+  drawTrustChip();
+  drawMap();
+  return true;
+}
+
+function drawTrustChip() {
+  const words = { untrusted: "Settings not approved", changed: "Changed since you approved it", trusted: "Trusted" }[overview.trust];
+  $(".chip")?.replaceChildren(...(words ? [h("button", { class: `trust${overview.trust === "trusted" ? "" : " waits"}`, type: "button", onclick: () => (location.hash = "#/trust") }, h("span", {}, words), h("b", { "aria-hidden": "true" }, "Review"))] : []));
+}
+
+/** Slide the map over the page or away, in a narrow window. */
+function showMap(open) {
+  const map = $(".map");
+  if (map.classList.contains("open") === open) return;
+  map.classList.toggle("open", open);
+  $(".menu-button").setAttribute("aria-expanded", String(open));
+}
+
 function drawFrame() {
-  const trust = { untrusted: "Settings not approved", changed: "Changed since you approved it", trusted: "Trusted" }[overview.trust];
-  const pane = h("aside", { class: "ink-pane", "aria-label": "The file" });
+  const pane = h("aside", { class: "ink-pane", id: "file", "aria-label": "The file" });
   document.body.replaceChildren(h("div", { class: "shell no-file" },
     h("header", { class: "bar" },
-      h("button", { class: "button menu-button", type: "button", onclick: () => $(".map").classList.toggle("open") }, "Menu"),
+      h("button", { class: "button menu-button", type: "button", "aria-expanded": "false", "aria-controls": "map", onclick: () => showMap(!$(".map").classList.contains("open")) }, "Menu"),
       h("a", { class: "brand", href: "#/" }, h("img", { src: "/mark.svg", alt: "" }), h("span", {}, "sbx")),
       h("button", { class: "button project", type: "button", title: `Project: ${project}`, onclick: chooseProject }, h("span", {}, h("bdi", { dir: "ltr" }, project))),
       h("a", { class: "trust waits asks", href: "#/requests", hidden: true }),
-      trust && h("button", { class: `trust${overview.trust === "trusted" ? "" : " waits"}`, type: "button", onclick: () => (location.hash = "#/trust") }, h("span", {}, trust), h("b", { "aria-hidden": "true" }, "Review")),
+      h("span", { class: "chip" }),
       h("div", { class: "spacer" }),
       h("button", { class: "button finder", type: "button", onclick: find, "aria-label": "Find a setting" }, h("b", { "aria-hidden": "true" }, "Find"), h("span", {}, "Find a setting"), h("kbd", {}, "Ctrl K")),
       themeButton()),
-    h("nav", { class: "map", "aria-label": "Settings" }),
+    h("nav", { class: "map", id: "map", "aria-label": "Settings" }),
     h("main", { class: "page", tabindex: "-1" }),
     pane),
-    h("button", { class: "button primary sheet-button", type: "button", hidden: true, onclick: () => pane.classList.toggle("open") }));
+    h("button", { class: "button primary sheet-button", type: "button", hidden: true, "aria-expanded": "false", "aria-controls": "file", onclick: () => showFile(!pane.classList.contains("open")) }),
+    h("div", { class: "toasts", role: "status" }));
+  drawTrustChip();
   drawLive();
 }
 
@@ -963,13 +1226,22 @@ function drawMap() {
     ...[...groups].map(([group, sections]) => h("section", {}, h("h2", {}, group),
       sections.map((section) => link(linkTo(scope, section.id), section.title, route.page === "edit" && route.section === section.id)))),
     h("section", {}, h("h2", {}, "Library"),
-      link("#/apps", "Apps", route.page === "apps", number(overview.apps.length)),
+      link("#/apps", "Apps", route.page === "apps", number(allApps().length)),
       link("#/bundles", "Bundles", route.page === "bundles", number(overview.bundles.length)),
       link("#/groups", "Network groups", route.page === "groups", number(overview.groups.length)),
       link("#/plugins", "Plugins", route.page === "plugins", h("span", { class: "count", "data-live": "acting" }))),
     h("section", { class: "in-map" }, themeButton()));
-  $(".map").classList.remove("open");
   drawWaiting();
+}
+
+/** Read what a launch resolves for the scope on screen, now that its file is read. */
+async function resolve() {
+  const { scope } = route;
+  const turn = drawing;
+  const known = overview.apps.includes(scope.name) || (scope.kind === "here" && isTable(currentDraft()?.file.value?.app?.[scope.name]));
+  const seen = scope.kind === "project" ? {} : known && ["app", "here"].includes(scope.kind) ? { app: scope.name } : undefined;
+  const view = seen && (await call("effective", { project, ...seen }).catch(() => undefined));
+  if (turn === drawing) resolved = view;
 }
 
 let drawing = 0;
@@ -977,29 +1249,50 @@ async function drawRoute() {
   if (!token) return;
   route = readRoute();
   const turn = ++drawing;
+  // A launch is waited for by the page it was asked on.
+  if (route.page !== "start") begun = undefined;
+  showMap(false);
+  showFile(false);
+  $(".toasts")?.replaceChildren();
   drawMap();
   resolved = undefined;
   editing.clear();
   toldRules = new Map();
   try {
-    if (route.page === "edit") {
-      const { scope } = route;
-      const draft = await draftOf(placeOf(scope).target);
-      const known = overview.apps.includes(scope.name) || (scope.kind === "here" && draft.file.value?.app?.[scope.name]);
-      const seen = scope.kind === "project" ? {} : known && ["app", "here"].includes(scope.kind) ? { app: scope.name } : undefined;
-      const view = seen && (await call("effective", { project, ...seen }).catch(() => undefined));
-      if (turn !== drawing) return;
-      resolved = view;
-    }
-    await drawPage();
+    await Promise.all([readOverview(), route.page === "edit" && draftOf(placeOf(route.scope).target)]);
     if (turn !== drawing) return;
-    drawFile();
+    if (route.page === "edit") await resolve();
+    if (turn !== drawing) return;
+    await drawPage();
   } catch (e) {
-    if (token) $(".page")?.replaceChildren(h("div", { class: "notice bad" }, h("h2", {}, "This page could not be read"), h("p", {}, e.message)));
+    if (turn !== drawing || !token) return;
+    $(".page")?.replaceChildren(h("div", { class: "notice bad" }, h("h2", {}, "This page could not be read"), h("p", {}, e.message)));
   }
+  if (turn === drawing) drawFile();
 }
 
-async function drawPage() {
+/** The pages that stand on what is read once, and keep what was typed in them. */
+const STANDING = ["home", "trust", "apps", "bundles", "groups", "start", "upgrade"];
+/** Read again what may have moved while the person was at another window, and draw the page if it did. */
+async function lookAgain() {
+  const turn = drawing;
+  const draft = currentDraft();
+  const before = draft?.file;
+  try {
+    const moved = await readOverview();
+    await draft?.look();
+    if (turn !== drawing || $("dialog[open]")) return;
+    if (draft && draft.file.base === before.base) {
+      if (moved || draft.file !== before) await drawSaved();
+    } else if (draft || (moved && STANDING.includes(route.page))) {
+      if (draft) await resolve();
+      await drawPage(true);
+    }
+  } catch { /* What is on screen stays, and the next call tells what is wrong. */ }
+}
+
+/** Draw the page of the route, from its top unless it `stays` where it is read. */
+async function drawPage(stays = false) {
   marks = [];
   const page = $(".page");
   if (!page) return;
@@ -1008,11 +1301,16 @@ async function drawPage() {
   const content = await draw();
   // The person has gone to another page since, which this one must not take the place of.
   if (turn !== drawing) return;
+  const { scrollTop } = page;
   page.replaceChildren(...[content].flat(Infinity).filter(Boolean));
   drawMarks();
   drawLive();
-  if (route.field) {
-    const found = document.getElementById(`s-${route.field}`);
+  // What the keyboard was on went with the page before: it goes on from this one.
+  if (document.activeElement === document.body) page.focus({ preventScroll: true });
+  const aim = route.field ? `s-${route.field}` : route.about === "credentials" && "check-credentials";
+  if (stays) page.scrollTop = scrollTop;
+  else if (aim) {
+    const found = document.getElementById(aim);
     for (let up = found; up; up = up.parentElement) if (up.tagName === "DETAILS") up.open = true;
     found?.scrollIntoView({ block: "center" });
     found?.classList.add("found");
@@ -1023,8 +1321,6 @@ function drawScope() {
   const { scope, section } = route;
   const kept = (to) => linkTo(to, sectionsOf(to).some(({ id }) => id === section) ? section : null);
   const option = (to, label) => h("a", { href: kept(to), "aria-current": scope.kind === to.kind ? "true" : null }, label);
-  const inline = Object.keys(drafts.get("project/")?.value.app ?? {});
-  const apps = [...new Set([...overview.apps, ...inline])].sort();
   if (scope.kind === "bundle" || scope.kind === "group") {
     return h("div", { class: "scope" }, h("a", { href: `#/${scope.kind}s` }, scope.kind === "bundle" ? "Bundles" : "Network groups"), h("strong", { class: "mono" }, scope.name), h("button", { class: "quiet", type: "button", onclick: () => removeEntry(scope) }, "Delete"));
   }
@@ -1034,13 +1330,19 @@ function drawScope() {
       option({ kind: "project" }, "This project"), option({ kind: "global" }, "Every project"),
       h("a", { href: isApp ? null : "#/apps", "aria-current": isApp ? "true" : null }, "One app")),
     isApp && [
-      h("select", { "aria-label": "App", onchange: (e) => (location.hash = kept({ kind: overview.apps.includes(e.target.value) ? "app" : "here", name: e.target.value })) },
-        [...new Set([scope.name, ...apps])].sort().map((name) => h("option", { value: name, selected: name === scope.name }, name))),
+      h("select", { "aria-label": "App", onchange: (e) => (location.hash = kept(scopeOfApp(e.target.value))) },
+        [...new Set([scope.name, ...allApps()])].sort().map((name) => h("option", { value: name, selected: name === scope.name }, name))),
       h("div", { class: "segments", role: "group", "aria-label": "Where" }, option({ kind: "app", name: scope.name }, "Everywhere"), option({ kind: "here", name: scope.name }, "In this project")),
       h("a", { class: "button", href: `#/start/${enc(scope.name)}` }, "Start it"),
       h("a", { class: "button", href: `#/upgrade/${enc(scope.name)}` }, "Upgrade it"),
       scope.kind === "app" && drafts.get(keyOf(scope))?.file.exists && h("button", { class: "quiet", type: "button", onclick: () => removeEntry(scope) }, "Delete"),
     ]);
+}
+
+/** What the forms of a file that is not approved say above them. */
+function drawWaits({ file }) {
+  const waits = file.gated && file.trust && file.trust !== "trusted";
+  return h("div", { class: "waiting-trust" }, waits && h("div", { class: "notice waits" }, h("p", {}, file.trust === "changed" ? "This project changed since you approved it: a launch stops until you approve it again." : "sbx sets aside most of what this project's file asks for until you approve it."), h("a", { class: "button", href: "#/trust" }, "Review it")));
 }
 
 function drawSection() {
@@ -1049,16 +1351,15 @@ function drawSection() {
   const draft = drafts.get(keyOf(target));
   const slot = path.reduce((at, key) => childSlot(at, key), rootSlot(draft));
   const listed = section.id === "command" && type === "RawConfig" ? [] : section.fields;
-  const waits = draft.file.gated && draft.file.trust && draft.file.trust !== "trusted";
   return [
     drawScope(),
     h("h1", {}, section.title),
     h("p", { class: "lead" }, section.summary),
     section.id === "plugins" && h("p", { class: "hint" }, "To install one or remove one, go to ", h("a", { href: "#/plugins" }, "Plugins"), "."),
     leadToChecks(section.id),
-    waits && h("div", { class: "notice waits" }, h("p", {}, draft.file.trust === "changed" ? "This project changed since you approved it: a launch stops until you approve it again." : "sbx sets aside most of what this project's file asks for until you approve it."), h("a", { class: "button", href: "#/trust" }, "Review it")),
+    drawWaits(draft),
     draft.asText !== undefined
-      ? h("div", { class: "notice" }, h("p", {}, draft.file.value === null ? "The file does not read as TOML, so its settings cannot be shown. Correct its text on the right." : "You are editing the file as text."), draft.file.value !== null && h("button", { class: "button", type: "button", onclick: () => { if (leaveText(draft)) drawFile(); } }, "Back to the forms"))
+      ? h("div", { class: "notice" }, h("p", {}, draft.file.value === null ? "The file does not read as TOML, so its settings cannot be shown. Correct its text on the right." : "You are editing the file as text."), draft.file.value !== null && h("button", { class: "button", type: "button", onclick: async () => { if (await leaveText(draft)) drawFile(); } }, "Back to the forms"))
       : [
         section.id === "packages" && h("div", { class: "row section-title" },
           h("button", { class: "button", type: "button", onclick: () => findTool(childSlot(slot, "packages")) }, "Find a tool…"),
@@ -1107,31 +1408,39 @@ async function drawHome() {
     drawSums(view, { kind: "project" }),
     warnings.length > 0 && h("details", { class: "more section-title" }, h("summary", {}, count(warnings.length, "warning")), h("ul", { class: "notice" }, warnings.map((line) => h("li", {}, line)))),
     h("h2", { class: "section-title" }, "Apps"),
-    overview.apps.length
-      ? h("div", { class: "names" }, overview.apps.map((name) => h("a", { href: linkTo({ kind: "app", name }, null) }, name)))
+    allApps().length
+      ? h("div", { class: "names" }, allApps().map((name) => nameLink(scopeOfApp(name))))
       : h("p", { class: "lead" }, "No app is installed yet. ", h("a", { href: "#/apps" }, "Add the first one")),
   ];
 }
 
+/** The apps the project's own file declares, with the ones added there and not saved. */
+const appsHere = () => [...overview.here, ...Object.keys(drafts.get("project/")?.value.app ?? {})];
+const allApps = () => [...new Set([...overview.apps, ...appsHere()])].sort();
+/** Where the settings of an app are: in its own file, or in the one of the project when that is all there is. */
+const scopeOfApp = (name) => ({ kind: !overview.apps.includes(name) && appsHere().includes(name) ? "here" : "app", name });
+const nameLink = (scope) => h("a", { href: linkTo(scope, null) }, scope.name, scope.kind === "here" && h("small", {}, " in this project alone"));
+
 const LIBRARY = {
-  app: { title: "Apps", lead: "A program sbx starts by its name, in a sandbox of its own: sbx app run name.", names: () => overview.apps, one: "app", placeholder: "my-app" },
+  app: { title: "Apps", lead: "A program sbx starts by its name, in a sandbox of its own: sbx app run name.", names: allApps, one: "app", placeholder: "my-app" },
   bundle: { title: "Bundles", lead: "Packages, network rules and settings that several apps share. An app names the ones it uses.", names: () => overview.bundles, one: "bundle", placeholder: "my-tool" },
   group: { title: "Network groups", lead: "Destinations under one name. A rule reaches them all as @name.", names: () => overview.groups, one: "network group", placeholder: "my-hosts" },
 };
 function drawLibrary(kind) {
   const { title, lead, names, one, placeholder } = LIBRARY[kind];
   const list = h("div", { class: "names" });
+  const at = (name) => (kind === "app" ? scopeOfApp(name) : { kind, name });
   const input = h("input", { class: "mono", "aria-label": `Filter, or name a new ${one}`, placeholder: names().length ? `Filter, or name a new ${one}` : placeholder, spellcheck: "false", oninput: () => draw() });
   const create = h("button", { class: "button" }, "Create");
   const draw = () => {
     const wanted = input.value.trim().toLowerCase();
-    list.replaceChildren(...names().filter((name) => name.toLowerCase().includes(wanted)).map((name) => h("a", { href: linkTo({ kind, name }, null) }, name)));
+    list.replaceChildren(...names().filter((name) => name.toLowerCase().includes(wanted)).map((name) => nameLink(at(name))));
     create.disabled = !wanted || names().includes(input.value.trim());
   };
   draw();
   return [
     h("h1", {}, title), h("p", { class: "lead" }, lead),
-    h("form", { class: "row section-title", onsubmit: (e) => { e.preventDefault(); const name = input.value.trim(); if (name) location.hash = linkTo({ kind, name }, null); } }, input, create),
+    h("form", { class: "row section-title", onsubmit: (e) => { e.preventDefault(); const name = input.value.trim(); if (name) location.hash = linkTo(at(name), null); } }, input, create),
     list,
   ];
 }
@@ -1139,14 +1448,16 @@ function drawLibrary(kind) {
 async function removeEntry(scope) {
   const draft = drafts.get(keyOf(placeOf(scope).target));
   const { one } = LIBRARY[scope.kind];
-  if (draft.file.exists && !(await ask(`Delete the ${one} ${scope.name}?`, `This deletes ${draft.file.path}. It cannot be undone.`, "Delete"))) return;
+  if (draft.file.exists) {
+    const { notes } = await call("leaves", { project, target: draft.target }).catch((e) => ({ notes: [`What still uses it could not be told: ${e.message}`] }));
+    if (!(await ask(`Delete the ${one} ${scope.name}?`, [`This deletes ${draft.file.path}. It cannot be undone.`, ...notes.map((note) => coded(note[0].toUpperCase() + note.slice(1)))], "Delete"))) return;
+  }
   try {
-    const done = draft.file.exists ? await call("remove", { project, target: draft.target, base: draft.file.base }) : { notes: [] };
+    draft.file.exists && (await call("remove", { project, target: draft.target, base: draft.file.base }));
     drafts.delete(keyOf(draft.target));
-    overview = await call("overview", { project });
     location.hash = `#/${scope.kind}s`;
-    if (done.notes.length) inform("Deleted", done.notes);
-    else toast("Deleted");
+    await readOverview();
+    toast("Deleted");
   } catch (e) {
     inform("Nothing was deleted", [e.message]);
   }
@@ -1199,11 +1510,8 @@ async function drawTrust() {
   ];
 }
 async function refreshTrust() {
-  overview = await call("overview", { project });
-  const draft = drafts.get("project/");
-  if (draft && !draft.touched) await draft.load();
-  drawFrame();
-  await drawRoute();
+  await Promise.all([readOverview(), drafts.get("project/")?.look()]);
+  if (route.page === "edit" || STANDING.includes(route.page)) await drawRoute();
 }
 
 // ---------------------------------------------------------------- what runs, and what waits
@@ -1255,7 +1563,10 @@ function drawWaiting() {
     chip.hidden = !words;
     chip.replaceChildren(h("span", {}, words), h("b", { "aria-hidden": "true" }, waiting ? `${waiting} waiting` : `${silent} silent`));
   }
-  document.title = waiting || silent ? `(${waiting || "?"}) sbx` : "sbx";
+  // Said by the page once it is drawn, for the tabs and the history to be told apart.
+  const whose = { global: "every project", here: `${route.scope?.name} in this project` }[route.scope?.kind] ?? route.scope?.name;
+  const page = [...new Set([$(".page h1")?.textContent, whose, project.split("/").pop()])].filter(Boolean).join(", ");
+  document.title = `${waiting || silent ? `(${waiting || "?"}) ` : ""}${page ? `${page} (sbx)` : "sbx"}`;
 }
 
 /** The parts of a live page already drawn, by what each is about. They are changed in place, so
@@ -1272,8 +1583,10 @@ function drawLive() {
     box.replaceChildren(h("p", { class: "lead" }, lost ?? "Asking the sessions…"));
     return;
   }
-  const now = route.page === "sessions" ? new Map(live.sessions.map((s) => [`${s.pid}/${s.start}`, s])) : parkedCards();
-  const make = route.page === "sessions" ? sessionCard : parkedCard;
+  // The route is of the next page before that page is drawn.
+  const ofSessions = box.dataset.of === "sessions";
+  const now = ofSessions ? new Map(live.sessions.map((s) => [`${s.pid}/${s.start}`, s])) : parkedCards();
+  const make = ofSessions ? sessionCard : parkedCard;
   let moved = !$(".cards", box);
   if (moved) box.replaceChildren(h("div", { class: "above" }), h("div", { class: "cards" }), h("div", { class: "below" }));
   const cards = $(".cards", box);
@@ -1299,7 +1612,7 @@ function drawLive() {
   const whole = JSON.stringify([!live.unread.length, live.starting]);
   if (moved || above.dataset.whole !== whole) {
     above.dataset.whole = whole;
-    above.replaceChildren(...[route.page === "requests" ? aboveRequests(now) : aboveSessions(now)].flat().filter(Boolean));
+    above.replaceChildren(...[ofSessions ? aboveSessions(now) : aboveRequests(now)].flat().filter(Boolean));
   }
   $(".below", box).replaceChildren(...[
     lost && h("div", { class: "notice bad" }, h("p", {}, `This may be out of date. ${lost}`)),
@@ -1312,7 +1625,7 @@ const nameOf = (pid) => sessionOf(pid)?.name ?? `Session ${pid}`;
 
 function drawRequests() {
   drawn.clear();
-  return [h("h1", {}, "Requests"), h("p", { class: "lead" }, "What a sandbox has stopped on until you answer."), h("div", { class: "live" })];
+  return [h("h1", {}, "Requests"), h("p", { class: "lead" }, "What a sandbox has stopped on until you answer."), h("div", { class: "live", "data-of": "requests" })];
 }
 
 /** What waits, one card per destination of a session and one per program. */
@@ -1383,16 +1696,17 @@ function offerRule(rule, { to, allow, session, missed }) {
       inform("This project could not be opened", [e.message]);
     }
   };
-  const box = h("dialog", { class: "rule", onclose: () => box.remove() }, h("div", { class: "ask" }, rule.why
+  const id = freshId();
+  const box = h("dialog", { class: "rule", "aria-labelledby": id, onclose: () => box.remove() }, h("div", { class: "ask" }, rule.why
     ? [
-      h("h2", {}, "Not saved for later launches"),
+      h("h2", { id }, "Not saved for later launches"),
       h("p", {}, `${to} is ${until}`),
       h("p", {}, `No rule was offered: ${rule.why}.`),
       missed.length > 0 && h("ul", {}, missed.map((line) => h("li", {}, line))),
       h("div", { class: "row" }, close("Close"), rule.at && (!rule.at.trust || session) && act(rule.at.trust ? "Review the project" : "Open those settings", go)),
     ]
     : [
-      h("h2", {}, `Always ${allow ? "allow" : "deny"} ${to}?`),
+      h("h2", { id }, `Always ${allow ? "allow" : "deny"} ${to}?`),
       h("p", {}, `It is ${until} Save this rule for later launches${session ? ` of ${session.name}` : ""} to answer the same way.`),
       missed.length > 0 && h("ul", {}, missed.map((line) => h("li", {}, line))),
       h("p", { class: "mono" }, rule.path),
@@ -1476,7 +1790,7 @@ function aboveRequests(now) {
 
 function drawSessions() {
   drawn.clear();
-  return [h("div", { class: "titled" }, h("h1", {}, "Sessions"), h("a", { class: "button", href: "#/start" }, "Start a session")), h("p", { class: "lead" }, "The sandboxes running on this machine, of every project."), h("div", { class: "live" })];
+  return [h("div", { class: "titled" }, h("h1", {}, "Sessions"), h("a", { class: "button", href: "#/start" }, "Start a session")), h("p", { class: "lead" }, "The sandboxes running on this machine, of every project."), h("div", { class: "live", "data-of": "sessions" })];
 }
 function aboveSessions(now) {
   const { what, state } = live.starting ?? {};
@@ -1609,7 +1923,11 @@ function lineBox(label, fits, empty) {
      * known to come before them that are not here. */
     add(put, left = 0) {
       const held = away();
-      for (const line of put()) if (show(line)) unseen += 1;
+      // A line written again, as a progress bar is, is no other line.
+      for (const line of put()) {
+        if (show(line) && !line.counted) unseen += 1;
+        line.counted = true;
+      }
       earlier += left;
       while (log.children.length > LINES_MAX) {
         earlier += log.firstElementChild.holds ?? 1;
@@ -1637,6 +1955,16 @@ function lineBox(label, fits, empty) {
 const gap = (words, holds) => Object.assign(h("div", { class: "gap" }, words), { holds });
 const unread = (why) => why && h("div", { class: "notice bad" }, h("p", {}, why));
 
+/** Wait for `ms`, or until the person looks at the page again. */
+function pause(ms) {
+  return new Promise((done) => {
+    const end = () => { clearTimeout(timer); document.removeEventListener("visibilitychange", seen); done(); };
+    const seen = () => { if (!document.hidden) end(); };
+    const timer = setTimeout(end, ms);
+    document.addEventListener("visibilitychange", seen);
+  });
+}
+
 /** Ask for what is new of what `args` name, for as long as `log` is on the page and there is more to
  * come: `take` is given each answer, and says when it was the last. What may come at once is asked
  * for `soon` times without a pause to notice. */
@@ -1654,7 +1982,8 @@ function keepAsking(name, log, args, take, lost, soon = 0) {
       if (refused) return;
       wait = 5000;
     }
-    setTimeout(next, document.hidden ? 10000 : wait);
+    await pause(document.hidden ? 10000 : wait);
+    next();
   };
   next();
 }
@@ -1680,6 +2009,7 @@ function drawActivity() {
   const tools = h("div", { class: "tools", hidden: true }, which,
     h("label", { class: "switch" }, h("input", { type: "checkbox", onchange: (e) => { refused = e.target.checked; box.filter(); } }), "Refused or asked only"),
     box.find);
+  const tally = h("div", { class: "tally" });
   const state = h("div", { class: "state", role: "status" });
   const others = h("div", {});
 
@@ -1705,13 +2035,12 @@ function drawActivity() {
     const lines = log.children.length;
     box.el.hidden = tools.hidden = !lines && !read;
     const mute = Object.entries(silent).map(([feed, reason]) => `${FEEDS[feed]} (${reason})`);
-    state.replaceChildren(...[
-      box.count(),
+    tally.replaceChildren(box.count());
+    say(state,
       mute.length > 0 && !ended && h("div", { class: "notice bad" }, h("p", {}, `It did not answer for: ${mute.join(", ")}. It may be stopped or stuck, and is asked again.`)),
       unread(lost),
       ended && h("div", { class: "notice" }, h("p", {}, "This session has ended.", lines > 0 && " What it did just before may be missing here."),
-        h("p", { class: "help" }, "If it ran with ", h("code", {}, "[observe] record"), ", ", h("code", {}, `sbx logs ${pid}`), " still reads what it did, from the folder of its project.")),
-    ].filter(Boolean));
+        h("p", { class: "help" }, "If it ran with ", h("code", {}, "[observe] record"), ", ", h("code", {}, `sbx logs ${pid}`), " still reads what it did, from the folder of its project.")));
     const reasons = Object.entries(absent);
     others.replaceChildren(...(reasons.length && !ended ? [
       h("details", { class: "more", open: others.querySelector("details")?.open ?? !read },
@@ -1725,7 +2054,7 @@ function drawActivity() {
     which.hidden = read.length < 2;
     if (which.dataset.of === `${read} ${only}`) return;
     which.dataset.of = `${read} ${only}`;
-    which.replaceChildren(...["all", ...read].map((feed) => h("button", { type: "button", "aria-pressed": String(only === feed), onclick: () => { only = feed; drawWhich(); box.filter(); } }, FEEDS[feed] ?? "All")));
+    which.replaceChildren(...["all", ...read].map((feed) => h("button", { type: "button", "aria-pressed": String(only === feed), onclick: () => { only = feed; drawWhich(); box.filter(); $(`[aria-pressed="true"]`, which).focus(); } }, FEEDS[feed] ?? "All")));
   };
 
   keepAsking("journal", log, () => ({ pid, start, after }), (answer) => {
@@ -1750,7 +2079,7 @@ function drawActivity() {
     return ended;
   }, (why) => { lost = why; box.tell(); });
 
-  return h("section", { class: "activity" }, head.el, tools, box.el, state, others);
+  return h("section", { class: "activity" }, head.el, tools, box.el, tally, state, others);
 }
 
 /** Writes text at the end of `log`, line by line. A carriage return has the line written again, as a
@@ -1791,6 +2120,7 @@ function drawOutput() {
   const box = lineBox(`What ${nameOf(pid)} prints`, () => true, "Nothing yet. What it prints shows here as it comes.");
   const { log } = box;
   const tools = h("div", { class: "tools" }, box.find);
+  const tally = h("div", { class: "tally" });
   const state = h("div", { class: "state", role: "status" });
   let from = null;
   let ended = false;
@@ -1800,12 +2130,11 @@ function drawOutput() {
 
   box.tell = () => {
     box.el.hidden = tools.hidden = (ended || refused) && !log.children.length;
-    state.replaceChildren(...[
-      box.count(),
+    tally.replaceChildren(box.count());
+    say(state,
       unread(lost),
       ended && h("div", { class: "notice" }, h("p", {}, "This session has ended."),
-        h("p", { class: "help" }, h("code", {}, `sbx session logs ${pid}`), " still reads what it printed.")),
-    ].filter(Boolean));
+        h("p", { class: "help" }, h("code", {}, `sbx session logs ${pid}`), " still reads what it printed.")));
   };
 
   keepAsking("output", log, () => ({ pid, start, from }), (answer) => {
@@ -1821,7 +2150,7 @@ function drawOutput() {
     return ended;
   }, (why, no) => { lost = why; refused = no; box.tell(); });
 
-  return h("section", { class: "activity" }, head.el, tools, box.el, state);
+  return h("section", { class: "activity" }, head.el, tools, box.el, tally, state);
 }
 
 // ---------------------------------------------------------------- a command run here
@@ -1895,7 +2224,8 @@ const quoted = (word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replac
 async function drawStart() {
   const { run: launch } = await call("starting", {});
   if (!launch) return drawStartForm();
-  if (launch.came.state !== "running" || launch.id === begun) return drawLaunch(launch);
+  // What it warned of is told by its own page alone.
+  if (launch.came.state !== "running" || launch.id === begun || launch.warned.length) return drawLaunch(launch);
   // Its session is listed with the others: this page is for the next one.
   await call("leave", { id: launch.id });
   return drawStartForm();
@@ -1927,7 +2257,6 @@ async function drawStartForm() {
   const go = h("button", { class: "button primary" }, "Start it");
   const failed = h("div", { role: "status" });
 
-  const scopeOfApp = () => ({ kind: overview.apps.includes(wanted.app) ? "app" : "here", name: wanted.app });
   const asked = () => wordsOf(wanted.app === undefined ? wanted.command : wanted.args);
   const drawRuns = () => {
     const { words, open, acts } = asked();
@@ -1962,7 +2291,7 @@ async function drawStartForm() {
   const drawGets = async () => {
     const mine = ++turn;
     const name = wanted.app;
-    const scope = name === undefined ? { kind: "project" } : scopeOfApp();
+    const scope = name === undefined ? { kind: "project" } : scopeOfApp(name);
     try {
       const seen = name === undefined ? view : await call("effective", { project, app: name });
       if (mine === turn) gets.replaceChildren(h("h2", { class: "section-title" }, "What it gets"), drawSums(seen, scope));
@@ -1978,7 +2307,7 @@ async function drawStartForm() {
       h("div", { class: "row" },
         h("div", { class: "segments", role: "group", "aria-label": "What to start" }, kind("A command", !held, undefined), kind("An app", Boolean(held), wanted.app ?? (apps.find(({ cmd }) => cmd) ?? apps[0]).name)),
         held && h("select", { "aria-label": "App", onchange: (e) => pick(e.target.value) }, apps.map(({ name }) => h("option", { value: name, selected: name === held.name }, name)))),
-      !held ? "" : h("p", { class: "hint" }, held.cmd ? ["Its command: ", h("code", {}, held.cmd)] : ["It has no command to start. ", h("a", { href: linkTo(scopeOfApp(), "command") }, "Give it one")]));
+      !held ? "" : h("p", { class: "hint" }, held.cmd ? ["Its command: ", h("code", {}, held.cmd)] : ["It has no command to start. ", h("a", { href: linkTo(scopeOfApp(held.name), "command") }, "Give it one")]));
   };
   const submit = async (e) => {
     e.preventDefault();
@@ -2019,6 +2348,7 @@ function drawLaunch(launch) {
   const { id } = launch;
   const box = lineBox("What starting it says", () => true, "Nothing yet. What is set up for it shows here.");
   const title = h("h1", {});
+  const tally = h("div", { class: "tally" });
   const state = h("div", { class: "state", role: "status" });
   const next = h("div", {});
   let lost;
@@ -2035,7 +2365,7 @@ function drawLaunch(launch) {
   const over = (kind, words, label, ...rest) => h("div", { class: `notice ${kind}` }, words.map((line) => h("p", {}, line)), rest, h("button", { class: "button", type: "button", onclick: leave }, label));
   const NEXT = {
     starting: () => h("p", { class: "hint" }, "It goes on without this page, and shows under ", h("a", { href: "#/sessions" }, "Sessions"), " once it runs."),
-    running: () => h("div", { class: "notice waits" }, h("p", {}, "It runs, with a warning to read first."), launch.warned.map((warning) => h("p", { class: "help" }, coded(warning))), h("button", { class: "button", type: "button", onclick: () => openLaunched(launch) }, "Read what it prints")),
+    running: () => h("div", { class: "notice waits" }, h("p", {}, "It runs, with a warning to read first."), launch.warned.map((warning) => h("p", { class: "help" }, coded(warning))), h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => openLaunched(launch) }, "Read what it prints"), h("button", { class: "button", type: "button", onclick: leave }, "Start another"))),
     failed: ({ why }) => over("bad", [`What it said tells why (${why}).`], "Change it"),
     unlisted: ({ pid }) => over("bad", [["It runs, and could not be recorded, so it is not listed under Sessions. Its process is ", h("code", {}, String(pid)), "."]], "Start another"),
     over: ({ pid, printed, cut }) => {
@@ -2051,11 +2381,8 @@ function drawLaunch(launch) {
   box.tell = () => {
     const { came, age } = launch;
     title.textContent = { starting: "Starting the session", failed: "The session did not start", running: "The session runs", over: "The session started, and is over" }[came.state] ?? "The session is not listed";
-    state.replaceChildren(...[
-      box.count(),
-      came.state === "starting" && h("p", { class: "hint" }, `For ${span(age)}. A first start fetches what the sandbox is made of, which can take minutes.`),
-      unread(lost),
-    ].filter(Boolean));
+    tally.replaceChildren(box.count(), came.state === "starting" ? h("p", { class: "hint" }, `For ${span(age)}. A first start fetches what the sandbox is made of, which can take minutes.`) : "");
+    say(state, unread(lost));
     if (drew === came.state) return;
     drew = came.state;
     next.replaceChildren(NEXT[drew](came));
@@ -2076,7 +2403,7 @@ function drawLaunch(launch) {
   return h("section", { class: "activity" },
     title,
     h("p", { class: "lead" }, launch.of.app && "The app ", h("code", {}, launch.what), " in ", h("code", {}, launch.project)),
-    box.el, state, next);
+    box.el, tally, state, next);
 }
 
 // ---------------------------------------------------------------- asking before anything starts
@@ -2130,9 +2457,10 @@ function asker(kind, waits, draw, fits = () => true) {
         box.replaceChildren(unread(e.message));
       }
     },
-    /** Take up the last question where it is, on a page that opens. */
+    /** Take up the last question where it is, on a page that opens: what follows it, once `box` is
+     * in the page, when its answer has not come. */
     async resume() {
-      if (!take(await call("asked", { kind }))) setTimeout(follow);
+      return take(await call("asked", { kind })) ? undefined : follow;
     },
     /** Wait for nothing more. */
     drop() {
@@ -2177,6 +2505,8 @@ function drawVerdictOf(lines) {
     const at = line.indexOf(word);
     return h("div", { "data-tone": tone }, line.slice(0, at), h("b", {}, word), line.slice(at + word.length));
   });
+  // Where nothing is decided of programs, there is no verdict to begin a line with.
+  if (!headline && lines.some((line) => /^proc[^:]*: (off|observe) /.test(line))) headline = h("h3", { class: "says", "data-tone": "let" }, "It runs");
   return [headline, h("div", { class: "diff journal printed", role: "group", "aria-label": "What sbx answers", tabindex: 0 }, drawn)];
 }
 
@@ -2244,7 +2574,7 @@ async function drawChecks() {
       ],
       file: () => [typed(asked, "file", "File or folder", "Its path from the folder of the project, or in full. It need not exist.", { placeholder: "secrets/token" })],
       program: () => [
-        typed(asked, "program", "Program", "Its name, or its full path in the sandbox.", { placeholder: "curl" }),
+        typed(asked, "program", "Program", "Its name, or its full path in the sandbox. For a script, the answer is about its own file: ask about the program that reads it too.", { placeholder: "curl" }),
         typed(asked, "callers", "Started by", "The programs that lead to it, the first one first, with a space between them. It counts only where your rules depend on who starts a program.", { placeholder: "/bin/sh" }),
       ],
     }[asked.about]();
@@ -2261,7 +2591,8 @@ async function drawChecks() {
       } }, fields, h("div", { class: "row" }, h("button", { class: "button primary" }, "Ask"))));
   };
   drawForm();
-  await Promise.all([access, credentials, machine].map((each) => each.resume()));
+  const under = await Promise.all([access, credentials, machine].map((each) => each.resume()));
+  setTimeout(() => under.forEach((follow) => follow?.()));
 
   const lookFor = (reference) => credentials.ask({ what: "credentials", app: asked.app ?? null, reference });
   return [
@@ -2329,7 +2660,7 @@ function findTool(slot) {
       exact && others.length > 0 ? h("details", { class: "more others" }, h("summary", {}, `${count(others.length, "other")} by that name`), names(others)) : names(others),
     ];
   });
-  const box = h("dialog", { class: "finder-box tools-box", onclose: () => { tools.drop(); box.remove(); }, onclick: (e) => { if (e.target === box) box.close(); } },
+  const box = h("dialog", { class: "finder-box tools-box", "aria-label": "Find a tool", onclose: () => { tools.drop(); box.remove(); }, onclick: (e) => { if (e.target === box) box.close(); } },
     h("form", { onsubmit: (e) => { e.preventDefault(); search(input.value.trim()); } }, input, h("button", { class: "button" }, "Search")),
     tools.box,
     h("p", { class: "hint" }, "The name is sent to nixhub, an index of the nix packages, when you press Search."));
@@ -2438,6 +2769,7 @@ function drawRun(name, run, goes, meanwhile) {
   const { id, project: at, what } = run;
   const box = lineBox("What it says", () => true, "Nothing yet. What it does shows here as it goes.");
   const title = h("h1", {});
+  const tally = h("div", { class: "tally" });
   const state = h("div", { class: "state", role: "status" });
   const next = h("div", {});
   let lost;
@@ -2467,11 +2799,8 @@ function drawRun(name, run, goes, meanwhile) {
     const { came, age } = run;
     const [words, follows] = goes(came, run, parts);
     title.textContent = words;
-    state.replaceChildren(...[
-      box.count(),
-      came.state === "under way" && h("p", { class: "hint" }, `For ${span(age)}.${meanwhile ? ` ${meanwhile}` : ""}`),
-      unread(lost),
-    ].filter(Boolean));
+    tally.replaceChildren(box.count(), came.state === "under way" ? h("p", { class: "hint" }, `For ${span(age)}.${meanwhile ? ` ${meanwhile}` : ""}`) : "");
+    say(state, unread(lost));
     if (drew === came.state) return;
     drew = came.state;
     next.replaceChildren(follows());
@@ -2489,7 +2818,7 @@ function drawRun(name, run, goes, meanwhile) {
   return h("section", { class: "activity" },
     title,
     h("p", { class: "lead" }, h("code", {}, what), " in ", h("code", {}, at)),
-    box.el, state, next);
+    box.el, tally, state, next);
 }
 
 /** How an upgrade goes, or what a check of one finds. */
@@ -2556,7 +2885,7 @@ async function drawStorage() {
     const ages = Object.values(made).map(({ age }) => age);
     again.textContent = measuring ? "Stop measuring" : ages.length ? "Measure again" : "Measure what takes room";
     again.dataset.measuring = measuring ?? "";
-    status.replaceChildren(h("p", { class: "hint" }, measuring
+    say(status, h("p", { class: "hint" }, measuring
       ? `Measuring ${{ trees: "your projects", apps: "your apps", whole: "everything sbx keeps" }[measuring]}. It goes on without this page.`
       : ages.length ? `Measured ${ago(Math.max(...ages))}.` : "Every file is read for it, which can take minutes when there is a lot."));
     return !measuring;
@@ -2757,8 +3086,9 @@ function drawCleaning(cleaning) {
   const say = CLEANINGS[of.what];
   const goes = ({ state: how, code, why }, run, { button, over, going }) => {
     const done = button(checks ? "Back" : "Done", async () => {
-      // What it freed is known once it is measured again.
-      if (!checks) await call("measure", { project });
+      // What it freed is known once it is measured again, which is left to the person when nothing was.
+      const measured = !checks && (await call("measured", {}).catch(() => undefined));
+      if (measured && Object.keys(measured.made).length) await call("measure", { project }).catch(() => {});
       await leaveRun(id, "#/storage");
     });
     const again = button("Check again", () => clean(at, true, of));
@@ -2844,12 +3174,20 @@ function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts:
     const wrong = [!plugin.healthy && "cannot run", PLUGIN_CHANGED[plugin.integrity]].filter(Boolean);
     const inside = h("div", { class: "inside" });
     const read = async (e) => {
-      if (!e.currentTarget.open || inside.childElementCount) return;
+      if (!e.currentTarget.open) {
+        // What could not be read is asked again when the card opens next.
+        if (inside.dataset.failed) inside.replaceChildren();
+        return;
+      }
+      if (inside.childElementCount) return;
+      delete inside.dataset.failed;
       inside.append(h("p", { class: "help" }, "Reading what it may reach."));
       try {
         const { told: about, unread: why, said } = await call("plugin", { project, key: plugin.scheme ?? plugin.name });
+        if (why) inside.dataset.failed = "true";
         inside.replaceChildren(...[why ? unread(why) : drawDetail(plugin, about, said), h("div", { class: "row end" }, entry && takes(entry, { what: "upgrade", plugin: plugin.dir }), removes(plugin.dir))].flat(Infinity).filter(Boolean));
       } catch (error) {
+        inside.dataset.failed = "true";
         inside.replaceChildren(unread(error.message));
       }
     };
@@ -3025,7 +3363,8 @@ function settingsIndex() {
       const at = [...path, field.key];
       const where = path.length ? section : catalogue.sections.find((candidate) => candidate.fields.includes(field.key));
       const key = at.join(".");
-      if (field.key === "*" || !where || seen.has(`${home}${key}`)) continue;
+      const elsewhere = { app: home !== "RawApp", base: home !== "RawConfig" }[field.in];
+      if (field.key === "*" || !where || elsewhere || seen.has(`${home}${key}`)) continue;
       seen.add(`${home}${key}`);
       index.push({ label: field.label, path: key, section: where, home, only: field.only, words: `${field.label} ${field.help ?? ""} ${key} ${where.title} ${(field.options ?? []).map((option) => option.label).join(" ")}`.toLowerCase() });
       if (field.kind === "table") walk(field.type, at, where, home);
@@ -3041,9 +3380,10 @@ function find() {
   const scope = route.scope ?? { kind: "project" };
   const type = placeOf(scope).type;
   const home = type === "RawGroupFile" ? "RawConfig" : type;
-  const input = h("input", { type: "search", "aria-label": "Find a setting, an app or a bundle", placeholder: "Find a setting, an app or a bundle", role: "combobox", "aria-expanded": "true" });
-  const results = h("div", { class: "results", role: "listbox" });
-  const box = h("dialog", { class: "finder-box", onclose: () => box.remove(), onclick: (e) => { if (e.target === box) box.close(); } }, input, results);
+  const input = h("input", { type: "search", "aria-label": "Find a setting, an app or a bundle", placeholder: "Find a setting, an app or a bundle", role: "combobox", "aria-expanded": "true", "aria-autocomplete": "list", "aria-controls": "found" });
+  const results = h("div", { class: "results", id: "found", role: "listbox", "aria-label": "What is found" });
+  const none = h("p", { class: "ask", role: "status" });
+  const box = h("dialog", { class: "finder-box", "aria-label": "Find a setting", onclose: () => box.remove(), onclick: (e) => { if (e.target === box) box.close(); } }, input, results, none);
   const go = (href) => { box.close(); if (location.hash === href) drawPage(); else location.hash = href; };
   const target = type === "RawGroupFile" ? { kind: "project" } : scope;
   let at = 0;
@@ -3054,10 +3394,15 @@ function find() {
     const near = (entry) => entry.label.toLowerCase().startsWith(words[0]) || entry.path.split(".").pop().split("_").includes(words[0]);
     const first = (entry) => (words.length && near(entry) ? 0 : 1);
     settings.sort((a, b) => first(a) - first(b));
-    const named = words.length ? Object.entries(LIBRARY).flatMap(([kind, library]) => library.names().filter((name) => fits(`${name} ${library.one}`)).map((name) => ({ label: name, about: library.one, href: linkTo({ kind, name }, null) }))) : [];
+    const named = words.length ? Object.entries(LIBRARY).flatMap(([kind, library]) => library.names().filter((name) => fits(`${name} ${library.one}`)).map((name) => ({ label: name, about: library.one, href: linkTo(kind === "app" ? scopeOfApp(name) : { kind, name }, null) }))) : [];
     const all = [...named.slice(0, 6), ...settings.map((entry) => ({ label: entry.label, about: entry.section.title, href: `${linkTo(target, entry.section.id)}/${enc(entry.path)}` })), ...named.slice(6)].slice(0, 40);
     at = Math.min(at, Math.max(all.length - 1, 0));
-    results.replaceChildren(...(all.length ? all.map((entry, i) => h("button", { type: "button", role: "option", "aria-selected": String(i === at), onclick: () => go(entry.href) }, h("span", {}, entry.label), h("small", {}, entry.about))) : [h("p", { class: "ask" }, "Nothing by that name.")]));
+    // The keyboard stays in the field, which says what it is on.
+    results.replaceChildren(...all.map((entry, i) => h("button", { type: "button", role: "option", id: `found-${i}`, tabindex: -1, "aria-selected": String(i === at), onclick: () => go(entry.href) }, h("span", {}, entry.label), h("small", {}, entry.about))));
+    results.hidden = !all.length;
+    none.textContent = all.length ? "" : "Nothing by that name.";
+    if (all.length) input.setAttribute("aria-activedescendant", `found-${at}`);
+    else input.removeAttribute("aria-activedescendant");
     results.children[at]?.scrollIntoView({ block: "nearest" });
   };
   input.addEventListener("input", () => { at = 0; draw(); });
@@ -3089,9 +3434,11 @@ async function openProject(path) {
 function chooseProject() {
   const input = h("input", { class: "mono", "aria-label": "Folder of the project", placeholder: "/path/to/a/project", spellcheck: "false", value: "" });
   const results = h("div", { class: "results" });
-  const said = h("p", { class: "hint", hidden: true });
-  const box = h("dialog", { class: "finder-box", onclose: () => box.remove(), onclick: (e) => { if (e.target === box) box.close(); } },
-    h("form", { onsubmit: (e) => { e.preventDefault(); go(input.value.trim() || results.firstChild?.dataset.path); } }, input), results, h("div", { class: "ask" }, said, h("p", { class: "help" }, "A folder not listed is opened by its full path.")));
+  const said = h("p", { class: "hint", role: "status", hidden: true });
+  // A part of a name stands for the first of what it leaves in the list.
+  const named = () => { const text = input.value.trim(); return text && !text.startsWith("/") ? results.firstChild?.dataset.path ?? text : text; };
+  const box = h("dialog", { class: "finder-box", "aria-label": "Open a project", onclose: () => box.remove(), onclick: (e) => { if (e.target === box) box.close(); } },
+    h("form", { onsubmit: (e) => { e.preventDefault(); go(named()); } }, input), results, h("div", { class: "ask" }, said, h("p", { class: "help" }, "A folder not listed is opened by its full path.")));
   const go = async (path) => {
     if (!path) return;
     try {
@@ -3102,7 +3449,7 @@ function chooseProject() {
     }
   };
   const draw = () => results.replaceChildren(...overview.projects.filter((path) => path.toLowerCase().includes(input.value.trim().toLowerCase())).map((path) =>
-    h("button", { type: "button", "data-path": path, "aria-selected": String(path === project), onclick: () => go(path) }, h("span", { class: "mono" }, path), path === project && h("small", {}, "open"))));
+    h("button", { type: "button", "data-path": path, "aria-current": path === project ? "true" : null, onclick: () => go(path) }, h("span", { class: "mono" }, path), path === project && h("small", {}, "open"))));
   input.addEventListener("input", draw);
   document.body.append(box);
   draw();
@@ -3111,24 +3458,26 @@ function chooseProject() {
 
 function ask(title, text, yes) {
   return new Promise((answer) => {
-    const box = h("dialog", { onclose: () => { box.remove(); answer(box.returnValue === "yes"); } },
-      h("form", { class: "ask", method: "dialog" }, h("h2", {}, title), h("p", {}, text),
+    const id = freshId();
+    const box = h("dialog", { "aria-labelledby": id, onclose: () => { box.remove(); answer(box.returnValue === "yes"); } },
+      h("form", { class: "ask", method: "dialog" }, h("h2", { id }, title), [text].flat().map((line) => h("p", {}, line)),
         h("div", { class: "row" }, h("button", { class: "button", value: "no", autofocus: true }, "Cancel"), h("button", { class: "button danger", value: "yes" }, yes))));
     document.body.append(box);
     box.showModal();
   });
 }
 function inform(title, lines) {
-  const box = h("dialog", { onclose: () => box.remove() },
-    h("form", { class: "ask", method: "dialog" }, h("h2", {}, title), h("ul", {}, lines.map((line) => h("li", {}, line))), h("div", { class: "row" }, h("button", { class: "button" }, "Close"))));
+  const id = freshId();
+  const box = h("dialog", { "aria-labelledby": id, onclose: () => box.remove() },
+    h("form", { class: "ask", method: "dialog" }, h("h2", { id }, title), h("ul", {}, lines.map((line) => h("li", {}, line))), h("div", { class: "row" }, h("button", { class: "button" }, "Close"))));
   document.body.append(box);
   box.showModal();
 }
-function toast(text) {
-  $(".toast")?.remove();
-  const box = h("div", { class: "toast", role: "status" }, text);
-  document.body.append(box);
-  setTimeout(() => box.remove(), 3200);
+/** Tell what was done, for a while, or until it is closed when it leaves something to do. */
+function toast(text, stays = false) {
+  const box = h("div", { class: "toast" }, h("span", {}, text), stays && h("button", { class: "quiet", type: "button", onclick: () => { box.remove(); $(".page").focus({ preventScroll: true }); } }, "Close"));
+  $(".toasts")?.replaceChildren(box);
+  if (!stays) setTimeout(() => box.remove(), 5000);
 }
 
 // ---------------------------------------------------------------- start
@@ -3155,22 +3504,35 @@ async function start() {
     project = data.project;
     sessionStorage.setItem("sbx-session", token);
     sessionStorage.setItem("sbx-project", project);
+    sessionStorage.setItem("sbx-started-in", project);
   }
   if (!token || !project) return showSignIn();
   catalogue = await (await fetch("/catalogue.json")).json();
-  overview = await call("overview", { project });
+  let lostProject;
+  overview = await call("overview", { project }).catch((e) => {
+    // The folder it was on may be gone: the one the console was started in is there to go back to.
+    const back = sessionStorage.getItem("sbx-started-in");
+    if (e.status !== 422 || !back || back === project) throw e;
+    lostProject = e.message;
+    return call("overview", { project: back });
+  });
   project = overview.project;
+  sessionStorage.setItem("sbx-project", project);
   drawFrame();
   await drawRoute();
   listen();
+  if (lostProject) inform("The project this page was on could not be opened", [lostProject, `The page is on ${project} now.`]);
   document.addEventListener("visibilitychange", () => { if (!document.hidden && token) listen(); });
+  addEventListener("focus", () => { if (token) lookAgain(); });
   addEventListener("hashchange", drawRoute);
   addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && token) { e.preventDefault(); if (!$("dialog[open]")) find(); }
-    if (e.key === "Escape") $(".ink-pane.open")?.classList.remove("open");
+    if (e.key !== "Escape" || $("dialog[open]") || !token) return;
+    if ($(".map.open")) { showMap(false); $(".menu-button").focus(); }
+    showFile(false);
   });
   addEventListener("beforeunload", (e) => { if ([...drafts.values()].some((draft) => draft.touched)) e.preventDefault(); });
 }
 // A link pasted over an open console changes the fragment alone, which loads nothing.
 addEventListener("hashchange", () => { if (location.hash.startsWith("#ticket=")) location.reload(); });
-start().catch((e) => { if (token) document.body.replaceChildren(h("main", { class: "signin" }, h("h1", {}, "The console did not open"), h("p", {}, e.message))); });
+start().catch((e) => { if (token) document.body.replaceChildren(h("main", { class: "signin" }, h("h1", {}, "The console did not open"), h("p", {}, e.message), e.status === 422 && h("p", { class: "help" }, "Run ", h("code", {}, "sbx web"), " in a folder that is there, and open its link."))); });

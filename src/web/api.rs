@@ -467,10 +467,28 @@ fn overview(args: &OnProject, data_dir: Option<&Path>) -> Answer {
             .map(|store| state_word(trust::state(&store, &entry))),
         "projects": launched_projects(data_dir, &project),
         "apps": names.apps,
+        "here": apps_declared_in(&entry),
         "bundles": names.bundles,
         "groups": names.groups,
         "warnings": visible(&warnings),
     }))
+}
+
+/// The apps the project config at `entry` has a table for: one that no file of the apps directory
+/// holds has its settings there alone.
+fn apps_declared_in(entry: &Path) -> Vec<String> {
+    let doc = config::safety::read_safe_bytes(entry)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok());
+    let apps = doc
+        .as_ref()
+        .and_then(|doc| doc.get("app"))
+        .and_then(toml_edit::Item::as_table_like);
+    apps.into_iter()
+        .flat_map(|apps| apps.iter())
+        .map(|(name, _)| name.to_string())
+        .collect()
 }
 
 /// The projects sbx has launched whose directory is still there, and `current`, in path order. A
@@ -917,6 +935,85 @@ pub(super) mod tests {
         assert_eq!(desk.trust_word(), "untrusted");
     }
 
+    /// Every value a form writes by a press, in the table `name` of the catalogue and the tables
+    /// that stand in it, as the file of a `scope` holds it.
+    fn pressed_values(types: &Json, scope: &str, name: &str) -> Vec<Json> {
+        let fields = types[name]["fields"].as_array().unwrap();
+        let mut held = Vec::new();
+        for field in fields {
+            let kept_for = match field["in"].as_str() {
+                Some("base") => &["global", "project"][..],
+                Some("app") => &["app"],
+                None => &["global", "project", "app", "bundle"],
+                Some(other) => panic!("the page knows no `in` that is `{other}`"),
+            };
+            let only = field["only"].as_str();
+            assert!(
+                only.is_none_or(|one| ["global", "project"].contains(&one)),
+                "the page knows no `only` that is `{only:?}`"
+            );
+            if !kept_for.contains(&scope) || only.is_some_and(|one| one != scope) {
+                continue;
+            }
+            let values = match field["kind"].as_str().unwrap() {
+                "switch" => vec![json!(true), json!(false)],
+                "choice" => {
+                    let options = field["options"].as_array().unwrap().iter();
+                    options.map(|option| option["value"].clone()).collect()
+                }
+                "table" => pressed_values(types, scope, field["type"].as_str().unwrap()),
+                _ => Vec::new(),
+            };
+            let key = field["key"].as_str().unwrap();
+            held.extend(values.into_iter().map(|value| json!({ key: value })));
+        }
+        held
+    }
+
+    #[test]
+    fn no_form_offers_a_setting_its_scope_ignores() {
+        let desk = Desk::new();
+        let catalogue: Json = serde_json::from_str(include_str!("assets/catalogue.json")).unwrap();
+        let mut ignored = Vec::new();
+        let whole = |value: Json| value;
+        let in_an_app = |value: Json| json!({ "app": { "inline": value } });
+        for (target, scope, home, laid) in [
+            (
+                json!({ "kind": "global" }),
+                "global",
+                "RawConfig",
+                whole as fn(Json) -> Json,
+            ),
+            (project_file(), "project", "RawConfig", whole),
+            (
+                json!({ "kind": "app", "name": "tool" }),
+                "app",
+                "RawApp",
+                whole,
+            ),
+            (project_file(), "app", "RawApp", in_an_app),
+            (
+                json!({ "kind": "bundle", "name": "kit" }),
+                "bundle",
+                "RawBundle",
+                whole,
+            ),
+        ] {
+            let base = desk.get("document", json!({ "target": target }))["base"].clone();
+            let values = pressed_values(&catalogue["types"], scope, home);
+            assert!(scope == "bundle" || values.len() > 20, "{scope}");
+            for value in values.into_iter().map(laid) {
+                let edit = json!({ "target": target, "base": base, "value": value });
+                let seen = desk.get("preview", edit);
+                let told = [&seen["refused"], &seen["notes"]].map(Json::to_string);
+                if told[0] != "[]" || told[1].contains("ignoring") {
+                    ignored.push(format!("{value} in {target}: {told:?}"));
+                }
+            }
+        }
+        assert!(ignored.is_empty(), "{ignored:#?}");
+    }
+
     #[test]
     fn a_file_that_changed_since_it_was_read_is_neither_written_nor_removed() {
         let desk = Desk::new();
@@ -949,6 +1046,25 @@ pub(super) mod tests {
             let doc = desk.get("document", json!({ "target": kept }));
             let args = json!({ "target": kept, "base": doc["base"] });
             assert_eq!(desk.call("remove", args).0, 422, "{kept}");
+        }
+    }
+
+    #[test]
+    fn an_app_the_project_alone_declares_is_listed_whatever_the_file_holds_besides() {
+        let desk = Desk::new();
+        let here = || desk.get("overview", json!({}))["here"].clone();
+        assert_eq!(here(), json!([]));
+        for (text, names) in [
+            (
+                "[app.inline]\ncmd = \"sh\"\n[app.\"other one\"]\n",
+                json!(["inline", "other one"]),
+            ),
+            ("app = { inline = { cmd = \"sh\" } }\n", json!(["inline"])),
+            ("app = 3\n", json!([])),
+            ("[app.inline\n", json!([])),
+        ] {
+            std::fs::write(desk.config(), text).unwrap();
+            assert_eq!(here(), names, "{text}");
         }
     }
 

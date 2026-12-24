@@ -10,7 +10,8 @@ sbx web [--port <port>] [--no-open]
 
 Start the web console: a page served on `127.0.0.1` for as long as the command runs. It prints the
 link to the page and opens it in the desktop's browser. Ctrl-C stops it, and nothing listens the
-rest of the time.
+rest of the time. Put in the background of its terminal, it goes on answering, and reads Enter again
+once it is back in the foreground.
 
 | Option | Meaning |
 |---|---|
@@ -26,19 +27,22 @@ Press Enter for another link.
 
 ## What it edits
 
-The console opens on the project of the current directory, and its top bar changes project. The menu
-on the left lists the settings by subject, and a selector above them says whose they are:
+The console opens on the project of the current directory, and its top bar changes project. When the
+folder of the project is gone, loading the page again goes back to the one the console was started
+in. The menu on the left lists the settings by subject, and a selector above them says whose they
+are:
 
 - **This project**: its [`.sbx.toml`](../configuration/).
 - **Every project**: the global `sbx.toml`.
 - **One app**: its [profile](../apps/), or what this project alone changes of it.
 
 [Bundles](../configuration/bundles) and [network groups](../networking/groups) have their own lists,
-where apps are also created and deleted. `Ctrl+K` finds a setting by its name, its key or what it
-does.
+where apps are also created and deleted. An app that this project alone declares is listed with the
+others, with a note that says so. What still uses a bundle or a group is named before you delete it. `Ctrl+K`
+finds a setting by its name, its key or what it does.
 
-A switch or a choice that the file does not set shows what applies instead, and where that comes
-from.
+A switch, a choice or a number that the file does not set shows what applies instead, and where that
+comes from. A setting that a launch reads in some files alone is offered for those only.
 
 ### Lists of rules
 
@@ -73,7 +77,8 @@ one changes something under `ask` alone: a rule that changes nothing says so on 
 does also says what it leaves open, such as the same program started by another path.
 
 **Project files** of [`[fs]`](../configuration/fs#the-grammar). The line opens on where the entry is
-looked for, what the sandbox makes of the file, and whether a file added later is covered. It does
+looked for, what the sandbox makes of the file, whether a file added later is covered, and what
+becomes of a [link](../configuration/fs#deny-and-readonly). It does
 not list the files matched today: [`sbx test fs`](test) answers for a path. An entry that stops every
 launch is marked.
 
@@ -116,8 +121,12 @@ removes, and nothing is written until you save. What you did not touch stays as 
 comments and layout included. The file can also be edited there as text.
 
 A change is judged as [`sbx config`](config) judges it: one that would be ignored at launch is
-refused, with the reason. A file that changed on disk since the page read it is not written over; the
-page offers to load it again.
+refused, with the reason. What you typed in a list is part of the change, added or not, and a variable
+that has a name and no value has to be completed, or cleared, before you save.
+
+The files are read again when you open a page of the console, and when you come back to its window. A
+file that changed on disk under a change of yours is not written over; the page offers to load it
+again.
 
 A credential is written as the [reference](../secrets/) that finds it, such as
 `env://GITHUB_TOKEN`. Its value is read when you ask whether it is [found](#credentials), and never
@@ -127,10 +136,13 @@ shown.
 
 What a project's config grants is listed before it is saved, and **Save and trust** approves the
 contents shown as it writes them. It is offered where the contents the change was made from were
-approved already, or where there was no file, and where the change takes in no mise or sops file
-that was not. Contents that came from elsewhere are approved on the **Trust** page, which shows the
-review [`sbx trust`](trust) prints: what they grant, and the lines that changed since the last
-approval. If a file changes between the review and the approval, nothing is approved.
+approved already, or where there was no file, where the change takes in no mise or sops file that was
+not, and where what it grants can be told. When your last change was not in what the page showed as
+you pressed it, nothing is written: the page shows it, and you press again.
+
+Contents that came from elsewhere are approved on the **Trust** page, which shows the review
+[`sbx trust`](trust) prints: what they grant, and the lines that changed since the last approval. If a
+file changes between the review and the approval, nothing is approved.
 
 **Save only** writes without approving. If the project was trusted before, a launch then stops until
 its contents are approved again.
@@ -275,7 +287,10 @@ you did not save does not count, and the page says so.
 ### Would it be allowed?
 
 Name an address, a file or a program, and the page says what a sandbox makes of it, with the rule
-that decides. It is what [`sbx test`](test) answers. No request is sent and no program is run.
+that decides. It is what [`sbx test`](test) answers. No request is sent and no program is run. For a
+script, the answer is about its own file: the program its first line names is decided too, and is
+asked about by its own name. Under a [mode](../configuration/proc#modes) that stops no program, the
+answer is that it runs, whatever the rules say.
 
 ### Credentials
 
@@ -348,8 +363,8 @@ What can go is worked out again at that moment. Merging files and removing what 
 have no check: they start once you confirm.
 
 The page shows what the command says, as it does for an upgrade. That report tells how much was freed
-and what was left alone, such as the store of a project a session is using. A check can be stopped,
-but a removal goes on to its end.
+and what was left alone, such as the store of a project a session is using. Closing it measures again
+what you had measured. A check can be stopped, but a removal goes on to its end.
 
 - What is kept for a project includes the home its sandboxes write to, with the history and the
   logins of the apps that keep them [by project](../apps/home). The folder of the project is not touched.
