@@ -104,12 +104,14 @@ so `--all` matters for a data directory nothing launches from any more.
 
 Per-session **egress statistics are folded, never swept**: they outlive their session by
 design, as the data [`sbx net stats`](../cli/net) aggregates, so `--all --prune` adds the finished
-sessions' files together into one file per project and removes the originals, leaving the
+sessions' files together into one file per project and app and removes the originals, leaving the
 totals unchanged; a dry run counts the files it would fold (`sbx net stats --reset` is their
 purge).
 
-`--all` also drops the records of sessions that are gone from the session registry, even in a
-dry run, and when it drops any it says how many on stderr (`sbx: note: pruned <n> stale session record(s); <m> live.`).
+`sbx gc` also drops the records of sessions that are gone from the session registry, even in a dry
+run. The sweep of this project's store does it without a word. Where that sweep does not run, as in
+a directory with no store, `--all` does it, and when it drops any it says how many on stderr
+(`sbx: note: pruned <n> stale session record(s); <m> live.`).
 
 ### Whole project trees
 
