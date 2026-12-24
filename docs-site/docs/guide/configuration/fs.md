@@ -831,16 +831,16 @@ For a masked **directory**, flag every tracked file under it, since git's index 
 directories:
 
 ```bash
-git ls-files -z secrets/ | xargs -0 git update-index --skip-worktree
+git --literal-pathspecs ls-files -z -- secrets | xargs -0 git update-index --skip-worktree
 ```
 
 Until then they read as deleted in the cage, and a `git add -A` there would stage the deletion.
 
 git then stops comparing those paths against the worktree. The mask still closes them, `git status`
 reads clean, and commits succeed. When it sees a masked path in the index, `sbx` warns with the
-first of these commands, for a directory too, where git refuses it and the second is the one to run.
-It stops warning once the flag is set. It never runs it for you: it is a local flag on your own
-clone, and a launcher that silently reconfigured a repository would be the worse surprise.
+command to run, and stops warning once the flag is set. It never runs it for you: it is a local flag
+on your own clone, and a launcher that silently reconfigured a repository would be the worse
+surprise.
 
 The flag is per-clone and is not committed, and a `checkout` or `pull` touching that file
 can drop it.
