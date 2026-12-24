@@ -28,7 +28,9 @@
 #
 # WHAT A RED MEANS. A package that no longer builds, named with the cause sbx printed, a command-line
 # agent whose built binary dies on a signal, or a vendor briefly unreachable while its package was
-# fetched. Read it as "go look at the named app".
+# fetched. A fetch refused with a 403 or a 429, which a spent quota answers, is asked again first,
+# so a red that names one was refused four times over half an hour. Read it as "go look at the named
+# app".
 #
 # WHEN IT RUNS. Weekly, on demand, and whenever a shipped profile, bundle or group changes. A
 # `schedule` runs from the default branch alone, which is `ops-v2`.
@@ -111,6 +113,9 @@ jobs:
           # address. A GitHub-backed locator is read by the engine and a resolver runs in a hermetic
           # cage: no token reaches either, so a spent quota reads as a package that does not build.
           # Asking what is left costs nothing of it. An answer that cannot be read holds nothing up.
+          # What it says is no promise: a runner leaves by more than one address, each with a quota
+          # of its own, and a neighbor may spend the rest before the launch asks. So the launch is
+          # read as well (`refused_for_quota`).
           await_github_quota() {
             local left reset pause
             read -r left reset < <(curl -fsS --max-time 20 https://api.github.com/rate_limit \
@@ -122,6 +127,16 @@ jobs:
                 sleep "$pause"
               fi
             fi
+          }
+
+          # What a launch that never reached the app's command prints.
+          unprovisioned='cannot provision|the sandbox cannot run'
+
+          # Whether the launch that printed `$1` stopped on a refusal a spent quota gives, in curl's
+          # words or in nix's.
+          refused_for_quota() {
+            grep -qE "$unprovisioned" <<<"$1" \
+              && grep -qE '(returned error:|HTTP error) (403|429)' <<<"$1"
           }
 
           sbx="$PWD/target/debug/sbx"
@@ -143,18 +158,26 @@ jobs:
               continue
             fi
             checked=$((checked + 1))
-            await_github_quota
-            echo "::group::$app"
-            # The step's shell runs with `-e`, so the status is captured rather than left to end the
-            # step: it is judged below, and only for a command-line agent.
-            rc=0
-            out="$(timeout 1800 "$sbx" app run "$app" --gui none -- --version 2>&1)" || rc=$?
-            echo "$out" | grep -vE '^copying path|^  /nix/store/' | tail -n 40
-            echo "::endgroup::"
+            for attempt in 1 2 3 4; do
+              await_github_quota
+              echo "::group::$app"
+              # The step's shell runs with `-e`, so the status is captured rather than left to end
+              # the step: it is judged below, and only for a command-line agent.
+              rc=0
+              out="$(timeout 1800 "$sbx" app run "$app" --gui none -- --version 2>&1)" || rc=$?
+              echo "$out" | grep -vE '^copying path|^  /nix/store/' | tail -n 40
+              echo "::endgroup::"
+              if [ "$attempt" -eq 4 ] || ! refused_for_quota "$out"; then
+                break
+              fi
+              # Long enough for another of the runner's addresses, or a new hour, to answer.
+              echo "$app: refused as a spent quota is, asking again in ten minutes"
+              sleep 600
+            done
             # A launch that never reached provisioning judges nothing, and is a failure of its own
             # rather than a package that built.
-            if grep -qE 'cannot provision|the sandbox cannot run' <<<"$out"; then
-              failed+=("$app: $(grep -E 'cannot provision|the sandbox cannot run' <<<"$out" | head -n 1)")
+            if grep -qE "$unprovisioned" <<<"$out"; then
+              failed+=("$app: $(grep -E "$unprovisioned" <<<"$out" | head -n 1)")
             # A command-line agent (no `gui: wayland` in its resolved posture: an `offscreen` app opens
             # no window either) whose `--version` died on a signal ran a broken binary. `timeout`
             # reports its own expiry as 124, below this range.
