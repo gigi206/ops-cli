@@ -36,6 +36,8 @@ configuration.
 - **It is a security field**, gated like `[packages]`: honored from the global config or a
   trusted project, dropped with a warning from an untrusted one, and ignored in a one-shot
   `--config` blob.
+- **A trusted project's table replaces the global one of the same name whole**, `env` and `programs`
+  together. A project that changes one variable restates the others it needs.
 - **Not for secrets.** A value here sits in plaintext in a config file. A credential belongs in
   [`[secret]`](../configuration/secret), whose sources are resolved at launch.
 

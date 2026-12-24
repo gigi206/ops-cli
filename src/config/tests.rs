@@ -560,6 +560,40 @@ fn an_ambiguous_shared_credential_group_is_refused() {
     }
 }
 
+/// An entry that no request's host can equal is left out by name rather than counted as a host of
+/// its group, which it would make look like a declaration in force while exempting nothing.
+#[test]
+fn a_shared_credential_entry_that_is_no_host_is_named_and_left_out() {
+    let judged = |group: &[&str]| {
+        let mut w = Vec::new();
+        let group = group.iter().map(|entry| entry.to_string()).collect();
+        let kept = parse_shared_credential(&mut w, "f", &load::FoldOrigin::NONE, vec![group]);
+        (kept, w)
+    };
+    for entry in [
+        "https://a.test",
+        "a.test:443",
+        "a.test/x",
+        "a b.test",
+        "*",
+        "*.a.test:443",
+        "*.",
+        "",
+    ] {
+        let (kept, w) = judged(&[entry, "b.test", "c.test"]);
+        let named = format!("ignoring the `shared_credential` entry `{entry}` — ");
+        assert!(w.len() == 1 && w[0].contains(&named), "{entry:?}: {w:?}");
+        assert_eq!(kept, [["b.test", "c.test"]], "{entry:?}");
+        // Alone beside one host, it leaves a group that says nothing.
+        let (kept, w) = judged(&[entry, "b.test"]);
+        assert!(kept.is_empty() && w.len() == 2, "{entry:?}: {w:?}");
+    }
+    for entry in ["192.0.2.7", "2001:db8::1", "*.a.test", "x_y.test."] {
+        let (kept, w) = judged(&[entry, "b.test"]);
+        assert!(kept.len() == 1 && w.is_empty(), "{entry:?}: {w:?}");
+    }
+}
+
 #[test]
 fn a_group_reference_expands_in_an_allow_list() {
     let (g, gw) = make_groups(&[("mcp", &["{*} a.example.com:443", "{*} b.example.com:443"])]);
@@ -3220,6 +3254,54 @@ fn a_plugin_table_naming_a_broker_is_applied_to_it_and_counts_as_used() {
         "a table naming a broker is not an unused table: {:?}",
         r.warnings
     );
+}
+
+/// A `secret` that names no source is asked for and cannot be given: the broker is not started, as
+/// for one that does not parse, rather than put a connection with no credential before the cage.
+#[test]
+fn a_broker_whose_secret_is_an_empty_list_is_not_started() {
+    let broker = |secret: &str| {
+        let text = format!("[broker.pg]\nsocket = \"tcp://db.internal:5432\"\n{secret}");
+        resolve_no_plugins(schema::parse(text.as_bytes()).unwrap(), None)
+    };
+    let r = broker("secret = []\n");
+    assert!(r.brokers.is_empty(), "the broker must not start");
+    assert!(
+        r.warnings.iter().any(|w| w
+            == "`[broker.pg] secret`: `secret` is an empty list — declare at least one resolver \
+                ref — the broker is not started"),
+        "{:?}",
+        r.warnings
+    );
+    assert_eq!(broker("").brokers.len(), 1, "no `secret` asks for none");
+    let one = broker("secret = [\"env://PGPASSWORD\"]\n");
+    assert_eq!(one.brokers[0].secret.len(), 1);
+}
+
+/// What a `[plugin.<name>]` table holds that the plugin does not read is said once, however many
+/// credentials go through the plugin.
+#[test]
+fn a_refused_plugin_value_is_said_once_for_all_that_use_the_plugin() {
+    let mut vault = plugin_reading("vault", &["VAULT_ADDR"], &[]);
+    vault.sandbox.programs = vec!["vault".to_string()];
+    let reg = PluginRegistry::with([vault]);
+    let mut global = raw_plugin_table_with(
+        "vault",
+        &[("VAULT_ADDR", "https://v.test"), ("TYPO", "1")],
+        &[("other", "nix:x")],
+    );
+    global.network = Some(net_field("deny", &["a.test", "b.test"], &[]));
+    global.secret = Some(raw_secret_section(
+        ["a.test", "b.test"]
+            .map(|host| (host.to_string(), raw_secret_from(vec!["vault://x"])))
+            .to_vec(),
+    ));
+    let r = super::resolve(global, None, &reg);
+    assert_eq!(r.secrets.len(), 2, "{:?}", r.warnings);
+    for refused in ["ignoring `TYPO`", "ignoring `other`"] {
+        let said = r.warnings.iter().filter(|w| w.contains(refused));
+        assert_eq!(said.count(), 1, "{refused}: {:?}", r.warnings);
+    }
 }
 
 /// A broker may stand in front of a TCP endpoint, not only a Unix socket. The endpoint is parsed
@@ -5898,6 +5980,18 @@ fn expand_bind_path_expands_a_leading_home_or_runtime_variable() {
         expand_bind_path("$HOME/.config", h, r).unwrap(),
         Path::new("/home/u/.config")
     );
+    // Two slashes name what one does: the rest stays under the directory.
+    for raw in ["~//projects/x", "$HOME///projects/x"] {
+        assert_eq!(
+            expand_bind_path(raw, h, r).unwrap(),
+            Path::new("/home/u/projects/x"),
+            "{raw}"
+        );
+    }
+    assert_eq!(
+        expand_bind_path("$XDG_RUNTIME_DIR//gnupg", h, r).unwrap(),
+        Path::new("/run/user/1000/gnupg")
+    );
     // `$XDG_RUNTIME_DIR` expands to the runtime directory (runtime sockets live there).
     assert_eq!(
         expand_bind_path("$XDG_RUNTIME_DIR/gnupg", h, r).unwrap(),
@@ -8250,6 +8344,36 @@ fn a_timezone_declared_beside_a_distro_is_named_as_having_no_effect() {
         None,
     );
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+/// A zone given for one launch has no more effect under an image than a declared one, and is said
+/// as it is: once, whether or not a layer had named a zone too.
+#[test]
+fn a_timezone_override_beside_a_distro_is_named_as_having_no_effect() {
+    let image = || raw_distro("oci:docker.io/library/debian:10");
+    let zone = |name: &str| Some(name.to_string());
+    for (global, times) in [
+        (image(), 1),
+        (
+            RawConfig {
+                timezone: zone("Europe/Paris"),
+                ..image()
+            },
+            1,
+        ),
+        (RawConfig::default(), 0),
+    ] {
+        let mut r = resolve_no_plugins(global, None);
+        let blob = RawConfig {
+            timezone: zone("Asia/Tokyo"),
+            ..RawConfig::default()
+        };
+        r.apply_override(Override::for_test(blob), None)
+            .expect("the override applies");
+        assert_eq!(r.timezone.as_deref(), Some("Asia/Tokyo"));
+        let said = r.warnings.iter().filter(|w| w.contains("under `distro`"));
+        assert_eq!(said.count(), times, "{:?}", r.warnings);
+    }
 }
 
 #[test]
@@ -12839,7 +12963,8 @@ fn a_one_shot_credential_gets_its_plugins_table() {
     .unwrap();
     let _data_dir = crate::testutil::EnvVar::set("SBX_DATA_DIR", data.path());
 
-    let mut global = raw_plugin_table("vault", &[("VAULT_ADDR", "https://vault.example.com")]);
+    let answers = [("VAULT_ADDR", "https://vault.example.com"), ("TYPO", "1")];
+    let mut global = raw_plugin_table("vault", &answers);
     global.network = Some(net_field("deny", &["api.example.com"], &[]));
     let mut r = super::resolve(global, None, &PluginRegistry::default());
     assert!(r.secrets.is_empty(), "the baseline declares no credential");
@@ -12871,6 +12996,9 @@ fn a_one_shot_credential_gets_its_plugins_table() {
         expected,
         "and so is the half the `--app` view re-derives from"
     );
+    // Both halves ask the table, and what the plugin does not read is said once.
+    let said = r.warnings.iter().filter(|w| w.contains("ignoring `TYPO`"));
+    assert_eq!(said.count(), 1, "{:?}", r.warnings);
 }
 
 #[test]

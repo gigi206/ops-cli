@@ -854,6 +854,10 @@ and why a group written wider than the service it names weakens the tripwire wit
 saying so. Name the hosts a refusal actually shows you, rather than every host the app
 reaches.
 
+An entry that is neither a hostname nor a `*.domain` wildcard (a URL, a `host:port`, a name with a
+character no hostname has) is left out with a warning naming it, and the rest of its group is read
+without it.
+
 Two shapes are dropped with a warning, and the tripwire then keeps the per-host exemption
 it had without them: a group naming fewer than two distinct hosts and no wildcard, which
 says nothing a credential's own host does not already say, and a group whose entry an

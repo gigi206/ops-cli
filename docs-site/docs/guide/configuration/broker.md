@@ -125,6 +125,9 @@ socket = "$XDG_RUNTIME_DIR/postgres/.s.PGSQL.5432"
 secret = "env://PGPASSWORD"        # or a fallback chain, like a [secret] `from`
 ```
 
+A `secret` that holds a reference `sbx` cannot read, or an empty list, is reported and the broker
+is not started, rather than started with no credential.
+
 The plugin's manifest must declare `uses_secret` for this to apply: which plugin may be
 handed a credential is a property of the code that was installed, not of the machine that
 configures it. A `secret` named for a plugin that does not declare it is reported and

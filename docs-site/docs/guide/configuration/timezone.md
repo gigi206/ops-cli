@@ -91,7 +91,8 @@ into that table and sbx never sees it.
 sbx run --config 'timezone = "Asia/Tokyo"' -- date
 ```
 
-There is no dedicated flag; the whole-schema blob is the way to move a clock for one launch. See
+There is no dedicated flag; the whole-schema blob is the way to move a clock for one launch. Beside
+a [`distro`](distro) it has no effect either, and the launch says so. See
 [One-shot overrides](overrides).
 
 ## Viewing the effective zone

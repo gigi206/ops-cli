@@ -1209,7 +1209,7 @@ fn validate_task_secrets(
         let sources = match source {
             CredentialSource::Key(key) => expand_key(key, defaults, plugins)?,
             CredentialSource::Ref(reff) => vec![parse_secret_ref(reff, plugins)?],
-            CredentialSource::From(from) => from_refs(from)?
+            CredentialSource::From(from) => from_refs(from, "from")?
                 .iter()
                 .map(|r| parse_secret_ref(r, plugins))
                 .collect::<Result<_, _>>()?,
@@ -1280,7 +1280,7 @@ pub(super) fn credential_faults(var: &str, secret: &RawTaskSecret) -> Vec<String
     );
     let reff = key.filter(|key| key.contains("://"));
     faults.extend(reff.and_then(|reff| ref_shape(reff).err()));
-    faults.extend(from.into_iter().flat_map(from_faults));
+    faults.extend(from.into_iter().flat_map(|from| from_faults(from, "from")));
     faults
 }
 

@@ -6876,7 +6876,7 @@ fn a_config_write_names_a_group_or_a_broker_field_no_load_reads() {
 /// A `[broker.<name>]` of the global config the load would start no broker from is told where it is
 /// written. A value at fault by itself is refused and the file left as it was: a name longer than a
 /// socket path leaves room for, a `socket` that is neither an absolute path nor a
-/// `tcp://host:port`, a `secret` ref no scheme reads. One whose variable this session does not set
+/// `tcp://host:port`, a `secret` that is an empty list or holds a ref no scheme reads. One whose variable this session does not set
 /// is taken, as a launch expands it in its own. A table left with no `socket` is written with a
 /// note, whether a key made it or the `socket` was taken out, since the keys of a table are written
 /// one at a time.
@@ -6924,6 +6924,11 @@ fn a_write_names_a_global_broker_the_load_would_not_start() {
             set("broker.x.secret", "[\"env://T\", \"env://A=B\"]"),
             "`A=B` is not a valid environment variable name",
         ),
+        (
+            BOUND,
+            set("broker.x.secret", "[]"),
+            "`secret` is an empty list",
+        ),
     ] {
         let (done, err, held) = write(before, &args);
         assert!(
@@ -6939,7 +6944,6 @@ fn a_write_names_a_global_broker_the_load_would_not_start() {
         ("", set(&fits, "/run/x.sock")),
         (BOUND, set("broker.x.allow", "[\"a\"]")),
         (BOUND, set("broker.x.secret", "env://T")),
-        (BOUND, set("broker.x.secret", "[]")),
         (BOUND, unset("broker.x")),
         // A table the file already held so is not named again by a write that is not about it.
         (

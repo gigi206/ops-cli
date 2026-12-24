@@ -1697,8 +1697,10 @@ fn expand_allow_path(field: &str, raw: &str, exp: &Expansion) -> Result<Option<P
             return plain(p);
         }
     };
+    // Any run of `/` after the head separates it from the rest: joined with its leading `/`, the
+    // rest would be an absolute path and replace the directory it is under.
     plain(match rest {
-        Some(r) => base.join(r),
+        Some(r) => base.join(r.trim_start_matches('/')),
         None => base,
     })
 }
@@ -4154,6 +4156,29 @@ mod tests {
         );
         let (reg, _warnings) = load(root.path());
         assert!(reg.resolver("abs").is_none());
+    }
+
+    /// Two slashes after the head name what one does: the rest stays under the directory the head
+    /// stands for, rather than naming a path of the host's own.
+    #[test]
+    fn a_doubled_slash_after_a_variable_stays_under_it() {
+        let exp = Expansion {
+            home: Some(PathBuf::from("/home/u")),
+            runtime: Some(PathBuf::from("/run/user/1000")),
+        };
+        for (entry, path) in [
+            ("~//.password-store", "/home/u/.password-store"),
+            ("$HOME///x", "/home/u/x"),
+            ("$XDG_RUNTIME_DIR//gnupg", "/run/user/1000/gnupg"),
+        ] {
+            for field in ["allow_paths", "mask_paths"] {
+                assert_eq!(
+                    expand_allow_path(field, entry, &exp),
+                    Ok(Some(PathBuf::from(path))),
+                    "{field} {entry}"
+                );
+            }
+        }
     }
 
     #[test]

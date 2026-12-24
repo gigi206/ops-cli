@@ -1491,6 +1491,10 @@ impl Resolved {
         {
             self.timezone = Some(zone);
             self.timezone_origin = Provenance::Override;
+            // Said by `resolve` for a zone a layer declared, and once is enough.
+            if self.distro.is_some() && !self.warnings.iter().any(|w| w == TIMEZONE_UNDER_DISTRO) {
+                self.warnings.push(TIMEZONE_UNDER_DISTRO.to_string());
+            }
         }
         // `proc` — the exec posture, validated above (a bad mode is fatal, like `gui`/`network`). The
         // override is the final word, so it may raise, lower, or disable enforcement for this launch
@@ -2076,6 +2080,9 @@ fn apply_to_sources(
 /// manifest does not declare is refused and dropped, named. One function for every plugin type,
 /// because `[plugin.<name>]` means the same thing whatever the plugin does with it, and because a
 /// second copy is how one type would come to accept what another refuses.
+///
+/// Asked once per reference that goes through the plugin, for one table: what it refuses is said
+/// the first time only.
 fn host_config_for(
     name: &str,
     grant: &crate::plugins::SandboxGrant,
@@ -2083,13 +2090,14 @@ fn host_config_for(
     warnings: &mut Vec<String>,
 ) -> crate::plugins::HostConfig {
     let mut env = Vec::new();
+    let mut said = Vec::new();
     for (key, value) in &raw.env {
         let declared = grant.allow_env.iter().any(|k| k == key)
             || grant.allow_env_paths.iter().any(|k| k == key);
         if declared {
             env.push((key.clone(), value.clone()));
         } else {
-            warnings.push(format!(
+            said.push(format!(
                 "`{} env`: ignoring `{key}` — the plugin's manifest does not read it (it declares: \
                  {})",
                 table_header("plugin", name),
@@ -2097,7 +2105,9 @@ fn host_config_for(
             ));
         }
     }
-    let programs = validated_programs(name, &grant.programs, &raw.programs, warnings);
+    let programs = validated_programs(name, &grant.programs, &raw.programs, &mut said);
+    said.retain(|line| !warnings.contains(line));
+    warnings.append(&mut said);
     crate::plugins::HostConfig { env, programs }
 }
 
@@ -3327,10 +3337,7 @@ fn resolve(
     // says it abandoned, because the alternative is a user reading a config that describes a cage
     // they are not running.
     if distro.is_some() && timezone_origin != Provenance::Default {
-        warnings.push(
-            "`timezone` has no effect under `distro`: the image supplies its own `/etc/localtime`"
-                .to_string(),
-        );
+        warnings.push(TIMEZONE_UNDER_DISTRO.to_string());
     }
 
     // An app's masks are unioned onto the baseline's when it launches ([`Resolved::merge_app`]),
@@ -5080,7 +5087,8 @@ fn broker_without_socket(name: &str) -> String {
     )
 }
 
-/// The load's warning for a `[broker.<name>]` whose `secret` holds a ref it cannot read, for `why`.
+/// The load's warning for a `[broker.<name>]` whose `secret` names no ref, or holds one it cannot
+/// read, for `why`.
 fn broker_secret_unread(name: &str, why: &str) -> String {
     let table = table_header("broker", name);
     format!("`{table} secret`: {why} — the broker is not started")
@@ -5157,11 +5165,13 @@ fn resolve_brokers(
         let mut unresolved = false;
         if let Some(from) = &table.secret {
             // The same two shapes a `[secret] from` takes: one ref, or a fallback chain tried in
-            // order.
-            let refs: &[String] = match from {
-                crate::config::schema::SecretFrom::One(one) => std::slice::from_ref(one),
-                crate::config::schema::SecretFrom::Many(list) => list,
-            };
+            // order. An empty chain names no source, and is refused as one there is: the broker
+            // would start with no credential where the table asks for one.
+            let refs = secrets::from_refs(from, "secret").unwrap_or_else(|why| {
+                warnings.push(broker_secret_unread(&name, &why));
+                unresolved = true;
+                &[]
+            });
             for reff in refs {
                 match crate::config::secrets::parse_secret_ref(reff, plugins) {
                     Ok(source) => secret.push(source),
@@ -5189,6 +5199,11 @@ fn resolve_brokers(
     out
 }
 
+/// Said of a `timezone` in a cage whose userland is an image: by the resolution for a layer's, and
+/// by a one-shot override for its own.
+const TIMEZONE_UNDER_DISTRO: &str =
+    "`timezone` has no effect under `distro`: the image supplies its own `/etc/localtime`";
+
 /// Expand a leading `~`, `$HOME`, or `$XDG_RUNTIME_DIR` in a `binds` source to an absolute host
 /// path, using the environment of the user launching sbx (a config need not hard-code
 /// `/home/<user>`). Only the head component — before the first `/` — is a variable; an
@@ -5201,6 +5216,9 @@ fn resolve_brokers(
 /// literal `$` **past** the head is kept verbatim here, because a bind source is a real filesystem
 /// path that may legitimately contain one (e.g. an exFAT/NTFS mount's `$RECYCLE.BIN`), whereas a
 /// resolver allowlist can afford to reject any stray `$`. Do not merge the two behind one helper.
+///
+/// Any run of `/` after the head separates it from the rest, as in every other path: joined with
+/// its leading `/`, the rest would be an absolute path and replace the directory it is under.
 fn expand_bind_path(
     raw: &str,
     home: Option<&Path>,
@@ -5225,7 +5243,7 @@ fn expand_bind_path(
         _ => return Ok(PathBuf::from(raw)),
     };
     Ok(match rest {
-        Some(r) => base.join(r),
+        Some(r) => base.join(r.trim_start_matches('/')),
         None => base,
     })
 }
@@ -5287,6 +5305,10 @@ fn parse_http2_hosts(
 /// them is then not refused on its way to the others. Hosts are canonicalized the way a request's
 /// host is, so a group and the destination it must match are compared in one spelling.
 ///
+/// An entry no request's host can equal ([`crate::allowlist::is_request_host`]) — a URL, a
+/// `host:port`, a name with a character a host has not — is left out with a warning: kept, it would
+/// count as one of the group's hosts and exempt nothing.
+///
 /// Two shapes are dropped with a warning, both fail-closed — the tripwire keeps the per-host
 /// exemption it had without the declaration. A group of fewer than two distinct hosts states
 /// nothing a credential's own host does not already say, unless that entry is a `*.domain`
@@ -5313,18 +5335,21 @@ fn parse_shared_credential(
             let entry = host.trim();
             // A `*.domain` entry keeps its prefix and canonicalizes the domain, so the wildcard
             // survives to the match and the two sides still compare in one spelling.
-            let canonical = match entry.strip_prefix("*.") {
-                Some(domain) => {
-                    let domain = crate::allowlist::canonical_host(domain);
-                    if domain.is_empty() {
-                        String::new()
-                    } else {
-                        format!("*.{domain}")
-                    }
-                }
-                None => crate::allowlist::canonical_host(entry),
+            let (wildcard, name) = match entry.strip_prefix("*.") {
+                Some(domain) => ("*.", domain),
+                None => ("", entry),
             };
-            if !canonical.is_empty() && !hosts.contains(&canonical) {
+            let name = crate::allowlist::canonical_host(name);
+            if !crate::allowlist::is_request_host(&name) {
+                warnings.push(format!(
+                    "{source_label}: ignoring the `shared_credential` entry `{entry}` — expected a \
+                     hostname or a `*.domain`, with no scheme, port or path; no request's host \
+                     equals this one"
+                ));
+                continue;
+            }
+            let canonical = format!("{wildcard}{name}");
+            if !hosts.contains(&canonical) {
                 hosts.push(canonical);
             }
         }

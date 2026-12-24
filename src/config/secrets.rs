@@ -474,7 +474,7 @@ fn resolve_host_sources(
 ) -> Result<Vec<SecretSource>, String> {
     match source_form(raw).map_err(|missing| missing.why().to_string())? {
         SourceForm::Key(key) => expand_key(key, defaults, plugins),
-        SourceForm::From(from) => from_refs(from)?
+        SourceForm::From(from) => from_refs(from, "from")?
             .iter()
             .map(|r| parse_secret_ref(r, plugins))
             .collect(),
@@ -845,22 +845,23 @@ fn builtin_source(scheme: &str, locator: &str) -> Option<Result<SecretSource, St
 }
 
 /// The refs a `from` names, refused when it is an empty list: the check made of a `from` before
-/// any of its refs is read, for a host secret and for a task credential alike.
-pub(super) fn from_refs(from: &SecretFrom) -> Result<&[String], String> {
+/// any of its refs is read, for a host secret, a task credential and the `secret` of a broker
+/// alike. `key` is the one the list is written under.
+pub(super) fn from_refs<'a>(from: &'a SecretFrom, key: &str) -> Result<&'a [String], String> {
     match from {
         SecretFrom::One(one) => Ok(std::slice::from_ref(one)),
-        SecretFrom::Many(list) if list.is_empty() => {
-            Err("`from` is an empty list — declare at least one resolver ref".to_string())
-        }
+        SecretFrom::Many(list) if list.is_empty() => Err(format!(
+            "`{key}` is an empty list — declare at least one resolver ref"
+        )),
         SecretFrom::Many(list) => Ok(list),
     }
 }
 
 /// The faults of a `from` that neither the installed plugins nor any `[secret.defaults]` are read
 /// for, so that the file alone answers them: no ref at all, and for each ref what [`ref_shape`]
-/// turns down.
-pub(super) fn from_faults(from: &SecretFrom) -> Vec<String> {
-    match from_refs(from) {
+/// turns down. `key` is the one the list is written under.
+pub(super) fn from_faults(from: &SecretFrom, key: &str) -> Vec<String> {
+    match from_refs(from, key) {
         Ok(refs) => refs
             .iter()
             .filter_map(|reff| ref_shape(reff).err())

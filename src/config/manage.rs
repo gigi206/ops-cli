@@ -3508,7 +3508,8 @@ fn secret_source_faults(
                     Some(&"inject") => TASK_DROPPED,
                     _ => SECRET_DROPPED,
                 };
-                for why in secret.from.iter().flat_map(super::secrets::from_faults) {
+                let faults_of = |from| super::secrets::from_faults(from, "from");
+                for why in secret.from.iter().flat_map(faults_of) {
                     faults.push(format!("`{label}.from`: {why} — {dropped}"));
                 }
                 for why in super::secrets::host_secret_faults(host, secret) {
@@ -4152,7 +4153,7 @@ fn known_value_faults(place: &Place<'_>) -> Vec<String> {
 /// and the refs of its `secret`, as far as the file alone answers for them
 /// ([`super::secrets::ref_shape`]), are held too: the load starts no broker over one that fails.
 fn layer_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
-    use super::schema::{DistroField, SecretFrom};
+    use super::schema::DistroField;
     use super::validate;
     let mut faults = Vec::new();
     let mut hold = |key: &[&str], read: &dyn Fn(&mut Vec<String>)| {
@@ -4210,15 +4211,8 @@ fn layer_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
         {
             hold(&["socket"], why);
         }
-        let refs = match &table.secret {
-            Some(SecretFrom::One(one)) => std::slice::from_ref(one),
-            Some(SecretFrom::Many(list)) => list.as_slice(),
-            None => &[],
-        };
-        for why in refs
-            .iter()
-            .filter_map(|reff| super::secrets::ref_shape(reff).err())
-        {
+        let faults_of = |from| super::secrets::from_faults(from, "secret");
+        for why in table.secret.iter().flat_map(faults_of) {
             hold(&["secret"], format!("{why} — the broker is not started"));
         }
     }
