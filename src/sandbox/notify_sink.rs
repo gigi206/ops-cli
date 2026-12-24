@@ -1143,13 +1143,20 @@ impl Notifier {
     }
 }
 
+/// Where a refusal nobody was told about is still to be read. These advisories are the last thing a
+/// session says, and its own logs end with it, so what they name is the copy a launch keeps on disk
+/// when it is asked to.
+const WHERE_TO_READ: &str = "`[observe] record = true` keeps a session's refusals on disk, where \
+                             `sbx logs` reads them once it is over";
+
 /// The teardown advisory for `n` announcements the queue could not hold, or `None` when none were.
 /// Pure, so the wording is pinned without provoking a real overflow.
 fn drop_report(n: u64) -> Option<String> {
     (n > 0).then(|| {
         format!(
             "{n} blocked-request notification(s) were dropped: they arrived faster than the \
-             desktop could show them (the logs — `sbx net logs`, `sbx proc logs` — are complete)"
+             desktop could show them ({})",
+            WHERE_TO_READ
         )
     })
 }
@@ -1178,8 +1185,9 @@ fn forget_report(n: u64) -> Option<String> {
         format!(
             "{n} further distinct blocked-request notification(s) were not announced: this \
              session had already announced {} different problems, which is as many as it \
-             remembers (the logs — `sbx net logs`, `sbx proc logs` — are complete)",
+             remembers ({})",
             crate::notify::SEEN_MAX,
+            WHERE_TO_READ
         )
     })
 }
@@ -1229,10 +1237,11 @@ impl Drop for Notifier {
         if let Some(h) = self.handle.take()
             && h.join().is_err()
         {
-            crate::diag::warn(
+            crate::diag::warn(&format!(
                 "the notification thread ended in a panic — refusals it had not yet shown were \
-                 not announced (the logs — `sbx net logs`, `sbx proc logs` — are complete)",
-            );
+                 not announced ({})",
+                WHERE_TO_READ
+            ));
         }
         // A safety net for a path that never called `finish`; `swap` makes the pair idempotent, so
         // whichever runs second reports nothing rather than repeating the advisory.
@@ -1769,14 +1778,13 @@ mod tests {
             "the advisory must send its reader to the cause it actually has: {msg}"
         );
         assert!(
-            msg.contains("the logs"),
-            "and say the record is still complete: {msg}"
+            msg.contains("`[observe] record = true`") && !msg.contains("sbx net logs"),
+            "and to a copy that outlives the session, not to a log that ends with it: {msg}"
         );
         assert_eq!(drop_report(0), None, "nothing dropped, nothing said");
         let msg = drop_report(7).expect("a drop is reported");
         assert!(msg.starts_with("7 blocked-request notification(s) were dropped"));
-        // It points at the record that *is* complete, so the reader knows nothing was actually lost.
-        assert!(msg.contains("sbx net logs"));
+        assert!(msg.contains(WHERE_TO_READ), "{msg}");
     }
 
     #[test]
