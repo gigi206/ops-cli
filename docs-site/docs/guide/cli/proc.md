@@ -76,6 +76,8 @@ chain: a depth in the thousands is a way to make the walk that reads it run out 
 would turn a command you run into something the session you are watching can end. No real tree
 comes near the ceiling: a shell running `make` running `cc` running `ld` is under ten.
 
+A command longer than 120 characters is cut, and ends in `…`. `--json` keeps it whole.
+
 Reading `/proc` needs **no privilege**: unlike kernel-tracing observability it requires no
 `CAP_BPF` or root. `ls` is a **snapshot**; for a continuously updating view use
 [`live`](#live). The pids shown are host-side.
@@ -120,9 +122,9 @@ The **exec-event feed**, the processes an agent spawns inside its cage, in order
 with the time it was first seen. Where `ls`/`live` snapshot the *current* tree of any session,
 `logs` reads a recorded event stream, so the session must have been launched with the exec lens
 **on**. Two settings are there for it, and both are read at launch: `--observe`
-([`sbx run`](run#observing-a-run---observe), [`sbx app run`](app)), which polls, and a
-[`[proc]`](../configuration/proc) mode of `observe`, `enforce` or `ask`, which reads every exec
-exactly through the seccomp supervisor. An
+([`sbx run`](run#observing-a-run---observe), [`sbx app run`](app)) and a
+[`[proc]`](../configuration/proc) mode. `--observe` and `mode = "observe"` poll; a mode of `enforce`
+or `ask` reads every exec exactly through the seccomp supervisor. An
 [`[fs] scan`](../configuration/fs#scan-closing-a-file-by-what-it-holds) brings the same supervisor
 up, so its session has the feed too. A session with none of these is reported as *unobserved*, not
 shown empty. `sbx proc log` is an accepted alias.
@@ -137,9 +139,9 @@ shown empty. `sbx proc log` is an accepted alias.
 sbx run --detach --observe -- claude   # a background agent, observed
 sbx proc logs 12345 -f                  # …watch what it spawns, from here
 # process feed — session 12345 [run] /home/me/web
-#   14:02:11  12346  node /nix/store/…/claude
-#   14:02:13  12400  rg --json TODO src/
-#   14:02:14  12511  git commit -m "…"
+#   14:02:11  observe  12346  node /nix/store/…/claude
+#   14:02:13  observe  12400  rg --json TODO src/
+#   14:02:14  observe  12511  git commit -m "…"
 
 sbx proc logs 12345 --json | jq .command   # machine-readable
 ```
@@ -157,11 +159,14 @@ spaces and `=` flattened to `_`, so a cage path cannot forge the line's own fiel
 A read waits up to 10 seconds on a slow session (150 ms for a completion glance, which
 then reports nothing rather than stalling the prompt).
 
-Under a non-enforcing `--observe` run the feed is populated by a short-interval `/proc` poll, so a
+Under `--observe` or `mode = "observe"` the feed is populated by a short-interval `/proc` poll, so a
 process that starts and exits within one tick can be missed, and each line's verdict reads
 `observe` (it records what ran, not a decision). Under [`[proc] mode = enforce`/`ask`](../configuration/proc)
 the feed comes from the seccomp user-notification supervisor instead: **every** `execve` is captured
-exactly, and each carries its real verdict: `allow`, `deny`, `ask`, or `absent`.
+exactly, and each carries its real verdict: `allow`, `deny`, `ask`, or `absent`. `ask` records that
+the `execve` was parked; the answer it got, or its timeout, is not added to the feed. What a
+[declared operation](../configuration/task) runs in its own cage is not in this feed either:
+[`sbx task logs`](task#logs) records the invocation.
 
 ```
 #   14:02:11  deny     12346  /nix/store/…/bin/curl
@@ -217,8 +222,9 @@ sbx proc pending deny 12345.4211      # refuse it (EPERM)
 The **Requests** page of the [web console](web#requests) lists and answers the same `execve`s, and
 can have the session remember the answer, or [save the rule](web#always) for later launches.
 
-A parked `execve` that is not decided within the ask timeout is auto-denied (fail-closed), so a
-process tree never hangs indefinitely on a stalled decision. Because a coding agent spawns
+A parked `execve` that is not decided within two minutes is auto-denied (fail-closed), so a process
+tree never hangs indefinitely on a stalled decision. The delay is fixed. A session holds at most 256
+of them at once: past that, the next one is refused immediately. Because a coding agent spawns
 constantly, `ask` is meant to run against a populated `allow` list: see
 [`[proc]`](../configuration/proc).
 
@@ -235,7 +241,7 @@ the **full exec path** (`/usr/bin/*`, `/nix/store/*/bin/git`). `deny` always win
 
 | Operand / option | Meaning |
 |---|---|
-| `<rule>` | an exec-target glob (basename, or a full path when it contains `/`) |
+| `<rule>` | an exec-target glob (basename, or a full path when it contains `/`), at most 256 characters and no control character |
 | `-l`, `--local` | write the project `.sbx.toml` (the default) |
 | `-g`, `--global` | write the global `sbx.toml` |
 | `-a`, `--app <name>` | write the rule under that app's `[app.<name>.proc]`; with `--session`, scope the live load to that app |
@@ -245,7 +251,8 @@ the **full exec path** (`/usr/bin/*`, `/nix/store/*/bin/git`). `deny` always win
 The posture guard matches `[proc]`'s denylist-by-default. On a fresh project a `deny` **bootstraps**
 `mode = "enforce"` (a denylist) so it takes effect at once; an `allow` requires `mode = "ask"`: under
 `enforce` everything not denied already runs, so an allow there is inert and is refused. A rule added
-to an `off`/`observe` mode is likewise refused (it would do nothing).
+to an `off`/`observe` mode is likewise refused (it would do nothing). So is one added to a `[proc]`
+table that names no `mode`: write the mode first, with [`sbx config edit`](config).
 
 A `[proc]` table replaces the one below it, lists included. So a first `deny` is refused, exit
 code 2, where the file holds no `[proc]` and the layer below parks an exec or denies one: writing
