@@ -12517,7 +12517,7 @@ fn a_set_but_invalid_override_channel_is_a_hard_error() {
         }))
         .unwrap_err();
     assert!(err.contains("nixpkgs"), "{err}");
-    assert_eq!(resolved.nixpkgs_project, None);
+    assert_eq!(resolved.nixpkgs_override, None);
 }
 
 #[test]
@@ -12728,14 +12728,16 @@ fn an_override_with_a_malformed_seccomp_or_device_fails_closed() {
 #[test]
 fn the_override_channel_pins_nixpkgs_authoritatively() {
     let mut resolved = resolve_no_plugins(RawConfig::default(), None);
-    assert_eq!(resolved.nixpkgs_project, None);
+    assert_eq!(resolved.nixpkgs_override, None);
     resolved
         .apply_override_channel(&Override::for_test(RawConfig {
             nixpkgs: Some("nixos-23.11".into()),
             ..RawConfig::default()
         }))
         .expect("a valid channel applies");
-    assert_eq!(resolved.nixpkgs_project.as_deref(), Some("nixos-23.11"));
+    assert_eq!(resolved.nixpkgs_override.as_deref(), Some("nixos-23.11"));
+    // The project still pins nothing: what a launch, a roll or a view reads as its pin is not this.
+    assert_eq!(resolved.nixpkgs_project, None);
 }
 
 #[test]

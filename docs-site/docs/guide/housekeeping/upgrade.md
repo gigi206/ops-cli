@@ -18,6 +18,7 @@ A project's base userland and tools are pinned by **locks** in the data director
 - `<data>/nixpkgs.lock`: the global base channel revision.
 - `<data>/mise-engine.lock`: the mise engine revision (independent of the base).
 - `<data>/projects/<id>/nixpkgs.lock`: a project's own channel pin.
+- `<data>/projects/<id>/nixpkgs-override.lock`: what a [one-shot `--nixpkgs`](../configuration/nixpkgs#one-shot-override) last resolved in the project. No `sbx upgrade` moves it.
 - `<data>/apps/<name>/nixpkgs.lock`: one app's own base channel revision.
 - `<data>/projects/<id>/tools.lock`: resolved `nix:` mise tools.
 - `<data>/projects/<id>/flake-packages.lock`: pinned `flake:` packages.

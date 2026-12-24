@@ -641,6 +641,11 @@ pub(crate) struct Resolved {
     /// to its own source; an untrusted or changed project's value is dropped (it is a
     /// supply-chain-relevant choice), so this is never set from one.
     pub(crate) nixpkgs_project: Option<String>,
+    /// The `nixpkgs` channel a one-shot override names for this launch, or `None`. It wins over the
+    /// two above and stays apart from them, so that no reader takes it for the project's pin: a
+    /// launch resolves it in a lock that is not the pin's. Set by
+    /// [`Resolved::apply_override_channel`] alone, never by the pure layering.
+    pub(crate) nixpkgs_override: Option<String>,
     /// The project's mise file, when one is present beside a `.sbx.toml`. Its tools
     /// are resolved (trusted-only) by a later stage; here it records the file's
     /// presence and the gating verdict. Discovered in [`load()`] (it is I/O), so the
@@ -1103,11 +1108,9 @@ impl Resolved {
     /// decides which lock the whole launch (base userland and tools alike) resolves against — too
     /// late to set once [`crate::sandbox::effective_lock_target`] has read it.
     ///
-    /// It reuses `nixpkgs_project` (the highest-precedence effective source), so an override wins
-    /// over a trusted project's own pin. One display residual: the channel line then reads as a
-    /// project-level source rather than "override" — the launched value is correct, only its label
-    /// is coarse. The rest of the override is applied by [`Resolved::apply_override`], after any app
-    /// overlay merges.
+    /// It has a field of its own, [`Resolved::nixpkgs_override`], which wins over a trusted
+    /// project's pin without standing in for it. The rest of the override is applied by
+    /// [`Resolved::apply_override`], after any app overlay merges.
     ///
     /// A set-but-invalid channel is a **hard error** (`Err`): unlike a config layer, an override has
     /// no safe fallback — keeping the baseline would resolve a *different* source than the user's
@@ -1120,7 +1123,7 @@ impl Resolved {
         let mut notes = Vec::new();
         match validate_nixpkgs(&mut notes, OVERRIDE_SOURCE, value) {
             Some(valid) => {
-                self.nixpkgs_project = Some(valid);
+                self.nixpkgs_override = Some(valid);
                 Ok(())
             }
             // The note quotes the value as given and is printed as an error, not through the
@@ -3455,6 +3458,8 @@ fn resolve(
         nixpkgs_global,
         mise_engine,
         nixpkgs_project,
+        // A one-shot override lands after the layering, by `apply_override_channel`.
+        nixpkgs_override: None,
         distro,
         distro_run,
         distro_auth,

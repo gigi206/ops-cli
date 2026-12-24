@@ -1581,6 +1581,7 @@ pub(crate) fn resolved(
         nixpkgs_global: None,
         mise_engine: None,
         nixpkgs_project: None,
+        nixpkgs_override: None,
         mise: None,
         mise_ignored: Vec::new(),
         network: crate::config::NetworkPolicy::Shared,

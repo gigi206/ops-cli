@@ -2030,6 +2030,7 @@ pub(super) const PAGES: &[Page] = &[
             directory, so the same app run from a project with a trusted nixpkgs pin builds\n\
             against that pin, and run from anywhere else against the global channel. Its origin\n\
             tag — (project pin), (global) or (default) — is what says which of the two you got.\n\
+            It reads (override) when SBX_NIXPKGS names the channel instead.\n\
             \n\
             With --json, the same resolved model is printed as a JSON document (warnings\n\
             included as a field) — the machine-readable form the human output renders, already\n\

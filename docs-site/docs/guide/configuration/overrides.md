@@ -438,8 +438,7 @@ and `timezone` is not a security field.
 ## What `sbx config show` reflects
 
 `sbx config show` reflects the **ambient** override (the `SBX_*` environment, not the
-CLI flags, which are per-command), tagging affected values `(override)`. The `nixpkgs:` line is the
-exception: it reads `(project pin)` for a value that comes from `SBX_NIXPKGS`. A set-but-invalid
+CLI flags, which are per-command), tagging affected values `(override)`. A set-but-invalid
 ambient override surfaces as an error note (the baseline stands for display), and one that does not
 parse at all (the case a launch refuses outright) says so rather than rendering the baseline as if
 the variable were not set. The per-app view (`--app <name>`) folds it in too, in the order a launch

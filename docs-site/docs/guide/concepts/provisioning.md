@@ -112,7 +112,8 @@ above is what decides whether that matters: on a copy-on-write filesystem the se
 shares blocks with the first, and on ext4 it does not.
 
 The per-project directory also holds that project's resolution locks: `nixpkgs.lock` (a project
-channel pin), `tools.lock` (resolved `nix:` mise tools), `flake-packages.lock` (pinned `flake:`
+channel pin), `nixpkgs-override.lock` (what a
+[one-shot `--nixpkgs`](../configuration/nixpkgs#one-shot-override) last resolved there), `tools.lock` (resolved `nix:` mise tools), `flake-packages.lock` (pinned `flake:`
 packages), one `<backend>-packages.lock` per prebuilt backend (`deb`, `appimage`, `tarball`,
 `binary`), and `distro.lock` (the project's own [`distro`](../configuration/distro) image). See
 [Directory layout](../concepts/directory-layout).

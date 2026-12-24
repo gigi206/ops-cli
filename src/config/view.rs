@@ -1557,10 +1557,15 @@ fn nixpkgs_channel(cwd: &Path, resolved: &Resolved, app: Option<&str>) -> Channe
             locked_rev: target.locked_revision(),
         };
     }
-    let (source, origin) = match (&resolved.nixpkgs_project, &resolved.nixpkgs_global) {
-        (Some(p), _) => (p.as_str(), "project pin"),
-        (None, Some(g)) => (g.as_str(), "global"),
-        (None, None) => ("nixos-unstable", "default"),
+    let (source, origin) = match (
+        &resolved.nixpkgs_override,
+        &resolved.nixpkgs_project,
+        &resolved.nixpkgs_global,
+    ) {
+        (Some(o), _, _) => (o.as_str(), "override"),
+        (None, Some(p), _) => (p.as_str(), "project pin"),
+        (None, None, Some(g)) => (g.as_str(), "global"),
+        (None, None, None) => ("nixos-unstable", "default"),
     };
     ChannelView {
         source: source.to_string(),
@@ -3393,6 +3398,7 @@ mod tests {
             nixpkgs_global: None,
             mise_engine: None,
             nixpkgs_project: None,
+            nixpkgs_override: None,
             mise: None,
             mise_ignored: Vec::new(),
             network: NetworkPolicy::Shared,

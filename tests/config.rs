@@ -2849,6 +2849,17 @@ fn an_apps_channel_is_the_working_directorys_channel_and_the_view_names_it() {
     let doc = common::json_of(&fx.run_ok(&["config", "show", "--app", "demo", "--json"]));
     assert_eq!(doc["nixpkgs"]["source"], "nixos-24.11");
     assert_eq!(doc["nixpkgs"]["origin"], "project pin");
+    // A one-shot override wins over the pin and is named as one, for the project and for the app.
+    for args in [
+        &["config", "show", "--json"][..],
+        &["config", "show", "--app", "demo", "--json"],
+    ] {
+        let mut show = fx.cmd(args);
+        show.env("SBX_NIXPKGS", "nixos-23.11");
+        let doc = common::json_of(&common::output_ok(&mut show));
+        assert_eq!(doc["nixpkgs"]["source"], "nixos-23.11", "{args:?}");
+        assert_eq!(doc["nixpkgs"]["origin"], "override", "{args:?}");
+    }
     let doc = common::json_of(&common::output_ok(&mut fx.cmd_in(
         elsewhere.path(),
         &["config", "show", "--app", "demo", "--json"],

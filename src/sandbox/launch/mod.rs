@@ -1442,7 +1442,7 @@ pub(crate) fn distro_lock_path(
 /// so the launch (resolve), `sbx upgrade` (refresh), and `sbx config` (display) all act on the same
 /// lock and can never drift.
 ///
-/// Three branches, in this order:
+/// The configuration names a source and its lock in one of three ways, in this order:
 ///
 /// - **A trusted per-project `nixpkgs` pin wins, app or no app.** An app launch inherits the
 ///   baseline's packages (`Resolved::merge_app` overrides by name, it does not replace the list),
@@ -1455,27 +1455,38 @@ pub(crate) fn distro_lock_path(
 ///   resolution is frozen per app.
 /// - **Otherwise the global channel**: a global-config override, else the default.
 ///
-/// Only the pinned case canonicalises the project to derive its lock path, so the common no-pin
-/// path does no extra work and a per-project lock is never even named without a current pin.
+/// A **one-shot override** wins over all three for its launch, and moves none of their locks. A
+/// source one of them already follows is resolved in that lock, as a launch without the override
+/// would: one source then has one revision, which `sbx upgrade` advances. Any other is recorded in a
+/// lock of its own ([`crate::store::LockTarget::one_shot`]).
+///
+/// Only a pin and an override canonicalise the project to derive a lock path, so the common path
+/// does no extra work and a per-project lock is never even named without a current pin.
 pub(crate) fn effective_lock_target(
     cwd: &Path,
     layout: &Layout,
     cfg: &crate::config::Resolved,
     app: Option<&str>,
 ) -> io::Result<crate::store::LockTarget> {
-    match (cfg.nixpkgs_project.as_deref(), app) {
-        (Some(source), _) => {
-            let id = binds::project_runtime_id(cwd)?;
-            crate::store::LockTarget::project(layout, &id, source)
-        }
-        (None, Some(name)) => {
-            crate::store::LockTarget::app(layout, name, cfg.nixpkgs_global.as_deref())
-        }
-        (None, None) => Ok(crate::store::LockTarget::global(
-            layout,
-            cfg.nixpkgs_global.as_deref(),
-        )),
+    use crate::store::LockTarget;
+    let global = cfg.nixpkgs_global.as_deref();
+    let pinned = |source| LockTarget::project(layout, &binds::project_runtime_id(cwd)?, source);
+    let unpinned = || match app {
+        Some(name) => LockTarget::app(layout, name, global),
+        None => Ok(LockTarget::global(layout, global)),
+    };
+    let pin = cfg.nixpkgs_project.as_deref();
+    let Some(source) = cfg.nixpkgs_override.as_deref() else {
+        return pin.map_or_else(unpinned, pinned);
+    };
+    if pin == Some(source) {
+        return Ok(pinned(source)?.chosen_by_override());
     }
+    let followed = unpinned()?;
+    if followed.source() == source {
+        return Ok(followed.chosen_by_override());
+    }
+    LockTarget::one_shot(layout, &binds::project_runtime_id(cwd)?, source)
 }
 
 /// Which channel a preparation for this launch identity would pin before anything ran, `None` when

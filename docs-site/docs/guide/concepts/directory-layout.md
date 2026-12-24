@@ -80,7 +80,8 @@ The important subtrees:
 
 The **per-project** directory `projects/<id>/` holds the project's own writable nix
 store (seeded from the shared store) plus its resolution locks: `nixpkgs.lock` (a project pin),
-`tools.lock` (resolved `nix:` mise tools), `flake-packages.lock` (pinned `flake:` packages), one
+`nixpkgs-override.lock` (what a [one-shot `--nixpkgs`](../configuration/nixpkgs#one-shot-override)
+last resolved there), `tools.lock` (resolved `nix:` mise tools), `flake-packages.lock` (pinned `flake:` packages), one
 `<backend>-packages.lock` per prebuilt backend (`deb`, `appimage`, `tarball`, `binary`), and
 `distro.lock` (the project's own [`distro`](../configuration/distro) image). It also holds, under `apps/<name>/mise/`, a
 global app's [per-project mise pool](../apps/home#two-mise-pools-keep-a-global-apps-self-equips-aligned)

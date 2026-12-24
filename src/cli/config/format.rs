@@ -511,6 +511,7 @@ fn channel_origin_kind(label: &str) -> config::view::ProvenanceView {
     match label {
         "global" => ProvenanceView::Global,
         "project pin" => ProvenanceView::Project,
+        "override" => ProvenanceView::Override,
         _ => ProvenanceView::Default,
     }
 }
@@ -569,6 +570,10 @@ mod tests {
         assert_eq!(
             channel_origin_kind(store::Origin::ProjectPin.label()),
             ProvenanceView::Project
+        );
+        assert_eq!(
+            channel_origin_kind(store::Origin::Override.label()),
+            ProvenanceView::Override
         );
     }
 }

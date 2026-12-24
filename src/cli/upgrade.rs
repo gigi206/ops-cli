@@ -1126,11 +1126,14 @@ impl Moved {
     /// A trusted project's pin is inherited by every app launched there. An app's own lock is
     /// reachable only under `--app`, which has already narrowed the note to that app. The global
     /// lock is what a cage naming no app resolves, and no app does. The engine's lock is never a
-    /// base target, and its own revision reaches no app home — it runs out of a private home.
+    /// base target, and its own revision reaches no app home — it runs out of a private home. A
+    /// one-shot override's lock is one no roll reaches.
     fn base_reaches_the_apps(self) -> bool {
         match self.base {
             Some(store::Scope::Project | store::Scope::App) => true,
-            Some(store::Scope::Global | store::Scope::Engine) | None => false,
+            Some(store::Scope::Global | store::Scope::Engine | store::Scope::Override) | None => {
+                false
+            }
         }
     }
 }

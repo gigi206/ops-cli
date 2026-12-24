@@ -657,6 +657,72 @@ fn a_project_pin_wins_over_an_app_lock() {
     );
 }
 
+/// A one-shot override wins for its launch and leaves every lock the configuration follows as it
+/// was: the launch after it, without the override, finds the revision its own source was pinned to.
+#[test]
+fn a_one_shot_override_moves_no_lock_of_the_configuration() {
+    const OTHER: &str = "0123456789abcdef0123456789abcdef01234567";
+    let nix = Path::new("/nonexistent-nix");
+    let data = TmpDir::new();
+    let proj = TmpDir::new();
+    let layout = crate::store::Layout::under(data.path());
+    let tree = layout
+        .data_dir()
+        .join("projects")
+        .join(binds::project_runtime_id(proj.path()).unwrap());
+    let own = tree.join("nixpkgs.lock");
+    let written = |lock: &Path| std::fs::read_to_string(lock).ok();
+    let target = |global, pin, over: Option<&str>, app| {
+        let mut cfg = crate::testutil::resolved_channels(global, pin);
+        cfg.nixpkgs_override = over.map(String::from);
+        effective_lock_target(proj.path(), &layout, &cfg, app).expect("a target")
+    };
+
+    // A project that pins nothing is left with no pin, app or no app, and the app with no lock.
+    for app in [None, Some("demo-app")] {
+        let over = target(None, None, Some(OTHER), app);
+        assert_eq!((over.origin(), over.source()), (Origin::Override, OTHER));
+        over.resolve(nix, &layout).expect("a revision needs no nix");
+        assert_eq!(over.locked_revision().as_deref(), Some(OTHER));
+    }
+    assert!(!own.exists());
+    assert!(!layout.data_dir().join("nixpkgs.lock").exists());
+    assert!(!layout.data_dir().join("apps").exists());
+
+    // One that pins a branch keeps the revision the branch was locked at.
+    let pin = "nixos-23.11";
+    let locked = format!("{pin}\n{REV}\n");
+    std::fs::write(&own, &locked).unwrap();
+    target(None, Some(pin), Some(OTHER), None)
+        .resolve(nix, &layout)
+        .expect("a revision needs no nix");
+    assert_eq!(written(&own).as_deref(), Some(locked.as_str()));
+    let next = target(None, Some(pin), None, None);
+    assert_eq!(next.origin(), Origin::ProjectPin);
+    assert_eq!(next.locked_revision().as_deref(), Some(REV));
+
+    // A source the configuration follows is the one its lock pins: the project's pin, then the
+    // global source or the app's own, which the project's pin had put aside.
+    let same = target(None, Some(pin), Some(pin), Some("demo-app"));
+    assert_eq!(same.origin(), Origin::Override);
+    assert_eq!(same.locked_revision().as_deref(), Some(REV));
+    let global = layout.data_dir().join("nixpkgs.lock");
+    std::fs::write(&global, format!("nixos-24.05\n{OTHER}\n")).unwrap();
+    for app in [None, Some("demo-app")] {
+        let followed = target(Some("nixos-24.05"), Some(pin), Some("nixos-24.05"), app);
+        assert_eq!(followed.origin(), Origin::Override);
+        let resolved = followed.resolve(nix, &layout).expect("the lock pins it");
+        assert!(resolved.ends_with(OTHER), "{resolved}");
+    }
+    assert!(
+        layout
+            .data_dir()
+            .join("apps/demo-app/nixpkgs.lock")
+            .is_file()
+    );
+    assert_eq!(written(&own).as_deref(), Some(locked.as_str()));
+}
+
 #[test]
 fn collect_roots_unions_base_then_packages_then_tools_then_fonts() {
     // The seed's completeness rides on this collection: every provisioner's roots

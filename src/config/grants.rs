@@ -329,6 +329,8 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
         nixpkgs_global: _,
         mise_engine: _,
         nixpkgs_project,
+        // Set by the invoker for one launch, never by a file whose approval is asked for.
+        nixpkgs_override: _,
         mise: _,
         mise_ignored: _,
         network,

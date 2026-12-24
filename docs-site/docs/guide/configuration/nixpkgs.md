@@ -49,6 +49,8 @@ channel:
 project pin  >  global override  >  default (nixos-unstable)
 ```
 
+A [one-shot override](#one-shot-override) stands above all three, for its launch alone.
+
 This is deliberate. nixpkgs uses `RUNPATH`, which the loader searches *after*
 `LD_LIBRARY_PATH`, so a glibc directory on that path would make a tool pinned to a
 *different* glibc load the base `libc.so.6` under its own loader and fail
@@ -166,7 +168,7 @@ pin refreshes to itself (a no-op). An app is the same shape one level down:
 ## Viewing the effective channel
 
 ```sh
-sbx config show    # the effective source and its locked revision: project pin / global / default
+sbx config show    # the effective source and its locked revision: override / project pin / global / default
 sbx doctor         # the global channel lock alone, whatever this project pins
 ```
 
@@ -183,6 +185,17 @@ SBX_NIXPKGS=nixos-unstable sbx run
 `--nixpkgs` takes a branch/channel name or a 40-hex revision (same as the field). The
 command line beats the environment, and both beat the config file. See
 [One-shot overrides](overrides).
+
+An override moves no lock of your configuration, so the next launch without it is back on the
+revision it had. Where the override itself is recorded depends on its source:
+
+- **A source your configuration already names** (the project's pin, or the global source the pin
+  sets aside) is resolved in the lock that follows it, and moves when that lock is rolled.
+- **Any other source** is recorded in `<data>/projects/<id>/nixpkgs-override.lock`. A branch stays
+  at the revision its first launch resolved until an override naming another source replaces it.
+  `sbx upgrade` follows the configuration and does not advance it: name a 40-hex revision to choose
+  another one. [`sbx gc`](../cli/gc) keeps the recorded revision until then, or until the project is
+  removed.
 
 ## Examples
 
