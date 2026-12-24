@@ -486,10 +486,18 @@ fn use_refusal(dir: &Path, image: &Path, force: bool) -> Option<String> {
     // followed switches nothing, so it is not asked then.
     if current.as_deref() != Some(image) {
         let mut followed = vec![dir.to_path_buf()];
-        if let Some(current) = current
-            && let Ok(storage::State::Mounted { mount_point, .. }) = storage::state(&current)
-        {
-            followed.push(mount_point);
+        if let Some(current) = current {
+            match storage::state(&current) {
+                Ok(storage::State::Mounted { mount_point, .. }) => followed.push(mount_point),
+                Ok(_) => {}
+                // A volume whose image was deleted is one of these, and may still be mounted.
+                Err(e) => {
+                    return Some(format!(
+                        "cannot tell whether a sandbox runs from the volume sbx uses: {e}\n\
+                         \x20      `sbx storage unuse` leaves that volume first"
+                    ));
+                }
+            }
         }
         return followed.iter().find_map(|d| refuse_live(d));
     }
@@ -1541,9 +1549,12 @@ fn adopt_empty(default_dir: &Path) -> Result<PathBuf, String> {
     if adopted.is_err() && created {
         // The image this call formatted holds nothing, so an adoption that did not happen takes it
         // with it: the plain directory is all that remains, and `sbx storage init` can create a
-        // volume later without meeting this one.
+        // volume later without meeting this one. Only once no device carries it: removed before,
+        // it would go on living there, mounted perhaps, under a path that shows nothing.
         let _ = storage::down(&image);
-        let _ = std::fs::remove_file(&image);
+        if matches!(storage::state(&image), Ok(storage::State::Detached)) {
+            let _ = std::fs::remove_file(&image);
+        }
     }
     adopted
 }
@@ -1865,6 +1876,19 @@ mod tests {
         let other = Path::new("/vol/other.btrfs");
         let refusal = use_refusal(&dir, other, false).expect("another volume is followed");
         assert!(refusal.contains("already uses"), "{refusal}");
+
+        // The volume followed now cannot say whether it is mounted, so whether a sandbox runs from
+        // it is unknown too: here its image path holds a directory.
+        let dir = tmp.path().join("followed");
+        let unreadable = tmp.path().join("vol.btrfs");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&unreadable).unwrap();
+        storage::write_pointer(&dir, &unreadable).unwrap();
+        let refusal = use_refusal(&dir, other, true).expect("--force does not waive this one");
+        assert!(
+            refusal.contains("cannot tell whether a sandbox runs"),
+            "{refusal}"
+        );
     }
 
     /// The first-launch adoption asks again before the pointer, after a format and a mount during

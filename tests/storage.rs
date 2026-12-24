@@ -409,6 +409,45 @@ fn a_volume_created_by_hand_waits_for_use_rather_than_the_first_launch() {
     );
 }
 
+/// A `sbx storage init` killed while it formats leaves no image: half-formatted, it would be taken
+/// for a volume by every later command. What stays is the directory it formatted in, which the next
+/// `init` names, and once that is removed a volume is created as if nothing had happened. The
+/// `mkfs.btrfs` here is a stand-in that kills the sbx that ran it.
+#[test]
+fn an_interrupted_format_leaves_no_image() {
+    let root = TmpDir::prefixed("st", "cut");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let data_home = root.join("data");
+    let image = root.join("vol.btrfs");
+    let work = root.join("vol.seed");
+    let named = image.display().to_string();
+    let init = ["init", "--size", "2G", "--image", &named];
+
+    install_script(&bin.join("mkfs.btrfs"), "#!/bin/sh\nkill -9 \"$PPID\"\n");
+    let (code, out, err) = storage(&data_home, &bin, &init);
+    assert_eq!(code, None, "the format was not cut short: {out}{err}");
+    assert!(
+        image.symlink_metadata().is_err(),
+        "an interrupted format left an image"
+    );
+
+    install_script(&bin.join("mkfs.btrfs"), "#!/bin/sh\nexit 0\n");
+    let (code, out, err) = storage(&data_home, &bin, &init);
+    assert!(
+        code == Some(1) && err.contains(&work.display().to_string()),
+        "exit {code:?}, naming what the interrupted format left: {out}{err}"
+    );
+
+    std::fs::remove_dir_all(&work).unwrap();
+    let (code, out, err) = storage(&data_home, &bin, &init);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        image.is_file() && work.symlink_metadata().is_err(),
+        "the volume was not created, or what formatted it stayed: {out}{err}"
+    );
+}
+
 /// A `udisksctl` stand-in whose `loop-setup` attaches `/dev/loop99` and whose `mount` runs
 /// `mount`, every call recorded in `log`; any other subcommand succeeds.
 fn udisks_stand_in(dir: &Path, log: &Path, mount: &str) {

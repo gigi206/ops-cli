@@ -192,10 +192,11 @@ on the volume sbx uses, and on the image beside the data directory while it uses
 The image is owner-only, as the directories `init` creates on the way to it are: it is the whole
 data directory, readable byte for byte by anyone who can read it. One that other accounts can
 read is narrowed to owner-only the next time sbx uses it, and sbx says so.
-`init` formats the volume from an empty directory it creates beside the image under the same
-name, `x.seed` for `x.btrfs`, and removes it afterwards. A directory already at that name is
-refused rather than emptied or reused, since it may be yours; one a format that did not finish
-left behind is yours to remove. Two `init`s of one image take turns: the second waits for the
+`init` formats the volume in a directory it creates beside the image under the same name,
+`x.seed` for `x.btrfs`, and the image gets its own name once it is formatted: an `init` interrupted
+on the way leaves that directory, and no image. A directory already at that name is refused rather
+than emptied or reused, since it may be yours; one a format that did not finish left behind is yours
+to remove. Two `init`s of one image take turns: the second waits for the
 first, then refuses the image it finds.
 
 Adopting a volume records its path as one quoted line in `storage.toml`, which is read back
@@ -478,6 +479,12 @@ sbx storage unuse                 # go back to the ordinary data directory, volu
 
 `down` is temporary while the volume is adopted: the next sbx command mounts it again.
 `unuse` is the deliberate reversal, and it deletes nothing.
+
+To get rid of a volume, `down` comes first, then the image can be deleted. Deleted while it is still
+mounted, the image goes on living in the loop device, and what the volume holds is still under its
+mount point, and nowhere else. Every sbx command that meets such a path refuses, whether or not
+another image has been created there since, and names the device, the mount point and the
+`udisksctl` commands that release them. Copy out what you want to keep before you run those.
 
 For a one-off run somewhere else entirely, bypass the whole mechanism:
 

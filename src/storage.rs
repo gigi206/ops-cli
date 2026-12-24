@@ -222,7 +222,7 @@ pub(crate) fn pointer_can_name(image: &Path) -> Result<(), String> {
         return Err(format!(
             "the volume image path cannot be recorded: {} is relative, and every command reads \
              `{POINTER}` from its own working directory — give the image's absolute path",
-            image.display()
+            crate::diag::visible_path(image)
         ));
     }
     let refuse = |what: &str| {
@@ -259,7 +259,8 @@ pub(crate) fn pointer_can_name(image: &Path) -> Result<(), String> {
 pub(crate) fn write_pointer(default_data_dir: &Path, image: &Path) -> io::Result<()> {
     pointer_can_name(image).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     // The value needs no escaping — `pointer_can_name` is what makes that true — and quoting it
-    // keeps the file valid TOML for anyone who reads it as such.
+    // keeps the file valid TOML for anyone who reads it as such. It is the path itself, not the
+    // path as a message shows it: that form escapes what alters a line, and nothing decodes it here.
     let body = format!(
         "# sbx's data lives in this volume. Remove this file (or run `sbx storage unuse`)\n\
          # to go back to using this directory directly.\n\
@@ -347,7 +348,7 @@ fn narrow_image(image: &Path) {
     if let Ok(true) = narrow_image_mode(image) {
         crate::diag::note(&format!(
             "{} could be read by other accounts; it is now owner-only",
-            image.display()
+            crate::diag::visible_path(image)
         ));
     }
 }
@@ -420,8 +421,13 @@ pub(crate) fn parse_mount(out: &str) -> Option<PathBuf> {
 ///
 /// The format is `id parent maj:min root mountpoint options ... - fstype source superopts`;
 /// the source after the separator is what names the device.
+///
+/// The mount of the filesystem's own root is preferred over one of a directory of it, wherever each
+/// stands in the table: a directory of the volume bound elsewhere carries the same source. A volume
+/// mounted by a subvolume, its default one, has no such line, and its first mount answers.
 pub(crate) fn mount_of(device: &str, mountinfo: &[u8]) -> Option<(PathBuf, String)> {
     use std::os::unix::ffi::OsStringExt as _;
+    let mut partial = None;
     for line in mountinfo.split(|&b| b == b'\n') {
         // A line that does not parse is skipped, never fatal: the table is the kernel's and
         // carries whatever else is mounted, so one unexpected line must not end the search
@@ -431,7 +437,9 @@ pub(crate) fn mount_of(device: &str, mountinfo: &[u8]) -> Option<(PathBuf, Strin
         };
         let (head, tail) = (&line[..at], &line[at + 3..]);
         let mut fields = head.split(|&b| b == b' ');
-        let (Some(mount_point), Some(options)) = (fields.nth(4), fields.next()) else {
+        let (Some(root), Some(mount_point), Some(options)) =
+            (fields.nth(3), fields.next(), fields.next())
+        else {
             continue;
         };
         let mut tail = tail.split(|&b| b == b' ');
@@ -442,17 +450,21 @@ pub(crate) fn mount_of(device: &str, mountinfo: &[u8]) -> Option<(PathBuf, Strin
             // The options are flags the kernel spells in ASCII, read only for `noexec`.
             let options = String::from_utf8_lossy(options);
             let super_opts = String::from_utf8_lossy(tail.next().unwrap_or_default());
-            return Some((
+            let found = (
                 PathBuf::from(OsString::from_vec(unescape_mountinfo(mount_point))),
                 if super_opts.is_empty() {
                     options.into_owned()
                 } else {
                     format!("{options},{super_opts}")
                 },
-            ));
+            );
+            if root == b"/" {
+                return Some(found);
+            }
+            partial.get_or_insert(found);
         }
     }
-    None
+    partial
 }
 
 /// Whether a comma-separated mount-option string carries the exact `noexec` flag.
@@ -515,6 +527,16 @@ fn unescape_mountinfo(b: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A loop device that carries the image of a path, and whether that is the file there now.
+#[derive(Debug, PartialEq, Eq)]
+enum Backing {
+    /// The file at the path.
+    Live(String),
+    /// The file that was at the path, deleted since. Whatever is there now, if anything, is another
+    /// file, and the device says nothing of what it holds.
+    Deleted(String),
+}
+
 /// The loop device currently backed by `image`, if any.
 ///
 /// Discovering an existing attachment is what keeps `up` idempotent. Without it, two launches
@@ -526,8 +548,12 @@ fn unescape_mountinfo(b: &[u8]) -> Vec<u8> {
 /// whatever data directory the caller was given, and a single symlink anywhere along it (a data
 /// directory under `/home` where `/home` is a link, a relocated volume) makes the strings differ
 /// for the same bytes. A missed match is not a missed optimization here: it is the second
-/// attachment this function exists to prevent. The literal comparison stays first and answers the
-/// case canonicalization cannot — a backing file the kernel has already marked deleted.
+/// attachment this function exists to prevent.
+///
+/// A device goes on carrying a file that has been deleted, and the kernel then records the path
+/// with ` (deleted)` after it. Taken for the image, it would have the volume that was there answer
+/// for the one that is: what is written goes into the deleted file, and is lost with the device. So
+/// it is told apart ([`Backing::Deleted`]), and only where no device carries the file there now.
 ///
 /// For the same reason, a read that fails is propagated rather than read as "no device". Only
 /// absence answers "no": a sysfs that is not there carries no loop devices, and a `loopN` without a
@@ -539,7 +565,7 @@ fn unescape_mountinfo(b: &[u8]) -> Vec<u8> {
 ///
 /// A backing file is read as the bytes the kernel wrote, a path, which need not be UTF-8: read as
 /// text, one loop device backed by such a path, sbx's or anyone's, failed the whole scan.
-pub(crate) fn loop_for(image: &Path, sys_block: &Path) -> io::Result<Option<String>> {
+fn loop_for(image: &Path, sys_block: &Path) -> io::Result<Option<Backing>> {
     use std::os::unix::ffi::OsStrExt as _;
     let entries = match std::fs::read_dir(sys_block) {
         Ok(entries) => entries,
@@ -547,6 +573,12 @@ pub(crate) fn loop_for(image: &Path, sys_block: &Path) -> io::Result<Option<Stri
         Err(e) => return Err(e),
     };
     let canonical_image = std::fs::canonicalize(image).ok();
+    // The path as the kernel spells it once the image is gone: its directory still resolves.
+    let resolved = canonical_image.clone().or_else(|| {
+        let dir = std::fs::canonicalize(image.parent()?).ok()?;
+        Some(dir.join(image.file_name()?))
+    });
+    let mut deleted = None;
     for e in entries {
         let e = e?;
         let name = e.file_name();
@@ -560,31 +592,24 @@ pub(crate) fn loop_for(image: &Path, sys_block: &Path) -> io::Result<Option<Stri
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        // The kernel may mark a deleted backing file, so the suffix is stripped — but only as a
-        // *second* reading. A file may legitimately be named `vol (deleted)`, and amputating it
-        // first left the comparison looking for a path nobody has: the literal test failed, and
-        // `same_file` canonicalized a name that does not exist. The name as recorded is therefore
-        // tried before the name with the marker removed, and a missed match here is the second
-        // attachment this function exists to prevent.
-        let target = trim_end_all(&target, b"\n");
-        let candidates = [target, trim_end_all(target, b" (deleted)")];
-        if candidates.iter().any(|t| {
-            let t = Path::new(std::ffi::OsStr::from_bytes(t));
-            t == image || same_file(t, &canonical_image)
-        }) {
-            return Ok(Some(format!("/dev/{}", name.to_string_lossy())));
+        let device = || format!("/dev/{}", name.to_string_lossy());
+        let target = target.strip_suffix(b"\n").unwrap_or(&target);
+        let recorded = Path::new(std::ffi::OsStr::from_bytes(target));
+        if recorded == image || same_file(recorded, &canonical_image) {
+            return Ok(Some(Backing::Live(device())));
+        }
+        // A file may be named `vol (deleted)` itself, and is then there under that name: such a
+        // device carries another image, not the one that was at `vol`.
+        if let Some(was) = target.strip_suffix(b" (deleted)")
+            && recorded.symlink_metadata().is_err()
+        {
+            let was = Path::new(std::ffi::OsStr::from_bytes(was));
+            if was == image || Some(was) == resolved.as_deref() {
+                deleted.get_or_insert_with(device);
+            }
         }
     }
-    Ok(None)
-}
-
-/// `bytes` with every trailing repetition of `suffix` taken off, as `str::trim_end_matches` takes
-/// them off a string.
-fn trim_end_all<'a>(mut bytes: &'a [u8], suffix: &[u8]) -> &'a [u8] {
-    while let Some(rest) = bytes.strip_suffix(suffix) {
-        bytes = rest;
-    }
-    bytes
+    Ok(deleted.map(Backing::Deleted))
 }
 
 /// Whether a backing-file path resolves to the same file as `canonical_image`, the image's
@@ -605,13 +630,26 @@ fn same_file(target: &Path, canonical_image: &Option<PathBuf>) -> bool {
 /// not a directory. It sends `up` to suggest `sbx storage init` and `status` to report no image,
 /// so a path that cannot be read, or that holds something other than a file, is an error naming
 /// it instead. A symlink to the image is followed.
+///
+/// So is a path whose image was deleted while a loop device still carries it, whether or not
+/// another file has taken its place ([`held_after_deletion`]): every answer but an error would have
+/// a caller create, attach or fill a volume over one whose last copy is in that device.
 pub(crate) fn state(image: &Path) -> io::Result<State> {
-    match std::fs::metadata(image) {
-        Ok(meta) if meta.is_file() => {}
+    state_in(
+        image,
+        Path::new("/sys/block"),
+        Path::new("/proc/self/mountinfo"),
+    )
+}
+
+/// [`state`], reading the loop devices under `sys_block` and the mounts in `mount_table`.
+fn state_in(image: &Path, sys_block: &Path, mount_table: &Path) -> io::Result<State> {
+    let there = match std::fs::metadata(image) {
+        Ok(meta) if meta.is_file() => true,
         Ok(_) => {
             return Err(io::Error::other(format!(
                 "{} is not a regular file, so it is no volume image",
-                image.display()
+                crate::diag::visible_path(image)
             )));
         }
         Err(e)
@@ -620,30 +658,66 @@ pub(crate) fn state(image: &Path) -> io::Result<State> {
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(State::Absent);
+            false
         }
         Err(e) => {
             return Err(io::Error::new(
                 e.kind(),
-                format!("{}: {e}", image.display()),
+                format!("{}: {e}", crate::diag::visible_path(image)),
             ));
         }
-    }
-    let Some(loop_dev) = loop_for(image, Path::new("/sys/block"))? else {
-        return Ok(State::Detached);
+    };
+    let (loop_dev, deleted) = match loop_for(image, sys_block)? {
+        Some(Backing::Live(loop_dev)) if there => (loop_dev, false),
+        Some(Backing::Deleted(loop_dev)) => (loop_dev, true),
+        _ if there => return Ok(State::Detached),
+        _ => return Ok(State::Absent),
     };
     // Propagated, not defaulted. An empty table makes `mount_of` answer `None`, which is this
     // function's word for "attached but not mounted" — so a read that failed would be reported as a
     // *state*, and the `noexec` guard keyed on `State::Mounted`'s options would never run. A table
     // that cannot be read is not a volume that is unmounted.
-    let mountinfo = std::fs::read("/proc/self/mountinfo")?;
-    match mount_of(&loop_dev, &mountinfo) {
+    let mountinfo = std::fs::read(mount_table)?;
+    let mounted = mount_of(&loop_dev, &mountinfo);
+    if deleted {
+        let mount_point = mounted
+            .as_ref()
+            .map(|(mount_point, _)| mount_point.as_path());
+        return Err(io::Error::other(held_after_deletion(
+            image,
+            &loop_dev,
+            mount_point,
+        )));
+    }
+    match mounted {
         Some((mount_point, options)) => Ok(State::Mounted {
             loop_dev,
             mount_point,
             options,
         }),
         None => Ok(State::Attached { loop_dev }),
+    }
+}
+
+/// What to say of `image` when the file that was there has been deleted while `loop_dev` still
+/// carries it, mounted at `mount_point` or not mounted.
+///
+/// The commands are left to the user: releasing the device is what destroys the volume's last copy,
+/// so no verb of sbx does it on the way to something else.
+fn held_after_deletion(image: &Path, loop_dev: &str, mount_point: Option<&Path>) -> String {
+    let image = crate::diag::visible_path(image);
+    let release = format!("`udisksctl loop-delete -b {loop_dev}`");
+    match mount_point {
+        Some(mount_point) => format!(
+            "the image at {image} was deleted while its volume was mounted: {} still shows what it \
+             held, and nothing else does — copy out what you need, then release it with \
+             `udisksctl unmount -b {loop_dev}` and {release}",
+            crate::diag::visible_path(mount_point)
+        ),
+        None => format!(
+            "the image at {image} was deleted while {loop_dev} still carries it, and nothing else \
+             holds what was in it — `udisksctl mount -b {loop_dev}` shows it, {release} drops it"
+        ),
     }
 }
 
@@ -1562,12 +1636,10 @@ pub(crate) fn mkfs_command(
             // The seed is read; the image's directory is written. Each is bound at its own
             // path so the arguments below stay valid inside.
             //
-            // The order is load-bearing, and it used to be the other way round. The seed lives
-            // beside the image (`image.with_extension("seed")`), so it is *inside* the directory
-            // bound below; bwrap applies binds in argv order, and a writable parent emitted after
-            // the seed's read-only bind mounted straight over it — mkfs got a writable seed and the
-            // "the seed is read" above was not true of the cage it built. The narrower mount lands
-            // last.
+            // The order is load-bearing. The seed lives beside the image, so it is *inside* the
+            // directory bound here, and bwrap applies binds in argv order: a writable parent emitted
+            // after the seed's read-only bind would mount straight over it, and hand mkfs a writable
+            // seed. The narrower mount lands last.
             if let Some(parent) = image.parent() {
                 mounts.push(Mount::Bind {
                     src: parent.to_path_buf(),
@@ -1618,6 +1690,43 @@ fn run(cmd: &mut Command) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Why no volume can be created at `image`, or `None` when the path is free: a file is there, or a
+/// loop device still carries the deleted one that was.
+pub(crate) fn taken(image: &Path) -> Option<String> {
+    let shown = crate::diag::visible_path(image);
+    match state(image) {
+        Ok(State::Absent) => None,
+        Ok(State::Detached) => Some(format!(
+            "{shown} already exists — remove it first, or pass another path"
+        )),
+        // Removed as it is, the file would go on living in the device, out of sight.
+        Ok(State::Attached { .. } | State::Mounted { .. }) => Some(format!(
+            "{shown} already exists, and its volume is in use — pass another path, or release it \
+             with `sbx storage down --image {}` before you remove it",
+            crate::config::manage::path_word(image)
+        )),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// Give the image formatted at `from` the name it was created for, in one step.
+///
+/// The name is taken by an empty file of this call's own, which the rename then replaces: a rename
+/// alone would replace an image that appeared since the path was found free, and what it held.
+fn publish_image(from: &Path, image: &Path) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(image)
+        .map_err(|e| format!("cannot create image: {e}"))?;
+    std::fs::rename(from, image).map_err(|e| {
+        let _ = std::fs::remove_file(image);
+        format!("cannot create image: {e}")
+    })
+}
+
 /// Create the volume: a sparse image carrying an empty btrfs filesystem whose root belongs to
 /// the invoking user, its metadata written as `metadata` says. Refuses to touch an existing image,
 /// so it can never destroy a store.
@@ -1633,12 +1742,6 @@ pub(crate) fn init(
             "invalid label {label:?} — letters, digits, '-' and '_', at most 32"
         ));
     }
-    let taken = || {
-        Err(format!(
-            "{} already exists — remove it first, or pass another path",
-            image.display()
-        ))
-    };
     // Under a provisioned mkfs this process already holds the tool store's lock, and an image at
     // the tool store's own path locks through that same file: the lock below would wait on this
     // process forever. Asked first, since that path then holds the tool store, which the existence
@@ -1648,11 +1751,11 @@ pub(crate) fn init(
     {
         return Err(format!(
             "{} is where sbx provisions the btrfs-progs that formats a volume — pass another path",
-            image.display()
+            crate::diag::visible_path(image)
         ));
     }
-    if image.exists() {
-        return taken();
+    if let Some(why) = taken(image) {
+        return Err(why);
     }
     // Owner-only, like every other directory this crate makes, rather than what the umask gives:
     // they name the image, the whole data directory once adopted. One that exists is left as it is.
@@ -1662,39 +1765,39 @@ pub(crate) fn init(
             .recursive(true)
             .mode(0o700)
             .create(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            .map_err(|e| format!("cannot create {}: {e}", crate::diag::visible_path(parent)))?;
     }
     // Held until the image is formatted or refused, so a second `init` of the same image waits for
     // this one and then finds the image, rather than meeting the seed this one formats from. Asked
     // again once held, for that second `init`'s sake. Dropped on return: a caller that goes on to
     // mount the image takes the same lock in `up`.
-    let _lock = lock_image(image).map_err(|e| format!("cannot lock {}: {e}", image.display()))?;
-    if image.exists() {
-        return taken();
+    let _lock = lock_image(image)
+        .map_err(|e| format!("cannot lock {}: {e}", crate::diag::visible_path(image)))?;
+    if let Some(why) = taken(image) {
+        return Err(why);
     }
 
-    // The seed directory decides the filesystem root's ownership, so it must be ours and it
-    // must be empty — every byte it held would be copied into the new volume.
+    // The volume is formatted in a directory of its own beside the image, and gets its name once it
+    // is one: a format cut short leaves this directory, and no half-formatted image for `state` to
+    // take for a volume.
     //
-    // So it is created here or not used at all. A directory already at that name sits beside an
-    // image path the user chose, so it may be theirs: it is neither emptied, which would destroy
-    // what it holds, nor taken as it is, which would hand the volume's root its owner and mode.
-    let seed = image.with_extension("seed");
-    // Owner-only, like every other directory this crate makes: the seed's mode is what the new
-    // filesystem's root carries, and `store::ensure` tightens the *mounted* root to `0700` anyway —
-    // so taking the umask's answer here only opened a window, it never decided anything.
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&seed)
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::AlreadyExists => format!(
-                "{} already exists — a volume is formatted from an empty directory of that name \
-                 that sbx creates itself; move it aside, or remove it if a format that did not \
-                 finish left it",
-                seed.display()
-            ),
-            _ => format!("cannot create {}: {e}", seed.display()),
-        })?;
+    // It is created here or not used at all. A directory already at that name sits beside an image
+    // path the user chose, so it may be theirs, and is not emptied.
+    let work = image.with_extension("seed");
+    // Owner-only, like every other directory this crate makes.
+    let owned = |dir: &Path| std::fs::DirBuilder::new().mode(0o700).create(dir);
+    owned(&work).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => format!(
+            "{} already exists — a volume is formatted in a directory of that name that sbx \
+             creates itself; move it aside, or remove it if a format that did not finish left it",
+            crate::diag::visible_path(&work)
+        ),
+        _ => format!("cannot create {}: {e}", crate::diag::visible_path(&work)),
+    })?;
+    // The new filesystem's root is made after this directory, its owner and mode included, and
+    // every byte it held would be copied into the volume.
+    let seed = work.join("root");
+    let forming = work.join("image");
 
     // Sparse: the file declares its size but occupies only what gets written.
     //
@@ -1709,34 +1812,32 @@ pub(crate) fn init(
     // tightening". Tightening later would not help either — the image is read as raw bytes on
     // the host, not through the mount.
     //
-    // And `create_new` is what makes this function's own promise — "Refuses to touch an existing
-    // image, so it can never destroy a store" — hold as stated. The `exists()` check above is a
-    // separate stat, so an image appearing between the two would have been *truncated* by
-    // `File::create`. The check stays for the message it gives; the atomicity is here.
-    let created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(image)
-        .map_err(|e| format!("cannot create image: {e}"));
-    // Whether the image at that path is this call's to remove on the way out. A refused
-    // `create_new` means one appeared after the `exists()` check, and that image is the other
-    // party's store — the very thing the refusal exists to protect.
-    let ours = created.is_ok();
-    let made = created.and_then(|f| {
-        f.set_len(size_bytes)
+    // `create_new` there and in `publish_image` is what makes this function's own promise —
+    // "Refuses to touch an existing image, so it can never destroy a store" — hold as stated. The
+    // checks above are separate reads, so an image can appear after them; they stay for the message
+    // they give.
+    let format = || {
+        owned(&seed)
+            .map_err(|e| format!("cannot create {}: {e}", crate::diag::visible_path(&seed)))?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&forming)
+            .map_err(|e| format!("cannot create image: {e}"))?;
+        file.set_len(size_bytes)
             .map_err(|e| format!("cannot size image: {e}"))?;
-        drop(f);
-        let mut cmd = mkfs_command(mkfs, image, &seed, label, metadata)?;
-        run(&mut cmd).map(|_| ())
-    });
-    // Not recursive: the seed was created empty here and mkfs only reads it, so removing anything
-    // more than an empty directory is never this call's to do.
+        drop(file);
+        let mut cmd = mkfs_command(mkfs, &forming, &seed, label, metadata)?;
+        run(&mut cmd)?;
+        publish_image(&forming, image)
+    };
+    let made = format();
+    // Not recursive: the two entries are this call's, and removing anything else that landed in the
+    // directory is not.
+    let _ = std::fs::remove_file(&forming);
     let _ = std::fs::remove_dir(&seed);
-    if ours && made.is_err() {
-        // Never leave a half-formatted image: it would look like a volume to `state`.
-        let _ = std::fs::remove_file(image);
-    }
+    let _ = std::fs::remove_dir(&work);
     made
 }
 
@@ -1780,7 +1881,8 @@ fn compression_refused(mount_point: &Path, e: &io::Error) -> String {
 /// Attach and mount the volume, and return where it landed. Idempotent: an already-mounted
 /// volume is reported, not mounted twice.
 pub(crate) fn up(image: &Path) -> Result<PathBuf, String> {
-    let _lock = lock_image(image).map_err(|e| format!("cannot lock {}: {e}", image.display()))?;
+    let _lock = lock_image(image)
+        .map_err(|e| format!("cannot lock {}: {e}", crate::diag::visible_path(image)))?;
     // Before anything else, so a mount that goes on to fail leaves the image narrowed all the same.
     narrow_image(image);
     let udisks = tool("udisksctl", "udisks2")?;
@@ -1789,7 +1891,10 @@ pub(crate) fn up(image: &Path) -> Result<PathBuf, String> {
     // it goes on to make fails or has to be undone.
     let (loop_dev, attached_here) = match state(image).map_err(|e| e.to_string())? {
         State::Absent => {
-            return Err(format!("{} does not exist", image.display()));
+            return Err(format!(
+                "{} does not exist",
+                crate::diag::visible_path(image)
+            ));
         }
         State::Mounted {
             mount_point,
@@ -1851,8 +1956,10 @@ pub(crate) fn up(image: &Path) -> Result<PathBuf, String> {
     // cannot undo the mount the refusal still stands, and the arms above now refuse it too.
     // Read errors are fatal here for the reason [`state`] states, and the options checked are the
     // ones of the mount this process sees, which [`mounted_here`] requires to exist.
-    let mountinfo = std::fs::read("/proc/self/mountinfo")
-        .map_err(|e| format!("cannot read /proc/self/mountinfo: {e}"))?;
+    let mountinfo = std::fs::read("/proc/self/mountinfo").map_err(|e| {
+        unmount_and_release();
+        format!("cannot read /proc/self/mountinfo: {e}")
+    })?;
     let (mount_point, options) = match mounted_here(&loop_dev, &mountinfo, &reported) {
         Ok(found) => found,
         Err(e) => {
@@ -1879,7 +1986,8 @@ pub(crate) fn up(image: &Path) -> Result<PathBuf, String> {
 
 /// Unmount the volume and release its loop device.
 pub(crate) fn down(image: &Path) -> Result<(), String> {
-    let _lock = lock_image(image).map_err(|e| format!("cannot lock {}: {e}", image.display()))?;
+    let _lock = lock_image(image)
+        .map_err(|e| format!("cannot lock {}: {e}", crate::diag::visible_path(image)))?;
     let udisks = tool("udisksctl", "udisks2")?;
     let delete = |loop_dev: &str| {
         let deleted = run(Command::new(&udisks)
@@ -1894,7 +2002,10 @@ pub(crate) fn down(image: &Path) -> Result<(), String> {
         )
     };
     match state(image).map_err(|e| e.to_string())? {
-        State::Absent => Err(format!("{} does not exist", image.display())),
+        State::Absent => Err(format!(
+            "{} does not exist",
+            crate::diag::visible_path(image)
+        )),
         State::Detached => Ok(()),
         State::Attached { loop_dev } => delete(&loop_dev),
         State::Mounted { loop_dev, .. } => {
@@ -2320,6 +2431,35 @@ mod tests {
         assert_eq!(mount_of("/dev/loop61", table.as_bytes()), None);
     }
 
+    /// The mount of the volume answers for its device, not one of a directory of it bound
+    /// elsewhere, in whichever order the table lists them. A volume whose default subvolume is not
+    /// its root has no such line, and is still found.
+    #[test]
+    fn the_mount_of_the_volume_is_told_from_one_of_a_directory_of_it() {
+        let whole = "36 35 0:50 / /run/media/u/vol rw - btrfs /dev/loop4 rw\n";
+        let bound = "37 35 0:50 /projects /home/u/work rw - btrfs /dev/loop4 rw\n";
+        let mut wrong = Vec::new();
+        for (shape, table, wanted) in [
+            (
+                "the volume first",
+                format!("{whole}{bound}"),
+                "/run/media/u/vol",
+            ),
+            (
+                "the directory first",
+                format!("{bound}{whole}"),
+                "/run/media/u/vol",
+            ),
+            ("no mount of the root", bound.to_string(), "/home/u/work"),
+        ] {
+            let got = mount_of("/dev/loop4", table.as_bytes()).map(|(at, _)| at);
+            if got.as_deref() != Some(Path::new(wanted)) {
+                wrong.push(format!("{shape}: {got:?}, where {wanted} was wanted"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn noexec_is_matched_as_an_exact_option_not_a_substring() {
         // The flag that would make a store unrunnable, in the middle and alone.
@@ -2462,8 +2602,8 @@ this line has no separator at all
         let link = base.path().join("data");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert_eq!(
-            loop_for(&link.join("vol.btrfs"), &sys).unwrap().as_deref(),
-            Some("/dev/loop7"),
+            loop_for(&link.join("vol.btrfs"), &sys).unwrap(),
+            Some(Backing::Live("/dev/loop7".to_string())),
             "an image reached by another spelling of its path is still attached"
         );
         // A different image under the same directory is still not this device.
@@ -2492,8 +2632,8 @@ this line has no separator at all
         }
         // Found by its backing file, and a non-loop block device is never considered.
         assert_eq!(
-            loop_for(&image, &sys).unwrap().as_deref(),
-            Some("/dev/loop9")
+            loop_for(&image, &sys).unwrap(),
+            Some(Backing::Live("/dev/loop9".to_string()))
         );
         assert_eq!(
             loop_for(Path::new("/nowhere.img"), &sys).unwrap(),
@@ -2524,8 +2664,8 @@ this line has no separator at all
         std::fs::create_dir_all(&ours).unwrap();
         std::fs::write(ours.join("backing_file"), backing_line(&image, "\n")).unwrap();
         assert_eq!(
-            loop_for(&image, &sys).unwrap().as_deref(),
-            Some("/dev/loop9")
+            loop_for(&image, &sys).unwrap(),
+            Some(Backing::Live("/dev/loop9".to_string()))
         );
     }
 
@@ -2546,23 +2686,149 @@ this line has no separator at all
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("backing_file"), backing_line(&image, "\n")).unwrap();
         assert_eq!(
-            loop_for(&image, &sys).unwrap().as_deref(),
-            Some("/dev/loop5")
+            loop_for(&image, &sys).unwrap(),
+            Some(Backing::Live("/dev/loop5".to_string()))
         );
     }
 
+    /// A device that carries a deleted image is told apart from one that carries the file at its
+    /// path: a volume created there since is another one, and the first would answer for it. The
+    /// device that carries the file there now wins wherever it stands in the scan, and a file whose
+    /// own name ends in the kernel's marker is an image of its own.
     #[test]
-    fn a_deleted_backing_file_still_matches_its_image() {
+    fn a_deleted_image_is_never_taken_for_the_file_at_its_path() {
+        let live = |dev: &str| Some(Backing::Live(format!("/dev/{dev}")));
+        let gone = |dev: &str| Some(Backing::Deleted(format!("/dev/{dev}")));
+        let mut wrong = Vec::new();
+        for (shape, files, devices, asked, wanted) in [
+            (
+                "deleted, nothing there now",
+                &[][..],
+                &[("loop4", "vol", " (deleted)")][..],
+                "real/vol",
+                gone("loop4"),
+            ),
+            (
+                "deleted, another file there now",
+                &["vol"],
+                &[("loop4", "vol", " (deleted)")],
+                "real/vol",
+                gone("loop4"),
+            ),
+            (
+                "deleted, reached through a link to its directory",
+                &[],
+                &[("loop4", "vol", " (deleted)")],
+                "link/vol",
+                gone("loop4"),
+            ),
+            (
+                "deleted, and the file there now attached too",
+                &["vol"],
+                &[
+                    ("loop3", "vol", " (deleted)"),
+                    ("loop4", "vol", ""),
+                    ("loop5", "vol", " (deleted)"),
+                ],
+                "real/vol",
+                live("loop4"),
+            ),
+            (
+                "another image, named as the kernel marks a deleted one",
+                &["vol", "vol (deleted)"],
+                &[("loop4", "vol", " (deleted)")],
+                "real/vol",
+                None,
+            ),
+            (
+                "deleted, and named as the kernel marks a deleted one",
+                &[],
+                &[("loop4", "vol (deleted)", " (deleted)")],
+                "real/vol (deleted)",
+                gone("loop4"),
+            ),
+        ] {
+            let base = crate::testutil::TmpDir::new();
+            let root = std::fs::canonicalize(base.path()).unwrap();
+            let real = root.join("real");
+            std::fs::create_dir(&real).unwrap();
+            std::os::unix::fs::symlink(&real, root.join("link")).unwrap();
+            for file in files {
+                std::fs::write(real.join(file), b"").unwrap();
+            }
+            let sys = root.join("block");
+            for (dev, name, tail) in devices {
+                let d = sys.join(dev).join("loop");
+                std::fs::create_dir_all(&d).unwrap();
+                let line = backing_line(&real.join(name), &format!("{tail}\n"));
+                std::fs::write(d.join("backing_file"), line).unwrap();
+            }
+            let got = loop_for(&root.join(asked), &sys).unwrap();
+            if got != wanted {
+                wrong.push(format!("{shape}: {got:?}, where {wanted:?} was wanted"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// An image deleted while its volume is mounted, or merely attached, is an error that names the
+    /// device, and where the volume still shows: any state would send a caller to create, attach or
+    /// fill a volume over the only copy left. A volume in any other state is reported as before.
+    #[test]
+    fn a_volume_whose_image_was_deleted_is_an_error_that_says_where_its_data_is() {
         let base = crate::testutil::TmpDir::new();
-        let sys = base.path().join("block");
-        let image = base.path().join("vol.btrfs");
-        let d = sys.join("loop4").join("loop");
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("backing_file"), backing_line(&image, " (deleted)\n")).unwrap();
-        assert_eq!(
-            loop_for(&image, &sys).unwrap().as_deref(),
-            Some("/dev/loop4")
-        );
+        let root = std::fs::canonicalize(base.path()).unwrap();
+        let (sys, table) = (root.join("block"), root.join("mountinfo"));
+        let image = root.join("vol.btrfs");
+        let backing = sys.join("loop4/loop/backing_file");
+        std::fs::create_dir_all(backing.parent().unwrap()).unwrap();
+        let mounted = "36 35 0:50 / /run/media/u/vol rw - btrfs /dev/loop4 rw\n";
+
+        let mut wrong = Vec::new();
+        for (there, tail, mounts, wanted) in [
+            (false, None, "", &["Absent"][..]),
+            (true, None, "", &["Detached"]),
+            (true, Some(""), "", &["Attached", "/dev/loop4"]),
+            (true, Some(""), mounted, &["Mounted", "/run/media/u/vol"]),
+            (
+                false,
+                Some(" (deleted)"),
+                mounted,
+                &["was deleted", "/run/media/u/vol still shows", "loop-delete"],
+            ),
+            (
+                true,
+                Some(" (deleted)"),
+                mounted,
+                &["was deleted", "/run/media/u/vol still shows", "loop-delete"],
+            ),
+            (
+                true,
+                Some(" (deleted)"),
+                "",
+                &["was deleted", "mount -b /dev/loop4", "loop-delete"],
+            ),
+        ] {
+            let _ = std::fs::remove_file(&image);
+            let _ = std::fs::remove_file(&backing);
+            if there {
+                std::fs::write(&image, b"").unwrap();
+            }
+            if let Some(tail) = tail {
+                std::fs::write(&backing, backing_line(&image, &format!("{tail}\n"))).unwrap();
+            }
+            std::fs::write(&table, mounts).unwrap();
+            let got = match state_in(&image, &sys, &table) {
+                Ok(state) => format!("{state:?}"),
+                Err(e) => e.to_string(),
+            };
+            if !wanted.iter().all(|w| got.contains(w)) {
+                wrong.push(format!(
+                    "there {there}, {tail:?}, {mounts:?}: {got}, where {wanted:?} was wanted"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// A scan that cannot read must not answer "nothing is attached". `loop_for`'s whole purpose is
@@ -2583,8 +2849,8 @@ this line has no separator at all
         std::fs::create_dir_all(sys.join("loop8")).unwrap();
 
         assert_eq!(
-            loop_for(&image, &sys).unwrap().as_deref(),
-            Some("/dev/loop7"),
+            loop_for(&image, &sys).unwrap(),
+            Some(Backing::Live("/dev/loop7".to_string())),
             "a free loop device beside a bound one must not hide it"
         );
         // A sysfs that does not exist is a readable "no device", not a failure.
@@ -3001,9 +3267,20 @@ this line has no separator at all
 
         // The rule refuses what the format cannot carry, and nothing else: spaces, accents and the
         // rest of an ordinary path still round-trip exactly.
-        let ok = PathBuf::from("/vol/mes données/sbx storage (2).btrfs");
-        write_pointer(&dir, &ok).expect("an ordinary path is recordable");
-        assert_eq!(read_pointer(&dir).unwrap().as_deref(), Some(ok.as_path()));
+        // So does a character that is no control character and that a message writes out all the same,
+        // a line separator or an override of the reading direction.
+        for ok in [
+            "/vol/mes données/sbx storage (2).btrfs",
+            "/vol/a\u{2028}b.btrfs",
+            "/vol/a\u{202e}b.btrfs",
+        ] {
+            write_pointer(&dir, Path::new(ok)).expect("an ordinary path is recordable");
+            assert_eq!(
+                read_pointer(&dir).unwrap().as_deref(),
+                Some(Path::new(ok)),
+                "{ok:?}"
+            );
+        }
     }
 
     /// A published pointer must never be present and empty: `read_pointer` takes a file that names
@@ -4125,35 +4402,47 @@ this line has no separator at all
         assert_eq!(std::fs::read(&image).unwrap(), b"a store lives here");
     }
 
-    /// The failure cleanup may only remove an image this call itself created. A `create_new` that
-    /// refuses because an image appeared after the `exists()` check leaves that image the other
-    /// party's, so unlinking it would destroy exactly what the refusal protects. A dangling symlink
-    /// reproduces the refusal without a race: `exists()` follows the link and reports nothing there,
-    /// while `O_EXCL` refuses the link itself.
+    /// The formatted volume takes the image's name only where nothing is, and the cleanup removes
+    /// nothing this call did not make. A `create_new` that refuses because an image appeared since
+    /// the path was found free leaves that image the other party's, so replacing or unlinking it
+    /// would destroy exactly what the refusal protects. A dangling symlink reproduces the refusal
+    /// without a race: the check follows the link and reports nothing there, while `O_EXCL` refuses
+    /// the link itself.
     #[test]
     fn init_leaves_behind_a_path_it_did_not_create() {
+        let formats = PathBuf::from("/bin/true");
+        if !formats.exists() {
+            skip_incapable!("skipping: no `/bin/true` to stand in for a mkfs that does nothing");
+            return;
+        }
         let base = crate::testutil::TmpDir::new();
         let image = base.path().join("vol.btrfs");
-        let nowhere = Mkfs::Host(PathBuf::from("/nonexistent-by-construction"));
+        let formats = Mkfs::Host(formats);
 
         std::os::unix::fs::symlink(base.path().join("elsewhere.btrfs"), &image).unwrap();
         assert!(
             !image.exists(),
             "the existence check must not see the path, so the open is what refuses"
         );
+        let err = init(
+            &image,
+            DEFAULT_SIZE_BYTES,
+            DEFAULT_LABEL,
+            MetadataProfile::default(),
+            &formats,
+        )
+        .expect_err("the name is taken");
+        assert!(err.contains("cannot create image"), "{err}");
         assert!(
-            init(
-                &image,
-                DEFAULT_SIZE_BYTES,
-                DEFAULT_LABEL,
-                MetadataProfile::default(),
-                &nowhere
-            )
-            .is_err()
+            image
+                .symlink_metadata()
+                .is_ok_and(|there| there.is_symlink())
+                && !image.exists(),
+            "a path this call did not create must survive the refusal"
         );
         assert!(
-            image.symlink_metadata().is_ok(),
-            "a path this call did not create must survive the refusal"
+            !image.with_extension("seed").exists(),
+            "the directory it formatted in is cleaned up either way"
         );
     }
 
@@ -4366,6 +4655,14 @@ this line has no separator at all
             (
                 "it holds only the btrfs-progs",
                 tool_store_left_behind(&odd, &io::Error::from(io::ErrorKind::PermissionDenied)),
+            ),
+            (
+                "still shows what it held",
+                held_after_deletion(&odd, "/dev/loop9", Some(&odd)),
+            ),
+            (
+                "is not a regular file",
+                taken(&odd).expect("a directory at the path"),
             ),
             (
                 "could not enable compression on",
