@@ -389,8 +389,15 @@ fn live_view<E>(
         let mut out = std::io::stdout().lock();
         let wrote = (|| -> std::io::Result<()> {
             if !json {
-                let (h, r) = (pal.head, pal.reset);
+                let (h, dim, r) = (pal.head, pal.dim, pal.reset);
                 writeln!(out, "{h}{} — {header}{r}", view.feed)?;
+                if first.dropped > 0 {
+                    writeln!(
+                        out,
+                        "  {dim}({} earlier event(s) evicted from the ring before this read){r}",
+                        first.dropped
+                    )?;
+                }
             }
             for e in &first.events {
                 (view.write_event)(&mut out, pid, e, json, pal)?;
@@ -403,6 +410,9 @@ fn live_view<E>(
             crate::cli::note_output_failure(&e);
             return ExitCode::SUCCESS;
         }
+    }
+    if json {
+        warn_evicted(view.verb, pid, first.dropped);
     }
 
     if !follow {
@@ -470,7 +480,22 @@ fn live_view<E>(
             crate::cli::note_output_failure(&e);
             return ExitCode::SUCCESS;
         }
+        if json {
+            warn_evicted(view.verb, pid, snap.dropped);
+        }
         cursor = snap.head;
+    }
+}
+
+/// Say on standard error that `n` events of session `pid` were evicted before a read under `--json`
+/// could see them, and nothing when there are none. The human view says it in the stream; an object
+/// stream has no line for it, and one that starts late or skips reads as the whole record.
+fn warn_evicted(verb: &str, pid: u32, n: u64) {
+    if n > 0 {
+        diag::warn(&format!(
+            "{verb}: {n} earlier event(s) of session {pid} were evicted from the ring before this \
+             read, so they are not shown"
+        ));
     }
 }
 
@@ -1116,6 +1141,8 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
     let mut absent: Vec<(&str, &str)> = Vec::new();
     // Feeds that answered but handed back no cursor: shown once, then not polled again.
     let mut unfollowable: Vec<&str> = Vec::new();
+    // Feeds whose ring no longer holds all of the session, each with how many events are missing.
+    let mut evicted: Vec<(&str, u64)> = Vec::new();
     // Records that were cut short: named once, beside the feeds that are missing entirely.
     let mut truncated: Vec<&str> = Vec::new();
     // Feeds that were reached and did not answer in full: there, but nothing of theirs is shown,
@@ -1129,7 +1156,12 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
         // A running session is read from its ring, which holds what its record does and what has
         // not reached the disk yet; a finished one only exists as a file.
         let read = if live {
-            (feed.read)(&feed.socket, None).map(|(batch, head, _)| (batch, head))
+            (feed.read)(&feed.socket, None).map(|(batch, head, dropped)| {
+                if dropped > 0 {
+                    evicted.push((feed.name, dropped));
+                }
+                (batch, head)
+            })
         } else {
             match &feed.record {
                 // Every feed opens the *same* session: the incarnation was resolved once over all
@@ -1308,6 +1340,13 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                          are missing{r}"
                     )?;
                 }
+                for (name, n) in &evicted {
+                    writeln!(
+                        out,
+                        "  {d}{name}: {n} earlier event(s) evicted from its ring before this \
+                         read{r}"
+                    )?;
+                }
                 for (name, _) in &unreadable {
                     writeln!(
                         out,
@@ -1350,6 +1389,9 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
     // `--json` writes no header, so a feed that did not answer in full is named on standard error
     // instead: an object stream with none of its rows reads as a quiet feed.
     if json {
+        for (name, n) in &evicted {
+            warn_evicted(&format!("logs: {name}"), pid, *n);
+        }
         for (name, e) in &cut {
             crate::cli::warn_unanswered(
                 "logs",
@@ -1458,6 +1500,9 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
             // output, exit 1 ([`crate::cli::note_output_failure`]).
             crate::cli::note_output_failure(&e);
             return ExitCode::SUCCESS;
+        }
+        if json {
+            warn_evicted("logs", pid, round.evicted);
         }
         if let Some(end) = round.end {
             if !json {

@@ -101,7 +101,12 @@ yields a signature line with no destination on it. Read it as evidence, not as a
 
 ### Where it lives
 
-The feed is held in the launcher's memory for the session's lifetime and read over a per-session
+The feed holds the last 500 decisions. A sandbox is refused, or told which keys it may use, as often
+as it cares to ask, so those two kinds give way first: a signature is evicted only by other
+signatures, or once signatures fill more than half of the feed. A read says how many earlier events
+are gone.
+
+It is held in the launcher's memory for the session's lifetime and read over a per-session
 control socket under the data directory that is **never bound into the cage**: so the agent can
 neither read the record of what it asked for nor amend it. Nothing is written to disk, and nothing
 is kept after the session exits, unless [`[observe] record`](../configuration/observe) is on:

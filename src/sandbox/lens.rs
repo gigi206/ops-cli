@@ -40,7 +40,7 @@
 //! for such a bind.
 //!
 //! The wire is line-based and minimal, one command per connection: `LOG` returns the retained events
-//! (a `dropped=` line when a `--follow` cursor fell behind the ring, a `head=` cursor, then one
+//! (a `dropped=` line when the ring evicted some the reader has not seen, a `head=` cursor, then one
 //! `event …` line each) then `ok`; `LOG after=<seq>` returns only events past that cursor. Every
 //! lens has one field that carries arbitrary text — a path, a command line, a key comment — and it
 //! is always emitted **last** and taken verbatim, so the spaces and `=` inside it can never be read
@@ -140,9 +140,10 @@ pub(crate) trait Event: Clone {
         Self: Sized;
 }
 
-/// The result of a `LOG` query: the events past the caller's cursor, how many fell off the ring
-/// before that cursor (surfaced, not silently dropped — a bursty agent between `--follow` polls),
-/// and the newest sequence number (the cursor to pass next time, even when `events` is empty).
+/// The result of a `LOG` query: the events past the caller's cursor, how many past it the ring no
+/// longer holds (surfaced, not silently dropped: a bursty agent between `--follow` polls, or a
+/// session older than its ring at the first read), and the newest sequence number (the cursor to
+/// pass next time, even when `events` is empty).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Snapshot<E> {
     pub(crate) events: Vec<E>,
@@ -158,6 +159,8 @@ pub(crate) struct Snapshot<E> {
 pub(crate) struct Ring<E> {
     inner: Mutex<Inner<E>>,
     cap: usize,
+    /// Which events give way first once the ring is full. See [`Ring::sparing`].
+    crowd: Option<fn(&E) -> bool>,
     /// Where every pushed event is also written, when the launch asked for a record. `None` is the
     /// default and the shape every lens had before: memory for the session's lifetime, and nothing
     /// after it. See [`Recorder`].
@@ -177,8 +180,28 @@ impl<E: Event> Ring<E> {
                 events: VecDeque::new(),
             }),
             cap: cap.max(1),
+            crowd: None,
             record: None,
         }
+    }
+
+    /// Keep a crowd out of half of the ring: once it is full, the oldest event `crowd` holds of is
+    /// evicted while such events fill more than half of it, and the oldest of the others after that.
+    ///
+    /// For a lens whose cage can produce one kind of event at will and at no cost. Evicted by age
+    /// alone, the events that matter would last only as long as the cage lets them. Either kind
+    /// may still fill the whole ring while there is little of the other.
+    pub(crate) fn sparing(mut self, crowd: fn(&E) -> bool) -> Self {
+        self.crowd = Some(crowd);
+        self
+    }
+
+    /// The position of the event a full ring evicts: the oldest, or the oldest on the side of
+    /// [`Ring::sparing`] that holds more than its half.
+    fn gives_way(&self, events: &VecDeque<E>) -> usize {
+        let Some(crowd) = self.crowd else { return 0 };
+        let crowded = events.iter().filter(|e| crowd(e)).count() > self.cap / 2;
+        events.iter().position(|e| crowd(e) == crowded).unwrap_or(0)
     }
 
     /// Attach the session record every push is also written to, or leave the ring memory-only when
@@ -189,8 +212,8 @@ impl<E: Event> Ring<E> {
         self
     }
 
-    /// Append one event, assigning the next sequence number and evicting the oldest if the ring is
-    /// full. `make` builds the event from the two things the ring stamps: its sequence number and
+    /// Append one event, assigning the next sequence number and evicting one if the ring is full
+    /// ([`Ring::gives_way`]). `make` builds the event from the two things the ring stamps: its sequence number and
     /// the wall-clock capture time in epoch milliseconds. Returns the assigned sequence number.
     ///
     /// `make` runs **while the ring is locked**, so it must do nothing but build the event. Anything
@@ -222,7 +245,8 @@ impl<E: Event> Ring<E> {
             let recorded = self.record.as_ref().map(|_| event.clone());
             g.events.push_back(event);
             while g.events.len() > self.cap {
-                g.events.pop_front();
+                let gone = self.gives_way(&g.events);
+                g.events.remove(gone);
             }
             (seq, recorded)
         };
@@ -232,10 +256,9 @@ impl<E: Event> Ring<E> {
         seq
     }
 
-    /// The events past `after`, plus the eviction gap and the newest sequence. `after = None` is a
-    /// tail read (the whole retained window; never reports a gap — a first read has nothing to
-    /// miss); `after = Some(cursor)` is a follow read (events with `seq > cursor`, reporting how
-    /// many between the cursor and the retained window were evicted unseen).
+    /// The events past `after`, how many past it were evicted, and the newest sequence number. With
+    /// no `after` it is a first read, whose cursor is the start of the session: what the ring no
+    /// longer holds is said there too, or a record without its beginning reads as all of it.
     pub(crate) fn snapshot(&self, after: Option<u64>) -> Snapshot<E> {
         let g = locked(&self.inner);
         let head = g.next_seq - 1;
@@ -246,13 +269,12 @@ impl<E: Event> Ring<E> {
             .filter(|e| e.seq() > cursor)
             .cloned()
             .collect();
-        // Saturating for the same reason the task feed's twin is: `a` is parsed straight off the
-        // wire with no ceiling, and `a + 1` at `u64::MAX` panics in debug and wraps in release into
-        // a `dropped=` count that was never true.
-        let dropped = match (after, g.events.front()) {
-            (Some(a), Some(oldest)) if oldest.seq() > a.saturating_add(1) => oldest.seq() - a - 1,
-            _ => 0,
-        };
+        // Every number up to `head` was given to one event, so what is past the cursor and not held
+        // was evicted, wherever in the window it stood. Saturating, because the cursor is parsed
+        // straight off the wire and may lie past `head`.
+        let dropped = head
+            .saturating_sub(cursor)
+            .saturating_sub(events.len() as u64);
         Snapshot {
             events,
             dropped,
@@ -1396,11 +1418,40 @@ mod tests {
         );
         assert_eq!(snap.head, 6);
 
-        // A tail read over the same evicted ring never claims a gap: a first read has nothing to
-        // have missed, however much fell off before it.
+        // A first read says how much of the session it does not show, which its reader cannot tell
+        // from a session that began where the window does.
         let tail = ring.snapshot(None);
-        assert_eq!(tail.dropped, 0);
+        assert_eq!(tail.dropped, 3);
         assert_eq!(tail.events.len(), 3);
+
+        // A cursor past the head misses nothing.
+        assert_eq!(ring.snapshot(Some(u64::MAX)).dropped, 0);
+    }
+
+    /// A ring that spares some events evicts the crowd's first, down to half of the ring, and says
+    /// how many are missing wherever they stood.
+    #[test]
+    fn a_crowd_evicts_the_events_it_is_kept_from_only_past_half_of_the_ring() {
+        let kept = |ring: &Ring<TestEvent>| {
+            let snap = ring.snapshot(None);
+            let tails: Vec<String> = snap.events.iter().map(|e| e.tail.clone()).collect();
+            (tails.join(" "), snap.dropped)
+        };
+        let ring = Ring::new(4).sparing(|e: &TestEvent| e.tail.starts_with('c'));
+        for tail in ["a1", "c1", "c2", "c3", "c4", "c5"] {
+            push_tail(&ring, tail);
+        }
+        assert_eq!(kept(&ring), ("a1 c3 c4 c5".to_string(), 2));
+        // The others take their half back from the crowd, and no more than their half.
+        for tail in ["a2", "a3", "a4"] {
+            push_tail(&ring, tail);
+        }
+        assert_eq!(kept(&ring), ("c4 c5 a3 a4".to_string(), 5));
+        // Alone, either side fills the ring.
+        for tail in ["c6", "c7"] {
+            push_tail(&ring, tail);
+        }
+        assert_eq!(kept(&ring), ("a3 a4 c6 c7".to_string(), 7));
     }
 
     /// A ring with no room would evict the event it was just handed, so `snapshot` could never
@@ -1456,9 +1507,9 @@ mod tests {
             push(&ring);
         }
 
-        // A tail read: the cursor, then one line per retained event, then `ok`. No gap is claimed.
+        // A first read: what the ring no longer holds, the cursor, one line per event, then `ok`.
         let reply = dispatch_log("LOG", &ring);
-        assert!(reply.starts_with("head=5\n"), "{reply}");
+        assert!(reply.starts_with("dropped=2\nhead=5\n"), "{reply}");
         assert!(reply.ends_with("ok\n"), "{reply}");
         assert_eq!(reply.lines().filter(|l| l.starts_with("event ")).count(), 3);
 

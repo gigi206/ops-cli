@@ -14,9 +14,9 @@
 //! session's lifetime, and dies with it.
 //!
 //! The wire protocol is the line-based one its siblings use (one command per connection): `LOG`
-//! returns the retained events (a `dropped=` line when a `--follow` cursor fell behind the ring, a
-//! `head=` cursor, then one `event …` line each) then `ok`; `LOG after=<seq>` returns only events
-//! past that cursor. The free-text `detail` is emitted **last** on an event line and taken verbatim
+//! returns the retained events (a `dropped=` line when the ring evicted some the reader has not
+//! seen, a `head=` cursor, then one `event …` line each) then `ok`; `LOG after=<seq>` returns only
+//! events past that cursor. The free-text `detail` is emitted **last** on an event line and taken verbatim
 //! by the reader; [`super::lens::sanitize_detail`] strips it of control characters first, so it can
 //! never inject a second line.
 
@@ -132,7 +132,9 @@ pub(crate) struct AgentRing {
 impl AgentRing {
     pub(crate) fn new(cap: usize) -> Self {
         AgentRing {
-            ring: super::lens::Ring::new(cap),
+            // A cage is refused, or told the keys it may use, as often as it asks and for nothing:
+            // what it signed is not evicted by either.
+            ring: super::lens::Ring::new(cap).sparing(|e: &AgentEvent| e.kind != AgentKind::Sign),
             notifier: None,
         }
     }
@@ -250,6 +252,23 @@ mod tests {
         assert_eq!(snap.events[0].detail, "deploy@example");
         assert_eq!(snap.events[1].kind, AgentKind::Refuse);
         assert_eq!(snap.events[1].detail, "an unlisted key");
+    }
+
+    /// What the cage signed outlasts whatever it is refused afterwards: a refusal costs it one
+    /// short message, and a record that forgot by age alone would let it push a signature out. The
+    /// first read says how many events are missing.
+    #[test]
+    fn a_run_of_refusals_does_not_evict_a_signature() {
+        let ring = AgentRing::new(AGENT_RING_CAP);
+        ring.push(AgentKind::Sign, "deploy@example");
+        for _ in 0..2 * AGENT_RING_CAP {
+            ring.push(AgentKind::Refuse, "an attempt to lock your agent");
+            ring.push(AgentKind::List, "offered deploy@example (0 withheld)");
+        }
+        let snap = ring.snapshot(None);
+        assert_eq!(snap.events.len(), AGENT_RING_CAP);
+        assert_eq!(snap.events[0].kind, AgentKind::Sign);
+        assert_eq!(snap.dropped, snap.head - AGENT_RING_CAP as u64);
     }
 
     /// The record of a credential channel is the wrong place for one entry to be able to write

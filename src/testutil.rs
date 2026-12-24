@@ -1697,7 +1697,7 @@ mod fixture_root_tests {
                 "launched without `HOME` or a data directory, where the launch stops before any \
                  config is read",
             ),
-            ("logs.rs", 32, NEITHER),
+            ("logs.rs", 33, NEITHER),
             ("net.rs", 1, SET_BY_SITE),
             ("netns.rs", 8, NEITHER),
             (

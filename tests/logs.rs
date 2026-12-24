@@ -321,6 +321,57 @@ fn the_ssh_agent_lens_reads_its_own_socket_and_renders_its_own_rows() {
     );
 }
 
+/// A session older than its ring says so at the first read, in the lens's own view and in the merged
+/// one: without it, a record that no longer holds its beginning reads as all of it. Under `--json`
+/// the stream has no line for it, so standard error says it.
+#[test]
+fn a_first_read_says_how_many_events_the_ring_no_longer_holds() {
+    let (data, project) = (TmpDir::new("l"), TmpDir::new("l"));
+    let child = Standin::new();
+    common::write_session_record(data.path(), child.pid(), "project", project.path());
+    serve_reply(
+        data.path(),
+        "ssh-agent",
+        child.pid(),
+        "dropped=7\nhead=8\nevent seq=8 at=1700000000123 kind=sign detail=deploy@example\nok\n"
+            .to_string(),
+    );
+    let pid = child.pid().to_string();
+    let rows: [(&[&str], &str); 2] = [
+        (
+            &["ssh-agent", "logs", &pid],
+            "(7 earlier event(s) evicted from the ring before this read)",
+        ),
+        (
+            &["logs", &pid],
+            "ssh: 7 earlier event(s) evicted from its ring before this read",
+        ),
+    ];
+    for (args, said) in rows {
+        let run = |json: &[&str]| {
+            let out = run_view(
+                Command::new(env!("CARGO_BIN_EXE_sbx"))
+                    .args(args)
+                    .args(json)
+                    .env("XDG_DATA_HOME", data.path()),
+            );
+            assert!(out.status.success(), "{args:?} {json:?}: {out:?}");
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let (human, _) = run(&[]);
+        assert!(human.contains(said), "{args:?}: {human}");
+        let (stream, err) = run(&["--json"]);
+        assert_eq!(stream.lines().count(), 1, "{args:?}: {stream}");
+        assert!(
+            err.contains(&format!("7 earlier event(s) of session {pid} were evicted")),
+            "{args:?}: {err}"
+        );
+    }
+}
+
 /// `--follow` is the half of the view a single read never exercises, and the half where a mistake
 /// is silent: the cursor it carries forward, the gap it admits to when the ring moved on without it,
 /// and how it decides the session is over. All three are asserted from the outside — the cursor by

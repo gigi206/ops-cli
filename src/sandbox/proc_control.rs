@@ -15,7 +15,7 @@
 //! bind shows the data dir to the cage anyway, are the same as for every lens ([`super::lens`]).
 //!
 //! The wire protocol is line-based and minimal (one command per connection): `LOG` returns the
-//! retained events (a `dropped=` line when a `--follow` cursor fell behind the ring, a `head=` cursor,
+//! retained events (a `dropped=` line when the ring evicted some of them unseen, a `head=` cursor,
 //! then one `event …` line each) then `ok`; `LOG after=<seq>` returns only events past that cursor.
 //! The observed command carries spaces, so it is emitted **last** on an event line and taken verbatim
 //! by the reader; the observer sanitises it of control characters, so it can never inject a second

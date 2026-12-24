@@ -120,6 +120,11 @@ fs logs` and `sbx ssh-agent logs` hold to the same rule; `sbx net logs` names a 
 did not arrive in full and exits 1, and its `--follow` names it each time it stops answering and
 asks again from the same cursor.
 
+A lens keeps a bounded number of events in memory, and says when it no longer holds all of them:
+the first read and each `--follow` poll give the number of earlier events that were evicted, in the
+view or, under `--json`, on standard error. The same holds for `sbx proc logs`, `sbx fs logs` and
+`sbx ssh-agent logs`. [`[observe] record`](../configuration/observe) keeps what the ring lets go of, up to the size it stops at.
+
 At the first read, a feed that did not answer in full while another feed answered is shown as such,
 in the header or, under `--json`, on standard error, and `--follow` asks it again from the start of
 its ring, showing its events once a poll gets them whole. A view where no feed answered in full at

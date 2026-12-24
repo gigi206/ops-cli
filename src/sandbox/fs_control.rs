@@ -16,7 +16,7 @@
 //! ([`super::lens::Recorder`]).
 //!
 //! The wire protocol is line-based and minimal (one command per connection): `LOG` returns the retained
-//! events (a `dropped=` line when a `--follow` cursor fell behind the ring, a `head=` cursor, then one
+//! events (a `dropped=` line when the ring evicted some of them unseen, a `head=` cursor, then one
 //! `event …` line each) then `ok`; `LOG after=<seq>` returns only events past that cursor. A path
 //! carries spaces (and a Linux filename may even carry a newline), so it is emitted **last** on an event
 //! line and taken verbatim by the reader; [`FsRing::push`] sanitises it of control characters, so it
