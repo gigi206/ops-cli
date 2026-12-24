@@ -36,6 +36,8 @@ pub(crate) const CREDENTIAL: &str = "the distribution registry";
 /// exist, so a resolver plugin that itself reaches one has nothing to reach here. Passing the empty
 /// set rather than pretending otherwise means such a plugin fails with its own message instead of
 /// resolving to something unexpected.
+///
+/// The error says which credential did not resolve, so a caller prints it as it is.
 pub(crate) fn credential(
     cfg: &crate::config::Resolved,
     project_root: &std::path::Path,
@@ -52,6 +54,12 @@ pub(crate) fn credential(
         &[],
     )
     .map(Some)
+    .map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("cannot resolve the `distro` registry credential: {e}"),
+        )
+    })
 }
 
 /// The line that reports a failure to provision or roll an image, as a terminal is to show it.

@@ -1294,9 +1294,7 @@ fn upgrade_distro(
         match sandbox::distro::credential(cfg, cwd, &bwrap.path) {
             Ok(c) => c,
             Err(e) => {
-                diag::error(&format!(
-                    "sbx: cannot resolve the `distro` registry credential: {e}"
-                ));
+                diag::error(&format!("sbx: {e}"));
                 return false;
             }
         }

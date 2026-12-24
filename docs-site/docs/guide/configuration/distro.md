@@ -198,11 +198,15 @@ plugin's own scheme), resolved by the same resolver. A password written in a con
 password in the shell history, the backup and the diff.
 
 It resolves to `<username>:<password>`, which is what a registry's token service exchanges
-for a token. Three properties are worth stating, because they are what the code is shaped
+for a token. Four properties are worth stating, because they are what the code is shaped
 around:
 
 - **Host-side.** It is resolved before the cage exists and never bound into it. A credential
   the cage could read is a credential every program in the cage has.
+- **Only to ask the registry.** It is resolved when a launch has an image to fetch, or a tag no
+  lock pins yet, and at each `sbx upgrade` of the image. A launch on an image already unpacked needs
+  no variable set and unlocks no vault. One that does have to ask stops when the credential does not
+  resolve, and never asks without it.
 - **On the token request only.** Once the registry has issued a token, that token is what
   every later request carries. The credential itself never reaches the registry's blob
   storage or its CDN.

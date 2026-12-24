@@ -1352,15 +1352,6 @@ fn prepare_engines(
                 return Err(ExitCode::FAILURE);
             }
         };
-        let credential = match super::distro::credential(&cfg, &cwd, &bwrap) {
-            Ok(c) => c,
-            Err(e) => {
-                crate::diag::error(&format!(
-                    "sbx: cannot resolve the `distro` registry credential: {e}"
-                ));
-                return Err(ExitCode::FAILURE);
-            }
-        };
         // The shared store, physically, for the forwarder the build cage runs under an allowlist.
         let nix_store_src = crate::store::physical_path(&layout, std::path::Path::new("/nix"));
         // A `run` list turns the base into this project's own userland. The context is assembled
@@ -1389,7 +1380,7 @@ fn prepare_engines(
             &locator,
             &lock,
             &holder,
-            credential.as_deref(),
+            &|| super::distro::credential(&cfg, &cwd, &bwrap),
             build.as_ref(),
         ) {
             Ok(root) => userland.distro = Some(root),

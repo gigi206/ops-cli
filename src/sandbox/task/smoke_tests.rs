@@ -94,7 +94,13 @@ fn engine_on(
     if let Some(locator) = distro {
         let lock = data.path().join("distro.lock");
         match crate::sandbox::distro::store::provision(
-            &layout, &bwrap, locator, &lock, "smoke000", None, None,
+            &layout,
+            &bwrap,
+            locator,
+            &lock,
+            "smoke000",
+            &|| Ok(None),
+            None,
         ) {
             Ok(image) => userland.distro = Some(image),
             Err(e) if crate::sandbox::distro::registry::tests::transient(&e) => {
