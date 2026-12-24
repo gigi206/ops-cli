@@ -139,6 +139,10 @@ include!("testurl.rs");
 // suites.
 include!("testgit.rs");
 
+// An executable a test writes for another program to start, one definition shared with the
+// integration suites.
+include!("testexec.rs");
+
 /// Whether `path` lies under the root of the fixtures, and so is a test's own rather than one of
 /// whoever runs the suite.
 pub(crate) fn is_a_fixtures(path: &Path) -> bool {
@@ -223,13 +227,11 @@ pub(crate) fn result_past_etxtbsy<T>(
     panic!("{what}: the file stayed held open for writing by another thread");
 }
 
-/// Write `body` as an executable `/bin/sh` script at `path`, a stand-in for a program sbx runs.
-/// Run it past the `ETXTBSY` [`past_etxtbsy`] describes.
+/// Write `body` as an executable `/bin/sh` script at `path`, a stand-in for a program sbx runs,
+/// through [`write_executable`]. A test that can retry its start still does so, past the `ETXTBSY`
+/// [`past_etxtbsy`] describes: a filesystem that grants no lease gives that wait nothing to ask.
 pub(crate) fn write_script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("the stand-in is writable");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-        .expect("the stand-in is executable");
+    write_executable(path, &format!("#!/bin/sh\n{body}\n"));
 }
 
 /// The names whose value a preamble changes for the command it `exec`s: every word of its script is
@@ -1872,6 +1874,55 @@ mod fixture_root_tests {
                 (count > 0).then_some((name, count))
             })
             .collect()
+    }
+
+    /// The wait on an executable just written, made on its own and by [`write_executable`], proved on
+    /// a file it must not run: held open for writing, the file is refused an exec, and once the wait
+    /// returns the exec goes through.
+    #[test]
+    fn a_file_held_open_for_writing_is_waited_out_without_being_run() {
+        use super::{sh_word, wait_out_writers, write_executable};
+        use std::os::fd::AsRawFd as _;
+        let dir = TmpDir::new();
+        let (path, trace) = (dir.join("s"), dir.join("ran"));
+        let text = format!("#!/bin/sh\necho ran > {}\nexit 7\n", sh_word(&trace));
+        write_executable(&path, &text);
+        // Asked here and not through the wait, which takes a refusal of this kind for its answer.
+        let free = std::fs::File::open(&path).expect("open the script");
+        // SAFETY: `free` owns the descriptor for both calls, and neither touches memory.
+        let lease =
+            |kind: libc::c_int| unsafe { libc::fcntl(free.as_raw_fd(), libc::F_SETLEASE, kind) };
+        if lease(libc::F_RDLCK) != 0 {
+            skip_incapable!("skipping: the filesystem of {path:?} grants no lease");
+            return;
+        }
+        lease(libc::F_UNLCK);
+        let run = || std::process::Command::new(&path).status();
+        let waits: [(&str, &dyn Fn()); 2] = [
+            ("the wait", &|| wait_out_writers(&path)),
+            ("the write", &|| write_executable(&path, &text)),
+        ];
+        for (what, wait) in waits {
+            let writer = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("hold the script open for writing");
+            assert_eq!(
+                run().err().and_then(|e| e.raw_os_error()),
+                Some(libc::ETXTBSY),
+                "a held-open executable must be refused, or this proves nothing"
+            );
+            let holder = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                drop(writer);
+            });
+            wait();
+            assert!(!trace.exists(), "{what} must not run the file");
+            let ran = run().map(|status| status.code());
+            assert_eq!(ran.ok().flatten(), Some(7), "{what} left the file held");
+            std::fs::remove_file(&trace).expect("the run left its trace");
+            holder.join().expect("the writer let go");
+        }
     }
 
     /// [`counted_under`] `tests/`, outside `tests/common`.

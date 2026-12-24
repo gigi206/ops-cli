@@ -696,6 +696,10 @@ pub fn toml_text(text: &str) -> String {
 // A fixture path as a `file://` URL, one definition shared with the unit tests.
 include!("../../src/testurl.rs");
 
+// An executable a test writes for another program to start, one definition shared with the unit
+// tests.
+include!("../../src/testexec.rs");
+
 /// What a `--json` verb printed on stdout, parsed.
 ///
 /// A document that does not parse fails the test with the exit status and both streams. The parse

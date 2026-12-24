@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::proc_policy::ProcMode;
 use crate::sandbox::locks::{locked, write_locked};
-use crate::testutil::{TmpDir, sh_word};
+use crate::testutil::{TmpDir, sh_word, write_executable};
 
 /// Hold `path`'s inode the way the lens holds a probe: an `O_PATH` descriptor, opened by the
 /// syscall.
@@ -3778,84 +3778,8 @@ fn settle_script(path: &std::path::Path) {
     );
 }
 
-/// Write `text` as the executable at `path`, for a cage to run: past the same `ETXTBSY`, which
-/// nothing retries there, and without running it, since it is made to do its work in that cage.
-fn write_for_a_cage(path: &std::path::Path, text: &str) {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::write(path, text).expect("write a script");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("its mode");
-    wait_out_writers(path);
-}
-
-/// Wait until nothing holds the file at `path` open for writing.
-///
-/// The kernel refuses a read lease with `EAGAIN` while a file is open for writing anywhere, which
-/// is what it refuses an exec for. The lease is given back before the descriptor is closed, since a
-/// copy of it in another test's fork would hold the lease past the close. A filesystem that grants
-/// no lease cannot be asked, and the exec is left to meet the race.
-fn wait_out_writers(path: &std::path::Path) {
-    use std::os::fd::AsRawFd as _;
-    let file = std::fs::File::open(path).expect("open what was just written");
-    // SAFETY: `file` owns the descriptor for both calls, and neither touches memory.
-    let lease =
-        |kind: libc::c_int| unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, kind) };
-    for _ in 0..100 {
-        if lease(libc::F_RDLCK) == 0 {
-            lease(libc::F_UNLCK);
-            return;
-        }
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("{} stayed held open for writing", path.display());
-}
-
-/// The wait on a file that is not run is proved as the one on the shim is: held open for writing,
-/// the file is refused an exec, and once the wait returns the exec goes through.
-#[test]
-fn a_file_held_open_for_writing_is_waited_out_without_being_run() {
-    need_host_programs!("/bin/sh");
-    use std::os::fd::AsRawFd as _;
-    let dir = TmpDir::new();
-    let (path, trace) = (dir.join("s"), dir.join("ran"));
-    write_for_a_cage(
-        &path,
-        &format!("#!/bin/sh\necho ran > {}\nexit 7\n", sh_word(&trace)),
-    );
-    // Asked here and not through the wait, which takes a refusal of this kind for its answer.
-    let free = std::fs::File::open(&path).expect("open the script");
-    // SAFETY: `free` owns the descriptor for both calls, and neither touches memory.
-    let lease =
-        |kind: libc::c_int| unsafe { libc::fcntl(free.as_raw_fd(), libc::F_SETLEASE, kind) };
-    if lease(libc::F_RDLCK) != 0 {
-        skip_incapable!("skipping: the filesystem of {path:?} grants no lease");
-        return;
-    }
-    lease(libc::F_UNLCK);
-    let writer = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .expect("hold the script open for writing");
-    let run = || std::process::Command::new(&path).status();
-    assert_eq!(
-        run().err().and_then(|e| e.raw_os_error()),
-        Some(libc::ETXTBSY),
-        "a held-open executable must be refused, or this proves nothing"
-    );
-
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
-        drop(writer);
-    });
-    wait_out_writers(&path);
-    assert!(!trace.exists(), "the wait must not run the file");
-    assert_eq!(run().expect("the writer let go").code(), Some(7));
-}
-
-/// The wait above is what keeps the tests below deterministic, so it is proved rather than
-/// assumed: a descriptor held open for writing does refuse the exec, and releasing it lets the
+/// The wait [`spawn_shim`] makes is what keeps the tests below deterministic, so it is proved rather
+/// than assumed: a descriptor held open for writing does refuse the exec, and releasing it lets the
 /// very same spawn through.
 #[test]
 fn a_shim_held_open_for_writing_is_waited_out_rather_than_failed() {
@@ -4844,7 +4768,7 @@ fn a_handler_is_asked_of_every_file_the_kernel_reaches() {
     }
     let script = |name: &str, line: &str| -> String {
         let path = dir.join(name);
-        write_for_a_cage(&path, &format!("#!{line}\nexit 7\n"));
+        write_executable(&path, &format!("#!{line}\nexit 7\n"));
         path.to_str().expect("utf-8 script path").to_string()
     };
     let handler = |interpreter: &str, extension: &str| {
@@ -4868,7 +4792,7 @@ fn a_handler_is_asked_of_every_file_the_kernel_reaches() {
     let vm = [handler("/opt/vm/run", "app")];
     let relayed = [handler(&relay, "blob")];
     let blob = dir.join("data.blob");
-    write_for_a_cage(&blob, "exit 7\n");
+    write_executable(&blob, "exit 7\n");
     let blob = blob.to_str().expect("utf-8 path");
     for (what, payload, denied, rules, named) in [
         (
@@ -6514,7 +6438,7 @@ fn a_denied_interpreter_does_not_run_behind_self_from_a_nested_pid_namespace() {
     let ours = TmpDir::new();
     let script = |name: &str, text: String| {
         let path = ours.join(name);
-        write_for_a_cage(&path, &text);
+        write_executable(&path, &text);
         path
     };
     let first = script("a", "exit 3\n".to_string());
@@ -6581,7 +6505,7 @@ fn an_exec_behind_self_whose_entry_cannot_be_told_is_refused() {
     let ours = TmpDir::new();
     let script = |name: &str, text: String| {
         let path = ours.join(name);
-        write_for_a_cage(&path, &text);
+        write_executable(&path, &text);
         path
     };
     let first = script("a", "exit 3\n".to_string());
@@ -6704,10 +6628,10 @@ fn a_denied_interpreter_does_not_run_behind_a_link_the_cage_mounted_over_self() 
     };
     let ours = TmpDir::new();
     let held = ours.join("held");
-    write_for_a_cage(&held, "exit 3\n");
+    write_executable(&held, "exit 3\n");
     let fake = ours.join("fake");
     std::fs::create_dir_all(fake.join("fd")).expect("the directory the link leads to");
-    write_for_a_cage(&fake.join("fd/7"), "#!/bin/bash\nexit 7\n");
+    write_executable(&fake.join("fd/7"), "#!/bin/bash\nexit 7\n");
     let link = ours.join("link");
     std::os::unix::fs::symlink(&fake, &link).expect("the link to mount");
     let elsewhere_proc = ours.join("p2");
@@ -6753,7 +6677,7 @@ fn a_denied_interpreter_does_not_run_behind_a_link_the_cage_mounted_over_self() 
     for (name, before, over, cwd, target) in forms {
         let outer = ours.join(&format!("outer-{name}"));
         // The mounted link is what the kernel follows, checked in the cage before the exec.
-        write_for_a_cage(
+        write_executable(
             &outer,
             &format!(
                 "#!/bin/sh\nexec 7< {}\n{before}{python} -I -c {} {} {} || exit $?\n\
@@ -7819,7 +7743,7 @@ fn cage_with_a_nested_chain(
     let (up, ns) = (dir.join("third-up"), dir.join("ns"));
     let script = |name: &str, body: String| {
         let path = dir.join(name);
-        write_for_a_cage(&path, &format!("#!/bin/sh\n{body}"));
+        write_executable(&path, &format!("#!/bin/sh\n{body}"));
         path
     };
     let third = script(
