@@ -82,9 +82,11 @@ sbx app export <name> [--out <file>]
 ```
 
 Writes a named app out as a portable profile: to **stdout** by default (composable and
-clobber-safe), or `--out <file>`. An imported profile is emitted **verbatim**; an inline
+clobber-safe), or `--out <file>`. An imported profile is emitted **verbatim**, without what a
+project's own `[app.<name>]` adds to it (the rules `--net-learn` wrote there included); an inline
 `[app.<name>]` is serialized to a minimal profile, **as authored** (security fields and
-all, import is the trust act, not export). The exported file re-imports identically.
+all, import is the trust act, not export). The exported file re-imports identically, provided it
+has a `cmd`.
 
 ```sh
 sbx app export claude-code > my-claude.toml

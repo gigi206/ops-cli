@@ -65,9 +65,11 @@ direction (`"global"` → `"project"`, more isolation) is allowed. See
 
 ## What is per-app vs per-project
 
-Only the **home** (and its sibling synthetic `/etc`) becomes app-scoped. The
-per-project **store** (`/nix`), the nixpkgs/tools locks, and the mise-config staging
-stay **project-scoped** (shared across an app and the project shell). So per-app *home*
+Only the **home** (with its sibling synthetic `/etc`) and the app's own
+[nixpkgs lock](../configuration/nixpkgs) are app-scoped. The per-project **store** (`/nix`), the
+tools lock, and the mise-config staging stay **project-scoped** (shared across an app and the
+project shell), and so does the nixpkgs lock of a trusted project that pins its own channel. So
+per-app *home*
 isolation is not per-app *store* isolation: a consciously accepted, same-uid,
 self-harm-class residual. What that costs you is spelled out in [the store an agent
 writes into is shared by the project's
@@ -90,7 +92,7 @@ app's mise install storage into two pools:
 | Pool | Location | Holds | Scope |
 |---|---|---|---|
 | **app-global** | `<data>/apps/<name>/home/.local/share/mise` | the app's own `[packages] mise:` tools | shared across projects |
-| **per-project** | `<data>/projects/<id>/apps/<name>/mise` | the agent's `nix:`-via-mise self-equips and the project's `mise.toml` tools | per-project, `/nix`-aligned |
+| **per-project** | `<data>/projects/<id>/apps/<name>/mise` | every mise tool the agent equips itself, `nix:` or not, and the project's `mise.toml` tools | per-project, `/nix`-aligned |
 
 So when a global app runs `mise use nix:<tool>` in project A, the install lands in A's
 per-project pool (aligned with A's `/nix`). In project B, mise correctly sees it as
@@ -98,8 +100,8 @@ not-installed and rebuilds into B's store: a **clean per-project rebuild**, not 
 app-global record pointing at A's store (the "active but absent" failure this split
 removes). The app's own `[packages] mise:` tools stay in the shared app-global pool
 (installed once, reused everywhere). [`sbx app show <name>`](../cli/app#inspecting-an-app)
-surfaces both, the app-global tools under `disk`, the per-project self-equips under
-`per-project self-equips`.
+surfaces both, the app-global tools under `packages` (and `installed (undeclared)` for one no
+layer declares), the per-project self-equips under `per-project self-equips`.
 
 This is **automatic**, no config field, and it applies only to a `"global"`-scope app (a
 `"project"`-scope app already roots its mise data under its per-project home). One residual
