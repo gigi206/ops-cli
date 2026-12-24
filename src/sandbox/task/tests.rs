@@ -1758,6 +1758,42 @@ fn an_invocation_failing_before_its_command_keeps_the_previous_artifact() {
     );
 }
 
+/// An invocation stopped before its command started wrote nothing, and names no output: what the
+/// directory holds is an earlier invocation's, which its caller would take for this one's.
+#[test]
+fn an_invocation_stopped_before_its_command_names_no_output() {
+    let root = crate::testutil::TmpDir::new();
+    let mut task = task();
+    task.output = true;
+    task.secrets = Vec::new();
+    let engine = engine_with_project(root.path(), vec![task.clone()]);
+    let earlier = engine.claim_output(&task).expect("an earlier claim");
+    earlier.prepare().expect("prepare the directory");
+    std::fs::write(earlier.dir.join("dump.sql"), b"yesterday").expect("write");
+    let dir = earlier.dir.clone();
+    drop(earlier);
+
+    let id = next_invocation();
+    let params = values(&[("sql", "SELECT one")]);
+    let admitted = engine
+        .admit("db-query", &params, &BTreeMap::new(), id, false)
+        .expect("the admission");
+    locked(&engine.running)
+        .get_mut(&id)
+        .expect("the live entry")
+        .stop = true;
+    let outcome = engine
+        .run_admitted("db-query", admitted)
+        .expect("a stopped invocation has an outcome");
+
+    assert!(outcome.stopped, "{outcome:?}");
+    assert_eq!(outcome.output, None, "nothing ran, so nothing was written");
+    assert_eq!(
+        std::fs::read(dir.join("dump.sql")).expect("the earlier artifact"),
+        b"yesterday"
+    );
+}
+
 /// Two sessions of one project each run their own engine, in their own process, over one output
 /// tree: the second claim of a task's directory is refused while the first holds it, through a
 /// lock no cage is shown, and the hold is released with the claim.

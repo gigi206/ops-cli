@@ -337,7 +337,8 @@ pub(crate) struct TaskOutcome {
     ///
     /// The path is predictable — one directory per task — so a caller could know it without being
     /// told; reporting it anyway is what makes "the operation produced something" visible at the
-    /// point of use rather than something to go and check.
+    /// point of use rather than something to go and check. `None` too for an invocation stopped
+    /// before its command started: what is there is an earlier one's.
     pub(crate) output: Option<(String, u64)>,
     /// The `execve`s `spawn` refused during this invocation, if any — each as the program that
     /// reached and the program it reached for.
@@ -1002,7 +1003,7 @@ impl TaskEngine {
                 &needles,
                 &placeholder,
             ),
-            output: output.map(|o| {
+            output: output.filter(|_| raw.launched).map(|o| {
                 let size = o.size();
                 (format!("{TASK_OUT_AGENT}/{}", task.name), size)
             }),
@@ -1253,6 +1254,7 @@ impl TaskEngine {
         // means nothing ran.
         if self.stop_requested(invocation) {
             return Ok(RawOutput {
+                launched: false,
                 exit: STOPPED_EXIT,
                 stdout: Vec::new(),
                 stderr: Vec::new(),
@@ -1307,6 +1309,7 @@ impl TaskEngine {
         let (status, timed_out, stopped) = waited?;
         let ((stdout, out_cut), (stderr, err_cut)) = streams?;
         Ok(RawOutput {
+            launched: true,
             exit: super::launch::status_code(status),
             stdout,
             stderr,
@@ -2470,6 +2473,9 @@ impl Drop for RunGuard {
 
 /// The unsubstituted capture of one invocation, internal to the engine.
 struct RawOutput {
+    /// Whether the command was started. Not when a stop came first: the invocation then wrote
+    /// nothing, and its output directory still holds what an earlier one left.
+    launched: bool,
     exit: i32,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
