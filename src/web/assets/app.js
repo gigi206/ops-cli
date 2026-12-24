@@ -1116,9 +1116,11 @@ async function write(draft, trust, button) {
     if (text) await drawRoute();
     else await drawSaved();
     const said = [...done.stops.map((stop) => `A launch now stops: ${stop}`), ...done.notes.filter((note) => !outcome.notes.includes(note))];
-    if (said.length) inform(done.trusted ? "Saved and trusted" : "Saved", said);
-    else if (done.trusted || !draft.file.gated) toast(done.trusted ? "Saved and trusted" : "Saved");
-    else toast(overview.trust === "changed" ? "Saved. A launch stops until you approve it." : "Saved. Review it to trust it.", true);
+    const keeps = keepsFormer(draft.target);
+    const saved = done.trusted ? "Saved and trusted" : "Saved";
+    if (said.length) inform(saved, [...said, keeps].filter(Boolean));
+    else if (done.trusted || !draft.file.gated) toast(keeps ? `${saved}. ${keeps}` : saved, Boolean(keeps));
+    else toast([saved, overview.trust === "changed" ? "A launch stops until you approve it" : "Review it to trust it", keeps].filter(Boolean).join(". ").replace(/\.?$/, "."), true);
   } catch (e) {
     draft.problem = e;
     drawFile();
@@ -1127,6 +1129,15 @@ async function write(draft, trust, button) {
   }
   // The button is drawn anew: the keyboard goes on from the page.
   if (document.activeElement === document.body) $(".page")?.focus({ preventScroll: true });
+}
+
+/** What the sessions that run now make of a change in the file of `target`: a session reads its
+ * settings once, when it starts. Nothing where none of them read that file. */
+function keepsFormer({ kind, name }) {
+  const reads = { app: (session) => session.app === name, project: (session) => session.project === project }[kind];
+  const running = (live?.sessions ?? []).filter(reads ?? (() => true));
+  if (!running.length) return undefined;
+  return running.length === 1 ? `${running[0].name} runs now, and keeps the settings it started with.` : `The ${running.length} sessions that run now keep the settings they started with.`;
 }
 
 /** Draw what a save changes of the page on screen, and leave the rest where it is. */
@@ -1198,7 +1209,7 @@ function drawFrame() {
       h("a", { class: "trust waits asks", href: "#/requests", hidden: true }),
       h("span", { class: "chip" }),
       h("div", { class: "spacer" }),
-      h("button", { class: "button finder", type: "button", onclick: find, "aria-label": "Find a setting" }, h("b", { "aria-hidden": "true" }, "Find"), h("span", {}, "Find a setting"), h("kbd", {}, "Ctrl K")),
+      h("button", { class: "button finder", type: "button", onclick: find, "aria-label": "Find a page or a setting" }, h("b", { "aria-hidden": "true" }, "Find"), h("span", {}, "Find a page or a setting"), h("kbd", {}, "Ctrl K")),
       themeButton()),
     h("div", { class: "moved", role: "status", hidden: true }),
     h("nav", { class: "map", id: "map", "aria-label": "Settings" }),
@@ -1212,29 +1223,48 @@ function drawFrame() {
 
 const themeButton = () => h("button", { class: "quiet theme", type: "button", onclick: switchTheme, "aria-label": "Switch between light and dark" }, "Theme");
 
+/** The pages the map leads to beside the settings, by the heading they stand under there: the page a
+ * route has, its name, what else a person may look it up by, and the routes that are part of it. */
+const PAGES = {
+  "": [
+    { page: "home", title: "Overview", words: "home summary project" },
+    { page: "trust", title: "Trust", words: "approve review" },
+    { page: "checks", title: "Checks", words: "test doctor allowed credentials machine" },
+    { page: "upgrade", title: "Upgrades", words: "update versions roll" },
+    { page: "storage", title: "Storage", words: "disk space clean volume gc" },
+  ],
+  Running: [
+    { page: "sessions", title: "Sessions", words: "running finished stop activity output logs", holds: ["activity", "start", "terminal"] },
+    { page: "requests", title: "Requests", words: "pending waiting allow deny answer" },
+    { page: "connections", title: "Connections", words: "network statistics addresses counters" },
+  ],
+  Library: [
+    { page: "apps", title: "Apps", words: "agents" },
+    { page: "bundles", title: "Bundles", words: "" },
+    { page: "groups", title: "Network groups", words: "" },
+    { page: "plugins", title: "Plugins", words: "stores install sign" },
+  ],
+};
+const pageLink = (page) => `#/${page === "home" ? "" : page}`;
+
 function drawMap() {
   const scope = route.scope ?? { kind: "project" };
   const link = (href, label, here, extra) => h("a", { href, "aria-current": here ? "page" : null }, label, extra);
   const groups = Map.groupBy(sectionsOf(scope), (section) => section.group);
   const number = (n) => h("span", { class: "count" }, n);
+  const now = (...runs) => runs.map((run) => h("span", { class: "count", "data-live": run }));
+  const beside = {
+    trust: overview.trust && overview.trust !== "trusted" && h("span", { class: "dot", title: "Waits for you" }),
+    upgrade: now("rolling"), storage: now("cleaning", "moving"), sessions: now("sessions"), requests: now("requests"),
+    apps: number(allApps().length), bundles: number(overview.bundles.length), groups: number(overview.groups.length), plugins: now("acting"),
+  };
+  const pages = (heading) => h("section", {}, heading && h("h2", {}, heading),
+    PAGES[heading].map(({ page, title, holds }) => link(pageLink(page), title, route.page === page || holds?.includes(route.page), beside[page])));
   $(".map").replaceChildren(
-    h("section", {},
-      link("#/", "Overview", route.page === "home"),
-      link("#/trust", "Trust", route.page === "trust", overview.trust && overview.trust !== "trusted" && h("span", { class: "dot", title: "Waits for you" })),
-      link("#/checks", "Checks", route.page === "checks"),
-      link("#/upgrade", "Upgrades", route.page === "upgrade", h("span", { class: "count", "data-live": "rolling" })),
-      link("#/storage", "Storage", route.page === "storage", ["cleaning", "moving"].map((run) => h("span", { class: "count", "data-live": run })))),
-    h("section", {}, h("h2", {}, "Running"),
-      link("#/sessions", "Sessions", ["sessions", "activity", "start", "terminal"].includes(route.page), h("span", { class: "count", "data-live": "sessions" })),
-      link("#/requests", "Requests", route.page === "requests", h("span", { class: "count", "data-live": "requests" })),
-      link("#/connections", "Connections", route.page === "connections")),
+    pages(""), pages("Running"),
     ...[...groups].map(([group, sections]) => h("section", {}, h("h2", {}, group),
       sections.map((section) => link(linkTo(scope, section.id), section.title, route.page === "edit" && route.section === section.id)))),
-    h("section", {}, h("h2", {}, "Library"),
-      link("#/apps", "Apps", route.page === "apps", number(allApps().length)),
-      link("#/bundles", "Bundles", route.page === "bundles", number(overview.bundles.length)),
-      link("#/groups", "Network groups", route.page === "groups", number(overview.groups.length)),
-      link("#/plugins", "Plugins", route.page === "plugins", h("span", { class: "count", "data-live": "acting" }))),
+    pages("Library"),
     h("section", { class: "in-map" }, themeButton()));
   drawWaiting();
 }
@@ -1412,12 +1442,16 @@ async function drawHome() {
       h("h2", {}, overview.trust === "changed" ? "This project's settings changed since you approved them" : "This project's settings wait for your approval"),
       h("p", {}, overview.trust === "changed" ? "A launch stops until you approve them again. Below is what applies without them." : "Until then sbx sets aside what they ask for. Below is what applies without them."),
       h("a", { class: "button", href: "#/trust" }, "Review them")),
-    drawSums(view, { kind: "project" }),
-    warnings.length > 0 && h("details", { class: "more section-title" }, h("summary", {}, count(warnings.length, "warning")), h("ul", { class: "notice" }, warnings.map((line) => h("li", {}, line)))),
-    h("h2", { class: "section-title" }, "Apps"),
-    allApps().length
-      ? h("div", { class: "names" }, allApps().map((name) => nameLink(scopeOfApp(name))))
-      : h("p", { class: "lead" }, "No app is installed yet. ", h("a", { href: "#/apps" }, "Add the first one")),
+    h("div", { class: "two" },
+      h("div", {},
+        drawSums(view, { kind: "project" }),
+        warnings.length > 0 && h("details", { class: "more section-title" }, h("summary", {}, count(warnings.length, "warning")), h("ul", { class: "notice" }, warnings.map((line) => h("li", {}, line))))),
+      h("section", { "aria-label": "Apps" },
+        h("h2", { class: "section-title" }, "Apps"),
+        // What runs comes first, for the others may be behind a button.
+        allApps().length
+          ? firstOf(allApps().sort((a, b) => Boolean(runningOf(b)) - Boolean(runningOf(a))).map((name) => appRow(name, view.apps)), "app")
+          : h("p", { class: "lead" }, "No app is installed yet. ", h("a", { href: "#/apps" }, "Add the first one")))),
   ];
 }
 
@@ -1428,20 +1462,51 @@ const allApps = () => [...new Set([...overview.apps, ...appsHere()])].sort();
 const scopeOfApp = (name) => ({ kind: !overview.apps.includes(name) && appsHere().includes(name) ? "here" : "app", name });
 const nameLink = (scope) => h("a", { href: linkTo(scope, null) }, scope.name, scope.kind === "here" && h("small", {}, " in this project alone"));
 
+/** How many sessions of the app `name` run now, in words, the ones of this project first. */
+function runningOf(name) {
+  const its = (live?.sessions ?? []).filter((session) => session.app === name);
+  const here = its.filter((session) => session.project === project).length;
+  return [here && `${here} running`, its.length > here && `${its.length - here} running elsewhere`].filter(Boolean).join(", ");
+}
+
+/** An app: what it starts, whether it runs now, and what can be done with it. `apps` holds the command
+ * of each app a launch knows: one that is not saved yet is not there. */
+function appRow(name, apps) {
+  const scope = scopeOfApp(name);
+  const known = apps.find((app) => app.name === name);
+  return h("div", { class: "app", "data-app": name },
+    h("div", {}, nameLink(scope), h("a", { class: "runs", href: "#/sessions", hidden: true }),
+      h("small", {}, known?.cmd ? h("span", { class: "starts" }, "Starts ", h("code", {}, known.cmd)) : known ? ["It has no command to start. ", h("a", { href: linkTo(scope, "command") }, "Give it one")] : "Not saved yet")),
+    known?.cmd && h("a", { class: "button", href: `#/start/${enc(name)}`, "aria-label": `Start ${name}` }, "Start"),
+    known && h("a", { class: "button", href: `#/upgrade/${enc(name)}`, "aria-label": `Upgrade ${name}` }, "Upgrade"));
+}
+
+/** Tell on the rows of the apps which of them run now. */
+function drawRunning() {
+  for (const row of document.querySelectorAll(".page [data-app]")) {
+    const words = runningOf(row.dataset.app);
+    const link = $(".runs", row);
+    link.hidden = !words;
+    if (link.textContent !== words) link.textContent = words;
+  }
+}
+
 const LIBRARY = {
   app: { title: "Apps", lead: "A program sbx starts by its name, in a sandbox of its own: sbx app run name.", names: allApps, one: "app", placeholder: "my-app" },
   bundle: { title: "Bundles", lead: "Packages, network rules and settings that several apps share. An app names the ones it uses.", names: () => overview.bundles, one: "bundle", placeholder: "my-tool" },
   group: { title: "Network groups", lead: "Destinations under one name. A rule reaches them all as @name.", names: () => overview.groups, one: "network group", placeholder: "my-hosts" },
 };
-function drawLibrary(kind) {
+async function drawLibrary(kind) {
   const { title, lead, names, one, placeholder } = LIBRARY[kind];
-  const list = h("div", { class: "names" });
+  const apps = kind === "app" && (await call("effective", { project })).apps;
+  const list = h("div", { class: apps ? "apps" : "names" });
   const at = (name) => (kind === "app" ? scopeOfApp(name) : { kind, name });
   const input = h("input", { class: "mono", "aria-label": `Filter, or name a new ${one}`, placeholder: names().length ? `Filter, or name a new ${one}` : placeholder, spellcheck: "false", oninput: () => draw() });
   const create = h("button", { class: "button" }, "Create");
   const draw = () => {
     const wanted = input.value.trim().toLowerCase();
-    list.replaceChildren(...names().filter((name) => name.toLowerCase().includes(wanted)).map((name) => nameLink(at(name))));
+    list.replaceChildren(...names().filter((name) => name.toLowerCase().includes(wanted)).map((name) => (apps ? appRow(name, apps) : nameLink(at(name)))));
+    drawRunning();
     create.disabled = !wanted || names().includes(input.value.trim());
   };
   draw();
@@ -1727,7 +1792,9 @@ function drawWaiting() {
     chip.replaceChildren(h("span", {}, words), h("b", { "aria-hidden": "true" }, waiting ? `${waiting} waiting` : `${silent} silent`));
   }
   // Said by the page once it is drawn, for the tabs and the history to be told apart.
-  const whose = { global: "every project", here: `${route.scope?.name} in this project` }[route.scope?.kind] ?? route.scope?.name;
+  // An app and a bundle may have one name.
+  const { kind, name } = route.scope ?? {};
+  const whose = { global: "every project", app: `${name} app`, here: `${name} app in this project`, bundle: `${name} bundle`, group: `${name} network group` }[kind];
   const page = [...new Set([$(".page h1")?.textContent, whose, project.split("/").pop()])].filter(Boolean).join(", ");
   document.title = `${waiting || silent ? `(${waiting || "?"}) ` : ""}${page ? `${page} (sbx)` : "sbx"}`;
 }
@@ -1752,6 +1819,7 @@ function drawMoved() {
 function drawLive() {
   drawWaiting();
   drawMoved();
+  drawRunning();
   terminalHead?.();
   const box = $(".live");
   if (!box) return;
@@ -1905,7 +1973,7 @@ function parkedCard(first) {
   const { rules } = first.program ?? {};
   const widths = [rules?.path && ["path", "This file"], rules?.name && ["name", `Any ${rules.name}`]].filter(Boolean);
   let width = widths[0]?.[0];
-  const holds = [["once", "Just this once"], ...(!first.program || width ? [["session", "For this session"], ["always", "Always"]] : [])];
+  const holds = [["once", "Once"], ...(!first.program || width ? [["session", "This session"], ["always", "Always"]] : [])];
   const meaning = () => {
     if (hold === "once") {
       if (!parked.program) return `Answers ${parked.requests.length === 1 ? "this request" : `these ${parked.requests.length} requests`} alone. The next one asks again.`;
@@ -1979,7 +2047,11 @@ async function openShell(about) {
 
 function drawSessions() {
   drawn.clear();
-  return [h("div", { class: "titled" }, h("h1", {}, "Sessions"), h("a", { class: "button", href: "#/start" }, "Start a session")), h("p", { class: "lead" }, "The sandboxes running on this machine, of every project."), h("div", { class: "live", "data-of": "sessions" }), drawFinished()];
+  return [
+    h("div", { class: "titled" }, h("h1", {}, "Sessions"), h("a", { class: "button", href: "#/start" }, "Start a session")),
+    h("p", { class: "lead" }, "The sandboxes running on this machine, of every project."),
+    h("div", { class: "two" }, h("div", { class: "live", "data-of": "sessions" }), drawFinished()),
+  ];
 }
 
 /** Have the list of the sessions that ended read again. */
@@ -3324,7 +3396,7 @@ async function drawStartForm() {
   const what = h("div", { class: "field" });
   const where = h("div", { class: "field" });
   const line = h("div", { class: "field" });
-  const gets = h("div", {});
+  const gets = h("div", { class: "beside" });
   const runs = h("div", {});
   const go = h("button", { class: "button primary" }, "Start it");
   const failed = h("div", { role: "status" });
@@ -3497,19 +3569,20 @@ async function drawStartForm() {
     overview.trust && overview.trust !== "trusted" && h("div", { class: "notice waits" },
       h("p", {}, stops ? "This project's settings changed since you approved them: nothing starts until you approve them again." : "This project's settings wait for your approval: until then a session starts without most of what they ask for."),
       h("a", { class: "button", href: "#/trust" }, "Review them")),
-    h("form", { onsubmit: submit },
-      h("div", { class: "fields" },
-        apps.length > 0 && what, where, line,
-        record,
-        h("div", {},
-          h("details", { class: "more", open: onceFlags().length > 0 },
-            h("summary", {}, "Change something for this launch only"),
-            h("p", { class: "help" }, "It is laid over the settings, and nothing is saved."),
-            once),
-          learn, comes)),
-      h("div", { class: "row section-title" }, go),
-      failed),
-    gets,
+    h("div", { class: "two" },
+      h("form", { onsubmit: submit },
+        h("div", { class: "fields" },
+          apps.length > 0 && what, where, line,
+          record,
+          h("div", {},
+            h("details", { class: "more", open: onceFlags().length > 0 },
+              h("summary", {}, "Change something for this launch only"),
+              h("p", { class: "help" }, "It is laid over the settings, and nothing is saved."),
+              once),
+            learn, comes)),
+        h("div", { class: "row section-title" }, go),
+        failed),
+      gets),
   ];
 }
 
@@ -3786,18 +3859,20 @@ async function drawChecks() {
       h("select", { "aria-label": "With the settings of", onchange: (e) => { asked.app = e.target.value || undefined; access.show(); credentials.show(); } },
         h("option", { value: "", selected: asked.app === undefined }, "This project"),
         apps.map(({ name }) => h("option", { value: name, selected: name === asked.app }, `The app ${name}`)))),
-    h("h2", { class: "section-title" }, "Would it be allowed?"), form, access.box,
-    h("h2", { class: "section-title", id: "check-credentials" }, "Credentials"),
-    h("p", { class: "help" }, "Whether each one is found where the settings say it is. It is read on this machine, as at the start of a session: a vault can ask to be unlocked. Its value is neither shown nor kept."),
-    h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => lookFor(null) }, "Look for all of them")),
-    h("form", { class: "fields", onsubmit: (e) => { e.preventDefault(); lookFor(asked.reference.trim()); } },
-      typed(asked, "reference", "Or try one reference", "Before you write it in the settings. Enter where the credential is, never the credential.", { placeholder: "env://GITHUB_TOKEN" }),
-      h("div", { class: "row" }, h("button", { class: "button" }, "Try it"))),
-    credentials.box,
-    h("h2", { class: "section-title" }, "This machine"),
-    h("p", { class: "help" }, "Whether it has what sbx needs to run a sandbox."),
-    h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => machine.ask({ what: "machine" }) }, "Check this machine")),
-    machine.box,
+    h("div", { class: "two" },
+      h("div", {}, h("h2", { class: "section-title" }, "Would it be allowed?"), form, access.box),
+      h("div", {},
+        h("h2", { class: "section-title", id: "check-credentials" }, "Credentials"),
+        h("p", { class: "help" }, "Whether each one is found where the settings say it is. It is read on this machine, as at the start of a session: a vault can ask to be unlocked. Its value is neither shown nor kept."),
+        h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => lookFor(null) }, "Look for all of them")),
+        h("form", { class: "fields", onsubmit: (e) => { e.preventDefault(); lookFor(asked.reference.trim()); } },
+          typed(asked, "reference", "Or try one reference", "Before you write it in the settings. Enter where the credential is, never the credential.", { placeholder: "env://GITHUB_TOKEN" }),
+          h("div", { class: "row" }, h("button", { class: "button" }, "Try it"))),
+        credentials.box,
+        h("h2", { class: "section-title" }, "This machine"),
+        h("p", { class: "help" }, "Whether it has what sbx needs to run a sandbox."),
+        h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => machine.ask({ what: "machine" }) }, "Check this machine")),
+        machine.box)),
   ];
 }
 
@@ -4089,19 +4164,20 @@ async function drawStorage() {
   return [
     h("h1", {}, "Storage"),
     h("p", { class: "lead" }, "What sbx keeps on this machine for all your projects, and what of it can go."),
-    h("dl", { class: "facts wide" },
-      h("dt", {}, "Kept in"), h("dd", { class: "mono" }, dir),
-      volume && [h("dt", {}, "On the disk"), h("dd", {}, `${size(volume.host_bytes)}, in a volume that can grow to ${size(volume.capacity_bytes)}${volume.compression ? ` (compressed, ${volume.compression})` : ""}`),
-        h("dt", {}, "Volume"), h("dd", { class: "mono" }, image)],
-      free !== null && [h("dt", {}, "Free"), h("dd", {}, `${size(free)} on that disk`)]),
-    unread(place.unread),
-    trim && h("p", { class: "hint" }, `The volume holds ${size(volume.reclaimable_bytes)} on the disk that nothing in it uses any more. `, h("code", {}, trim), " in a terminal gives it back."),
-    h("div", { class: "row section-title" }, again), status,
-    parts.whole,
-    drawSweeps(),
-    parts.trees,
-    parts.apps,
-    drawVolume(place),
+    h("div", { class: "two" },
+      h("div", {},
+        h("dl", { class: "facts wide" },
+          h("dt", {}, "Kept in"), h("dd", { class: "mono" }, dir),
+          volume && [h("dt", {}, "On the disk"), h("dd", {}, `${size(volume.host_bytes)}, in a volume that can grow to ${size(volume.capacity_bytes)}${volume.compression ? ` (compressed, ${volume.compression})` : ""}`),
+            h("dt", {}, "Volume"), h("dd", { class: "mono" }, image)],
+          free !== null && [h("dt", {}, "Free"), h("dd", {}, `${size(free)} on that disk`)]),
+        unread(place.unread),
+        trim && h("p", { class: "hint" }, `The volume holds ${size(volume.reclaimable_bytes)} on the disk that nothing in it uses any more. `, h("code", {}, trim), " in a terminal gives it back."),
+        h("div", { class: "row section-title" }, again), status,
+        parts.whole,
+        parts.trees,
+        parts.apps),
+      h("div", {}, drawSweeps(), drawVolume(place))),
   ];
 }
 
@@ -4447,14 +4523,15 @@ async function drawPlugins() {
     h("dl", { class: "facts wide" }, h("dt", {}, "Kept in"), h("dd", { class: "mono" }, dir)),
     said.length > 0 && h("div", { class: "notice waits" }, said.map((line) => h("p", {}, coded(line)))),
     unread(installed.unread),
-    installed.told && drawInstalled(installed.told, stores.told?.stores ?? []),
-    h("p", { class: "hint" }, "A plugin runs only once a setting names it. What each is given is in ", settings, "."),
-    h("h2", { class: "section-title" }, "Stores"),
-    h("p", { class: "help" }, "A store lists plugins and signs what it lists. sbx installs from it only what that signature covers."),
-    unread(stores.unread),
-    stores.told && drawStores(stores.told.stores),
-    drawAdding(),
-    drawSigning(),
+    h("div", { class: "two" },
+      h("div", {},
+        installed.told && drawInstalled(installed.told, stores.told?.stores ?? []),
+        h("p", { class: "hint" }, "A plugin runs only once a setting names it. What each is given is in ", settings, "."),
+        h("h2", { class: "section-title" }, "Stores"),
+        h("p", { class: "help" }, "A store lists plugins and signs what it lists. sbx installs from it only what that signature covers."),
+        unread(stores.unread),
+        stores.told && drawStores(stores.told.stores)),
+      h("div", {}, drawAdding(), drawSigning())),
   ];
 }
 
@@ -4495,7 +4572,7 @@ function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts:
     h("h2", { class: "section-title" }, "Installed"),
     ...conflicts.map(({ scheme, plugins }) => contested(`${scheme}://`, plugins)),
     ...names.map(({ name, plugins }) => contested(name, plugins)),
-    all.length ? h("div", { class: "entries" }, all.map(card)) : h("p", { class: "lead" }, `No plugin is installed yet. ${stores.length ? "Install one a store below lists." : "Add a store below, then install one it lists."}`),
+    all.length ? h("div", { class: "entries" }, all.map(card)) : h("p", { class: "lead" }, `No plugin is installed yet. ${stores.length ? "Install one that a store lists." : "Add a store, then install one it lists."}`),
     moved.length > 1 && h("div", { class: "row more-of" }, acts(`Take the version the store lists for all ${moved.length}`, { what: "upgrade", plugin: null }, { title: `Change ${moved.length} plugins?`, text: "Each becomes the version its store lists, which can be an earlier one. What it kept stays.", yes: "Change them" })),
   ];
 }
@@ -4718,29 +4795,50 @@ function settingsIndex() {
   return index;
 }
 
+/** The pages, and what can be done from anywhere, as the search box lists them. What starts or changes
+ * something leads to the page that does it, once the person says so there. What concerns one app or one
+ * session is `asked` for: it stays out of a list nothing was typed for. */
+function placesToGo(scope) {
+  const page = (href, label, words) => ({ label, about: "page", words, href });
+  const action = (label, to, words, asked) => ({ label, about: "action", words, asked, ...(typeof to === "string" ? { href: to } : { act: to }) });
+  return [
+    ...Object.values(PAGES).flat().map(({ page: id, title, words }) => page(pageLink(id), title, words)),
+    ...sectionsOf(scope).map((section) => page(linkTo(scope, section.id), section.title, `settings ${section.group}`)),
+    action("Start a session", "#/start", "run command launch"),
+    action("Import apps, bundles or network groups", "#/import", "file"),
+    action("Open another project", chooseProject, "folder change switch"),
+    action("Switch between light and dark", switchTheme, "theme"),
+    ...[...new Set([...overview.apps, ...overview.here])].flatMap((name) => [
+      action(`Start ${name}`, `#/start/${enc(name)}`, "app run launch", true),
+      action(`Upgrade ${name}`, `#/upgrade/${enc(name)}`, "app update", true),
+    ]),
+    ...(live?.sessions ?? []).map(({ pid, start, name, project: at }) => ({ label: name, about: `session, process ${pid}`, words: `running ${at}`, asked: true, href: `#/activity/${pid}/${enc(start)}` })),
+  ];
+}
+
 function find() {
   const scope = route.scope ?? { kind: "project" };
   const type = placeOf(scope).type;
   const home = type === "RawGroupFile" ? "RawConfig" : type;
-  const input = h("input", { type: "search", "aria-label": "Find a setting, an app or a bundle", placeholder: "Find a setting, an app or a bundle", role: "combobox", "aria-expanded": "true", "aria-autocomplete": "list", "aria-controls": "found" });
+  const input = h("input", { type: "search", "aria-label": "Find a page, an action, a setting or an app", placeholder: "Find a page, an action, a setting or an app", role: "combobox", "aria-expanded": "true", "aria-autocomplete": "list", "aria-controls": "found" });
   const results = h("div", { class: "results", id: "found", role: "listbox", "aria-label": "What is found" });
   const none = h("p", { class: "ask", role: "status" });
-  const box = h("dialog", { class: "finder-box", "aria-label": "Find a setting", onclose: () => box.remove(), onclick: (e) => { if (e.target === box) box.close(); } }, input, results, none);
-  const go = (href) => { box.close(); if (location.hash === href) drawPage(); else location.hash = href; };
+  const box = h("dialog", { class: "finder-box", "aria-label": "Find a page or a setting", onclose: () => box.remove(), onclick: (e) => { if (e.target === box) box.close(); } }, input, results, none);
+  const go = ({ href, act }) => { box.close(); if (act) act(); else if (location.hash === href) drawPage(); else location.hash = href; };
   const target = type === "RawGroupFile" ? { kind: "project" } : scope;
   let at = 0;
   const draw = () => {
     const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
     const fits = (text) => words.every((word) => text.includes(word));
     const settings = settingsIndex().filter((entry) => entry.home === home && fits(entry.words) && (!entry.only || entry.only === target.kind));
-    const near = (entry) => entry.label.toLowerCase().startsWith(words[0]) || entry.path.split(".").pop().split("_").includes(words[0]);
-    const first = (entry) => (words.length && near(entry) ? 0 : 1);
-    settings.sort((a, b) => first(a) - first(b));
+    const near = (entry) => entry.label.toLowerCase().startsWith(words[0]) || entry.path?.split(".").pop().split("_").includes(words[0]);
+    const nearest = (entries) => (words.length ? entries.sort((a, b) => Boolean(near(b)) - Boolean(near(a))) : entries);
+    const places = placesToGo(target).filter((entry) => fits(`${entry.label} ${entry.words ?? ""} ${entry.about}`.toLowerCase()) && (words.length || !entry.asked));
     const named = words.length ? Object.entries(LIBRARY).flatMap(([kind, library]) => library.names().filter((name) => fits(`${name} ${library.one}`)).map((name) => ({ label: name, about: library.one, href: linkTo(kind === "app" ? scopeOfApp(name) : { kind, name }, null) }))) : [];
-    const all = [...named.slice(0, 6), ...settings.map((entry) => ({ label: entry.label, about: entry.section.title, href: `${linkTo(target, entry.section.id)}/${enc(entry.path)}` })), ...named.slice(6)].slice(0, 40);
+    const all = [...nearest([...named.slice(0, 6), ...places]), ...nearest(settings).map((entry) => ({ label: entry.label, about: entry.section.title, href: `${linkTo(target, entry.section.id)}/${enc(entry.path)}` })), ...named.slice(6)].slice(0, 40);
     at = Math.min(at, Math.max(all.length - 1, 0));
     // The keyboard stays in the field, which says what it is on.
-    results.replaceChildren(...all.map((entry, i) => h("button", { type: "button", role: "option", id: `found-${i}`, tabindex: -1, "aria-selected": String(i === at), onclick: () => go(entry.href) }, h("span", {}, entry.label), h("small", {}, entry.about))));
+    results.replaceChildren(...all.map((entry, i) => h("button", { type: "button", role: "option", id: `found-${i}`, tabindex: -1, "aria-selected": String(i === at), onclick: () => go(entry) }, h("span", {}, entry.label), h("small", {}, entry.about))));
     results.hidden = !all.length;
     none.textContent = all.length ? "" : "Nothing by that name.";
     if (all.length) input.setAttribute("aria-activedescendant", `found-${at}`);

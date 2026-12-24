@@ -38,8 +38,14 @@ are:
 
 [Bundles](../configuration/bundles) and [network groups](../networking/groups) have their own lists,
 where apps are also created and deleted. An app that this project alone declares is listed with the
-others, with a note that says so. What still uses a bundle or a group is named before you delete it. `Ctrl+K`
-finds a setting by its name, its key or what it does.
+others, with a note that says so. What still uses a bundle or a group is named before you delete it.
+
+The overview and the list of apps tell what each app starts and how many sessions of it run now. Each
+has a button to start it and one to upgrade it.
+
+`Ctrl+K` finds a setting by its name, its key or what it does. It also finds a page, an app, a
+session that runs, and what can be done from anywhere, such as starting an app or opening another
+project. It leads to the page that does it, and starts nothing by itself.
 
 A switch, a choice or a number that the file does not set shows what applies instead, and where that
 comes from. A setting that a launch reads in some files alone is offered for those only.
@@ -144,6 +150,9 @@ The files are read again when you open a page of the console, and when you come 
 file that changed on disk under a change of yours is not written over; the page offers to load it
 again.
 
+A session reads its settings when it starts. When one that read the file is running, saving says that
+it keeps those it has: stop it and start it again, or give it a [rule of its own](#sessions).
+
 A credential is written as the [reference](../secrets/) that finds it, such as
 `env://GITHUB_TOKEN`. Its value is read when you ask whether it is [found](#credentials), and never
 shown.
@@ -174,8 +183,8 @@ Each one says which session asks and what for, and is allowed or denied for as l
 
 | Choice | What it decides |
 |---|---|
-| **Just this once** | what waits, and nothing after it |
-| **For this session** | the same thing asked again, until the session ends |
+| **Once** | what waits, and nothing after it |
+| **This session** | the same thing asked again, until the session ends |
 | **Always** | the same, and then in later launches, once you save the [rule](#always) it shows |
 
 The last two decide a request by its host and port, whatever its method and path. A
@@ -215,7 +224,7 @@ why, and leads to the page where you can act when there is one:
 ## Sessions
 
 The **Sessions** page lists what [`sbx session ls`](session#ls) lists. A session opens on the
-processes it runs and the rules it was given while it runs, whether from this page or from a
+programs it runs and the rules it was given while it runs, whether from this page or from a
 terminal. What `sbx` itself runs around those programs is folded under them, with its number:
 [`sbx proc ls`](proc#ls) shows all of it. **Stop it** does what
 [`sbx session stop`](session#stop) does, after a confirmation.
@@ -521,7 +530,7 @@ What stays in the terminal: the sizes each part
 ### The volume
 
 The data can be kept in a [volume](storage): one file, compressed, that grows with what is written in
-it. **A volume for the data**, at the end of the page, creates one and has `sbx` use it.
+it. **A volume for the data** creates one and has `sbx` use it.
 
 | Button | What it runs |
 |---|---|
@@ -547,7 +556,7 @@ it. **A volume for the data**, at the end of the page, creates one and has `sbx`
 A console reads the data from the place it finds when it starts. Once the data is somewhere else,
 whether you moved it from the page or from a terminal, every page says so and the console refuses
 what needs the data. Stop it with `Ctrl-C` where it runs, then run `sbx web` again. After a volume is
-detached, mounting it is enough.
+detached, mounting it is enough, unless this console was started while it was detached.
 
 ## Plugins
 

@@ -19,7 +19,7 @@ use self::browser::Browser;
 use super::api::tests::Desk;
 use super::counts::tests::counted;
 use super::finished::tests::Was;
-use super::live::tests::{Launched, Machine};
+use super::live::tests::{Launched, Machine, registered};
 use super::tasks::tests::{offers, task};
 use super::volume::Kept;
 use super::volume::tests::{able, unable, written};
@@ -389,6 +389,269 @@ fn a_setting_is_found_by_its_name() {
         .until("location.hash === '#/edit/project/-/environment/timezone'");
 }
 
+/// So is a page, by its name or by what it is for, and what can be done from anywhere.
+#[test]
+fn a_page_and_what_can_be_done_are_found_from_anywhere() {
+    let Some(mut stage) = Stage::open(|desk| desk.write_global("apps/agent.toml", APP)) else {
+        return;
+    };
+    let found = "[...document.querySelectorAll('.finder-box [role=option]')]\
+                 .map((option) => option.innerText.replace(/\\s+/g, ' ')).join('/')";
+    // What concerns one app waits to be asked for: a machine may have many.
+    stage.browser.press("Ctrl+k");
+    stage
+        .browser
+        .until(&format!("{found}.includes('Storage page')"));
+    let all = stage.browser.tells(found);
+    assert!(!all.as_str().unwrap().contains("Upgrade agent"), "{all}");
+    stage.browser.press("Escape");
+
+    for (words, first, leads) in [
+        ("stor", "Storage page", "#/storage"),
+        ("disk space", "Storage page", "#/storage"),
+        ("start", "Start a session action", "#/start"),
+        ("start agent", "Start agent action", "#/start/agent"),
+        ("upgrade agent", "Upgrade agent action", "#/upgrade/agent"),
+        (
+            "import",
+            "Import apps, bundles or network groups action",
+            "#/import",
+        ),
+        ("agent", "agent app", "#/edit/app/agent/command"),
+    ] {
+        stage.browser.goes("#/trust");
+        stage.browser.press("Ctrl+k");
+        stage.browser.until("sbx.field('Find')");
+        stage.browser.types(words);
+        stage
+            .browser
+            .until(&format!("{found}.startsWith({first:?})"));
+        stage.browser.press("Enter");
+        let there =
+            format!("location.hash.startsWith({leads:?}) || {leads:?}.startsWith(location.hash)");
+        stage
+            .browser
+            .until(&format!("location.hash !== '#/trust' && ({there})"));
+        stage.browser.settles();
+    }
+
+    // One that is no page is done, where the person is.
+    let theme = stage
+        .browser
+        .tells("document.documentElement.dataset.theme");
+    stage.browser.goes("#/trust");
+    stage.browser.press("Ctrl+k");
+    // It comes before one the word is only about.
+    stage.browser.types("switch");
+    stage
+        .browser
+        .until(&format!("{found}.startsWith('Switch between')"));
+    stage.browser.press("Enter");
+    stage.browser.until(&format!(
+        "document.documentElement.dataset.theme !== {theme}"
+    ));
+    assert_eq!(stage.browser.tells("location.hash"), "#/trust");
+}
+
+/// An app and a bundle may have one name, and a tab each.
+#[test]
+fn a_tab_tells_whose_settings_it_holds() {
+    let Some(mut stage) = Stage::open(|desk| {
+        desk.write_global("apps/tools.toml", APP);
+        desk.write_global("bundles/tools.toml", BUNDLE);
+        desk.write_global("net-groups/tools.toml", GROUP);
+    }) else {
+        return;
+    };
+    let mut titles = Vec::new();
+    for (page, says) in [
+        ("#/edit/app/tools/packages", "tools app"),
+        ("#/edit/here/tools/packages", "tools app in this project"),
+        ("#/edit/bundle/tools/packages", "tools bundle"),
+        ("#/edit/group/tools/", "tools network group"),
+        ("#/edit/global/-/packages", "every project"),
+        ("#/edit/project/-/packages", "Packages"),
+    ] {
+        stage.browser.goes(page);
+        stage
+            .browser
+            .until(&format!("document.title.split(', ').includes({says:?})"));
+        titles.push(stage.browser.tells("document.title").to_string());
+    }
+    let told = titles.len();
+    titles.sort_unstable();
+    titles.dedup();
+    assert_eq!(titles.len(), told, "{titles:?}");
+}
+
+/// A list of apps tells what each starts and which run, as they come, and leads to what is done
+/// with one.
+#[test]
+fn the_apps_tell_what_runs_and_lead_to_what_is_done_with_them() {
+    let Some(mut stage) = Stage::open(|desk| {
+        desk.write_global("apps/another.toml", "gpu = true\n");
+        desk.write_global("apps/demo.toml", "cmd = [\"demo\", \"--serve\"]\n");
+        std::fs::create_dir_all(desk.data_dir()).unwrap();
+    }) else {
+        return;
+    };
+    let row = |name: &str| format!("document.querySelector('.app[data-app={name}]')");
+    let runs = format!("sbx.shown({}.querySelector('.runs'))", row("demo"));
+    for page in ["#/", "#/apps"] {
+        stage.browser.goes(page);
+        stage.browser.until(&format!(
+            "{}?.innerText.includes('Starts demo --serve')",
+            row("demo")
+        ));
+        assert_eq!(stage.browser.tells(&runs), false, "{page}");
+    }
+    // One with nothing to start leads to where that is said.
+    let another = row("another");
+    assert_eq!(
+        stage.browser.tells(&format!(
+            "Boolean({another}.querySelector('a[href*=start]'))"
+        )),
+        false
+    );
+    stage.browser.clicks(&format!(
+        "[...{another}.querySelectorAll('a')].find((a) => a.innerText === 'Give it one')"
+    ));
+    stage
+        .browser
+        .until("location.hash === '#/edit/app/another/command'");
+
+    // It is told in place: what is typed over the list stays.
+    stage.browser.goes("#/apps");
+    stage.browser.fills("Filter, or name a new app", "dem");
+    stage.browser.until(&format!("!{another}"));
+    registered(&stage.desk.data_dir(), Path::new("/work/shop"));
+    let told = |words: &str| {
+        format!(
+            "{}.querySelector('.runs').innerText === {words:?}",
+            row("demo")
+        )
+    };
+    stage.browser.until(&told("1 running elsewhere"));
+    registered(&stage.desk.data_dir(), &stage.desk.project());
+    stage.browser.until(&told("1 running"));
+    assert_eq!(
+        stage
+            .browser
+            .tells("sbx.field('Filter, or name a new app').value"),
+        "dem"
+    );
+    // The overview begins with what runs.
+    stage.browser.goes("#/");
+    stage
+        .browser
+        .until("document.querySelector('.app')?.dataset.app === 'demo'");
+    for (button, leads) in [
+        ("Upgrade demo", "#/upgrade/demo"),
+        ("Start demo", "#/start/demo"),
+    ] {
+        stage.browser.goes("#/");
+        stage.browser.presses(button);
+        stage.browser.until(&format!("location.hash === {leads:?}"));
+    }
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+/// Where the settings of the project cannot be read, the apps are still there to be opened.
+#[test]
+fn the_apps_are_listed_where_the_settings_are_broken() {
+    let Some(mut stage) = Stage::open(|desk| {
+        desk.write_global("apps/agent.toml", APP);
+        std::fs::write(desk.config(), "[network\n").unwrap();
+    }) else {
+        return;
+    };
+    stage.browser.goes("#/apps");
+    stage.browser.until("sbx.named('Start agent')");
+    stage.browser.presses("agent");
+    stage
+        .browser
+        .until("location.hash.startsWith('#/edit/app/agent')");
+}
+
+/// A session reads its settings when it starts, which a save says where one runs that read them.
+#[test]
+fn a_save_tells_which_sessions_keep_their_former_settings() {
+    let Some(mut stage) = Stage::open(|desk| {
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.write_global("apps/other.toml", "cmd = \"other\"\n");
+        desk.approved("[env]\nA = \"1\"\n");
+        registered(&desk.data_dir(), &desk.project());
+    }) else {
+        return;
+    };
+    let mut saves = |page: &str, button: &str| {
+        // What the last save said is gone with the page it was said on.
+        stage.browser.reloads();
+        stage.browser.goes(&format!("{page}desktop"));
+        stage.browser.until("sbx.field('Hidden display')");
+        stage.browser.clicks("sbx.field('Hidden display')");
+        stage
+            .browser
+            .until("sbx.text('.ink-pane').includes('offscreen')");
+        stage.browser.presses(button);
+        stage.browser.until("sbx.text('.toasts').includes('Saved')");
+        stage.browser.tells("sbx.text('.toasts')").to_string()
+    };
+    for (page, button) in [
+        ("#/edit/project/-/", "Save and trust"),
+        ("#/edit/app/demo/", "Save"),
+        ("#/edit/global/-/", "Save"),
+    ] {
+        let told = saves(page, button);
+        assert!(
+            told.contains("runs now, and keeps the settings it started with"),
+            "{page}: {told}"
+        );
+    }
+    let told = saves("#/edit/app/other/", "Save");
+    assert!(!told.contains("runs now"), "{told}");
+}
+
+/// Where a page has two parts, a wide window shows them side by side and a narrow one in turn.
+#[test]
+fn a_page_in_two_parts_takes_the_width_there_is() {
+    let Some(mut stage) = Stage::open(|desk| {
+        desk.write_global("apps/agent.toml", APP);
+        let script = "echo one; ".repeat(60);
+        desk.write_global(
+            "apps/wordy.toml",
+            &format!("cmd = [\"sh\", \"-c\", \"{script}\"]\n"),
+        );
+    }) else {
+        return;
+    };
+    for page in [
+        "#/",
+        "#/sessions",
+        "#/start",
+        "#/checks",
+        "#/storage",
+        "#/plugins",
+    ] {
+        stage.browser.goes(page);
+        stage.browser.until("document.querySelector('.two')");
+        for (width, aside) in [(1680, true), (1280, true), (900, false), (375, false)] {
+            stage.browser.sized(width, 900, false);
+            stage.browser.tells("new Promise(requestAnimationFrame)");
+            let is = stage.browser.tells(
+                "(([a, b]) => b.getBoundingClientRect().left > a.getBoundingClientRect().right)\
+                 (document.querySelector('.two').children)",
+            );
+            assert_eq!(is, aside, "{page} at {width}");
+            assert_eq!(
+                stage.browser.wrong(),
+                Vec::<String>::new(),
+                "{page} at {width}"
+            );
+        }
+    }
+}
+
 /// What a session waits for is counted wherever the page is, answered from it, and kept as a rule
 /// once the person has read it.
 #[test]
@@ -410,6 +673,21 @@ fn a_request_is_answered_and_its_rule_kept_from_the_page() {
     machine.program(1, "/usr/bin/git");
     stage.browser.until("document.title.includes('2')");
     stage.browser.goes("#/requests");
+    // How long an answer holds is chosen on one line, whatever the width, and so is what it is for.
+    stage.browser.sized(375, 820, false);
+    stage
+        .browser
+        .until("document.querySelectorAll('.parked').length === 2");
+    let rows = "[...document.querySelectorAll('.parked .segments')].filter(sbx.shown).map((of) => \
+                [of.children.length, new Set([...of.children].map((button) => button.offsetTop)).size].join()).sort().join(' ')";
+    assert_eq!(stage.browser.tells(rows), "3,1 3,1");
+    let git = |button: &str| {
+        format!("sbx.named({button:?}, document.querySelector('.parked[aria-label=git]'))")
+    };
+    stage.browser.clicks(&git("Always"));
+    stage.browser.until(&format!("{rows} === '2,1 3,1 3,1'"));
+    stage.browser.clicks(&git("Once"));
+    stage.browser.sized(1280, 820, false);
     // What just came under the pointer is not answered by a press meant for something else.
     stage
         .browser
