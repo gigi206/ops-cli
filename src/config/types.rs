@@ -81,8 +81,8 @@ pub(crate) enum Backend {
     /// (see [`RawResolve`]) carrying a `resolve` **command** that prints the newest release's
     /// download URL. sbx runs the command **sandboxed** (a hermetic bubblewrap cage with sbx's base
     /// tools + the app's own `nix:` `[packages]` on `PATH`), validates the printed URL, prefetches
-    /// its hash, and pins it — so it seeds/pins/builds exactly like the direct form, but `sbx upgrade
-    /// tarball` can re-run the command and roll the pin forward. The command is arbitrary code, so it
+    /// its hash, and pins it — so it seeds/pins/builds exactly like the direct form, but `sbx upgrade`
+    /// can re-run the command and roll the pin forward. The command is arbitrary code, so it
     /// comes only from a trusted layer and never runs for an untrusted one; its printed URL is
     /// re-validated by `is_valid_tarball_url` before any fetch.
     TarballResolve { command: Vec<String> },

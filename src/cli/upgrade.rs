@@ -2776,6 +2776,47 @@ mod tests {
         }
     }
 
+    /// A command the sources quote names a target the parser takes, since a message that gives one
+    /// is followed to the letter. The package backends are the names that slip in: `sbx upgrade`
+    /// rolls each of them and takes none.
+    #[test]
+    fn every_quoted_upgrade_command_names_a_target() {
+        // A quotation runs over the line breaks of a string literal and of a comment.
+        let joined = |text: &str| {
+            let lines = text.lines().map(|line| {
+                let line = line
+                    .trim_start()
+                    .trim_start_matches(['/', '!'])
+                    .trim_start();
+                line.trim_end_matches('\\').trim_end()
+            });
+            lines.collect::<Vec<_>>().join(" ")
+        };
+        let mut quoted = std::collections::BTreeSet::new();
+        for path in crate::testutil::crate_sources() {
+            let text = joined(&crate::testutil::read_listed(&path).unwrap_or_default());
+            for after in text.split("`sbx upgrade ").skip(1) {
+                let word: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_lowercase() || *c == '-')
+                    .collect();
+                if !word.is_empty() && !word.starts_with('-') {
+                    quoted.insert(word);
+                }
+            }
+        }
+        assert!(
+            quoted.contains("mise"),
+            "the sources quote none: {quoted:?}"
+        );
+        for word in &quoted {
+            assert!(
+                super::TARGETS.contains(&word.as_str()),
+                "the sources quote `sbx upgrade {word}`, and `{word}` is no target"
+            );
+        }
+    }
+
     /// An app whose launch is refused is refused by the selector too, quoting why: rolling it would
     /// run its installers without the restriction that could not be applied.
     #[test]
