@@ -33,7 +33,7 @@
 //!   and wrong once it has ended: nothing ever reads a *single* session's counters — every consumer
 //!   sums them — so keeping one file per session forever is an unbounded directory holding data
 //!   that is only ever added up. [`compact`] folds the finished ones into a single file per
-//!   project+app, which loses nothing and bounds the count. A running session's file is never
+//!   project+app, which keeps every count and bounds the files. A running session's file is never
 //!   touched, since it is still being written.
 
 use crate::sandbox::locks::locked;
@@ -144,9 +144,8 @@ pub(crate) struct Tally {
 const RESERVED_PREFIXES: [&str; 4] = ["project=", "app=", "overflow=", "resolutions="];
 
 impl Tally {
-    /// Count one request for `host`, giving it a row while there is room and folding it into
-    /// [`Self::overflow`] once there is not. A host that already has a row always keeps counting
-    /// into it, so the cap never turns a busy destination into an anonymous one part-way through.
+    /// Count one request for `host`, into its row when it has or gets one ([`Self::row`]) and into
+    /// [`Self::overflow`] otherwise.
     ///
     /// The name is sanitised on the way in, so what the row is keyed by and what the file carries are
     /// the same string. A row is `host\tallow\tdeny\tblocked` on one line, and a host bearing a tab
@@ -165,7 +164,6 @@ impl Tally {
     /// session's identity.
     fn bump(&mut self, host: &str, kind: StatKind) {
         let host = super::observe_feed::sanitize(host);
-        let has_room = self.hosts.contains_key(&host) || self.hosts.len() < MAX_HOSTS;
         // An **empty** name folds like a reserved prefix, and for the same reason: it is not a
         // destination, so it cannot have a row of its own. The refusal a connection meets before it
         // has said where it was going — the connection cap, decided on the accept loop — reports no
@@ -173,22 +171,48 @@ impl Tally {
         // session apparently talked to. Folded, the refusal is still counted and nothing claims it
         // had a name.
         let named = !host.is_empty() && !RESERVED_PREFIXES.iter().any(|p| host.starts_with(*p));
-        if has_room && named {
-            self.hosts.entry(host).or_default().bump(kind);
-        } else {
-            self.overflow.bump(kind);
+        match named
+            .then(|| self.row(&host, kind == StatKind::Allow))
+            .flatten()
+        {
+            Some(row) => row.bump(kind),
+            None => self.overflow.bump(kind),
         }
     }
 
+    /// The row `host` counts into, or `None` when there is none left to give it.
+    ///
+    /// With every row taken, a host the policy let out (`allowed`) takes the place of one that was
+    /// only ever refused, the least asked for of them, whose counts fold into [`Self::overflow`].
+    /// The names refused are the caller's to make up, and 256 of them would otherwise leave the
+    /// destinations really reached without a name, in every later session of the project once they
+    /// are in its rollup. A host that was let out keeps its row for good, so the cap never turns one
+    /// anonymous part-way through.
+    fn row(&mut self, host: &str, allowed: bool) -> Option<&mut Counts> {
+        if !self.hosts.contains_key(host) && self.hosts.len() >= MAX_HOSTS {
+            if !allowed {
+                return None;
+            }
+            let refused = self
+                .hosts
+                .iter()
+                .filter(|(_, counts)| counts.allow == 0)
+                .min_by_key(|(_, counts)| counts.total())
+                .map(|(name, _)| name.clone())?;
+            let counts = self.hosts.remove(&refused)?;
+            self.overflow.add(&counts);
+        }
+        Some(self.hosts.entry(host.to_string()).or_default())
+    }
+
     /// Add another tally into this one, host by host — summing across sessions, and folding session
-    /// files into a rollup. A host beyond the cap folds here too, so merging many sessions that each
-    /// stayed under it cannot walk past it.
+    /// files into a rollup. A host beyond the cap folds here too, by the rule that gives out the rows
+    /// ([`Self::row`]), so merging many sessions that each stayed under it cannot walk past it.
     pub(crate) fn merge(&mut self, other: &Tally) {
         for (host, c) in &other.hosts {
-            if self.hosts.contains_key(host) || self.hosts.len() < MAX_HOSTS {
-                self.hosts.entry(host.clone()).or_default().add(c);
-            } else {
-                self.overflow.add(c);
+            match self.row(host, c.allow > 0) {
+                Some(row) => row.add(c),
+                None => self.overflow.add(c),
             }
         }
         self.overflow.add(&other.overflow);
@@ -670,9 +694,10 @@ fn take_compact_lock(egress_dir: &Path, operation: libc::c_int) -> Option<std::f
 /// Fold the counters of every finished session into one file per project+app, and return the files
 /// that were (or, in a dry run, would be) folded away.
 ///
-/// This is housekeeping with no observable effect: nothing reads a single session's counters, so a
-/// folded directory answers `sbx net stats` exactly as the unfolded one did. What it buys is a
-/// bound — a session per file, kept forever, is a directory that only grows.
+/// Nothing reads a single session's counters, so a folded directory answers `sbx net stats` as the
+/// unfolded one did, up to which refused destinations keep a name when the sessions hold more than
+/// [`MAX_HOSTS`] between them. What it buys is a bound — a session per file, kept forever, is a
+/// directory that only grows.
 ///
 /// That equivalence holds only while one fold runs at a time. The body is a read-merge-write-unlink
 /// over a directory every launch shares (`build()` folds on each one), and two concurrent folds
@@ -683,8 +708,9 @@ fn take_compact_lock(egress_dir: &Path, operation: libc::c_int) -> Option<std::f
 /// So the whole body runs under an exclusive [`lock_compact`], and a process that finds it held
 /// simply does not fold.
 ///
-/// Best-effort throughout. A file that cannot be read or parsed is left where it is, and a group
-/// whose rollup cannot be written keeps its sources: the counters are worth more than the tidiness.
+/// Best-effort throughout. A session file that cannot be read or parsed is left where it is, and a
+/// group whose rollup cannot be written keeps its sources: the counters are worth more than the
+/// tidiness. A rollup that cannot be read answers for nothing, and the next fold writes it afresh.
 /// The rollup is written *before* its sources are unlinked for that same reason — a pass that stops
 /// in between leaves the counters in two places rather than none. What that ordering costs is a
 /// source that survives its own unlink: it still answers for its counters, which the rollup has just
@@ -833,7 +859,9 @@ fn write_rollup(target: &Path, project: &str, app: Option<&str>, tally: &Tally) 
 /// the next one. The fold's rollup passes `true` ([`write_rollup`]).
 fn write_stats_file(target: &Path, tmp_suffix: &str, body: &str, durable: bool) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    let tmp = target.with_extension(format!("tmp.{tmp_suffix}"));
+    let mut tmp = target.as_os_str().to_owned();
+    tmp.push(format!(".tmp.{tmp_suffix}"));
+    let tmp = PathBuf::from(tmp);
     // Owner-only: the counters live under the 0700 egress dir, but tighten the file too.
     let write = || -> io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
@@ -1623,6 +1651,62 @@ mod tests {
         tally.bump("h0.test", StatKind::Deny);
         assert_eq!(tally.hosts["h0.test"].deny, 2);
         assert_eq!(tally.overflow.deny, 44, "and does not fold on the way");
+    }
+
+    /// Refused names the caller made up do not take the rows of the destinations it reached, whether
+    /// they are asked for first in one session or come from another through the rollup. The one least
+    /// asked for gives way, its counts folded, and a destination let out never does.
+    #[test]
+    fn a_destination_let_out_takes_the_row_of_one_only_refused() {
+        let refused = || {
+            let mut tally = Tally::default();
+            for i in 0..256 {
+                tally.bump(&format!("h{i}.test"), StatKind::Deny);
+                tally.bump(&format!("h{i}.test"), StatKind::Blocked);
+            }
+            tally
+        };
+        let mut session = refused();
+        session.bump("h7.test", StatKind::Deny);
+        session.bump("real.test", StatKind::Allow);
+        assert_eq!(session.hosts["real.test"].allow, 1);
+        assert_eq!(session.hosts.len(), 256);
+        assert_eq!(
+            session.hosts["h7.test"].total(),
+            3,
+            "not the least asked for"
+        );
+        assert_eq!(
+            session.overflow,
+            Counts {
+                allow: 0,
+                deny: 1,
+                blocked: 1
+            }
+        );
+
+        let mut later = Tally::default();
+        later.bump("real.test", StatKind::Allow);
+        later.bump("made-up.test", StatKind::Deny);
+        let mut rollup = refused();
+        rollup.merge(&later);
+        assert_eq!(rollup.hosts["real.test"].allow, 1);
+        assert!(!rollup.hosts.contains_key("made-up.test"));
+        assert_eq!(rollup.hosts.len(), 256);
+        let named: u64 = rollup.hosts.values().map(Counts::total).sum();
+        assert_eq!(
+            named + rollup.overflow.total(),
+            514,
+            "every request counted"
+        );
+
+        let mut full = Tally::default();
+        for i in 0..256 {
+            full.bump(&format!("h{i}.test"), StatKind::Allow);
+        }
+        full.bump("real.test", StatKind::Allow);
+        assert!(!full.hosts.contains_key("real.test"));
+        assert_eq!(full.overflow.allow, 1);
     }
 
     /// Merging obeys the same cap, so summing many sessions that each stayed under it cannot walk

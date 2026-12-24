@@ -31,7 +31,7 @@ allow = [
 ]
 mute = [
     "telemetry.factory.ai",
-    "re:^https://otel-collector-123358924663\\.[^.]+\\.run\\.app",
+    "re:^https://otel-collector-123358924663\\.[^./:]+\\.run\\.app(:|/)",
     "@npm-audit",
     "@npm-jsr",
 ]

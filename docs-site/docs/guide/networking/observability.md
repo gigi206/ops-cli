@@ -164,7 +164,8 @@ A listing keeps a row for a bounded number of destinations. Past that, further h
 counted together under a single `(other hosts)` row rather than each getting one of their
 own; `--json` carries the same figures under an `overflow` key, which is `null` when
 nothing was folded. The counts are never dropped, so what the listing adds up to is still
-every request the proxy decided. A real workload reaches a handful of hosts and never
+every request the proxy decided. When no row is left, a destination that was let out takes
+the place of one that was only ever refused. A real workload reaches a handful of hosts and never
 sees that row; what it bounds is an agent walking through thousands of destinations,
 since the destination is chosen inside the sandbox and a refused request is counted like
 any other.
