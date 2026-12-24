@@ -559,7 +559,8 @@ walk of the cage's processes, and a log line never pays it on its own. Under
   refusal itself is the log line.
 
 A body is printed as text when it is text, and summarized as
-`<N byte(s) of binary data>` when it is not. In a head or a body printed as text, a line
+`<N byte(s) of binary data>` when it is not: when it holds a NUL, or when more than one byte in ten
+is a control character or no part of a UTF-8 one. In a head or a body printed as text, a line
 break starts a new line, a carriage return is dropped and a tab is widened to spaces; any
 other control character, each character that reorders a line and each line separator, is written
 as an escape (`\x1b`, `\u{202e}`, `\u{2028}`): what the cage sent or a server answered cannot drive
@@ -578,7 +579,9 @@ A capture is bounded three ways, and never trims in silence:
   HTTP/2 request body can be (its pump runs concurrently with the response, and a
   server may answer without draining it). A prefix is never shown as if it were whole.
 - **Per exchange count** (200 exchanges) and **by a total byte budget** (16 MiB): past it, the *oldest*
-  captures are dropped and the count is reported (`N earlier capture(s) evicted`).
+  captures are dropped and the count is reported (`N earlier capture(s) evicted`), on standard
+  error under `--json`. A `--follow` says how many exchanges it shows without their traffic when some
+  were dropped between two polls.
 - **Per head** (32 KiB per direction), bounded independently of the body cap so a
   header flood cannot eat the body budget.
 

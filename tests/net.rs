@@ -4101,6 +4101,115 @@ fn net_allow_session_validates_flags_and_reports_when_no_session_is_reachable() 
     );
 }
 
+/// A follow whose output cannot be written ends there and exits 1, as any verb's does, whether the
+/// opening listing or a poll meets the failure first; a reader gone from a pipe ends it at 0.
+#[test]
+fn a_follow_whose_output_cannot_be_written_says_so() {
+    use std::time::{Duration, Instant};
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("/dev/full");
+    let event = "head=1\namended=0\nevent seq=1 at=1700000000000 port=443 verdict=allow \
+                 proto=https reason=allowed method=GET host=api.test path=/\nok\n";
+    let nothing = "head=0\namended=0\nok\n";
+    let mut failed = Vec::new();
+    for (met_at, replies) in [
+        ("the opening listing", &[event][..]),
+        ("a poll", &[nothing, event]),
+    ] {
+        for (onto, code, told) in [("a full disk", 1, 1), ("a closed pipe", 0, 0)] {
+            let stdout = match code {
+                0 => common::procs::closed_pipe(),
+                _ => std::process::Stdio::from(full.try_clone().expect("reopen /dev/full")),
+            };
+            let fx = Project::new("net");
+            let session = StandIn::serve(&fx, 46_021, replies);
+            let said = fx.data_home.path().join("stderr");
+            let mut follow = common::pty::Reaped(
+                fx.cmd(&["net", "logs", "--follow", "--json", "-i", "1"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(stdout)
+                    .stderr(std::fs::File::create(&said).expect("the stderr file"))
+                    .spawn()
+                    .expect("spawn sbx net logs --follow"),
+            );
+            let mut status = None;
+            common::procs::wait_until(Instant::now() + Duration::from_secs(20), || {
+                status = follow.0.try_wait().expect("wait for sbx");
+                status.is_some()
+            });
+            let stderr = std::fs::read_to_string(&said).expect("read stderr");
+            let says = stderr.matches("cannot write to standard output").count();
+            if status.and_then(|s| s.code()) != Some(code) || says != told {
+                failed.push(format!(
+                    "{met_at} onto {onto}: {status:?}, said {says} time(s), want exit {code} said \
+                     {told}:\n{stderr}"
+                ));
+                continue;
+            }
+            session.asked();
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Traffic asked for and let go of by the session's bounded budget is said missing, so an exchange
+/// shown without it does not read as one that carried none: on standard error beside a JSON
+/// document, and by a follow for what went between two polls.
+#[test]
+fn traffic_the_capture_budget_let_go_of_is_said_missing() {
+    use std::time::{Duration, Instant};
+    let event = |seq: u32| {
+        format!(
+            "event seq={seq} at=1700000000000 port=443 verdict=allow proto=https reason=allowed \
+             status=200 method=GET host=api.test path=/\n"
+        )
+    };
+    let fx = Project::new("net");
+    let one = format!("head=1\namended=0\ncapture-evicted=3\n{}ok\n", event(1));
+    let session = StandIn::serve(&fx, 46_022, &[&one]);
+    let out = fx.run(&["net", "logs", "--json", "--with-headers"]);
+    session.asked();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("session 46022: 3 earlier capture(s) evicted"),
+        "{stderr}"
+    );
+    let document: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one document");
+    assert!(document["logs"][0]["capture"].is_null(), "{document}");
+
+    for json in [false, true] {
+        let fx = Project::new("net");
+        let kept = format!("head=1\namended=0\n{}ok\n", event(1));
+        let gone = format!("head=2\namended=0\ncapture-evicted=2\n{}ok\n", event(2));
+        let session = StandIn::serve(&fx, 46_023, &[&kept, &gone]);
+        let said = fx.data_home.path().join("said");
+        let file = std::fs::File::create(&said).expect("the output file");
+        let mut args = vec!["net", "logs", "--follow", "--with-headers", "-i", "1"];
+        if json {
+            args.push("--json");
+        }
+        let follow = common::pty::Reaped(
+            fx.cmd(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(file.try_clone().expect("one file for both streams"))
+                .stderr(file)
+                .spawn()
+                .expect("spawn sbx net logs --follow"),
+        );
+        let told = common::procs::wait_until(Instant::now() + Duration::from_secs(20), || {
+            let said = std::fs::read_to_string(&said).unwrap_or_default();
+            said.contains("1 exchange(s) shown without their traffic")
+        });
+        drop(follow);
+        let said = std::fs::read_to_string(&said).expect("read what the follow wrote");
+        assert!(told, "--json {json}: {said}");
+        session.asked();
+    }
+}
+
 /// `sbx net logs --follow` marks an event the session sends again as the same exchange, in the line
 /// view and in the NDJSON stream alike.
 ///

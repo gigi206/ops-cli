@@ -303,6 +303,7 @@ pub(super) fn net_logs(args: &[OsString]) -> ExitCode {
             "{}\n",
             serde_json::json!({ "logs": rows, "evicted": evicted })
         ));
+        warn_evicted_captures(&sessions, &view);
         return listed;
     }
 
@@ -354,6 +355,9 @@ fn net_logs_follow(data_dir: &Path, view: &LogView, pal: &style::Palette) -> Exi
     // it, and an update of an event this stream never printed is not printed either, unless it
     // carries a secret seen crossing that event's tunnel.
     let mut printed_from: HashMap<u32, u64> = HashMap::new();
+    // How many captures each session had evicted by its last read, so that a read can tell whether
+    // its budget let go of some since.
+    let mut captures_evicted: HashMap<u32, u64> = HashMap::new();
     let (dim, r) = (pal.dim, pal.reset);
     let ctx_of = |ctx: &[(u32, PathBuf, String)], pid: u32| {
         ctx.iter()
@@ -425,11 +429,18 @@ fn net_logs_follow(data_dir: &Path, view: &LogView, pal: &style::Palette) -> Exi
             .first()
             .map_or(s.snapshot.head + 1, |e| e.seq);
         printed_from.insert(s.pid, oldest);
+        captures_evicted.insert(s.pid, s.snapshot.capture_evicted);
     }
-    // A closed downstream pipe (`… | head`) ends the follow cleanly — Rust ignores SIGPIPE, so a
-    // write to a gone reader returns an error we must act on rather than spin forever.
-    if flush_stream(&seed).is_err() {
+    // The first write that fails ends the follow — Rust ignores SIGPIPE, so a write to a gone reader
+    // (`… | head`) returns an error we must act on rather than spin forever. What the failure makes
+    // of the exit code is decided where every verb's output failure is (`note_output_failure`).
+    if let Err(e) = flush_stream(&seed) {
+        crate::cli::note_output_failure(&e);
         return ExitCode::SUCCESS;
+    }
+    // The line view said it in the seed, under each session's header.
+    if view.json {
+        warn_evicted_captures(&sessions, view);
     }
     diag::error("sbx: following egress (Ctrl-C to quit)");
 
@@ -469,6 +480,7 @@ fn net_logs_follow(data_dir: &Path, view: &LogView, pal: &style::Palette) -> Exi
         for pid in ended {
             cursor.remove(&pid);
             printed_from.remove(&pid);
+            captures_evicted.remove(&pid);
             if !view.json {
                 let _ = writeln!(tick, "  {dim}session {pid} ended{r}");
                 if last_pid == Some(pid) {
@@ -521,6 +533,7 @@ fn net_logs_follow(data_dir: &Path, view: &LogView, pal: &style::Palette) -> Exi
             {
                 cursor.remove(&pid);
                 printed_from.remove(&pid);
+                captures_evicted.remove(&pid);
                 if !view.json {
                     let _ = writeln!(tick, "  {dim}session {pid} ended{r}");
                     if last_pid == Some(pid) {
@@ -562,6 +575,13 @@ fn net_logs_follow(data_dir: &Path, view: &LogView, pal: &style::Palette) -> Exi
                     })
                     .collect()
             };
+            let evicted_before = captures_evicted
+                .insert(pid, snap.capture_evicted)
+                .unwrap_or(0);
+            let bare = match snap.capture_evicted > evicted_before {
+                true => without_traffic(&new, &snap, view),
+                false => 0,
+            };
             if !new.is_empty() {
                 let c = ctx_of(&context, pid);
                 for e in new {
@@ -582,11 +602,55 @@ fn net_logs_follow(data_dir: &Path, view: &LogView, pal: &style::Palette) -> Exi
                     tick.push_str(&render_followed(e, pid, update, c.as_ref(), cap, view, pal));
                 }
             }
+            if bare > 0 {
+                let said = format!(
+                    "{bare} exchange(s) shown without their traffic: the capture budget let some \
+                     go between polls"
+                );
+                match view.json {
+                    true => diag::warn(&format!("net logs: session {pid}: {said}")),
+                    false => {
+                        let _ = writeln!(tick, "  {dim}[{pid}] {said}{r}");
+                    }
+                }
+            }
             cursor.insert(pid, (snap.head, snap.amend_head, snap.incarnation));
         }
-        if flush_stream(&tick).is_err() {
-            return ExitCode::SUCCESS; // downstream pipe closed
+        if let Err(e) = flush_stream(&tick) {
+            crate::cli::note_output_failure(&e);
+            return ExitCode::SUCCESS;
         }
+    }
+}
+
+/// Say on standard error, for the `--json` views, how many captures each session's budget has let go
+/// of: the line view writes it under the session's header, and an object whose `capture` is `null`
+/// reads as an exchange that carried nothing.
+fn warn_evicted_captures(sessions: &[sandbox::control::SessionLog], view: &LogView) {
+    for s in sessions {
+        if view.wants_capture() && s.snapshot.capture_evicted > 0 {
+            diag::warn(&format!(
+                "net logs: session {}: {} earlier capture(s) evicted, the capture budget is \
+                 bounded, so their exchanges are shown without their traffic",
+                s.pid, s.snapshot.capture_evicted
+            ));
+        }
+    }
+}
+
+/// How many of `events` had a response and come with no captured traffic in `snapshot`, when the
+/// view asked for it. A refusal or an L4 splice has no status, and never had traffic to keep.
+fn without_traffic(
+    events: &[&sandbox::control::LogEvent],
+    snapshot: &sandbox::control::LogSnapshot,
+    view: &LogView,
+) -> usize {
+    let bare = |e: &&&sandbox::control::LogEvent| {
+        e.status.is_some() && capture_of(snapshot, e.seq, view).is_none()
+    };
+    match view.wants_capture() {
+        true => events.iter().filter(bare).count(),
+        false => 0,
     }
 }
 
@@ -759,7 +823,8 @@ fn render_logs(
     if footer {
         let _ = writeln!(
             o,
-            "  {dim}live view — this session's egress; nothing is kept after it exits{r}"
+            "  {dim}live view — a session's log goes when it exits; `sbx logs <id>` reads one \
+             that `[observe] record` kept{r}"
         );
     }
     o
@@ -971,20 +1036,30 @@ fn render_bytes(bytes: &[u8]) -> Vec<String> {
     lines
 }
 
-/// Whether `bytes` read as text worth printing: valid UTF-8 (up to a trailing partial character,
-/// which a capped capture will often end on) with no NUL and few control bytes. A gzip or protobuf
-/// body fails this and is summarized instead.
+/// Whether `bytes` read as text worth printing: no NUL, and at most one byte in ten that is a
+/// control character or part of no UTF-8 character. A trailing partial character, which a capped
+/// capture will often end on, does not count. A compressed or protobuf body fails this and is
+/// summarized instead; the slack keeps a head or a page in another encoding, whose few accented
+/// letters are not UTF-8, readable.
 fn is_mostly_text(bytes: &[u8]) -> bool {
     if bytes.contains(&0) {
         return false;
     }
-    let printable = bytes
-        .iter()
-        .filter(|b| !b.is_ascii_control() || matches!(b, b'\n' | b'\r' | b'\t'))
-        .count();
-    // A body is text if nearly all of it is; the slack covers UTF-8 continuation bytes, which are
-    // non-ASCII rather than control and so already count as printable.
-    printable * 10 >= bytes.len() * 9
+    let mut chunks = bytes.utf8_chunks().peekable();
+    let mut noise = 0;
+    while let Some(chunk) = chunks.next() {
+        noise += chunk
+            .valid()
+            .bytes()
+            .filter(|b| b.is_ascii_control() && !matches!(b, b'\n' | b'\r' | b'\t'))
+            .count();
+        let cut_short = chunks.peek().is_none()
+            && std::str::from_utf8(chunk.invalid()).is_err_and(|e| e.error_len().is_none());
+        if !cut_short {
+            noise += chunk.invalid().len();
+        }
+    }
+    noise * 10 <= bytes.len()
 }
 
 /// One event as a JSON object (for `--json` and the `--follow` NDJSON stream). Epoch-ms is a number
