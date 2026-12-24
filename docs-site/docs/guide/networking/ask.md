@@ -12,10 +12,13 @@ remembering the answer.
 ```toml
 [network]
 mode  = "ask"
-allow = ["api.anthropic.com"]    # never asked: always allowed
+allow = ["{*} api.anthropic.com"] # never asked: always allowed, whatever the verb
 deny  = ["telemetry.example.com"] # never asked: always denied
 # everything else parks until you answer
 ```
+
+Without the `{*}`, an app's rule covers `GET` and `HEAD` only, since an app
+[reads by default](modes#default_methods-apps-only), and a `POST` to that host parks.
 
 Under `ask`, a request whose destination matches an `allow` rule auto-passes and one
 matching a `deny` rule auto-fails: exactly as under `deny`/`allow` mode. Any

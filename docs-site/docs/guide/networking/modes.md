@@ -63,8 +63,9 @@ rule that names that exact host (see [the SSRF guard](architecture#the-ssrf-guar
 
 `shared` is the documented **escape hatch** from the filtering default: set
 `network = "shared"` in your global config to make open networking the baseline for
-every project. An untrusted project still cannot reach this posture (see [the security
-gate](#security-gated)). For how it compares with the two filtering ways to let
+every project, the untrusted ones included. An untrusted project cannot choose this posture
+itself (see [the security gate](#security-gated)), but it does run under it once your global
+config sets it. For how it compares with the two filtering ways to let
 everything through, see [Opening the network wide](#opening-the-network-wide).
 
 ## `deny`
@@ -77,7 +78,7 @@ whatever else it legitimately needs, and nothing else leaves.
 ```toml
 [network]
 mode  = "deny"
-allow = ["api.anthropic.com"]
+allow = ["{*} api.anthropic.com"]   # {*}: an app reads by default, and a model call is a POST
 ```
 
 Under `deny`, the [built-in self-equip set](#the-built-in-self-equip-set) is
@@ -93,10 +94,11 @@ With no `network` anywhere, this is the posture you get, carrying no rules of it
 A cage nobody configured therefore reaches the built-in self-equip set and nothing
 else. Two consequences are worth stating outright:
 
-- **An untrusted project lands here.** Its own `network` is dropped whichever way it
-  points (see [the security gate](#security-gated)), so this default is what a
-  repository sbx knows nothing about actually runs under. It reaches neither your host
-  loopback nor your LAN.
+- **An untrusted project lands here, as long as your global config sets no posture.** Its own
+  `network` is dropped whichever way it points (see [the security gate](#security-gated)), so
+  a repository sbx knows nothing about runs under your global config's posture, or under this
+  default when it sets none. Under this default it reaches neither your host loopback nor
+  your LAN.
 - **A tool you never named will not fetch.** A `mise:` package whose backend downloads
   from a host outside the self-equip set (npm, PyPI, crates.io) cannot install until
   you allow that host. The refusal names it and prints the `sbx net allow` line that
@@ -104,7 +106,7 @@ else. Two consequences are worth stating outright:
   those rules for you. The launch itself is not blocked: the tool is simply absent.
 
 Set `network = "shared"` in your global config if you would rather have the open host
-network as your baseline.
+network as your baseline. An untrusted project then runs on it too.
 
 ## `allow`
 
@@ -136,7 +138,7 @@ agent and watch, in real time, what it tries to reach, deciding as you go.
 ```toml
 [network]
 mode  = "ask"
-allow = ["api.anthropic.com"]   # never asked: always allowed
+allow = ["{*} api.anthropic.com"] # never asked: always allowed, whatever the verb
 deny  = ["telemetry.example.com"] # never asked: always denied
 # everything else parks until you answer
 ```
@@ -383,10 +385,13 @@ from:
 - the **global** config (trusted by its location), or
 - a **trusted** project `.sbx.toml` (blessed with [`sbx trust`](../concepts/trust)).
 
-An untrusted (or edited-since-trusted) project's `network` is **dropped with a
-warning**, and the cage falls back to the built-in default. This holds both
+An untrusted project's `network` is **dropped with a warning**, and the cage keeps the
+posture of the layer below: your global config's, or the built-in default when it sets
+none. With `network = "shared"` in your global config, an untrusted project therefore runs
+on the open host network too. The drop holds both
 directions: an untrusted project can neither *cut* the network (to hide what it
-does) nor *reopen* one that a trusted layer restricted. A globally-declared app
+does) nor *reopen* one that a trusted layer restricted. A project edited since you trusted it
+does not launch at all until you re-approve it with `sbx trust`. A globally-declared app
 keeps its posture even under an untrusted project: which is the whole point of
 running an agent *on* untrusted code.
 

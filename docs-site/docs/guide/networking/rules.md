@@ -96,7 +96,16 @@ allow = ["1.2.3.4", "[2001:db8::1]"]
 ```
 
 IPv4 is written bare. IPv6 is written **bracketed** when it carries a port
-(`[::1]:8443`, `[2001:db8::1]:*`) and may be bare when it does not (`::1`). An IP
+(`[::1]:8443`, `[2001:db8::1]:*`) and may be bare when it does not (`::1`).
+
+Over HTTPS, a rule on an address serves only a client that sends its request in [absolute
+form](architecture#requests-that-arrive-without-a-connect). A `CONNECT` to an address, which is
+what `curl` and most clients send, is refused `ip-literal` before any rule is read: a bare address
+carries no name to mint a certificate for. Name the host instead, or write
+`tcp://1.2.3.4:443`, which opens the address raw and inspects nothing. An `http://1.2.3.4` rule is
+not concerned.
+
+An IP
 literal is normalized once on both sides, so every spelling of the same address
 (`::1` and `0:0:0:0:0:0:0:1`) compares equal: a `deny [::1]/secret` cannot be
 dodged by writing the long form. The shorthand spellings a resolver also reads as an
@@ -362,9 +371,11 @@ policy. This is the right layer for HTTPS APIs, which is almost everything.
 
 A `https://` rule covers that host whichever way the tool reaches the proxy: the usual
 `CONNECT` tunnel, or the [absolute-form request some clients send
-instead](architecture#requests-that-arrive-without-a-connect). Both get the same
-verdict, the same guards, and a validated TLS connection to the upstream; you never
-write a second rule for the second shape.
+instead](architecture#requests-that-arrive-without-a-connect). Both are decided by the same
+rules, behind the same guards and a validated TLS connection to the upstream; you never
+write a second rule for the second shape. Two cases differ: an [IP literal](#ip-literal), which a
+`CONNECT` cannot reach, and a WebSocket, which only a `CONNECT` opens: sent in absolute form its
+handshake is forwarded as an ordinary `GET`, so the rule has to admit that verb too.
 
 ### Cleartext HTTP (`http://`)
 
@@ -642,8 +653,11 @@ self-equip set):
 ```toml
 [network]
 mode  = "deny"
-allow = ["api.anthropic.com"]
+allow = ["{*} api.anthropic.com"]
 ```
+
+The `{*}` matters when the agent runs as an app, which
+[reads by default](modes#default_methods-apps-only): a model call is a `POST`.
 
 **Read-only GitHub API access, writes forbidden, one path allowed to POST:**
 

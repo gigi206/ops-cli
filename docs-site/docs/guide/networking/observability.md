@@ -572,9 +572,10 @@ would with the capture off, streaming included.
 ### `--follow`
 
 `--follow` prints the current listing, then appends new events as they happen (a
-`tail -f`) until Ctrl-C, polling every `--interval` seconds (default 1). If the
-in-memory ring overflowed between polls, the dropped count is announced, never
-silently skipped; a session that ends is noted, and a new one is picked up. A session
+`tail -f`) until Ctrl-C, polling every `--interval` seconds (default 1). The
+in-memory ring keeps the last 1000 events of a session: a plain listing that lost older
+ones says how many (`evicted` under `--json`), and when the ring overflowed between two
+polls the dropped count is announced, never silently skipped; a session that ends is noted, and a new one is picked up. A session
 that stops answering in full is named on standard error, once each time it stops, and
 asked again from where it was when it answers. The
 append shape is pipe-friendly, and `--json` streams one event object per line. An

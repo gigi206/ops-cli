@@ -73,8 +73,9 @@ sbx: warning: .sbx.toml: ignoring `network` policy (untrusted — run `sbx trust
 network: deny (allowlist — only listed and built-in hosts reach)
 ```
 
-Nothing is broken: the sandbox dropped the project's own posture and fell back to the
-built-in default, which filters and carries no rules, so only the
+Nothing is broken: the sandbox dropped the project's own posture and kept the one below it,
+your global config's or, when it sets none, the built-in default. That default filters and
+carries no rules, so only the
 [self-equip set](../networking/modes#the-built-in-self-equip-set) reaches. This is why
 your `allow` list appears to have no effect. Run `sbx trust` and the policy takes effect:
 

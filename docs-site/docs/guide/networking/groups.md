@@ -19,7 +19,7 @@ entries = ["github.com", "api.github.com", "codeload.github.com"]
 
 ```toml
 # ~/.config/sbx/net-groups/anthropic.toml
-entries = ["api.anthropic.com"]
+entries = ["{*} api.anthropic.com"]
 ```
 
 ```toml
@@ -40,6 +40,10 @@ At resolution each `@name` expands to the group's classified entries. A group en
 is **any egress rule** the `allow`/`deny` lists accept: an IP, host, `*.domain`,
 exact URL, `re:` regex, or `tcp://` L4 target, with an optional `{VERB}` method
 prefix. (See the [rule grammar](rules).)
+
+An entry with no prefix takes the verbs of the list it lands in: referenced from an app, which
+[reads by default](modes#default_methods-apps-only), it admits `GET` and `HEAD` only. Write
+`{*}` on an entry an app has to write to, such as a model provider's API, which takes `POST`.
 
 ---
 

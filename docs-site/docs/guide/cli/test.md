@@ -180,8 +180,10 @@ DENIED   https://127.0.0.1/
   the policy allows it (allow rule: re:.*), but the proxy refuses the address at connect time: an address that is not the public Internet's (loopback, private, or a range IANA set aside) is reachable only when the deciding rule names that exact host and the operator wrote it: a built-in rule never opens one
 ```
 
-Naming the host exactly (`allow = ["192.168.1.10"]`, `allow = ["db.internal"]`) is the
-deliberate act the guard admits, and the verdict is then a plain ALLOWED.
+Naming the host exactly (`allow = ["db.internal"]`) is the deliberate act the guard admits, and
+the verdict is then a plain ALLOWED. A bare address other than the loopback is different over
+`https://`: the proxy refuses its `CONNECT` with `ip-literal` before any rule is read, so the
+verdict is DENIED whatever `allow` says. Reach it with `tcp://192.168.1.10:<port>`.
 
 The guard needs an address, and this command resolves nothing (no network). So on an
 **IP literal** the verdict is exact, while on a **name** under a rule that does not
