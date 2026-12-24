@@ -114,7 +114,8 @@ const DECLARED_BODY_WAIT: Duration = Duration::from_secs(5);
 /// without a response, and logs that as a second event. It takes a body that reaches the socket
 /// after the read that took the head, and a response still queued at the close, so it depends on
 /// timing. The caller bounds the socket's reads by [`DECLARED_BODY_WAIT`] first, so a body that
-/// never comes fails the test that waits for it rather than hanging it.
+/// never comes delays the answer by that much instead of withholding it: what tells a body that
+/// did not arrive is a test reading back what this returned.
 fn read_declared_body(reader: &mut impl Read, head: &str) -> Vec<u8> {
     let declared = head.lines().find_map(|l| {
         let (name, value) = l.split_once(':')?;
@@ -743,6 +744,8 @@ fn through_cleartext(ctx: Arc<ProxyCtx>, request: &[u8]) -> io::Result<String> {
         );
     });
     let mut sock = UnixStream::connect(&path).unwrap();
+    // A proxy that goes on waiting fails the test that asked, rather than holding it.
+    sock.set_read_timeout(Some(UPSTREAM_WAIT)).unwrap();
     sock.write_all(request)?;
     sock.flush().ok();
     let mut resp = String::new();
@@ -3888,25 +3891,42 @@ fn spawn_upstream_that_never_closes(
         let Ok(conn) = ServerConnection::new(server_config) else {
             return;
         };
-        let mut tls = StreamOwned::new(conn, sock);
-        let mut br = BufReader::new(&mut tls);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match br.read_line(&mut line) {
-                Ok(0) | Err(_) => return,
-                Ok(_) if line == "\r\n" || line == "\n" => break,
-                Ok(_) => {}
-            }
-        }
-        let _ = tls.write_all(response);
-        let _ = tls.flush();
-        // Hold the socket open. Released once the test has its answer, so the thread ends.
-        while !held.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(5));
-        }
+        answer_and_hold(StreamOwned::new(conn, sock), response, &held);
     });
     (addr, ca_der, release)
+}
+
+/// [`spawn_upstream_that_never_closes`], in the clear.
+fn spawn_plain_upstream_that_never_closes(
+    response: &'static [u8],
+) -> (SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let held = release.clone();
+    thread::spawn(move || {
+        if let Ok((sock, _)) = listener.accept() {
+            answer_and_hold(sock, response, &held);
+        }
+    });
+    (addr, release)
+}
+
+/// Read one request head off `stream`, answer `response`, and keep the connection open until
+/// `release` is set, which a test does once it has its answer.
+fn answer_and_hold(
+    mut stream: impl Read + Write,
+    response: &[u8],
+    release: &std::sync::atomic::AtomicBool,
+) {
+    if !matches!(read_head_until_blank(&mut stream), Ok(head) if head.ends_with("\r\n\r\n")) {
+        return;
+    }
+    let _ = stream.write_all(response);
+    let _ = stream.flush();
+    while !release.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Run one request against an upstream that never closes, and require the relay to finish anyway.
@@ -3976,18 +3996,46 @@ fn a_304_with_a_content_length_ends_at_its_head() {
 }
 
 /// A response to `HEAD` is bodiless whatever its head declares — the length describes the body a
-/// `GET` would have returned. The method is what decides, so the framing has to be told it.
+/// `GET` would have returned. The method is what decides, so the framing has to be told it, and
+/// each of the two absolute-form planes tells it separately.
+///
+/// Those planes serve one request and close, so a client reading to the close waits as long as the
+/// proxy does. A tunnel stays open instead and its client stops reading at the head by itself: what
+/// tells a proxy still waiting there is the next request on that tunnel, which
+/// [`a_tunnel_survives_a_chunked_and_a_bodiless_response`] sends.
 #[test]
-fn a_head_response_ends_at_its_head_despite_its_declared_length() {
-    let got = through_non_closing_upstream(
-        b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n",
-        b"HEAD /p HTTP/1.1\r\nHost: upstream.test\r\n\r\n",
-    );
-    assert!(got.contains("200 OK"), "{got:?}");
-    assert!(
-        got.ends_with("\r\n\r\n"),
-        "nothing follows the head: {got:?}"
-    );
+fn a_forwarded_head_response_ends_at_its_head_despite_its_declared_length() {
+    const DECLARED: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n";
+    for scheme in ["https", "http"] {
+        let mut roots = RootCertStore::empty();
+        let (addr, release) = if scheme == "https" {
+            let (addr, upstream_ca, release) = spawn_upstream_that_never_closes(DECLARED);
+            roots.add(upstream_ca).unwrap();
+            (addr, release)
+        } else {
+            spawn_plain_upstream_that_never_closes(DECLARED)
+        };
+        let port = addr.port();
+        let clear = format!("http://upstream.test:{port}");
+        let ctx = ProxyCtx::new(
+            Arc::new(Ca::ephemeral().unwrap()),
+            policy(&["upstream.test:*", &clear]),
+        )
+        .unwrap()
+        .with_upstream(Arc::new(client_tls(roots)))
+        .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])));
+        let request = format!(
+            "HEAD {scheme}://upstream.test:{port}/p HTTP/1.1\r\nHost: upstream.test:{port}\r\n\r\n"
+        );
+        let got = through_cleartext(Arc::new(ctx), request.as_bytes());
+        release.store(true, Ordering::Relaxed);
+        let got = got.expect("the relay ends at the head, with the upstream still open");
+        assert!(got.contains("200 OK"), "{scheme}: {got:?}");
+        assert!(
+            got.ends_with("\r\n\r\n"),
+            "{scheme}: nothing follows the head: {got:?}"
+        );
+    }
 }
 
 /// A chunked response ends at its terminal chunk, and reaches the cage **verbatim** — size lines,
@@ -4064,11 +4112,14 @@ fn an_ambiguously_framed_response_still_relays_whole() {
     assert!(got.ends_with("hello"), "the body relays whole: {got:?}");
 }
 
-/// What a keep-alive upstream reports back: how many TCP connections it had to accept, and the
-/// request heads it served, in order.
+/// What a keep-alive upstream reports back: how many TCP connections it had to accept, the request
+/// heads and bodies it served, in order, and how many requests it met with a reset.
+#[derive(Clone, Default)]
 struct UpstreamWitness {
     accepted: Arc<AtomicUsize>,
     heads: Arc<std::sync::Mutex<Vec<String>>>,
+    bodies: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    dropped: Arc<AtomicUsize>,
 }
 
 impl UpstreamWitness {
@@ -4078,6 +4129,41 @@ impl UpstreamWitness {
 
     fn heads(&self) -> Vec<String> {
         self.heads.lock().unwrap().clone()
+    }
+
+    /// The body each request in [`heads`](Self::heads) declared, empty for one that did not arrive
+    /// whole.
+    fn bodies(&self) -> Vec<Vec<u8>> {
+        self.bodies.lock().unwrap().clone()
+    }
+
+    /// The requests that reached a connection this upstream then reset without answering them.
+    fn dropped(&self) -> usize {
+        self.dropped.load(Ordering::SeqCst)
+    }
+
+    /// Read the next request off `tls` and record it, or `false` once the connection carries no
+    /// more of them. A byte at a time, so nothing of a following request is taken in with its head.
+    ///
+    /// The body is read rather than left for the next turn, which would find it in front of the
+    /// next head. Only that read is bounded: the connection may then wait for its next request as
+    /// long as a test leaves it parked.
+    fn read_request(&self, tls: &mut StreamOwned<ServerConnection, std::net::TcpStream>) -> bool {
+        let mut head = Vec::new();
+        let mut one = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match tls.read(&mut one) {
+                Ok(0) | Err(_) => return false,
+                Ok(_) => head.push(one[0]),
+            }
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        self.heads.lock().unwrap().push(head.clone());
+        let _ = tls.sock.set_read_timeout(Some(DECLARED_BODY_WAIT));
+        let body = read_declared_body(tls, &head);
+        let _ = tls.sock.set_read_timeout(None);
+        self.bodies.lock().unwrap().push(body);
+        true
     }
 }
 
@@ -4103,13 +4189,11 @@ fn spawn_keepalive_upstream_with(
     let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let counter = accepted.clone();
-    let seen = heads.clone();
+    let witness = UpstreamWitness::default();
+    let seen = witness.clone();
     thread::spawn(move || {
         while let Ok((sock, _)) = listener.accept() {
-            counter.fetch_add(1, Ordering::Relaxed);
+            seen.accepted.fetch_add(1, Ordering::Relaxed);
             let config = server_config.clone();
             let seen = seen.clone();
             thread::spawn(move || {
@@ -4117,23 +4201,7 @@ fn spawn_keepalive_upstream_with(
                     return;
                 };
                 let mut tls = StreamOwned::new(conn, sock);
-                loop {
-                    // One head per iteration, read a byte at a time so nothing of a following
-                    // request is swallowed; EOF or an error ends the connection.
-                    let mut head = Vec::new();
-                    let mut one = [0u8; 1];
-                    loop {
-                        match tls.read(&mut one) {
-                            Ok(0) | Err(_) => return,
-                            Ok(_) => head.push(one[0]),
-                        }
-                        if head.ends_with(b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    seen.lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(&head).into_owned());
+                while seen.read_request(&mut tls) {
                     if trailing_half_record {
                         let mut bytes = Vec::new();
                         let mut next = Vec::new();
@@ -4152,7 +4220,7 @@ fn spawn_keepalive_upstream_with(
             });
         }
     });
-    (addr, ca_der, UpstreamWitness { accepted, heads })
+    (addr, ca_der, witness)
 }
 
 /// Drive several HTTPS requests through **one** proxy instance, one client connection each — the
@@ -4261,14 +4329,12 @@ fn spawn_upstream_that_resets_after_one(
     let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let counter = accepted.clone();
-    let seen = heads.clone();
+    let witness = UpstreamWitness::default();
+    let seen = witness.clone();
     thread::spawn(move || {
         let mut nth = 0usize;
         while let Ok((sock, _)) = listener.accept() {
-            counter.fetch_add(1, Ordering::Relaxed);
+            seen.accepted.fetch_add(1, Ordering::Relaxed);
             nth += 1;
             let config = server_config.clone();
             let seen = seen.clone();
@@ -4277,21 +4343,7 @@ fn spawn_upstream_that_resets_after_one(
                     return;
                 };
                 let mut tls = StreamOwned::new(conn, sock);
-                loop {
-                    let mut head = Vec::new();
-                    let mut one = [0u8; 1];
-                    loop {
-                        match tls.read(&mut one) {
-                            Ok(0) | Err(_) => return,
-                            Ok(_) => head.push(one[0]),
-                        }
-                        if head.ends_with(b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    seen.lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(&head).into_owned());
+                while seen.read_request(&mut tls) {
                     if tls.write_all(response).is_err() || tls.flush().is_err() {
                         return;
                     }
@@ -4316,7 +4368,9 @@ fn spawn_upstream_that_resets_after_one(
                         // holding it for the life of the run; the timeout lands on the same reset.
                         let _ = tls.sock.set_read_timeout(Some(Duration::from_secs(30)));
                         let mut next = [0u8; 1];
-                        let _ = tls.sock.peek(&mut next);
+                        if matches!(tls.sock.peek(&mut next), Ok(1)) {
+                            seen.dropped.fetch_add(1, Ordering::SeqCst);
+                        }
                         let linger = libc::linger {
                             l_onoff: 1,
                             l_linger: 0,
@@ -4336,7 +4390,7 @@ fn spawn_upstream_that_resets_after_one(
             });
         }
     });
-    (addr, ca_der, UpstreamWitness { accepted, heads })
+    (addr, ca_der, witness)
 }
 
 /// A parked connection the far side destroyed must never cost the request that finds it. Two
@@ -4873,6 +4927,10 @@ fn a_small_declared_body_reuses_a_parked_connection_and_a_large_one_does_not() {
     for resp in &got {
         assert!(resp.ends_with("hello"), "both responses arrive: {resp:?}");
     }
+    assert!(
+        upstream.bodies() == vec![vec![b'x'; 1024]; 2],
+        "each request carries its whole body, on the first connection or the reused one"
+    );
     assert_eq!(
         upstream.connections(),
         1,
@@ -5102,19 +5160,28 @@ fn one_tunnel_carries_several_requests() {
 /// of either left on the upstream connection makes the position unknown and closes the tunnel. A
 /// **bodiless** response is the textbook keep-alive desync in the other direction: a `304` routinely
 /// declares the length of the entity it is not sending, and a proxy that believed it would wait for
-/// a body that never comes while the client waits for it.
+/// a body that never comes while the client waits for it. The answer to a `HEAD` declares it the
+/// same way under any status, so there the method alone says that nothing follows.
 #[test]
 fn a_tunnel_survives_a_chunked_and_a_bodiless_response() {
-    for (label, response, ends_with) in [
+    for (label, method, response, ends_with) in [
         (
             "chunked",
+            "GET",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Done: 1\r\n\r\n"
                 .as_slice(),
             "0\r\nX-Done: 1\r\n\r\n",
         ),
         (
-            "bodiless",
+            "bodiless by status",
+            "GET",
             b"HTTP/1.1 304 Not Modified\r\nContent-Length: 4096\r\nETag: \"v1\"\r\n\r\n".as_slice(),
+            "\r\n\r\n",
+        ),
+        (
+            "bodiless by method",
+            "HEAD",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n".as_slice(),
             "\r\n\r\n",
         ),
     ] {
@@ -5126,15 +5193,14 @@ fn a_tunnel_survives_a_chunked_and_a_bodiless_response() {
         // deadline is as much of the assertion as the count is.
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
+            let [one, two] = ["one", "two"]
+                .map(|path| format!("{method} /{path} HTTP/1.1\r\nHost: upstream.test\r\n\r\n"));
             let _ = tx.send(through_one_tunnel(
                 ctx,
                 proxy_ca_der,
                 "upstream.test",
                 port,
-                &[
-                    b"GET /one HTTP/1.1\r\nHost: upstream.test\r\n\r\n",
-                    b"GET /two HTTP/1.1\r\nHost: upstream.test\r\n\r\n",
-                ],
+                &[one.as_bytes(), two.as_bytes()],
                 false,
             ));
         });
@@ -7783,6 +7849,11 @@ fn a_held_body_is_reusable_and_re_sendable_together() {
         )),
         "each carries the digest of the body it sent: {heads:?}"
     );
+    assert_eq!(
+        upstream.bodies(),
+        [b"hello world"; 2],
+        "and the body itself"
+    );
 
     // (b) Re-sendability. The same shape against an upstream that destroys the parked connection:
     //     the second request discovers it on the write and must send the same body again rather
@@ -7810,10 +7881,62 @@ fn a_held_body_is_reusable_and_re_sendable_together() {
         );
     }
     assert_eq!(
-        upstream.connections(),
-        2,
+        (upstream.dropped(), upstream.connections()),
+        (1, 2),
         "the parked connection was taken and destroyed, so a fresh one carried the retry"
     );
+    assert_eq!(
+        upstream.bodies(),
+        [b"hello world"; 2],
+        "the retry carries the body its head declares, not the head alone"
+    );
+}
+
+/// The absolute-form plane sends a request again on the terms the tunneled one does: with its body,
+/// and only for a method whose effect does not depend on how many times it lands.
+///
+/// Its own test for the reason
+/// [`the_absolute_form_plane_holds_a_body_to_digest_it_on_the_same_terms`] gives: the two loops are
+/// written out separately. The second request always reaches the connection the first left, which
+/// the upstream then resets under it.
+#[test]
+fn a_forwarded_request_that_loses_its_reused_connection_is_sent_again_only_when_it_may_be() {
+    for (method, sent_again) in [("PUT", true), ("POST", false)] {
+        let (addr, upstream_ca, upstream) = spawn_upstream_that_resets_after_one(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+        );
+        let (ctx, _) = reuse_ctx(upstream_ca, true, vec![]);
+        let port = addr.port();
+        let got = ["one", "two"].map(|path| {
+            let request = format!(
+                "{method} https://upstream.test:{port}/{path} HTTP/1.1\r\n\
+                 Host: upstream.test:{port}\r\nContent-Length: 11\r\n\r\nhello world"
+            );
+            through_cleartext(Arc::clone(&ctx), request.as_bytes()).unwrap()
+        });
+        assert!(got[0].ends_with("hello"), "{method}: {:?}", got[0]);
+        assert_eq!(
+            upstream.dropped(),
+            1,
+            "{method}: the second request took the connection the first left"
+        );
+        if sent_again {
+            assert!(got[1].ends_with("hello"), "{method}: {:?}", got[1]);
+        } else {
+            assert!(
+                got[1].contains("502 Bad Gateway") && got[1].contains("upstream-closed"),
+                "{method}: {:?}",
+                got[1]
+            );
+        }
+        let served = if sent_again { 2 } else { 1 };
+        assert_eq!(upstream.connections(), served, "{method}");
+        assert_eq!(
+            upstream.bodies(),
+            vec![b"hello world"; served],
+            "{method}: each request served carried its body"
+        );
+    }
 }
 
 /// A body held to be digested still reaches the **capture**.
@@ -12026,6 +12149,40 @@ fn the_splice_guard_counts_open_tunnels() {
     );
 }
 
+/// A raw tunnel past the cap is refused with its own reason and never reaches an upstream, while
+/// the last slot still opens one. A destination reserved for other programs is refused as reserved
+/// even then: the reservation is read before a slot is asked for.
+#[test]
+fn a_raw_tunnel_over_the_cap_is_refused_and_a_reserved_one_never_asks_for_a_slot() {
+    use super::splice::MAX_CONCURRENT_SPLICES;
+    let echo = spawn_raw_echo();
+    let ctx = loopback_ctx(&[&format!("tcp://splice.test:{}", echo.port())]);
+    ctx.splices.store(MAX_CONCURRENT_SPLICES, Ordering::SeqCst);
+    let reply = splice_connect_reply(Arc::clone(&ctx), "splice.test", echo.port());
+    assert!(
+        reply.contains(" 503 ") && reply.contains("splice-cap"),
+        "{reply:?}"
+    );
+
+    // The echo server takes one connection, so this also says the refusal above opened none.
+    let ctx = loopback_ctx(&[&format!("tcp://splice.test:{}", echo.port())]);
+    ctx.splices
+        .store(MAX_CONCURRENT_SPLICES - 1, Ordering::SeqCst);
+    let echoed = through_proxy_raw(ctx, "splice.test", echo.port(), b"LAST-SLOT").unwrap();
+    assert_eq!(echoed, b"LAST-SLOT");
+
+    let (ctx, _) = reserving_ctx(
+        &["tcp://locked.host.test:22"],
+        &["tcp://locked.host.test:22"],
+    );
+    ctx.splices.store(MAX_CONCURRENT_SPLICES, Ordering::SeqCst);
+    let reply = splice_connect_reply(ctx, "locked.host.test", 22);
+    assert!(
+        reply.contains(" 403 ") && reply.contains("by-mismatch"),
+        "{reply:?}"
+    );
+}
+
 // ── Traffic capture (`[network] capture`) ─────────────────────────────────────────────────────
 
 /// A capturing proxy, allowing `upstream.test` and capturing at `level`, with the store it files
@@ -12040,22 +12197,32 @@ fn capturing_ctx(
     injections: Vec<HeaderInjection>,
     redactions: Vec<SecretNeedle>,
 ) -> (Arc<ProxyCtx>, Arc<crate::sandbox::control::CaptureRing>) {
+    let ctx = ProxyCtx::new(proxy_ca, policy(&["upstream.test:*"]))
+        .unwrap()
+        .with_upstream(upstream_cfg)
+        .with_injections(injections)
+        .with_redactions(redactions);
+    capturing(ctx, log, level, body_kb)
+}
+
+/// `ctx` capturing at `level`, every host resolved to loopback, with the store it files its
+/// captures into.
+fn capturing(
+    ctx: ProxyCtx,
+    log: Arc<crate::sandbox::control::LogRing>,
+    level: crate::sandbox::control::CaptureLevel,
+    body_kb: u64,
+) -> (Arc<ProxyCtx>, Arc<crate::sandbox::control::CaptureRing>) {
     use crate::sandbox::control::{CaptureCaps, CaptureRing};
     let store = Arc::new(CaptureRing::new(CaptureCaps::new(level, body_kb)));
-    let ctx = Arc::new(
-        ProxyCtx::new(proxy_ca, policy(&["upstream.test:*"]))
-            .unwrap()
-            .with_upstream(upstream_cfg)
-            .with_events(crate::sandbox::proxy::events::for_capture(
-                log,
-                Arc::clone(&store),
-            ))
-            .unwrap()
-            .with_injections(injections)
-            .with_redactions(redactions)
-            .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
-    );
-    (ctx, store)
+    let ctx = ctx
+        .with_events(crate::sandbox::proxy::events::for_capture(
+            log,
+            Arc::clone(&store),
+        ))
+        .unwrap()
+        .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])));
+    (Arc::new(ctx), store)
 }
 
 /// The captured exchange for the single event in `log`, read back the way the control socket
@@ -12523,24 +12690,15 @@ fn a_reflected_secret_is_masked_out_of_the_capture() {
 /// the CONNECT/TLS one, wired separately, so nothing in the tunneled tests covers it.
 #[test]
 fn a_cleartext_exchange_is_captured_in_both_directions() {
-    use crate::sandbox::control::{CaptureCaps, CaptureLevel, CaptureRing, LOG_RING_CAP, LogRing};
+    use crate::sandbox::control::{CaptureLevel, LOG_RING_CAP, LogRing};
     let (addr, _up_head) = spawn_plain_upstream(
         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
     );
     let port = addr.port();
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
-    let store = Arc::new(CaptureRing::new(CaptureCaps::new(CaptureLevel::Bodies, 8)));
     let rule = format!("http://upstream.test:{port}");
-    let ctx = Arc::new(
-        ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&[rule.as_str()]))
-            .unwrap()
-            .with_events(crate::sandbox::proxy::events::for_capture(
-                log.clone(),
-                Arc::clone(&store),
-            ))
-            .unwrap()
-            .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
-    );
+    let ctx = ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&[rule.as_str()])).unwrap();
+    let (ctx, store) = capturing(ctx, log.clone(), CaptureLevel::Bodies, 8);
     let request = format!(
         "POST http://upstream.test:{port}/path HTTP/1.1\r\nHost: upstream.test:{port}\r\n\
              Content-Length: 7\r\nConnection: close\r\n\r\npayload"
@@ -12570,55 +12728,124 @@ fn a_cleartext_exchange_is_captured_in_both_directions() {
     );
 }
 
-/// A REQUEST body larger than the cap is marked truncated end to end. Teeth: the request sink is
-/// filled by the relay's own read loop, so a body that fills it exactly on a read boundary is the
-/// case where a truncation could go unrecorded — and the cage must still receive every byte.
+/// The absolute-form plane captures too, whichever of its three ways a request body takes: held to
+/// ride a reusable connection, de-chunked, or streamed. Each hands the body to the capture at a
+/// place of its own, and none of them is the tunneled plane's.
+#[test]
+fn an_absolute_form_exchange_is_captured_in_both_directions() {
+    use crate::sandbox::control::{CaptureLevel, LOG_RING_CAP, LogRing};
+    for (pool, framing) in [
+        (true, "Content-Length: 7\r\n\r\npayload"),
+        (
+            true,
+            "Transfer-Encoding: chunked\r\n\r\n7\r\npayload\r\n0\r\n\r\n",
+        ),
+        (false, "Content-Length: 7\r\n\r\npayload"),
+    ] {
+        let (addr, upstream_ca, _head, received) = spawn_upstream_capturing_request(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        );
+        let port = addr.port();
+        let mut roots = RootCertStore::empty();
+        roots.add(upstream_ca).unwrap();
+        let log = Arc::new(LogRing::new(LOG_RING_CAP));
+        let ctx = ProxyCtx::new(
+            Arc::new(Ca::ephemeral().unwrap()),
+            policy(&["upstream.test:*"]).with_pool(pool),
+        )
+        .unwrap()
+        .with_upstream(Arc::new(client_tls(roots)));
+        let (ctx, store) = capturing(ctx, log.clone(), CaptureLevel::Bodies, 8);
+        let request = format!(
+            "POST https://upstream.test:{port}/path HTTP/1.1\r\nHost: upstream.test:{port}\r\n{framing}"
+        );
+        let resp = through_cleartext(ctx.clone(), request.as_bytes()).unwrap();
+        let case = format!("reuse {pool}, {framing:?}");
+        assert!(resp.ends_with("hello"), "{case}: {resp:?}");
+        assert_eq!(
+            received.recv_timeout(UPSTREAM_WAIT).unwrap(),
+            b"payload",
+            "{case}: the upstream receives the body the capture copied"
+        );
+
+        let cap = one_capture(&ctx, &store, &log);
+        let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+        assert!(
+            text(&cap.req_head.bytes).starts_with("POST https://upstream.test"),
+            "{case}"
+        );
+        assert_eq!(text(&cap.req_body.bytes), "payload", "{case}");
+        assert!(
+            text(&cap.res_head.bytes).starts_with("HTTP/1.1 200 OK"),
+            "{case}"
+        );
+        assert_eq!(text(&cap.res_body.bytes), "hello", "{case}");
+    }
+}
+
+/// A REQUEST body larger than the cap is marked truncated end to end, on both planes that stream
+/// one over TLS. Teeth: the request sink is filled by the relay's own read loop, so a body that
+/// fills it exactly on a read boundary is the case where a truncation could go unrecorded — and the
+/// upstream must still receive every byte. Reuse is off, since a body this small is held for it and
+/// handed to the capture in one piece.
 #[test]
 fn a_request_body_over_the_cap_is_marked_truncated_and_still_forwarded_whole() {
     use crate::sandbox::control::{CaptureLevel, LOG_RING_CAP, LogRing};
     // Exactly twice the 1 KiB cap, so the relay's copy lands the cut on a boundary.
     let body = "z".repeat(2048);
-    let (addr, upstream_ca, up) = spawn_upstream(
-        "upstream.test",
-        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-    );
-    let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
-    let proxy_ca_der = proxy_ca.ca_cert_der();
-    let mut roots = RootCertStore::empty();
-    roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(client_tls(roots));
-    let log = Arc::new(LogRing::new(LOG_RING_CAP));
-    let (ctx, store) = capturing_ctx(
-        proxy_ca,
-        upstream_cfg,
-        log.clone(),
-        CaptureLevel::Bodies,
-        1,
-        vec![],
-        vec![],
-    );
-    let request = format!(
-        "POST /p HTTP/1.1\r\nHost: upstream.test\r\nContent-Length: {}\r\n\
+    for tunneled in [true, false] {
+        let (addr, upstream_ca, _head, received) = spawn_upstream_capturing_request(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        );
+        let port = addr.port();
+        let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+        let proxy_ca_der = proxy_ca.ca_cert_der();
+        let mut roots = RootCertStore::empty();
+        roots.add(upstream_ca).unwrap();
+        let log = Arc::new(LogRing::new(LOG_RING_CAP));
+        let ctx = ProxyCtx::new(proxy_ca, policy(&["upstream.test:*"]).with_pool(false))
+            .unwrap()
+            .with_upstream(Arc::new(client_tls(roots)));
+        let (ctx, store) = capturing(ctx, log.clone(), CaptureLevel::Bodies, 1);
+        let origin = match tunneled {
+            true => String::new(),
+            false => format!("https://upstream.test:{port}"),
+        };
+        let request = format!(
+            "POST {origin}/p HTTP/1.1\r\nHost: upstream.test:{port}\r\nContent-Length: {}\r\n\
              Connection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = through_proxy(
-        ctx.clone(),
-        proxy_ca_der,
-        "upstream.test",
-        "upstream.test",
-        addr.port(),
-        request.as_bytes(),
-    )
-    .unwrap();
-    up.join().unwrap();
+            body.len()
+        );
+        let resp = if tunneled {
+            through_proxy(
+                ctx.clone(),
+                proxy_ca_der,
+                "upstream.test",
+                "upstream.test",
+                port,
+                request.as_bytes(),
+            )
+        } else {
+            through_cleartext(ctx.clone(), request.as_bytes())
+        }
+        .unwrap();
+        assert!(resp.ends_with("ok"), "tunneled {tunneled}: {resp:?}");
+        assert!(
+            received.recv_timeout(UPSTREAM_WAIT).unwrap() == body.as_bytes(),
+            "tunneled {tunneled}: the cut is the capture's, never the upstream's"
+        );
 
-    let cap = one_capture(&ctx, &store, &log);
-    assert_eq!(cap.req_body.bytes.len(), 1024, "cut at the cap");
-    assert!(
-        cap.req_body.truncated,
-        "a request body cut on a read boundary must still say it was cut"
-    );
+        let cap = one_capture(&ctx, &store, &log);
+        assert_eq!(
+            cap.req_body.bytes.len(),
+            1024,
+            "tunneled {tunneled}: cut at the cap"
+        );
+        assert!(
+            cap.req_body.truncated,
+            "tunneled {tunneled}: a request body cut on a read boundary must still say it was cut"
+        );
+    }
 }
 
 /// A launch that does not capture stores nothing at all — the default costs no memory and leaks
@@ -14090,20 +14317,18 @@ fn a_reserved_destination_is_refused_in_the_clear() {
     );
 }
 
-/// A raw splice to a reserved destination is refused before the tunnel is accepted, and before a
-/// splice slot is taken.
+/// A raw splice to a reserved destination is refused before the tunnel is accepted.
 #[test]
 fn a_reserved_splice_is_refused_before_the_tunnel() {
     let (ctx, _) = reserving_ctx(
         &["tcp://locked.host.test:22"],
         &["tcp://locked.host.test:22"],
     );
-    let reply = splice_connect_reply(Arc::clone(&ctx), "locked.host.test", 22);
+    let reply = splice_connect_reply(ctx, "locked.host.test", 22);
     assert!(
         reply.contains("403") && reply.contains("by-mismatch"),
         "{reply:?}"
     );
-    assert_eq!(ctx.splices.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 /// The program the supervisor would name from `exe`.

@@ -11,7 +11,7 @@ use super::*;
 /// in-cage agent opening many would otherwise exhaust host threads. A new splice beyond this is
 /// refused (a `503` `splice-cap`, pre-200, so the client sees a clean reason) rather than queued.
 /// Generous for any realistic interactive use (SSH / database sessions), far below a thread bomb.
-const MAX_CONCURRENT_SPLICES: usize = 128;
+pub(super) const MAX_CONCURRENT_SPLICES: usize = 128;
 
 /// An RAII counter guard for the open-splice tally: it increments [`ProxyCtx::splices`] on
 /// construction and decrements on drop, so every `splice_l4` exit (including the over-cap refusal and
