@@ -32,14 +32,16 @@ See also: [`[tools]` (mise)](../configuration/tools) · [`packages`](../configur
 - `sbx mise install <token>`: builds/installs the tool. A bare install (not
   activated) stays reachable via `mise exec`/`mise which`; with shims on `PATH` it
   reports `No version is set`, pointing you to `mise use`.
-- `sbx mise use -g <token>`, **activates** the tool, so it is auto-on-`PATH` in later
-  launches (via shims for `sbx run`, `mise activate` for an interactive `sbx run`).
+- `sbx mise use -g <token>` **activates** the tool in the home `sbx run` uses, so it is
+  auto-on-`PATH` in later `sbx run` launches (via shims, or `mise activate` for an interactive one).
+  An app has a home of its own and does not see it: declare the tool in the app's
+  [`[packages]`](../configuration/packages), or in the project's mise file.
 
 ## Examples
 
 ```sh
 sbx mise install nix:jq                       # build jq into the project's store
-sbx mise use -g aqua:BurntSushi/ripgrep       # activate ripgrep for later launches
+sbx mise use -g aqua:BurntSushi/ripgrep       # activate ripgrep for later `sbx run` launches
 sbx mise ls                                    # what is installed
 sbx mise exec -- jq --version                  # run an installed-but-not-activated tool
 ```
