@@ -1679,6 +1679,55 @@ fn a_regex_rule_sees_both_the_request_as_sent_and_its_canonical_form() {
     assert!(q.permits("api.example.com", 443, "/x"));
 }
 
+/// A `re:` deny that names a path and a query refuses every spelling of that path, the query left on.
+/// An allow so written admits the spelling it names and no other.
+#[test]
+fn a_regex_deny_naming_a_path_and_a_query_is_not_dodged_by_the_spelling_of_the_path() {
+    const PATTERN: &str = "re:^https://api\\.example\\.com/exec\\?(.*&)?cmd=rm";
+    let spellings = [
+        "/./exec?cmd=rm",
+        "//exec?cmd=rm",
+        "/x/../exec?cmd=rm",
+        "/exec/?a=1&cmd=rm",
+        "/exec;a?cmd=%72m",
+    ];
+    let deny = deny_with_allow_all(&[PATTERN]);
+    let allow = allow(&[PATTERN]);
+    for spelling in spellings {
+        assert!(
+            !deny.permits("api.example.com", 443, spelling),
+            "{spelling}"
+        );
+        assert!(
+            !allow.permits("api.example.com", 443, spelling),
+            "{spelling}"
+        );
+    }
+    assert!(!deny.permits("api.example.com", 443, "/exec?cmd=rm"));
+    assert!(allow.permits("api.example.com", 443, "/exec?cmd=rm"));
+    for other in ["/./exec?cmd=ls", "/./exec", "/./execute?cmd=rm"] {
+        assert!(deny.permits("api.example.com", 443, other), "{other}");
+    }
+}
+
+/// A `.` in a pattern matches the line break an encoded `%0a` decodes to, in the policy as declared
+/// and in the one the proxy receives.
+#[test]
+fn a_dot_in_a_pattern_reaches_past_an_encoded_line_break() {
+    let declared = deny_with_allow_all(&["re:^https://api\\.example\\.com/admin.*delete"]);
+    let received = EgressPolicy::decode(&declared.encode().unwrap()).unwrap();
+    for policy in [&declared, &received] {
+        for target in [
+            "/admin?op=delete",
+            "/admin?x=%0a&op=delete",
+            "/admin/%0D%0A/delete",
+        ] {
+            assert!(!policy.permits("api.example.com", 443, target), "{target}");
+        }
+        assert!(policy.permits("api.example.com", 443, "/admin?x=%0a"));
+    }
+}
+
 /// An allow-everything policy with one regex deny, which is how a deny is exercised alone.
 fn deny_with_allow_all(deny: &[&str]) -> EgressPolicy {
     EgressPolicy::new(
@@ -2347,6 +2396,8 @@ fn apply_default_methods_rewrites_only_unspecified_l7_allow_rules() {
     );
     assert!(parse_default_methods(&[]).is_err());
     assert!(parse_default_methods(&["GET".into(), "*".into()]).is_err());
+    assert!(parse_default_methods(&["GET,*".into()]).is_err());
+    assert!(parse_default_methods(&["*,*".into()]).is_err());
     assert!(parse_default_methods(&["lower".into()]).is_err());
 }
 

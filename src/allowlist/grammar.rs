@@ -170,6 +170,18 @@ fn anchored_head(pattern: &str) -> Option<(String, bool)> {
     Some((head, insensitive))
 }
 
+/// Compile the pattern of a `re:` rule, as every reader of one does: where it is declared, and where
+/// the proxy receives it.
+///
+/// `.` matches a line break too. The URL a rule is tried against is decoded, so a `%0a` in it is one,
+/// and a `.*` that stopped there would let a deny be passed by adding a parameter the server ignores.
+pub(crate) fn compile_pattern(pattern: &str) -> Result<Regex, String> {
+    regex::RegexBuilder::new(pattern)
+        .dot_matches_new_line(true)
+        .build()
+        .map_err(|e| format!("invalid regex `{pattern}`: {e}"))
+}
+
 /// Classify one declared entry (in `slot`'s list) by its syntax, or report why it is malformed. The
 /// optional pieces are peeled in order: a leading `{VERB,...}` method prefix, then — for a non-`re:`
 /// entry — a `tcp://`/`http://`/`https://` scheme that selects the enforcement [`Layer`]. A `re:`
@@ -184,7 +196,7 @@ pub(crate) fn classify_in(entry: &str, slot: Slot) -> Result<Rule, String> {
     let rest = rest.trim();
     // `re:` patterns may contain `://`, so they are never scheme-split — always inspected over TLS.
     if let Some(pattern) = rest.strip_prefix("re:") {
-        let re = Regex::new(pattern).map_err(|e| format!("invalid regex `{pattern}`: {e}"))?;
+        let re = compile_pattern(pattern)?;
         // A pattern anchored on a text the tested URL cannot begin with can never fire, so it is
         // refused at parse time rather than accepted and silently inert. `Request::new` rebuilds
         // the URL it matches against as `https://<authority><path>` for *every* request, the
@@ -389,8 +401,9 @@ fn parse_methods(spec: &str) -> Result<Methods, String> {
 /// (fail-closed) so a malformed override falls back to the built-in app default rather than silently
 /// narrowing to nothing or widening everything.
 pub(crate) fn parse_default_methods(verbs: &[String]) -> Result<Methods, String> {
-    if verbs.iter().any(|v| v.trim() == "*") {
-        return if verbs.len() == 1 {
+    let named = || verbs.iter().flat_map(|v| v.split(',')).map(str::trim);
+    if named().any(|v| v == "*") {
+        return if named().count() == 1 {
             Ok(Methods::Any)
         } else {
             Err(

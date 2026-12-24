@@ -1384,7 +1384,7 @@ fn split_hosts(hosts: &str, label: &str, kind: &str) -> Result<Vec<String>, Stri
     if hosts.contains(',')
         && hosts.split(',').map(str::trim).any(|p| {
             p.strip_prefix("re:")
-                .is_some_and(|pattern| regex::Regex::new(pattern).is_err())
+                .is_some_and(|pattern| crate::allowlist::compile_pattern(pattern).is_err())
         })
     {
         return Err(format!(

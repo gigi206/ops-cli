@@ -77,7 +77,8 @@
 //! dodgeable was working around a hole that was already closed. The cost is on the other side and
 //! is the half worth knowing: a `re:` **allow** matches in both forms too, so it admits a little
 //! more than its author may picture. When a path has to be matched exactly, a structured `Url`
-//! rule is canonical by construction; a `re:` names a family.
+//! rule is canonical by construction; a `re:` names a family. A `re:` deny is tried on a third form,
+//! the canonical path with the query left on ([`Request::canonical_url_with_query`]).
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -442,6 +443,13 @@ pub(crate) struct Request {
     /// needs narrowed to one form — and the place for that is the **rule's own syntax**, a second
     /// prefix beside `re:`, so the rule keeps saying what it matches.
     canonical_url: String,
+    /// [`Self::canonical_url`] followed by the decoded query, when the target has one.
+    ///
+    /// Asked of a deny alone ([`Rule::matches_deny`]). A pattern that names a path and a query finds
+    /// both together only in the form as sent, which `/./exec?x=1` spells otherwise than
+    /// `/exec?x=1` while a server serves the same resource for the two. An allow so written stays
+    /// held to the spelling its author chose.
+    canonical_url_with_query: Option<String>,
 }
 
 impl Request {
@@ -473,12 +481,16 @@ impl Request {
         // segments *are* the resolution, so anything derived from them agrees with the path rules
         // by construction instead of by a second parser that could disagree.
         let canonical_url = format!("https://{authority}/{}", segs.join("/"));
+        let canonical_url_with_query = target
+            .split_once('?')
+            .map(|(_, query)| format!("{canonical_url}?{}", percent_decode(query)));
         Request {
             host,
             port,
             segs,
             url,
             canonical_url,
+            canonical_url_with_query,
         }
     }
 }
@@ -584,10 +596,16 @@ impl Rule {
         self.methods.admits(method) && self.kind.matches(req)
     }
 
-    /// [`Self::matches`] as a **deny** rule asks it: same kind matcher, but the method set read
-    /// broadly ([`Methods::admits_deny`]) rather than through the allow side's `WS` opt-in.
+    /// [`Self::matches`] as a **deny** rule asks it: the method set read broadly
+    /// ([`Methods::admits_deny`]) rather than through the allow side's `WS` opt-in, and a `re:`
+    /// pattern tried on one form more, the resolved path with its query
+    /// ([`Request::canonical_url_with_query`]).
     fn matches_deny(&self, req: &Request, method: &str) -> bool {
-        self.methods.admits_deny(method) && self.kind.matches(req)
+        let resolved_with_query = || match (&self.kind, &req.canonical_url_with_query) {
+            (RuleKind::Regex { re, .. }, Some(url)) => re.is_match(url),
+            _ => false,
+        };
+        self.methods.admits_deny(method) && (self.kind.matches(req) || resolved_with_query())
     }
 
     /// Whether this rule silences a denied request's log line for `method` — the `mute` match. Like

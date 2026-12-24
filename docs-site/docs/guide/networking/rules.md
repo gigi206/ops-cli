@@ -228,7 +228,7 @@ pinning a host, prefer the exact `Host`/`Subdomain` kinds, which cannot be fumbl
 reach for `re:` when you genuinely need a query- or path-shaped match a structured
 rule cannot express.
 
-Three `re:` caveats:
+Four `re:` caveats:
 
 - **It is matched twice: against the request as sent, and against its canonical form.**
   A match on either is a match. The request as sent is decoded, with its query attached
@@ -239,10 +239,15 @@ Three `re:` caveats:
   under the root, so the URL always names the request's own host. The canonical form is
   the one a path rule sees, with `.`/`..` resolved and the query and fragment removed.
   So a deny like `re:…/secret$` now catches `/foo/../secret` and `/secret?x=1`, and a
-  pattern naming a query still fires on the form that has one. The cost is on the other
+  pattern naming a query still fires on the form that has one. A **deny** is matched a third
+  time, against the canonical form with its query left on, so one that names a path and a
+  query (`re:…/exec\?(.*&)?cmd=rm`) catches `/./exec?cmd=rm` as well. The cost is on the other
   side: an **allow** written as a regex is also matched twice, so it admits a little more
   than one form alone would. When a rule must be exact about a path, write a structured
   URL rule, which is canonical by construction; `re:` names a family.
+- **`.` matches a line break as well.** The URL is decoded before it is matched, so an
+  encoded `%0a` is a line break in it, and `.*` runs past it. Write `[^\n]` for a pattern
+  that must stop there.
 - Because the reconstructed URL omits the port when it is 443, a pattern that tries
   to match `:443` explicitly (`re:…:443/…`) will never fire.
 - **An empty pattern matches everything.** A bare `re:` is not "a regex that matches

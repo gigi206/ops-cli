@@ -12,7 +12,7 @@
 //! compiled again on arrival by the same call the grammar makes; a pattern that no longer compiles
 //! is an error, never a rule dropped.
 
-use super::{EgressPolicy, IpAddr, Ports, Regex, RuleKind};
+use super::{EgressPolicy, IpAddr, Ports, RuleKind};
 use serde::{Deserialize, Serialize};
 use std::io;
 
@@ -77,8 +77,7 @@ impl TryFrom<RuleKindWire> for RuleKind {
             },
             // The grammar's own call, so a pattern means on arrival what it meant when parsed.
             RuleKindWire::Regex { pattern } => {
-                let re =
-                    Regex::new(&pattern).map_err(|e| format!("invalid regex `{pattern}`: {e}"))?;
+                let re = super::compile_pattern(&pattern)?;
                 RuleKind::Regex { pattern, re }
             }
         })
