@@ -51,7 +51,7 @@ nix.
 |---|---|---|---|
 | `nix:<attribute>` | host-side, into the shared store | tracks the nixpkgs channel | yes (seeded, durable) |
 | `mise:<token>` | in-cage, via `mise use -g` | upstream-direct, fetched at launch | first launch needs network |
-| `flake:<ref>` | host-side, via `nix build` | floats, or pinned by `sbx upgrade` | yes (seeded, durable) |
+| `flake:<ref>` | host-side, via `nix build` | resolved at the first build in each project, then kept until `sbx upgrade` rolls it | yes (seeded, durable) |
 | `deb:<url>` · `deb:github:…` · `deb:apt:…` · `deb:resolve` (+ `[deb.<name>]`) | host-side, from a prebuilt `.deb` | pin-on-first-use, rolled by `sbx upgrade` (the `resolve` form auto-discovers the newest version) | yes (seeded, durable) |
 | `appimage:<url>` · `appimage:github:…` · `appimage:resolve` (+ `[appimage.<name>]`) | host-side, from a prebuilt `.AppImage` | pin-on-first-use, rolled by `sbx upgrade` (the `resolve` form auto-discovers the newest version) | yes (seeded, durable) |
 | `tarball:<url>` · `tarball:resolve` (+ `[tarball.<name>]`) | host-side, from a prebuilt `.tar.gz` | pin-on-first-use, rolled by `sbx upgrade` (the `resolve` form auto-discovers the newest version) | yes (seeded, durable) |
@@ -69,6 +69,9 @@ Provisioned **host-side** from the pinned nixpkgs channel into `sbx`'s store, it
 `bin/` prepended to the cage `PATH`. Durable and offline-reusable (seeded into the
 per-project store). Use [`sbx search <query>`](../cli/search) to find attribute
 names. Advances with [`sbx upgrade nix`](../housekeeping/upgrade).
+
+A package must provide a `bin/`: one that ships only libraries, headers or data stops the
+launch, with an error that names it.
 
 #### Unfree packages build without asking
 
@@ -176,19 +179,18 @@ first install, and under `network = "none"`, where a launch equips nothing, it d
 **`mise:` is the one backend equipped inside the cage**: every other backend is
 provisioned host-side, before the cage, so only `mise:` is governed by the cage's
 [`network`](network) posture. In practice: under an allowlist the backend's
-distribution host must be in `[network].allow` (e.g. `registry.npmjs.org` for `npm:`,
-`github.com` for `aqua:`/`github:`). An `aqua:` tool whose release carries artifact
-attestations, a bare registry name such as `yq` included when the registry maps it to
-`aqua:`, is verified against Sigstore's trust root before it is installed; that host is in
-the [built-in self-equip set](../networking/modes#the-built-in-self-equip-set), so a
-profile does not list it, and a `deny` that carves it back out fails the install with
-`TUF repository load failed`. Under `network = "none"` a declared `mise:` tool
-cannot be fetched and is absent (a warning, unless it was already equipped). This is
-**by design**, a `mise:` tool is fetched upstream-direct at launch, which is exactly
-what keeps it fresher than nixpkgs; the host-side backends trade that freshness for a
-durable, network-independent store path. If you want a tool that is present regardless
-of the cage's network, and it exists in nixpkgs, declare it as [`nix:`](#nix-a-nixpkgs-attribute)
-instead.
+distribution host must be in `[network].allow` (e.g. `registry.npmjs.org` for `npm:`), unless the
+[built-in self-equip set](../networking/modes#the-built-in-self-equip-set) already opens it. That
+set reads GitHub and its release downloads, where `github:` tools and most `aqua:` ones come from,
+so those need no entry. An `aqua:` tool whose release carries artifact attestations, a bare registry
+name such as `yq` included when the registry maps it to `aqua:`, is verified against Sigstore's
+trust root before it is installed; that host is in the same set, so a profile does not list it, and
+a `deny` that carves it back out fails the install with `TUF repository load failed`. Under
+`network = "none"` a declared `mise:` tool cannot be fetched and is absent (a warning, unless it was
+already equipped). This is **by design**, a `mise:` tool is fetched upstream-direct at launch, which
+is exactly what keeps it fresher than nixpkgs; the host-side backends trade that freshness for a
+durable, network-independent store path. If you want a tool that is present regardless of the cage's
+network, and it exists in nixpkgs, declare it as [`nix:`](#nix-a-nixpkgs-attribute) instead.
 
 #### `accepts_fresh_releases`: when the vendor publishes faster than the delay
 
@@ -332,16 +334,17 @@ agent = "flake:github:owner/repo#default"
 Built **host-side** with `nix build <ref>` into `sbx`'s shared store: built once
 (content-addressed, so a second project is a cache hit) and seeded into each project's
 store, its `bin/` prepended to the cage `PATH`. Durable and offline-reusable, exactly
-like `nix:`. The flake ref must lead with an explicit scheme, before any `/` or `#`, and
-**every local-source form is rejected** (`path:`/`git+file:`, a leading `/`·`.`·`~`, a
-`.` or `..` segment, the indirect `nixpkgs` bare or as `flake:nixpkgs`, which your nix
-registry can point anywhere) so a config cannot aim the build at a host path, however its
-scheme is capitalised. A ref starting with `-` is refused too. nix reads a ref it cannot fetch
-as a path under the directory it runs in, so `sbx` builds and resolves these refs from `/`.
-The build fetches its inputs over the **host** network (not the cage allowlist), so a
-flake whose build self-fetches with its own HTTP client (e.g. `bun install`) builds fine:
-the cage allowlist governs only the app's **runtime** egress. Pins advance with
-[`sbx upgrade`](../housekeeping/upgrade).
+like `nix:`, and an output without a `bin/` stops the launch in the same way. The flake ref must
+lead with an explicit scheme, before any `/` or `#`, and **every local-source form is rejected**
+(`path:`/`git+file:`, a leading `/`·`.`·`~`, a `.` or `..` segment, the indirect `nixpkgs` bare or
+as `flake:nixpkgs`, which your nix registry can point anywhere) so a config cannot aim the build at
+a host path, however its scheme is capitalised. A ref starting with `-` is refused too. nix reads a
+ref it cannot fetch as a path under the directory it runs in, so `sbx` builds and resolves these
+refs from `/`. The build fetches its inputs over the **host** network (not the cage allowlist), so a
+flake whose build self-fetches with its own HTTP client (e.g. `bun install`) builds fine: the cage
+allowlist governs only the app's **runtime** egress. A ref that names no revision does not follow
+its upstream from launch to launch: the first build in a project settles it, once for `sbx run` and
+once for each app, and [`sbx upgrade`](../housekeeping/upgrade) is what moves it afterwards.
 
 Resolving a `flake:` ref to its current pin (`nix flake metadata`) is bounded at **five
 minutes**, and so is resolving a nixpkgs channel. That is not a target: nix fetches the
@@ -413,7 +416,7 @@ Four source forms:
 | Form | Tracks |
 | --- | --- |
 | `deb:<https url ending in .deb>` | a fixed `.deb`. A `…/releases/latest/download/…` URL rolls forward via its redirect; a version-stamped URL does not. |
-| `deb:github:<owner>/<repo>` | the repo's newest GitHub release, sbx selects its linux `.deb` asset (so a version-embedding asset name still rolls). |
+| `deb:github:<owner>/<repo>` | the repo's latest stable GitHub release (a pre-release is never picked), sbx selects its linux `.deb` asset (so a version-embedding asset name still rolls). |
 | `deb:apt:<https Packages-index url>` | an apt repository's newest `.deb` **for the machine sbx runs on**, sbx reads the uncompressed `Packages` index, picks the highest version, and derives its `.deb` URL. For a vendor pool with **no `latest` alias** (e.g. `claude-desktop`). |
 | `deb:resolve` (+ `[deb.<name>]`) | a `resolve` **command** you supply that prints the newest `.deb` URL, for a vendor with a download **API** but no `latest`/apt form (e.g. `cursor`). See below. |
 
@@ -428,9 +431,9 @@ checked against the repository's signed `Release`; see [Signed apt indexes](#sig
 `<root>/dists/<suite>/<component>/binary-<arch>/Packages`, and that segment belongs to the layout
 rather than to the vendor, so a declaration names an index and sbx reads the sibling for the
 machine it is running on, exactly as `apt` itself does. The same repository, the same `Release`,
-the same signing key; only the artifact changes, to the one that can run here. A URL with no
-`/dists/` segment is taken as declared, because a repository laid out some other way says nothing
-about where its other architectures live.
+the same signing key; only the artifact changes, to the one that can run here. The URL must carry
+that `/dists/` segment: it is where sbx reads the repository's root from, so an index laid out some
+other way is refused when it is resolved.
 
 Inside the index, a stanza's `Architecture:` field decides whether it is eligible to win, so a
 repository that publishes several architectures in one index cannot hand back a `.deb` built for
@@ -443,10 +446,11 @@ Pairs with [`gui = "wayland"`](gui) for the display; sbx seeds its MITM CA into 
 store so the Chromium app trusts a filtering posture's proxy.
 
 **A non-Electron app: `libs`.** The curated library set is shared by `deb:`, `appimage:`,
-`tarball:` and `binary:` (all four accept `libs`), and it covers the Electron/Chromium shape. An app built on something else (a Wails or
-GTK shell links `libwebkit2gtk`, `libsoup`, `libjavascriptcoregtk`) has `NEEDED` entries that set
-does not carry, and `autoPatchelfHook` fails the build naming them. Add them **per package** in its
-table, with `libs`:
+`tarball:` and `binary:` (all four accept `libs`), and it covers the Electron/Chromium shape. An
+app built on something else (a Wails or GTK shell links `libwebkit2gtk`, `libsoup`,
+`libjavascriptcoregtk`) has `NEEDED` entries that set does not carry. A `deb:` or `appimage:` build
+fails naming them; a `tarball:` or `binary:` build succeeds, and the program reports the missing
+library when it starts. Either way, add them **per package** in its table, with `libs`:
 
 ```toml
 [packages]
@@ -461,12 +465,12 @@ Per package because widening the shared set would put WebKitGTK's closure (hundr
 every Electron app that never asked for it. The table needs no `resolve` for this: `libs` decorates
 a package declared any of the ways above, and the two fields can also appear together. Each name is
 interpolated into the generated derivation, so it passes the same charset check as a `nix:`
-attribute; an invalid one is dropped with a warning and the rest still apply. One character is
-refused here that a `nix:` attribute may carry: a `+`, because this list is written inside a nix
-expression rather than handed to nix as an argument, and there nix reads it as the addition
-operator. No package of the pinned nixpkgs is named with one, so nothing you can install is out of
-reach; the drop is warned about by name, which the build's own `syntax error` would not have been.
-`libs` is a [trusted-only](../concepts/trust) field, like the package it decorates.
+attribute; an invalid one is dropped with a warning and the rest still apply. So is a name
+that carries a `+`, because this list is written inside a nix expression, where nix reads it as the
+addition operator. (A `nix:` attribute that carries one is refused too, by the launch that builds
+it.) No package of the pinned nixpkgs is named with one, so nothing you can install is out of reach;
+the drop is warned about by name, which the build's own `syntax error` would not have been. `libs`
+is a [trusted-only](../concepts/trust) field, like the package it decorates.
 
 The package may come from a [bundle](bundles) the app uses. An app's `[deb.<name>]` with no
 `resolve` replaces the `libs` or the `main` it writes and keeps the rest of the bundle's table,
@@ -477,11 +481,15 @@ has a `resolve` replaces the bundle's table whole. The same holds for `[tarball.
 From one layer to the next, a table beside no `[packages]` line of its own dresses the package the
 layer below declares: `libs` and `main` each replace what the layer below set, and one the table
 does not write stays. A layer that writes the line again declares the package anew, and takes its
-decoration from its own table alone.
+decoration from its own table alone. An app's table dresses only a package the app itself, or a
+bundle it uses, declares: one aimed at a package of the project's or the global `[packages]` is
+ignored with a warning.
 
-The wrapper also points `GST_PLUGIN_SYSTEM_PATH_1_0` at every input's `lib/gstreamer-1.0`, so a
-WebKit app that declares the GStreamer packages above actually finds their elements (they are
-`dlopen`'d, so `LD_LIBRARY_PATH` alone never resolves them).
+For `deb:`, `appimage:` and `tarball:`, the wrapper also points `GST_PLUGIN_SYSTEM_PATH_1_0`,
+`GIO_EXTRA_MODULES` and `XDG_DATA_DIRS` at every input, so a WebKit app that declares the packages
+it needs actually finds their GStreamer elements, their GIO modules (the TLS support of
+`glib-networking` is one) and their data files. None of these is linked, so `LD_LIBRARY_PATH` alone
+never resolves them, and it is all a `binary:` package gets.
 
 **Auto-upgrade, `deb:resolve`.** When a vendor ships a version-stamped `.deb` URL with no
 `…/latest/…` alias and no apt index (so `deb:<url>` would freeze and neither `deb:github:` nor
@@ -501,9 +509,10 @@ resolve = ["sh", "-c", "curl -fsSL 'https://www.cursor.com/api/download?platform
 
 The `[packages]` entry stays the canonical tool list (the `deb:resolve` sentinel is the opt-in); the
 `[deb.<name>]` table, keyed by the same package name, carries the command. sbx runs it **in a
-hermetic sandbox** (its own base tools, `curl`/`coreutils`/`grep`/`sed`/`awk`, plus the app's own
-`nix:` `[packages]`; the host network for the API, sbx's own CA bundle for TLS), captures the URL it
-prints, **re-validates** it (`https://`, ending `.deb`, injection-free) before any fetch, and pins it
+hermetic sandbox** (its own base tools, `curl`/`coreutils`/`grep`/`sed`/`awk`/`jq`, plus the `nix:`
+tools of the project's and the global `[packages]`; the host network for the API, sbx's own CA
+bundle for TLS), captures the URL it prints, **re-validates** it (`https://`, ending `.deb`,
+injection-free) before any fetch, and pins it
 + its content hash in `deb-packages.lock`. A warm launch reuses the pin offline and does **not** run
 the command; `sbx upgrade` re-runs it and re-fetches the `.deb` only when the URL actually
 changed. Because the command is arbitrary code it is honored **only from a trusted source** and
@@ -527,10 +536,10 @@ Electron/Chromium binaries against the same curated library set, **host-side**, 
 offline-reusable. The AppImage is **never self-mounted at runtime**: `appimage-run`/`wrapType2`/the
 raw AppImage all rely on a runtime FUSE/namespace mount that the cage's seccomp denylist blocks, so
 build-time extraction is the only mechanism that runs in-cage. Two forms: a direct `https://` URL
-ending in `.AppImage`, or `appimage:github:<owner>/<repo>`: which tracks the newest release's
-linux `.AppImage` asset (so a version-embedding asset name still rolls forward). `sbx upgrade`
-re-resolves it. Pairs with [`gui = "wayland"`](gui), [`gpu = true`](gpu), and
-[`dbus = true`](dbus) exactly like a `.deb` desktop app.
+ending in `.AppImage`, or `appimage:github:<owner>/<repo>`: which tracks the latest stable release's
+linux `.AppImage` asset (so a version-embedding asset name still rolls forward, and a pre-release is
+never picked). `sbx upgrade` re-resolves it. Pairs with [`gui = "wayland"`](gui),
+[`gpu = true`](gpu), and [`dbus = true`](dbus) exactly like a `.deb` desktop app.
 
 **Auto-upgrade, `appimage:resolve`.** For a vendor whose `.AppImage` URL is version-stamped with no
 `…/latest/…` alias and no `github:` release to track, pair an `appimage:resolve` sentinel with an
@@ -546,12 +555,12 @@ demo-app = "appimage:resolve"
 resolve = ["sh", "-c", "curl -fsSL https://updates.example.com/api | sed -n 's/.*\"url\":\"\\([^\"]*\\)\".*/\\1/p'"]
 ```
 
-sbx runs it in the same hermetic sandbox as the other `*:resolve` forms (base tools + the app's own
-`nix:` `[packages]`, host network, sbx's own CA bundle), re-validates the printed URL (`https://`,
-ending `.AppImage`, injection-free) before any fetch, and pins it in `appimage-packages.lock`. A warm
-launch reuses the pin offline; `sbx upgrade` re-runs the command and re-fetches the
-`.AppImage` only when the URL actually changed, so a command that prints a stable URL never rolls.
-Honored **only from a trusted source** and **never run for an untrusted layer**.
+sbx runs it in the same hermetic sandbox as the other `*:resolve` forms (base tools + the `nix:`
+tools of the project's and the global `[packages]`, host network, sbx's own CA bundle), re-validates
+the printed URL (`https://`, ending `.AppImage`, injection-free) before any fetch, and pins it in
+`appimage-packages.lock`. A warm launch reuses the pin offline; `sbx upgrade` re-runs the command
+and re-fetches the `.AppImage` only when the URL actually changed, so a command that prints a stable
+URL never rolls. Honored **only from a trusted source** and **never run for an untrusted layer**.
 
 ### `tarball:`: a prebuilt application tarball
 
@@ -571,23 +580,26 @@ offline-reusable. Pairs with [`gui = "wayland"`](gui), [`gpu = true`](gpu), and
 **Three archive shapes are understood**, tried in this order, and the first that matches wins:
 
 - a **desktop bundle**, located by its `resources/app.asar` (or a loose `resources/app/`), whose
-  launcher is then wrapped. This is the Electron/VS Code-fork shape the three prebuilt backends were
+  launcher is then wrapped: the first executable, by name, of the directory that holds `resources/`,
+  Chromium's helpers aside. This is the Electron/VS Code-fork shape the three prebuilt backends were
   built for;
 - a **named binary in an FHS tree**, an executable at `*/bin/<the [packages] key>` (the shape a
   vendor `.deb` ships, where the program sits at `usr/bin/<name>` beside a CLI and an updater). It
-  matches on the declared name rather than by counting, so a tree holding several binaries is
-  unambiguous by construction. More than one match anywhere in the tree is not a guess to make, so
-  it falls through to the last shape;
+  matches on the declared name rather than by counting, so a tree holding several binaries is not a
+  problem. A `bin/<name>` at the root of the archive is the fallback: a single match deeper in the
+  tree is preferred to it, and several deeper matches leave it chosen. With none at the root,
+  several matches fall through to the last shape;
 - a **bare binary**, an archive whose root holds exactly one executable and nothing else to choose
   from, the shape a self-contained CLI ships in. It is wrapped under the `[packages]` **key**, so
   the `cmd` a profile writes is that key whatever the vendor named the file inside the archive.
 
-Anything else fails the build with a message naming what it found: two executables at the root is an
-ambiguity, not a pick-the-first situation. The same three shapes apply to `deb:` and `appimage:`,
-which share this install phase.
+Anything else fails the build with a message naming what it found: outside a desktop bundle, two
+executables at the root is an ambiguity, not a pick-the-first situation. The same three shapes apply
+to `deb:` and `appimage:`, which share this install phase.
 
-**When none of the three fits, name the program yourself** with `main` in the package's own table
-(accepted for `tarball:`, `deb:` and `appimage:`; refused for `binary:`, whose download *is* the program):
+**When none of the three fits, or the wrong program was picked, name it yourself** with `main` in
+the package's own table (accepted for `tarball:`, `deb:` and `appimage:`; refused for `binary:`,
+whose download *is* the program):
 
 ```toml
 [packages]
@@ -661,10 +673,15 @@ Two forms:
   and does **not** run the command. An upgrade re-runs the command and re-fetches the tarball only when
   the URL actually changed: a no-op upgrade never re-downloads a large asset.
 
-  The command works with **any** vendor's version-discovery shape (JSON, XML, a text file, a redirect, whatever your command can parse). It runs with sbx's own base tools on `PATH` (`curl`, `coreutils`,
-  `grep`, `sed`, `awk`, never the host's, so a command is portable by construction) plus the app's own
-  `nix:` `[packages]`, so if you need e.g. `jq`, declare `jq = "nix:jq"` and it is on the resolver's
-  `PATH`. Because the command is arbitrary code it is honored **only from a trusted source** and **never
+  The command works with **any** vendor's version-discovery shape (JSON, XML, a text file, a
+  redirect, whatever your command can parse). It runs with sbx's own base tools on `PATH` (`curl`,
+  `coreutils`, `grep`, `sed`, `awk`, `jq`, never the host's, so a command is portable by
+  construction). For any other tool, declare it as a `nix:` entry in the project's or the global
+  `[packages]`. A launch also offers the command the app's own `nix:` packages, but `sbx upgrade`
+  does not, so a command that relies on one of those resolves once and then fails at every upgrade.
+  A command that has not answered after ten minutes is killed, and the resolve fails naming it.
+
+  Because the command is arbitrary code it is honored **only from a trusted source** and **never
   runs for an untrusted layer**; it is sandboxed (no host filesystem, no secrets) and the URL it prints
   is re-validated (`https://`, ending `.tar.gz`/`.tgz`, injection-free) before any fetch. Its network is
   the **host network, not the app's `[network]` allowlist**: the same as the host-side tarball fetch
@@ -703,16 +720,21 @@ resolve = ["sh", "-c", "v=$(curl -fsSL https://host/path/stable); echo https://h
 ```
 
 `binary:resolve` is therefore the form this backend is really for, and it behaves exactly like the
-other `*:resolve` forms: sbx runs the command in the same hermetic sandbox (base tools plus the app's
-own `nix:` packages, host network, sbx's CA bundle), re-validates the printed URL before any fetch,
-pins it, and `sbx upgrade` re-runs the command and rolls the pin forward. Honored **only from
-a trusted source** and **never run for an untrusted layer**.
+other `*:resolve` forms: sbx runs the command in the same hermetic sandbox (base tools plus the
+`nix:` tools of the project's and the global `[packages]`, host network, sbx's CA bundle),
+re-validates the printed URL before any fetch, pins it, and `sbx upgrade` re-runs the command and
+rolls the pin forward. Honored **only from a trusted source** and **never run for an untrusted
+layer**.
 
 **What the URL check here can and cannot do.** The three archive backends require their extension,
 which reads like a content check but is not one: a `.tar.gz` ending proves nothing about the bytes
 behind it. A bare program has no extension to require, so the barrier is what it always really was,
 `https://` plus an injection-free character set, and the **content hash** is what actually binds a
 pin to one artefact. That hash is taken here exactly as it is for the others.
+
+That character set is the same for the four prebuilt backends: letters, digits and
+`: / . - _ ~ % + =`. A URL with a query string or a fragment is therefore refused, whether you wrote
+it or a `resolve` command printed it.
 
 ## Why the tool sources are trusted-only
 
@@ -739,12 +761,15 @@ The `Changed` row is the one that surprises operators: a previously-trusted proj
 fields are held back on the first byte-edit (the gate is the direnv model: the whole file is
 hashed), and rather than launch without the `[packages]` declared there, and without whatever
 else the file closed, the next launch stops until you re-trust. `sbx config show` still shows
-the package withheld. A `config set`/`unset`/`edit` call with `--trust` re-blesses the file in
-one step:
+the package withheld. To get out of that state, run `sbx trust`, or `sbx config edit --trust`:
+each shows what trusting the file grants before it asks.
+
+On a file that is still trusted, `--trust` on `sbx config set` or `unset` re-blesses it in the
+same step, so the next launch does not stop. On a changed one it is refused:
 
 ```sh
-sbx config set packages.jq '"nix:jq"' --trust
-sbx config edit --trust               # opens $EDITOR, then shows what to re-trust
+sbx config set packages.jq nix:jq --trust   # on a file that is still trusted
+sbx config edit --trust                     # opens $EDITOR, then shows what to re-trust
 ```
 
 ## What attests a provisioned artefact
@@ -940,13 +965,14 @@ signature by that same key. A repository that is re-keyed, or an index served by
 
 Two behaviours are worth knowing before you meet them.
 
-A repository that publishes neither form, or one signed in a way `sbx` does not read, keeps the
-plain TLS trust level a direct `deb:` URL has and **says so** on the resolve. Nothing is pinned, so
-nothing is enforced later, and the warning returns the first time each project resolves that
-locator, since that is each time the question is actually asked. Once a key has been pinned that
-latitude ends: a signature that then disappears is refused, because a missing attestation on a
-repository that used to carry one is not the same event as one that never did. The pin itself is not
-per project, so a key learned while working on one project is enforced in all of them.
+A repository that publishes neither form, one signed in a way `sbx` does not read, or one whose key
+`keys.openpgp.org` does not return, keeps the plain TLS trust level a direct `deb:` URL has and
+**says so** on the resolve. Nothing is pinned, so nothing is enforced later, and the warning returns
+the first time each project resolves that locator, and at every `sbx upgrade`, since those are the
+times the question is actually asked. Once a key has been pinned that latitude ends: a signature
+that then disappears is refused, because a missing attestation on a repository that used to carry
+one is not the same event as one that never did. The pin itself is not per project, so a key learned
+while working on one project is enforced in all of them.
 
 A signed `Release` may carry a `Valid-Until`, the date by which its repository means to have
 republished it. Past it, `sbx` **warns** and goes on. The signature still holds; what has lapsed is
@@ -956,7 +982,12 @@ pinned one, and an index the signature does not cover.
 
 To pin a repository again from scratch, delete its key file under `apt-keys/` in the `sbx` data
 directory. The next resolve pins whatever the repository is serving then, with the same first-use
-caveat as before.
+caveat as before. The file is named after the `InRelease` URL the pin was reported with, by its
+SHA-256 followed by `.asc`:
+
+```sh
+printf %s 'https://example.com/apt/dists/stable/InRelease' | sha256sum
+```
 
 This is a deliberate stopping point rather than an oversight, and for most of these vendors there is
 nothing published to verify against. Where it matters to you, the containment is the one the model
@@ -988,7 +1019,7 @@ SBX_PACKAGE_ripgrep=mise:aqua:BurntSushi/ripgrep sbx run
 ```
 
 The value carries the same mandatory backend prefix as the field, any of the seven
-[above](#the-mandatory-backend-prefix). A one-shot package *adds* to whatever the config
-declares.
-The command line beats the environment, and both beat the config file. See
-[One-shot overrides](overrides).
+[above](#the-mandatory-backend-prefix), except the `:resolve` forms, whose command lives in a config
+table. A name the config does not declare is added; one it does declare is replaced for this launch,
+its `libs` and `main` included. The command line beats the environment, and both beat the config
+file. See [One-shot overrides](overrides).
