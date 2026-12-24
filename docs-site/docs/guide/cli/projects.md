@@ -73,7 +73,7 @@ Each tree's **state**:
 | `dead` | the project directory is gone: removable with `rm --dead` |
 | `markerless` | a legacy tree pre-dating marker recording (its project path is unknown) |
 | `unknown` | the session registry could not be read, so no tree's liveness was established |
-| `unreadable` | its marker is there and cannot be read, or names no usable path (empty, relative, holding a NUL byte), so its project is unknown: no sweep removes it |
+| `unreadable` | its marker is there and cannot be read, or names no usable path (empty, relative, holding a NUL byte), so its project is unknown; or its project cannot be looked at (under a directory closed to you, on a mount that does not answer), so whether it is gone is: no sweep removes it |
 
 `--json` emits the trees as a JSON array for scripting. `unreadable` on each counts the entries
 its sizes leave out.
@@ -143,7 +143,8 @@ Two trees are always protected:
 - a tree a **live session** holds is refused: stop it with [`sbx session stop`](session#stop) first;
 - the **current project's** own tree is refused without `--force`, and so is every named tree
   when the working directory cannot be resolved, since the current project cannot then be
-  told apart from the others.
+  told apart from the others. A `--markerless` sweep leaves them the same way. `--dead` has nothing
+  to leave: the project you are standing in is there.
 
 A named removal first waits for any launch of that project still setting up. Such a launch holds
 the project's store lock until its session is recorded, so the removal never deletes a tree a
@@ -177,5 +178,7 @@ sbx projects rm --dead --yes         # reap every tree whose project is gone
 sbx projects rm --dead --yes --gc    # + collect the freed shared-store closures
 ```
 
-Re-seeding heals a removed tree: the next launch in that project re-seeds its store from the
-shared store, so the only cost is a re-fetch/re-seed, not lost work.
+The next launch in a removed tree's project sets it up again: its store is seeded from the shared
+one, and what was built into it is built again. What its homes held does not come back. The tree
+keeps the project's own home, and the home of each app launched there with
+`home_scope = "project"`: their caches, their settings, and the logins they keep.

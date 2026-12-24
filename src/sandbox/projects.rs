@@ -33,9 +33,14 @@ use std::process::ExitCode;
 /// removal instead of at the apply form, while the branch written for it could not be reached at
 /// all — with the flag set, the trees are reaped and the list it reads is empty.
 ///
+/// `current` is the project of the working directory ([`crate::current_project_identity`]), and
+/// `None` under `--force`. Its tree is left by a `--markerless` sweep too: a marker says which
+/// project a tree is of, and the id says it as well for this one. A working directory that cannot be
+/// resolved rules out no tree, so the sweep leaves them all, as a removal by name refuses each.
+///
 /// Returns whether the sweep did what it set out to do: false when `<data>/projects/` cannot be
-/// read, when a tree it was to remove is still there, or when a tree's marker cannot be read, so
-/// the sweep cannot tell whether it is gone. Each is named on stderr and makes the verb fail, as a
+/// read, when a tree it was to remove is still there, or when whether a tree's project is gone
+/// cannot be told ([`super::gc::Unjudged`]). Each is named on stderr and makes the verb fail, as a
 /// named tree's failure does.
 ///
 /// `live_ids` is `None` when a preview could not read the session registry: the trees are still
@@ -46,15 +51,35 @@ fn reap_dead_trees(
     dead: bool,
     markerless: bool,
     apply: bool,
+    current: Option<&Result<String, String>>,
     pal: &crate::style::Palette,
 ) -> bool {
+    use super::gc::{Markerless, Unjudged};
     // The empty set passed below in place of an unread registry is safe only because nothing is
     // removed: `projects_rm` refuses an applied sweep without the registry before it gets here.
     debug_assert!(
         live_ids.is_some() || !apply,
         "an applied sweep reached the reap without the session registry"
     );
-    let (prune, prune_unidentified) = (apply && dead, apply && markerless);
+    let prune = apply && dead;
+    let mut whole = true;
+    let own = match current {
+        Some(Ok(id)) => Some(id.as_str()),
+        Some(Err(why)) if markerless => {
+            crate::diag::error(&format!(
+                "sbx projects rm: cannot tell which tree is the current project's ({why}) — \
+                 leaving the markerless ones without `--force`."
+            ));
+            whole = false;
+            None
+        }
+        _ => None,
+    };
+    let unidentified_trees = if apply && markerless && whole {
+        Markerless::Reap { except: own }
+    } else {
+        Markerless::Keep
+    };
     let (h, n, ok, warn, dim, r) = (pal.head, pal.name, pal.ok, pal.warn, pal.dim, pal.reset);
     let projects_dir = layout.data_dir().join("projects");
     let reclaim = super::gc::Reclaim::for_layout(layout);
@@ -63,7 +88,7 @@ fn reap_dead_trees(
         &projects_dir,
         live_ids.unwrap_or(&unread),
         prune,
-        prune_unidentified,
+        unidentified_trees,
         &|dir| reclaim.bytes(dir),
         &|dir| sweep_hold(layout, dir),
     );
@@ -87,7 +112,7 @@ fn reap_dead_trees(
         && report.stopped.is_none()
     {
         outln!("{h}sbx projects rm:{r} {dim}no dead project trees to reclaim.{r}");
-        return true;
+        return whole;
     }
 
     let mut freed = 0u64;
@@ -170,7 +195,12 @@ fn reap_dead_trees(
     // hint adapts to whether the user is using the `--markerless` hatch — a dry run of it points
     // at the apply form, the default still points at a by-hand removal (the fail-closed stance).
     for tree in &report.unidentified {
-        let hint = if live_ids.is_none() {
+        let is_own = own.is_some_and(|id| tree.dir.file_name().is_some_and(|n| n == id));
+        let hint = if markerless && is_own {
+            "the current project's own, left without `--force`"
+        } else if markerless && !whole {
+            "left, since it may be the current project's own"
+        } else if live_ids.is_none() {
             "no session was ruled out: the session registry could not be read"
         } else if markerless {
             "run `sbx projects rm --markerless --yes` to reclaim (no deadness proof)"
@@ -204,14 +234,23 @@ fn reap_dead_trees(
             crate::diag::visible_path(dir)
         ));
     }
-    // Which project such a tree belongs to, and so whether it is gone, is unknown: every sweep
-    // leaves it alone, and the line names the removal that needs no marker.
-    for (dir, error) in &report.unreadable {
+    // Whether the project of such a tree is gone is unknown: every sweep leaves it alone, and the
+    // line names the removal that asks nothing of it.
+    for (dir, why) in &report.unreadable {
         let id = crate::diag::visible(&dir.file_name().unwrap_or_default().to_string_lossy());
+        let dir = crate::diag::visible_path(dir);
+        let unknown = match why {
+            Unjudged::Marker(e) => format!(
+                "cannot read the marker of {dir} ({e}), so which project it belongs to is unknown"
+            ),
+            Unjudged::Project(project, e) => format!(
+                "cannot look at `{}` ({e}), so whether the project of {dir} is gone is unknown",
+                crate::diag::visible_path(project)
+            ),
+        };
         crate::diag::error(&format!(
-            "sbx projects rm: cannot read the marker of {} ({error}), so which project it belongs \
-             to is unknown and no sweep removes it — `sbx projects rm {id}` removes it by name.",
-            crate::diag::visible_path(dir)
+            "sbx projects rm: {unknown} and no sweep removes it — `sbx projects rm {id}` removes \
+             it by name."
         ));
     }
     // A tree left as it was because its lock could not be taken, or because the registry could not
@@ -231,7 +270,8 @@ fn reap_dead_trees(
             crate::diag::visible_path(dir)
         ));
     }
-    report.failed.is_empty()
+    whole
+        && report.failed.is_empty()
         && report.unreadable.is_empty()
         && report.unlocked.is_empty()
         && report.stopped.is_none()
@@ -373,9 +413,14 @@ where
 
 /// Whether `dir` is a runtime tree: a directory in its own right. A link at a tree's name is not
 /// one, as `sbx projects list` does not list it: `show` does not read what it points at, and `rm`
-/// does not take a lock beside it.
-fn is_runtime_tree(dir: &std::path::Path) -> bool {
-    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+/// does not take a lock beside it. One that cannot be looked at is an error naming it, not a name
+/// that names nothing.
+fn is_runtime_tree(dir: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(super::gc::unreadable(dir, e)),
+    }
 }
 
 /// What stands in for a tree's project path when there is none to show. A marker that cannot be
@@ -513,13 +558,20 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
         return ExitCode::from(2);
     }
     let dir = layout.data_dir().join("projects").join(id);
-    if !is_runtime_tree(&dir) {
-        crate::diag::error(&format!(
-            "sbx projects show: no runtime tree `{}` — run `sbx projects list` to see them.",
-            crate::diag::visible(id)
-        ));
-        // A name that names nothing is a usage error, the exit every verb gives it.
-        return ExitCode::from(2);
+    match is_runtime_tree(&dir) {
+        Ok(true) => {}
+        Ok(false) => {
+            crate::diag::error(&format!(
+                "sbx projects show: no runtime tree `{}` — run `sbx projects list` to see them.",
+                crate::diag::visible(id)
+            ));
+            // A name that names nothing is a usage error, the exit every verb gives it.
+            return ExitCode::from(2);
+        }
+        Err(e) => {
+            crate::diag::error(&format!("sbx projects show: {e}."));
+            return ExitCode::FAILURE;
+        }
     }
     let view = match project_show(&layout, id, &dir) {
         Ok(view) => view,
@@ -1052,7 +1104,7 @@ fn rm_refuses_current(id: &str, current: &Result<String, String>, force: bool) -
 /// Remove named project trees and/or sweep the dead/markerless ones — `sbx projects rm`. Each named
 /// id is reaped through the shared [`super::gc::reap_one`] (no deadness proof — naming the id is the
 /// proof), the bulk selectors through [`reap_dead_trees`]; a live-held tree is always refused, and
-/// the current project is refused without `--force`. `apply` gates the actual deletion (a preview
+/// the current project is refused without `--force`, and left by the bulk selectors. `apply` gates the actual deletion (a preview
 /// otherwise). With `--gc`, the shared-store collection runs after a real removal to reclaim the
 /// now-orphaned closures. Pure host-side filesystem work (bar the optional `--gc`) — no sandbox.
 #[allow(clippy::too_many_arguments)]
@@ -1151,7 +1203,15 @@ pub(crate) fn projects_rm(
         // took while this waited is gone, and is reported so without being looked at unlocked: a
         // launch can have set it up again since.
         let mut held = None;
-        if apply && is_runtime_tree(&projects_dir.join(id)) {
+        let is_tree = match is_runtime_tree(&projects_dir.join(id)) {
+            Ok(is_tree) => is_tree,
+            Err(e) => {
+                crate::diag::error(&format!("sbx projects rm: {e} — not removing it."));
+                had_error = true;
+                continue;
+            }
+        };
+        if apply && is_tree {
             let locked = crate::sandbox::projectstore::lock_project_store(&layout, id, &|lock| {
                 crate::diag::note(&format!(
                     "waiting for the project's store lock `{}`, which a launch of the project \
@@ -1252,7 +1312,15 @@ pub(crate) fn projects_rm(
     }
 
     if (dead || markerless)
-        && !reap_dead_trees(&layout, live_ids.as_ref(), dead, markerless, apply, pal)
+        && !reap_dead_trees(
+            &layout,
+            live_ids.as_ref(),
+            dead,
+            markerless,
+            apply,
+            (!force).then_some(&current),
+            pal,
+        )
     {
         had_error = true;
     }
@@ -1557,6 +1625,65 @@ mod projects_rm_tests {
         mode(0o700).unwrap();
         assert!(tree.is_dir(), "the fixture's removal was expected to fail");
         assert_eq!(code, std::process::ExitCode::FAILURE);
+    }
+
+    /// The tree of the working directory's project, one that carries no marker, survives an applied
+    /// `--markerless` sweep, and `--force` lifts that as it does for a removal by name.
+    #[test]
+    fn a_markerless_sweep_leaves_the_current_projects_tree() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let data = TmpDir::new();
+        let _lock = env_lock();
+        let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+        let layout = crate::store::Layout::from_env().expect("a layout under the fixture root");
+        let pal = crate::style::Palette::plain();
+        let own = crate::current_project_identity().expect("the tests run in a directory");
+        let projects = layout.data_dir().join("projects");
+        for id in [own.as_str(), "0123456789abcdef"] {
+            std::fs::create_dir_all(projects.join(id).join("home")).unwrap();
+        }
+        let sweep = |force| super::projects_rm(&[], false, true, true, false, force, &pal);
+        assert_eq!(sweep(false), std::process::ExitCode::SUCCESS);
+        assert!(!projects.join("0123456789abcdef").exists());
+        assert!(
+            projects.join(&own).join("home").is_dir(),
+            "the sweep took the home of the project it was run from"
+        );
+        assert_eq!(sweep(true), std::process::ExitCode::SUCCESS);
+        assert!(!projects.join(&own).exists());
+    }
+
+    /// A tree under a `projects/` that cannot be read is not one that does not exist: `show` and a
+    /// removal by name fail (1) rather than call the id a wrong one (2).
+    #[test]
+    fn a_tree_that_cannot_be_looked_at_is_not_a_wrong_id() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        use std::os::unix::fs::PermissionsExt as _;
+        let data = TmpDir::new();
+        let _lock = env_lock();
+        let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+        let layout = crate::store::Layout::from_env().expect("a layout under the fixture root");
+        let pal = crate::style::Palette::plain();
+        let id = "0123456789abcdef";
+        let show = || super::projects_show(id, false, &pal);
+        let rm =
+            |apply| super::projects_rm(&[id.to_string()], false, false, apply, false, true, &pal);
+        let projects = layout.data_dir().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let absent = std::process::ExitCode::from(2);
+        assert_eq!([show(), rm(false), rm(true)], [absent; 3]);
+        std::fs::create_dir_all(projects.join(id)).unwrap();
+        let mode = |m| std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        if std::fs::read_dir(&projects).is_ok() {
+            mode(0o700).unwrap();
+            skip_incapable!("running as root, which reads a directory its mode refuses");
+            return;
+        }
+        let answers = [show(), rm(false), rm(true)];
+        mode(0o700).unwrap();
+        assert_eq!(answers, [std::process::ExitCode::FAILURE; 3]);
+        assert!(projects.join(id).is_dir());
     }
 
     /// A `projects/` directory the `--dead` sweep cannot read fails the verb, previewed or applied,

@@ -678,12 +678,10 @@ pub(crate) struct ReapReport {
     /// hides the one tree that keeps failing, since it is named as reclaimed on every run. Always
     /// empty in a dry run, where nothing was attempted.
     pub(crate) failed: Vec<(PathBuf, io::Error)>,
-    /// Trees whose marker is there and cannot be read, or names no usable path (the tree directory,
-    /// and the reason). Which
-    /// project such a tree belongs to is unknown, and so is whether it is gone: no sweep removes
-    /// it, neither as dead nor under the `--markerless` opt-in, which covers trees that predate the
-    /// marker rather than ones whose marker failed to read.
-    pub(crate) unreadable: Vec<(PathBuf, io::Error)>,
+    /// Trees nothing read says the project of is gone or not (the tree directory, and the reason):
+    /// no sweep removes one, neither as dead nor under the `--markerless` opt-in, which covers trees
+    /// that predate the marker rather than ones whose marker failed to read.
+    pub(crate) unreadable: Vec<(PathBuf, Unjudged)>,
     /// The store lock files of the trees a prune came to remove and found in use: another holder
     /// had the lock, a launch setting the project up or a cage shown the file. Kept, and named for
     /// what holds them. Always empty in a dry run, which takes no lock.
@@ -694,6 +692,26 @@ pub(crate) struct ReapReport {
     /// The tree a prune had locked when the session registry could not be read, and the reason. The
     /// prune stopped there: that tree and the ones it had not come to yet were left as they were.
     pub(crate) stopped: Option<(PathBuf, io::Error)>,
+}
+
+/// Why whether a tree's project is gone could not be told.
+#[derive(Debug)]
+pub(crate) enum Unjudged {
+    /// The tree's marker is there and cannot be read, or names no usable path, so which project it
+    /// belongs to is unknown.
+    Marker(io::Error),
+    /// The marker names this project, and it cannot be looked at ([`project_is_gone`]).
+    Project(PathBuf, io::Error),
+}
+
+/// What a prune does with the trees that carry no marker ([`reap_dead_projects`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Markerless<'a> {
+    /// Leaves them, and names them.
+    Keep,
+    /// Removes them, but for the tree of the id given: the one of the directory the caller stands
+    /// in, which it knows to be in use where the tree itself cannot say.
+    Reap { except: Option<&'a str> },
 }
 
 /// What a prune holds while it removes a tree ([`reap_dead_projects`]): the tree's store lock, and
@@ -720,11 +738,14 @@ enum SweepClass {
 }
 
 impl SweepClass {
-    fn of(marker: Option<PathBuf>) -> Self {
-        match marker {
-            Some(path) if project_is_gone(&path) => Self::Dead(path),
-            Some(_) => Self::Kept,
-            None => Self::Markerless,
+    fn of(dir: &Path) -> Result<Self, Unjudged> {
+        let Some(path) = read_marker(dir).map_err(Unjudged::Marker)? else {
+            return Ok(Self::Markerless);
+        };
+        match project_is_gone(&path) {
+            Ok(true) => Ok(Self::Dead(path)),
+            Ok(false) => Ok(Self::Kept),
+            Err(e) => Err(Unjudged::Project(path, e)),
         }
     }
 }
@@ -749,7 +770,7 @@ pub(crate) struct UnidentifiedTree {
 /// live session holds it (`live_ids`, the ids of running sessions).
 ///
 /// A tree with no usable marker is **never** reclaimed on deadness, because its path is unknown and
-/// deadness cannot be verified. It is reclaimed only under the explicit `prune_unidentified` opt-in
+/// deadness cannot be verified. It is reclaimed only under the explicit [`Markerless::Reap`] opt-in
 /// — a fail-closed escape hatch (`sbx projects rm --markerless --yes`) that reaps markerless trees
 /// *without* a deadness proof, after the live-session guard has already excluded any tree a running
 /// session holds. The caller owns that risk: a markerless tree belonging to a project still in use
@@ -757,7 +778,7 @@ pub(crate) struct UnidentifiedTree {
 /// default.
 ///
 /// The two switches are **independent**: `prune` reaps the dead (marker-identified, gone) trees and
-/// `prune_unidentified` reaps the markerless ones, so a caller can sweep either category alone or
+/// `unidentified_trees` says whether the markerless ones go, so a caller can sweep either category alone or
 /// both. With neither set the call is a pure dry run — it computes the same sets and changes nothing.
 ///
 /// What a prune reports is what it removed: a tree whose removal fails lands in
@@ -783,7 +804,7 @@ pub(crate) fn reap_dead_projects(
     projects_dir: &Path,
     live_ids: &BTreeSet<String>,
     prune: bool,
-    prune_unidentified: bool,
+    unidentified_trees: Markerless<'_>,
     measure: &dyn Fn(&Path) -> u64,
     hold: &dyn Fn(&Path) -> Result<TreeHold, HoldError>,
 ) -> io::Result<ReapReport> {
@@ -824,19 +845,22 @@ pub(crate) fn reap_dead_projects(
         if live(live_ids) {
             continue;
         }
-        let class = match read_marker(&dir) {
-            Ok(marker) => SweepClass::of(marker),
-            Err(e) => {
-                unreadable.push((dir, e));
+        let class = match SweepClass::of(&dir) {
+            Ok(class) => class,
+            Err(why) => {
+                unreadable.push((dir, why));
                 continue;
             }
         };
         // A dead tree is reclaimable, and a markerless one is reported for a manual decision, or
-        // reclaimed too under the `--markerless` opt-in (`prune_unidentified`, independent of the
+        // reclaimed too under the `--markerless` opt-in (`unidentified_trees`, independent of the
         // dead reap), with no deadness proof: the caller accepts that risk.
         let remove = match class {
             SweepClass::Dead(_) => prune,
-            SweepClass::Markerless => prune_unidentified,
+            SweepClass::Markerless => match unidentified_trees {
+                Markerless::Keep => false,
+                Markerless::Reap { except } => except.is_none() || except != id.as_deref(),
+            },
             SweepClass::Kept => continue,
         };
         if !remove {
@@ -867,12 +891,12 @@ pub(crate) fn reap_dead_projects(
         if live(&now_live) {
             continue;
         }
-        let class = match read_marker(&dir).map(SweepClass::of) {
+        let class = match SweepClass::of(&dir) {
             Ok(now @ SweepClass::Dead(_)) if matches!(class, SweepClass::Dead(_)) => now,
             Ok(now @ SweepClass::Markerless) if matches!(class, SweepClass::Markerless) => now,
             Ok(_) => continue,
-            Err(e) => {
-                unreadable.push((dir, e));
+            Err(why) => {
+                unreadable.push((dir, why));
                 continue;
             }
         };
@@ -2339,8 +2363,9 @@ pub(crate) enum TreeState {
     /// checked. A verb that deletes on this distinction refuses instead of acting on it.
     Unknown,
     /// The tree's marker is there and cannot be read, or names no usable path, so which project it
-    /// belongs to is unknown. Distinct from `Markerless`, a tree that predates the marker: no
-    /// sweep removes this one.
+    /// belongs to is unknown; or the project it names cannot be looked at, so whether it is gone is
+    /// ([`Unjudged`]). Distinct from `Markerless`, a tree that predates the marker: no sweep removes
+    /// this one.
     Unreadable,
 }
 
@@ -2397,8 +2422,11 @@ pub(crate) fn classify_tree(dir: &Path, live_ids: Option<&BTreeSet<String>>) -> 
         Some(live) if id.is_some_and(|id| live.contains(id)) => TreeState::Live,
         Some(_) => match &recorded {
             Err(_) => TreeState::Unreadable,
-            Ok(Some(path)) if project_is_gone(path) => TreeState::Dead,
-            Ok(Some(_)) => TreeState::Idle,
+            Ok(Some(path)) => match project_is_gone(path) {
+                Ok(true) => TreeState::Dead,
+                Ok(false) => TreeState::Idle,
+                Err(_) => TreeState::Unreadable,
+            },
             Ok(None) => TreeState::Markerless,
         },
     };
@@ -2427,15 +2455,28 @@ fn mtime_of(path: &Path) -> Option<std::time::SystemTime> {
 /// persists when its filesystem is detached, so a project beneath it has an absent path but a
 /// present parent, and would be treated as gone. The dry-run default — the user sees the path listed
 /// before `--prune` — is the real backstop for that case.
-fn project_is_gone(path: &Path) -> bool {
-    if path.exists() {
-        return false;
-    }
-    match path.parent() {
-        Some(parent) => parent.is_dir(),
-        // The filesystem root has no parent — never treat it as a deleted project.
-        None => false,
-    }
+///
+/// A project that is there and cannot be looked at is an error, not an absence: under a directory
+/// closed to this user, or on a mount whose server does not answer, the tree holds the homes of a
+/// project in use.
+fn project_is_gone(path: &Path) -> io::Result<bool> {
+    let looked_at = |path: &Path| match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    };
+    // The filesystem root has no parent — never treat it as a deleted project.
+    let Some(parent) = path.parent() else {
+        return Ok(false);
+    };
+    Ok(looked_at(path)?.is_none() && looked_at(parent)?.is_some_and(|meta| meta.is_dir()))
 }
 
 /// Remove a directory tree, forcing each directory writable first. The nix store leaves its path
@@ -5437,6 +5478,89 @@ done"#,
         }
     }
 
+    /// A project under a directory closed to this user is there, and sbx cannot see it: its tree,
+    /// which holds the project's homes, is not taken for one whose project is gone. The parent alone
+    /// answers, as it does above a mount that stopped answering.
+    #[test]
+    fn a_project_that_cannot_be_looked_at_is_not_gone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = TmpDir::new();
+        let projects = base.path().join("projects");
+        let workspace = base.path().join("workspace");
+        let project = workspace.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        make_tree(&projects, "1111111111111111", Some(&project));
+        let tree = projects.join("1111111111111111");
+        let mode = |m| {
+            std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(0o000);
+        if project.exists() {
+            mode(0o700);
+            skip_incapable!("running as root, which looks into any directory");
+            return;
+        }
+        let none = BTreeSet::new();
+        let state = classify_tree(&tree, Some(&none)).state;
+        let report = reap_dead_projects(
+            &projects,
+            &none,
+            true,
+            Markerless::Reap { except: None },
+            &tree_size,
+            &hold_as(&none),
+        )
+        .expect("read the fixture's projects directory");
+        mode(0o700);
+        assert!(tree.is_dir(), "the tree of a project in use was removed");
+        assert!(report.dead.is_empty());
+        assert_eq!(state, TreeState::Unreadable);
+        match &report.unreadable[..] {
+            [(dir, Unjudged::Project(named, e))] => {
+                assert_eq!((dir, named), (&tree, &project));
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            }
+            other => panic!("the sweep does not say why it left the tree: {other:?}"),
+        }
+        // Something that is no directory where the project's parent was is a structure gone whole,
+        // as is no parent at all.
+        std::fs::remove_dir_all(&workspace).unwrap();
+        std::fs::write(&workspace, "").unwrap();
+        assert_eq!(
+            classify_tree(&tree, Some(&none)).state,
+            TreeState::Idle,
+            "a parent that is a file"
+        );
+    }
+
+    /// The tree the caller stands in is known to be in use though it carries no marker, so a sweep
+    /// of such trees leaves it, and names it as the ones it was not asked to remove.
+    #[test]
+    fn a_markerless_sweep_leaves_the_tree_it_is_told_to() {
+        let base = TmpDir::new();
+        let projects = base.path().join("projects");
+        for id in ["1111111111111111", "2222222222222222"] {
+            make_tree(&projects, id, None);
+        }
+        let none = BTreeSet::new();
+        let report = reap_dead_projects(
+            &projects,
+            &none,
+            false,
+            Markerless::Reap {
+                except: Some("1111111111111111"),
+            },
+            &tree_size,
+            &hold_as(&none),
+        )
+        .expect("read the fixture's projects directory");
+        let kept = projects.join("1111111111111111");
+        assert!(kept.is_dir() && !projects.join("2222222222222222").exists());
+        assert_eq!(report.reaped_unidentified.len(), 1);
+        let named: Vec<&PathBuf> = report.unidentified.iter().map(|t| &t.dir).collect();
+        assert_eq!(named, [&kept]);
+    }
+
     #[test]
     fn reap_dead_projects_reclaims_only_a_gone_project_with_a_present_parent() {
         let base = TmpDir::new();
@@ -5469,9 +5593,15 @@ done"#,
         let live = BTreeSet::from(["4444444444444444".to_string()]);
 
         // dry run: the one dead tree and the one unidentified tree are reported, nothing removed
-        let report =
-            reap_dead_projects(&projects, &live, false, false, &tree_size, &hold_as(&live))
-                .expect("read the fixture's projects directory");
+        let report = reap_dead_projects(
+            &projects,
+            &live,
+            false,
+            Markerless::Keep,
+            &tree_size,
+            &hold_as(&live),
+        )
+        .expect("read the fixture's projects directory");
         assert_eq!(report.dead.len(), 1, "exactly one tree is reclaimable");
         assert_eq!(report.dead[0].path, dead_path);
         assert_eq!(
@@ -5490,8 +5620,15 @@ done"#,
         );
 
         // prune: only the dead, present-parent, not-busy, identified tree is removed
-        let report = reap_dead_projects(&projects, &live, true, false, &tree_size, &hold_as(&live))
-            .expect("read the fixture's projects directory");
+        let report = reap_dead_projects(
+            &projects,
+            &live,
+            true,
+            Markerless::Keep,
+            &tree_size,
+            &hold_as(&live),
+        )
+        .expect("read the fixture's projects directory");
         assert_eq!(report.dead.len(), 1);
         assert!(
             !projects.join("2222222222222222").exists(),
@@ -5555,7 +5692,7 @@ done"#,
             &projects,
             &BTreeSet::new(),
             true,
-            true,
+            Markerless::Reap { except: None },
             &tree_size,
             &hold_as(&now_live),
         )
@@ -5592,8 +5729,15 @@ done"#,
             .unwrap();
             hold_as(&none)(dir)
         };
-        let report = reap_dead_projects(&projects, &none, true, true, &tree_size, &launched)
-            .expect("the projects directory is read");
+        let report = reap_dead_projects(
+            &projects,
+            &none,
+            true,
+            Markerless::Reap { except: None },
+            &tree_size,
+            &launched,
+        )
+        .expect("the projects directory is read");
         for (id, dir) in &trees {
             assert!(
                 dir.is_dir(),
@@ -5623,8 +5767,15 @@ done"#,
             std::fs::write(dir.join(marker), gone.as_os_str().as_bytes()).unwrap();
             hold_as(&none)(dir)
         };
-        let report = reap_dead_projects(&projects, &none, false, true, &tree_size, &now_dead)
-            .expect("the projects directory is read");
+        let report = reap_dead_projects(
+            &projects,
+            &none,
+            false,
+            Markerless::Reap { except: None },
+            &tree_size,
+            &now_dead,
+        )
+        .expect("the projects directory is read");
         assert!(
             markerless.is_dir(),
             "the markerless sweep removed a tree judged dead"
@@ -5641,8 +5792,15 @@ done"#,
             std::fs::remove_file(dir.join(marker)).unwrap();
             hold_as(&none)(dir)
         };
-        let report = reap_dead_projects(&projects, &none, true, false, &tree_size, &now_markerless)
-            .expect("the projects directory is read");
+        let report = reap_dead_projects(
+            &projects,
+            &none,
+            true,
+            Markerless::Keep,
+            &tree_size,
+            &now_markerless,
+        )
+        .expect("the projects directory is read");
         assert!(
             dead.is_dir(),
             "the dead sweep removed a tree judged markerless"
@@ -5667,8 +5825,15 @@ done"#,
                 io::Error::from(io::ErrorKind::PermissionDenied),
             ))
         };
-        let report = reap_dead_projects(&projects, &none, true, true, &tree_size, &refused)
-            .expect("the projects directory is read");
+        let report = reap_dead_projects(
+            &projects,
+            &none,
+            true,
+            Markerless::Reap { except: None },
+            &tree_size,
+            &refused,
+        )
+        .expect("the projects directory is read");
         let mut locks: Vec<_> = report
             .unlocked
             .iter()
@@ -5687,8 +5852,15 @@ done"#,
             held.set(held.get() + 1);
             Err(HoldError::Registry(io::Error::other("unreadable")))
         };
-        let report = reap_dead_projects(&projects, &none, true, true, &tree_size, &unread)
-            .expect("the projects directory is read");
+        let report = reap_dead_projects(
+            &projects,
+            &none,
+            true,
+            Markerless::Reap { except: None },
+            &tree_size,
+            &unread,
+        )
+        .expect("the projects directory is read");
         assert_eq!(
             held.get(),
             1,
@@ -5725,7 +5897,11 @@ done"#,
                     &projects,
                     &none,
                     dead,
-                    markerless,
+                    if markerless {
+                        Markerless::Reap { except: None }
+                    } else {
+                        Markerless::Keep
+                    },
                     &tree_size,
                     &hold_as(&none),
                 )
@@ -5755,7 +5931,7 @@ done"#,
             &projects,
             &BTreeSet::new(),
             false,
-            true,
+            Markerless::Reap { except: None },
             &tree_size,
             &hold_as(&BTreeSet::new()),
         )
@@ -6013,9 +6189,15 @@ done"#,
         let live = BTreeSet::from(["bbbbbbbbbbbbbbbb".to_string()]);
 
         // dry run (neither switch): both reported as candidates, neither removed
-        let report =
-            reap_dead_projects(&projects, &live, false, false, &tree_size, &hold_as(&live))
-                .expect("read the fixture's projects directory");
+        let report = reap_dead_projects(
+            &projects,
+            &live,
+            false,
+            Markerless::Keep,
+            &tree_size,
+            &hold_as(&live),
+        )
+        .expect("read the fixture's projects directory");
         assert_eq!(
             report.unidentified.len(),
             1,
@@ -6036,8 +6218,15 @@ done"#,
 
         // the markerless opt-in reaps the unheld markerless tree with the dead-prune OFF — the two
         // switches are independent — and the live one is still kept
-        let report = reap_dead_projects(&projects, &live, false, true, &tree_size, &hold_as(&live))
-            .expect("read the fixture's projects directory");
+        let report = reap_dead_projects(
+            &projects,
+            &live,
+            false,
+            Markerless::Reap { except: None },
+            &tree_size,
+            &hold_as(&live),
+        )
+        .expect("read the fixture's projects directory");
         assert_eq!(
             report.reaped_unidentified.len(),
             1,
