@@ -2,10 +2,10 @@
 //! bundles table and the install steps sbx ships, checked against the schema that accepts them.
 //!
 //! Kept apart from [`super::tests`], which exercises the resolution engine. These read files from
-//! `examples/` and assert on their contents; they never construct a [`super::TrustState`] or a
-//! resolved config, and never call `resolve()`. A contributor adding a shipped profile has no
-//! reason to open the engine's suite, and one changing the engine has no reason to page through
-//! these.
+//! `examples/` and assert on what they declare. The engine serves here only to say what a launch
+//! makes of a shipped file ([`shipped_egress_policies`]), never as the subject. A contributor adding
+//! a shipped profile has no reason to open the engine's suite, and one changing the engine has no
+//! reason to page through these.
 
 use super::schema;
 use crate::testutil::TmpDir;
@@ -187,10 +187,10 @@ fn unknown_host_secret_keys(
 
 #[test]
 fn no_shipped_profile_carries_a_key_sbx_does_not_know() {
-    // The catalogue is the population the new app-scoped unknown-key report is loudest on: 71
-    // profiles, each parsed on import, each warning surfacing at launch. A key that is real on the
-    // baseline and inert here would have been invisible before; now it would be a line on every
-    // launch of that app, so the catalogue has to be clean for the message to mean anything.
+    // The catalogue is the population the app-scoped unknown-key report is loudest on: every profile
+    // is parsed on import, and each warning surfaces at launch. A key that is real on the baseline
+    // and inert here is a line on every launch of that app, so the catalogue has to be clean for the
+    // message to mean anything.
     let mut checked = 0;
     for path in shipped_files("examples/app") {
         let raw = schema::parse_app(&std::fs::read(&path).expect("read the profile")).unwrap();
@@ -276,10 +276,46 @@ fn code_lines(script: &str) -> impl Iterator<Item = &str> {
         .filter(|line| !line.trim_start().starts_with('#'))
 }
 
-/// Whether `script` expands `"$@"` on a line of code ([`code_lines`]): an expansion on a comment
-/// line forwards nothing.
-fn expands_its_arguments(script: &str) -> bool {
-    code_lines(script).any(|line| line.contains("\"$@\""))
+/// The launches `script` makes on its lines of code ([`code_lines`]), each on one line: what it
+/// `exec`s, which the launch ends on, and what it `set --`s, which the next `exec` passes on.
+///
+/// Either word counts where it stands as one, after a blank or at the start of its line, so that one
+/// inside a pattern (`'^exec "'`) is text. A launch is read to its end, over the lines a trailing
+/// `\` continues and over a single-quoted word that spans several.
+fn launches(script: &str) -> Vec<String> {
+    let opens = |line: &str| {
+        ["exec ", "set -- "].iter().any(|word| {
+            line.match_indices(word).any(|(at, _)| {
+                line[..at]
+                    .chars()
+                    .next_back()
+                    .is_none_or(char::is_whitespace)
+            })
+        })
+    };
+    let mut lines = code_lines(script);
+    let mut found = Vec::new();
+    while let Some(line) = lines.next() {
+        if !opens(line) {
+            continue;
+        }
+        let mut launch = line.trim().to_string();
+        while launch.ends_with('\\') || launch.matches('\'').count() % 2 == 1 {
+            let Some(next) = lines.next() else { break };
+            launch = format!(
+                "{} {}",
+                launch.trim_end_matches('\\').trim_end(),
+                next.trim()
+            );
+        }
+        found.push(launch);
+    }
+    found
+}
+
+/// Whether `launch`, one of a script's [`launches`], passes on the arguments the script was given.
+fn forwards_its_arguments(launch: &str) -> bool {
+    launch.contains("\"$@\"")
 }
 
 /// Whether the install step `argv` reads `SBX_UPGRADE` on a line of code ([`code_lines`]).
@@ -293,7 +329,9 @@ fn reads_the_upgrade_signal(argv: &[String]) -> bool {
     code_lines(&script).any(|line| line.contains("SBX_UPGRADE"))
 }
 
-/// Every shipped profile whose `cmd` is a shell script forwards `"$@"`.
+/// Every shipped profile whose `cmd` is a shell script forwards `"$@"`, on every launch the script
+/// makes: one with a branch of its own for the cage's summary has two, and the arguments are lost on
+/// the one that leaves them out.
 ///
 /// `sbx app run <name> -- <args>` is in the verb's own synopsis, and sbx honours it by appending
 /// the trailing arguments to the declared `cmd`. A profile that wraps its command in `<shell> -c`
@@ -307,6 +345,17 @@ fn reads_the_upgrade_signal(argv: &[String]) -> bool {
 #[test]
 fn every_shipped_shell_profile_forwards_its_trailing_arguments() {
     const SHELLS: [&str; 5] = ["bash", "sh", "zsh", "dash", "ash"];
+    // The launches that pass nothing on, and mean to: two that a launch given no argument reaches,
+    // and one written into a script of its own, whose arguments it names.
+    const BARE: [(&str, &str); 3] = [
+        ("atomic-agent", "exec atomic-agent tui"),
+        ("nanobot", "exec nanobot agent"),
+        (
+            "odysseus",
+            r#"exec "$c" --no-sandbox --disable-dev-shm-usage --disable-gpu "\$@""#,
+        ),
+    ];
+    let mut bare = Vec::new();
     let (mut shell_profiles, mut plain) = (0, 0);
     for path in shipped_files("examples/app") {
         let name = path.file_stem().unwrap().to_str().unwrap().to_string();
@@ -324,18 +373,29 @@ fn every_shipped_shell_profile_forwards_its_trailing_arguments() {
                     .is_some_and(|s| SHELLS.iter().any(|k| s == *k))
             })
             .find_map(|at| shell_command_string(&argv[at..]));
-        let Some(i) = script else {
+        let Some(script) = script else {
             plain += 1;
             continue;
         };
         shell_profiles += 1;
+        let launches = launches(script);
         assert!(
-            expands_its_arguments(i),
-            "`examples/app/{name}.toml` wraps its command in a shell but never expands `\"$@\"`, so \
-             `sbx app run {name} -- <args>` accepts arguments and silently drops them. Add `\"$@\"` \
-             to the final `exec`, or drop the shell if the command is a plain argv."
+            launches.iter().any(|launch| forwards_its_arguments(launch)),
+            "`examples/app/{name}.toml` wraps its command in a shell but never launches it with \
+             `\"$@\"`, so `sbx app run {name} -- <args>` accepts arguments and silently drops them. \
+             Add `\"$@\"` to the final `exec`, or drop the shell if the command is a plain argv."
         );
+        for launch in launches.iter().filter(|l| !forwards_its_arguments(l)) {
+            match BARE.iter().find(|known| **known == (&*name, &**launch)) {
+                Some(known) => bare.push(*known),
+                None => panic!(
+                    "`examples/app/{name}.toml` launches with `{launch}`, which leaves out \
+                     `\"$@\"`: `sbx app run {name} -- <args>` drops its arguments there"
+                ),
+            }
+        }
     }
+    assert_eq!(bare, BARE, "a launch excused here is no longer shipped");
     // The precondition, asserted rather than assumed: a catalogue that stopped using shell commands
     // would pass this test vacuously, and it would then be guarding nothing.
     assert!(
@@ -418,7 +478,7 @@ fn a_runtime_staged_out_of_the_store_is_restaged_once_it_stops_running() {
     // the store's own modes: read-only, executable, which is the state the staging exists to escape.
     let write_exec = |path: &std::path::Path, body: &str, mode: u32| {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, body).unwrap();
+        crate::testutil::write_executable(path, body);
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     };
     write_exec(&app.join("bin/aionui"), "#!/bin/sh\nexit 0\n", 0o555);
@@ -426,20 +486,16 @@ fn a_runtime_staged_out_of_the_store_is_restaged_once_it_stops_running() {
 
     let launch = || {
         let out = crate::testutil::run_within(
-            std::process::Command::new("bash")
-                .arg("-c")
-                .arg(&script)
-                .env("HOME", &home)
-                .env(
-                    "PATH",
-                    std::env::join_paths([
-                        app.join("bin").as_path(),
-                        "/usr/bin".as_ref(),
-                        "/bin".as_ref(),
-                    ])
-                    .unwrap(),
-                )
-                .stdin(std::process::Stdio::null()),
+            &mut shipped_script(
+                &script,
+                &home,
+                &std::env::join_paths([
+                    app.join("bin").as_path(),
+                    "/usr/bin".as_ref(),
+                    "/bin".as_ref(),
+                ])
+                .unwrap(),
+            ),
             "the shipped wrapper",
         );
         assert!(
@@ -580,12 +636,7 @@ fn a_launch_that_installs_from_its_own_command_survives_an_absent_override_and_a
     std::fs::create_dir_all(home.join(".local/share/open-design/.git")).unwrap();
     std::fs::create_dir_all(&shims).unwrap();
     std::fs::create_dir_all(&bin).unwrap();
-    let stub = |name: &str, body: &str| {
-        use std::os::unix::fs::PermissionsExt;
-        let path = bin.join(name);
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    };
+    let stub = |name: &str, body: &str| crate::testutil::write_executable(&bin.join(name), body);
     stub(
         "git",
         "#!/bin/sh\ncase \"$1 $2\" in \"rev-parse HEAD\") echo 1111111111111111111111111111111111111111 ;; esac\nexit 0\n",
@@ -612,18 +663,13 @@ fn a_launch_that_installs_from_its_own_command_survives_an_absent_override_and_a
 
     let launch = || {
         let out = crate::testutil::run_within(
-            std::process::Command::new("bash")
-                .arg("-c")
-                .arg(&script)
-                .env("HOME", &home)
-                .env(
-                    "PATH",
-                    std::env::join_paths([bin.as_path(), "/usr/bin".as_ref(), "/bin".as_ref()])
-                        .unwrap(),
-                )
-                // The override is what a refresh launch sets and an ordinary one does not.
-                .env_remove("OPEN_DESIGN_SBX_UPDATE")
-                .stdin(std::process::Stdio::null()),
+            // An ordinary launch: `OPEN_DESIGN_SBX_UPDATE`, which a refresh one sets, is absent.
+            &mut shipped_script(
+                &script,
+                &home,
+                &std::env::join_paths([bin.as_path(), "/usr/bin".as_ref(), "/bin".as_ref()])
+                    .unwrap(),
+            ),
             "the shipped wrapper",
         );
         let err = out.stderr;
@@ -1441,12 +1487,8 @@ fn the_hermes_desktop_install_step_writes_its_marker_and_yields_to_a_roll() {
 
     let run = |upgrade: bool| {
         let out = crate::testutil::run_within(
-            std::process::Command::new("bash")
-                .arg("-c")
-                .arg(&script)
-                .env("HOME", &home)
-                .env("SBX_UPGRADE", if upgrade { "1" } else { "" })
-                .stdin(std::process::Stdio::null()),
+            shipped_script(&script, &home, &host_path())
+                .env("SBX_UPGRADE", if upgrade { "1" } else { "" }),
             "the shipped step",
         );
         assert!(
@@ -1499,14 +1541,10 @@ fn the_trae_install_step_reinstalls_a_tool_whose_interpreter_is_gone() {
     std::fs::create_dir_all(home.join(".local/bin")).unwrap();
     std::fs::create_dir_all(&stubs).unwrap();
     let stub = |name: &str, body: &str| {
-        let path = stubs.join(name);
-        std::fs::write(
-            &path,
-            format!("#!{}\n{body}", program_on_path("bash").display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        crate::testutil::write_executable(
+            &stubs.join(name),
+            &format!("#!{}\n{body}", program_on_path("bash").display()),
+        );
     };
     // `git clone … <dir>` leaves the checkout's directory; `uv export` its output file.
     stub(
@@ -1529,23 +1567,13 @@ fn the_trae_install_step_reinstalls_a_tool_whose_interpreter_is_gone() {
     std::fs::create_dir_all(venv.join("bin")).unwrap();
     // The entry point stays executable throughout: it is what the step used to judge by.
     std::fs::copy(program_on_path("true"), home.join(".local/bin/trae-cli")).unwrap();
-    let path = format!(
-        "{}:{}",
-        stubs.display(),
-        std::env::var("PATH").expect("the test runner has a PATH")
-    );
+    let path = before_host_path(&stubs);
 
     let installs = |upgrade: bool| -> bool {
         let _ = std::fs::remove_file(&log);
         let out = crate::testutil::run_within(
-            std::process::Command::new("bash")
-                .arg("-c")
-                .arg(&script)
-                .env("HOME", &home)
-                .env("PATH", &path)
-                .env("SBX_UPGRADE", if upgrade { "1" } else { "" })
-                .env_remove("TRAE_SBX_UPDATE")
-                .stdin(std::process::Stdio::null()),
+            shipped_script(&script, &home, &path)
+                .env("SBX_UPGRADE", if upgrade { "1" } else { "" }),
             "the shipped step",
         );
         assert!(
@@ -1604,36 +1632,15 @@ fn the_reasonix_desktop_command_names_the_service_its_package_ships() {
     let home = tmp.path().join("home");
     std::fs::create_dir_all(pkg.join("bin")).unwrap();
     std::fs::create_dir_all(&home).unwrap();
-    let launcher = pkg.join("bin/reasonix-desktop");
-    std::fs::write(
-        &launcher,
-        format!(
+    crate::testutil::write_executable(
+        &pkg.join("bin/reasonix-desktop"),
+        &format!(
             "#!{}\nprintf '%s' \"$REASONIX_DESKTOP_SERVICE\"\n",
             program_on_path("bash").display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        &launcher,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
+    );
     let out = crate::testutil::run_within(
-        std::process::Command::new("bash")
-            .arg("-c")
-            .arg(script)
-            .arg("reasonix-desktop")
-            .env("HOME", &home)
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    pkg.join("bin").display(),
-                    std::env::var("PATH").expect("the test runner has a PATH")
-                ),
-            )
-            .env_remove("REASONIX_DESKTOP_SERVICE")
-            .stdin(std::process::Stdio::null()),
+        shipped_script(script, &home, &before_host_path(&pkg.join("bin"))).arg("reasonix-desktop"),
         "the shipped command",
     );
     assert!(
@@ -1684,13 +1691,10 @@ fn the_traycer_desktop_host_runs_in_the_cage_and_accepts_a_loss_only_on_a_first_
     std::fs::create_dir_all(&cli_dir).unwrap();
     std::fs::create_dir_all(&home).unwrap();
     let executable = |path: &std::path::Path, body: &str| {
-        std::fs::write(
+        crate::testutil::write_executable(
             path,
-            format!("#!{}\n{body}", program_on_path("bash").display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+            &format!("#!{}\n{body}", program_on_path("bash").display()),
+        );
     };
     executable(&pkg.join("bin/traycer-desktop"), "exit 0\n");
     executable(
@@ -1700,19 +1704,7 @@ fn the_traycer_desktop_host_runs_in_the_cage_and_accepts_a_loss_only_on_a_first_
     );
     let run = || {
         let out = crate::testutil::run_within(
-            std::process::Command::new("bash")
-                .arg("-c")
-                .arg(script)
-                .env("HOME", &home)
-                .env(
-                    "PATH",
-                    format!(
-                        "{}:{}",
-                        pkg.join("bin").display(),
-                        std::env::var("PATH").expect("the test runner has a PATH")
-                    ),
-                )
-                .stdin(std::process::Stdio::null()),
+            &mut shipped_script(script, &home, &before_host_path(&pkg.join("bin"))),
             "the shipped service",
         );
         assert!(
@@ -1777,6 +1769,65 @@ fn program_on_path(name: &str) -> std::path::PathBuf {
         .unwrap_or_else(|| panic!("`{name}` is not on this host's PATH"))
 }
 
+/// The `PATH` of whoever runs the suite.
+fn host_path() -> std::ffi::OsString {
+    std::env::var_os("PATH").expect("the test runner has a PATH")
+}
+
+/// [`host_path`] with `dir` searched first, for a stand-in to be found before the host's own.
+fn before_host_path(dir: &std::path::Path) -> std::ffi::OsString {
+    let host = host_path();
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&host)))
+        .expect("a fixture path holds no `:`")
+}
+
+/// A run by bash of `script`, a command or a step the catalogue ships, with `home` and `path` for
+/// its `HOME` and its `PATH`.
+///
+/// It is given nothing else of the environment of whoever runs the suite. A shipped script reads
+/// variables that name a home of the program's own (`HERMES_HOME`) or force a refresh: inherited,
+/// one takes the script out of the fixture, to write in the tree of an agent installed on the host.
+fn shipped_script(
+    script: &str,
+    home: &std::path::Path,
+    path: &std::ffi::OsStr,
+) -> std::process::Command {
+    let mut run = std::process::Command::new(program_on_path("bash"));
+    run.arg("-c")
+        .arg(script)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", path)
+        .stdin(std::process::Stdio::null());
+    run
+}
+
+/// A shipped script runs with its fixture's `HOME` and `PATH`, and reads no variable the runner of
+/// the suite holds. `PWD`, `SHLVL` and `_` are bash's own.
+#[test]
+fn a_shipped_script_inherits_no_variable_of_the_suites_runner() {
+    let tmp = TmpDir::new();
+    let ran = crate::testutil::run_within(
+        &mut shipped_script("env", tmp.path(), &host_path()),
+        "the script",
+    );
+    assert!(ran.status.success(), "{}{}", ran.stdout, ran.stderr);
+    let given: std::collections::BTreeSet<&str> = ran
+        .stdout
+        .lines()
+        .filter_map(|line| Some(line.split_once('=')?.0))
+        .filter(|name| !matches!(*name, "PWD" | "OLDPWD" | "SHLVL" | "_"))
+        .collect();
+    assert_eq!(given, ["HOME", "PATH"].into());
+    assert!(
+        ran.stdout
+            .lines()
+            .any(|line| line == format!("HOME={}", tmp.path().display())),
+        "{}",
+        ran.stdout
+    );
+}
+
 /// What the stand-in `kiro-cli` does when the step calls it.
 enum Writer {
     /// States the preference and reports success, as the CLI does when it works.
@@ -1834,7 +1885,6 @@ impl KiroStep {
     /// Installs the stand-in `kiro-cli`: it records the arguments it was called with, then behaves
     /// as `writer` says.
     fn stub(&self, writer: Writer) {
-        use std::os::unix::fs::PermissionsExt;
         let (states, code) = match writer {
             Writer::States => (
                 format!(
@@ -1846,17 +1896,14 @@ impl KiroStep {
             Writer::Fails => (String::new(), 1),
             Writer::ClaimsToHaveStated => (String::new(), 0),
         };
-        let path = self.bin.join("kiro-cli");
-        std::fs::write(
-            &path,
-            format!(
+        crate::testutil::write_executable(
+            &self.bin.join("kiro-cli"),
+            &format!(
                 "#!{}\nprintf '%s\\n' \"$*\" >> {}\n{states}exit {code}\n",
                 self.bash.display(),
                 crate::testutil::sh_word(&self.called)
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
 
     /// Runs the shipped step, and returns what it said on stderr.
@@ -1869,13 +1916,8 @@ impl KiroStep {
             Search::WriterOnly => self.bin.clone().into_os_string(),
         };
         let out = crate::testutil::run_within(
-            std::process::Command::new(&self.bash)
-                .arg("-c")
-                .arg(&self.script)
-                .env("HOME", &self.home)
-                .env("PATH", path)
-                .env("SBX_UPGRADE", if upgrade { "1" } else { "" })
-                .stdin(std::process::Stdio::null()),
+            shipped_script(&self.script, &self.home, &path)
+                .env("SBX_UPGRADE", if upgrade { "1" } else { "" }),
             "the shipped step",
         );
         assert!(
@@ -2345,7 +2387,8 @@ fn version_named_in(path: &str) -> Option<String> {
 /// **Three shapes freeze.** A `deb:`/`appimage:`/`tarball:`/`binary:` locator that is a URL with a
 /// version in its path (the `github:`, `apt:` and `resolve` forms all ask a vendor at every
 /// resolve, so they move); a `mise:` token carrying `<tool>@<version>`, which pins mise's own
-/// selection; and a `flake:` reference carrying a revision, which pins the input. Everything else
+/// selection; and a `flake:` reference carrying a revision, a version for its `ref` or one in the
+/// path of its URL, which pins the input: any other `ref` is a branch, which moves. Everything else
 /// moves by construction: `nix:` follows the channel's nixpkgs revision, and an inline
 /// `[flakes.<name>]` names no version at all.
 ///
@@ -2354,36 +2397,51 @@ fn version_named_in(path: &str) -> Option<String> {
 /// `catalogue_freshness`'s half of the job; this one runs offline and catches the shape at the
 /// moment it is written instead of five weeks later.
 fn frozen_at_the_version_it_names(locator: &str) -> Option<String> {
+    // A version as a vendor tags it, with or without a `v` before it.
+    let is_a_version = |name: &str| {
+        name.strip_prefix('v')
+            .unwrap_or(name)
+            .starts_with(|c: char| c.is_ascii_digit())
+    };
+    // The path of a URL alone, what follows its `//` here: a host carries digits that never move.
+    let frozen_url = |url: &str| {
+        version_named_in(url.split_once('/')?.1)
+            .map(|v| format!("the URL names version `{v}` and nothing in the declaration moves it"))
+    };
     let (backend, rest) = locator.split_once(':')?;
     match backend {
         "deb" | "appimage" | "tarball" | "binary" => {
             if rest == "resolve" || rest.starts_with("github:") || rest.starts_with("apt:") {
                 return None;
             }
-            // The path only: a host carries digits that never move.
-            let after_scheme = rest.split_once("//")?.1;
-            let path = after_scheme.split_once('/')?.1;
-            version_named_in(path).map(|v| {
-                format!("the URL names version `{v}` and nothing in the declaration moves it")
-            })
+            frozen_url(rest.split_once("//")?.1)
         }
         "mise" => {
             // mise spells a version `<tool>@<version>`, and an npm scope spells an `@` that is not
             // one — so only the segment past the last `/` is read, where a scope's `@` cannot be.
             let last = rest.rsplit('/').next().unwrap_or(rest);
             let (_, after) = last.split_once('@')?;
-            after
-                .starts_with(|c: char| c.is_ascii_digit())
-                .then(|| format!("the token pins mise to version `{after}`"))
+            is_a_version(after).then(|| format!("the token pins mise to version `{after}`"))
         }
         "flake" => {
             // `github:<owner>/<repo>` follows the repo; a third segment, or a `rev=` parameter,
-            // pins it to one commit.
+            // pins it to one commit. A URL has as many segments as its host gives it, so there the
+            // path is read for a version, as an archive's names one.
             let reference = rest.split('#').next().unwrap_or(rest);
             if reference.contains("rev=") {
                 return Some("the flake reference pins a revision".to_string());
             }
+            let named = reference
+                .split(['?', '&'])
+                .find_map(|parameter| parameter.strip_prefix("ref="))
+                .map(|name| name.strip_prefix("refs/tags/").unwrap_or(name));
+            if let Some(tag) = named.filter(|name| is_a_version(name)) {
+                return Some(format!("the flake reference pins the tag `{tag}`"));
+            }
             let (_scheme, path) = reference.split_once(':')?;
+            if let Some(url) = path.strip_prefix("//") {
+                return frozen_url(url.split('?').next().unwrap_or(url));
+            }
             (path.split('/').count() > 2)
                 .then(|| "the flake reference names a revision after the repository".to_string())
         }
@@ -2392,10 +2450,11 @@ fn frozen_at_the_version_it_names(locator: &str) -> Option<String> {
 }
 
 /// The predicate above, held to the shapes this catalogue has actually shipped — including the two
-/// that went stale in production, spelled as they were written.
+/// that went stale in production, spelled as they were written — and to the other spellings a
+/// declaration may give a version.
 #[test]
 fn the_frozen_declaration_predicate_answers_on_shapes_this_catalogue_has_shipped() {
-    // Frozen, and each of these was a real declaration in this repository.
+    // Frozen, under every spelling: a direct URL, a token, a revision, a tag.
     for (locator, why) in [
         (
             "deb:https://github.com/iOfficeAI/AionUi/releases/download/v2.1.47-final/AionUi-2.1.47-final-linux-amd64.deb",
@@ -2406,6 +2465,13 @@ fn the_frozen_declaration_predicate_answers_on_shapes_this_catalogue_has_shipped
             "1.0.4",
         ),
         ("mise:npm:cline@3.0.55", "3.0.55"),
+        ("mise:github:o/r@v1.2.3", "v1.2.3"),
+        ("flake:github:o/r?ref=v1.2.3", "v1.2.3"),
+        (
+            "flake:git+https://h.example/r?dir=nix&ref=refs/tags/1.2.3#x",
+            "1.2.3",
+        ),
+        ("flake:https://h.example/o/r/archive/v1.2.3.tar.gz", "1.2.3"),
         (
             "flake:github:NousResearch/hermes-agent/1a2b3c4#default",
             "revision",
@@ -2418,7 +2484,8 @@ fn the_frozen_declaration_predicate_answers_on_shapes_this_catalogue_has_shipped
             "{locator}: the reason must name what pins it, saw {answer}"
         );
     }
-    // Moving, and each of these is a live declaration or the documented rolling form.
+    // Moving: the live declarations, the documented rolling forms, and a branch or a host whose name
+    // carries digits.
     for locator in [
         "deb:resolve",
         "deb:github:iOfficeAI/AionUi",
@@ -2430,6 +2497,10 @@ fn the_frozen_declaration_predicate_answers_on_shapes_this_catalogue_has_shipped
         "mise:aqua:x.ai/cli/grok",
         "nix:chromium",
         "flake:github:NousResearch/hermes-agent#default",
+        "mise:npm:cline@latest",
+        "flake:github:o/r?ref=nixos-unstable",
+        "flake:git+https://h.example/o/r?ref=refs/heads/1.x",
+        "flake:https://h.example/o/r/archive/main.tar.gz?ref=nixos-24.11",
     ] {
         assert_eq!(
             frozen_at_the_version_it_names(locator),
@@ -2656,20 +2727,45 @@ fn a_shells_command_string_is_found_past_its_other_options() {
     }
 }
 
-/// A script forwards its arguments only where `"$@"` is code: on a comment line it expands nothing,
-/// and an unquoted `$@` splits them, so neither counts.
+/// A script's launches are read off its code, each to its end: a comment launches nothing, a word
+/// inside a pattern neither, and an argument on a line a launch continues over is that launch's.
 #[test]
-fn only_a_quoted_expansion_on_a_line_of_code_forwards_the_arguments() {
-    assert!(expands_its_arguments("set -e\nexec app \"$@\"\n"));
-    assert!(expands_its_arguments(
-        "# launch it\n  exec app --flag \"$@\""
-    ));
-    for drops in [
-        "exec app\n# exec app \"$@\"\n",
-        "  # exec app \"$@\"\nexec app\n",
-        "exec app $@\n",
+fn every_launch_of_a_script_is_read_to_its_end() {
+    for (script, made) in [
+        ("set -e\nexec app \"$@\"\n", &["exec app \"$@\""][..]),
+        ("# exec app \"$@\"\n  exec app\n", &["exec app"]),
+        (
+            "exec app --a \\\n  --b \\\n  \"$@\"\n",
+            &["exec app --a --b \"$@\""],
+        ),
+        (
+            "exec py -c '\nmain()\n' \"$@\"\n",
+            &["exec py -c ' main() ' \"$@\""],
+        ),
+        (
+            "if [ -r s ]; then exec app -s \"$@\"; fi\nset -- -x \"$@\"\nexec app\n",
+            &[
+                "if [ -r s ]; then exec app -s \"$@\"; fi",
+                "set -- -x \"$@\"",
+                "exec app",
+            ],
+        ),
+        (
+            "f=\"$(grep -o '^exec \"[^\"]*\"' f)\"; f=\"${f#exec \\\"}\"\n",
+            &[],
+        ),
     ] {
-        assert!(!expands_its_arguments(drops), "{drops:?}");
+        assert_eq!(launches(script), made, "{script:?}");
+    }
+}
+
+/// A launch forwards its arguments only through a quoted `"$@"`: an unquoted `$@` splits them, and
+/// an escaped one is the text of another script.
+#[test]
+fn only_a_quoted_expansion_forwards_the_arguments() {
+    assert!(forwards_its_arguments("exec app --flag \"$@\""));
+    for drops in ["exec app", "exec app $@", "exec app \"\\$@\""] {
+        assert!(!forwards_its_arguments(drops), "{drops:?}");
     }
 }
 
