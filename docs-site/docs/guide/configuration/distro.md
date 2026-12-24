@@ -136,9 +136,11 @@ The tree, writable, and the minimum around it: a `/proc`, a `/dev`, a `/tmp`, th
 resolver configuration and certificate roots. An image that has no
 `/etc/ssl/certs/ca-certificates.crt` is given one, a file of the tree that the distribution's own
 `ca-certificates` package replaces when a command installs it. `/etc/resolv.conf` is mounted, so a
-command that replaces that file fails. Not `/nix`, not a home, and above all **not the
+command that replaces that file fails. Not a home, and above all **not the
 project**: a build is not a launch, and a command that could read the project could carry it
-into an image other projects then share. No `[secret]` injection reaches it either.
+into an image other projects then share. No `[secret]` injection reaches it either. Under an
+allowlist the build also has `sbx`'s store at `/nix`, read-only and off its `PATH`: the program
+that carries its traffic to the proxy is in it.
 
 What it does get is everything that confines a launch. The mandatory
 [seccomp filter](../concepts/enforcement) is loaded here as it is everywhere, and the cage
@@ -155,9 +157,8 @@ refusal can never widen the agent's allowlist through `--net-learn`. One consequ
 knowing: a `tcp://` rule does not apply to a build, since those are served by an in-cage
 forwarder this cage does not carry.
 
-A failed command fails the launch and names itself. What it had already written is left in a
-directory no launch will ever look up, so a build that stopped half way leaves nothing behind
-that could be mistaken for a userland.
+A failed command fails the launch and names itself. What it had already written is removed, so a
+build that stopped half way leaves nothing behind that could be mistaken for a userland.
 
 A reclaim never builds one. [`sbx gc`](../cli/gc) prepares the project in order to
 re-root the tools it is about to collect, and that preparation stops short of the userland:

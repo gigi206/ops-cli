@@ -122,8 +122,9 @@ fn out_of_time() -> io::Error {
     ))
 }
 
-/// `sbx __unpack <media type> <bytes spent> <entries spent>`: apply the layer on standard input
-/// over [`ROOT`], and say what the image has spent with it. Started by [`apply`], in its cage.
+/// `sbx __unpack <media type> <bytes spent> <entries spent> <bytes free>`: apply the layer on
+/// standard input over [`ROOT`], and say what the image has spent with it. Started by [`apply`], in
+/// its cage.
 pub(crate) fn main(argv: &[OsString]) -> ExitCode {
     ExitCode::from(run(
         argv,

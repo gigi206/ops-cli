@@ -19,8 +19,9 @@
 //! The tree is bound **read-write** at `/`, which is the one place in this module where that is
 //! right: nothing names the tree yet, it is renamed into place only if every command succeeded, and
 //! writing to it is the entire point. Everything else is the minimum a command needs to run and no
-//! more — no `/nix`, no home, and above all **not the project**: a build is not a launch, and a
-//! command that could read the project could carry it into an image other projects then share.
+//! more — no home, `/nix` read-only and only for the forwarder an allowlist needs, and above all
+//! **not the project**: a build is not a launch, and a command that could read the project could
+//! carry it into an image other projects then share.
 //!
 //! The launch's egress posture applies unchanged, on the rule the bundles' install step already
 //! follows: a command that downloads needs its host in the project's own allowlist, visible rather
@@ -103,8 +104,8 @@ pub(crate) struct Context<'a> {
 /// Run every command of `ctx` on the tree at `rootfs`, in order, stopping at the first failure.
 ///
 /// The tree is left as the last successful command left it. That is not a rollback gap: the caller
-/// assembles under a name nothing will ever look up and renames only on success, so a failed build
-/// leaves a directory no launch can reach rather than a half-derived userland.
+/// assembles under a name nothing will ever look up, renames it only on success and removes it on a
+/// failure, so a failed build leaves no half-derived userland.
 pub(crate) fn run(rootfs: &Path, ctx: &Context<'_>) -> io::Result<()> {
     if ctx.commands.is_empty() {
         return Ok(());

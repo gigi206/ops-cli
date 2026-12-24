@@ -128,41 +128,19 @@ pub(crate) fn fonts_conf_for(layer: &FontLayer) -> String {
 /// Materialize the generated configuration into sbx's data directory and return the host
 /// file (ready to bind read-only at [`FONTS_CONF_INCAGE`]).
 ///
-/// Content-keyed and atomic, like the staged mise plugin: the filename is a hash of the
-/// contents, so a given font set always stages to the same path (idempotent) while a changed
-/// set stages beside it; the file is written to a unique temp sibling and `rename`d into
-/// place, so a concurrent launch of the same project never observes a half-written file (a
-/// lost rename race just means the other launch wrote the identical bytes first).
+/// Content-keyed and atomic: the filename is a hash of the contents, so a given font set always
+/// stages to the same path while a changed set stages beside it, and a concurrent launch of the same
+/// project never observes a half-written file.
+///
+/// A file already there is reused only when it holds these very contents. Its name says which
+/// contents were meant, not that they reached the disk: one a power cut left empty would otherwise
+/// be bound by every launch after it, and leave a graphical app without a declared font.
 pub(crate) fn stage(data_dir: &Path, contents: &str) -> io::Result<PathBuf> {
-    let base = data_dir.join("fontconfig");
-    std::fs::create_dir_all(&base)?;
-    let file = base.join(format!("{}.conf", content_hash(contents)));
-    if file.is_file() {
-        return Ok(file);
-    }
-
-    let tmp = base.join(format!(
-        ".tmp-{}-{}",
-        std::process::id(),
-        super::atomicfile::unique()
-    ));
-    if let Err(e) = std::fs::write(&tmp, contents) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    match std::fs::rename(&tmp, &file) {
-        Ok(()) => Ok(file),
-        // Lost the race (another launch wrote the identical file) or it already existed:
-        // discard the redundant temp and use the winner.
-        Err(_) if file.is_file() => {
-            let _ = std::fs::remove_file(&tmp);
-            Ok(file)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+    let file = data_dir
+        .join("fontconfig")
+        .join(format!("{}.conf", content_hash(contents)));
+    super::atomicfile::write_atomic_if_changed(&file, contents.as_bytes(), None)?;
+    Ok(file)
 }
 
 /// A short hex hash of the configuration bytes, so the staging file name changes exactly
@@ -225,6 +203,11 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
             .collect();
         assert!(leaked.is_empty(), "a staging temp leaked: {leaked:?}");
+
+        // a file of that name holding anything else is not the configuration it is named after
+        std::fs::write(&first, "").unwrap();
+        assert_eq!(stage(data.path(), &conf).unwrap(), first);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), conf);
 
         // different contents stage to a different file (so a changed font set never reuses a
         // stale config)
