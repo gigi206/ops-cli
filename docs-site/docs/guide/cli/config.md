@@ -141,9 +141,9 @@ The app is the same in both, and so is its home. Only the directory changed.
 The allow and deny rules are listed too, one per line, since a rule is a whole clause
 (verbs, scheme, host pattern) and nineteen of them joined on one line would be
 unreadable. What stays behind `--details` is the machinery that decides nothing about
-reachability: muted hosts (they only silence an already-permitted request in the log),
+reachability: muted hosts (they only keep a denied request out of the default log),
 HTTP/2 designations (a transport choice), and the always-allowed built-in set (identical
-for every app). The compact view counts those instead.
+for every app). The compact view counts the first two instead.
 
 ## `sbx config check`
 
@@ -250,7 +250,7 @@ sbx config add fs.deny .env              # → already there: no change, no trus
 
 `set` writes the value in the type the schema expects: `true`/`false` become booleans
 and a bare number an integer, so `set network.stats false` writes a real boolean rather
-than a string that would make the loader drop the whole layer. Handing a list a single
+than a string, which the loader would drop with a warning. Handing a list a single
 value is refused instead of dropping its other entries, and the error names the three
 ways to say what you meant.
 
@@ -278,7 +278,9 @@ second.
 
 ### Which key takes which verb
 
-Every field of the schema, and the verb that edits it. `<name>` is yours to choose.
+The fields most often edited this way, and the verb for each. The
+[field map](../configuration/#the-fields) lists them all, and any key of the schema takes the verb
+of its shape. `<name>` is yours to choose.
 
 **Single values, edited with `set`:**
 
@@ -313,11 +315,12 @@ Every field of the schema, and the verb that edits it. `<name>` is yours to choo
 | `ssh_agent.allow` | agent key names the cage may sign with |
 | `forward` | host loopback ports |
 | `binds` | host paths; `add` writes the read-only form, and a read-write one goes through `set binds '[{ path = "/opt/data", mode = "rw" }]'` |
-| `network.groups.<name>` | egress entries of a reusable group |
-| `network.http2`, `network.default_methods` | hosts, HTTP verbs |
+| `entries` in a group's own file, named with `-c ~/.config/sbx/net-groups/<name>.toml` | egress entries of a [reusable group](../networking/groups) |
+| `network.http2` | hosts |
+| `app.<name>.network.default_methods` | HTTP verbs; an app's only, ignored elsewhere |
 | `app.<name>.use` | bundle names the app folds in |
 | `task.<name>.cmd`, `.unmask`, `.env_allow`, `.network`, `.packages`, `.spawn` | the operation's own lists (`allow` and `deny` are [not task controls](../configuration/task) and a declaration carrying either is refused) |
-| `bundle.<name>.allow`, `.deny`, `.mute` | the bundle's egress entries |
+| `allow`, `deny`, `mute` in a bundle's own file, named with `-c ~/.config/sbx/bundles/<name>.toml` | the bundle's egress entries (`bundle.<name>.…` is refused in a config, which reads no inline bundle) |
 
 **Lists with a posture, added through their own verb:**
 
@@ -412,8 +415,8 @@ as applying only once the file is trusted, or, where its path is not UTF-8 text,
 applying from it.
 
 A write that would leave the layer unparseable is refused and the file is left
-byte-for-byte alone. This is fail-closed on purpose: a committed invalid layer is dropped
-**whole** at load, taking every security field with it.
+byte-for-byte alone. This is fail-closed on purpose: a launch refuses to start on a layer it
+cannot parse.
 
 ## `sbx config path`
 
@@ -459,6 +462,7 @@ grants, as [`sbx trust`](trust) does (the lines changed since it was last approv
 every line when nothing was), and asks you to confirm. Without a terminal it refuses
 unless `--yes` is given. What is trusted is the contents it showed, so a change made after
 that is not; a file that already matches its approval is re-recorded without a question.
+An editor that exits with an error stops there, with exit code 1 and nothing trusted.
 
 All of this is about a gated file. The global config is trusted by location, exactly as
 it is for the writing verbs above: it carries no marker, so there is none to re-arm and
@@ -473,9 +477,8 @@ what sbx showed you and you confirmed. It is the way through the other four verb
 Two limits worth knowing. Your editor runs on the host with your own privileges and the
 environment you invoked `sbx` with: it is not sandboxed, and this verb is not a
 confinement boundary. And the file is edited in place, so sbx neither stages a copy nor
-replaces it atomically; an editor killed mid-write can leave a truncated file, which the
-loader drops whole with a warning and which no longer matches its trust marker, so its
-security fields stay inert until you review and trust it again.
+replaces it atomically; an editor killed mid-write can leave a truncated file, and a launch then
+stops until you repair it and trust it again.
 
 ## Examples
 
