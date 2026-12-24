@@ -2345,16 +2345,21 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--force",
-                "proceed although the volume already holds data (never while a sandbox runs)",
+                "proceed although the volume already holds data, or the disk its image is on has less \
+                 room than the data takes (never while a sandbox runs)",
             ),
         ],
         details: "`migrate` is the command that moves a data directory's store, projects and app\n\
-            homes: it copies everything into the volume, checks the copy against the original,\n\
-            and only then switches over, setting the old directory aside under a dated name\n\
-            rather than deleting it. The original stays authoritative for the whole copy, so an\n\
-            interruption before the switch leaves the installation exactly as it was; it asks\n\
-            again for a running sandbox right before the switch, and refuses a volume whose free\n\
-            space it cannot read.\n\
+            homes: it copies everything into the volume, writes it to the disk, checks what landed\n\
+            against the original, and only then switches over, setting the old directory aside\n\
+            under a dated name rather than deleting it. The original stays authoritative for the\n\
+            whole copy, so an interruption before the switch leaves the installation exactly as\n\
+            it was; it asks again for a running sandbox right before the switch.\n\
+            \n\
+            The copy needs room twice: in the volume, and on the disk its image is on, which\n\
+            grows as the copy fills it. It refuses to start short of either, or when it cannot\n\
+            read one; compression makes the copy smaller than the data, so `--force` waives the\n\
+            second.\n\
             \n\
             It refuses while a sandbox is still running from the data directory or from the\n\
             volume, and when the session registry cannot be read to tell; `--force` does not\n\

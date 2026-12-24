@@ -215,6 +215,9 @@ ceiling, not a reservation*: the image is sparse, so it occupies only the bytes 
 A fresh 200 GiB volume is a few megabytes on the host and grows as the store does. Set it
 generously and forget it: the number costs nothing until you fill it.
 
+Nothing is reserved on the disk either. The room a volume shows is its own ceiling: when the disk
+under the image fills up first, writes into the volume fail, and its filesystem turns read-only.
+
 ```console
 $ sbx storage init --size 500G     # or 1T, or a plain byte count
 ```
@@ -450,15 +453,32 @@ dated name rather than deleting it, so an interruption before the switch leaves 
 installation exactly as it was. A sandbox running from the volume counts as much as one running
 from the data directory: one can still run there after `sbx storage unuse`, and it would write
 into the copy. `sbx session` does not see it then, so the refusal names the command that does.
-It asks again for running sandboxes once the copy is verified,
-right before the switch, since one may have started during a long copy; if one has, nothing is
-switched and the volume is cleared as after a failed copy. A volume whose free space cannot be
-read is refused before the copy starts, rather than risking a copy that fails half-way. The
-dated name is always a new directory: should it be taken, a `-1`, `-2`… suffix follows. Migrating into a volume that already holds a data
-directory (`store`, `projects`, `apps`) is refused, unless `--force` overrides it. Even then, the
+It asks again for running sandboxes right before the switch, since one may have started during a long
+copy; if one has, nothing is switched. The dated name is always a new directory: should it be taken,
+a `-1`, `-2`… suffix follows.
+
+The copy needs room in two places, and is refused before it starts when either is short of the data's
+size, or cannot be read: in the volume, and on the disk its image is on. The image is
+[sparse](#choosing-the-size), so the room the volume shows says nothing of what that disk has left,
+and the original stays there beside the copy. Compression makes the copy smaller than the data, about
+half for a typical store, so `--force` waives the second check.
+
+Once copied, everything is written to the disk and counted again in the volume, against the original,
+before anything is switched. A disk that filled up on the way, or an entry that did not land, stops
+the migration there. The message names the file or the directory in the way when there is one.
+
+A migration that stops leaves the original in use and clears the volume, so it can be run again.
+It leaves the copy there, and says so, when the volume already held something, when a sandbox was
+started from it while the copy ran, or when it could not be cleared. A disk that filled up leaves a
+filesystem that takes no more writes: the volume is then released, and the message says to remove
+its image and create it again.
+
+Migrating into a volume that already holds a data directory (`store`, `projects`, `apps`) is refused,
+unless `--force` overrides it. Even then, the
 copy merges into what is there, a file replacing the one of its name, but never through a symbolic
 link: a sandbox writes its home, so the volume's old tree may hold links to anywhere, and one that
-does not match the original's stops the copy.
+does not match the original's stops the copy. What lands there cannot be told from what was there, so
+it is not counted again.
 
 Living with it:
 

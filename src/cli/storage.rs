@@ -560,107 +560,27 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
         return fail(e);
     }
 
+    let was_mounted = matches!(storage::state(&image), Ok(storage::State::Mounted { .. }));
     let mount_point = match storage::ensure_mounted(&image) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
-    if let Some(refusal) = migrate_refusal(&dir, &mount_point) {
-        return fail(refusal);
-    }
-    // Migrating into a volume that already holds a data directory would interleave two of
-    // them. The pointer file is not data, so a previously-adopted volume can be re-migrated.
-    let occupied = occupied_subtrees(&mount_point);
-    if !occupied.is_empty() && !opts.force {
-        return fail(volume_already_holds(&mount_point, &occupied));
-    }
-
     // The pointer stays behind in the source directory; it is what is written at the end.
     let skip = [storage::POINTER];
-    let before = match storage::census(&dir, &skip) {
-        Ok(c) => c,
-        Err(e) => return fail(format!("cannot read {shown}: {e}")),
-    };
-    outln!("{}", migrating_line(&dir, &mount_point));
-    outln!(
-        "  {} files ({} distinct), {} dirs, {} symlinks, {}",
-        before.files,
-        before.inodes,
-        before.dirs,
-        before.symlinks,
-        sandbox::human_bytes(before.bytes)
-    );
-    if before.special > 0 {
-        outln!(
-            "  {} runtime socket(s) are not carried across — a stopped launch's socket is dead",
-            before.special
-        );
-    }
-
-    // Fail before starting rather than half-way: the volume compresses and shares blocks, so
-    // needing the full apparent size is a deliberate over-estimate. A figure that cannot be read
-    // is no reason to start either, for the same reason.
-    let Some(free) = storage::free_bytes(&mount_point) else {
-        return fail(format!(
-            "cannot read the free space on {} — refusing to start a copy that could fail half-way",
-            shown_path(&mount_point)
-        ));
-    };
-    if free < before.bytes {
-        return fail(format!(
-            "the volume has {} free but the data is {} — grow the volume, or run \
-                 `sbx gc --all --prune` first",
-            sandbox::human_bytes(free),
-            sandbox::human_bytes(before.bytes)
-        ));
-    }
-
-    outln!("  copying (the original is untouched until this succeeds)…");
-    // Read from the directory, not from `occupied` — see [`volume_is_empty`].
-    let volume_was_empty = volume_is_empty(&mount_point);
-    let copied = match storage::copy_tree(&dir, &mount_point, &skip) {
-        Ok(c) => c,
-        Err(e) => {
-            let swept = volume_was_empty && clear_tree(&mount_point).is_ok();
-            return fail(format!(
-                "copy failed: {e}\n       nothing was changed; {} is still in use{}",
-                shown,
-                volume_after_failed_copy(swept)
-            ));
+    if let Err(stopped) = copy_over(&dir, &image, &mount_point, &skip, opts.force) {
+        let mut why = stopped.why;
+        match stopped.volume {
+            // A volume this call mounted is not left up behind a migration that did not happen:
+            // nothing follows it, so nothing would unmount it.
+            Volume::Clear if !was_mounted => {
+                let _ = storage::down(&image);
+            }
+            // Released whoever mounted it, and here: `sbx storage down` first reads the volume for
+            // the sandboxes that run from it, which one in this state may no longer allow.
+            Volume::Spent => why.push_str(&spent_volume(&image, storage::down(&image))),
+            Volume::Clear | Volume::HoldsCopy => {}
         }
-    };
-
-    // Checked against the original, not merely reported. A count that drifted means something
-    // was not carried across — most consequentially the hardlinks a store deduplicates into.
-    //
-    // The volume is swept on the way out, exactly as a failed copy sweeps it, and for the same
-    // reason: the tree that was just written is sitting in the mounted volume, and a message that
-    // says only "the original is untouched" leaves the reader unaware of it. Re-running then trips
-    // the "already holds store, projects, apps" refusal instead, whose documented escape (--force)
-    // copies onto the stale tree and fails on the first entry it cannot recreate.
-    if copied != before {
-        let swept = volume_was_empty && clear_tree(&mount_point).is_ok();
-        return fail(format!(
-            "the copy does not match the original, so nothing was switched over:\n\
-             \x20      original {before:?}\n\
-             \x20      copy     {copied:?}\n\
-             \x20      {} is untouched and still in use{}",
-            shown,
-            volume_after_failed_copy(swept)
-        ));
-    }
-    outln!("  {}copy verified{}", pal.ok, pal.reset);
-
-    // Asked again at the last moment: the copy is long, and a sandbox started from the data
-    // directory while it ran keeps its records and writes there. Switched over, it would be out
-    // of `sbx session ls`'s sight, writing into a tree about to be set aside. Nothing has changed
-    // yet, so the volume is swept exactly as after a failed copy.
-    if let Some(refusal) = migrate_refusal(&dir, &mount_point) {
-        let swept = volume_was_empty && clear_tree(&mount_point).is_ok();
-        return fail(format!(
-            "{refusal}\n       nothing was switched over; {} is untouched and still in use{}",
-            shown,
-            volume_after_failed_copy(swept)
-        ));
+        return fail(why);
     }
 
     // The switch. A single atomic write: before it the old directory is authoritative, after
@@ -707,6 +627,296 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
     // After the set-aside, which takes everything but the pointer with it, the record included.
     decided_by_hand(&dir);
     ExitCode::SUCCESS
+}
+
+/// A migration that stopped before the switch: what to say, and what it leaves of the volume.
+struct Stopped {
+    why: String,
+    volume: Volume,
+}
+
+/// What a migration that stopped leaves of the volume it was copying into.
+#[derive(Debug, PartialEq, Eq)]
+enum Volume {
+    /// Nothing of the copy.
+    Clear,
+    /// Part of the copy, or all of it.
+    HoldsCopy,
+    /// It held nothing before, and no longer takes what is written to it.
+    Spent,
+}
+
+impl From<String> for Stopped {
+    /// One that stopped before anything was written.
+    fn from(why: String) -> Self {
+        Stopped {
+            why,
+            volume: Volume::Clear,
+        }
+    }
+}
+
+/// Copy the data directory `dir` into the volume of `image`, mounted at `mount_point`, and check
+/// what landed: the whole of a migration but the switch, which nothing here makes.
+fn copy_over(
+    dir: &Path,
+    image: &Path,
+    mount_point: &Path,
+    skip: &[&str],
+    force: bool,
+) -> Result<(), Stopped> {
+    let shown = diag::visible_path(dir);
+    let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
+    if let Some(refusal) = migrate_refusal(dir, mount_point) {
+        return Err(refusal.into());
+    }
+    // Migrating into a volume that already holds a data directory would interleave two of
+    // them. The pointer file is not data, so a previously-adopted volume can be re-migrated.
+    let occupied = occupied_subtrees(mount_point);
+    if !occupied.is_empty() && !force {
+        return Err(volume_already_holds(mount_point, &occupied).into());
+    }
+
+    let before =
+        storage::census(dir, skip).map_err(|e| format!("cannot read what {shown} holds: {e}"))?;
+    outln!("{}", migrating_line(dir, mount_point));
+    outln!(
+        "  {} files ({} distinct), {} dirs, {} symlinks, {}",
+        before.files,
+        before.inodes,
+        before.dirs,
+        before.symlinks,
+        sandbox::human_bytes(before.bytes)
+    );
+    if before.special > 0 {
+        outln!(
+            "  {} runtime socket(s) are not carried across — a stopped launch's socket is dead",
+            before.special
+        );
+    }
+
+    if let Some(refusal) = room_refusal(
+        before.bytes,
+        storage::free_bytes(mount_point),
+        storage::free_bytes(image),
+        mount_point,
+        image,
+        force,
+    ) {
+        return Err(refusal.into());
+    }
+
+    outln!("  copying (the original is untouched until this succeeds)…");
+    // Read from the directory, not from `occupied` — see [`volume_is_empty`].
+    let volume_was_empty = volume_is_empty(mount_point);
+    // From here on the tree being written is in the mounted volume, and a message that said only
+    // "the original is untouched" would leave the reader unaware of it. Re-running would then trip
+    // the "already holds store, projects, apps" refusal instead, whose documented escape (--force)
+    // copies onto the stale tree. So the volume is swept on the way out of every stop below.
+    let stopped = |why: String, written: bool| {
+        let (volume, after) = after_stopped_copy(dir, mount_point, volume_was_empty, written);
+        Stopped {
+            why: format!("{why}{after}"),
+            volume,
+        }
+    };
+    let checked = storage::checked_copy(
+        &before,
+        || storage::copy_tree(dir, mount_point, skip),
+        || storage::flush(mount_point),
+        volume_was_empty.then_some(|| storage::census(mount_point, skip)),
+    );
+    // Asked again at the last moment: the copy is long, and a sandbox started from the data
+    // directory while it ran keeps its records and writes there. Switched over, it would be out
+    // of `sbx session ls`'s sight, writing into a tree about to be set aside. Asked before a copy
+    // that differs is reported, since such a sandbox is what makes one.
+    if matches!(checked, Ok(()) | Err(storage::NotCopied::Differs(..)))
+        && let Some(refusal) = migrate_refusal(dir, mount_point)
+    {
+        let why = format!(
+            "{refusal}\n       nothing was switched over; {shown} is untouched and still in use"
+        );
+        return Err(stopped(why, true));
+    }
+    match checked {
+        Ok(()) => {}
+        Err(storage::NotCopied::Copy(e)) => {
+            let why =
+                format!("copy failed: {e}\n       nothing was changed; {shown} is still in use");
+            return Err(stopped(why, true));
+        }
+        // As an I/O error, whatever its cause.
+        Err(storage::NotCopied::Disk(e)) => {
+            let why = format!(
+                "the copy could not be written to the disk that holds {}: {e} — it may be full\n\
+                 \x20      nothing was changed; {shown} is still in use",
+                shown_path(image)
+            );
+            return Err(stopped(why, false));
+        }
+        // A count that drifted means something was not carried across — most consequentially the
+        // hardlinks a store deduplicates into.
+        Err(storage::NotCopied::Differs(copied, landed)) => {
+            let landed = match landed {
+                Some(landed) => format!("\n       volume   {landed:?}"),
+                None => String::new(),
+            };
+            let why = format!(
+                "the copy does not match the original, so nothing was switched over:\n\
+                 \x20      original {before:?}\n\
+                 \x20      copy     {copied:?}{landed}\n\
+                 \x20      {shown} is untouched and still in use"
+            );
+            return Err(stopped(why, true));
+        }
+    }
+    outln!(
+        "  {}{}{}",
+        pal.ok,
+        if volume_was_empty {
+            "copy verified"
+        } else {
+            "copy written; what the volume held already keeps it from being counted there"
+        },
+        pal.reset
+    );
+    Ok(())
+}
+
+/// Why a copy of `needed` bytes must not start, from the bytes free in the volume and on the disk
+/// its image is on, or `None` when it may.
+///
+/// Fail before starting rather than half-way: the volume compresses and shares blocks, so needing
+/// the full apparent size is a deliberate over-estimate. A figure that cannot be read is no reason
+/// to start either, for the same reason.
+///
+/// The image is sparse: the room the volume shows is what its filesystem may use, whatever the disk
+/// under it has left, and the original stays there beside the copy. `--force` goes past that
+/// second figure alone: the copy is flushed and counted before anything is switched over, so a disk
+/// that does fill up stops the migration, where the volume's own room is what it cannot exceed.
+fn room_refusal(
+    needed: u64,
+    in_volume: Option<u64>,
+    on_disk: Option<u64>,
+    mount_point: &Path,
+    image: &Path,
+    force: bool,
+) -> Option<String> {
+    let unread = |path: &Path| {
+        format!(
+            "cannot read the free space on {} — refusing to start a copy that could fail half-way",
+            shown_path(path)
+        )
+    };
+    let Some(in_volume) = in_volume else {
+        return Some(unread(mount_point));
+    };
+    if in_volume < needed {
+        return Some(format!(
+            "the volume has {} free but the data is {} — grow the volume, or run \
+                 `sbx gc --all --prune` first",
+            sandbox::human_bytes(in_volume),
+            sandbox::human_bytes(needed)
+        ));
+    }
+    if force {
+        return None;
+    }
+    let Some(on_disk) = on_disk else {
+        return Some(format!(
+            "{} (--force overrides)",
+            unread(image.parent().unwrap_or(image))
+        ));
+    };
+    (on_disk < needed).then(|| {
+        format!(
+            "the disk that holds {} has {} free but the data is {}, and the image grows there as \
+             the copy fills it, beside the original — make room, or create the volume on another \
+             disk with `--image`. Compression makes the copy smaller than the data: --force starts \
+             it all the same, and a disk that fills up stops it before anything is switched over",
+            shown_path(image),
+            sandbox::human_bytes(on_disk),
+            sandbox::human_bytes(needed)
+        )
+    })
+}
+
+/// Sweep the volume at `mount_point` a migration from `dir` stopped writing into, where that is this
+/// call's to do: what is left of it, and what to add to the message. `written` is whether what was
+/// copied reached the disk.
+///
+/// A volume that was empty before the attempt is cleared, and the next `sbx storage migrate` is a
+/// plain re-run. One that was not cannot be without destroying what it held, and neither can one a
+/// sandbox may be running from, started there while the copy ran: its home and its store are in it.
+///
+/// One that was empty and whose disk did not take the copy is asked nothing more: it may read as
+/// empty when it is not, or not read at all, its session registry included.
+fn after_stopped_copy(
+    dir: &Path,
+    mount_point: &Path,
+    was_empty: bool,
+    written: bool,
+) -> (Volume, String) {
+    let spent = || storage::flush(mount_point).is_err();
+    if !was_empty {
+        return (
+            Volume::HoldsCopy,
+            volume_after_failed_copy(false).to_string(),
+        );
+    }
+    if !written || spent() {
+        return (Volume::Spent, String::new());
+    }
+    if a_sandbox_may_run_from(mount_point, dir) {
+        return (
+            Volume::HoldsCopy,
+            format!(
+                "\n       the copy is still in the volume, which a sandbox may be running from: \
+                 `SBX_DATA_DIR={} sbx session ls` lists them — stop them, then clear the volume \
+                 before re-running",
+                config::manage::path_word(mount_point)
+            ),
+        );
+    }
+    let cleared = clear_tree(mount_point);
+    if spent() {
+        return (Volume::Spent, String::new());
+    }
+    match cleared {
+        Ok(()) => (Volume::Clear, volume_after_failed_copy(true).to_string()),
+        Err(e) => (
+            Volume::HoldsCopy,
+            format!(
+                "\n       the copy is still in the volume, which could not be cleared ({e}) — clear \
+                 it before re-running"
+            ),
+        ),
+    }
+}
+
+/// What to add of a volume that no longer takes what is written to it, once it was asked to be
+/// `released`: it held nothing, so its image is made again rather than repaired.
+fn spent_volume(image: &Path, released: Result<(), String>) -> String {
+    let first = match released {
+        Ok(()) => String::new(),
+        Err(e) => format!("release it, which failed here ({e}), then "),
+    };
+    format!(
+        "\n       the volume held nothing before, and no longer takes what is written to it: \
+         {first}remove {} and create it again",
+        shown_path(image)
+    )
+}
+
+/// Whether a sandbox may be running from the volume at `mount_point`, which the data directory `dir`
+/// was being copied into. The copy takes the session registry with it, so a sandbox of `dir` can be
+/// listed in both: that one runs from `dir`. A registry that cannot be read answers yes.
+fn a_sandbox_may_run_from(mount_point: &Path, dir: &Path) -> bool {
+    let live = |data_dir: &Path| session::Registry::at(data_dir).live();
+    match (live(mount_point), live(dir)) {
+        (Ok(there), Ok(here)) => there.iter().any(|session| !here.contains(session)),
+        _ => true,
+    }
 }
 
 /// What `migrate` says when the volume it mounted already holds a data directory. The mount point
@@ -2200,6 +2410,142 @@ mod tests {
         assert!(
             kept.contains("still in the volume") && kept.contains("clear it"),
             "the leftovers are named, with what to do about them: {kept}"
+        );
+    }
+
+    /// The room a copy needs is asked of the volume and of the disk its image is on, which the
+    /// volume's own figure says nothing of: the image is sparse. `--force` goes past the second one
+    /// alone, and a figure that cannot be read is no room.
+    #[test]
+    fn a_copy_needs_room_in_the_volume_and_under_its_image() {
+        let (mount_point, image) = (Path::new("/mnt/vol"), Path::new("/disk/x.btrfs"));
+        let mut wrong = Vec::new();
+        for (shape, in_volume, on_disk, force, wanted) in [
+            ("room in both", Some(100), Some(100), false, None),
+            (
+                "none in the volume",
+                Some(99),
+                Some(100),
+                true,
+                Some("the volume has 99 B"),
+            ),
+            (
+                "none on the disk",
+                Some(100),
+                Some(99),
+                false,
+                Some("the disk that holds /disk/x.btrfs has 99 B"),
+            ),
+            ("none on the disk, forced", Some(100), Some(99), true, None),
+            (
+                "the volume unread",
+                None,
+                Some(100),
+                true,
+                Some("cannot read the free space on /mnt/vol"),
+            ),
+            (
+                "the disk unread",
+                Some(100),
+                None,
+                false,
+                Some("cannot read the free space on /disk "),
+            ),
+            ("the disk unread, forced", Some(100), None, true, None),
+        ] {
+            let got = room_refusal(100, in_volume, on_disk, mount_point, image, force);
+            let met = match (&got, wanted) {
+                (None, None) => true,
+                (Some(got), Some(wanted)) => got.contains(wanted),
+                _ => false,
+            };
+            if !met {
+                wrong.push(format!("{shape}: {got:?}, where {wanted:?} was wanted"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A migration that stops clears the volume it was copying into, unless a sandbox may be running
+    /// from it, started there while the copy ran, or it held something before. A sandbox of the data
+    /// directory whose record the copy took along runs from the data directory, and a registry that
+    /// cannot be read rules nothing out.
+    #[test]
+    fn a_stopped_migration_clears_the_volume_only_where_nothing_runs_from_it() {
+        use crate::session::{Kind, Registry, Session, SessionRuntime};
+        let me = Session::current(PathBuf::from("/test"), Kind::Run, SessionRuntime::Project)
+            .expect("read this process's session identity");
+        let register = |dir: &Path| {
+            Registry::at(dir)
+                .register(&me)
+                .expect("register the session");
+        };
+        let mut wrong = Vec::new();
+        for (shape, in_volume, in_source, unreadable, was_empty, cleared) in [
+            ("no sandbox", false, false, false, true, true),
+            ("one of the volume", true, false, false, true, false),
+            ("one of the data directory", true, true, false, true, true),
+            ("a registry that is a file", false, false, true, true, false),
+            ("a volume in use before", false, false, false, false, false),
+        ] {
+            let base = crate::testutil::TmpDir::new();
+            let (source, volume) = (base.path().join("source"), base.path().join("volume"));
+            std::fs::create_dir_all(volume.join("store")).unwrap();
+            std::fs::create_dir_all(&source).unwrap();
+            if in_volume {
+                register(&volume);
+            }
+            if in_source {
+                register(&source);
+            }
+            if unreadable {
+                std::fs::write(volume.join("sessions"), b"").unwrap();
+            }
+            let (left, said) = after_stopped_copy(&source, &volume, was_empty, true);
+            let gone = !volume.join("store").exists();
+            let wanted = if cleared {
+                Volume::Clear
+            } else {
+                Volume::HoldsCopy
+            };
+            if gone != cleared || left != wanted || said.contains("was cleared") != cleared {
+                wrong.push(format!(
+                    "{shape}: cleared {gone}, left {left:?}, said {said:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+        // One whose disk did not take the copy, or that takes nothing more, is left as it is, its
+        // registry unread. The mount point that is gone stands in for the second.
+        let base = crate::testutil::TmpDir::new();
+        let volume = base.path().join("volume");
+        std::fs::create_dir_all(volume.join("store")).unwrap();
+        std::fs::write(volume.join("sessions"), b"").unwrap();
+        let spent = (Volume::Spent, String::new());
+        assert_eq!(after_stopped_copy(base.path(), &volume, true, false), spent);
+        assert!(volume.join("store").exists());
+        let gone = base.path().join("gone");
+        assert_eq!(after_stopped_copy(base.path(), &gone, true, true), spent);
+    }
+
+    /// A volume that takes no more writes is made again, and the message gives the steps left to the
+    /// user: its release only when that failed.
+    #[test]
+    fn a_spent_volume_is_made_again() {
+        let image = Path::new("/disk/x.btrfs");
+        let done = spent_volume(image, Ok(()));
+        assert!(
+            done.contains(": remove /disk/x.btrfs and create it again")
+                && !done.contains("release"),
+            "{done}"
+        );
+        let held = spent_volume(image, Err("target is busy".to_string()));
+        assert!(
+            held.contains(
+                ": release it, which failed here (target is busy), then remove /disk/x.btrfs and"
+            ),
+            "{held}"
         );
     }
 

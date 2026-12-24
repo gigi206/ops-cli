@@ -6,6 +6,7 @@
 //! and the bytes that are read belong to the same inode, closing the rename
 //! window a separate path-based check would reopen.
 
+use crate::diag::with_path;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -179,17 +180,6 @@ pub(crate) fn read_safe_bytes_as(path: &Path, what: &str) -> io::Result<Vec<u8>>
         ));
     }
     Ok(out)
-}
-
-/// Prefix an error with the file path, so a failure that aborts a command names
-/// which file failed rather than emitting a bare, unactionable I/O error. The path is written out
-/// ([`crate::diag::visible_path`]): a caller prints the error under an action, and a directory a
-/// project, an archive or a cage named can carry a line break.
-fn with_path(e: &io::Error, path: &Path) -> io::Error {
-    io::Error::new(
-        e.kind(),
-        format!("{}: {e}", crate::diag::visible_path(path)),
-    )
 }
 
 #[cfg(test)]

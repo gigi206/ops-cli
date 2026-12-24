@@ -34,6 +34,7 @@
 //! `btrfs filesystem usage`. Both work unprivileged, so `btrfs-progs` is needed only to
 //! *create* a volume, never to use one.
 
+use crate::diag::with_path;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -1032,20 +1033,39 @@ fn discard_queue_under(sysfs: &Path, loop_dev: &str) -> Option<u64> {
 /// Read from the filesystem rather than from the volume's own accounting, because that is the
 /// figure a copy will actually run out of.
 pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
+    let st = statvfs(path)?;
+    Some(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
+/// What the kernel says of the filesystem holding `path`, or `None`, with the reason in `errno`.
+fn statvfs(path: &Path) -> Option<libc::statvfs> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: `statvfs` is a struct of integer counters, for which all-zero is a valid value; the
     // call below fills it before any field is read.
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: a valid NUL-terminated path and a zeroed struct the call fills in.
-    if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
-        return None;
-    }
-    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    (unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } == 0).then_some(st)
 }
 
-/// A tally of a tree's shape, taken on both sides of a copy so the result can be checked
-/// against the original before anything is committed to it.
+/// Write what is pending on the filesystem at `mount_point` to its disk, and make sure it was one
+/// that still takes writes.
+///
+/// The image is sparse, so a disk that fills up under it fails writes the volume has already
+/// accepted. btrfs then gives up the changes it had not committed and turns read-only: a tree
+/// written there can read as if nothing had been, and flushing a read-only filesystem succeeds
+/// without a word. So the flag is read as well as the answer.
+pub(crate) fn flush(mount_point: &Path) -> io::Result<()> {
+    crate::sandbox::atomicfile::sync_filesystem_of(mount_point)?;
+    match statvfs(mount_point) {
+        Some(st) if st.f_flag & libc::ST_RDONLY == 0 => Ok(()),
+        Some(_) => Err(io::Error::from_raw_os_error(libc::EROFS)),
+        None => Err(io::Error::last_os_error()),
+    }
+}
+
+/// A tally of a tree's shape, taken of the original, of what a copy wrote, and of what the copy left
+/// in its destination, so the result can be checked before anything is committed to it.
 ///
 /// Counting *distinct inodes* rather than names is what makes it meaningful here: a nix store
 /// deduplicates identical content into hardlinks, so a copy that silently expanded them would
@@ -1078,7 +1098,9 @@ fn skips(skip: &[&str], name: &std::ffi::OsStr) -> bool {
     skip.iter().any(|s| std::ffi::OsStr::new(s) == name)
 }
 
-/// Walk a tree and tally it. Entries named in `skip` are ignored at the top level only.
+/// Walk a tree and tally it. Entries named in `skip` are ignored at the top level only. An entry
+/// that cannot be read is an error that names it: the tree is one cages write, and holds hundreds of
+/// thousands of them.
 pub(crate) fn census(root: &Path, skip: &[&str]) -> io::Result<Census> {
     use std::os::unix::fs::MetadataExt;
     let mut c = Census::default();
@@ -1086,13 +1108,13 @@ pub(crate) fn census(root: &Path, skip: &[&str]) -> io::Result<Census> {
     let mut stack = vec![root.to_path_buf()];
     let mut first = true;
     while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
+        for entry in std::fs::read_dir(&dir).map_err(|e| with_path(&e, &dir))? {
+            let entry = entry.map_err(|e| with_path(&e, &dir))?;
             if first && skips(skip, &entry.file_name()) {
                 continue;
             }
             let path = entry.path();
-            let meta = entry.metadata()?;
+            let meta = entry.metadata().map_err(|e| with_path(&e, &path))?;
             if meta.is_symlink() {
                 c.symlinks += 1;
             } else if meta.is_dir() {
@@ -1113,8 +1135,65 @@ pub(crate) fn census(root: &Path, skip: &[&str]) -> io::Result<Census> {
     Ok(c)
 }
 
+/// Whether `copied`, the tally of what a copy wrote, and `landed`, the one of what its destination
+/// holds, both match `before`, taken of the original. `landed` is `None` where the destination held
+/// something of its own, which no count can tell from the copy.
+///
+/// The two catch different losses: a source that changed between the two walks, and a file or a link
+/// the destination did not keep. A socket is counted at the source and never carried across.
+fn copy_matches(before: &Census, copied: &Census, landed: Option<&Census>) -> bool {
+    copied == before
+        && landed.is_none_or(|landed| {
+            let carried = Census {
+                special: 0,
+                ..*before
+            };
+            *landed == carried
+        })
+}
+
+/// Why [`checked_copy`] does not vouch for a copy.
+#[derive(Debug)]
+pub(crate) enum NotCopied {
+    /// An entry could not be read or written.
+    Copy(io::Error),
+    /// What was written did not reach the disk.
+    Disk(io::Error),
+    /// The copy ran to its end, and is not the original: what it wrote, and what its destination
+    /// holds, where that was counted.
+    Differs(Census, Option<Census>),
+}
+
+/// Run a copy of the tree tallied in `before` and check it: `copy` writes it and tallies what it
+/// wrote, `flush` puts that on the disk, and `count`, where the destination held nothing else,
+/// tallies what landed there.
+///
+/// In that order: counted before it is flushed, a copy the disk did not take still reads whole.
+pub(crate) fn checked_copy(
+    before: &Census,
+    copy: impl FnOnce() -> io::Result<Census>,
+    flush: impl FnOnce() -> io::Result<()>,
+    count: Option<impl FnOnce() -> io::Result<Census>>,
+) -> Result<(), NotCopied> {
+    let copied = copy().map_err(NotCopied::Copy)?;
+    flush().map_err(NotCopied::Disk)?;
+    let landed = count
+        .map(|count| count())
+        .transpose()
+        .map_err(NotCopied::Copy)?;
+    if copy_matches(before, &copied, landed.as_ref()) {
+        Ok(())
+    } else {
+        Err(NotCopied::Differs(copied, landed))
+    }
+}
+
 /// Copy a tree, preserving what a nix store depends on: hardlinks, symlinks, permissions and
 /// modification times. Entries named in `skip` are left behind, at the top level only.
+///
+/// The tally returned is of what was written: a file's bytes are the ones copied, not the ones its
+/// source declared, so a file that changed length since it was counted shows. An error names the
+/// entry it is about.
 ///
 /// Two details are load-bearing, and both come from what a store looks like on disk:
 ///
@@ -1145,33 +1224,36 @@ pub(crate) fn copy_tree(src: &Path, dst: &Path, skip: &[&str]) -> io::Result<Cen
         .create(dst)?;
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf(), true)];
     while let Some((from, to, top)) = stack.pop() {
-        for entry in std::fs::read_dir(&from)? {
-            let entry = entry?;
+        for entry in std::fs::read_dir(&from).map_err(|e| with_path(&e, &from))? {
+            let entry = entry.map_err(|e| with_path(&e, &from))?;
             let name = entry.file_name();
             if top && skips(skip, &name) {
                 continue;
             }
             let s = entry.path();
             let d = to.join(&name);
-            let meta = entry.metadata()?;
+            let reading = |e: io::Error| with_path(&e, &s);
+            let writing = |e: io::Error| with_path(&e, &d);
+            let meta = entry.metadata().map_err(reading)?;
 
             if meta.is_symlink() {
-                let target = std::fs::read_link(&s)?;
+                let target = std::fs::read_link(&s).map_err(reading)?;
                 // The same link already there is what this would write, so it is in nobody's way.
                 if std::fs::read_link(&d).is_ok_and(|there| there == target) {
-                    std::fs::remove_file(&d)?;
+                    std::fs::remove_file(&d).map_err(writing)?;
                 }
                 make_way(&d)?;
-                std::os::unix::fs::symlink(target, &d)?;
+                std::os::unix::fs::symlink(target, &d).map_err(writing)?;
                 // On the link itself: `set_mtime` passes `AT_SYMLINK_NOFOLLOW`, so this dates the
                 // link rather than whatever it points at — which may be outside the tree entirely.
-                set_mtime(&d, Times::of(&meta))?;
+                set_mtime(&d, Times::of(&meta)).map_err(writing)?;
                 c.symlinks += 1;
             } else if meta.is_dir() {
                 // Writable for now: its contents still have to be written into it.
                 refuse_link_at(&d)?;
-                std::fs::create_dir_all(&d)?;
-                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
+                std::fs::create_dir_all(&d).map_err(writing)?;
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))
+                    .map_err(writing)?;
                 dir_modes.push((d.clone(), meta.mode() & 0o7777, Times::of(&meta)));
                 c.dirs += 1;
                 stack.push((s, d, false));
@@ -1184,18 +1266,18 @@ pub(crate) fn copy_tree(src: &Path, dst: &Path, skip: &[&str]) -> io::Result<Cen
                 if meta.nlink() > 1 {
                     if let Some(first) = linked.get(&key) {
                         make_way(&d)?;
-                        std::fs::hard_link(first, &d)?;
+                        std::fs::hard_link(first, &d).map_err(writing)?;
                         c.files += 1;
                         continue;
                     }
                     linked.insert(key, d.clone());
                 }
                 make_way(&d)?;
-                std::fs::copy(&s, &d)?;
-                set_mtime(&d, Times::of(&meta))?;
+                let written = std::fs::copy(&s, &d).map_err(reading)?;
+                set_mtime(&d, Times::of(&meta)).map_err(writing)?;
                 c.files += 1;
                 c.inodes += 1;
-                c.bytes += meta.len();
+                c.bytes += written;
             }
         }
     }
@@ -1206,8 +1288,9 @@ pub(crate) fn copy_tree(src: &Path, dst: &Path, skip: &[&str]) -> io::Result<Cen
     // directory's ctime, never its mtime, so it cannot undo what was just posed.
     dir_modes.sort_by_key(|(path, ..)| std::cmp::Reverse(path.components().count()));
     for (path, mode, times) in dir_modes {
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
-        set_mtime(&path, times)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+            .and_then(|()| set_mtime(&path, times))
+            .map_err(|e| with_path(&e, &path))?;
     }
     Ok(c)
 }
@@ -1245,7 +1328,7 @@ fn refuse_link_at(path: &Path) -> io::Result<()> {
 fn make_way(path: &Path) -> io::Result<()> {
     refuse_link_at(path)?;
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if !meta.is_dir() => std::fs::remove_file(path),
+        Ok(meta) if !meta.is_dir() => std::fs::remove_file(path).map_err(|e| with_path(&e, path)),
         _ => Ok(()),
     }
 }
@@ -3829,6 +3912,197 @@ this line has no separator at all
         std::os::unix::fs::symlink("elsewhere", dst.join("same-link")).unwrap();
         let err = copy_tree(&src, &dst, &[]).expect_err("another link in the way");
         assert!(err.to_string().contains("same-link"), "{err}");
+    }
+
+    /// A filesystem that no longer takes writes is not one a flush succeeded on, although the call
+    /// itself says so: what was written there is not on the disk. A read-only mount of this host
+    /// stands in for a volume whose disk filled up.
+    #[test]
+    fn a_filesystem_turned_read_only_is_not_flushed() {
+        let base = crate::testutil::TmpDir::new();
+        flush(base.path()).expect("a filesystem that takes writes");
+
+        let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let read_only = table.lines().find_map(|line| {
+            let mut fields = line.split(' ');
+            let at = Path::new(fields.nth(4)?);
+            let options = fields.next()?;
+            (options.split(',').any(|o| o == "ro") && std::fs::read_dir(at).is_ok())
+                .then(|| at.to_path_buf())
+        });
+        let Some(read_only) = read_only else {
+            skip_incapable!("skipping: this host mounts nothing read-only");
+            return;
+        };
+        let got = flush(&read_only).map_err(|e| e.raw_os_error());
+        assert_eq!(got, Err(Some(libc::EROFS)), "{}", read_only.display());
+    }
+
+    /// An entry that cannot be read is named by the walk that met it, whether it counts or copies:
+    /// the tree holds every home the cages wrote, and an error that names only its root, or nothing,
+    /// leaves the one directory in the way to be searched for.
+    #[test]
+    fn an_entry_a_walk_cannot_read_is_named() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // SAFETY: `geteuid` only reads the caller's identity.
+        if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!(
+                "skipping: running as root, which a directory of no mode does not stop"
+            );
+            return;
+        }
+        let base = crate::testutil::TmpDir::new();
+        let (src, dst) = (base.path().join("src"), base.path().join("dst"));
+        let closed = src.join("projects/p/home/closed");
+        std::fs::create_dir_all(&closed).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let counted = census(&src, &[]);
+        let copied = copy_tree(&src, &dst, &[]);
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut wrong = Vec::new();
+        for (walk, got) in [("the count", counted), ("the copy", copied)] {
+            match got {
+                Err(e)
+                    if e.kind() == io::ErrorKind::PermissionDenied
+                        && e.to_string().contains(&closed.display().to_string()) => {}
+                other => wrong.push(format!("{walk}: {other:?}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A copy is vouched for once it was written, flushed and counted, in that order, and a step that
+    /// fails is told from one that ran and left something else than the original. A destination that
+    /// held something of its own is not counted.
+    #[test]
+    fn a_copy_is_flushed_then_counted_before_it_is_vouched_for() {
+        let whole = Census {
+            files: 2,
+            bytes: 10,
+            ..Census::default()
+        };
+        let short = Census { files: 1, ..whole };
+        let failed = || Err(io::Error::other("no"));
+        let run = |copied: io::Result<Census>,
+                   flushed: io::Result<()>,
+                   landed: Option<io::Result<Census>>| {
+            let steps = std::cell::RefCell::new(String::new());
+            let step = |name: char| steps.borrow_mut().push(name);
+            let got = checked_copy(
+                &whole,
+                || {
+                    step('w');
+                    copied
+                },
+                || {
+                    step('f');
+                    flushed
+                },
+                landed.map(|landed| {
+                    || {
+                        step('c');
+                        landed
+                    }
+                }),
+            );
+            let said = match got {
+                Ok(()) => "whole",
+                Err(NotCopied::Copy(_)) => "not copied",
+                Err(NotCopied::Disk(_)) => "not on the disk",
+                Err(NotCopied::Differs(..)) => "not the original",
+            };
+            format!("{} {said}", steps.borrow())
+        };
+        assert_eq!(run(Ok(whole), Ok(()), Some(Ok(whole))), "wfc whole");
+        assert_eq!(run(Ok(whole), Ok(()), None), "wf whole");
+        assert_eq!(run(failed(), Ok(()), Some(Ok(whole))), "w not copied");
+        let unflushed = Err(io::Error::other("full"));
+        assert_eq!(
+            run(Ok(whole), unflushed, Some(Ok(whole))),
+            "wf not on the disk"
+        );
+        assert_eq!(run(Ok(whole), Ok(()), Some(failed())), "wfc not copied");
+        assert_eq!(
+            run(Ok(whole), Ok(()), Some(Ok(short))),
+            "wfc not the original"
+        );
+        assert_eq!(run(Ok(short), Ok(()), None), "wf not the original");
+    }
+
+    /// The bytes a copy reports are the ones it wrote. The kernel's own files declare a length of
+    /// zero and hold more, which stands in for a file that changed between the count and the copy:
+    /// taken from what the source declares, the copy would agree with it whatever landed.
+    #[test]
+    fn a_copy_counts_the_bytes_it_wrote() {
+        let base = crate::testutil::TmpDir::new();
+        let (src, dst) = (
+            Path::new("/proc/sys/kernel/random"),
+            base.path().join("dst"),
+        );
+        let Ok(before) = census(src, &[]) else {
+            skip_incapable!("skipping: this host shows no {}", src.display());
+            return;
+        };
+        let copied = copy_tree(src, &dst, &[]).expect("copied");
+        let landed = census(&dst, &[]).expect("counted");
+        assert_eq!(copied.bytes, landed.bytes, "{copied:?} against {landed:?}");
+        assert!(
+            copied.bytes > 0 && !copy_matches(&before, &copied, Some(&landed)),
+            "files longer than they declared went unseen: {before:?}, then {copied:?}"
+        );
+    }
+
+    /// A copy is checked against what its destination holds, and not only against its own account of
+    /// what it did: a file, a link or a few bytes missing there is a copy that failed. A socket left
+    /// behind is not, and a destination that held something of its own is not counted.
+    #[test]
+    fn a_copy_is_checked_against_what_landed() {
+        let base = crate::testutil::TmpDir::new();
+        let src = base.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        store_shaped_tree(&src);
+        let _socket = std::os::unix::net::UnixListener::bind(src.join("s")).unwrap();
+        let before = census(&src, &[]).unwrap();
+        assert_eq!(before.special, 1);
+
+        let mut wrong = Vec::new();
+        type Damage = fn(&Path);
+        let shapes: [(&str, Damage, bool); 3] = [
+            ("untouched", |_| {}, true),
+            (
+                "a file gone",
+                |d| std::fs::remove_file(d.join("late")).unwrap(),
+                false,
+            ),
+            (
+                "a file cut short",
+                |d| {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(d.join("late"))
+                        .unwrap()
+                        .set_len(1)
+                        .unwrap()
+                },
+                false,
+            ),
+        ];
+        std::fs::write(src.join("late"), b"written last").unwrap();
+        let before = census(&src, &[]).unwrap();
+        for (n, (shape, damage, wanted)) in shapes.into_iter().enumerate() {
+            let dst = base.path().join(format!("dst{n}"));
+            let copied = copy_tree(&src, &dst, &[]).unwrap();
+            damage(&dst);
+            let landed = census(&dst, &[]).unwrap();
+            if copy_matches(&before, &copied, Some(&landed)) != wanted {
+                wrong.push(format!("{shape}: {before:?}, {copied:?}, {landed:?}"));
+            }
+            if !copy_matches(&before, &copied, None) {
+                wrong.push(format!("{shape}: counted against a destination of its own"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
