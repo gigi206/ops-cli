@@ -6726,11 +6726,9 @@ fn an_exec_behind_self_whose_entry_cannot_be_told_is_refused() {
     let first = script("a", "exit 3\n".to_string());
     let callers = script("b", "#!/bin/bash\nexit 7\n".to_string());
     let held = std::fs::File::open(&first).expect("a descriptor this process holds");
-    let unheld = 999;
-    assert!(
-        !std::path::Path::new(&format!("/proc/self/fd/{unheld}")).exists(),
-        "the premise: this process holds nothing at {unheld}"
-    );
+    // Past the highest number the kernel gives a descriptor, `fs.nr_open` being capped below it: any
+    // other is one the tests that share this process can come to hold.
+    let unheld = i32::MAX;
     // The caller's number in the cage is read off its own walk of `self` before anything is
     // covered. The links go at descriptor `$2`; the exec is spelled with `self`, with that
     // number, or is the path given.
