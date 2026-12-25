@@ -198,7 +198,7 @@ fn run_view(cmd: &mut Command) -> std::process::Output {
 /// Run one lens's `logs` view against a session whose socket is being served, and return stdout.
 fn read_feed(data: &Path, args: &[&str]) -> String {
     let out = run_view(
-        Command::new(env!("CARGO_BIN_EXE_sbx"))
+        common::isolated_sbx("")
             .args(args)
             .env("XDG_DATA_HOME", data),
     );
@@ -350,7 +350,7 @@ fn a_first_read_says_how_many_events_the_ring_no_longer_holds() {
     for (args, said) in rows {
         let run = |json: &[&str]| {
             let out = run_view(
-                Command::new(env!("CARGO_BIN_EXE_sbx"))
+                common::isolated_sbx("")
                     .args(args)
                     .args(json)
                     .env("XDG_DATA_HOME", data.path()),
@@ -441,7 +441,7 @@ fn a_follow_names_a_session_each_time_it_stops_answering() {
         argv.push("--follow");
 
         let out = run_view(
-            Command::new(env!("CARGO_BIN_EXE_sbx"))
+            common::isolated_sbx("")
                 .args(&argv)
                 .env("XDG_DATA_HOME", data.path()),
         );
@@ -512,7 +512,7 @@ fn a_view_writes_its_sessions_project_as_text() {
 
         // The header of a view without an id, the one session of the project answering.
         let out = run_view(
-            Command::new(env!("CARGO_BIN_EXE_sbx"))
+            common::isolated_sbx("")
                 .args(["fs", "logs"])
                 .current_dir(&project)
                 .env("XDG_DATA_HOME", data.path()),
@@ -525,7 +525,7 @@ fn a_view_writes_its_sessions_project_as_text() {
         // The list of a view without an id, once two sessions answer for the project.
         common::write_session_record(data.path(), two.pid(), "project", &project);
         let out = run_view(
-            Command::new(env!("CARGO_BIN_EXE_sbx"))
+            common::isolated_sbx("")
                 .args(["fs", "logs"])
                 .current_dir(&project)
                 .env("XDG_DATA_HOME", data.path()),
@@ -547,7 +547,7 @@ fn a_view_writes_its_sessions_project_as_text() {
         )
         .unwrap();
         let out = run_view(
-            Command::new(env!("CARGO_BIN_EXE_sbx"))
+            common::isolated_sbx("")
                 .args(["fs", "logs", "7"])
                 .current_dir(&project)
                 .env("XDG_DATA_HOME", data.path()),
@@ -558,7 +558,7 @@ fn a_view_writes_its_sessions_project_as_text() {
         }
         // And the merged view of that recorded session.
         let out = run_view(
-            Command::new(env!("CARGO_BIN_EXE_sbx"))
+            common::isolated_sbx("")
                 .args(["logs", "7", "--feed", "fs"])
                 .current_dir(&project)
                 .env("XDG_DATA_HOME", data.path()),
@@ -601,7 +601,7 @@ fn the_list_printed_when_several_sessions_answer_writes_the_project_out() {
     .into_iter()
     .filter_map(|(args, phrase)| {
         let out = run_view(
-            Command::new(env!("CARGO_BIN_EXE_sbx"))
+            common::isolated_sbx("")
                 .args(args)
                 .current_dir(&project)
                 .env("XDG_DATA_HOME", data.path()),
@@ -641,7 +641,7 @@ fn a_view_that_cannot_write_its_output_fails_once() {
     for args in [&["fs", "logs"][..], &["logs", "--feed", "fs"][..]] {
         let mut argv: Vec<&str> = args.to_vec();
         argv.push(&pid);
-        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let out = common::isolated_sbx("")
             .args(&argv)
             .env("XDG_DATA_HOME", data.path())
             .stdin(std::process::Stdio::null())
@@ -670,7 +670,7 @@ fn a_view_that_cannot_write_its_output_fails_once() {
         ),
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let out = common::isolated_sbx("")
         .args(["fs", "logs", "7"])
         .current_dir(&canon)
         .env("XDG_DATA_HOME", data.path())
@@ -703,7 +703,7 @@ fn a_view_names_a_session_that_refuses_its_read() {
         let mut argv: Vec<&str> = args.to_vec();
         argv.push(&pid);
         let out = run_view(
-            Command::new(env!("CARGO_BIN_EXE_sbx"))
+            common::isolated_sbx("")
                 .args(&argv)
                 .env("XDG_DATA_HOME", data.path()),
         );
@@ -742,7 +742,7 @@ fn a_follow_goes_on_past_a_poll_its_session_answers_with_an_error() {
         argv.push("--follow");
 
         let out = run_view(
-            Command::new(env!("CARGO_BIN_EXE_sbx"))
+            common::isolated_sbx("")
                 .args(&argv)
                 .env("XDG_DATA_HOME", data.path()),
         );
@@ -807,7 +807,7 @@ fn a_merged_follow_asks_again_a_feed_that_did_not_answer_at_first() {
         }
 
         let out = run_view(
-            Command::new(env!("CARGO_BIN_EXE_sbx"))
+            common::isolated_sbx("")
                 .args(&args)
                 .env("XDG_DATA_HOME", data),
         );
@@ -863,7 +863,7 @@ fn a_view_names_an_argument_that_is_not_utf8() {
         &["ssh-agent", "logs"],
         &["logs"],
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let out = common::isolated_sbx("")
             .args(verb)
             .arg(OsString::from_vec(b"caf\xe9".to_vec()))
             .env("XDG_DATA_HOME", data.path())
@@ -888,7 +888,7 @@ fn each_view_refuses_a_bad_argument_in_its_own_name() {
         (["proc", "logs", "--nope"], "proc logs"),
         (["ssh-agent", "logs", "--nope"], "ssh-agent logs"),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let out = common::isolated_sbx("")
             .args(args)
             .env("XDG_DATA_HOME", data.path())
             .output()
@@ -902,7 +902,7 @@ fn each_view_refuses_a_bad_argument_in_its_own_name() {
     }
 
     // Two ids is the other shared refusal, and it too must be named by the right command.
-    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let out = common::isolated_sbx("")
         .args(["ssh-agent", "logs", "1", "2"])
         .env("XDG_DATA_HOME", data.path())
         .output()
@@ -1001,7 +1001,7 @@ fn a_feed_that_answers_without_a_cursor_is_still_a_recording_session() {
     // standard error, and a view read once has nothing to say.
     for (follow, told) in [(&["--follow"][..], 1), (&[], 0)] {
         let out = run_view(
-            Command::new(env!("CARGO_BIN_EXE_sbx"))
+            common::isolated_sbx("")
                 .args(["logs", &pid.to_string(), "--json"])
                 .args(follow)
                 .env("XDG_DATA_HOME", data),
@@ -1053,7 +1053,7 @@ fn what_a_record_lacks_is_said_beside_its_json() {
             &[CUT, REUSED, ASKED_FOR],
         ),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let out = common::isolated_sbx("")
             .args(args)
             .current_dir(&canon)
             .env("XDG_DATA_HOME", dir.path())
@@ -1119,7 +1119,7 @@ fn a_feed_whose_answer_is_cut_short_is_named_and_shows_nothing() {
         &["logs", &pid, "--feed", "proc"][..],
         &["proc", "logs", &pid][..],
     ] {
-        let refused = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let refused = common::isolated_sbx("")
             .args(args)
             .env("XDG_DATA_HOME", data)
             .output()
@@ -1170,7 +1170,7 @@ fn a_feed_whose_session_refuses_the_reader_is_named_as_unanswered() {
         &["logs", &pid, "--feed", "proc"][..],
         &["proc", "logs", &pid][..],
     ] {
-        let refused = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let refused = common::isolated_sbx("")
             .args(args)
             .env("XDG_DATA_HOME", data)
             .output()
@@ -1210,7 +1210,7 @@ fn a_listing_across_sessions_names_a_session_that_did_not_answer() {
         ),
         (&["net", "logs"][..], "nothing to show"),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let out = common::isolated_sbx("")
             .args(args)
             .current_dir(&project)
             .env("XDG_DATA_HOME", data.path())
@@ -1261,7 +1261,7 @@ fn a_listing_across_sessions_names_a_session_that_did_not_answer() {
         &["net", "pending", "-a", "elsewhere"][..],
         &["net", "logs", "-a", "elsewhere"][..],
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let out = common::isolated_sbx("")
             .args(args)
             .current_dir(&project)
             .env("XDG_DATA_HOME", data.path())
@@ -1285,7 +1285,7 @@ fn a_live_snapshot_names_a_session_that_did_not_answer() {
     serve_refusal(data.path(), "egress", pid);
 
     let first_snapshot = |args: &[&str]| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let mut child = common::isolated_sbx("")
             .args(args)
             .env("XDG_DATA_HOME", data.path())
             .stdout(Stdio::piped())
@@ -1344,7 +1344,7 @@ fn an_egress_follow_names_a_session_each_time_it_stops_answering() {
     );
 
     // The follow outlives its sessions, so it is read until it says this one ended, then stopped.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let mut child = common::isolated_sbx("")
         .args(["net", "logs", "--follow", "-i", "1"])
         .env("XDG_DATA_HOME", data.path())
         .stdout(Stdio::piped())
@@ -1609,7 +1609,7 @@ fn the_merged_view_narrows_by_feed_and_refuses_a_name_no_feed_answers_to() {
         "a feed left out of --feed is not read: {out}"
     );
 
-    let bad = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let bad = common::isolated_sbx("")
         .args(["logs", &pid.to_string(), "--feed", "netwrok"])
         .env("XDG_DATA_HOME", data)
         .output()
@@ -1639,7 +1639,7 @@ fn a_feed_name_no_feed_answers_to_is_written_out() {
         &["event seq=1 at=1700000000400 kind=write path=./kept.rs"],
     );
     let forged = "sbx: note: forged";
-    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let out = common::isolated_sbx("")
         .args([
             "logs",
             &pid.to_string(),
@@ -1668,7 +1668,7 @@ fn the_merged_view_refuses_a_session_that_records_nothing() {
     let pid = standin.pid();
     common::write_session_record(data, pid, "project", Path::new("/tmp/demo-app"));
 
-    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let out = common::isolated_sbx("")
         .args(["logs", &pid.to_string()])
         .env("XDG_DATA_HOME", data)
         .output()
@@ -1724,7 +1724,7 @@ fn a_reused_pid_reads_one_session_across_every_feed() {
         .unwrap();
     }
 
-    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let out = common::isolated_sbx("")
         .args(["logs", "7"])
         .current_dir(&canon)
         .env("XDG_DATA_HOME", data)
@@ -1768,7 +1768,7 @@ fn the_record_path_a_view_cannot_read_is_written_out() {
     record.extend_from_slice(b"event seq=1 at=1700000000100 kind=write path=\xff\n");
     std::fs::write(lens_dir.join("record-7-100.log"), record).unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let out = common::isolated_sbx("")
         .args(["fs", "logs", "7"])
         .current_dir(&canon)
         .env("XDG_DATA_HOME", &data)
@@ -1812,7 +1812,7 @@ fn the_merged_view_names_a_record_it_cannot_read_rather_than_calling_it_absent()
         path
     };
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_sbx"))
+        common::isolated_sbx("")
             .args(args)
             .current_dir(&canon)
             .env("XDG_DATA_HOME", &data)
@@ -1949,7 +1949,7 @@ fn a_single_feed_view_names_a_record_it_cannot_read_when_another_places_the_sess
             Some(_) => std::fs::write(&fs, &headless).unwrap(),
             None => {}
         }
-        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let out = common::isolated_sbx("")
             .args(["fs", "logs", "7"])
             .current_dir(&canon)
             .env("XDG_DATA_HOME", data.path())
@@ -2043,7 +2043,7 @@ fn with_no_id_a_neighbouring_projects_live_session_does_not_hide_this_projects_r
     )
     .unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let out = common::isolated_sbx("")
         .args(["logs"])
         .current_dir(&canon)
         .env("XDG_DATA_HOME", data)
@@ -2168,7 +2168,7 @@ fn what_a_task_verb_names_is_written_out() {
     let mut failures = Vec::new();
     for (code, phrase, args) in &rows {
         let out = run_view(
-            Command::new(env!("CARGO_BIN_EXE_sbx"))
+            common::isolated_sbx("")
                 .args(args)
                 .env("XDG_DATA_HOME", data)
                 .env_remove("SBX_TASK_SOCKET"),
@@ -2209,7 +2209,7 @@ fn a_task_run_cut_short_after_its_request_was_read_says_it_may_have_run() {
     let mut failures = Vec::new();
     for (phrase, args) in &rows {
         let out = run_view(
-            Command::new(env!("CARGO_BIN_EXE_sbx"))
+            common::isolated_sbx("")
                 .args(args)
                 .env("XDG_DATA_HOME", data)
                 .env_remove("SBX_TASK_SOCKET"),
@@ -2280,7 +2280,7 @@ fn a_task_listing_says_nothing_is_there_only_when_every_session_answered() {
             serve_task_socket(data, other.pid(), "control.sock", answer);
 
             let out = run_view(
-                Command::new(env!("CARGO_BIN_EXE_sbx"))
+                common::isolated_sbx("")
                     .arg("task")
                     .args(*args)
                     .env("XDG_DATA_HOME", data)
@@ -2324,7 +2324,7 @@ fn a_refused_result_names_the_invocation_asked_for() {
     serve_task_socket(data, standin.pid(), "log.sock", still_running);
     serve_task_socket(data, standin.pid(), "control.sock", still_running);
     let out = run_view(
-        Command::new(env!("CARGO_BIN_EXE_sbx"))
+        common::isolated_sbx("")
             .args(["task", "result", "7", "--json"])
             .env("XDG_DATA_HOME", data)
             .env_remove("SBX_TASK_SOCKET"),
@@ -2375,7 +2375,7 @@ fn what_a_task_verb_writes_on_stdout_is_written_out() {
     let mut failures = Vec::new();
     for (phrase, args) in &rows {
         let out = run_view(
-            Command::new(env!("CARGO_BIN_EXE_sbx"))
+            common::isolated_sbx("")
                 .args(args)
                 .env("XDG_DATA_HOME", data)
                 .env_remove("SBX_TASK_SOCKET"),

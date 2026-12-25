@@ -1797,10 +1797,8 @@ mod fixture_root_tests {
             ),
             (
                 "fs.rs",
-                7,
-                "four sites, the suite's own `sbx()` among them, run verbs that read neither the \
-                 global config nor the trust store; three set the config, hold the host's git and \
-                 run where no project config is",
+                3,
+                "each sets the config, holds the host's git and runs where no project config is",
             ),
             (
                 "help.rs",
@@ -1808,7 +1806,6 @@ mod fixture_root_tests {
                 "launched without `HOME` or a data directory, where the launch stops before any \
                  config is read",
             ),
-            ("logs.rs", 37, NEITHER),
             ("net.rs", 1, SET_BY_SITE),
             ("netns.rs", 8, NEITHER),
             (

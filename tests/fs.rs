@@ -15,11 +15,10 @@ use std::time::{Duration, Instant};
 /// Run `sbx <args>` with an isolated, empty data directory so the session registry is empty and the
 /// outcome is deterministic regardless of the host's real sessions.
 fn sbx(args: &[&str], data: &Path, cwd: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sbx"))
+    common::isolated_sbx("")
         .args(args)
         .current_dir(cwd)
         .env("XDG_DATA_HOME", data)
-        .env("LC_ALL", "C.UTF-8")
         .output()
         .expect("run sbx")
 }
@@ -81,7 +80,7 @@ fn fs_logs_reports_an_unobserved_session() {
     let pid = child.id();
     common::write_session_record(data.path(), pid, "project", project.path());
 
-    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let out = common::isolated_sbx("")
         .args(["fs", "logs", &pid.to_string()])
         .env("XDG_DATA_HOME", data.path())
         .output()
@@ -180,7 +179,7 @@ fn detached_observe_records_fs_writes_for_fs_logs() {
     let (mut last, mut last_err) = (String::new(), String::new());
     let mut ok = false;
     while Instant::now() < deadline {
-        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let out = common::isolated_sbx("")
             .args(["fs", "logs", &pid.to_string()])
             .env("XDG_DATA_HOME", data.path())
             .output()
@@ -195,7 +194,7 @@ fn detached_observe_records_fs_writes_for_fs_logs() {
     }
 
     // Stop the detached session before asserting, so a failure never leaks a background cage.
-    let _ = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let _ = common::isolated_sbx("")
         .args(["session", "stop", &pid.to_string()])
         .env("XDG_DATA_HOME", data.path())
         .output();
