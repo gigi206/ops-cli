@@ -72,6 +72,8 @@ const ROOT_FILES: [&str; 4] = [CATALOGUE, CATALOGUE_SIG, REPO_PUBKEY, GITATTRIBU
 #[derive(Debug)]
 pub(crate) struct Added {
     pub(crate) name: String,
+    /// Where it was fetched from, as recorded ([`recorded_url`]).
+    pub(crate) url: String,
     pub(crate) catalogue: crate::plugins::catalogue::Catalogue,
     pub(crate) pubkey: [u8; 32],
     pub(crate) tofu: bool,
@@ -168,6 +170,7 @@ fn add_inner(
             crate::sandbox::atomicfile::sync_dir(&layout.stores_dir());
             Ok(Added {
                 name: name.to_string(),
+                url: url.clone(),
                 catalogue,
                 pubkey,
                 tofu,
@@ -1423,8 +1426,15 @@ const CLONE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 ///
 /// Bounded by [`CLONE_DEADLINE`]: the URL is one a user passed to `sbx plugins store add`, or one
 /// a configured store recorded, and neither is a reason to wait on it forever.
+///
+/// Run from the directory `dest` is made in, a stage of this process's own that holds nothing: git
+/// looks for a directory spelled as the URL is before it takes the URL for an address, and the
+/// caller's own directory may hold one.
 fn clone(git: &Path, url: &str, dest: &Path) -> Result<(), String> {
     let mut cmd = git_command(git);
+    if let Some(stage) = dest.parent() {
+        cmd.current_dir(stage);
+    }
     // **No process group of its own, and the reason is measured.** A group would let the deadline
     // reach the transport: git runs it in a `git-remote-https` helper, and a SIGKILL on git alone
     // leaves that helper on the socket the timeout was about (measured against a listener that
@@ -1659,12 +1669,21 @@ pub(crate) fn validate_url(url: &str) -> Result<(), String> {
 /// path of a repository on this machine named by a relative one.
 ///
 /// git reads a relative path from the directory it runs in, so recorded as given it would name
-/// another repository, or none, for a `store update` run from elsewhere. A path is told from a URL
-/// as git tells it, by its being there.
+/// another repository, or none, for a `store update` run from elsewhere.
+///
+/// A path is told from an address by its spelling, never by a directory being there: one with a `:`
+/// before any `/` is an address (`https://host/x`, `user@host:x`), and a directory of such a name is
+/// written `./name`. The directory this runs in may be a project nobody approved, where
+/// `https:/host/x` is a directory like any other, and the store and the key read from it would be
+/// recorded as the ones of that address.
 fn recorded_url(url: &str) -> Result<String, String> {
     validate_url(url)?;
     let path = Path::new(url);
-    if path.is_absolute() || !path.exists() {
+    let address = url
+        .split('/')
+        .next()
+        .is_some_and(|first| first.contains(':'));
+    if address || path.is_absolute() || !path.exists() {
         return Ok(url.to_string());
     }
     let absolute = std::path::absolute(path)
@@ -2635,6 +2654,10 @@ mod tests {
         for kept in ["https://example.com/src", "no-such-directory", "/tmp"] {
             assert_eq!(recorded_url(kept), Ok(kept.to_string()));
         }
+        assert_eq!(
+            recorded_url("./src"),
+            Ok(here.join("src").display().to_string())
+        );
         let Some(git) = git_or_skip() else { return };
         let repo = crate::testutil::TmpDir::new();
         let data = crate::testutil::TmpDir::new();
@@ -2650,6 +2673,66 @@ mod tests {
         let recorded = read_configured(&layout, "mine").expect("configured").url;
         assert!(Path::new(&recorded).is_absolute(), "{recorded}");
         update(&layout, "mine", &git).expect("update from it");
+    }
+
+    /// The body of [`a_directory_spelled_as_a_url_is_not_the_store_it_names`], in the directory that
+    /// holds the two; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone, from a directory of its own, by the test that reads how it ended"]
+    fn a_store_is_added_beside_directories_spelled_as_urls() {
+        crate::testutil::when_run_alone(|dir| {
+            std::env::set_current_dir(dir)?;
+            let git = crate::store::resolve_git().expect("the caller found one");
+            let data = crate::testutil::TmpDir::new();
+            let layout = crate::store::Layout::under(data.path());
+            let mut wrong = Vec::new();
+            for url in ["https://h.invalid/x", "u@h.invalid:x/r"] {
+                if !Path::new(url).join(CATALOGUE).exists() {
+                    wrong.push(format!("{url}: the fixture is not there"));
+                }
+                if recorded_url(url).as_deref() != Ok(url) {
+                    wrong.push(format!("{url}: recorded as {:?}", recorded_url(url)));
+                }
+                if let Ok(key) = shipped_pubkey(&layout, url, &git) {
+                    wrong.push(format!("{url}: the key of the directory, {key:?}"));
+                }
+                if let Ok(added) = add_tofu(&layout, "mine", url, &git) {
+                    wrong.push(format!("{url}: added from {}", added.url));
+                    remove(&layout, "mine").expect("remove");
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            // Spelled as a path, the same directory is one.
+            let added = add_tofu(&layout, "mine", "./u@h.invalid:x/r", &git);
+            let from = added.expect("add by a path").url;
+            assert!(Path::new(&from).is_absolute(), "{from}");
+            Ok(())
+        });
+    }
+
+    /// A store given by its address is fetched from there, whatever the directory the command runs in
+    /// holds: a project can hold a store under a path spelled as the address is, and its key would be
+    /// pinned as the one of the address.
+    #[test]
+    fn a_directory_spelled_as_a_url_is_not_the_store_it_names() {
+        let Some(git) = git_or_skip() else { return };
+        let dir = crate::testutil::TmpDir::new();
+        for spelled in ["https:/h.invalid/x", "u@h.invalid:x/r"] {
+            let repo = dir.path().join(spelled);
+            std::fs::create_dir_all(&repo).unwrap();
+            let key = build_signed_store(&repo, 1);
+            std::fs::write(repo.join("pubkey"), crate::plugins::catalogue::to_hex(&key)).unwrap();
+            commit_repo(&git, &repo);
+        }
+        let body = concat!(
+            module_path!(),
+            "::a_store_is_added_beside_directories_spelled_as_urls"
+        );
+        let ran = crate::testutil::run_within(
+            crate::testutil::alone(body, dir.path()).stdin(std::process::Stdio::null()),
+            body,
+        );
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
     }
 
     #[test]

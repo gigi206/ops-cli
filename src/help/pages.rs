@@ -4032,7 +4032,10 @@ pub(super) const PAGES: &[Page] = &[
         summary: "configure and fetch a remote signed store",
         options: &[
             ("--name <n>", "a local name for the store"),
-            ("--url <git-url>", "the store's git repository"),
+            (
+                "--url <git-url>",
+                "the store's git repository, by its address or its path on this machine",
+            ),
             (
                 "--key <hex|@file>",
                 "pin a public key obtained out of band (the strong form)",

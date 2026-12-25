@@ -1335,7 +1335,7 @@ fn plugins_store_add(args: &[OsString]) -> ExitCode {
             let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
             out!(
                 "{}",
-                render_store_configured(&added.name, cat.rev, &plugins, &pal)
+                render_store_configured(&added.name, &added.url, cat.rev, &plugins, &pal)
             );
             if added.tofu {
                 offer_verification(&layout, &added.name);

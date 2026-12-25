@@ -391,10 +391,13 @@ pub(crate) fn render_store_rekeyed(
 }
 
 /// The configured-store report: `configured store` in green over the name, the revision and count
-/// dimmed, then each plugin by name with its scheme and version dimmed. A pure presenter over the
-/// catalogue's plugin lines as `(name, scheme, version)` triples.
+/// dimmed, then where it was fetched from, and each plugin by name with its scheme and version
+/// dimmed. A pure presenter over the catalogue's plugin lines as `(name, scheme, version)` triples.
+/// `url` is the address the store is recorded under, which may not be the one that was typed: a
+/// relative path is recorded as an absolute one.
 pub(crate) fn render_store_configured(
     name: &str,
+    url: &str,
     rev: u64,
     plugins: &[(&str, &str, &str)],
     pal: &style::Palette,
@@ -406,8 +409,10 @@ pub(crate) fn render_store_configured(
     let mut o = String::new();
     let _ = writeln!(
         o,
-        "{ok}configured store{r} '{n}{name}{r}' {dim}(rev {rev}, {} plugin{plural}):{r}",
-        plugins.len()
+        "{ok}configured store{r} '{n}{name}{r}' {dim}(rev {rev}, {} plugin{plural}):{r}\n  \
+         {dim}from {}{r}",
+        plugins.len(),
+        diag::visible(&crate::plugins::stores::shown_url(url))
     );
     for (pname, what, version) in plugins {
         // Already the whole label the caller wants shown — `pass://` for a resolver, `broker` for
@@ -680,19 +685,45 @@ mod tests {
             ),
             (
                 "configured: store",
-                Box::new(|v| render_store_configured(v, 3, &[("vault", "vault://", "1.0")], &p)),
+                Box::new(|v| {
+                    render_store_configured(
+                        v,
+                        "https://h/s.git",
+                        3,
+                        &[("vault", "vault://", "1.0")],
+                        &p,
+                    )
+                }),
             ),
             (
                 "configured: plugin",
-                Box::new(|v| render_store_configured("hub", 3, &[(v, "vault://", "1.0")], &p)),
+                Box::new(|v| {
+                    render_store_configured(
+                        "hub",
+                        "https://h/s.git",
+                        3,
+                        &[(v, "vault://", "1.0")],
+                        &p,
+                    )
+                }),
             ),
             (
                 "configured: label",
-                Box::new(|v| render_store_configured("hub", 3, &[("vault", v, "1.0")], &p)),
+                Box::new(|v| {
+                    render_store_configured("hub", "https://h/s.git", 3, &[("vault", v, "1.0")], &p)
+                }),
             ),
             (
                 "configured: version",
-                Box::new(|v| render_store_configured("hub", 3, &[("vault", "vault://", v)], &p)),
+                Box::new(|v| {
+                    render_store_configured(
+                        "hub",
+                        "https://h/s.git",
+                        3,
+                        &[("vault", "vault://", v)],
+                        &p,
+                    )
+                }),
             ),
             (
                 "publish key warning: path",
@@ -879,11 +910,13 @@ mod tests {
         assert_eq!(
             render_store_configured(
                 "hub",
+                "https://me:secret@h/s.git",
                 3,
                 &[("vault", "vault://", "1.0"), ("pass", "pass://", "")],
                 &p
             ),
-            "configured store 'hub' (rev 3, 2 plugins):\n  vault  (vault://)  v1.0\n  pass  (pass://)\n"
+            "configured store 'hub' (rev 3, 2 plugins):\n  from https://h/s.git\n  \
+             vault  (vault://)  v1.0\n  pass  (pass://)\n"
         );
         assert_eq!(
             render_publish_key_warning(Path::new("/k/key.pem"), &p),
@@ -986,7 +1019,13 @@ mod tests {
         let rekeyed = render_store_rekeyed("hub", "ab12", "cd34", false, 7, 2, &p);
         assert!(rekeyed.contains(&format!("{}rotated{}", p.ok, p.reset)));
 
-        let configured = render_store_configured("hub", 3, &[("vault", "vault://", "1.0")], &p);
+        let configured = render_store_configured(
+            "hub",
+            "https://h/s.git",
+            3,
+            &[("vault", "vault://", "1.0")],
+            &p,
+        );
         assert!(configured.contains(&format!("{}configured store{}", p.ok, p.reset)));
         assert!(configured.contains(&format!("{}vault{}", p.name, p.reset)));
 

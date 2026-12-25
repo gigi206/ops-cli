@@ -341,18 +341,25 @@ fn confirming_a_key_accepted_on_first_use_ends_the_standing_caution() {
     let home = TmpDir::new("plugins");
     let repo = TmpDir::new("plugins");
     local_plugin(&repo.path().join("plugins"), "kp", "kp");
-    let (url, key) = signed_store(
+    let (_, key) = signed_store(
         home.path(),
         repo.path(),
         &home.path().join("signing-key"),
         None,
     );
 
-    run(
+    let mut add = sbx(
         &[
-            "plugins", "store", "add", "--name", "mine", "--url", &url, "--trust",
+            "plugins", "store", "add", "--name", "mine", "--url", ".", "--trust",
         ],
         home.path(),
+    );
+    let added = ok(add.current_dir(repo.path()));
+    // Where it was fetched from is what is recorded, which is not what was typed.
+    let from = repo.path().canonicalize().expect("the store's directory");
+    assert!(
+        added.contains(&format!("\n  from {}\n", from.display())),
+        "{added}"
     );
     let listing = run(&["plugins", "store", "list"], home.path());
     assert!(
