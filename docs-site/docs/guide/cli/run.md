@@ -95,6 +95,14 @@ Either way, only the three standard streams come from what started `sbx`. Any ot
 descriptor it was started with (a shell's `exec 9<file`, a build tool's pipe) is closed
 before the launch, so it never reaches the cage, and a detached session holds none of them.
 
+### Files you redirect
+
+A file you hand to a run, `sbx run -- tool < notes.txt` or `> report.txt`, reaches the cage as you
+opened it, wherever it is and whatever `[fs]` or `[binds]` say of its path. The kernel lets whoever
+holds an open file open it again, by `/proc/self/fd/<n>`, with what the file's own permissions grant
+you. So a program in the cage can **write** to a file you only redirected as its input. Pass the
+content through a pipe to hand over nothing but the bytes: `cat notes.txt | sbx run -- tool`.
+
 ### Observing a run (`--observe`)
 
 `--observe` records what the command does inside the cage: so you see the agent work as it works.

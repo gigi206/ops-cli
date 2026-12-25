@@ -576,6 +576,13 @@ fn open_in_cage_root(
 /// second form is exact for a bind of the same file — the cage reaches that inode under that name —
 /// so a secret named through an absolute link is still scanned and still refused, and a store path
 /// named through one is still served.
+///
+/// `held` says the probe was taken through one of the kernel's own links under the caller's `/proc`
+/// entry ([`super::cagepath::CageTarget::held`]), and no walk is checked then: the caller holds the
+/// object already, and the kernel opens it again for it whatever mount it sits on. A pipe, a socket
+/// or a memory file sits on none a `mountinfo` lists, and a file the launch was handed as its
+/// standard input or output sits on the host's: its name there, walked from the cage's root, is
+/// nothing or another file. A name the scan covers is still read before it is served.
 pub(super) fn vouched_probe(
     mounts: &CageMounts,
     pid: u32,
@@ -583,6 +590,9 @@ pub(super) fn vouched_probe(
     held: bool,
 ) -> Result<std::fs::File, libc::c_int> {
     use std::os::unix::io::{AsRawFd, FromRawFd};
+    if held {
+        return Ok(probe);
+    }
     if let Some(id) = mount_id(probe.as_raw_fd())
         && mounts.holds(pid, id)
     {
@@ -591,15 +601,9 @@ pub(super) fn vouched_probe(
     let Ok(landed) = std::fs::read_link(format!("/proc/self/fd/{}", probe.as_raw_fd())) else {
         return Err(libc::ENOENT);
     };
-    // A pipe, a socket or an anonymous inode sits on no mount any `mountinfo` lists, and the kernel
-    // names it `pipe:[…]` rather than with a path — so no mount can ever vouch for one. Reached
-    // through one of the kernel's own links under the caller's `/proc` entry it needs none
-    // ([`super::cagepath::CageTarget::held`]): what `/proc/self/fd` holds is what the caller
-    // already holds, and handing a copy back grants nothing. Reached any other way it is refused
-    // below, which is what keeps `/dev/stdout` from arriving as this process's descriptor.
-    if held && landed.to_str().is_some_and(|named| !named.starts_with('/')) {
-        return Ok(probe);
-    }
+    // A pipe, a socket or an anonymous inode has no path to walk (the kernel names it `pipe:[…]`),
+    // so one that is not held is refused here, which is what keeps `/dev/stdout` from arriving as
+    // this process's descriptor.
     let fd = probe_in_cage_root(pid, &landed)?;
     // SAFETY: fd is a fresh owned descriptor; the File takes sole ownership and closes it.
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })

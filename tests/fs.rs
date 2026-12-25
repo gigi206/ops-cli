@@ -502,6 +502,76 @@ fn fs_scan_answers_an_open_under_proc_as_the_cage_itself_is_answered() {
     );
 }
 
+/// A file a launch is handed as its standard input or output opens again by its descriptor's name.
+///
+/// It sits on a mount of the host's, so its name walked from the cage's root is nothing, or another
+/// file: `cat /dev/stdin < file` and `… > /dev/stdout` answered "No such file or directory" under a
+/// scan alone. A file of the project handed that way is read by the scan like any other.
+#[test]
+fn fs_scan_leaves_the_cage_the_files_it_was_handed() {
+    let (project, data) = (TmpDir::new("f"), TmpDir::new("f"));
+    probe_or_skip!(
+        "`[fs] scan` handed files e2e",
+        sandbox_probe(project.path(), data.path())
+    );
+    let outside = TmpDir::new("f");
+    let (read, written) = (outside.path().join("read"), outside.path().join("written"));
+    std::fs::write(&read, "what was handed\n").expect("write the input");
+    let secret = project.path().join("secret.txt");
+    std::fs::write(&secret, "key sk-ABC123DEF456GHI789\n").expect("write the secret");
+    let script = "exec 3> answers\n\
+         mkdir -p \"${1%/*}\" && echo another file > \"$1\" && echo \"planted: $(cat \"$1\")\" >&3\n\
+         for name in /dev/stdin /dev/fd/0 /proc/self/fd/0; do\n\
+           printf '%s ' \"$name:\" >&3\n\
+           cat \"$name\" 2>/dev/null >&3 || echo closed >&3\n\
+         done\n\
+         echo by its name > /dev/stdout\n\
+         echo by its number >> /proc/self/fd/1\n";
+    let answers = |config: &str, input: &std::path::Path| {
+        std::fs::write(project.path().join(".sbx.toml"), config).expect("write the project config");
+        let handed = |file: std::io::Result<std::fs::File>| file.expect("open a handed file");
+        let out = sbx_isolated()
+            .args(["run", "--", "sh", "-c", script, "sh"])
+            .arg(&read)
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .stdin(handed(std::fs::File::open(input)))
+            .stdout(handed(std::fs::File::create(&written)))
+            .output()
+            .expect("run the cage");
+        let said = std::fs::read_to_string(project.path().join("answers")).expect("the answers");
+        assert!(
+            said.starts_with("planted: another file\n"),
+            "the premise: the cage holds a file of its own by that name\n{said}\n{out:?}"
+        );
+        let names = ["/dev/stdin: ", "/dev/fd/0: ", "/proc/self/fd/0: "];
+        let read = names.map(|name| {
+            said.lines()
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap_or_else(|| panic!("no answer for `{name}`:\n{said}\n{out:?}"))
+                .to_string()
+        });
+        (read, std::fs::read_to_string(&written).expect("the output"))
+    };
+
+    let scan = "[fs]\nscan = [\"sk-[A-Za-z0-9]{12,}\"]\n";
+    let whole = ["what was handed"; 3].map(String::from);
+    for config in ["", scan] {
+        let (read, written) = answers(config, &read);
+        assert_eq!(read, whole, "the input, under {config:?}");
+        assert_eq!(
+            written, "by its name\nby its number\n",
+            "the output, under {config:?}"
+        );
+    }
+    let (read, _) = answers(scan, &secret);
+    assert_eq!(
+        read,
+        ["closed"; 3].map(String::from),
+        "a file of the project"
+    );
+}
+
 /// A program the cage made unreadable is scanned like any other.
 ///
 /// The kernel keeps the memory and the descriptors of a process that ran a file it may not read from

@@ -6223,6 +6223,18 @@ fn a_process_that_is_not_dumpable_opens_files() {
                 "a pipe held, by {named}"
             );
         }
+        // SAFETY: a NUL-terminated name; the call returns a new descriptor or -1.
+        let memory = unsafe { libc::memfd_create(c"held".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(memory >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `memory` was just returned by the kernel and nothing else owns it.
+        let mut memory = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(memory) };
+        memory.write_all(b"in memory")?;
+        let held = format!("/proc/self/fd/{}", memory.as_raw_fd());
+        assert_eq!(
+            opened_at(libc::AT_FDCWD, &held, libc::O_RDONLY).map(read),
+            Ok("in memory".to_string()),
+            "a memory file held"
+        );
         let made = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
         assert_eq!(
             opened_at(here.as_raw_fd(), "made.txt", made).map(|_| ()),
