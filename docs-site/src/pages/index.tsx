@@ -273,7 +273,7 @@ const VERDICT_WORD: Record<'pass' | 'wait' | 'deny' | 'idle', string> = {
 // because they are what the posture above rests on: the proxy is the only way out
 // only because the cage has no other route.
 const ALWAYS_ON = [
-  'all namespaces · no_new_privs · cap-drop ALL · seccomp, two cBPF filters',
+  'all namespaces · no_new_privs · cap-drop ALL · seccomp, three cBPF filters',
   'empty netns — no route, no resolver · one bound socket',
 ];
 
@@ -430,7 +430,7 @@ const LAYERS: {
   {
     n: '02',
     name: 'seccomp',
-    note: 'two cBPF filters, default-allow',
+    note: 'three cBPF filters, default-allow',
     chips: [
       'ptrace · process_vm_readv · process_vm_writev',
       'mount · unshare · setns · pivot_root · chroot',
@@ -442,6 +442,7 @@ const LAYERS: {
       'clone(CLONE_NEWUSER | CLONE_NEWNS)',
       'ioctl(TIOCSTI) · ioctl(TIOCLINUX) · ioctl(TIOCSETD)',
       'clone3 → ENOSYS',
+      'socket(AF_VSOCK · AF_ALG · …) → EAFNOSUPPORT',
     ],
     to: '/docs/configuration/seccomp',
   },

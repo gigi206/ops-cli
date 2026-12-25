@@ -4501,18 +4501,18 @@ this line has no separator at all
         assert_eq!(a[0], "/e/bwrap");
         // The mandatory syscall denylist, ahead of everything, as on every cage `compose` builds.
         assert_eq!(
-            (a[1].as_str(), a[3].as_str()),
-            ("--add-seccomp-fd", "--add-seccomp-fd"),
+            [1, 3, 5].map(|at| a[at].as_str()),
+            ["--add-seccomp-fd"; 3],
             "{a:?}"
         );
         // One descriptor per filter, held open by the command: each number the list names is a
         // filter this process still holds.
         assert_eq!(
             a.iter().filter(|x| *x == "--add-seccomp-fd").count(),
-            2,
+            3,
             "{a:?}"
         );
-        for at in [2, 4] {
+        for at in [2, 4, 6] {
             let held = std::fs::read_link(format!("/proc/self/fd/{}", a[at])).expect("held open");
             assert!(
                 held.to_string_lossy().starts_with("/memfd:sbx-seccomp"),

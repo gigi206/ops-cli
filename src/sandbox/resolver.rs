@@ -1638,7 +1638,7 @@ mod tests {
         let cage = crate::sandbox::argv::compose(Path::new("/bwrap"), &spec).expect("a cage argv");
         let (argv, keep_open) = (cage.args(), cage.files());
 
-        // Two filters, each on its own descriptor, ahead of everything else — the same shape the
+        // Every filter, each on its own descriptor, ahead of everything else — the same shape the
         // agent's launch emits.
         let fds: Vec<usize> = argv
             .iter()
@@ -1646,9 +1646,9 @@ mod tests {
             .filter(|(_, a)| *a == "--add-seccomp-fd")
             .map(|(i, _)| i)
             .collect();
-        assert_eq!(fds, vec![0, 2], "{argv:?}");
+        assert_eq!(fds, vec![0, 2, 4], "{argv:?}");
         assert!(
-            keep_open.len() >= 2,
+            keep_open.len() >= 3,
             "the descriptors bwrap is told to read are held open by the command"
         );
         // ...and the namespace hardening is still there behind them.

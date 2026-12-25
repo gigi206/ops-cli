@@ -11362,10 +11362,10 @@ fn process_tree_report(root: u32) -> String {
 ///    but a true join of the running cage's mount namespace.
 ///  - **confinement re-applied over `setns` (the security ship-gate):** `setns` inherits none of the
 ///    cage's confinement, so the joined shell must re-apply it. `/proc/self/status` shows
-///    `Seccomp: 2` with **both** filters loaded (`Seccomp_filters: 2` — the EPERM *and* the ENOSYS
-///    denylist, so a regression installing only one is caught even though the mode would still read
-///    2), `NoNewPrivs: 1`, and an empty `CapEff` — a regression that skipped the re-application would
-///    read `Seccomp: 0` / `NoNewPrivs: 0` and fail.
+///    `Seccomp: 2` with **every** filter loaded (`Seccomp_filters: 3` — the EPERM, the ENOSYS *and*
+///    the EAFNOSUPPORT denylist, so a regression installing fewer is caught even though the mode
+///    would still read 2), `NoNewPrivs: 1`, and an empty `CapEff` — a regression that skipped the
+///    re-application would read `Seccomp: 0` / `NoNewPrivs: 0` and fail.
 ///
 /// This proves the confinement is **present and active**, not that it *blocks* a given syscall: no
 /// base-toolset command triggers a denied syscall distinguishably (the same reason `sandbox::seccomp`
@@ -11383,8 +11383,8 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
     const MARKER: &str = "ATTACH-LIVE-9c3f1a7e";
     // Assembled at runtime from /proc inside the joined shell, so it can never leak in from the
     // echoed command text — the assertion has real teeth on the re-applied confinement. The trailing
-    // `2` is `Seccomp_filters` (both denylists loaded, not just one).
-    const CONFINE: &str = "CONFINE=2-1-0000000000000000-2";
+    // `3` is `Seccomp_filters` (every denylist loaded, not just one).
+    const CONFINE: &str = "CONFINE=2-1-0000000000000000-3";
 
     let project = TmpDir::prefixed("r", "attach-proj");
     let data = TmpDir::prefixed("r", "attach-data");
@@ -11484,7 +11484,7 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
     );
     assert!(
         text.contains(CONFINE),
-        "the joined shell's confinement was not re-applied — want Seccomp 2 (both filters) / \
+        "the joined shell's confinement was not re-applied — want Seccomp 2 (3 filters) / \
          NoNewPrivs 1 / empty CapEff ({CONFINE}); a shell entered without re-applying it reads \
          Seccomp 0 / NoNewPrivs 0:\n{text}"
     );
@@ -11499,7 +11499,7 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
 ///    and a pty would have translated the bytes.
 ///  - **status propagation:** `-- sh -c 'exit 7'` makes sbx exit 7 (a plain command's status is sbx's).
 ///  - **confinement re-applied on the direct path (the security ship-gate):** `-- awk …/proc/self/status`
-///    reads `Seccomp: 2` with both filters, `NoNewPrivs: 1`, empty `CapEff` — the same `CONFINE` the
+///    reads `Seccomp: 2` with every filter, `NoNewPrivs: 1`, empty `CapEff` — the same `CONFINE` the
 ///    pty attach asserts, proving the non-pty path re-applies the cage's confinement just as tightly.
 ///
 /// Skips (never fails) where the host cannot sandbox or the cage does not come up.
@@ -11510,7 +11510,7 @@ fn sbx_attach_runs_a_command_inheriting_stdio_and_propagating_status() {
 
     const MARKER: &str = "ATTACH-CMD-4b81de20";
     // Assembled at runtime from /proc inside the joined command, so it cannot leak in from the argv.
-    const CONFINE: &str = "CONFINE=2-1-0000000000000000-2";
+    const CONFINE: &str = "CONFINE=2-1-0000000000000000-3";
 
     let project = TmpDir::prefixed("r", "attachcmd-proj");
     let data = TmpDir::prefixed("r", "attachcmd-data");
@@ -11626,7 +11626,7 @@ fn sbx_attach_runs_a_command_inheriting_stdio_and_propagating_status() {
     assert!(
         confine_out.contains(CONFINE),
         "the command's confinement was not re-applied on the direct (non-pty) path — want Seccomp 2 \
-         (both filters) / NoNewPrivs 1 / empty CapEff ({CONFINE}):\n{confine_out}"
+         (3 filters) / NoNewPrivs 1 / empty CapEff ({CONFINE}):\n{confine_out}"
     );
 }
 

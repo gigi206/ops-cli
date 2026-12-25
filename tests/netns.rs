@@ -725,10 +725,10 @@ if tap is not None:
         !threads.is_empty(),
         "the tap was not found: {stdout}{stderr}"
     );
-    // Four filters on top of those this thread runs under, which every process it starts inherits:
-    // the two every cage gets from its bwrap, and the tap's own two (the program that answers
-    // `clone3`, then its list). Without its own, a tap would show the cage's two alone.
-    let expected = format!("1 {} 0000000000000000", own_seccomp_filters() + 4);
+    // Five filters on top of those this thread runs under, which every process it starts inherits:
+    // the three every cage gets from its bwrap, and the tap's own two (the program that answers
+    // `clone3`, then its list). Without its own, a tap would show the cage's three alone.
+    let expected = format!("1 {} 0000000000000000", own_seccomp_filters() + 5);
     for thread in &threads {
         assert_eq!(
             *thread, expected,

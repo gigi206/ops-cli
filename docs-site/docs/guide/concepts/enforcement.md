@@ -31,7 +31,7 @@ flowchart TB
     subgraph always["<b>always on, every launch</b>"]
         direction TB
         L1["<b>1 · bubblewrap</b><br/><i>all namespaces · no_new_privs · cap-drop ALL</i>"]
-        L2["<b>2 · seccomp denylist</b><br/><i>two cBPF filters, Posture A</i>"]
+        L2["<b>2 · seccomp denylist</b><br/><i>three cBPF filters, Posture A</i>"]
         L3["<b>3 · cgroup v2 limits</b><br/><i>memory and task caps, best-effort</i>"]
         L1 --> L2 --> L3
     end
@@ -123,13 +123,13 @@ silent fallback to a weaker engine. See [`sbx doctor`](../getting-started/doctor
 
 bwrap ships no default seccomp filter; `sbx` compiles its own with
 [`seccompiler`](https://crates.io/crates/seccompiler) (pure Rust, so the static
-binary stays self-contained) and hands it to bwrap as **two cBPF filters** via
+binary stays self-contained) and hands it to bwrap as **three cBPF filters** via
 `--add-seccomp-fd`. The policy is **default-allow with a denylist**: pragmatic for
 the open-ended toolchains an agent runs, at the cost of being weaker than an
 allowlist (an unknown or brand-new syscall passes). This is the accepted residual
 for the agent (Mode B) threat model.
 
-Two filters are needed because one `seccompiler` program carries one match action:
+Three filters are needed because one `seccompiler` program carries one match action:
 
 ### The EPERM set
 
@@ -169,6 +169,21 @@ A second filter returns `ENOSYS` (rather than `EPERM`) for:
 - **the new mount API**: `open_tree`, `open_tree_attr`, `move_mount`, `fsopen`,
   `fsconfig`, `fsmount`, `fspick`, `mount_setattr`.
 
+### The EAFNOSUPPORT set
+
+A third filter answers `socket` and `socketpair` with `EAFNOSUPPORT` for every family of
+socket but the four a cage uses: local (`AF_UNIX`), internet (`AF_INET`, `AF_INET6`) and
+netlink. It is a list of what is permitted, so a family a later kernel adds is refused too.
+
+- **Some reach past the network namespace.** `AF_VSOCK` connects a virtual machine to the
+  machine that runs it. When `sbx` runs inside one, a program would have a way out that no
+  [`[network]`](../networking/) rule decides and no log shows.
+- **Each is kernel code the call alone brings in.** Where the host loads a protocol's module
+  on request, asking for a rare family is enough to load it.
+
+`EAFNOSUPPORT` is what a kernel built without the family answers, so a program that merely
+tries one, such as a digest computed through `AF_ALG`, goes on without it.
+
 ### Why the mount / namespace block matters
 
 Blocking the mount and namespace family makes the
@@ -195,7 +210,7 @@ Mode-B threat model.
 The denylist is mandatory by default, but a **trusted** config can re-permit a
 specific denied syscall with [`[seccomp] allow`](../configuration/seccomp): so a
 debugger (`ptrace`), profiler (`perf_event_open`), or nested-container tool can run in
-the cage. The grammar is uniform (a bare name lifts the whole syscall; `clone`/`ioctl`
+the cage. The grammar is uniform (a bare name lifts the whole syscall; `clone`/`ioctl`/`socket`
 also accept a `:selector` that lifts one sub-rule); loosening is trusted-only (an
 untrusted project's relaxation is dropped), and each token that reopens a real escape
 surface is surfaced with a caution. This reduces the surface reduction above: never the
@@ -203,11 +218,11 @@ namespace/capability boundary itself, and does **not** re-enable nix's inner san
 
 ### Carve-outs kept allowed
 
-`socket(AF_UNIX)`, `socketpair`, and `recvfrom` are **deliberately permitted**. The
+`socket(AF_UNIX)`, a `socketpair` of them, and `recvfrom` are **deliberately permitted**. The
 Model-B egress forwarder (`socat`, bridging the empty network namespace to the
 host-side proxy over a Unix socket) needs `AF_UNIX`, and common toolchains use
-`socketpair`-based subprocess plumbing. Both seccomp filters were verified to leave
-these three reachable.
+`socketpair`-based subprocess plumbing. The seccomp filters leave these three
+reachable.
 
 ### Scope and fail-closed
 

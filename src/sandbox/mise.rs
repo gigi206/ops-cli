@@ -784,10 +784,10 @@ mod tests {
             .filter(|(_, a)| *a == "--add-seccomp-fd")
             .map(|(i, _)| i)
             .collect();
-        assert_eq!(fds, vec![0, 2], "{argv:?}");
+        assert_eq!(fds, vec![0, 2, 4], "{argv:?}");
         assert_eq!(
             keep_open.len(),
-            3,
+            4,
             "each filter's descriptor, and the environment's, is held open until bwrap has read it"
         );
         // ...and the hardening this cage already had is still behind them.

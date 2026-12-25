@@ -150,8 +150,8 @@ pub(crate) struct CliOverrides {
     /// `--package <package>=<backend:locator>` — one package each.
     pub(crate) packages: Vec<String>,
     /// `--seccomp <token[,token…]>` — relax the mandatory syscall denylist for this launch. Each
-    /// value follows the `[seccomp] allow` grammar (a bare name, a `clone`/`ioctl` `:selector`, or a
-    /// comma-list). A collection — unioned across the tiers.
+    /// value follows the `[seccomp] allow` grammar (a bare name, a `clone`/`ioctl`/`socket`
+    /// `:selector`, or a comma-list). A collection — unioned across the tiers.
     pub(crate) seccomp: Vec<String>,
     /// `--device <path>` — grant one host device node (a `/dev/…` path) into the cage. A collection.
     pub(crate) devices: Vec<String>,

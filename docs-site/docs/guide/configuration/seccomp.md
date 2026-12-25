@@ -8,7 +8,7 @@ description: "Relaxing the mandatory syscall denylist, from a trusted source onl
 Every cage runs behind a mandatory **seccomp denylist** that refuses a set of syscalls
 with no legitimate in-cage use and a history of kernel privilege-escalation (the whole
 `ptrace`/`bpf`/`perf_event_open`/`userfaultfd`/keyring set, plus the mount/namespace
-family). `[seccomp] allow` lets a **trusted** config re-permit a specific denied syscall
+family), and every kind of socket but the local, internet and netlink ones. `[seccomp] allow` lets a **trusted** config re-permit a specific denied syscall
 so a tool that genuinely needs it can run.
 
 ```toml
@@ -33,6 +33,7 @@ re-permit the syscall they need:
 | `gdb`, `strace`, `ltrace` | `ptrace` | `"ptrace"` |
 | `perf` | `perf_event_open` | `"perf_event_open"` |
 | CRIU, some runtimes/JITs | `userfaultfd` | `"userfaultfd"` |
+| a program that talks over vsock, Bluetooth or a CAN bus | `socket` of that family | `"socket:vsock"`, `"socket:bluetooth"`, `"socket:can"` |
 | an `io_uring` app | `io_uring_*` | `"io_uring_setup"`, `"io_uring_enter"`, `"io_uring_register"` |
 | `bwrap`-in-`bwrap` | `unshare`, `clone(NEWUSER)`, `clone(NEWNS)`, `mount`, `umount2`, `pivot_root` | `"unshare"`, `"clone:newuser"`, `"clone:newns"`, `"mount"`, `"umount2"`, `"pivot_root"` |
 | `sbx` in `sbx` | the `bwrap` row, then `setns`, `sethostname`, `setdomainname`, `chroot` | the `bwrap` row, then `"setns"`, `"sethostname"`, `"setdomainname"`, `"chroot"` |
@@ -58,8 +59,8 @@ no resource limits of its own.
 
 ## The grammar
 
-The grammar is **uniform**: a bare syscall name lifts the **whole** syscall; `clone`
-and `ioctl`, the two *argument-filtered* entries in the denylist, additionally accept
+The grammar is **uniform**: a bare syscall name lifts the **whole** syscall; `clone`,
+`ioctl` and `socket`, the three *argument-filtered* entries in the denylist, additionally accept
 a `:selector` that lifts only one sub-rule and leaves the rest denied.
 
 | Token | Effect |
@@ -70,9 +71,11 @@ a `:selector` that lifts only one sub-rule and leaves the rest denied.
 | `"clone:newuser"` | lift only `clone(CLONE_NEWUSER)` |
 | `"ioctl"` | lift **all** of the filtered `ioctl` requests (`TIOCSTI`, `TIOCLINUX` and `TIOCSETD`) |
 | `"ioctl:tiocsti"` / `"ioctl:tioclinux"` / `"ioctl:tiocsetd"` | lift only that one request |
+| `"socket"` | lift **every** refused family of socket, for `socket` and `socketpair` alike |
+| `"socket:alg"` / `"socket:bluetooth"` / `"socket:can"` / `"socket:packet"` / `"socket:vsock"` | lift only that one family |
 
-A rule is **a name, not `:selector`** for everything except `clone`/`ioctl` (the only
-argument-filtered entries): a `:selector` on any other syscall is rejected.
+A rule is **a name, not `:selector`** for everything except `clone`/`ioctl`/`socket` (the
+only argument-filtered entries): a `:selector` on any other syscall is rejected.
 
 ### Comma lists
 
@@ -106,6 +109,10 @@ opened:
 - **`ioctl`, `ioctl:tiocsetd`** → reopens **setting a terminal's line discipline**, which
   a program such as `slattach` or `pppd` does. Where the host loads one on request
   (`dev.tty.ldisc_autoload = 1`), the cage picks which kernel module is loaded and drives it.
+- **`socket`, `socket:vsock` and the other families** → reopens **a kind of socket
+  [`[network]`](network) neither rules nor logs**. The network rules see the connections the
+  proxy carries; a vsock reaches the machine that runs this one as a virtual machine without
+  passing it. Where the host loads a protocol's module on request, the call also loads it.
 - **`umount2`** → reopens **tearing down a mount**, and only one made in a nested
   namespace. The cage's own mounts stay out of reach, control-plane pins and `[fs]` masks
   among them: the cage holds no capability, and a nested namespace receives them locked,
@@ -130,8 +137,9 @@ with no human decision to route around, which is what makes this different from
 [`[proc]`](proc#what-the-agent-is-told), where a list of programs would name by complement what
 reaches a person. The families are derived from the **effective** filter, so an `allow` that
 lifts one drops it from the document rather than leaving it asserting a refusal the cage no
-longer makes. The `ENOSYS` half is left out: it exists so a caller falls back to an older call
-and carries on.
+longer makes. The calls answered with `ENOSYS` and the refused kinds of socket are left out: what
+they answer is what a kernel without the call or the kind answers, so a caller falls back and
+carries on.
 
 ## Why it stays surface-reduction, not a boundary
 

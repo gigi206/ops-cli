@@ -70,7 +70,9 @@ fn syscall(text: &str) -> Json {
 fn given_back(allow: Allow) -> &'static str {
     match allow {
         Allow::Whole(_) => "given back whole",
-        Allow::CloneFlag(_) | Allow::IoctlReq(_) => "given back for this use alone",
+        Allow::CloneFlag(_) | Allow::IoctlReq(_) | Allow::SocketFamily(_) => {
+            "given back for this use alone"
+        }
     }
 }
 
@@ -134,6 +136,7 @@ mod tests {
             "umount2",
             "clone:newuser, ioctl:tiocsti,unshare",
             "ptrace,read",
+            "socket:vsock",
         ];
         let told = desk.told("syscalls", "allow", json!({}), &entries);
         assert_eq!(told[0]["gist"], "");
@@ -148,6 +151,9 @@ mod tests {
             fact(&told[3], "Worth a look"),
             Some("reopens unprivileged user-namespace creation and terminal input injection")
         );
+        let one_family = fact(&told[5], "socket:vsock");
+        assert_eq!(one_family, Some("given back for this use alone"));
+        assert_eq!(told[5]["gist"], "with a known risk");
         assert_eq!(told[4]["gist"], "1 of 2 left out");
         assert!(fact(&told[4], "read").unwrap().starts_with("left out: "));
         let faults = desk.told(
