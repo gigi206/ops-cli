@@ -56,6 +56,35 @@ fn bwrap_runs(bwrap: &std::path::Path, cmd: &[OsString]) -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
+/// Whether the holder said it could not join the cage's network namespace, `what` then being
+/// skipped: a failed join still releases the cage, into bwrap's empty namespace, and the command
+/// then runs and succeeds, so the message is what says so, whatever the status.
+///
+/// The one gap of a host's there is a `bwrap` that runs setuid, whose namespaces are not this
+/// user's to join. Any other join refused is the holder's failure, and fails the test: read as a
+/// gap, a holder that had stopped joining anything would skip every test here.
+fn join_refused(what: &str, bwrap: &std::path::Path, stderr: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    if !stderr.contains("could not be joined") {
+        return false;
+    }
+    let mode = std::fs::metadata(bwrap)
+        .expect("the bwrap that ran")
+        .permissions()
+        .mode();
+    assert!(
+        mode & 0o4000 != 0 && stderr.contains("setuid"),
+        "the holder could not join a namespace {} made for this user (mode {mode:o}): {stderr}",
+        bwrap.display()
+    );
+    skip_incapable!(
+        "skipping {what}: this host's bwrap is setuid, and its namespaces are not this user's to \
+         join ({})",
+        stderr.trim()
+    );
+    true
+}
+
 /// Whether `nft`, run in a user and a network namespace of its own, installs a ruleset that asks
 /// the kernel for what the holder's redirect asks: a `nat` chain that redirects, and a `filter`
 /// chain that reads conntrack's `dnat` status and rejects.
@@ -106,8 +135,8 @@ fn holder_output(cmd: &mut Command) -> std::process::Output {
 /// Run the holder with a shell checker that dumps the two per-netns proc files, returning
 /// `(dev, route)` — the contents of `/proc/net/dev` and `/proc/net/route` as seen *inside* the
 /// configured namespace. `None` means skip, and every one is recorded as one: no bwrap on PATH, a
-/// cage bwrap itself cannot create on this host ([`bwrap_runs`]), or a namespace the configurer
-/// could not join, which leaves the cage in bwrap's empty one. Those are environment gaps. A holder
+/// cage bwrap itself cannot create on this host ([`bwrap_runs`]), or a namespace a setuid bwrap
+/// keeps from the configurer ([`join_refused`]). Those are environment gaps. A holder
 /// that did not run a command bwrap runs here fails the test, and so does a command that ran and
 /// then failed, or whose output lacks the route table: the marker it prints first says it ran.
 fn holder_dump() -> Option<(String, String)> {
@@ -132,13 +161,7 @@ fn holder_dump() -> Option<(String, String)> {
 
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    // A failed join still releases the cage, into bwrap's empty namespace, and the command then
-    // runs and succeeds: the message is what says so, whatever the status.
-    if stderr.contains("could not be joined") {
-        skip_incapable!(
-            "skipping netns holder e2e: the holder could not join the namespace ({})",
-            stderr.trim()
-        );
+    if join_refused("netns holder e2e", &bwrap, &stderr) {
         return None;
     }
     let Some((_, ran)) = stdout.split_once("---DEV---\n") else {
@@ -307,17 +330,13 @@ fn the_holder_waits_for_the_whole_bwrap_report() {
     let cmd = ["/bin/sh", "-c", "echo ran"].map(OsString::from);
     let mut argv = holder_argv(&bwrap, &cmd);
     argv[0] = slow.into();
-    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
-        .args(["__netns-holder", "--"])
-        .args(argv)
-        .output()
-        .expect("spawn sbx __netns-holder");
+    let out = holder_output(
+        Command::new(env!("CARGO_BIN_EXE_sbx"))
+            .args(["__netns-holder", "--"])
+            .args(argv),
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    if stderr.contains("could not be joined") {
-        skip_incapable!(
-            "skipping the bwrap report race: the holder could not join the namespace ({})",
-            stderr.trim()
-        );
+    if join_refused("the bwrap report race", &bwrap, &stderr) {
         return;
     }
     assert!(
@@ -463,10 +482,9 @@ fn own_seccomp_filters() -> u32 {
 ///
 /// A tap that did not start or did not come up fails this test rather than skipping it, and so
 /// does a configurer that bwrap left without a report. The environment gaps the capture has say so
-/// in their own words, and still skip: a namespace the configurer may not join, a kernel that
-/// refuses what the redirect rules ask of it ([`nft_redirects`]), and one without the `dummy`
-/// driver, which leaves no route. So does a
-/// cage bwrap itself cannot create on this host ([`bwrap_runs`]); a holder that did not run a
+/// in their own words, and still skip: a namespace a setuid bwrap keeps from the configurer
+/// ([`join_refused`]), a kernel that refuses what the redirect rules ask of it ([`nft_redirects`]),
+/// and one without the `dummy` driver, which leaves no route. So does a cage bwrap itself cannot create on this host ([`bwrap_runs`]); a holder that did not run a
 /// command bwrap runs here is this test's failure. So is a command that ran and then failed — the
 /// line it prints first says it ran — and no route on a kernel that has the driver.
 #[test]
@@ -661,11 +679,7 @@ if tap is not None:
         );
         return;
     }
-    if stderr.contains("could not be joined") {
-        skip_incapable!(
-            "skipping tap DNS e2e: the holder could not join the namespace ({})",
-            stderr.trim()
-        );
+    if join_refused("tap DNS e2e", &bwrap, &stderr) {
         return;
     }
     let lines: Vec<&str> = stdout.lines().collect();
@@ -840,10 +854,12 @@ echo ran
 /// The configurer waits ten seconds (`CHILD_PID_TIMEOUT`) for the end of bwrap's report before it
 /// configures the namespace without it. It then released the cage and, with no tap to serve,
 /// exited, closing the report's only reading end under a bwrap still writing. The stand-in
-/// [`report_stand_in`] pauses twelve seconds after the first namespace id, past that wait, and
+/// [`report_stand_in`] pauses fifteen seconds after the first namespace id, past that wait, and
 /// the command, once released, waits for the copy to have written the last piece, so the bwrap the
-/// configurer dies with is still running then, as the bwrap writing it would be. Twelve seconds is
-/// the floor this test costs; a piece the copy records as unread is the failure.
+/// configurer dies with is still running then, as the bwrap writing it would be. Fifteen seconds is
+/// the floor this test costs; a piece the copy records as unread is the failure. So is a command
+/// that finds the report already ended when it starts, and says `early`: the configurer waited for
+/// that end, and nothing here came late.
 #[test]
 fn a_report_that_ends_after_the_configurer_stopped_waiting_is_still_read_to_its_end() {
     let Some(bwrap) = common::bwrap_on_path() else {
@@ -852,10 +868,11 @@ fn a_report_that_ends_after_the_configurer_stopped_waiting_is_still_read_to_its_
     };
     let dir = TmpDir::new("netns-report-late");
     let unread = dir.join("unread");
-    let slow = report_stand_in(&dir, &bwrap, 30, 12);
+    let slow = report_stand_in(&dir, &bwrap, 30, 15);
     // Bounded at thirty seconds, so a copy that never writes fails the run rather than holding it.
     let wait = format!(
-        "i=0; while [ ! -e {done} ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; echo ran",
+        "[ ! -e {done} ] || echo early; \
+         i=0; while [ ! -e {done} ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; echo ran",
         done = common::sh(&dir.join("done"))
     );
     let cmd = [
@@ -871,11 +888,7 @@ fn a_report_that_ends_after_the_configurer_stopped_waiting_is_still_read_to_its_
             .args(argv),
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    if stderr.contains("could not be joined") {
-        skip_incapable!(
-            "skipping the late end of a bwrap report: the holder could not join the namespace ({})",
-            stderr.trim()
-        );
+    if join_refused("the late end of a bwrap report", &bwrap, &stderr) {
         return;
     }
     assert_eq!(
