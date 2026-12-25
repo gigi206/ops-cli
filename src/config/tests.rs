@@ -5158,6 +5158,24 @@ fn launching_an_app_takes_every_field_it_declares() {
     assert_eq!(r.fs.scan, ["base-*", "app-*"]);
 }
 
+/// The install steps an app holds once resolved reach its launch, and are that app's alone.
+#[test]
+fn launching_an_app_takes_its_install_steps() {
+    let step = |program: &str| BundleProvision {
+        bundle: "tools".into(),
+        argv: vec![program.into()],
+    };
+    let global: RawConfig =
+        toml::from_str("[app.demo]\ncmd = \"demo\"\n").expect("the config parses");
+    let mut merged = resolve_no_plugins(global, None);
+    let mut app = merged.apps["demo"].clone();
+    merged.provisions = vec![step("another-app")];
+    app.provisions = vec![step("npm"), step("pip")];
+    merged.merge_app(app);
+    let ran: Vec<&str> = merged.provisions.iter().map(|p| &p.argv[0][..]).collect();
+    assert_eq!(ran, ["npm", "pip"]);
+}
+
 #[test]
 fn merge_app_clears_secrets_when_the_effective_posture_is_not_an_allowlist() {
     let mut base = resolve_no_plugins(raw_network("shared"), None);

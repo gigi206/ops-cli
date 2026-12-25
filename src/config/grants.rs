@@ -1907,6 +1907,20 @@ mod tests {
         );
     }
 
+    /// Turning off the prompt before a signature is a grant of its own, and turning it on is none.
+    #[test]
+    fn a_prompt_turned_off_before_a_signature_is_named() {
+        let asking = "[ssh_agent]\nallow = [\"deploy\"]\nconfirm = true\n";
+        let silent = "[ssh_agent]\nallow = [\"deploy\"]\nconfirm = false\n";
+        let got = over(asking, silent);
+        assert_eq!(
+            seen(&got),
+            [("ssh_agent", "confirm = false", Risk::Notable)]
+        );
+        assert_eq!(got[0].why, "signatures no longer confirmed");
+        assert_eq!(over(silent, asking), []);
+    }
+
     /// Approval switches on a project's apps reading its `sbx run` pool by default, so a first
     /// approval names it; a project that turns it off grants nothing there.
     #[test]
