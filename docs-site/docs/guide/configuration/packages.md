@@ -250,7 +250,22 @@ project declares finds the first app's copy instead of fetching one.
 
 An app's own tools win. Its pool and its home are searched before any neighbour's, so a version it
 holds itself is always the one it resolves, and a neighbour supplies only a version it has nowhere
-else.
+else. What an app declares in its own `[packages]` is installed in its home even when a neighbour
+holds the same version, since it follows the app into projects that neighbour never ran in.
+
+Each app sees its own pool at one path and its neighbours' at others, and mise writes the first into
+some of what it installs. A launch makes the links of the pool it fills relative, so an `aqua:` tool
+runs from every app that reads it. A tool whose commands still cannot run from the shared copy, such
+as a `pipx:` one written in Python, whose scripts name the interpreter by its full path, is installed
+again in the reading app's own pool, at the version the shared copy has and under that app's own
+`[network]`. The launch says so:
+
+```text
+sbx: note: a tool installed by another sandbox of this project does not run in this one; installing its own copy
+```
+
+Where that `[network]` refuses the tool's hosts, the launch prints mise's error and the tool does
+not run in that app, until its hosts are allowed there.
 
 Only a global app has a pool of its own to share. An app declared
 [`home_scope = "project"`](apps) roots its home under the project already, so its mise data has
@@ -307,7 +322,8 @@ A tool the project's mise file asks for then resolves from that pool with no net
 whether it names an exact version, a range or `latest`: a launch installs only what no installed
 version satisfies (see [Non-`nix:` backends](tools#non-nix-backends-auto-equipped-in-cage)), so the
 version `sbx run` installed is the one the apps run until an upgrade in the project's cage moves it.
-A tool `sbx run` has not installed yet is fetched by the app as before.
+A tool `sbx run` has not installed yet is fetched by the app as before, and so is one whose commands
+[cannot run from the shared copy](#apps-share_install_pools-when-two-apps-in-one-project-equip-the-same-tool).
 
 Unlike an app's pool, this one sits inside a home its cage can write. It is therefore never mounted
 by its path: the launch holds it open with every link on its path refused, bubblewrap mounts the

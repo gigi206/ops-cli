@@ -1456,6 +1456,7 @@ fn mise_equip_lanes<'a>(
                             // version (see `EquipVerb::InstallMissing`).
                             EquipVerb::InstallMissing {
                                 suggest_project_pool,
+                                env_bin: &prep.userland.env_bin,
                             },
                             &auto_equip,
                             // Lane 2 (project `.mise.toml` tools) runs under the ambient primary —

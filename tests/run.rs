@@ -8390,20 +8390,20 @@ fn a_shared_pool_lets_the_second_app_reuse_what_the_first_installed() {
     // case the grant exists for). The first has nothing to fall back on and installs it; the second
     // finds it on the fallback list and installs nothing.
     //
-    // The discrimination is by install location, not by the tool running: `rg --version` succeeds in
-    // the second app either way, from its own copy or from the first's, so only the absence of a
-    // second copy separates a shared read from a silent re-download. Without the grant this same
-    // shape puts a copy in each pool, which is what
-    // `a_global_apps_project_mise_tool_lands_in_the_per_project_pool` pins. The project's own pool
-    // is turned off, so the other app's is the one place a second copy can be spared from.
+    // The discrimination is by which `rg` runs and where it is installed. The base userland carries
+    // one of its own, so both apps must run the one mise equipped; the second does either way, from
+    // its own copy or from the first's, so only the absence of a second copy separates a shared read
+    // from a silent re-download. Without the grant this same shape puts a copy in each pool, which is
+    // what `a_global_apps_project_mise_tool_lands_in_the_per_project_pool` pins. The project's own
+    // pool is turned off, so the other app's is the one place a second copy can be spared from.
     let project = TmpDir::prefixed("r", "shp-proj");
     let data = TmpDir::prefixed("r", "shp-data");
     let state = TmpDir::prefixed("r", "shp-state");
     std::fs::write(
         project.path().join(".sbx.toml"),
         "[apps]\nshare_install_pools = true\nread_project_pool = false\n\
-         [app.one]\ncmd = [\"sh\", \"-c\", \"rg --version\"]\n\
-         [app.two]\ncmd = [\"sh\", \"-c\", \"rg --version\"]\n",
+         [app.one]\ncmd = [\"sh\", \"-c\", \"command -v rg; rg --version\"]\n\
+         [app.two]\ncmd = [\"sh\", \"-c\", \"command -v rg; rg --version\"]\n",
     )
     .unwrap();
     std::fs::write(
@@ -8462,8 +8462,8 @@ fn a_shared_pool_lets_the_second_app_reuse_what_the_first_installed() {
              {log}"
         );
         assert!(
-            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ripgrep"),
-            "app `{name}` must auto-equip the project's mise.toml tool and run it: {log}"
+            out.status.success() && runs_the_equipped_rg(&String::from_utf8_lossy(&out.stdout)),
+            "app `{name}` must run the `rg` equipped from the project's mise.toml: {log}"
         );
     };
     launch("one");
@@ -8956,9 +8956,11 @@ fn an_app_finds_the_project_tools_sbx_run_installed_without_fetching_them() {
     // An app's `[network]` replaces the project's, so a tool the project's mise file declares from a
     // host only the project allows failed to install at every app launch, and the app never had it.
     // Under `[apps] read_project_pool` the app reads the pool `sbx run` filled. Teeth: `sbx run`
-    // installs an exact-version `npm:` tool under the project's egress, and the app, whose egress
-    // refuses the registry, then runs it with no failed install and no request to the registry.
-    // Skips (never fails) without a sandbox or the network.
+    // installs an exact-version `npm:` tool and an `aqua:` one, which mise puts behind a link, under
+    // the project's egress, and the app, whose egress refuses every host, then runs both with no
+    // failed install and no request to the registry. The base userland carries an `rg` of its own,
+    // so the one that answers is told by its path. Skips (never fails) without a sandbox or the
+    // network.
     let project = TmpDir::prefixed("r", "ppl-proj");
     let data = TmpDir::prefixed("r", "ppl-data");
     let state = TmpDir::prefixed("r", "ppl-state");
@@ -8971,6 +8973,11 @@ fn an_app_finds_the_project_tools_sbx_run_installed_without_fetching_them() {
         cache_reachable(),
         "skipping project pool e2e: the network is unreachable"
     );
+    need_reachable!(
+        common::github_api_has_quota(),
+        "skipping project pool e2e: github's api quota is spent, and the `aqua:` tool resolves its \
+         release through it"
+    );
     // The pool is shared only from a held descriptor, so a bubblewrap without `--bind-fd` shares
     // nothing, by design, and this host lacks the capability rather than the launch getting it wrong.
     let bwrap = std::env::var_os("SBX_BWRAP_BIN").unwrap_or_else(|| "bwrap".into());
@@ -8982,15 +8989,17 @@ fn an_app_finds_the_project_tools_sbx_run_installed_without_fetching_them() {
 
     std::fs::write(
         project.path().join("mise.toml"),
-        "[tools]\n\"npm:cowsay\" = \"1.6.0\"\n",
+        "[tools]\n\"npm:cowsay\" = \"1.6.0\"\n\"aqua:BurntSushi/ripgrep\" = \"16.0.0\"\n",
     )
     .unwrap();
     std::fs::write(
         project.path().join(".sbx.toml"),
         "[apps]\nread_project_pool = true\n\
-         [network]\nmode = \"deny\"\nallow = [\"{GET,HEAD} https://registry.npmjs.org\"]\n\
+         [network]\nmode = \"deny\"\nallow = [\"{GET,HEAD} https://registry.npmjs.org\", \
+         \"{GET,HEAD} https://github.com\", \"{GET,HEAD} https://*.githubusercontent.com\", \
+         \"{GET,HEAD} https://api.github.com\", \"{GET,HEAD} https://mise-versions.jdx.dev\"]\n\
          [packages]\nnode = \"nix:nodejs\"\n\
-         [app.pp]\ncmd = [\"sh\", \"-c\", \"command -v cowsay\"]\n\
+         [app.pp]\ncmd = [\"sh\", \"-c\", \"command -v rg; rg --version; cowsay moo\"]\n\
          [app.pp.network]\nmode = \"deny\"\n",
     )
     .unwrap();
@@ -9014,8 +9023,26 @@ fn an_app_finds_the_project_tools_sbx_run_installed_without_fetching_them() {
     );
     assert!(
         filled.status.success(),
-        "sbx run must install the project's tool under the project's egress: {}",
+        "sbx run must install the project's tools under the project's egress: {}",
         String::from_utf8_lossy(&filled.stderr)
+    );
+    // `sbx run` starts its command whether or not a tool could be installed.
+    let said = String::from_utf8_lossy(&filled.stderr);
+    assert!(
+        !said.contains("Failed to install"),
+        "the project's own tools did not install: {said}"
+    );
+    // The shape under test: mise reaches some versions of a tool directly and others by a link, and
+    // only the second kind can be lost between two cages.
+    let linked = project_trees(data.path()).iter().any(|project| {
+        project
+            .join("home/.local/share/mise/installs")
+            .join("aqua-burnt-sushi-ripgrep/16.0.0/.mise-bins/rg")
+            .is_symlink()
+    });
+    assert!(
+        linked,
+        "mise no longer puts this `rg` behind a link: name a tool it does"
     );
 
     let out = sbx_in(
@@ -9027,12 +9054,12 @@ fn an_app_finds_the_project_tools_sbx_run_installed_without_fetching_them() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        out.status.success() && stdout.contains("cowsay"),
-        "the app must find the tool `sbx run` installed: {stdout}{stderr}"
+        out.status.success() && runs_the_equipped_rg(&stdout) && stdout.contains("< moo >"),
+        "the app must run the tools `sbx run` installed: {stdout}{stderr}"
     );
-    // mise's own failure marks and the registry's host: the launch's equip announcement names the
-    // tool itself, so the tool's name says nothing either way.
-    for mark in ["✗", "Failed to install", "registry.npmjs.org"] {
+    // mise's own failure marks, the registry's host and a copy of the app's own: the launch's equip
+    // announcement names the tool itself, so the tool's name says nothing either way.
+    for mark in ["✗", "Failed to install", "registry.npmjs.org", "installing"] {
         assert!(
             !stderr.contains(mark),
             "the app must not try to fetch a tool the project's pool holds ({mark}): {stderr}"

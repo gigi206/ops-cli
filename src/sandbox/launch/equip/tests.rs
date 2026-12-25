@@ -199,6 +199,7 @@ fn an_interpolated_mise_path_is_one_word_whatever_it_contains() {
         &bash,
         EquipVerb::InstallMissing {
             suggest_project_pool: false,
+            env_bin: &host_env_bin(),
         },
         &tokens,
         None,
@@ -232,6 +233,7 @@ fn wrap_autoequip_passes_tokens_and_command_positionally() {
         &bash,
         EquipVerb::InstallMissing {
             suggest_project_pool: false,
+            env_bin: &host_env_bin(),
         },
         &tokens,
         None,
@@ -244,15 +246,12 @@ fn wrap_autoequip_passes_tokens_and_command_positionally() {
     let script = argv[2].to_string_lossy();
     // mise by absolute path; the slice/shift use the count, not the tokens; the command
     // is exec'd (so it stays the cage's main process) after the tokens are shifted off.
-    assert!(
-        script.contains(
-            "for sbx_t in \"${@:1:2}\"; do '/nix/store/mise/bin/mise' where -- \"$sbx_t\""
-        )
-    );
+    assert!(script.contains("for ((sbx_k = 1; sbx_k <= 2; sbx_k++))"));
+    assert!(script.contains("'/nix/store/mise/bin/mise' where -- \"$sbx_t\""));
     assert!(script.contains("'/nix/store/mise/bin/mise' install -- \"${sbx_missing[@]}\""));
     // The project's lane equips the project's own mise file, so it runs where that file is.
     assert!(!script.contains(MISE_OUTSIDE_PROJECT), "{script}");
-    assert!(script.contains("shift 2;"));
+    assert!(script.contains("shift 4;"));
     assert!(
         script
             .trim_end()
@@ -262,12 +261,21 @@ fn wrap_autoequip_passes_tokens_and_command_positionally() {
         !script.contains("rm -rf"),
         "a hostile token must never be interpolated into the script: {script}"
     );
-    // label, then the tokens, then the command — all positional
-    assert_eq!(argv[3], OsString::from("sbx-mise-equip"));
-    assert_eq!(argv[4], OsString::from("aqua:BurntSushi/ripgrep@latest"));
-    assert_eq!(argv[5], OsString::from("node@20; rm -rf /"));
-    assert_eq!(argv[6], OsString::from("demo-app"));
-    assert_eq!(argv[7], OsString::from("--print"));
+    // label, then the tokens, then the spec each is reinstalled under (its version taken off when
+    // it is one), then the command — all positional
+    assert_eq!(
+        argv[3..],
+        [
+            "sbx-mise-equip",
+            "aqua:BurntSushi/ripgrep@latest",
+            "node@20; rm -rf /",
+            "aqua:BurntSushi/ripgrep",
+            "node@20; rm -rf /",
+            "demo-app",
+            "--print",
+        ]
+        .map(OsString::from)
+    );
 }
 
 /// The project's lane installs only what no installed version satisfies, and a launch with nothing
@@ -335,6 +343,7 @@ fn the_project_lane_installs_only_the_tokens_mise_where_does_not_resolve() {
             &bash,
             EquipVerb::InstallMissing {
                 suggest_project_pool: false,
+                env_bin: &host_env_bin(),
             },
             &tokens,
             None,
@@ -369,6 +378,7 @@ fn the_project_lane_installs_only_the_tokens_mise_where_does_not_resolve() {
         &bash,
         EquipVerb::InstallMissing {
             suggest_project_pool: false,
+            env_bin: &host_env_bin(),
         },
         &tokens,
         None,
@@ -390,6 +400,261 @@ fn the_project_lane_installs_only_the_tokens_mise_where_does_not_resolve() {
         Some(127),
         "a dash-led command is looked up as a program: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A copy another cage installed counts as installed for mise even where it cannot run: its links
+/// and the interpreter its scripts name are at the path that cage sees its pool at. The project's
+/// lane installs such a tool again, at the version the copy has, and leaves alone a copy that runs,
+/// one in its own pool, and one whose version is a name mise would read as something else.
+#[test]
+fn the_project_lane_installs_its_own_copy_of_a_shared_tool_that_does_not_run_here() {
+    let bash = PathBuf::from("/bin/bash");
+    if !bash.is_file() {
+        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+        return;
+    }
+    let dir = crate::testutil::TmpDir::new();
+    // `where -- <token>` and `bin-paths -- <token>` answer from the table: the install and its
+    // directory of commands.
+    crate::testutil::write_executable(
+        &dir.path().join("mise"),
+        "#!/bin/sh\n\
+         case \"$1\" in where|bin-paths) ;; *) echo \"mise $*\" >> \"$SBX_TEST_RECORD\"; exit 0;; esac\n\
+         while read -r token at; do [ \"$token\" = \"$3\" ] && p=$at; done < table\n\
+         [ -n \"$p\" ] || exit 1\n\
+         [ \"$1\" = where ] && echo \"$p\" || echo \"$p/bin\"\n",
+    );
+    let install = |pool: &str, tool: &str, version: &str| {
+        let at = dir
+            .path()
+            .join(pool)
+            .join("installs")
+            .join(tool)
+            .join(version);
+        std::fs::create_dir_all(at.join("bin")).unwrap();
+        at
+    };
+    let gone = Path::new("/opt/sbx/gone/tool");
+    let link = |at: &Path, name: &str, to: &Path| {
+        std::os::unix::fs::symlink(to, at.join("bin").join(name)).unwrap()
+    };
+    let program = |at: &Path, name: &str, body: &str| {
+        crate::testutil::write_executable(&at.join("bin").join(name), body)
+    };
+
+    let linked = install("other", "linked", "1.0.0");
+    link(&linked, "linked", gone);
+    let scripted = install("other", "scripted", "2.1");
+    program(
+        &scripted,
+        "scripted",
+        "#!/opt/sbx/gone/python -E\nimport sys\n",
+    );
+    // One command of two does not run, and its interpreter stands apart from the `#!`.
+    let half = install("other", "half", "3.0.1");
+    program(&half, "a-native", "\u{7f}ELF\0\0");
+    program(&half, "b-script", "#! /opt/sbx/gone/python\n");
+    let runs = install("other", "runs", "4.0");
+    program(&runs, "native", "\u{7f}ELF\0\0");
+    program(&runs, "script", "#!/bin/sh\n");
+    program(&runs, "empty", "");
+    program(&runs, "path-after-two-bytes", "\u{7f}E/opt/sbx/gone/tool\n");
+    link(&runs, "relative", Path::new("native"));
+    std::fs::write(runs.join("bin/notes"), "#!/opt/sbx/gone/python\n").unwrap();
+    let own = install("pool", "own", "5.0");
+    link(&own, "own", gone);
+    let named = install("other", "named", "ref:main");
+    link(&named, "named", gone);
+
+    let table = [
+        ("aqua:example/linked@latest", &linked),
+        ("pipx:scripted[extras=a@b]@2", &scripted),
+        ("npm:half@3", &half),
+        ("github:example/runs@latest", &runs),
+        ("aqua:example/own@latest", &own),
+        ("aqua:example/named@latest", &named),
+    ];
+    let lines = table.map(|(token, at)| {
+        let at = at.strip_prefix(dir.path()).unwrap();
+        format!("{token} {}\n", at.display())
+    });
+    std::fs::write(dir.path().join("table"), lines.concat()).unwrap();
+    let tokens = table.map(|(token, _)| token.to_string());
+    let argv = wrap_mise_equip(
+        Path::new("./mise"),
+        &bash,
+        EquipVerb::InstallMissing {
+            suggest_project_pool: true,
+            env_bin: &host_env_bin(),
+        },
+        &tokens,
+        None,
+        false,
+        vec![OsString::from("/bin/echo"), OsString::from("cmd")],
+    );
+    let out = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(dir.path())
+        .env("SBX_TEST_RECORD", dir.path().join("record"))
+        .env("MISE_DATA_DIR", "pool")
+        .output()
+        .expect("run the generated equip script");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "the equip script failed: {stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "cmd\n", "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("record")).expect("the stand-in's calls"),
+        "mise install --force -- aqua:example/linked@1.0.0 pipx:scripted[extras=a@b]@2.1 \
+         npm:half@3.0.1\n\
+         mise reshim\n"
+    );
+    assert_eq!(stderr.trim_end(), OWN_COPY_NOTE);
+}
+
+/// A shared tool mise names no directory of commands for is left alone: read as a directory, the
+/// empty answer is the root of the cage, whose entries say nothing of the tool.
+#[test]
+fn the_project_lane_looks_nowhere_for_a_shared_tool_without_commands() {
+    let bash = PathBuf::from("/bin/bash");
+    if !bash.is_file() {
+        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+        return;
+    }
+    let dir = crate::testutil::TmpDir::new();
+    crate::testutil::write_executable(
+        &dir.path().join("mise"),
+        "#!/bin/sh\necho \"$1\" >> \"$SBX_TEST_RECORD\"\n\
+         [ \"$1\" != where ] || echo other/installs/demo/1.0.0\n",
+    );
+    let argv = wrap_mise_equip(
+        Path::new("./mise"),
+        &bash,
+        EquipVerb::InstallMissing {
+            suggest_project_pool: true,
+            env_bin: &host_env_bin(),
+        },
+        &["aqua:example/demo@latest".to_string()],
+        None,
+        false,
+        vec![OsString::from("/bin/echo"), OsString::from("cmd")],
+    );
+    let out = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(dir.path())
+        .env("SBX_TEST_RECORD", dir.path().join("record"))
+        .env("MISE_DATA_DIR", "pool")
+        // bash then writes each command it runs to its standard error.
+        .env("SHELLOPTS", "xtrace")
+        .output()
+        .expect("run the generated equip script");
+    let trace = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "the equip script failed: {trace}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("record")).expect("the stand-in's calls"),
+        "where\nbin-paths\nreshim\n"
+    );
+    assert!(trace.contains("bin-paths"), "the trace is on: {trace}");
+    // The one link looked at is the unmatched pattern of the pool's own links.
+    let looked: Vec<&str> = trace
+        .lines()
+        .filter(|line| line.contains(" -L ") && !line.contains("pool/installs/"))
+        .collect();
+    assert_eq!(looked, Vec::<&str>::new(), "{trace}");
+}
+
+/// mise links a tool's commands to the absolute path its install has in the cage that makes it.
+/// The project's lane leaves those links relative, so the pool read at another path leads to the
+/// same files; what leads out of the pool, and what is not a command's link, stays as it is.
+#[test]
+fn the_project_lane_leaves_the_links_of_its_pool_readable_from_another_path() {
+    let bash = PathBuf::from("/bin/bash");
+    if !bash.is_file() {
+        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+        return;
+    }
+    let dir = crate::testutil::TmpDir::new();
+    crate::testutil::write_executable(&dir.path().join("mise"), "#!/bin/sh\n");
+    let pool = dir.path().join("a pool");
+    let install = pool.join("installs/aqua-demo/1.0.0");
+    for made in ["unpacked", ".mise-bins", "bin"] {
+        std::fs::create_dir_all(install.join(made)).unwrap();
+    }
+    std::fs::write(install.join("unpacked/demo"), "demo").unwrap();
+    let link = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at).unwrap();
+    link(
+        &install.join("unpacked/demo"),
+        &install.join(".mise-bins/demo"),
+    );
+    link(&install.join("unpacked/demo"), &install.join("bin/a demo"));
+    // A command that is a file of its own, beside the links.
+    std::fs::write(install.join("bin/file"), "file").unwrap();
+    link(Path::new("/etc/hostname"), &install.join("bin/outside"));
+    link(Path::new("../unpacked/demo"), &install.join("bin/already"));
+    link(
+        Path::new("./1.0.0"),
+        &pool.join("installs/aqua-demo/latest"),
+    );
+    // A directory of commands that is a link is seen under the name it leads to.
+    std::fs::create_dir_all(pool.join("installs/demo/2.0/real/bin")).unwrap();
+    link(Path::new("real/bin"), &pool.join("installs/demo/2.0/bin"));
+    link(
+        &install.join("unpacked/demo"),
+        &pool.join("installs/demo/2.0/real/bin/demo"),
+    );
+
+    let argv = wrap_mise_equip(
+        Path::new("./mise"),
+        &bash,
+        EquipVerb::InstallMissing {
+            suggest_project_pool: false,
+            env_bin: &host_env_bin(),
+        },
+        &["aqua:demo@latest".to_string()],
+        None,
+        false,
+        vec![OsString::from("/bin/true")],
+    );
+    let out = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(dir.path())
+        .env("MISE_DATA_DIR", &pool)
+        .output()
+        .expect("run the generated equip script");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && stderr.is_empty(), "{stderr}");
+    let leads = |at: &str| {
+        std::fs::read_link(pool.join("installs").join(at))
+            .unwrap()
+            .display()
+            .to_string()
+    };
+    let inside = install.join("unpacked/demo").display().to_string();
+    assert_eq!(
+        [
+            "aqua-demo/1.0.0/.mise-bins/demo",
+            "aqua-demo/1.0.0/bin/a demo",
+            "aqua-demo/1.0.0/bin/outside",
+            "aqua-demo/1.0.0/bin/already",
+            "aqua-demo/latest",
+            "demo/2.0/real/bin/demo",
+        ]
+        .map(leads),
+        [
+            "../../../aqua-demo/1.0.0/unpacked/demo",
+            "../../../aqua-demo/1.0.0/unpacked/demo",
+            "/etc/hostname",
+            "../unpacked/demo",
+            "./1.0.0",
+            inside.as_str(),
+        ]
+    );
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::rename(&pool, &elsewhere).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(elsewhere.join("installs/aqua-demo/latest/.mise-bins/demo"))
+            .expect("the link leads to the tool from another path"),
+        "demo"
     );
 }
 
@@ -418,6 +683,7 @@ fn a_failed_project_install_names_the_project_pool_grant_when_asked() {
             &bash,
             EquipVerb::InstallMissing {
                 suggest_project_pool: suggest,
+                env_bin: &host_env_bin(),
             },
             &["core:demo-runtime@2".to_string()],
             None,
@@ -574,7 +840,8 @@ fn wrap_mise_equip_pins_the_app_global_data_dir_for_the_global_lane() {
     // the equip's MISE_DATA_DIR is pinned to the app-global home, quoted, before mise
     assert!(
         script.contains(&format!(
-            "MISE_DATA_DIR='{data_dir}' '/nix/store/mise/bin/mise' -C / use -g"
+            "MISE_DATA_DIR='{data_dir}' MISE_SHARED_INSTALL_DIRS= '/nix/store/mise/bin/mise' -C / \
+             use -g"
         )),
         "the global lane must pin the app-global data dir: {script}"
     );
@@ -588,14 +855,15 @@ fn wrap_mise_equip_pins_the_app_global_data_dir_for_the_global_lane() {
     assert_eq!(argv[4], OsString::from("aqua:example/demo-tool"));
 }
 
-/// A stand-in `mise` (and a stand-in command) that appends the `MISE_DATA_DIR` it was invoked
-/// with to `$SBX_TEST_RECORD`, so a run of the generated script reports the value each half
-/// actually saw rather than the value the script text appears to set.
+/// A stand-in `mise` (and a stand-in command) that appends the `MISE_DATA_DIR` and the shared pools
+/// it was invoked with to `$SBX_TEST_RECORD`, so a run of the generated script reports the values
+/// each half actually saw rather than the values the script text appears to set.
 fn recording_stub(path: &std::path::Path, tag: &str) {
     crate::testutil::write_executable(
         path,
         &format!(
-            "#!/bin/sh\nprintf '{tag}=%s\\n' \"${{MISE_DATA_DIR-unset}}\" >> \"$SBX_TEST_RECORD\"\n"
+            "#!/bin/sh\nprintf '{tag}=%s shared=%s\\n' \"${{MISE_DATA_DIR-unset}}\" \
+             \"$MISE_SHARED_INSTALL_DIRS\" >> \"$SBX_TEST_RECORD\"\n"
         ),
     );
 }
@@ -622,8 +890,13 @@ fn running_the_equip_script_gives_mise_the_pinned_dir_and_the_command_the_ambien
     let pinned = crate::sandbox::binds::mise_app_global_data_dir();
     let tokens = vec!["aqua:example/demo-tool".to_string()];
 
-    // Lane 1 for a global app: pinned. Lane 2 (and every other runtime): no pin.
-    for (pin, expected_mise) in [(Some(pinned.as_str()), pinned.as_str()), (None, ambient)] {
+    // Lane 1 for a global app: pinned, and to that pool alone, so a version a pool of the project
+    // holds is not one the app's home has. Lane 2 (and every other runtime): no pin.
+    let shared = "/opt/sbx/mise-shared/-project/installs";
+    for (pin, expected_mise, expected_shared) in [
+        (Some(pinned.as_str()), pinned.as_str(), ""),
+        (None, ambient, shared),
+    ] {
         let record = dir.path().join("record");
         let _ = std::fs::remove_file(&record);
         // `mise` is named from the fixture the script runs in, the way a launch names a store path:
@@ -642,6 +915,7 @@ fn running_the_equip_script_gives_mise_the_pinned_dir_and_the_command_the_ambien
             .current_dir(dir.path())
             .env("SBX_TEST_RECORD", &record)
             .env("MISE_DATA_DIR", ambient)
+            .env("MISE_SHARED_INSTALL_DIRS", shared)
             .output()
             .expect("run the generated equip script");
         assert!(
@@ -651,13 +925,13 @@ fn running_the_equip_script_gives_mise_the_pinned_dir_and_the_command_the_ambien
         );
         let seen = std::fs::read_to_string(&record).expect("the stubs recorded their env");
         assert!(
-            seen.contains(&format!("mise={expected_mise}\n")),
+            seen.contains(&format!("mise={expected_mise} shared={expected_shared}\n")),
             "mise did not run under {expected_mise}: {seen}"
         );
         // The pin never reaches the exec'd command, which keeps the cage's ambient primary: an
         // agent's own `mise use` after launch must still land where the ambient value says.
         assert!(
-            seen.contains(&format!("cmd={ambient}\n")),
+            seen.contains(&format!("cmd={ambient} shared={shared}\n")),
             "the exec'd command did not keep the ambient primary: {seen}"
         );
     }
@@ -906,6 +1180,7 @@ fn every_mise_script_ends_the_options_before_its_tokens() {
                 &bash,
                 EquipVerb::InstallMissing {
                     suggest_project_pool: false,
+                    env_bin: &host_env_bin(),
                 },
                 &tokens,
                 None,
@@ -988,7 +1263,9 @@ fn mise_upgrade_cmd_pins_the_app_global_pool_only_for_a_global_app() {
             "a failing upgrade fails the cage before its report: {script}"
         );
         assert_eq!(
-            script.contains(&format!("export MISE_DATA_DIR='{data_dir}'; ")),
+            script.contains(&format!(
+                "export MISE_DATA_DIR='{data_dir}'; unset MISE_SHARED_INSTALL_DIRS; "
+            )),
             pinned,
             "only a global app's installs live in the app-global pool: {script}"
         );
@@ -1311,6 +1588,7 @@ fn the_equip_preambles_change_nothing_of_the_commands_environment() {
             "install",
             mise(EquipVerb::InstallMissing {
                 suggest_project_pool: false,
+                env_bin: &host_env_bin(),
             }),
         ),
         ("pin", mise(EquipVerb::PinGlobally)),

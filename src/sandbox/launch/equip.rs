@@ -26,7 +26,7 @@ const MISE_ROLL_FLAG: &str = "--bump";
 
 /// What an equip script asks mise to do with the tokens it is handed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EquipVerb {
+pub(super) enum EquipVerb<'a> {
     /// `mise use -g --pin` every token ([`MISE_EQUIP_VERB`]): the app's `[packages] mise:` lane,
     /// whose pin lives in the cage's own config and moves only on `sbx upgrade`.
     PinGlobally,
@@ -46,11 +46,57 @@ pub(super) enum EquipVerb {
     /// a tool resolved from a shared pool into a pool that installs nothing would otherwise stay off
     /// the `PATH`.
     ///
+    /// A copy `mise where` finds outside the cage's own pool is one another cage installed, at a
+    /// path of its own. mise records that path in some of what it installs: the links of an `aqua:`
+    /// tool's `.mise-bins`, those of a `pipx:` tool's `bin`, the interpreter named by the scripts of
+    /// the latter. Read at another path they lead nowhere, while mise counts the tool as installed:
+    /// it neither installs it nor finds it. So a copy one of whose commands cannot run here is
+    /// installed again, in the cage's own pool, at the version the copy has. And the links of the
+    /// cage's own pool are made relative ([`relative_pool_links`]), so a cage that reads it seldom
+    /// has to.
+    ///
     /// `suggest_project_pool` is set for a global app that does not read the pool `sbx run` fills.
     /// Such an app fetches the project's tools under its own egress, which usually refuses their
     /// hosts, and the failure mise prints names a URL, not the remedy: when the install fails, the
     /// script then prints [`PROJECT_POOL_HINT`].
-    InstallMissing { suggest_project_pool: bool },
+    ///
+    /// `env_bin` is the coreutils `env`, whose siblings the script calls.
+    InstallMissing {
+        suggest_project_pool: bool,
+        env_bin: &'a Path,
+    },
+}
+
+/// What a launch prints before it installs its own copy of a tool another cage installed.
+const OWN_COPY_NOTE: &str = "sbx: note: a tool installed by another sandbox of this project does \
+     not run in this one; installing its own copy";
+
+/// The lines of a script that make the links of the cage's own mise pool relative.
+///
+/// mise links an `aqua:` tool's `.mise-bins` and a `pipx:` tool's `bin` to the absolute path the
+/// install has in the cage that makes it. Another cage reads the pool at another path
+/// (`[apps] share_install_pools`, `[apps] read_project_pool`), where such a link leads nowhere.
+/// Relative, it leads to the same file from both.
+///
+/// Only a link into the pool itself is rewritten, and only one that sits where mise puts it: a
+/// version alias (`latest`) or a `bin` that is a link reaches a directory seen under its own name.
+/// `readlink` and `ln` are called by absolute path, for the reason [`wrap_flake_equip`] gives, and
+/// a pool with nothing to rewrite costs one process.
+pub(super) fn relative_pool_links(env_bin: &Path) -> String {
+    let sibling = |name| shell_quote(&env_bin.with_file_name(name).to_string_lossy());
+    let (readlink, ln) = (sibling("readlink"), sibling("ln"));
+    format!(
+        "sbx_d=\"${{MISE_DATA_DIR:-$HOME/.local/share/mise}}\"; sbx_l=()\n\
+         for sbx_f in \"$sbx_d\"/installs/*/*/{{.mise-bins,bin}}/*; do\n\
+         [ -L \"$sbx_f\" ] && [ ! -L \"${{sbx_f%/*}}\" ] && [ ! -L \"${{sbx_f%/*/*}}\" ] && sbx_l+=(\"$sbx_f\")\n\
+         done\n\
+         if [ \"${{#sbx_l[@]}}\" -gt 0 ]; then\n\
+         mapfile -t sbx_to <<< \"$({readlink} -- \"${{sbx_l[@]}}\")\"\n\
+         [ \"${{#sbx_to[@]}}\" -eq \"${{#sbx_l[@]}}\" ] && for sbx_k in \"${{!sbx_l[@]}}\"; do\n\
+         case \"${{sbx_to[sbx_k]}}\" in \"$sbx_d\"/installs/*)\n\
+         {ln} -sfn -- \"../../../${{sbx_to[sbx_k]#\"$sbx_d\"/installs/}}\" \"${{sbx_l[sbx_k]}}\" 1>&2;;\n\
+         esac; done; fi\n"
+    )
 }
 
 /// What a global app's launch prints when it could not install a tool of the project's mise file:
@@ -98,7 +144,7 @@ pub(super) fn equip_announcement(tokens: &[String]) -> String {
 /// `mise use -g` pins them there). The cage's ambient primary for a global app is the *per-project*
 /// pool, which does not hold them, so a plain `mise upgrade` there would find nothing and silently
 /// roll nothing — a regression of a shipped command. So for a global app the roll is pinned to the
-/// app-global pool via an exported `MISE_DATA_DIR=<app-global>`; other runtimes have a single pool
+/// app-global pool ([`mise_pool_pin`]); other runtimes have a single pool
 /// (the home), already the ambient primary. The tokens ride `"$@"` positionally and the two
 /// interpolated values go through [`shell_quote`], and the tokens follow a `--` so none reads as an
 /// option to mise. Both values are sbx's own — the mise path it
@@ -157,10 +203,14 @@ fn mise_outside_project(mise: &Path) -> String {
 
 /// The `export MISE_DATA_DIR=…; ` a script opens with so its mise reads the pool the launch
 /// equipped: the app-global one for a global app, nothing for the runtimes whose ambient primary
-/// already is that pool.
+/// already is that pool. The pools the cage reads beside it are left out, as the launch's equip
+/// leaves them out: a version one of them holds is not one this pool has.
 fn mise_pool_pin(runtime: binds::Runtime) -> String {
     match binds::app_equip_data_dir(runtime) {
-        Some(data_dir) => format!("export MISE_DATA_DIR={}; ", shell_quote(&data_dir)),
+        Some(data_dir) => format!(
+            "export MISE_DATA_DIR={}; unset MISE_SHARED_INSTALL_DIRS; ",
+            shell_quote(&data_dir)
+        ),
         None => String::new(),
     }
 }
@@ -355,8 +405,9 @@ fn disabled_mise_tools(env: &[(String, String)]) -> Vec<&str> {
 /// leaving an interactive `sbx run`'s pty job control unchanged. [`EquipVerb::PinGlobally`] runs
 /// `mise use -g --pin <tokens>`; [`EquipVerb::InstallMissing`] asks `mise where` about each token
 /// and runs `mise install` on those it does not resolve, and runs no install at all when it
-/// resolves every one, since mise reads an empty list as "the whole config"; a `mise reshim`
-/// follows either way, for the reason [`EquipVerb::InstallMissing`] gives. The verb is an
+/// resolves every one, since mise reads an empty list as "the whole config"; the copies of another
+/// cage that do not run here are installed again, and a `mise reshim`
+/// follows either way, for the reasons [`EquipVerb::InstallMissing`] gives. The verb is an
 /// sbx-chosen literal interpolated **unquoted**, because `use -g` has to reach mise as two words;
 /// the tokens and the command ride `"$@"` positionally, and the mise path goes through
 /// [`shell_quote`], so a token from an untrusted config can never inject shell. The tokens follow a
@@ -375,6 +426,9 @@ fn disabled_mise_tools(env: &[(String, String)]) -> Vec<&str> {
 /// `mise_data_dir`, when `Some`, pins **only the equip step's** `MISE_DATA_DIR` (the exec'd command
 /// keeps the cage's ambient value). This is how a global app's Lane-1 `mise use -g` installs an app
 /// package into the app-global home pool while the ambient primary is the per-project pool. The
+/// step then reads that pool alone, `MISE_SHARED_INSTALL_DIRS` emptied: the app's packages follow
+/// its home into every project, and mise would count one as installed for finding it in a pool only
+/// this project's cages read. The
 /// value is an sbx-owned fixed cage path ([`binds::mise_app_global_data_dir`]) and it is quoted
 /// through [`shell_quote`] rather than wrapped in a pair of literal quotes, so the assignment holds
 /// whatever the path turns out to contain instead of holding because of what it contains today.
@@ -414,7 +468,10 @@ pub(super) fn wrap_mise_equip(
 ) -> Vec<OsString> {
     let n = tokens.len();
     let data_dir_prefix = match mise_data_dir {
-        Some(dir) => format!("MISE_DATA_DIR={} ", shell_quote(dir)),
+        Some(dir) => format!(
+            "MISE_DATA_DIR={} MISE_SHARED_INSTALL_DIRS= ",
+            shell_quote(dir)
+        ),
         None => String::new(),
     };
     let mise = match outside_project {
@@ -472,29 +529,63 @@ pub(super) fn wrap_mise_equip(
              done\n"
         )
     };
+    // The spec each token is installed again under, at the version a copy of another cage has.
+    let locators: Vec<String> = match verb {
+        EquipVerb::PinGlobally => Vec::new(),
+        EquipVerb::InstallMissing { .. } => tokens
+            .iter()
+            .map(|token| crate::sandbox::packages::without_version(token))
+            .collect(),
+    };
     let equip = match verb {
         EquipVerb::PinGlobally => {
             format!("{data_dir_prefix}{mise} {MISE_EQUIP_VERB} -- \"${{@:1:{n}}}\" 1>&2")
         }
         EquipVerb::InstallMissing {
             suggest_project_pool,
+            env_bin,
         } => {
             let hint = match suggest_project_pool {
                 true => format!(" || echo {} 1>&2", shell_quote(PROJECT_POOL_HINT)),
                 false => String::new(),
             };
+            // `mise bin-paths` names the directories a tool's commands are in; for a tool it names
+            // none for, the copy is left alone. A command is taken not to run when it is a link to
+            // nothing, or a script whose interpreter is not there.
+            // The version is a name the other cage chose: one that is not a plain version is left
+            // alone, as the repair above leaves it.
             format!(
-                "sbx_missing=(); for sbx_t in \"${{@:1:{n}}}\"; do \
-                 {data_dir_prefix}{mise} where -- \"$sbx_t\" >/dev/null 2>&1 || sbx_missing+=(\"$sbx_t\"); done; \
+                "sbx_d=\"${{MISE_DATA_DIR:-$HOME/.local/share/mise}}\"; sbx_missing=(); sbx_own=()\n\
+                 for ((sbx_k = 1; sbx_k <= {n}; sbx_k++)); do\n\
+                 sbx_t=\"${{!sbx_k}}\"\n\
+                 sbx_p=\"$({mise} where -- \"$sbx_t\" 2>/dev/null)\" || {{ sbx_missing+=(\"$sbx_t\"); continue; }}\n\
+                 case \"$sbx_p\" in ''|\"$sbx_d\"/*) continue;; esac\n\
+                 case \"${{sbx_p##*/}}\" in ''|*[!0-9A-Za-z._+-]*) continue;; esac\n\
+                 sbx_n=; mapfile -t sbx_l <<< \"$({mise} bin-paths -- \"$sbx_t\" 2>/dev/null)\"\n\
+                 for sbx_b in \"${{sbx_l[@]}}\"; do [ -n \"$sbx_b\" ] || continue; for sbx_f in \"$sbx_b\"/*; do\n\
+                 if [ -L \"$sbx_f\" ] && [ ! -e \"$sbx_f\" ]; then sbx_n=1; break 2; fi\n\
+                 [ -f \"$sbx_f\" ] && [ -x \"$sbx_f\" ] && [ -r \"$sbx_f\" ] || continue\n\
+                 sbx_v=; read -r -N 2 sbx_v < \"$sbx_f\"; [ \"$sbx_v\" = '#!' ] || continue\n\
+                 read -r -n 4096 sbx_v sbx_c _ < \"$sbx_f\"; sbx_v=\"${{sbx_v#??}}\"; sbx_v=\"${{sbx_v:-$sbx_c}}\"\n\
+                 case \"$sbx_v\" in /*) [ -e \"$sbx_v\" ] || {{ sbx_n=1; break 2; }};; esac\n\
+                 done; done\n\
+                 [ -z \"$sbx_n\" ] || {{ sbx_b=$(({before_locators} + sbx_k)); sbx_own+=(\"${{!sbx_b}}@${{sbx_p##*/}}\"); }}\n\
+                 done\n\
                  if [ \"${{#sbx_missing[@]}}\" -gt 0 ]; then \
-                 {data_dir_prefix}{mise} install -- \"${{sbx_missing[@]}}\" 1>&2{hint}; fi; \
-                 {data_dir_prefix}{mise} reshim 1>&2"
+                 {mise} install -- \"${{sbx_missing[@]}}\" 1>&2{hint}; fi\n\
+                 if [ \"${{#sbx_own[@]}}\" -gt 0 ]; then echo {note} 1>&2; \
+                 {mise} install --force -- \"${{sbx_own[@]}}\" 1>&2; fi\n\
+                 {links}{mise} reshim 1>&2",
+                before_locators = n + 3 * m,
+                mise = format_args!("{data_dir_prefix}{mise}"),
+                note = shell_quote(OWN_COPY_NOTE),
+                links = relative_pool_links(env_bin),
             )
         }
     };
     let script = format!(
         "{repair}{equip}; shift {shifted}; {exec}",
-        shifted = n + 3 * m,
+        shifted = n + 3 * m + locators.len(),
         exec = crate::sandbox::binds::EXEC_COMMAND,
     );
     let mut out = vec![
@@ -502,11 +593,13 @@ pub(super) fn wrap_mise_equip(
         OsString::from("-c"),
         OsString::from(script),
         // `$0` — a label; the tokens are `$1..$n`, then one `(locator, key, display name)`
-        // triple per repaired `pipx:` token; the command is what remains after `shift`.
+        // triple per repaired `pipx:` token, then the project lane's locators, one per token; the
+        // command is what remains after `shift`.
         OsString::from("sbx-mise-equip"),
     ];
     out.extend(tokens.iter().map(OsString::from));
     out.extend(repairs.into_iter().flatten().map(OsString::from));
+    out.extend(locators.into_iter().map(OsString::from));
     out.extend(cmd);
     out
 }

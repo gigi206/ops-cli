@@ -59,8 +59,10 @@ left as it is, so `node = "20"` keeps running the 20.x it has when a newer 20.x 
 mise resolves a tool handed to `install` by name against the newest release, so each one is
 first asked of `mise where`, which answers from what is installed, in the cage's own pool and in
 any pool it reads (see [`[apps] read_project_pool`](packages#apps-read_project_pool-when-an-app-needs-the-tools-the-projects-shell-installed)); only the tools it does not
-resolve reach `mise install`, and a launch where none is missing runs no install at all. A launch
-therefore never moves a version: [`sbx upgrade mise`](../housekeeping/upgrade#the-projects-own-mise-tools)
+resolve reach `mise install`, and a launch where none is missing runs no install at all. A copy
+found in a pool the cage only reads is installed again in its own, at the same version, when its
+commands [cannot run there](packages#apps-share_install_pools-when-two-apps-in-one-project-equip-the-same-tool).
+A launch therefore never moves a version: [`sbx upgrade mise`](../housekeeping/upgrade#the-projects-own-mise-tools)
 does, in each home that keeps a copy.
 
 When an entry lists several versions of a tool, sbx equips the first one only, for a `nix:` tool as

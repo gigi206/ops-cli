@@ -146,6 +146,7 @@ fn the_project_tools_roll_trusts_the_file_and_schedules_no_deletion_in_a_global_
             runtime,
             Path::new("./mise"),
             &bash,
+            Path::new("/usr/bin/env"),
             Path::new("/demo/project"),
             &tokens,
             mode,
@@ -166,6 +167,47 @@ fn the_project_tools_roll_trusts_the_file_and_schedules_no_deletion_in_a_global_
             std::fs::read_to_string(&record).expect("the stand-in recorded its call"),
             format!("{called}\n")
         );
+    }
+}
+
+/// A roll leaves the links of what it installed relative, so an app that reads the pool at another
+/// path runs the version it moved to, and exits as mise did. A dry run writes nothing.
+#[test]
+fn the_project_tools_roll_leaves_its_links_readable_from_another_path() {
+    let bash = PathBuf::from("/bin/bash");
+    if !bash.is_file() {
+        skip_incapable!("skipping project tools roll run: no /bin/bash on this host");
+        return;
+    }
+    let dir = crate::testutil::TmpDir::new();
+    crate::testutil::write_executable(&dir.path().join("mise"), "#!/bin/sh\nexit 7\n");
+    let install = dir.path().join("installs/aqua-demo/1.0.0");
+    std::fs::create_dir_all(install.join(".mise-bins")).unwrap();
+    let absolute = install.join("demo");
+    let link = install.join(".mise-bins/demo");
+    std::os::unix::fs::symlink(&absolute, &link).unwrap();
+    for (mode, leads) in [
+        (RollMode::DryRun, absolute.as_path()),
+        (RollMode::Apply, Path::new("../../../aqua-demo/1.0.0/demo")),
+    ] {
+        let argv = project_tools_upgrade_cmd(
+            binds::Runtime::ProjectDefault,
+            Path::new("./mise"),
+            &bash,
+            Path::new("/usr/bin/env"),
+            Path::new("/demo/project"),
+            &["aqua:demo@latest".to_string()],
+            mode,
+        );
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(dir.path())
+            .env("MISE_DATA_DIR", dir.path())
+            .output()
+            .expect("run the generated roll script");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(7), "mise's own status: {said}");
+        assert_eq!(std::fs::read_link(&link).unwrap(), leads, "{said}");
     }
 }
 

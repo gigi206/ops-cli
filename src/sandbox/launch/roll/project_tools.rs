@@ -114,13 +114,18 @@ pub(crate) fn app_rolls_project_tools(cfg: &Resolved, name: &str) -> bool {
 /// scheduling any deletion there; the other homes keep their state and their pool together and keep
 /// mise's default.
 ///
-/// The tokens ride `"$@"` after a `--`, and the two interpolated values, the mise path and the
+/// A roll that applies ends by making the links of what it installed relative, as a launch's equip
+/// does ([`super::super::equip::relative_pool_links`]), so the apps that read this pool run the version it moved to
+/// without a launch in between. The script exits with mise's own status.
+///
+/// The tokens ride `"$@"` after a `--`, and the interpolated values, the paths and the
 /// project directory, go through `shell_quote`, so a token from the project's file reaches mise
 /// as a tool and never as shell or as an option.
 pub(super) fn project_tools_upgrade_cmd(
     runtime: binds::Runtime,
     mise: &Path,
     bash: &Path,
+    env_bin: &Path,
     project: &Path,
     tokens: &[String],
     mode: RollMode,
@@ -130,13 +135,14 @@ pub(super) fn project_tools_upgrade_cmd(
         binds::Runtime::GlobalApp(_) => "export MISE_UPGRADE_AUTO_PRUNE=0; ",
         _ => "",
     };
-    let dry = match mode {
-        RollMode::Apply => "",
-        RollMode::DryRun => " --dry-run",
+    let (dry, links) = match mode {
+        RollMode::Apply => ("", super::super::equip::relative_pool_links(env_bin)),
+        RollMode::DryRun => (" --dry-run", String::new()),
     };
     let project = shell_quote(&project.to_string_lossy());
     let script = format!(
-        "export MISE_TRUSTED_CONFIG_PATHS={project}; {prune}{} -C {project} upgrade{dry} -- \"$@\"",
+        "export MISE_TRUSTED_CONFIG_PATHS={project}; {prune}{} -C {project} upgrade{dry} -- \"$@\"; \
+         sbx_rc=$?\n{links}exit \"$sbx_rc\"",
         shell_quote(&mise.to_string_lossy()),
     );
     let mut cmd = vec![
@@ -302,6 +308,7 @@ pub(crate) fn upgrade_project_tools(
             runtime,
             &prep.userland.mise_bin,
             &prep.userland.shell_bin,
+            &prep.userland.env_bin,
             &prep.cwd,
             &tokens,
             mode,
