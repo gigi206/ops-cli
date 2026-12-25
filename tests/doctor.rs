@@ -165,6 +165,10 @@ fn doctor_prints_the_preflight_structure() {
 
 /// A mise shim named `bwrap` ahead on `PATH` is not the engine: the next one is, and where the shim
 /// is all there is, the engine is missing and the shim is named with the reason.
+///
+/// The next one is a program of the fixture's, which the engine's check takes on its owner and its
+/// mode without running it: that check then names it on every host, whatever the checks after it
+/// make of a `bwrap` that sandboxes nothing.
 #[test]
 fn a_mise_shim_is_never_the_sandbox_engine() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -178,13 +182,20 @@ fn a_mise_shim_is_never_the_sandbox_engine() {
     let shim = shims.join("bwrap");
     std::os::unix::fs::symlink(&mise, &shim).unwrap();
     let shim = shim.display().to_string();
+    let next = tools.path().join("bin").join("bwrap");
+    std::fs::create_dir(tools.path().join("bin")).unwrap();
+    common::write_executable(&next, "#!/bin/sh\nexit 0\n");
     let mut ahead = shims.clone().into_os_string();
     ahead.push(":");
-    ahead.push(std::env::var_os("PATH").unwrap_or_default());
+    ahead.push(tools.path().join("bin"));
     for (path, alone) in [(ahead, false), (shims.into_os_string(), true)] {
         let out = sbx()
             .arg("doctor")
+            // Not where the suite runs: a program of the current project's is no engine either.
+            .current_dir(data.path())
             .env("XDG_DATA_HOME", data.path())
+            // An engine named there is taken before any is looked for on `PATH`.
+            .env_remove("SBX_BWRAP_BIN")
             .env("PATH", path)
             .output()
             .expect("spawn sbx doctor");
@@ -192,11 +203,20 @@ fn a_mise_shim_is_never_the_sandbox_engine() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let engine = the_check(&stdout, "bubblewrap");
         assert!(!engine.text.contains(&shim), "{stdout}");
-        if alone && !cfg!(feature = "bundled-bwrap") {
+        if cfg!(feature = "bundled-bwrap") {
+            continue;
+        }
+        if alone {
             assert_eq!(engine.tag, "FAIL", "{stdout}");
             assert!(
                 stderr.contains(&format!("{shim} is a mise shim")),
                 "{stderr}"
+            );
+        } else {
+            assert_eq!(engine.tag, "ok", "{stdout}");
+            assert!(
+                engine.text.contains(&next.display().to_string()),
+                "the program behind the shim is the engine: {stdout}"
             );
         }
     }
@@ -700,7 +720,8 @@ fn doctor_json_carries_every_check_the_report_prints() {
     };
 
     let human = common::stdout_of(&run(false));
-    let doc = common::json_of(&run(true));
+    let out = run(true);
+    let doc = document(&out);
 
     let checks = doc["checks"]
         .as_array()
@@ -728,9 +749,16 @@ fn doctor_json_carries_every_check_the_report_prints() {
             c["status"]
         );
     }
-    // `ok` is the single boolean a gate reads, and it must agree with the exit status the human
-    // run would have taken: no remediation means nothing is missing. The list is read as one, so a
-    // document that lost it is not taken for a failing run that has nothing to say.
+}
+
+/// The document a `doctor --json` run printed, its `ok` and its exit status asserted to agree with
+/// what it says is missing.
+///
+/// A gate reads one or the other, and no remediation means nothing is missing. The list is read as
+/// one, so a document that lost it is not taken for a failing run that has nothing to say.
+#[track_caller]
+fn document(out: &Output) -> serde_json::Value {
+    let doc = common::json_of(out);
     let remediation = doc["remediation"]
         .as_array()
         .unwrap_or_else(|| panic!("a remediation array: {doc:#}"));
@@ -739,6 +767,32 @@ fn doctor_json_carries_every_check_the_report_prints() {
         Some(remediation.is_empty()),
         "`ok` must mean `remediation` is empty: {doc:#}"
     );
+    assert_eq!(
+        out.status.code(),
+        Some(if remediation.is_empty() { 0 } else { 1 }),
+        "the exit status must say what `ok` says: {doc:#}"
+    );
+    doc
+}
+
+/// The document of a host with a prerequisite missing says so in `ok` and in the exit status, which
+/// is all a gate that parses nothing reads. A refused engine is one on every host.
+#[test]
+fn doctor_json_fails_where_a_prerequisite_is_missing() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let data = TmpDir::new("dr");
+    let bin_dir = TmpDir::new("dr");
+    let nix = bin_dir.path().join("nix");
+    std::fs::write(&nix, "#!/bin/sh\nexit 0\n").expect("write the override nix");
+    std::fs::set_permissions(&nix, std::fs::Permissions::from_mode(0o777))
+        .expect("make it world-writable");
+    let out = sbx()
+        .args(["doctor", "--json"])
+        .env("SBX_NIX_BIN", &nix)
+        .env("XDG_DATA_HOME", data.path())
+        .output()
+        .expect("run sbx doctor --json");
+    assert_eq!(document(&out)["ok"].as_bool(), Some(false));
 }
 
 #[test]
