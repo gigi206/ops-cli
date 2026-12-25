@@ -1202,10 +1202,8 @@ fn a_listing_across_sessions_names_a_session_that_did_not_answer() {
     let named = format!("session {pid} did not answer in full");
     for (args, nothing) in [
         (&["proc", "pending"][..], "no exec is parked"),
-        (&["proc", "pending", "--json"][..], "\"id\""),
         (&["proc", "rules"][..], "no live session rules"),
         (&["net", "pending"][..], "pending egress requests"),
-        (&["net", "pending", "--json"][..], "\"id\""),
         (
             &["net", "rules", "--source", "session"][..],
             "no rules declared",
@@ -1230,6 +1228,31 @@ fn a_listing_across_sessions_names_a_session_that_did_not_answer() {
         assert!(
             !stdout.contains(nothing),
             "{args:?} says nothing is there while a session did not answer: {stdout}"
+        );
+    }
+
+    // A document holds no such line: it is the empty list, and the code and the name beside it are
+    // what tell it from the list of a session that holds nothing.
+    for (args, list) in [
+        (["proc", "pending", "--json"], "parked"),
+        (["net", "pending", "--json"], "pending"),
+    ] {
+        let out = common::isolated_sbx("")
+            .args(args)
+            .current_dir(&project)
+            .env("XDG_DATA_HOME", data.path())
+            .output()
+            .expect("run the listing");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&named),
+            "{args:?} names the session: {stderr}"
+        );
+        assert_eq!(
+            common::json_of(&out),
+            serde_json::json!({ list: [] }),
+            "{args:?}"
         );
     }
 
@@ -2066,6 +2089,10 @@ fn serve_task_socket(data: &Path, pid: u32, socket: &str, answer: fn(&str) -> St
 /// What a task verb names on stderr is written out. An operation, an invocation id, a session id
 /// and a `KEY=VALUE` are what the caller typed, and a line break in one would start a line of its
 /// own that reads as sbx's.
+///
+/// Each row's exit is asserted with its words: 2 for a name that names nothing and for a value of the
+/// wrong shape, 1 for an operation that is not running and for one a session could not say it
+/// declares, 0 for a name the sessions answered to.
 #[test]
 fn what_a_task_verb_names_is_written_out() {
     let dir = TmpDir::new("l");
@@ -2098,36 +2125,48 @@ fn what_a_task_verb_names_is_written_out() {
         serve_task_socket(data, standin.pid(), "control.sock", inventory);
     }
 
-    let rows: [(&str, Vec<&str>); 8] = [
+    let rows: [(i32, &str, Vec<&str>); 8] = [
         (
+            2,
             "is not a session id",
             vec!["task", "ls", "--session", &typed],
         ),
-        ("is not an invocation id", vec!["task", "result", &typed]),
-        ("is not KEY=VALUE", vec!["task", "run", "--param", &typed]),
+        (2, "is not an invocation id", vec!["task", "result", &typed]),
         (
+            2,
+            "is not KEY=VALUE",
+            vec!["task", "run", "--param", &typed],
+        ),
+        (
+            2,
             "no operation `",
             vec!["task", "status", &typed, "--session", &pids[0]],
         ),
         (
+            2,
             "nothing here is called",
             vec!["task", "show", &typed, "--session", &pids[0]],
         ),
         (
+            1,
+            // A name to be told as undeclared needs a list it is missing from. No session of sbx's
+            // holds this empty one: a plane is only started for a session that declares something.
             "is not running",
             vec!["task", "stop", &typed, "--session", &pids[1]],
         ),
         (
+            1,
             "could not list what it declares",
             vec!["task", "status", &typed, "--session", &pids[2]],
         ),
         (
+            0,
             "is also declared in session(s)",
             vec!["task", "show", &typed],
         ),
     ];
     let mut failures = Vec::new();
-    for (phrase, args) in &rows {
+    for (code, phrase, args) in &rows {
         let out = run_view(
             Command::new(env!("CARGO_BIN_EXE_sbx"))
                 .args(args)
@@ -2135,8 +2174,9 @@ fn what_a_task_verb_names_is_written_out() {
                 .env_remove("SBX_TASK_SOCKET"),
         );
         let err = String::from_utf8_lossy(&out.stderr);
-        if !err.contains(phrase) || err.lines().any(|line| line.starts_with(forged)) {
-            failures.push(format!("{phrase}: {err}"));
+        let written_out = err.contains(forged) && !err.lines().any(|line| line.starts_with(forged));
+        if out.status.code() != Some(*code) || !err.contains(phrase) || !written_out {
+            failures.push(format!("{phrase}: exit {:?}: {err}", out.status.code()));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));

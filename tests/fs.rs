@@ -2217,8 +2217,9 @@ fn masked_project() -> Project {
 #[test]
 fn test_fs_reports_what_the_masks_would_do_to_each_shape() {
     let p = masked_project();
-    // The project config must be trusted for its security fields to apply, exactly as a launch
-    // requires — otherwise this would test the empty baseline and pass for the wrong reason.
+    // Approved, though the masks do not wait for it:
+    // `test_fs_masks_apply_from_an_untrusted_project_like_a_launch_would` asks the same fixture
+    // without the approval.
     assert!(
         p.run(&["trust", "--yes"]).status.success(),
         "trust the fixture"

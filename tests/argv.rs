@@ -613,12 +613,13 @@ fn a_name_only_verb_refuses_an_option_in_the_name_slot() {
 const FORGED: &str = "sbx: note: forged";
 
 /// The rows of `cases` that were not refused at the usage exit in the words given, or whose refusal
-/// let a line start with [`FORGED`], each named with its exit and its output.
+/// left the value out or let a line start with [`FORGED`], each named with its exit and its output.
 fn refusals_that_forge(cases: &[(&[&str], &str)], home: &Path) -> Vec<String> {
     let mut wrong = Vec::new();
     for (args, refusal) in cases {
         let (code, out) = run(args, home);
-        if code != 2 || !out.contains(refusal) || out.lines().any(|l| l.starts_with(FORGED)) {
+        let written_out = out.contains(FORGED) && !out.lines().any(|l| l.starts_with(FORGED));
+        if code != 2 || !out.contains(refusal) || !written_out {
             wrong.push(format!("`sbx {args:?}` (exit {code}):\n{out}"));
         }
     }
@@ -872,7 +873,8 @@ fn a_value_read_before_a_launch_is_written_out() {
     let mut wrong = Vec::new();
     let mut check = |args: &[&str], env: &[(&str, &str)], refusal: &str| {
         let (code, out) = run_env(args, home.path(), env);
-        if code != 2 || !out.contains(refusal) || out.lines().any(|l| l.starts_with(mark)) {
+        let written_out = out.contains(mark) && !out.lines().any(|l| l.starts_with(mark));
+        if code != 2 || !out.contains(refusal) || !written_out {
             wrong.push(format!("`sbx {args:?}` with {env:?} (exit {code}):\n{out}"));
         }
     };

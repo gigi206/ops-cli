@@ -67,8 +67,9 @@ fn first_difference(got: &[u8], want: &[u8]) -> Option<usize> {
     })
 }
 
-/// Two sessions in one log, the way a reused pid leaves them.
-const HEAD_OLD: &str = "=== sbx session 4242 started=1699999000 ===\n";
+/// Two sessions in one log, the way a reused pid leaves them, started on two different days: a note
+/// that took the older header for the last one names another date.
+const HEAD_OLD: &str = "=== sbx session 4242 started=1699900000 ===\n";
 const HEAD_NEW: &str = "=== sbx session 4242 started=1700000100 ===\n";
 const OLD_BODY: &str = "old-1\nold-2\n";
 const NEW_BODY: &str = "new-1\nnew-2\nnew-3\n";
@@ -298,7 +299,7 @@ fn a_session_past_the_window_reads_the_same_and_still_names_its_date() {
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(out(&o), "chatty line 19998\nchatty line 19999\n");
     assert!(
-        !err(&o).contains("started ?"),
+        err(&o).lines().any(|l| l == NOTE),
         "the note must still name the date for a session bigger than the window: {}",
         err(&o)
     );
@@ -351,7 +352,7 @@ fn a_session_longer_than_the_window_is_streamed_from_its_own_header() {
         session.len()
     );
     assert!(
-        !err(&o).contains("started ?"),
+        err(&o).lines().any(|l| l == NOTE),
         "the same forward pass names the date: {}",
         err(&o)
     );
