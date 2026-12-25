@@ -968,7 +968,25 @@ pub(crate) fn reason_in_words(reason: &str) -> &'static str {
             "the body is above the ceiling for one a signer is told the digest of \
              (`[network] body_max_mb` moves it)"
         }
-        "bad-request" => "the request could not be forwarded as it was written",
+        "bad-request:head" => {
+            "no request could be read: its head was cut short, too long or malformed, or the program \
+             refused the certificate sbx presents"
+        }
+        _ if reason == "bad-request" || reason.starts_with("bad-request:") => {
+            "the request could not be forwarded as it was written"
+        }
+        "http2-handshake" => {
+            "the program and sbx agreed on no HTTP/2 connection: it speaks only HTTP/1.1, refused \
+             the certificate sbx presents, or stopped answering"
+        }
+        "http2-required" => {
+            "the program did not ask for HTTP/2, the only version `[network] http2` lets it reach \
+             this host with"
+        }
+        "http2-stream-cap" => {
+            "the program already had as many requests open on this HTTP/2 connection as the proxy \
+             serves at once"
+        }
         "by-mismatch" => "the destination is held for named programs, and another one asked for it",
         "ip-literal" => "the target is an address with no name, which only a `tcp://` rule opens",
         "method-not-allowed" => "the request names no destination the proxy can forward it to",
@@ -1719,7 +1737,7 @@ mod tests {
         // A category with no sentence would tell the fallback's vague one, and call a failure a
         // refusal. The fallback covers one added later, but every token that exists today must be
         // spelled out.
-        for reason in [
+        let mut unspoken = vec![
             "denied-default",
             "denied-by-rule",
             "denied-method",
@@ -1737,6 +1755,17 @@ mod tests {
             "signer-refused",
             "signer-body-too-large",
             "bad-request",
+            "bad-request:head",
+            "bad-request:chunked",
+            "bad-request:control-char",
+            "bad-request:dup-content-length",
+            "bad-request:dup-host",
+            "bad-request:dup-transfer-encoding",
+            "bad-request:invalid-content-length",
+            "bad-request:transfer-encoding",
+            "http2-handshake",
+            "http2-required",
+            "http2-stream-cap",
             "by-mismatch",
             "ip-literal",
             "method-not-allowed",
@@ -1750,13 +1779,14 @@ mod tests {
             "upstream-head-too-large",
             "interim-head-cap",
             "injected-header-invalid",
-        ] {
-            assert_ne!(
-                reason_in_words(reason),
-                reason_in_words("something-added-later"),
-                "`{reason}` must have its own sentence, not the fallback"
-            );
-        }
+        ];
+        let fallback = reason_in_words("something-added-later");
+        unspoken.retain(|reason| reason_in_words(reason) == fallback);
+        assert_eq!(
+            unspoken,
+            Vec::<&str>::new(),
+            "these have the fallback alone"
+        );
     }
 
     /// A signer's record longer than the proxy cuts one is dropped on arrival; the longest the proxy
