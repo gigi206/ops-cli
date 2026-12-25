@@ -3115,8 +3115,10 @@ fn comm_settles(pid: u32, want: impl Fn(&str) -> bool) -> String {
 /// up — a filtering proxy, a broker, an observer — has to fork and wait instead, because an exec
 /// would discard the threads and drop the guards that unlink its sockets. So does one that looks
 /// at the project's git again once the cage has exited, which a project without a repository at
-/// its root gets by default: the project here sets `git_writable`, under which nothing of git is
-/// watched, and a third launch without it is supervised.
+/// its root gets by default: the launches here set `git_writable`, under which nothing of git is
+/// watched, and a third one without it is supervised. And so does one with a mask to put back when
+/// the host replaces the file it is on: a project with a config has that file held read-only, so
+/// the settings here are the global config's, and a fourth launch, with one, is supervised.
 ///
 /// The middle case is the one that has no other witness, and the reason this test exists: a config
 /// that *declares* a broker whose plugin is missing stands nothing up, so it must exec like any
@@ -3134,25 +3136,10 @@ fn a_launch_execs_into_the_cage_unless_something_host_side_must_outlive_it() {
     // `network = "none"` is what leaves nothing host-side: no filtering proxy, so no guard. And
     // `git_writable` leaves no git watch, which a project without a repository gets otherwise.
     let lifted = "network = \"none\"\n[fs]\ngit_writable = true\n";
-    std::fs::write(project.path().join(".sbx.toml"), lifted).unwrap();
 
     probe_or_skip!(
         "supervision e2e",
         run_in(project.path(), data.path(), &["true"])
-    );
-    // `network` and `git_writable` are trusted-only: untrusted, the launch would fall back to the
-    // filtering default and stand a proxy up, which is the very thing this test is checking the
-    // absence of.
-    let trusted = sbx_in(
-        project.path(),
-        data.path(),
-        state.path(),
-        &["trust", "--yes", ".sbx.toml"],
-    );
-    assert!(
-        trusted.status.success(),
-        "sbx trust failed: {}",
-        String::from_utf8_lossy(&trusted.stderr)
     );
 
     let sbx_cfg = config.path().join("sbx");
@@ -3174,7 +3161,7 @@ fn a_launch_execs_into_the_cage_unless_something_host_side_must_outlive_it() {
     };
 
     // 1. Nothing declared: the process becomes the cage.
-    let mut plain = launch("");
+    let mut plain = launch(lifted);
     let comm = comm_settles(plain.id(), |c| c != "sbx" && !c.is_empty());
     let _ = plain.kill();
     let _ = plain.wait();
@@ -3184,7 +3171,9 @@ fn a_launch_execs_into_the_cage_unless_something_host_side_must_outlive_it() {
     );
 
     // 2. A broker declared whose plugin is not installed: nothing stands up, so it execs too.
-    let mut declared = launch("[broker.nosuch]\nsocket = \"/dev/null\"\n");
+    let mut declared = launch(&format!(
+        "{lifted}[broker.nosuch]\nsocket = \"/dev/null\"\n"
+    ));
     let comm = comm_settles(declared.id(), |c| c != "sbx" && !c.is_empty());
     let _ = declared.kill();
     let _ = declared.wait();
@@ -3194,28 +3183,22 @@ fn a_launch_execs_into_the_cage_unless_something_host_side_must_outlive_it() {
     );
 
     // 3. The git watch back on: the launch has to be there when the cage exits, so it supervises.
-    std::fs::write(project.path().join(".sbx.toml"), "network = \"none\"\n").unwrap();
-    let trusted = sbx_in(
-        project.path(),
-        data.path(),
-        state.path(),
-        &["trust", "--yes", ".sbx.toml"],
+    // 4. A project config, which is held read-only: the launch puts that back when it comes off.
+    let stays = |global: &str, why: &str| {
+        let mut watched = launch(global);
+        let started = command_settles(watched.id());
+        let comm = comm_of(watched.id());
+        let _ = watched.kill();
+        let _ = watched.wait();
+        assert!(started, "the cage's `sleep` started under the launch");
+        assert_eq!(comm, "sbx", "{why}");
+    };
+    stays(
+        "network = \"none\"\n",
+        "a launch that looks at git once the cage exits stays to do it",
     );
-    assert!(
-        trusted.status.success(),
-        "sbx trust failed: {}",
-        String::from_utf8_lossy(&trusted.stderr)
-    );
-    let mut watched = launch("");
-    let started = command_settles(watched.id());
-    let comm = comm_of(watched.id());
-    let _ = watched.kill();
-    let _ = watched.wait();
-    assert!(started, "the cage's `sleep` started under the launch");
-    assert_eq!(
-        comm, "sbx",
-        "a launch that looks at git once the cage exits stays to do it"
-    );
+    std::fs::write(project.path().join(".sbx.toml"), "\n").unwrap();
+    stays(lifted, "a launch with a mask to put back stays to do it");
 }
 
 /// Poll until the command the launch runs, `sleep`, is running below the pid, which it is under a

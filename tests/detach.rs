@@ -6,7 +6,7 @@
 //! only confirm the detached session is a first-class registry citizen. Both launch paths are
 //! exercised under one data directory (so the base userland is provisioned once): the supervised
 //! path (a network allowlist, where the daemon hosts the filtering proxy thread) and the exec path
-//! (the default posture, where the daemon becomes bubblewrap). Skipped, not failed, where the host
+//! (nothing to supervise, where the daemon becomes bubblewrap). Skipped, not failed, where the host
 //! cannot sandbox.
 
 #[macro_use]
@@ -90,11 +90,10 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
     // Both daemon paths run under one provisioning: the app `sup` has a network allowlist (the
     // supervised path — the daemon hosts the proxy thread, the registered pid is the supervisor),
     // and a command of a project without a config has nothing to supervise (the exec path — the
-    // daemon becomes bubblewrap). The unusual sleep durations
-    // are unique fingerprints in the host process table, and unique across test *binaries* too:
-    // cargo runs the suites as concurrent processes, so a duration this file shares with another
-    // would make each one's liveness assertions read the other's cage, and each one's cleanup kill
-    // it.
+    // daemon becomes bubblewrap). The unusual sleep durations are unique fingerprints in the host
+    // process table, and unique across test *binaries* too: cargo runs the suites as concurrent
+    // processes, so a duration this file shares with another would make each one's liveness
+    // assertions read the other's cage, and each one's cleanup kill it.
     let project = TmpDir::prefixed("d", "proj");
     let data = TmpDir::prefixed("d", "data");
     let state = TmpDir::prefixed("d", "state");
