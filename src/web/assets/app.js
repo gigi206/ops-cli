@@ -1340,7 +1340,7 @@ async function drawPage(stays = false) {
   marks = [];
   const page = $(".page");
   if (!page) return;
-  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => ({ output: drawOutput, tasks: drawTasks }[route.view] ?? drawActivity)(), terminal: drawTerminal, requests: drawRequests, connections: drawConnections, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group"), import: drawImport }[route.page] ?? drawHome;
+  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => ({ files: drawFiles, output: drawOutput, tasks: drawTasks }[route.view] ?? drawActivity)(), terminal: drawTerminal, requests: drawRequests, connections: drawConnections, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group"), import: drawImport }[route.page] ?? drawHome;
   const turn = drawing;
   const content = await draw();
   // The person has gone to another page since, which this one must not take the place of.
@@ -2417,7 +2417,7 @@ function sessionHead(here, lead, past) {
   const about = h("span", {}, lead);
   const view = (path, label) => h("a", { href: `#/activity/${pid}/${enc(start)}${path}`, "aria-current": here === label ? "page" : null }, label);
   const [output, tasks] = [view("/output", "Output"), view("/tasks", "Tasks")];
-  const views = h("div", { class: "segments", role: "group", "aria-label": "What to read of it" }, view("", "Activity"), output, tasks);
+  const views = h("div", { class: "segments", role: "group", "aria-label": "What to read of it" }, view("", "Activity"), view("/files", "Files written"), output, tasks);
   const update = (was) => {
     const session = sessionOf(pid, start);
     if (session ?? was) title.textContent = visible((session ?? was).name);
@@ -2425,7 +2425,6 @@ function sessionHead(here, lead, past) {
     // What a session prints is read here only when it has no terminal of its own.
     output.hidden = here !== "Output" && !(session?.detached || was?.printed);
     tasks.hidden = here !== "Tasks" && !session?.tasks;
-    views.hidden = output.hidden && tasks.hidden;
   };
   update();
   return { update, el: [h("div", { class: "titled" }, title, views), h("p", { class: "lead" }, about, " ", h("a", { href: "#/sessions" }, "All sessions"))] };
@@ -2533,6 +2532,8 @@ function keepAsking(name, log, args, take, lost, soon = 0) {
   next();
 }
 
+const noRecord = () => h("p", { class: "help" }, "This project has no record of what it did. One is kept of each session when ", h("a", { href: RECORDS }, "the setting for it"), " is on.");
+
 /** What a session does: its feeds in one column of time. */
 function drawActivity() {
   const { pid, start } = route;
@@ -2603,7 +2604,7 @@ function drawActivity() {
     }
     return h("div", { class: "notice" }, h("p", {}, "This session has ended.", lines > 0 && " What it did just before may be missing here."),
       kept ? h("button", { class: "button", type: "button", onclick: () => drawPage() }, "Read all it did")
-        : h("p", { class: "help" }, "This project has no record of what it did. One is kept of each session when ", h("a", { href: RECORDS }, "the setting for it"), " is on."));
+        : noRecord());
   };
 
   box.tell = () => {
@@ -2661,6 +2662,137 @@ function drawActivity() {
   }, (why) => { lost = why; box.tell(); });
 
   return h("section", { class: "activity" }, head.el, tools, box.el, tally, state, others);
+}
+
+/** What is said of the last change of a file. */
+const CHANGES = { write: "Written", create: "Created or moved in", remove: "Deleted", rename: "Moved out" };
+
+/** A table of files. A row stays the same element from one reading to the next, and only what is new
+ * is put in: what a person selected in it, and what the keyboard is on, stay as they are. */
+function fileTable(label) {
+  const rows = new Map();
+  const body = h("tbody", {});
+  const when = (at) => {
+    const on = new Date(at);
+    const sameDay = on.toDateString() === new Date().toDateString();
+    return h("time", { datetime: on.toISOString() }, on.toLocaleString([], { ...(sameDay ? {} : { day: "numeric", month: "short" }), hour: "2-digit", minute: "2-digit", hourCycle: "h23" }));
+  };
+  return {
+    el: h("table", { class: "files", "aria-label": label },
+      h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "File"), h("th", { scope: "col" }, "Last change"))), body),
+    show(files) {
+      const shown = new Set(files.map(({ path }) => path));
+      for (const [path, { el }] of rows) if (!shown.has(path)) { el.remove(); rows.delete(path); }
+      files.forEach((file, i) => {
+        let row = rows.get(file.path);
+        if (!row) {
+          const change = h("td", {});
+          row = { el: h("tr", {}, h("th", { scope: "row" }, h("code", {}, file.path), file.later && h("small", {}, `Run by ${file.later}`)), change), change };
+          rows.set(file.path, row);
+        }
+        redraw(row.change, [file.change, file.at], () => [CHANGES[file.change] ?? file.change, " ", when(file.at)]);
+        if (body.children[i] !== row.el) body.insertBefore(row.el, body.children[i] ?? null);
+      });
+    },
+  };
+}
+
+/** The files a session wrote in its project, those that run later outside the sandbox first. */
+function drawFiles() {
+  const { pid, start } = route;
+  const head = sessionHead("Files written", "What it writes in the project, to read before you run any of it.", "What it wrote in the project, to read before you run any of it.");
+  /** The last change of each file, by its path. */
+  const files = new Map();
+  const after = {};
+  const words = h("input", { type: "search", placeholder: "Find a file", "aria-label": "Find a file", oninput: () => draw() });
+  const tally = h("p", { class: "hint", role: "status" });
+  const tools = h("div", { class: "tools", hidden: true }, tally, words);
+  const state = h("div", { class: "state", role: "status" });
+  const notes = h("div", {});
+  const [later, others, gone] = ["Read these first", "The files", "No longer there"].map(fileTable);
+  const first = h("section", { class: "wrote" }, h("h2", {}, "Read these first"), h("p", { class: "help" }, "By their names, something runs them later on your machine or with your secrets, with no sandbox around it."), later.el);
+  const othersTitle = h("h2", {});
+  const rest = h("section", { class: "wrote" }, othersTitle, others.el);
+  const leftTitle = h("summary", {});
+  const left = h("details", { class: "more" }, leftTitle, gone.el);
+  const unwatched = h("li", {});
+  /** What the list cannot hold, whatever is in it. */
+  const limits = h("details", { class: "more" },
+    h("summary", {}, "What this list does not tell"),
+    h("ul", {},
+      h("li", {}, "Any file runs when a command you type uses it: the ones named first are where to start, and not all there is to read."),
+      unwatched,
+      h("li", {}, "The project is watched, and not the session: what your editor or another session writes there is listed too."),
+      h("li", {}, "Every change is listed one by one with ", h("code", {}, `sbx fs logs ${pid}`), ", from the folder of the project.")));
+  const shown = h("div", {}, notes, first, rest, left, limits);
+  let feed;
+  let ended = false;
+  let kept = false;
+  /** Whether the list is of all its record holds, and not of what a page saw go by. */
+  let whole = false;
+  let most;
+  let more = false;
+  let missed = 0;
+  let lost;
+
+  const write = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  const draw = () => {
+    const text = words.value.trim().toLowerCase();
+    // A folder is told by the files in it.
+    const folders = new Set();
+    for (const path of files.keys()) for (let cut = path.lastIndexOf("/"); cut > 0 && !folders.has(path.slice(0, cut)); cut = path.lastIndexOf("/", cut - 1)) folders.add(path.slice(0, cut));
+    const all = [...files.values()].filter(({ path }) => !folders.has(path));
+    const fits = all.filter(({ path }) => path.toLowerCase().includes(text)).sort((a, b) => (a.path < b.path ? -1 : 1));
+    const parts = [fits.filter((file) => file.later), fits.filter((file) => !file.later && !file.gone), fits.filter((file) => file.gone)];
+    [later, others, gone].forEach((table, i) => table.show(parts[i]));
+    [first, rest, left].forEach((el, i) => { el.hidden = !parts[i].length; });
+    write(othersTitle, parts[0].length ? "The other files" : "The files");
+    write(leftTitle, `${count(parts[2].length, "file is", "files are")} no longer there`);
+    write(tally, `${fits.length === all.length ? "" : `${fits.length} of `}${count(all.length, "file")}`);
+    const read = "fs" in after || feed?.state === "read";
+    tools.hidden = !all.length;
+    limits.hidden = !read;
+    redraw(notes, [missed, feed?.cut, feed?.state, more, all.length > 0, fits.length > 0, ended, whole], () => [
+      missed > 0 && h("div", { class: "notice" }, h("p", {}, `${count(missed, "change")} went by before this page could read ${missed === 1 ? "it" : "them"}: a file may be missing here.`)),
+      feed?.cut && h("div", { class: "notice" }, h("p", {}, "The record is full before the end: what was written after that is not listed.")),
+      more && h("div", { class: "notice" }, h("p", {}, `Only ${count(most, "file")} are listed: those something runs later, then the latest ones.`)),
+      all.length > 0 && !fits.length && h("p", { class: "help" }, "No file matches."),
+      !all.length && read && h("div", { class: "notice" }, h("p", {}, ended ? "No file it wrote is recorded." : "Nothing yet. A file shows here once it is written.")),
+      feed?.state === "absent" && (!ended || whole) && h("div", { class: "notice" }, h("p", {}, `This session ${ended ? "did not record the files it wrote" : "does not record the files it writes"}.`), h("p", { class: "help" }, coded(feed.why))),
+    ]);
+    redraw(state, [feed, lost, ended, whole, kept, files.size > 0], () => [
+      feed?.state === "silent" && !ended && h("div", { class: "notice bad" }, h("p", {}, `It did not answer (${feed.why}). It may be stopped or stuck, and is asked again.`)),
+      feed?.state === "gone" && !ended && h("div", { class: "notice bad" }, h("p", {}, "The session does not tell what it writes any more: what comes next is not listed.")),
+      feed?.state === "unreadable" && unread(feed.why),
+      unread(lost),
+      ended && h("div", { class: "notice" }, h("p", {}, "This session has ended.", whole ? " This is what it left on disk." : files.size > 0 && " What it wrote just before may be missing here."),
+        !whole && (kept ? h("button", { class: "button", type: "button", onclick: () => drawPage() }, "Read all it wrote") : noRecord())),
+    ]);
+  };
+
+  keepAsking("written", shown, () => ({ pid, start, project: projectOf(pid, start), after }), (answer) => {
+    ({ ended, most } = answer);
+    kept = Boolean(answer.session?.did);
+    whole = kept && Boolean(answer.feed);
+    if (answer.feed?.state === "read" && !ended) after.fs = answer.feed.cursor;
+    // The cursor is not for the person.
+    feed = answer.feed && { ...answer.feed, cursor: undefined };
+    missed += answer.missed;
+    more ||= answer.more;
+    redraw(unwatched, answer.unwatched, () => ["Nothing is told of what is written under ", ...answer.unwatched.flatMap((name, i, all) => [i > 0 && (i === all.length - 1 ? " and " : ", "), h("code", {}, name)]), "."]);
+    for (const file of answer.files) files.set(file.path, file);
+    if (files.size > most) {
+      more = true;
+      const oldest = [...files.values()].filter((file) => !file.later).sort((a, b) => a.at - b.at);
+      for (const { path } of oldest.slice(0, files.size - most)) files.delete(path);
+    }
+    lost = undefined;
+    head.update(answer.session);
+    draw();
+    return ended;
+  }, (why) => { lost = why; draw(); });
+
+  return [head.el, state, tools, shown];
 }
 
 /** Writes text at the end of `log`, line by line. A carriage return has the line written again, as a

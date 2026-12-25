@@ -25,11 +25,12 @@ use super::live::tests::{Launched, Machine, bound, registered};
 use super::tasks::tests::{offers, task};
 use super::volume::Kept;
 use super::volume::tests::{able, unable, written};
+use super::written::tests::writes;
 use super::*;
 use crate::sandbox;
 use crate::sandbox::control::{HttpVer, LogVerdict, Plane, Proto, RpcKind, Verdict};
 use crate::sandbox::egress_stats::StatKind;
-use crate::sandbox::fs_control::fs_control_dir;
+use crate::sandbox::fs_control::{FsKind, FsRing, fs_control_dir, fs_control_socket};
 use crate::sandbox::lens::record_path;
 use crate::sandbox::task_control::tests::plane_at;
 use crate::session::{Kind, Registry, Session, SessionRuntime, read_start_ticks};
@@ -1827,6 +1828,172 @@ fn a_task_of_a_session_is_run_followed_and_stopped_from_the_page() {
     assert_eq!(
         browser.tells("document.querySelector('.tasks form')"),
         Json::Null
+    );
+}
+
+/// The files a session writes, those that run later first, while it runs and once it has ended.
+#[test]
+fn what_a_session_wrote_is_listed_with_what_runs_later_first() {
+    let (mut machine, mut child) = (None, None);
+    let Some(mut stage) = Stage::on(|desk| {
+        let machine = machine.insert(Machine::on(&desk.project()));
+        let data = machine.data.path();
+        let one = child.insert(asleep(data, desk.project(), ""));
+        let was = Was {
+            project: &desk.project(),
+            app: Some("agent"),
+            pid: one.id(),
+            ticks: read_start_ticks(one.id()).unwrap(),
+        };
+        let left = FsRing::new(4).with_record(Some(was.record(fs_control_dir(data))));
+        left.push(FsKind::Write, ".envrc");
+        left.push(FsKind::Write, "notes.md");
+        let other = Was {
+            pid: 4321,
+            ticks: 1,
+            ..was
+        };
+        other.execs(data).push(1, "git status");
+        data.into()
+    }) else {
+        return;
+    };
+    let (machine, mut child) = (machine.unwrap(), child.unwrap());
+    let listed = |of: &str| {
+        format!(
+            "[...document.querySelectorAll('.files[aria-label={of:?}] tbody th code')].map((cell) => cell.innerText).join()"
+        )
+    };
+    // One that tells nothing of its files says what it takes.
+    within(
+        &mut stage.browser,
+        std::process::id(),
+        "Follow what it does",
+    );
+    stage.browser.presses("Files written");
+    stage
+        .browser
+        .reads("This session does not record the files it writes.");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+
+    let ring = writes(machine.data.path(), std::process::id());
+    stage
+        .browser
+        .reads("Nothing yet. A file shows here once it is written.");
+    for (kind, path) in [
+        (FsKind::Create, "src"),
+        (FsKind::Write, "src/cart.rs"),
+        (FsKind::Write, "web/package.json"),
+    ] {
+        ring.push(kind, path);
+    }
+    let first = listed("Read these first");
+    let others = listed("The files");
+    stage
+        .browser
+        .until(&format!("{first} === 'web/package.json'"));
+    // A folder is told by the files in it.
+    assert_eq!(stage.browser.tells(&others), "src/cart.rs");
+    stage
+        .browser
+        .reads("Run by your next install or run with npm, pnpm or yarn");
+    for path in [
+        ".github/workflows/release.yml",
+        "src/old.rs",
+        "src/total.rs",
+    ] {
+        ring.push(FsKind::Write, path);
+    }
+    ring.push(FsKind::Remove, "src/old.rs");
+    stage.browser.until(&format!(
+        "{first} === '.github/workflows/release.yml,web/package.json'"
+    ));
+    stage
+        .browser
+        .until(&format!("{others} === 'src/cart.rs,src/total.rs'"));
+    stage.browser.reads("1 file is no longer there");
+    stage
+        .browser
+        .clicks("sbx.named('What this list does not tell')");
+    stage.browser.reads("node_modules");
+    // What is unfolded, selected or under the keyboard stays so when another file comes.
+    let selected = "getSelection().toString()";
+    stage.browser.tells(
+        "getSelection().selectAllChildren(document.querySelector('.files code')); \
+         [...document.querySelectorAll('.more summary')].at(-1).focus()",
+    );
+    assert_eq!(
+        stage.browser.tells(selected),
+        ".github/workflows/release.yml"
+    );
+    ring.push(FsKind::Write, "README.md");
+    stage
+        .browser
+        .until(&format!("{others}.startsWith('README.md')"));
+    stage.browser.reads("node_modules");
+    assert_eq!(
+        stage.browser.tells(selected),
+        ".github/workflows/release.yml"
+    );
+    assert_eq!(
+        stage.browser.tells("document.activeElement.innerText"),
+        "What this list does not tell"
+    );
+    for (width, dark) in [(1280, false), (375, true)] {
+        stage.browser.sized(width, 820, dark);
+        assert_eq!(stage.browser.wrong(), Vec::<String>::new(), "at {width}");
+    }
+    stage.browser.sized(1280, 820, false);
+    stage.browser.fills("Find a file", "TOTAL");
+    stage.browser.until(&format!("{others} === 'src/total.rs'"));
+    assert_eq!(stage.browser.tells(&first), "");
+    stage.browser.reads("1 of 6 files");
+    stage.browser.fills("Find a file", "nowhere");
+    stage.browser.reads("No file matches.");
+
+    // Changes the session let go of before the page read them are told.
+    stage.browser.goes("#/sessions");
+    for n in 0..3 {
+        ring.push(FsKind::Write, &format!("f{n}"));
+    }
+    within(
+        &mut stage.browser,
+        std::process::id(),
+        "Follow what it does",
+    );
+    stage.browser.presses("Files written");
+    stage
+        .browser
+        .reads("went by before this page could read them: a file may be missing here.");
+
+    // One that ends leaves what it recorded.
+    let its = writes(machine.data.path(), child.id());
+    its.push(FsKind::Write, "seen.md");
+    within(&mut stage.browser, child.id(), "Follow what it does");
+    stage.browser.presses("Files written");
+    stage.browser.until(&format!("{others} === 'seen.md'"));
+    std::fs::remove_file(fs_control_socket(machine.data.path(), child.id())).unwrap();
+    stage
+        .browser
+        .reads("The session does not tell what it writes any more");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    stage.browser.presses("Read all it wrote");
+    stage.browser.reads("This is what it left on disk.");
+    stage.browser.until(&format!("{first} === '.envrc'"));
+    assert_eq!(stage.browser.tells(&others), "notes.md");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+
+    // Another one kept a record of its programs alone.
+    stage.browser.goes("#/activity/4321/1/files");
+    stage
+        .browser
+        .reads("This session did not record the files it wrote.");
+    assert_eq!(
+        stage
+            .browser
+            .tells("sbx.text('.page').includes('No file it wrote is recorded.')"),
+        false
     );
 }
 

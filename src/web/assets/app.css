@@ -504,6 +504,15 @@ textarea.grows { min-height: 0; field-sizing: content; max-height: 16rem; }
 .counts thead th { color: var(--muted); font-size: 0.87rem; }
 .counts .check { margin-left: 0.5rem; font-weight: 400; font-size: 0.9rem; white-space: nowrap; }
 .counts td:nth-child(2) { width: 26%; min-width: 6rem; }
+.wrote h2 { margin: 1.5rem 0 0.25rem; }
+.wrote .help { margin: 0; }
+.files { width: 100%; border-collapse: collapse; margin-top: 0.5rem; }
+.files :is(th, td) { padding: 0.45rem 0.2rem; border-bottom: 1px solid var(--line); text-align: left; font-weight: 400; vertical-align: baseline; }
+.files thead th { color: var(--muted); font-size: 0.87rem; }
+.files tbody th { color: var(--ink); overflow-wrap: anywhere; }
+.files small { display: block; color: var(--muted); font-size: 0.9rem; }
+.files :is(th, td):last-child { width: 34%; padding-left: 1rem; }
+.files time { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
 .counts [data-none] { color: var(--muted); }
 .counts [data-of="deny"]:not([data-none]) { color: var(--deny); font-weight: 600; }
 .counts [data-of="blocked"]:not([data-none]) { color: var(--warn); font-weight: 600; }

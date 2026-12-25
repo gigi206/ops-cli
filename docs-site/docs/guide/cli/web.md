@@ -393,6 +393,22 @@ with what each left:
   hundred most recent are kept. When the kernel gave one PID to two sessions, the log is the first
   one's: the second is listed for its record alone.
 
+### Files written
+
+**Files written**, beside the activity of a session, lists each file it changed in the project once,
+with the last of its changes: what to read before you run any of it. The files something runs later,
+[outside the sandbox](../concepts/security-model#where-the-protection-stops), come first, each with
+what runs it: a `package.json`, a `Makefile`, a CI workflow, a git hook kept in the project.
+
+- They are told by their names alone. Any other file runs as well once a command you type uses it, so
+  the list says where to start, and never that the rest is safe.
+- The list is that of [`sbx fs logs`](fs#logs), and has [its limits](fs#scope): the session has to
+  record what it does, nothing is told of `.git`, `node_modules`, `target` and `.venv`, and what your
+  editor writes in the project is listed too.
+- At most 2000 files are listed, those that run later and then the latest ones. Changes the session no
+  longer held when the page read it are counted.
+- A session that has ended is read from its [record](../configuration/observe), when it kept one.
+
 ### Output
 
 **Read what it prints**, in a [detached session](session#logs), shows its output as it comes, with

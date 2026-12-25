@@ -32,6 +32,7 @@ mod tasks;
 mod terminal;
 mod told;
 mod volume;
+mod written;
 
 use std::io::{BufRead as _, IsTerminal as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};

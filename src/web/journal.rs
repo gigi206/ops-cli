@@ -35,18 +35,49 @@ pub(super) struct Since {
     after: BTreeMap<String, Option<u64>>,
 }
 
+/// What was read of a session.
+pub(super) struct Told {
+    pub(super) ended: bool,
+    /// What is known of one that has ended.
+    pub(super) session: Option<Json>,
+    /// Where each feed that was asked stands.
+    pub(super) feeds: Vec<Json>,
+    /// Their events, in the order of the feeds.
+    pub(super) rows: Vec<Row>,
+    /// How many events were gone before they could be read.
+    pub(super) missed: u64,
+}
+
 /// What a session recorded past what the page has, and where each of its feeds stands.
 pub(super) fn since(data_dir: &Path, args: &Since) -> Answer {
+    let told = read(data_dir, args, |_| true)?;
+    let (rows, left) = latest(told.rows);
+    Ok(json!({
+        "ended": told.ended,
+        "session": told.session,
+        "feeds": told.feeds,
+        "rows": rows.iter().map(row_json).collect::<Vec<_>>(),
+        "missed": told.missed,
+        "left": left,
+    }))
+}
+
+/// Read the feeds `wanted` of a session past what the page has of them.
+pub(super) fn read(
+    data_dir: &Path,
+    args: &Since,
+    wanted: fn(&Feed) -> bool,
+) -> Result<Told, Response> {
     let unknown = |name: &&String| !FEED_NAMES.contains(&name.as_str());
     if let Some(name) = args.after.keys().find(unknown) {
         let why = format!("no feed is named `{}`", diag::visible(name));
         return Err(Response::refusal(400, &why));
     }
     let Some(session) = args.session.find(data_dir)? else {
-        return ended(data_dir, args);
+        return ended(data_dir, args, wanted);
     };
     let mut feeds = feeds_for(data_dir, session.pid);
-    feeds.retain(|feed| args.after.get(feed.name) != Some(&None));
+    feeds.retain(|feed| wanted(feed) && args.after.get(feed.name) != Some(&None));
     let cursor = |feed: &Feed| args.after.get(feed.name).copied().flatten();
 
     let mut rows = Vec::new();
@@ -69,20 +100,19 @@ pub(super) fn since(data_dir: &Path, args: &Since) -> Answer {
             }
         });
     }
-    let (rows, left) = latest(rows);
-    Ok(json!({
-        "ended": false,
-        "feeds": stand,
-        "rows": rows.iter().map(row_json).collect::<Vec<_>>(),
-        "missed": missed,
-        "left": left,
-    }))
+    Ok(Told {
+        ended: false,
+        session: None,
+        feeds: stand,
+        rows,
+        missed,
+    })
 }
 
 /// What is left of a session that has ended: its record, whole, for a page that has read nothing of
 /// it. One that was reading it already shows lines the record holds too, and is only told that there
 /// is one.
-fn ended(data_dir: &Path, args: &Since) -> Answer {
+fn ended(data_dir: &Path, args: &Since, wanted: fn(&Feed) -> bool) -> Result<Told, Response> {
     let (pid, ticks) = (args.session.pid, args.session.ticks()?);
     // A project whose folder is gone has no key left to look under.
     let key = args.project.as_deref().map(project_key);
@@ -96,7 +126,7 @@ fn ended(data_dir: &Path, args: &Since) -> Answer {
     let recorded = |(_, session): &&(String, Json)| session["did"] == true;
     let recorded = kept.as_ref().filter(recorded);
     if let Some((key, _)) = recorded.filter(|_| args.after.is_empty()) {
-        for feed in feeds_for(data_dir, pid) {
+        for feed in feeds_for(data_dir, pid).into_iter().filter(wanted) {
             stand.push(match feed.recorded(data_dir, key, pid, ticks) {
                 Recorded::Rows(held, cut) => {
                     rows.extend(held);
@@ -111,15 +141,13 @@ fn ended(data_dir: &Path, args: &Since) -> Answer {
             });
         }
     }
-    let (rows, left) = latest(rows);
-    Ok(json!({
-        "ended": true,
-        "session": kept.map(|(_, session)| session),
-        "feeds": stand,
-        "rows": rows.iter().map(row_json).collect::<Vec<_>>(),
-        "missed": 0,
-        "left": left,
-    }))
+    Ok(Told {
+        ended: true,
+        session: kept.map(|(_, session)| session),
+        feeds: stand,
+        rows,
+        missed: 0,
+    })
 }
 
 /// The latest [`ROWS_MAX`] of `rows` in the order they happened, and how many earlier ones are left

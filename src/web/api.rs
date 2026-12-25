@@ -23,7 +23,7 @@ use super::runs::{Kind, Runs};
 use super::terminal::Terminals;
 use super::volume::{self, Kept};
 use super::{carry, clean, counts, finished, plugins, refused, roll, start, storage};
-use super::{journal, live, output, reconcile, rules, tasks};
+use super::{journal, live, output, reconcile, rules, tasks, written};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, UNENDED, line_diff};
 use crate::config::manage::{self, ManageError};
@@ -509,6 +509,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "refused" => read(body).and_then(|args| refused::about(&args)),
         "inside" => on_data(body, data_dir, live::inside),
         "journal" => on_data(body, data_dir, journal::since),
+        "written" => on_data(body, data_dir, written::written),
         "finished" => on_data(body, data_dir, finished::finished),
         "output" => on_data(body, data_dir, output::past),
         "stop" => on_data(body, data_dir, live::stop),
