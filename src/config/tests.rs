@@ -8013,7 +8013,7 @@ fn an_untrusted_project_cannot_take_a_trusted_tool_away() {
 /// pins for `[app.*]`.
 ///
 /// Every *other* contribution an untrusted layer makes is neutralised by being stamped:
-/// `apply_packages`/`apply_resolvers` hand `upsert_package` the layer's `TrustState`, and
+/// `apply_packages`/`apply_resolvers` hand `Folding::upsert` the layer's `TrustState`, and
 /// `Kind::packages`/`Kind::resolve_packages` withhold anything not `Trusted`. `libs` declares
 /// nothing, so it is stamped nowhere, and what it decorates stays trusted: without the guard the
 /// package is provisioned with the project's library set as the `buildInputs` its ELFs are
@@ -9663,6 +9663,56 @@ fn fs_lists_filled_to_the_config_ceiling_are_folded_without_a_search_per_entry()
     assert!(r.fs.deny == names, "{} kept", r.fs.deny.len());
     assert!(r.fs.readonly == names, "{} kept", r.fs.readonly.len());
     assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+}
+
+/// The layer `text` declares, whatever its size.
+fn layer_of(text: &str) -> RawConfig {
+    toml::from_str(text).expect("a valid layer")
+}
+
+/// `count` lines, each `of` a number.
+fn lines(count: usize, of: impl Fn(usize) -> String) -> String {
+    (0..count).map(|i| of(i) + "\n").collect()
+}
+
+/// What a project names by the tens of thousands is folded onto the layer below in a time its count
+/// bounds, and not the square of it: by the load, and by the merge of an app.
+#[test]
+fn names_filled_to_the_config_ceiling_are_folded_without_a_search_per_entry() {
+    const COUNT: usize = 60_000;
+    let packages = || {
+        lines(COUNT, |i| {
+            format!("p{i} = \"tarball:https://a.test/{i}.tgz\"")
+        })
+    };
+    let fresh: Vec<String> = (0..COUNT).map(|i| format!("p{i}")).collect();
+    let fields = |under: &str| {
+        format!(
+            "[{under}packages]\n{}[{under}env]\n{}{}",
+            packages(),
+            lines(COUNT, |i| format!("V{i} = \"a\"")),
+            lines(COUNT, |i| format!(
+                "[{under}tarball.p{i}]\nlibs = [\"zlib\"]"
+            )),
+        )
+    };
+    let fresh_line = format!("accepts_fresh_releases = {fresh:?}\n");
+    let baseline = layer_of(&format!("{fresh_line}{}", fields("")));
+    let project = layer_of(&format!(
+        "{fresh_line}{}[app.my]\n{fresh_line}{}",
+        fields(""),
+        fields("app.my.")
+    ));
+    let started = std::time::Instant::now();
+    let mut r = resolve_no_plugins(baseline, Some((project, TrustState::Trusted)));
+    let app = r.apps.remove("my").expect("the app");
+    r.merge_app(app);
+    let took = started.elapsed();
+    assert_eq!(r.packages.len(), COUNT);
+    assert!(r.packages.iter().all(|p| p.libs == ["zlib"]));
+    assert_eq!(r.env.len(), COUNT);
+    assert!(r.accepts_fresh_releases == fresh);
+    assert!(took < std::time::Duration::from_secs(15), "{took:?}");
 }
 
 #[test]

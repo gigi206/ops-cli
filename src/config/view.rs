@@ -1327,17 +1327,11 @@ fn assemble(cwd: &Path, source: super::Source, cli: &super::CliOverrides) -> Con
 
     let secrets = secret_views(&resolved.secrets);
 
-    let apps = resolved
-        .apps
-        .iter()
-        .map(|(name, app)| {
-            // The app's effective network decides whether its credentials inject — the same posture
-            // the launch enforces. Read off the launch so the compact roster agrees with it (and
-            // with the `--app` detail view), never claiming an injection a narrowed network drops.
-            let launched = launched_config(&unoverridden, app, with_override.then_some((cwd, cli)));
-            app_view(name, app, &launched, &flake_pins)
-        })
-        .collect();
+    let apps = app_views(
+        unoverridden,
+        with_override.then_some((cwd, cli)),
+        &flake_pins,
+    );
 
     // The `[plugin.<name>]` tables as the layers left them: an untrusted project's is already
     // gone by here, so this is what a launch would answer.
@@ -1899,9 +1893,30 @@ pub(crate) fn build_app_overridden(
     ))
 }
 
+/// The compact view of each app of `unoverridden`, as it launches under the one-shot override of
+/// `over` ([`launched_config`]).
+fn app_views(
+    mut unoverridden: Resolved,
+    over: Option<(&Path, &super::CliOverrides)>,
+    flake_pins: &BTreeMap<String, String>,
+) -> Vec<AppView> {
+    // Taken out of the baseline, which each launch below copies whole.
+    let apps = std::mem::take(&mut unoverridden.apps);
+    apps.iter()
+        .map(|(name, app)| {
+            // The app's effective network decides whether its credentials inject — the same posture
+            // the launch enforces. Read off the launch so the compact roster agrees with it (and
+            // with the `--app` detail view), never claiming an injection a narrowed network drops.
+            let launched = launched_config(&unoverridden, app, over);
+            app_view(name, app, &launched, flake_pins)
+        })
+        .collect()
+}
+
 /// The configuration `sbx app <name>` launches with, in the launch's order: the overlay of that
 /// app, `app`, folded onto the baseline, then the one-shot override of `over`, a directory and the
-/// flags given there.
+/// flags given there. It copies `unoverridden`, so a caller that asks for each app in turn takes the
+/// apps out of it first.
 ///
 /// Built rather than inferred, because an override's postures are made from the ones they replace
 /// (a bare `--proc` mode keeps the lists below it, a `[notify]` mode keeps `repeat_after`, a
@@ -2191,6 +2206,25 @@ fn app_field_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Thousands of apps are read one by one, without a copy of the whole table for each.
+    #[test]
+    fn the_apps_are_viewed_without_a_copy_of_them_all_for_each() {
+        let text: String = (0..4000)
+            .map(|i| format!("[app.a{i}]\ncmd = [\"x\"]\n"))
+            .collect();
+        let raw = toml::from_str::<super::super::schema::RawConfig>(&text).expect("a valid layer");
+        let resolved = super::super::resolve(
+            Default::default(),
+            Some((raw, TrustState::Trusted)),
+            &crate::plugins::PluginRegistry::default(),
+        );
+        let started = std::time::Instant::now();
+        let views = app_views(resolved, None, &BTreeMap::new());
+        assert_eq!(views.len(), 4000);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
 
     #[test]
     fn net_rules_view_projects_allow_deny_and_builtin_by_source() {

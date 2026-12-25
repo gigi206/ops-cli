@@ -43,24 +43,91 @@ pub(super) fn warn_mise_nix_packages(
     }
 }
 
-/// Whether a layer in `state` declaring `name` would take the place of a package a trusted layer
-/// supplied: the integrity-of-intent guard `cmd` has, applied to a tool.
+/// The packages of the layers below, each found by its name, for the layer being folded onto them.
 ///
-/// The launch withholds an untrusted package, so an override would never run the project's own
-/// attribute; it would leave the cage without the tool. An untrusted layer may still add a name no
-/// trusted layer uses, and a trusted one overrides whatever is below it.
-pub(super) fn overrides_trusted(out: &[Package], name: &str, state: TrustState) -> bool {
-    state != TrustState::Trusted
-        && out
-            .iter()
-            .any(|p| p.name == name && p.state == TrustState::Trusted)
+/// Found by an index and not by a search: every command folds the packages a project declares,
+/// approved or not, and a file of a megabyte holds tens of thousands. The index is built at the first
+/// name asked for, so a layer that declares no package costs nothing here.
+pub(super) struct Folding<'a> {
+    packages: &'a mut Vec<Package>,
+    at: Option<std::collections::HashMap<String, usize>>,
+}
+
+impl<'a> Folding<'a> {
+    pub(super) fn onto(packages: &'a mut Vec<Package>) -> Self {
+        Self { packages, at: None }
+    }
+
+    /// Where each package stands, by its name.
+    fn index(&mut self) -> &mut std::collections::HashMap<String, usize> {
+        let packages = &self.packages;
+        self.at.get_or_insert_with(|| {
+            let at = packages.iter().enumerate();
+            at.map(|(at, p)| (p.name.clone(), at)).collect()
+        })
+    }
+
+    /// The package named `name`, of this layer or of one below.
+    fn named(&mut self, name: &str) -> Option<&mut Package> {
+        let at = *self.index().get(name)?;
+        self.packages.get_mut(at)
+    }
+
+    /// Whether a layer in `state` declaring `name` would take the place of a package a trusted layer
+    /// supplied: the integrity-of-intent guard `cmd` has, applied to a tool.
+    ///
+    /// The launch withholds an untrusted package, so an override would never run the project's own
+    /// attribute; it would leave the cage without the tool. An untrusted layer may still add a name
+    /// no trusted layer uses, and a trusted one overrides whatever is below it.
+    pub(super) fn overrides_trusted(&mut self, name: &str, state: TrustState) -> bool {
+        state != TrustState::Trusted
+            && self
+                .named(name)
+                .is_some_and(|p| p.state == TrustState::Trusted)
+    }
+
+    /// Set the package named `name` to `backend` with the supplying layer's trust, overriding an
+    /// existing entry so a later layer wins while preserving declaration order.
+    pub(super) fn upsert(
+        &mut self,
+        name: String,
+        backend: Backend,
+        state: TrustState,
+        decor: Decoration,
+    ) {
+        match self.named(&name) {
+            Some(slot) => {
+                slot.backend = backend;
+                slot.state = state;
+                // A layer that re-declares a package re-declares its decoration too — what it is
+                // patched against, and which file inside it is the program: both belong to the
+                // declaration, so neither outlives it. The layering paths therefore hand over an
+                // empty one and `apply_prebuilt_decor` fills it from this layer's own table right
+                // after; merging a resolved app package hands over that package's own, which is
+                // already resolved and must survive the merge.
+                slot.libs = decor.libs;
+                slot.main = decor.main;
+            }
+            None => {
+                let last = self.packages.len();
+                self.index().insert(name.clone(), last);
+                self.packages.push(Package {
+                    name,
+                    backend,
+                    state,
+                    libs: decor.libs,
+                    main: decor.main,
+                });
+            }
+        }
+    }
 }
 
 /// Fold a layer's packages into `out`, validating the label and parsing the value's
 /// mandatory backend prefix, stamping each with whether its source layer is trusted. A
 /// later layer overrides an earlier one at the same name, so a project can pin a tool
 /// the global set named, unless the project is untrusted and the tool is trusted
-/// ([`overrides_trusted`]). Nothing else is dropped for trust here — that belongs to the
+/// ([`Folding::overrides_trusted`]). Nothing else is dropped for trust here — that belongs to the
 /// launcher. A malformed label, or a value with no `nix:`/`mise:`
 /// prefix, *is* dropped (with a warning): it could never realise, and a label names an
 /// on-disk path — fail-closed, never a silent mis-route.
@@ -74,6 +141,7 @@ pub(super) fn apply_packages(
     state: TrustState,
     allow_insecure_http: bool,
 ) {
+    let mut out = Folding::onto(out);
     for (name, value) in packages {
         let origin = folded.label(source, load::Folded::Package, &name);
         let source: &str = &origin;
@@ -83,7 +151,7 @@ pub(super) fn apply_packages(
             ));
             continue;
         }
-        if overrides_trusted(out, &name, state) {
+        if out.overrides_trusted(&name, state) {
             refuse_untrusted(
                 warnings,
                 source,
@@ -99,7 +167,7 @@ pub(super) fn apply_packages(
                 continue;
             }
         };
-        upsert_package(out, name, backend, state, Decoration::default());
+        out.upsert(name, backend, state, Decoration::default());
     }
 }
 
@@ -155,6 +223,7 @@ pub(super) fn apply_fresh_releases(
         refuse_untrusted(warnings, source, "`accepts_fresh_releases`", state);
         return;
     }
+    let mut valid = Vec::with_capacity(names.len());
     for name in names {
         if !is_valid_package_name(&name) {
             let source = folded.label(source, load::Folded::FreshRelease, &name);
@@ -164,10 +233,9 @@ pub(super) fn apply_fresh_releases(
             ));
             continue;
         }
-        if !into.contains(&name) {
-            into.push(name);
-        }
+        valid.push(name);
     }
+    fspolicy::union_entries(into, valid);
 }
 
 /// Fold a layer's `[packages]` and `[flakes]` into `out` as one tool set, upserting by name.
@@ -337,9 +405,10 @@ pub(super) fn apply_tools(
     // flake is true, that `libs`/`main` decorate a prebuilt package and this one is a flake, and
     // withholding it drops the only word the author gets that their field was ignored. It also
     // reads alike for both declaration forms, where withholding covered the sentinel alone.
+    let mut out = Folding::onto(out);
     for (tables, _, label, _, field) in &backends {
         apply_prebuilt_decor(
-            out, warnings, source, folded, tables, &declared, label, *field, state,
+            &mut out, warnings, source, folded, tables, &declared, label, *field, state,
         );
     }
 }
@@ -361,7 +430,7 @@ pub(super) fn apply_tools(
 /// declaration says what to mend.
 #[allow(clippy::too_many_arguments)]
 fn apply_prebuilt_decor(
-    out: &mut [Package],
+    out: &mut Folding<'_>,
     warnings: &mut Vec<String>,
     source: &str,
     folded: &load::FoldOrigin,
@@ -390,7 +459,7 @@ fn apply_prebuilt_decor(
             _ => "`libs`/`main`",
         };
         let table = super::table_header(label, name);
-        let Some(slot) = out.iter_mut().find(|p| &p.name == name) else {
+        let Some(slot) = out.named(name) else {
             if !declared.contains(name) {
                 warnings.push(format!(
                     "{source}: ignoring {what} in {table} — no `{name}` in [packages]"
@@ -523,6 +592,7 @@ pub(super) fn apply_resolvers(
     // warning below fires only for a truly-orphan sentinel, never a second time for one whose table
     // was present but rejected above.
     let table_names: BTreeSet<String> = tables.keys().cloned().collect();
+    let mut out = Folding::onto(out);
     for (name, raw) in tables {
         // What is wrong with a `resolve` is the file's that wrote it, and its absence the table's.
         let part = match raw.resolve.is_empty() {
@@ -559,7 +629,7 @@ pub(super) fn apply_resolvers(
             ));
             continue;
         }
-        if overrides_trusted(out, &name, state) {
+        if out.overrides_trusted(&name, state) {
             refuse_untrusted(
                 warnings,
                 source,
@@ -574,8 +644,7 @@ pub(super) fn apply_resolvers(
             ));
             continue;
         }
-        upsert_package(
-            out,
+        out.upsert(
             name,
             make_backend(raw.resolve),
             state,
@@ -601,7 +670,7 @@ pub(super) fn apply_resolvers(
 /// stamping each with whether its source layer is trusted. Modelled on [`apply_packages`]: a
 /// malformed name, an empty `flake` body, or an invalid output attribute is dropped with a warning
 /// (fail-closed — a name keys an on-disk path and an empty flake could never build), and the
-/// [`overrides_trusted`] guard refuses an untrusted override of a trusted tool. The default
+/// [`Folding::overrides_trusted`] guard refuses an untrusted override of a trusted tool. The default
 /// output attribute is `default`. Trust is *recorded*, not enforced here — the launcher withholds
 /// an untrusted inline flake, exactly as for `flake:`.
 pub(super) fn apply_flakes(
@@ -612,6 +681,7 @@ pub(super) fn apply_flakes(
     flakes: BTreeMap<String, RawInlineFlake>,
     state: TrustState,
 ) {
+    let mut out = Folding::onto(out);
     for (name, raw) in flakes {
         let origin = folded.label(source, load::Folded::Flake, &name);
         let source: &str = &origin;
@@ -619,7 +689,7 @@ pub(super) fn apply_flakes(
             warnings.push(format!("{source}: ignoring malformed flake name `{name}`"));
             continue;
         }
-        if overrides_trusted(out, &name, state) {
+        if out.overrides_trusted(&name, state) {
             refuse_untrusted(
                 warnings,
                 source,
@@ -642,8 +712,7 @@ pub(super) fn apply_flakes(
             ));
             continue;
         }
-        upsert_package(
-            out,
+        out.upsert(
             name,
             Backend::FlakeInline { content, attr },
             state,
@@ -979,40 +1048,7 @@ pub(crate) fn is_valid_deb_apt_locator(s: &str, allow_insecure_http: bool) -> bo
         .is_some_and(|rest| !rest.is_empty() && is_injection_free_url(url))
 }
 
-/// Set the package named `name` to `backend` with the supplying layer's trust,
-/// overriding an existing entry so a later layer wins while preserving declaration
-/// order.
-pub(super) fn upsert_package(
-    out: &mut Vec<Package>,
-    name: String,
-    backend: Backend,
-    state: TrustState,
-    decor: Decoration,
-) {
-    match out.iter_mut().find(|p| p.name == name) {
-        Some(slot) => {
-            slot.backend = backend;
-            slot.state = state;
-            // A layer that re-declares a package re-declares its decoration too — what it is
-            // patched against, and which file inside it is the program: both belong to the
-            // declaration, so neither outlives it. The layering paths therefore hand over an empty
-            // one and `apply_prebuilt_decor` fills it from this layer's own table right after;
-            // merging a resolved app package hands over that package's own, which is already
-            // resolved and must survive the merge.
-            slot.libs = decor.libs;
-            slot.main = decor.main;
-        }
-        None => out.push(Package {
-            name,
-            backend,
-            state,
-            libs: decor.libs,
-            main: decor.main,
-        }),
-    }
-}
-
-/// What [`upsert_package`] installs on the package beside its declaration: the two fields a
+/// What [`Folding::upsert`] installs on the package beside its declaration: the two fields a
 /// `[deb.<name>]` / `[appimage.<name>]` / `[tarball.<name>]` table decorates it with.
 ///
 /// One value rather than two parameters, so the rule that a re-declaration replaces the whole

@@ -11,7 +11,7 @@
 //! Every [`Grant`] carries a [`Risk`]. The risks are heuristics over the shape of what is granted,
 //! never a verdict: nothing here refuses anything, and the decision stays with whoever approves.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::manage::notes_beyond;
 use super::{GuiPolicy, NetworkPolicy, Resolved};
@@ -183,13 +183,19 @@ pub(crate) fn grants(before: &Resolved, after: &Resolved) -> Vec<Grant> {
     delta(before, after, None, &mut out);
     let baseline: BTreeSet<(&'static str, String)> =
         out.iter().map(|g| (g.field, g.what.clone())).collect();
+    let alone = |resolved: &Resolved| {
+        let mut alone = resolved.clone();
+        alone.apps.clear();
+        alone
+    };
+    let (was_alone, now_alone) = (alone(before), alone(after));
     for (name, app) in &after.apps {
         let old = before.apps.get(name);
-        let mut was = before.clone();
+        let mut was = was_alone.clone();
         if let Some(old) = old {
             was.merge_app(old.clone());
         }
-        let mut now = after.clone();
+        let mut now = now_alone.clone();
         now.merge_app(app.clone());
         let mut own = Vec::new();
         delta(&was, &now, Some(name), &mut own);
@@ -430,13 +436,14 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
     // A package from an untrusted layer is carried with its verdict and never provisioned, so only
     // a trusted one is something the approval grants.
     let provisioned = |p: &&super::Package| p.state == crate::trust::TrustState::Trusted;
+    let had: BTreeMap<&str, &super::Backend> = before
+        .packages
+        .iter()
+        .filter(provisioned)
+        .map(|p| (p.name.as_str(), &p.backend))
+        .collect();
     for package in packages.iter().filter(provisioned) {
-        let had = before
-            .packages
-            .iter()
-            .filter(provisioned)
-            .any(|p| p.name == package.name && p.backend == package.backend);
-        if !had {
+        if had.get(package.name.as_str()) != Some(&&package.backend) {
             push(
                 "packages",
                 package.name.clone(),
@@ -1258,6 +1265,25 @@ mod tests {
             Some((raw, state)),
             &PluginRegistry::default(),
         )
+    }
+
+    /// Thousands of apps are read one by one, without a copy of the whole table for each.
+    #[test]
+    fn the_apps_are_compared_without_a_copy_of_them_all_for_each() {
+        let text: String = (0..4000)
+            .map(|i| format!("[app.a{i}]\ncmd = [\"x\"]\n"))
+            .collect();
+        let raw = toml::from_str::<RawConfig>(&text).expect("a valid layer");
+        let resolved = super::super::resolve(
+            Default::default(),
+            Some((raw, TrustState::Trusted)),
+            &PluginRegistry::default(),
+        );
+        let started = std::time::Instant::now();
+        let named = grants(&resolved, &resolved.clone());
+        assert!(named.is_empty(), "{} named", named.len());
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
 
     /// A write names each launch refusal the configuration carries after it and did not before: an

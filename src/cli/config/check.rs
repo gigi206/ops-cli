@@ -124,12 +124,14 @@ fn findings(resolved: &Resolved, unloaded: Vec<String>) -> (Vec<Finding>, Vec<Fi
     let mut errors = of(None, resolved.refusals.clone());
     errors.extend(of(None, unloaded));
     let mut warnings = of(None, beyond(&resolved.warnings, &resolved.refusals));
+    // What each launch below starts from: the baseline alone, which has said nothing.
+    let mut alone = resolved.clone();
+    alone.apps.clear();
+    alone.warnings.clear();
     for (name, app) in &resolved.apps {
-        // The app folded onto the baseline as its launch folds it, from a baseline that has said
-        // nothing: what is left is what this launch says over `sbx run`, the credentials its
-        // network posture leaves out among it.
-        let mut launched = resolved.clone();
-        launched.warnings.clear();
+        // The app folded onto the baseline as its launch folds it: what is left is what this launch
+        // says over `sbx run`, the credentials its network posture leaves out among it.
+        let mut launched = alone.clone();
         launched.merge_app(app.clone());
         launched.warnings.retain(|w| !resolved.warnings.contains(w));
         warnings.extend(of(Some(name), beyond(&launched.warnings, &app.refusals)));
@@ -219,6 +221,28 @@ fn project_note(project: Option<&CheckedProject>) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Thousands of apps are read one by one, without a copy of the whole table for each.
+    #[test]
+    fn the_apps_are_checked_without_a_copy_of_them_all_for_each() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let (home, data, state) = (TmpDir::new(), TmpDir::new(), TmpDir::new());
+        let _cfg = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+        let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+        let project = TmpDir::new();
+        let text = b"[app.a]\ncmd = [\"x\"]\n";
+        let mut resolved = config::load_as(project.path(), text, TrustState::Trusted).unwrap();
+        let app = resolved.apps["a"].clone();
+        let named = (0..4000).map(|i| (format!("a{i}"), app.clone()));
+        resolved.apps = named.collect();
+        let started = std::time::Instant::now();
+        let (errors, warnings) = findings(&resolved, Vec::new());
+        assert!(errors.is_empty() && warnings.is_empty());
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
 
     /// One fault is one finding: a warning a refusal already says, whole or less its opening, is
     /// left out, and one that says anything else is kept.

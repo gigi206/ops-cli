@@ -80,9 +80,7 @@ use apps::project_app_source;
 // sentences it does not phrase itself, and the close it ends a project table dropped whole on.
 use gate::{Gate, TRUSTED_PROJECT_ONLY, dropped_binds_warning, refuse_untrusted};
 // The declared-tool folds the resolution engine drives, one per layer it reads.
-use tools::{
-    apply_fresh_releases, apply_packages, apply_tools, upsert_package, warn_mise_nix_packages,
-};
+use tools::{apply_fresh_releases, apply_packages, apply_tools, warn_mise_nix_packages};
 // Reached directly by the (cross-cutting) config unit tests, which exercise the declared-tool folds
 // and the locator grammar a layer below the resolution engine that normally calls them.
 #[cfg(test)]
@@ -947,27 +945,21 @@ impl Resolved {
     /// consistency is re-checked at the end, since the overlay can add secrets or change the
     /// posture.
     pub(crate) fn merge_app(&mut self, app: ResolvedApp) {
-        for (key, val) in app.env {
-            upsert(&mut self.env, key, val);
-        }
+        upsert_env(&mut self.env, app.env);
         // Unioned, not overridden: the baseline and the app each speak for the packages they
         // declared, and a name only ever means "lift the delay", so there is nothing for one layer
         // to take back from the other.
-        for name in app.accepts_fresh_releases {
-            if !self.accepts_fresh_releases.contains(&name) {
-                self.accepts_fresh_releases.push(name);
-            }
-        }
+        fspolicy::union_entries(&mut self.accepts_fresh_releases, app.accepts_fresh_releases);
         let mut withheld = Vec::new();
+        let mut packages = tools::Folding::onto(&mut self.packages);
         for pkg in app.packages {
             // An app of an untrusted project adds a tool and never takes the baseline's away, as
             // the project's own `[packages]` may not.
-            if tools::overrides_trusted(&self.packages, &pkg.name, pkg.state) {
+            if packages.overrides_trusted(&pkg.name, pkg.state) {
                 withheld.push((pkg.name, pkg.state));
                 continue;
             }
-            upsert_package(
-                &mut self.packages,
+            packages.upsert(
                 pkg.name,
                 pkg.backend,
                 pkg.state,
@@ -4969,6 +4961,7 @@ fn apply_env(
     untrusted: Option<TrustState>,
 ) {
     let mut held = Vec::new();
+    let mut admitted = Vec::new();
     for (key, val) in env {
         let label = folded.label(source, load::Folded::Env, &key);
         let source: &str = &label;
@@ -4991,14 +4984,15 @@ fn apply_env(
             held.push(format!("`{}`", crate::diag::visible(&key)));
             continue;
         }
-        // Record the admitting layer at the upsert point — admission depends on the checks
+        // Record the admitting layer where the variable is admitted — admission depends on the checks
         // above, so it cannot be reconstructed from outside. A later layer overwrites the key
         // here too, so the recorded layer always matches the value `out` ends up holding.
         if let Some((layer, map)) = origin.as_mut() {
             map.insert(key.clone(), *layer);
         }
-        upsert(out, key, val);
+        admitted.push((key, val));
     }
+    upsert_env(out, admitted);
     if let Some(state) = untrusted.filter(|_| !held.is_empty()) {
         let what = format!("`env` variable(s) {}", held.join(", "));
         refuse_untrusted(warnings, source, &what, state);
@@ -6109,12 +6103,24 @@ fn is_valid_env_key(key: &str) -> bool {
     !key.is_empty() && !key.contains('=') && !key.chars().any(char::is_control)
 }
 
-/// Set `key` to `val`, overriding an existing entry so a later layer wins over an
-/// earlier one at the same key while preserving declaration order.
-fn upsert(env: &mut Vec<(String, String)>, key: String, val: String) {
-    match env.iter_mut().find(|(k, _)| *k == key) {
-        Some(slot) => slot.1 = val,
-        None => env.push((key, val)),
+/// Set each variable of `vars` in `env`, overriding an existing entry so a later layer wins over an
+/// earlier one at the same key while preserving declaration order. The keys are found by an index
+/// and not by a search each, as the packages are ([`tools::Folding`]).
+fn upsert_env(env: &mut Vec<(String, String)>, vars: Vec<(String, String)>) {
+    if vars.is_empty() {
+        return;
+    }
+    let held = env.iter().enumerate();
+    let mut at: std::collections::HashMap<String, usize> =
+        held.map(|(at, (key, _))| (key.clone(), at)).collect();
+    for (key, val) in vars {
+        match at.get(&key) {
+            Some(&at) => env[at].1 = val,
+            None => {
+                at.insert(key.clone(), env.len());
+                env.push((key, val));
+            }
+        }
     }
 }
 
