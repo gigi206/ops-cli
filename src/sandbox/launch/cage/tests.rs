@@ -34,6 +34,26 @@ fn the_upgrade_report_cannot_be_rewritten_by_the_bytes_the_cage_printed() {
     assert!(dumped.starts_with("       mise "));
 }
 
+/// A roll that failed shows what its tools said, and not the listings sbx had the cage print around
+/// them. A listing cut short is shown: the error that cut it is there.
+#[test]
+fn a_failed_roll_shows_what_was_said_and_not_what_sbx_asked() {
+    let list = "{\n  \"npm:a\": [\n    {\n      \"version\": \"1.6.0\"\n    }\n  ]\n}";
+    let whole = format!(
+        "installing\n{MISE_BEFORE_MARKER}\n{list}\nresolving {{1}} tool\n{MISE_STATE_MARKER}\n\
+         {{\"ls\":{list}\n,\"outdated\":{{}}}}\nWARN could not ask\n"
+    );
+    assert_eq!(
+        cage_output_lines(&whole),
+        ["installing", "resolving {1} tool", "WARN could not ask"].map(cage_output_line)
+    );
+    let cut = format!("{MISE_BEFORE_MARKER}\nERROR no config\n");
+    assert_eq!(without_mise_reports(&cut), "ERROR no config\n");
+    let cut = format!("{MISE_STATE_MARKER}\n{{\"ls\":ERROR no config\n");
+    assert_eq!(without_mise_reports(&cut), "{\"ls\":ERROR no config\n");
+    assert_eq!(without_mise_reports("said\n"), "said\n");
+}
+
 /// A captured cage run bounds what it keeps without bounding what it reads.
 ///
 /// `sbx upgrade` is the one path that reads a cage's output into the supervisor's own memory.

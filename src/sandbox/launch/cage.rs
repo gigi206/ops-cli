@@ -20,6 +20,7 @@
     reason = "`stdout`/`stderr` are taken from a child this function spawned with `Stdio::piped()` for both, and nothing takes them first -- the handle is `None` only if the pipe was never requested"
 )]
 
+use super::equip::{MISE_BEFORE_MARKER, MISE_STATE_MARKER};
 use super::*;
 use crate::sandbox::cagewait::drain_capped;
 
@@ -381,10 +382,42 @@ pub(super) fn run_captured(
 /// [`crate::sandbox::sanitize`], so an escape sequence among them cannot erase the lines sbx
 /// printed above it or drive the operator's terminal. Line-wise rather than over the whole buffer,
 /// because `sanitize` replaces every control character — the newlines included — with a space.
+///
+/// The reports sbx asks the cage for are left out ([`without_mise_reports`]).
 pub(super) fn echo_cage_output(out: &str) {
-    for line in out.lines().map(cage_output_line) {
+    for line in cage_output_lines(out) {
         errln!("{line}");
     }
+}
+
+/// The lines [`echo_cage_output`] prints for `out`.
+fn cage_output_lines(out: &str) -> Vec<String> {
+    without_mise_reports(out)
+        .lines()
+        .map(cage_output_line)
+        .collect()
+}
+
+/// `out` without the documents a roll's command prints for sbx to read, each with the marker ahead
+/// of it. One that is not whole is kept past its marker: what cut it short is written there.
+fn without_mise_reports(out: &str) -> String {
+    let mut shown = String::with_capacity(out.len());
+    let mut rest = out;
+    while let Some((at, marker)) = [MISE_BEFORE_MARKER, MISE_STATE_MARKER]
+        .into_iter()
+        .filter_map(|marker| Some((rest.find(marker)?, marker)))
+        .min()
+    {
+        shown.push_str(&rest[..at]);
+        rest = &rest[at + marker.len()..];
+        let mut report =
+            serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
+        if let Some(Ok(_)) = report.next() {
+            rest = &rest[report.byte_offset()..];
+        }
+        rest = rest.strip_prefix('\n').unwrap_or(rest);
+    }
+    shown + rest
 }
 
 /// One line of [`echo_cage_output`]'s report: the cage's bytes, sanitised, under the report's
