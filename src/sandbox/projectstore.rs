@@ -2406,7 +2406,9 @@ mod tests {
         );
 
         // The removal holds the lock while the verb waits for it, and removes the store meanwhile.
-        let removal = lock_project_store(&layout, "p", &|_| panic!("nothing holds it"))
+        // It may wait in its turn: a copy a neighbouring test's fork took of the lock just let go
+        // holds it until that fork execs.
+        let removal = lock_project_store(&layout, "p", &|_| {})
             .unwrap()
             .expect("the tree is there");
         let (said, waiting) = mpsc::channel();

@@ -1489,7 +1489,16 @@ mod projects_rm_tests {
         crate::session::Registry::at(layout.data_dir())
             .register(&session)
             .unwrap();
-        match super::sweep_hold(&layout, &tree) {
+        // Asked again while the lock is busy: a copy a neighbouring test's fork took of it holds it
+        // until that fork execs.
+        let mut hold = super::sweep_hold(&layout, &tree);
+        crate::testutil::once_forks_let_go(|| {
+            if matches!(hold, Ok(Attempt::Busy)) {
+                hold = super::sweep_hold(&layout, &tree);
+            }
+            !matches!(hold, Ok(Attempt::Busy))
+        });
+        match hold {
             Ok(Attempt::Held((_, live))) => assert!(
                 live.contains(&id),
                 "the session recorded before the lock was taken was not read: {live:?}"
@@ -1529,7 +1538,12 @@ mod projects_rm_tests {
             "the sweep removed a tree a launch held"
         );
         drop(launch);
-        assert_eq!(sweep(), std::process::ExitCode::SUCCESS);
+        // Swept again while the tree is there: a copy a neighbouring test's fork took of the lock
+        // holds it until that fork execs, and the sweep passes over a tree in use.
+        crate::testutil::once_forks_let_go(|| {
+            assert_eq!(sweep(), std::process::ExitCode::SUCCESS);
+            !tree.exists()
+        });
         assert!(
             !tree.exists(),
             "the sweep kept the tree once the launch let go"
