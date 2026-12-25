@@ -32,6 +32,7 @@ mod tasks;
 mod terminal;
 mod told;
 mod traffic;
+mod trial;
 mod volume;
 mod written;
 

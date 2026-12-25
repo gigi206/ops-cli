@@ -614,6 +614,10 @@ dialog > input:focus { outline: none; border-color: var(--line-strong); }
 .ask { padding: 1.3rem 1.4rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.8rem; overflow-wrap: anywhere; }
 .rule { width: min(46rem, calc(100vw - 2rem)); }
 .rule .diff { margin: 0; max-height: 16rem; padding: 0.4rem 0 0.8rem; }
+.tried { max-height: 18rem; overflow-y: auto; }
+.tried li { display: grid; padding: 0.3rem 0; }
+.tried code { color: var(--ink); }
+.tried span { color: var(--muted); font-size: 0.9rem; }
 .rule .carried { margin-top: 0.4rem; padding: 0.6rem 0.9rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* A terminal: rows of one height and columns of one width, whatever font has the character. */

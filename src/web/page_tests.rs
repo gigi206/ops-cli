@@ -967,6 +967,57 @@ fn a_session_slow_to_say_it_keeps_traffic_has_its_lines_opened_later() {
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
+/// A change of the network rules is tried on what the sessions of the project asked for, before it
+/// is saved. A change of anything else has nothing to try.
+#[test]
+fn a_change_of_the_rules_is_tried_on_past_requests() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.approved(
+            "[network]\nmode = \"deny\"\nallow = [\"{POST} api.test\", \"other.test\"]\n",
+        );
+        let machine = machine.insert(Machine::on(&desk.project()));
+        machine.data.path().into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    for _ in 0..3 {
+        request(&machine, LogVerdict::Allow, Proto::Https);
+    }
+    let offered = "Boolean(sbx.named('Try it on past requests'))";
+    stage.browser.goes("#/edit/project/-/network");
+    stage.browser.reads("other.test");
+    assert_eq!(stage.browser.tells(offered), false, "nothing is changed");
+    stage.browser.presses("Edit as text");
+    let env = "[network]\nmode = \"deny\"\nallow = [\"{POST} api.test\", \"other.test\"]\n\n[env]\nA = \"b\"\n";
+    stage.browser.fills("Text of the file", env);
+    stage.browser.until("sbx.named('Save and trust')");
+    assert_eq!(stage.browser.tells(offered), false, "no rule is changed");
+    let less = "[network]\nmode = \"deny\"\nallow = [\"other.test\"]\n";
+    stage.browser.fills("Text of the file", less);
+    stage.browser.until(offered);
+    for (width, dark) in [(1280, false), (375, true)] {
+        stage.browser.sized(width, 820, dark);
+        if width == 375 {
+            stage.browser.presses("Review and save");
+        }
+        stage.browser.presses("Try it on past requests");
+        stage
+            .browser
+            .reads("3 of the 3 requests of 1 session are answered another way.");
+        stage.browser.reads("Refused with this change");
+        stage.browser.reads("POST api.test/v1");
+        stage
+            .browser
+            .reads("3 times, let through as saved, in demo");
+        assert_eq!(stage.browser.wrong(), Vec::<String>::new(), "at {width}");
+        stage.browser.presses("Close");
+        stage.browser.until("!document.querySelector('dialog')");
+    }
+}
+
 /// A session that keeps no traffic opens no line, and says which setting has one keep it.
 #[test]
 fn a_session_that_keeps_no_traffic_leads_to_the_setting() {

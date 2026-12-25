@@ -150,6 +150,21 @@ A change is judged as [`sbx config`](config) judges it: one that would be ignore
 refused, with the reason. What you typed in a list is part of the change, added or not, and a variable
 that has a name and no value has to be completed, or cleared, before you save.
 
+**Try it on past requests**, under a change of the network rules in the project's file, its own or
+the ones it gives an app, tells what the change makes of the requests its sessions already sent:
+which ones it would refuse, which it would ask you about, and which it would let through, with the
+rule that decides and how many times each was asked for. A project whose settings wait for your
+approval has nothing to compare with until you review them.
+
+- The requests are those of the sessions that run, the latest of each, and those of the ones that
+  ended with a [record](../configuration/observe), which is off by default and leaves out the
+  refusals a [`mute`](../configuration/network) rule silences. A request nobody made yet is not
+  among them, so a change that alters nothing here may still refuse something later.
+- The rules as saved are compared with the change. What a session answered at the time does not
+  count: it may have run under other rules, or you may have answered for them.
+- What a [guard](../networking/observability#sbx-net-stats) stopped is left out, since no rule
+  changes it, and so is what a [task](../tasks/network) asked for, which has rules of its own.
+
 The files are read again when you open a page of the console, and when you come back to its window. A
 file that changed on disk under a change of yours is not written over; the page offers to load it
 again.

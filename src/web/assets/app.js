@@ -1035,7 +1035,62 @@ function drawVerdict(draft) {
       !outcome.refused.length && outcome.grants?.length > 0 && (outcome.may_trust
         ? h("div", {}, h("h3", {}, "What this change grants"), drawGrants(outcome.grants))
         : h("details", { class: "more" }, h("summary", {}, `What the file grants once approved: ${count(outcome.grants.length, "item")}`), drawGrants(outcome.grants))),
+      changesReach(draft) && h("div", {}, h("button", { class: "button", type: "button", onclick: () => showTrial(draft) }, "Try it on past requests")),
     ]);
+}
+
+/** Whether what `draft` changes may have a request answered another way: the rules of a project or
+ * of its apps, or the bundles that bring them some. */
+function changesReach({ target, outcome, touched, file }) {
+  if (target.kind !== "project" || !touched || !outcome?.value || outcome.refused.length) return false;
+  const rules = ({ network = null, use = null } = {}) => ({ network, use });
+  const reach = (value) => ({ own: rules(value ?? {}), apps: Object.fromEntries(Object.entries(value?.app ?? {}).map(([name, app]) => [name, rules(app)])) });
+  return !same(reach(file.value), reach(outcome.value));
+}
+
+/** What the rules make of a request, as saved, then with a change. */
+const FATES = { refused: "refused", asked: "asked about", read: "read as HTTPS", allowed: "let through" };
+const FATED = { refused: "Refused with this change", asked: "Asks you with this change", read: "Raw connections no longer let through as they are", allowed: "Let through with this change" };
+
+/** What `draft` would have made of the requests the sessions of the project already sent. */
+async function showTrial(draft) {
+  const id = freshId();
+  const { fill, close, open } = laterDialog(id, [h("h2", { id }, "This change, on past requests")]);
+  const end = () => h("div", { class: "row" }, close());
+  fill(h("p", { class: "help" }, "Reading what the sessions of this project asked for…"), end());
+  open();
+  let said;
+  try {
+    await draft.settle();
+    said = await call("trial", { project, target: draft.target, base: draft.file.base, text: draft.outcome?.text ?? draft.file.text });
+  } catch (e) {
+    fill(unread(e.message), end());
+    return;
+  }
+  const { sessions, requests, changed, changes, more, unknown, gone, silent, cut } = said;
+  const all = `${count(requests, "request")} of ${count(sessions, "session")}`;
+  const line = ({ app, to, method, was, by, times }) => h("li", {},
+    h("code", {}, `${method === "WS" ? "WebSocket" : method} ${to}`.trim()),
+    h("span", {}, [`${count(times, "time")}, ${FATES[was]} as saved`, app && `in ${app}`].filter(Boolean).join(", "), by && [", by ", h("code", {}, by)]));
+  fill(
+    h("p", {}, !requests ? "There is nothing to try it on yet."
+      : changed ? `${changed} of the ${all} ${changed === 1 ? "is" : "are"} answered another way.`
+      : `Nothing changes for the ${all}.`),
+    !requests && h("p", { class: "help" }, "A session that runs has its latest requests. One that ended left them when ", h("a", { href: RECORDS }, "the setting for it"), " is on."),
+    Object.entries(FATED).map(([will, title]) => {
+      const these = changes.filter((change) => change.will === will);
+      return these.length > 0 && h("section", {}, h("h3", {}, title), h("ul", { class: "tried" }, these.map(line)));
+    }),
+    more > 0 && h("p", { class: "help" }, `${more} more not listed.`),
+    [
+      cut && "Some sessions no longer have their first requests, or the last ones.",
+      unknown > 0 && `${count(unknown, "request")} left out: the session does not say whether the sandbox asked, or a task.`,
+      gone.length > 0 && `The sessions of ${gone.join(", ")} are left out: the settings have no such app.`,
+      silent.length > 0 && `Not read: ${silent.join("; ")}.`,
+      requests > 0 && "The rules as saved are compared with this change, whatever each session answered at the time. What a task asked for is left out, since a task has rules of its own.",
+    ].filter(Boolean).map((note) => h("p", { class: "help" }, note)),
+    end(),
+  );
 }
 
 function drawActions(draft) {

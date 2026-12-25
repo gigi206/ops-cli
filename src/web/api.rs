@@ -23,7 +23,7 @@ use super::runs::{Kind, Runs};
 use super::terminal::Terminals;
 use super::volume::{self, Kept};
 use super::{carry, clean, counts, finished, plugins, refused, roll, start, storage};
-use super::{journal, live, output, reconcile, rules, tasks, traffic, written};
+use super::{journal, live, output, reconcile, rules, tasks, traffic, trial, written};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, UNENDED, line_diff};
 use crate::config::manage::{self, ManageError};
@@ -121,6 +121,12 @@ pub(super) struct Found {
 }
 
 impl Found {
+    /// Whether this is a project's config that waits for an approval before a launch applies it.
+    pub(super) fn waits(&self) -> bool {
+        let approved = |(state, _): &(TrustState, _)| *state == TrustState::Trusted;
+        self.read.exists() && !self.trust.as_ref().is_none_or(approved)
+    }
+
     /// Why `text`, written here, cannot be trusted as it is written, or `None` when it can. A trust
     /// covers the mise and sops files a config names besides the config: an edit that names one, or
     /// no longer does, changes what is approved to files this page did not show.
@@ -329,11 +335,11 @@ pub(super) struct OnTarget {
     pub(super) target: Target,
 }
 
-/// An edit to preview.
+/// An edit to preview, or to try.
 #[derive(Deserialize)]
-struct Edit {
-    project: String,
-    target: Target,
+pub(super) struct Edit {
+    pub(super) project: String,
+    pub(super) target: Target,
     /// The contents the edit was made from, as [`base_of`] names them.
     base: String,
     /// The whole document as text, when it was edited as such.
@@ -511,6 +517,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "journal" => on_data(body, data_dir, journal::since),
         "written" => on_data(body, data_dir, written::written),
         "traffic" => on_data(body, data_dir, traffic::traffic),
+        "trial" => on_data(body, data_dir, trial::trial),
         "finished" => on_data(body, data_dir, finished::finished),
         "output" => on_data(body, data_dir, output::past),
         "stop" => on_data(body, data_dir, live::stop),
@@ -642,6 +649,12 @@ fn document(args: &OnTarget) -> Answer {
 
 /// What writing an edit would do, and the text it would write.
 fn preview(args: &Edit) -> Answer {
+    let (project, found, text) = drafted(args)?;
+    Ok(outcome(&project, &found, &text))
+}
+
+/// The project of an edit, the file it changes as it was found, and the text it would write there.
+pub(super) fn drafted(args: &Edit) -> Result<(PathBuf, Found, String), Response> {
     let project = project_dir(&args.project)?;
     let found = find(&args.target, &project)?;
     if found.base != args.base {
@@ -654,7 +667,22 @@ fn preview(args: &Edit) -> Answer {
         }
         None => laid_on.clone(),
     };
-    Ok(outcome(&project, &found, &text))
+    Ok((project, found, text))
+}
+
+/// What a launch reads today of the config `found` of `project`, and what it reads once `text` is
+/// written there and approved. A file that does not read gives nothing today. `None` for a config no
+/// verdict is recorded for, which is not a project's.
+pub(super) fn before_and_after(
+    project: &Path,
+    found: &Found,
+    text: &str,
+) -> Option<[Result<config::Resolved, String>; 2]> {
+    let (state, _) = found.trust.as_ref()?;
+    let before = config::load_as(project, found.text.as_bytes(), *state)
+        .or_else(|_| config::load_as(project, b"", *state));
+    let after = config::load_as(project, text.as_bytes(), TrustState::Trusted);
+    Some([before, after])
 }
 
 /// What writing `text` over what was `found` would do, for the page to show before it is written.
@@ -673,12 +701,7 @@ pub(super) fn outcome_of(
     let mut grants = Json::Null;
     let mut stops = Vec::new();
     let mut why_untrusted = found.untrusted_with(text);
-    if let Some((state, _)) = &found.trust {
-        // What a launch reads today, against what it reads once the edit is approved. A file that
-        // does not read gives nothing today, so all that the edit gives is told.
-        let before = config::load_as(project, found.text.as_bytes(), *state)
-            .or_else(|_| config::load_as(project, b"", *state));
-        let after = config::load_as(project, text.as_bytes(), TrustState::Trusted);
+    if let Some([before, after]) = before_and_after(project, found, text) {
         if after.is_err() {
             why_untrusted.get_or_insert_with(|| UNTOLD.into());
         }

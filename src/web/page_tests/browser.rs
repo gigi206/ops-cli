@@ -279,10 +279,13 @@ impl Browser {
         self.ask("Input.dispatchKeyEvent", event);
     }
 
-    /// Type `text`, one key after another.
+    /// Type `text`, one key after another, with Enter for the end of a line.
     pub(super) fn types(&mut self, text: &str) {
         for c in text.chars() {
-            self.press(&c.to_string());
+            match c {
+                '\n' => self.press("Enter"),
+                _ => self.press(&c.to_string()),
+            }
         }
     }
 
