@@ -1952,10 +1952,10 @@ const ruleShown = (rule) => [
 const ofProject = ({ trust, scope }) => Boolean(trust) || ["project", "here"].includes(scope.kind);
 /** Go where the person can act on what leaves no rule to offer, in the project at `path`. */
 async function goAbout(at, path) {
-  const { trust, scope, section } = at;
+  const { trust, scope, section, field } = at;
   try {
     if (path !== project && ofProject(at) && !(await openProject(path))) return;
-    location.hash = trust ? "#/trust" : linkTo(scope, section);
+    location.hash = trust ? "#/trust" : `${linkTo(scope, section)}${field ? `/${field}` : ""}`;
   } catch (e) {
     inform("This project could not be opened", [e.message]);
   }
@@ -1988,6 +1988,84 @@ function offerRule(rule, { to, allow, session, missed }) {
   box.showModal();
 }
 
+/** A dialog opened before what it tells is known. `top` stays, and `fill` changes what is under it.
+ * A button does what it is for and closes the dialog, or leaves it open when that gives false. */
+function laterDialog(id, top) {
+  const body = h("div", { class: "ask" });
+  const box = h("dialog", { class: "rule", "aria-labelledby": id, onclose: () => box.remove() }, body);
+  const button = (label, does, main) => h("button", { class: main ? "button primary" : "button", type: "button", onclick: async (e) => {
+    e.target.disabled = true;
+    if (await does() !== false) box.close();
+    else e.target.disabled = false;
+  } }, label);
+  const fill = (...parts) => {
+    body.replaceChildren(...[top, parts].flat(Infinity).filter(Boolean));
+    // What it tells is read from its top, wherever its buttons are.
+    if (box.open) $(".row button", body).focus({ preventScroll: true });
+  };
+  return {
+    body, button, fill,
+    close: () => button("Close", () => {}),
+    open() { document.body.append(box); box.showModal(); },
+  };
+}
+
+/** What each part of an exchange is, by the word its session has for it. */
+const PARTS = {
+  "req-head": "Request", injected: "Added by sbx", "req-body": "Body of the request", "res-head": "Answer", "res-body": "Body of the answer",
+  "ws-up": "Sent over the WebSocket", "ws-down": "Received over the WebSocket",
+};
+/** Why there is nothing to read of an exchange. */
+const NOTHING = {
+  awaited: "Nothing yet. What a request carries is kept once it is over.",
+  dropped: "Its session has nothing of it left. The latest exchanges push the oldest out, and this one may have gone with them.",
+  nothing: "Its session kept nothing of it.",
+  forgotten: "Its session no longer has this request in its log.",
+};
+/** Leads to the setting that has the sessions `of` a project, and of the app they run, keep their
+ * traffic. */
+const goCapture = ({ app, project: path }) => {
+  const scope = app ? { kind: overview.apps.includes(app) ? "app" : "here", name: app } : { kind: "project" };
+  return goAbout({ scope, section: "network", field: "network.capture" }, path);
+};
+
+/** What the request of `row` carried, as the session `about` kept it. `of` is the project and the
+ * app it ran. */
+async function showTraffic(row, about, of) {
+  const id = freshId();
+  const { button, fill, close, open } = laterDialog(id, [h("h2", { id }, "What this request carried"), h("p", { class: "mono" }, row.subject)]);
+  const read = async () => {
+    let said;
+    try {
+      said = await call("traffic", { ...about, seq: row.opens });
+    } catch (e) {
+      fill(unread(e.message), h("div", { class: "row" }, close()));
+      return false;
+    }
+    const { level, kept, parts } = said;
+    const more = kept === "awaited" || parts.some(({ part }) => part.startsWith("ws-")) || row.subject.includes(" WS ");
+    fill(
+      NOTHING[kept] && h("p", {}, NOTHING[kept]),
+      parts.map(({ part, text, bytes, cut, short }) => {
+        const label = PARTS[part] ?? part;
+        if (part === "injected") return h("p", {}, `${label}, without the value: `, text.split("\n").map((name, i) => [i > 0 && ", ", h("code", {}, name)]));
+        return h("section", {},
+          h("h3", {}, label),
+          h("div", { class: "diff journal printed carried", role: "group", "aria-label": label, tabindex: 0 }, text),
+          short ? h("p", { class: "hint" }, "The rest is read with ", h("code", {}, "sbx net logs --with-body"), ".")
+            : cut && h("p", { class: "hint" }, `Only the first ${size(bytes)} were kept.`));
+      }),
+      level === "headers" && parts.length > 0 && h("p", { class: "help" }, "Its session keeps the headers alone. A setting has the later ones keep the contents too."),
+      parts.length > 0 && h("p", { class: "help" }, "The secrets sbx knows are masked. Anything else shows as it crossed, a password or a cookie included."),
+      h("div", { class: "row" }, close(), level === "headers" && parts.length > 0 && button("Go to the setting", () => goCapture(of)), more && button("Read again", read)),
+    );
+    return false;
+  };
+  fill(h("p", { class: "help" }, "Asking its session…"), h("div", { class: "row" }, close()));
+  open();
+  await read();
+}
+
 /** What became of what a line of the activity tells of, by its word. */
 const ENDINGS = { deny: "was refused", blocked: "was stopped", error: "failed" };
 
@@ -1997,25 +2075,12 @@ async function showRefused(row, about, of) {
   const { host, port, method, path } = row.about;
   const to = host === undefined ? path : host ? `${host.includes(":") ? `[${host}]` : host}:${port}` : "A connection";
   const id = freshId();
-  const body = h("div", { class: "ask" });
-  const box = h("dialog", { class: "rule", "aria-labelledby": id, onclose: () => box.remove() }, body);
-  const button = (label, does, main) => h("button", { class: main ? "button primary" : "button", type: "button", onclick: async (e) => {
-    e.target.disabled = true;
-    if (await does() !== false) box.close();
-    else e.target.disabled = false;
-  } }, label);
-  const top = [
+  const { body, button, fill, close, open } = laterDialog(id, [
     h("h2", { id }, `${to} ${ENDINGS[row.token] ?? "was refused"}`),
     host !== undefined && method && h("p", { class: "mono" }, `${method === "WS" ? "WebSocket" : method} ${path ?? ""}`),
-  ];
-  const close = () => button("Close", () => {});
-  const fill = (...parts) => {
-    body.replaceChildren(...[top, parts].flat(Infinity).filter(Boolean));
-    if (box.open) $(".row button", body).focus();
-  };
+  ]);
   fill(h("p", { class: "help" }, "Looking at the rules…"), h("div", { class: "row" }, close()));
-  document.body.append(box);
-  box.showModal();
+  open();
 
   let said;
   try {
@@ -2554,6 +2619,10 @@ function drawActivity() {
   let whole = false;
   let left = 0;
   let lost;
+  /** Whether the session keeps what its requests carry, once it said so, and what gives their
+   * button to the lines read before. */
+  let keeps;
+  let unopened = [];
   /** What it ran and where, as its session or the record it left says. */
   let past;
   const whose = () => {
@@ -2582,7 +2651,11 @@ function drawActivity() {
       h("span", {}, FEEDS[row.feed] ?? row.feed), h("b", {}, row.token), h("span", { class: "what" }, row.subject));
     // The button is no part of what the line says.
     const says = line.textContent;
-    if (row.about) $(".what", line).append(" ", h("button", { class: "why", type: "button", "aria-label": `Why? ${row.subject}`, onclick: () => showRefused(row, { pid, start }, whose()) }, "Why?"));
+    const button = (label, does) => $(".what", line).append(" ", h("button", { class: "why", type: "button", "aria-label": `${label} ${row.subject}`, onclick: does }, label));
+    if (row.about) button("Why?", () => showRefused(row, { pid, start }, whose()));
+    const open = () => button("Open", () => showTraffic(row, { pid, start }, whose()));
+    if (row.opens && keeps) open();
+    else if (row.opens && keeps === undefined) unopened.push(open);
     return Object.assign(line, { at: row.at, says });
   };
   /** Put a line where it happened: an operation is told once it ends, at the time it began. */
@@ -2621,7 +2694,7 @@ function drawActivity() {
     others.replaceChildren(...(reasons.length && (!ended || whole) ? [
       h("details", { class: "more", open: others.querySelector("details")?.open ?? !read },
         h("summary", {}, read || whole ? `${count(reasons.length, "other thing")} this session ${ended ? "did" : "does"} not record` : "This session records nothing of what it does"),
-        h("dl", { class: "facts" }, reasons.map(([feed, reason]) => [h("dt", {}, FEEDS[feed]), h("dd", {}, coded(reason))]))),
+        h("dl", { class: "facts" }, reasons.map(([feed, reason]) => [h("dt", {}, FEEDS[feed] ?? "Traffic"), h("dd", {}, coded(reason), feed === "traffic" && h("div", {}, h("button", { class: "button", type: "button", onclick: () => goCapture(whose()) }, "Go to the setting")))]))),
     ] : []));
   };
 
@@ -2633,7 +2706,7 @@ function drawActivity() {
     which.replaceChildren(...["all", ...read].map((feed) => h("button", { type: "button", "aria-pressed": String(only === feed), onclick: () => { only = feed; drawWhich(); box.filter(); $(`[aria-pressed="true"]`, which).focus(); } }, FEEDS[feed] ?? "All")));
   };
 
-  keepAsking("journal", log, () => ({ pid, start, project: projectOf(pid, start), after }), (answer) => {
+  keepAsking("journal", log, () => ({ pid, start, project: projectOf(pid, start), after, traffic: keeps !== undefined }), (answer) => {
     ({ ended, left } = answer);
     kept = Boolean(answer.session?.did);
     whole = kept && answer.feeds.length > 0;
@@ -2646,6 +2719,12 @@ function drawActivity() {
       else if (feed.state === "silent") silent[feed.name] = feed.why;
       else if (feed.state === "unreadable") spoilt[feed.name] = feed.why;
       if (feed.cut) short.push(feed.name);
+    }
+    if (answer.traffic) {
+      if (answer.traffic === "off") absent.traffic = "not kept — `[network] capture` says how much of each request a session keeps";
+      keeps = ["headers", "bodies"].includes(answer.traffic);
+      if (keeps) for (const open of unopened) open();
+      unopened = [];
     }
     box.add(() => {
       const missed = answer.missed > 0 && gap(`${count(answer.missed, "event")} went by before this page could read ${answer.missed === 1 ? "it" : "them"}`, answer.missed);

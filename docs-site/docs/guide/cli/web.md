@@ -373,6 +373,21 @@ it:
   it. Nor is one for a request of an image build, or for a line that does not say who asked, which
   is what a session started by an earlier sbx records.
 
+**Open**, on a request that was let through, shows what it carried: the headers it sent, the ones it
+got back and, when they are kept, the start of the two contents. It is there in a session launched
+with [`[network] capture`](../networking/observability#seeing-the-traffic-network-capture), and shows
+what [`sbx net logs --with-body`](../networking/observability#sbx-net-logs) does, for one request:
+
+- The [secrets sbx knows](../networking/observability#what-a-capture-never-contains) are masked, and
+  the headers it adds are given by name. Anything else
+  [shows as it crossed](../networking/observability#what-a-capture-can-still-show).
+- An exchange is kept once it is over, so one still under way has nothing to show. **Read again**
+  asks for it anew, and for the messages of a WebSocket that is still open.
+- The session holds the latest exchanges, in memory, and they go with it. A line whose exchange it no
+  longer has says so, and the record of a session that has ended holds none.
+
+About the lines themselves:
+
 - A session records only what its launch set up. What it does not record is listed under the lines,
   each with [what it needs](logs#a-feed-that-is-not-recording-says-so).
 - The files are those written in the project, [by any session that shares it](fs#logs).
@@ -695,7 +710,7 @@ A loopback port is open to every program of the machine, so the console checks e
 
 Whoever has that session can change your configuration, approve a project, start a command in a
 sandbox, run an upgrade, install a plugin and remove what `sbx` keeps, logins included, as you can
-from a terminal. They can have your credentials read, and are told whether each is found, not its value.
+from a terminal. They can read what your sessions do, and the traffic of one that keeps it. They can have your credentials read, and are told whether each is found, not its value.
 
 The page loads nothing from the network. A program that already runs as you, outside a sandbox, can
 write your configuration or answer a request without the console, and the console does not protect

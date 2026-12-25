@@ -38,6 +38,7 @@ use crate::{config, diag, help, sandbox, style};
 use groups::{net_groups_export, net_groups_import, net_groups_list};
 use live::net_live;
 use logs::net_logs;
+pub(crate) use logs::render_bytes;
 pub(crate) use pending::group_pending;
 use pending::{net_pending_answer, net_pending_list, net_pending_watch};
 use rules::{net_add_rule, net_remove_rule, net_rules};

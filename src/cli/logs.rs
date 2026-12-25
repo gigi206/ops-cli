@@ -957,9 +957,10 @@ fn record_net_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
 }
 
 fn read_net_rows(socket: &Path, after: Option<u64>, within: Duration) -> std::io::Result<FeedRows> {
-    // Muted refusals and captured traffic stay out: this view is the shape of a session's activity,
-    // and `sbx net logs --all --with-body` is where one request is opened up. Asking for neither
-    // keeps the read cheap and the column honest about what the default egress view shows.
+    // Muted refusals and captured traffic stay out: this view is the shape of a session's activity.
+    // One request is opened up with `sbx net logs --all --with-body`, or from its line in the
+    // console. Asking for neither keeps the read cheap and the column honest about what the default
+    // egress view shows.
     let snap =
         crate::sandbox::control::read_log_within(socket, after, None, false, false, None, within)?;
     let rows = snap.events.into_iter().flat_map(net_rows).collect();

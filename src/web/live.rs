@@ -863,6 +863,14 @@ pub(super) mod tests {
 
         /// [`Self::new`], with the session in `project`.
         pub(in crate::web) fn on(project: &Path) -> Self {
+            Self::keeping(project, None)
+        }
+
+        /// [`Self::on`], with a session that keeps its traffic in `capture` where there is one.
+        pub(in crate::web) fn keeping(
+            project: &Path,
+            capture: Option<Arc<control::CaptureRing>>,
+        ) -> Self {
             let machine = Machine {
                 data: TmpDir::new(),
                 requests: Arc::new(control::PendingState::new()),
@@ -878,7 +886,7 @@ pub(super) mod tests {
                 manual: Arc::new(control::ManualRules::new()),
                 log: machine.log.clone(),
                 flows: machine.flows.clone(),
-                capture: None,
+                capture,
             };
             let listener = bound(&control::control_socket(machine.data.path(), me.pid));
             std::thread::spawn(move || {

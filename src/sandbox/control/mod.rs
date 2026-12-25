@@ -1480,6 +1480,14 @@ impl LogRing {
         }
     }
 
+    /// Whether the capture of event `seq` is still to come, or `None` when the ring no longer holds
+    /// the event.
+    fn awaits_capture(&self, seq: u64) -> Option<bool> {
+        let g = locked(&self.inner);
+        let event = g.events.iter().rev().find(|e| e.seq == seq);
+        event.map(|e| e.awaiting_capture)
+    }
+
     /// Release the amendment held back for a pending capture. `filed` says whether a capture was
     /// actually stored; with none, the event is amended only if a status is waiting to be shown (so
     /// an exchange with nothing new is not re-emitted at all).
@@ -2102,8 +2110,10 @@ fn handle(stream: UnixStream, dispatch: &dyn Fn(&str) -> Option<String>) -> io::
 /// egress events (a `dropped=` line when a `--follow` cursor fell behind the ring, a `head=`
 /// cursor, then one `event …` line each) then `ok`; `LOG after=<seq>` returns only events past that
 /// cursor, and a `follow=<pid>:<ms>` token names a `--follow` reader and its poll interval
-/// ([`LogRing::followed`]). `path` is emitted last on a `pending`/`event` line so a query
-/// string's `=` cannot be mistaken for a field separator (the reader splits each token on its
+/// ([`LogRing::followed`]). `TRAFFIC` says how much of each exchange the session captures (a
+/// `captures=` line), and `TRAFFIC <seq>` what it has of the one logged as `seq` as well (a
+/// `traffic=` line, then its `cap` lines). `path` is emitted last on a `pending`/`event` line so a
+/// query string's `=` cannot be mistaken for a field separator (the reader splits each token on its
 /// first `=`).
 ///
 /// The transparent-capture tap's reports are not verbs of this socket: they arrive on the tap's own
@@ -2354,6 +2364,39 @@ fn dispatch(
                     out.push_str(&format_caller_line(ev.seq, exe));
                 }
                 if let Some(cap) = captures.iter().find(|c| c.seq == ev.seq) {
+                    out.push_str(&format_capture_lines(cap));
+                }
+            }
+            out.push_str("ok\n");
+            out
+        }
+        Some("TRAFFIC") => {
+            // One exchange, for a reader that opens it from its line. `LOG … capture` gives the
+            // traffic of every event of the window instead, however little of it is wanted.
+            let asked = match (parts.next().map(str::parse::<u64>), parts.next()) {
+                (None, _) => None,
+                (Some(Ok(seq)), None) => Some(seq),
+                _ => return "err bad-request\n".to_string(),
+            };
+            let mut out = String::new();
+            if let Some(ticks) = incarnation() {
+                out.push_str(&format!("inc={ticks}\n"));
+            }
+            let level = capture.map_or(CaptureLevel::Off, CaptureRing::level);
+            out.push_str(&format!("captures={}\n", level.as_str()));
+            if let Some(seq) = asked {
+                // Asked before the store is read: a capture is filed before its event is settled, so
+                // one that lands in between is found there.
+                let event = log.awaits_capture(seq);
+                let kept =
+                    capture.map_or(Kept::Nothing, |ring| ring.kept(seq, event.unwrap_or(false)));
+                let kept = match (kept, event) {
+                    (whole @ Kept::Whole(_), _) => whole,
+                    (_, None) => Kept::Forgotten,
+                    (kept, Some(_)) => kept,
+                };
+                out.push_str(&format!("traffic={}\n", kept.as_str()));
+                if let Kept::Whole(cap) = &kept {
                     out.push_str(&format_capture_lines(cap));
                 }
             }
@@ -3795,6 +3838,9 @@ mod tests {
             "LOG noted=x",
             "LOG follow=1",
             "LOG follow=a:5",
+            "TRAFFIC x",
+            "TRAFFIC -1",
+            "TRAFFIC 1 2",
         ] {
             assert_eq!(
                 dispatch(bad, &state, &manual, &log, &flows, None),
@@ -3813,6 +3859,51 @@ mod tests {
             )
             .starts_with("head=")
         );
+    }
+
+    /// `TRAFFIC` says how much a session captures, and what it has of the one exchange named: what it
+    /// captured, or which of the reasons it has nothing. Without a number, no exchange is told of.
+    #[test]
+    fn traffic_tells_what_the_session_has_of_one_exchange() {
+        let (state, manual, log, flows) = (
+            PendingState::new(),
+            ManualRules::new(),
+            LogRing::new(LOG_RING_CAP),
+            FlowRegistry::new(),
+        );
+        let ring = CaptureRing::new(CaptureCaps::new(CaptureLevel::Headers, 8));
+        for host in ["one.test", "two.test"] {
+            push_event(&log, host, LogVerdict::Allow, "allowed");
+        }
+        let mut capture = Capture::new(1);
+        capture.part_mut(CapturePart::ReqHead).bytes = b"GET / HTTP/1.1".to_vec();
+        ring.insert(capture.mask(&[], "one.test"));
+        let ask = |command: &str, ring| {
+            let out = dispatch(command, &state, &manual, &log, &flows, ring);
+            let said = out.lines().filter(|line| !line.starts_with("inc="));
+            said.map(str::to_string).collect::<Vec<_>>()
+        };
+
+        assert_eq!(ask("TRAFFIC", None), ["captures=off", "ok"]);
+        assert_eq!(ask("TRAFFIC", Some(&ring)), ["captures=headers", "ok"]);
+        let nothing = ["captures=off", "traffic=nothing", "ok"];
+        assert_eq!(ask("TRAFFIC 1", None), nothing);
+        let [level, kept, part, ok] = &ask("TRAFFIC 1", Some(&ring))[..] else {
+            panic!("one part was captured");
+        };
+        assert_eq!(
+            (level.as_str(), kept.as_str(), ok.as_str()),
+            ("captures=headers", "traffic=whole", "ok")
+        );
+        assert!(
+            part.starts_with("cap seq=1 part=req-head trunc=0 b64="),
+            "{part}"
+        );
+        let second = |ring| ask("TRAFFIC 2", ring)[1].clone();
+        assert_eq!(second(Some(&ring)), "traffic=nothing");
+        log.expect_capture(2);
+        assert_eq!(second(Some(&ring)), "traffic=awaited");
+        assert_eq!(ask("TRAFFIC 3", Some(&ring))[1], "traffic=forgotten");
     }
 
     /// The tap's reports carry exactly their fields: anything after them is not a report the tap

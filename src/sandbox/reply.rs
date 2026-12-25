@@ -278,7 +278,7 @@ mod tests {
     fn every_read_verb_reader_refuses_a_cut_answer() {
         use crate::sandbox::{control, fs_control, proc_control, task_control};
         type Reader = fn(&std::path::Path) -> io::Result<()>;
-        let readers: [(&str, Reader); 12] = [
+        let readers: [(&str, Reader); 13] = [
             ("lens LOG", |s| {
                 proc_control::read_exec_log(s, None).map(drop)
             }),
@@ -293,6 +293,10 @@ mod tests {
                 control::read_log(s, None, None, false, false, None).map(drop)
             }),
             ("egress FLOWS", |s| control::read_flows(s).map(drop)),
+            ("egress TRAFFIC", |s| {
+                control::read_traffic_within(s, Some(1), std::time::Duration::from_secs(10))
+                    .map(drop)
+            }),
             ("task LOG", |s| {
                 task_control::read_entries(s, None).map(drop)
             }),

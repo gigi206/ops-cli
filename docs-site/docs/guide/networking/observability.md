@@ -395,7 +395,8 @@ sent and `<` for what came back:
       < … truncated, more followed (8192 byte(s) shown)
 ```
 
-`--with-body` implies `--with-headers` (a body without its head names nothing).
+`--with-body` implies `--with-headers` (a body without its head names nothing). The console opens
+one request at a time, [from its line in the activity](../cli/web#activity).
 
 #### What a capture never contains
 

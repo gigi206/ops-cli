@@ -23,12 +23,15 @@ use super::counts::tests::counted;
 use super::finished::tests::Was;
 use super::live::tests::{Launched, Machine, bound, registered};
 use super::tasks::tests::{offers, task};
+use super::traffic::tests::{filed, kept_in, request};
 use super::volume::Kept;
 use super::volume::tests::{able, unable, written};
 use super::written::tests::writes;
 use super::*;
 use crate::sandbox;
-use crate::sandbox::control::{HttpVer, LogVerdict, Plane, Proto, RpcKind, Verdict};
+use crate::sandbox::control::{
+    CaptureLevel, CapturePart, HttpVer, LogVerdict, Plane, Proto, RpcKind, Verdict,
+};
 use crate::sandbox::egress_stats::StatKind;
 use crate::sandbox::fs_control::{FsKind, FsRing, fs_control_dir, fs_control_socket};
 use crate::sandbox::lens::record_path;
@@ -832,6 +835,173 @@ fn what_was_refused_is_explained_and_let_through_from_its_line() {
     stage
         .browser
         .until("document.querySelector('.journal').dataset.empty === 'No line matches.'");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+/// A request that was let through opens on what it carried, where its session keeps it. One still
+/// under way says so, and is read again from there.
+#[test]
+fn what_a_request_carried_is_read_from_its_line() {
+    let mut kept = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let (machine, _) = kept.insert(kept_in(&desk.project(), CaptureLevel::Bodies));
+        machine.data.path().into()
+    }) else {
+        return;
+    };
+    let (machine, ring) = kept.unwrap();
+    let whole = request(&machine, LogVerdict::Allow, Proto::Https);
+    let long = format!("{{\"q\":\"{}\"}}", "wide".repeat(200));
+    filed(
+        &ring,
+        whole,
+        &[
+            (
+                CapturePart::ReqHead,
+                &b"POST /v1 HTTP/1.1\r\nhost: api.test\r\n\r\n"[..],
+                false,
+            ),
+            (CapturePart::Injected, b"authorization\n", false),
+            (CapturePart::ReqBody, long.as_bytes(), true),
+            (CapturePart::ResHead, b"HTTP/1.1 200 OK\r\n\r\n", false),
+            (CapturePart::ResBody, b"<b id=\"planted\">done</b>", false),
+        ],
+    );
+    let going = request(&machine, LogVerdict::Allow, Proto::Http);
+    machine.log.expect_capture(going);
+    request(&machine, LogVerdict::Deny, Proto::Https);
+    request(&machine, LogVerdict::Allow, Proto::Tcp);
+
+    within(
+        &mut stage.browser,
+        std::process::id(),
+        "Follow what it does",
+    );
+    let buttons =
+        "[...document.querySelectorAll('.journal .why')].map((el) => el.innerText).join()";
+    stage
+        .browser
+        .until(&format!("{buttons} === 'Open,Open,Why?'"));
+    let nth = |at: usize| format!("document.querySelectorAll('.journal .why')[{at}]");
+    for (width, dark) in [(1280, false), (375, true)] {
+        stage.browser.sized(width, 820, dark);
+        stage.browser.clicks(&nth(0));
+        stage.browser.reads("POST /v1 HTTP/1.1\nhost: api.test");
+        stage
+            .browser
+            .reads("Added by sbx, without the value: authorization");
+        stage.browser.reads("Only the first 808 B were kept.");
+        stage.browser.reads("<b id=\"planted\">done</b>");
+        let top = stage
+            .browser
+            .tells("document.querySelector('dialog').scrollTop");
+        assert_eq!(top, 0, "it opens on its beginning at {width}");
+        assert_eq!(stage.browser.wrong(), Vec::<String>::new(), "at {width}");
+        stage.browser.presses("Close");
+        stage.browser.until("!document.querySelector('dialog')");
+    }
+    stage.browser.sized(1280, 820, false);
+
+    stage.browser.clicks(&nth(1));
+    stage.browser.reads("is kept once it is over");
+    filed(
+        &ring,
+        going,
+        &[(CapturePart::ResBody, b"it is over now", false)],
+    );
+    machine.log.capture_settled(going, true);
+    stage.browser.presses("Read again");
+    stage.browser.reads("it is over now");
+    stage
+        .browser
+        .until("!sbx.named('Read again') && document.activeElement.innerText === 'Close'");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+/// What a session does not say at once is asked for again: the lines read before are opened as the
+/// later ones are.
+#[test]
+fn a_session_slow_to_say_it_keeps_traffic_has_its_lines_opened_later() {
+    let mut started = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let data = started.insert(TmpDir::new()).path().to_path_buf();
+        let me = registered(&data, &desk.project());
+        let listener = bound(&sandbox::control::control_socket(&data, me.pid));
+        std::thread::spawn(move || {
+            let mut asked = 0;
+            let mut held = Vec::new();
+            for mut conn in listener.incoming().flatten() {
+                let mut command = String::new();
+                let _ = BufReader::new(&conn).read_line(&mut command);
+                let answer: &[u8] = match command.trim() {
+                    "TRAFFIC" => {
+                        asked += 1;
+                        if asked == 1 {
+                            held.push(conn);
+                            continue;
+                        }
+                        b"captures=bodies\nok\n"
+                    }
+                    of if of.starts_with("LOG after=1") => b"head=1\namended=0\nok\n",
+                    of if of.starts_with("LOG") => {
+                        b"head=1\namended=0\nevent seq=1 at=1 port=443 verdict=allow proto=https reason=allowed host=slow.test method=GET path=/\nok\n"
+                    }
+                    _ => b"ok\n",
+                };
+                let _ = conn.write_all(answer);
+            }
+        });
+        data
+    }) else {
+        return;
+    };
+    within(
+        &mut stage.browser,
+        std::process::id(),
+        "Follow what it does",
+    );
+    stage.browser.reads("slow.test");
+    stage
+        .browser
+        .until("document.querySelector('.journal .why')?.innerText === 'Open'");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+/// A session that keeps no traffic opens no line, and says which setting has one keep it.
+#[test]
+fn a_session_that_keeps_no_traffic_leads_to_the_setting() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        let machine = machine.insert(Machine::on(&desk.project()));
+        machine.data.path().into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    request(&machine, LogVerdict::Allow, Proto::Https);
+    within(
+        &mut stage.browser,
+        std::process::id(),
+        "Follow what it does",
+    );
+    stage.browser.reads("api.test");
+    assert_eq!(
+        stage
+            .browser
+            .tells("document.querySelectorAll('.journal .why').length"),
+        0
+    );
+    stage
+        .browser
+        .clicks("document.querySelector('.activity .more summary')");
+    stage.browser.presses("Go to the setting");
+    stage
+        .browser
+        .until("document.getElementById('s-network.capture')?.checkVisibility()");
+    // The session runs an app, which may have a policy of its own.
+    let place = stage.browser.tells("location.hash");
+    assert_eq!(place, "#/edit/app/demo/network/network.capture");
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 

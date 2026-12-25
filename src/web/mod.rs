@@ -31,6 +31,7 @@ mod storage;
 mod tasks;
 mod terminal;
 mod told;
+mod traffic;
 mod volume;
 mod written;
 

@@ -386,6 +386,58 @@ pub(crate) fn read_log_within(
     })
 }
 
+/// What a session says of the traffic it captures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionTraffic {
+    /// How much of each exchange it keeps.
+    pub(crate) level: CaptureLevel,
+    /// What it has of the exchange asked for, when one was.
+    pub(crate) kept: Option<Kept>,
+    /// Which incarnation of its pid answered, as in [`LogSnapshot::incarnation`].
+    pub(crate) incarnation: Option<u64>,
+}
+
+/// Ask a session how much of its traffic it captures, and what it has of the exchange logged as
+/// `seq` when one is named (`TRAFFIC`). The session is given `timeout` to answer. One started by an
+/// sbx without this verb refuses it, which is an error here: it may capture all the same.
+pub(crate) fn read_traffic_within(
+    socket: &Path,
+    seq: Option<u64>,
+    timeout: Duration,
+) -> io::Result<SessionTraffic> {
+    let stream = connect(socket, timeout)?;
+    let command = match seq {
+        Some(seq) => format!("TRAFFIC {seq}\n"),
+        None => "TRAFFIC\n".to_string(),
+    };
+    (&stream).write_all(command.as_bytes())?;
+    (&stream).flush()?;
+    let (mut level, mut state, mut incarnation) = (CaptureLevel::Off, None, None);
+    let mut capture = Capture::new(seq.unwrap_or_default());
+    for line in crate::sandbox::reply::answer(BufReader::new(&stream)) {
+        let line = line?;
+        if line.starts_with("err ") {
+            return Err(crate::sandbox::reply::refused(&line));
+        }
+        if let Some(v) = line.strip_prefix("captures=") {
+            level = CaptureLevel::parse(v).unwrap_or(level);
+        } else if let Some(v) = line.strip_prefix("traffic=") {
+            state = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("inc=") {
+            incarnation = v.parse().ok();
+        } else if let Some((of, part, bytes)) = parse_capture_line(&line)
+            && Some(of) == seq
+        {
+            *capture.part_mut(part) = bytes;
+        }
+    }
+    Ok(SessionTraffic {
+        level,
+        kept: state.and_then(|state| Kept::parse(&state, capture)),
+        incarnation,
+    })
+}
+
 /// Parse one `cap seq=<n> part=<p> trunc=<0|1> b64=<…>` line into the part it carries. Anything
 /// malformed — a missing field, an unknown part, bytes that do not decode — yields `None`, so a
 /// capture is dropped rather than rendered as garbage.

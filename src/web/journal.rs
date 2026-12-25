@@ -14,7 +14,7 @@ use super::api::{Answer, project_key};
 use super::finished;
 use super::http::Response;
 use super::live::{OnSession, SAYS_WITHIN, at_once, silence};
-use super::refused;
+use super::{refused, traffic};
 use crate::cli::json_epoch_ms;
 use crate::cli::logs::{Answered, FEED_NAMES, Feed, Recorded, Row, Tone, feeds_for};
 use crate::diag;
@@ -33,6 +33,9 @@ pub(super) struct Since {
     /// whole, and one named with none cannot say what is new, so it is not read again.
     #[serde(default)]
     after: BTreeMap<String, Option<u64>>,
+    /// Whether the page was told how much of its traffic the session keeps.
+    #[serde(default)]
+    traffic: bool,
 }
 
 /// What was read of a session.
@@ -52,11 +55,16 @@ pub(super) struct Told {
 pub(super) fn since(data_dir: &Path, args: &Since) -> Answer {
     let told = read(data_dir, args, |_| true)?;
     let (rows, left) = latest(told.rows);
+    // Settled when the session was launched, so it is asked for until the page has it.
+    let answers = |feed: &Json| feed["name"] == "net" && feed["state"] == "read";
+    let ask = !told.ended && !args.traffic && told.feeds.iter().any(answers);
+    let keeps = ask.then(|| traffic::level(data_dir, args.session.pid));
     Ok(json!({
         "ended": told.ended,
         "session": told.session,
         "feeds": told.feeds,
-        "rows": rows.iter().map(row_json).collect::<Vec<_>>(),
+        "rows": rows.iter().map(|row| row_json(row, !told.ended)).collect::<Vec<_>>(),
+        "traffic": keeps.flatten(),
         "missed": told.missed,
         "left": left,
     }))
@@ -160,8 +168,9 @@ fn latest(mut rows: Vec<Row>) -> (Vec<Row>, usize) {
     (rows, left)
 }
 
-/// A row as the page shows it. Its subject was chosen from inside the cage.
-fn row_json(row: &Row) -> Json {
+/// A row as the page shows it, of a session that is `live` or of its record. Its subject was chosen
+/// from inside the cage.
+fn row_json(row: &Row, live: bool) -> Json {
     json!({
         "at": json_epoch_ms(row.at_epoch_ms),
         "feed": row.feed,
@@ -174,6 +183,8 @@ fn row_json(row: &Row) -> Json {
             Tone::Seen => "seen",
         },
         "about": refused::told(row),
+        // A record holds what was decided of a request, and nothing of what it carried.
+        "opens": if live { traffic::opens(row) } else { Json::Null },
     })
 }
 
@@ -410,7 +421,7 @@ mod tests {
             subject: "/tmp/\u{202e}tig".into(),
             about: None,
         };
-        let told = row_json(&row);
+        let told = row_json(&row, true);
         assert_eq!(told["token"], "write\\x1b[2J");
         assert_eq!(told["subject"], "/tmp/\\u{202e}tig");
     }

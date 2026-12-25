@@ -1,6 +1,7 @@
 //! The egress **traffic capture**: the bounded store of request/response bytes `sbx net logs
 //! --with-headers/--with-body` reads back, so a launch can be watched at the level of what it
-//! actually sent and received rather than only which host it reached.
+//! actually sent and received rather than only which host it reached. The console reads it one
+//! exchange at a time ([`Kept`]).
 //!
 //! Off unless a **trusted** layer asks for it (`[network] capture`), because a capture is by
 //! definition the most sensitive thing the proxy holds: the plaintext of an inspected exchange.
@@ -442,9 +443,50 @@ impl Masked {
     }
 }
 
+/// What a session has of the traffic of one exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Kept {
+    /// What it captured of it.
+    Whole(Box<Capture>),
+    /// Nothing yet: an exchange is filed once it ends.
+    Awaited,
+    /// Nothing any more: it made room for later ones.
+    Dropped,
+    /// Nothing, for another reason: it is not of a kind sbx sees inside, or it failed before
+    /// anything crossed.
+    Nothing,
+    /// The session no longer has the event itself.
+    Forgotten,
+}
+
+impl Kept {
+    /// The stable wire token for this state.
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Kept::Whole(_) => "whole",
+            Kept::Awaited => "awaited",
+            Kept::Dropped => "dropped",
+            Kept::Nothing => "nothing",
+            Kept::Forgotten => "forgotten",
+        }
+    }
+
+    /// Parse the wire token back, for the reading client. `capture` is what came with it.
+    pub(crate) fn parse(token: &str, capture: Capture) -> Option<Self> {
+        match token {
+            "whole" => Some(Kept::Whole(Box::new(capture))),
+            "awaited" => Some(Kept::Awaited),
+            "dropped" => Some(Kept::Dropped),
+            "nothing" => Some(Kept::Nothing),
+            "forgotten" => Some(Kept::Forgotten),
+            _ => None,
+        }
+    }
+}
+
 /// The bounded store of captured exchanges, shared (via `Arc`) between the side applying what the
 /// proxy reports, which [`insert`](CaptureRing::insert)s a finished exchange, and the control thread
-/// that reads captures back for `sbx net logs`.
+/// that reads captures back for `sbx net logs` and for the console.
 ///
 /// Its lock is taken through [`crate::sandbox::locks::locked`], because this ring is a record kept
 /// for a reader and propagating a poisoning would destroy the one thing it is for. Each side
@@ -489,6 +531,30 @@ impl CaptureRing {
                 evicted: 0,
             }),
             caps,
+        }
+    }
+
+    /// How much of each exchange this ring keeps.
+    pub(crate) fn level(&self) -> CaptureLevel {
+        match self.caps.body {
+            0 => CaptureLevel::Headers,
+            _ => CaptureLevel::Bodies,
+        }
+    }
+
+    /// What this ring has of the exchange `seq`, which was permitted and inspected. `awaited` says
+    /// whether its capture is still to come.
+    pub(crate) fn kept(&self, seq: u64, awaited: bool) -> Kept {
+        let g = locked(&self.inner);
+        if let Some(capture) = g.entries.iter().find(|e| e.seq == seq) {
+            return Kept::Whole(Box::new(capture.clone()));
+        }
+        // The oldest leave first, so what is older than all that are left may have left with them.
+        let oldest = g.entries.front().map(|e| e.seq);
+        match awaited {
+            true => Kept::Awaited,
+            false if g.evicted > 0 && oldest.is_some_and(|oldest| seq < oldest) => Kept::Dropped,
+            false => Kept::Nothing,
         }
     }
 
@@ -662,6 +728,28 @@ mod tests {
     /// `credentials` has carried, as an exchange with `host`.
     fn file(ring: &CaptureRing, credentials: &Credentials, cap: Capture, host: &str) {
         ring.insert(cap.mask(&credentials.masking_needles(), host));
+    }
+
+    /// An exchange with nothing kept is told as gone only where it may be: something was let go, and
+    /// it is older than all that is left.
+    #[test]
+    fn only_an_exchange_older_than_what_is_left_may_have_been_let_go() {
+        let ring = CaptureRing::new(CaptureCaps::new(CaptureLevel::Headers, 8));
+        let filed = |seq| {
+            let mut cap = Capture::new(seq);
+            cap.req_head = bytes(b"GET / HTTP/1.1");
+            ring.insert(cap.mask(&[], "api.example.com"));
+        };
+        filed(5);
+        assert_eq!(ring.kept(4, false), Kept::Nothing, "nothing was let go");
+        // Every second one, so that a number between two of them is one with nothing kept.
+        for later in 1..=CAPTURE_RING_CAP as u64 {
+            filed(5 + 2 * later);
+        }
+        assert_eq!(ring.kept(5, false), Kept::Dropped);
+        assert_eq!(ring.kept(5, true), Kept::Awaited);
+        assert_eq!(ring.kept(8, false), Kept::Nothing);
+        assert!(matches!(ring.kept(7, false), Kept::Whole(cap) if cap.seq == 7));
     }
 
     #[test]
