@@ -15,11 +15,10 @@ use std::time::{Duration, Instant};
 /// Run `sbx <args>` with an isolated, empty data directory so the session registry is empty and
 /// the outcome is deterministic regardless of the host's real sessions.
 fn sbx(args: &[impl AsRef<std::ffi::OsStr>], data: &Path, cwd: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sbx"))
+    sbx_isolated()
         .args(args)
         .current_dir(cwd)
         .env("XDG_DATA_HOME", data)
-        .env("LC_ALL", "C.UTF-8")
         .output()
         .expect("run sbx")
 }
@@ -39,13 +38,12 @@ fn proc_rules_refuses_a_project_it_cannot_resolve_rather_than_listing_everything
     // A process whose working directory has been unlinked: `getcwd` then fails, which is the state
     // this branch is about. Reached through a shell because the directory has to go *after* the
     // `cd` and before the exec.
-    let out = Command::new("/bin/sh")
+    let out = common::pin_inherited_environment(&mut Command::new("/bin/sh"))
         .arg("-c")
         .arg("cd work && rm -rf ../work && exec \"$SBX\" proc rules")
         .current_dir(base.path())
         .env("SBX", env!("CARGO_BIN_EXE_sbx"))
         .env("XDG_DATA_HOME", &data)
-        .env("LC_ALL", "C.UTF-8")
         .output()
         .expect("run sbx");
     let err = String::from_utf8_lossy(&out.stderr);
@@ -225,30 +223,43 @@ fn proc_ls_writes_the_sessions_project_as_text() {
 }
 
 /// `sbx proc live` ends once the session it watches has, though the session's pid is still in
-/// `/proc`. Here the session is a child of this test that exits and is not reaped until the view is
-/// done: a zombie, whose entry still reads as a one-process tree. Following the pid alone, the view
+/// `/proc`. Here the session is a child of this test, killed once the view has drawn it and not reaped
+/// until the view is done: a zombie, whose entry still reads as a one-process tree. Following the pid alone, the view
 /// went on drawing that entry, as it would have drawn a process that took the pid afterwards.
 #[test]
 fn proc_live_ends_with_its_session_though_the_pid_lingers() {
     let (data, proj) = (TmpDir::new("p"), TmpDir::new("p"));
+    // The sweep backs the kill below for a panic before it: a fingerprint unique across the suites
+    // ([`common::procs`]).
+    let _sweep = common::procs::FingerprintCleanup(vec!["120.367"]);
     let mut session = Command::new("sleep")
-        .arg("2")
+        .arg("120.367")
         .stdin(Stdio::null())
         .spawn()
         .expect("a session to watch");
     common::write_session_record(data.path(), session.id(), "project", proj.path());
     let id = session.id().to_string();
-    let mut view = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let mut view = sbx_isolated()
         .args(["proc", "live", &id, "--json"])
         .current_dir(proj.path())
         .env("XDG_DATA_HOME", data.path())
-        .env_remove("SBX_DATA_DIR")
-        .env("LC_ALL", "C.UTF-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("run sbx");
+    let mut frames = std::io::BufReader::new(view.stdout.take().expect("a piped stdout"));
+    let (drew, drawn) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        let mut read = String::new();
+        while frames.read_line(&mut read).is_ok_and(|n| n > 0) {
+            let _ = drew.send(());
+        }
+        read
+    });
+    let drawn = drawn.recv_timeout(Duration::from_secs(60)).is_ok();
+    let _ = session.kill();
     let ended = common::procs::wait_until(Instant::now() + Duration::from_secs(20), || {
         matches!(view.try_wait(), Ok(Some(_)))
     });
@@ -257,15 +268,20 @@ fn proc_live_ends_with_its_session_though_the_pid_lingers() {
     }
     let out = view.wait_with_output().expect("the view's output");
     let _ = session.wait();
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = reader.join().expect("the view's frames");
+    assert!(
+        drawn,
+        "`sbx proc live` never drew the running session {id}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         ended,
         "`sbx proc live` still drew session {id} 20 s on, after it had ended; its last frame:\n{}",
         stdout.lines().last().unwrap_or_default()
     );
     assert!(
-        out.status.success() && stdout.lines().count() >= 1,
-        "the view of a session that ended exits 0 having drawn it while it ran, got {}:\n{stdout}{}",
+        out.status.success(),
+        "the view of a session that ended exits 0, got {}:\n{stdout}{}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
@@ -382,12 +398,10 @@ fn proc_live_that_cannot_write_fails_once_and_a_reader_gone_does_not() {
         ("a closed pipe", common::procs::closed_pipe(), 0, 0),
     ] {
         let stderr = std::fs::File::create(&said).expect("the stderr file");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let mut child = sbx_isolated()
             .args(["proc", "live", &id, "--json"])
             .current_dir(proj.path())
             .env("XDG_DATA_HOME", data.path())
-            .env_remove("SBX_DATA_DIR")
-            .env("LC_ALL", "C.UTF-8")
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr)
@@ -417,8 +431,9 @@ fn proc_live_that_cannot_write_fails_once_and_a_reader_gone_does_not() {
 }
 
 /// A `Command` for the built binary with this suite's isolated global config and trust store
-/// ([`common::isolated_sbx`]), so the cage-launching e2e never depends on the developer's
-/// `~/.config/sbx` or `~/.local/state/sbx`.
+/// ([`common::isolated_sbx`]), so no test depends on the developer's `~/.config/sbx` or
+/// `~/.local/state/sbx`, and with the data directory they export left out: it wins over the
+/// `XDG_DATA_HOME` a test sets, and a verb given `--all` then acts on their live sessions.
 fn sbx_isolated() -> Command {
     common::isolated_sbx("proc-")
 }
@@ -483,7 +498,7 @@ fn proc_logs_reports_an_unobserved_session() {
     let pid = child.id();
     common::write_session_record(data.path(), pid, "project", project.path());
 
-    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let out = sbx_isolated()
         .args(["proc", "logs", &pid.to_string()])
         .env("XDG_DATA_HOME", data.path())
         .output()
@@ -581,7 +596,7 @@ fn detached_observe_records_exec_events_for_proc_logs() {
     let mut last = String::new();
     let mut ok = false;
     while Instant::now() < deadline {
-        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let out = sbx_isolated()
             .args(["proc", "logs", &pid.to_string()])
             .env("XDG_DATA_HOME", data.path())
             .output()
@@ -595,7 +610,7 @@ fn detached_observe_records_exec_events_for_proc_logs() {
     }
 
     // Stop the detached session before asserting, so a failure never leaks a background cage.
-    let _ = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let _ = sbx_isolated()
         .args(["session", "stop", &pid.to_string()])
         .env("XDG_DATA_HOME", data.path())
         .output();
@@ -647,7 +662,7 @@ fn proc_ls_shows_a_real_cage_process_tree() {
     let mut last = String::new();
     let mut ok = false;
     while Instant::now() < deadline {
-        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        let out = sbx_isolated()
             .args(["proc", "ls", &pid.to_string()])
             .env("XDG_DATA_HOME", data.path())
             .output()
@@ -709,6 +724,7 @@ fn run_observe_streams_exec_events() {
         .output()
         .expect("run");
     let err2 = String::from_utf8_lossy(&plain.stderr);
+    assert!(plain.status.success(), "the plain run failed:\n{err2}");
     assert!(
         !err2.contains("[sbx:exec]"),
         "a run without --observe must emit no feed:\n{err2}"
@@ -720,10 +736,8 @@ fn run_observe_streams_exec_events() {
 /// The unit tests for this run the supervisor in the harness's own mount namespace, so they say
 /// nothing about the walk that reaches the file: here the target is inside the cage's own mounts and
 /// is spelled `./s.sh`, which is resolved against the caller's working directory rather than from a
-/// path the supervisor could read straight off the syscall. Denying `sh` must stop it all the same.
-///
-/// Skipped rather than failed where the witness arm does not run, which is measured and not assumed:
-/// a cage whose root has no `/bin/sh` cannot pose the question at all.
+/// path the supervisor could read straight off the syscall. Denying `sh` must stop it all the same,
+/// and a policy that denies something else must let it run.
 #[test]
 fn enforce_decides_the_interpreter_a_shebang_names_in_a_real_cage() {
     let script = "#!/bin/sh\necho SHEBANG-RAN\n";
@@ -763,7 +777,7 @@ fn enforce_decides_the_interpreter_a_shebang_names_in_a_real_cage() {
             .expect("run the script");
         (
             String::from_utf8_lossy(&run.stdout).into_owned(),
-            String::from_utf8_lossy(&run.stderr).into_owned(),
+            format!("{}: {}", run.status, String::from_utf8_lossy(&run.stderr)),
         )
     };
 
@@ -775,14 +789,13 @@ fn enforce_decides_the_interpreter_a_shebang_names_in_a_real_cage() {
         );
     }
 
-    // The witness: under a policy denying something else the script runs and prints. Where it does
-    // not, this host's cage has no `/bin/sh` to reach and the question cannot be posed here.
+    // The witness: under a policy denying something else the script runs and prints. Every cage has a
+    // `/bin/sh`, so one that does not run was refused.
     let (out, err) = run_with("id");
-    if !out.contains("SHEBANG-RAN") {
-        eprintln!("SHEBANG-E2E: skipped, the witness did not run: stdout={out:?} stderr={err:?}");
-        return;
-    }
-    eprintln!("SHEBANG-E2E: witness ran, the question is posed");
+    assert!(
+        out.contains("SHEBANG-RAN"),
+        "a script no rule names must run: stdout={out:?} stderr={err:?}"
+    );
 
     // The finding: a `deny` on the interpreter stops the script, though the syscall named `./s.sh`.
     let (out, err) = run_with("sh");
@@ -1083,9 +1096,11 @@ fn app_run_observe_streams_exec_events() {
         .stdin(Stdio::null())
         .output()
         .expect("app run");
+    let err2 = String::from_utf8_lossy(&plain.stderr);
+    assert!(plain.status.success(), "the plain app run failed:\n{err2}");
     assert!(
-        !String::from_utf8_lossy(&plain.stderr).contains("[sbx:exec]"),
-        "an app run without --observe must emit no feed"
+        !err2.contains("[sbx:exec]"),
+        "an app run without --observe must emit no feed:\n{err2}"
     );
 }
 
@@ -1099,7 +1114,7 @@ fn sbx_config_write(
     config: &Path,
     data: &Path,
 ) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sbx"))
+    sbx_isolated()
         .args(args)
         .current_dir(proj)
         .env("XDG_STATE_HOME", state)

@@ -1827,10 +1827,9 @@ mod fixture_root_tests {
             ),
             (
                 "proc.rs",
-                9,
-                "seven sites, the suite's own `sbx()` among them, run verbs that read neither the \
-                 global config nor the trust store; `sbx_config_write` sets both; the last hands \
-                 the binary to `sh` for `proc rules`, which reads neither",
+                1,
+                "handed to `sh` for `proc rules`, which reads neither the global config nor the \
+                 trust store",
             ),
             ("session_logs.rs", 1, NEITHER),
             (
