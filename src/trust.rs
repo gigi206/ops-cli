@@ -1085,6 +1085,22 @@ pub(crate) fn state_with_inputs(store_dir: &Path, config_path: &Path) -> (TrustS
     (judged.state, judged.inputs)
 }
 
+/// `config_path` and the mise files its trust covers, when that trust stands over what they hold
+/// now: each is byte for byte what was approved. Empty when it does not, or none was given.
+pub(crate) fn approved_files(store_dir: &Path, config_path: &Path) -> Vec<PathBuf> {
+    let (state, inputs) = state_with_inputs(store_dir, config_path);
+    if state != TrustState::Trusted {
+        return Vec::new();
+    }
+    let beside = inputs
+        .iter()
+        .filter(|(tag, _)| !tag.starts_with(SOPS_TAG_PREFIX))
+        .map(|(name, _)| config_path.with_file_name(name));
+    std::iter::once(config_path.to_path_buf())
+        .chain(beside)
+        .collect()
+}
+
 /// What one read of a config found, for a write admitted on it ([`admission`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConfigRead {
@@ -1682,6 +1698,37 @@ mod tests {
         // re-trusting the new contents clears it again
         trust(store.path(), &cfg).unwrap();
         assert_eq!(state(store.path(), &cfg), TrustState::Trusted);
+    }
+
+    /// The files an approval vouches for are the config and the mise files beside it, for as long as
+    /// every one of them holds what was approved: a rewrite of any leaves none vouched for.
+    #[test]
+    fn the_files_an_approval_vouches_for_are_those_it_still_holds_for() {
+        let (store, proj) = (TmpDir::new(), TmpDir::new());
+        let at = |name: &str| proj.join(name);
+        let cfg = at(".sbx.toml");
+        std::fs::create_dir_all(at(".config/mise")).unwrap();
+        std::fs::create_dir(at("secrets")).unwrap();
+        std::fs::write(at("secrets/a.enc.yaml"), b"sops: {}\n").unwrap();
+        std::fs::write(at("mise.toml"), b"[tools]\n").unwrap();
+        std::fs::write(at(".config/mise/config.toml"), b"[env]\n").unwrap();
+        std::fs::write(
+            &cfg,
+            b"[secret.\"api.example.com\"]\nfrom = \"sops://secrets/a.enc.yaml#tok\"\n",
+        )
+        .unwrap();
+
+        let vouched = || approved_files(store.path(), &cfg);
+        assert!(vouched().is_empty(), "nothing was approved yet");
+        trust(store.path(), &cfg).unwrap();
+        let mut files = vouched();
+        files.sort();
+        assert_eq!(
+            files,
+            [at(".config/mise/config.toml"), cfg.clone(), at("mise.toml")]
+        );
+        std::fs::write(at("mise.toml"), b"[tools]\nnode = \"22\"\n").unwrap();
+        assert!(vouched().is_empty(), "a rewrite is not what was approved");
     }
 
     /// A sops file the config names in the project is part of what `sbx trust` approves: a rewrite

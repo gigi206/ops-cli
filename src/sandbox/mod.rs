@@ -123,6 +123,7 @@ pub(crate) mod fs_watch;
 // `pub(crate)` for `sbx test fs`, which answers with the launch's own expansion rather than a
 // second reading of the same table.
 pub(crate) mod fsmask;
+mod maskkeeper;
 
 // Desktop / GUI holes: Wayland, GPU, audio, the D-Bus portal, theme/notifications.
 mod audio;
@@ -191,6 +192,7 @@ pub(crate) use launch::{
 #[cfg(test)]
 pub(crate) use launch::{Launched, session_header};
 pub(crate) use learn::Synthesis;
+pub(crate) use maskkeeper::run_keeper;
 pub(crate) use naming::cage_name;
 pub(crate) use netlearn::Granularity as NetGranularity;
 pub(crate) use netns::{run_holder, run_probe};

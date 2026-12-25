@@ -208,6 +208,9 @@ pub(crate) struct SandboxSpec {
     /// rather than what the path names when it gets there ([`HeldSource`]). Empty for every cage
     /// but the launch's own, and on a bubblewrap with no `--bind-fd`, where the bind goes by path.
     pub(super) held_sources: Vec<HeldSource>,
+    /// The `[fs]` mounts to lay again in the running cage when the host takes one off
+    /// ([`super::maskkeeper`]). Empty for a cage that has none, and for one no launch waits beside.
+    pub(super) kept_masks: Vec<super::maskkeeper::KeptMask>,
 }
 
 /// One config-declared bind's source, held open by `O_PATH` from the moment the launch resolved it.
@@ -371,6 +374,7 @@ impl SandboxSpec {
             limit_scope: None,
             dies_with_launcher: true,
             held_sources: Vec::new(),
+            kept_masks: Vec::new(),
         })
     }
 
@@ -453,6 +457,12 @@ impl SandboxSpec {
     /// it from the resolved `[seccomp] allow`; a default (empty) policy is the mandatory denylist.
     pub(crate) fn with_seccomp(mut self, seccomp: super::seccomp::SeccompPolicy) -> Self {
         self.seccomp = seccomp;
+        self
+    }
+
+    /// Name the `[fs]` mounts to look after while the cage runs (see [`SandboxSpec::kept_masks`]).
+    pub(crate) fn with_kept_masks(mut self, masks: Vec<super::maskkeeper::KeptMask>) -> Self {
+        self.kept_masks = masks;
         self
     }
 

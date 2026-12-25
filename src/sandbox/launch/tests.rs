@@ -345,7 +345,8 @@ fn config_declared_observation_blocks_the_exec_replace_shortcut() {
     // just as an observer does: with one, a launch observing nothing still supervises.
     assert!(
         !may_exec_replace(&with(ProcMode::Off), false, true),
-        "a launch that looks at the project's git after the cage must outlive it"
+        "a launch that looks at the project's git after the cage, or after its masks beside it, \
+         must outlive it"
     );
 }
 
@@ -377,6 +378,13 @@ fn every_path_that_runs_a_cage_reports_what_appeared_in_the_projects_git() {
         assert!(
             taken < ran && ran < released && released < said,
             "`{name}` takes the watch before the cage runs and reports it once the guard is gone"
+        );
+        // And the masks of `[fs]` are looked after on every one of them, from before the cage runs:
+        // a path that does not leaves a file the host replaced open for the rest of its session.
+        let (kept, told) = (at("MaskKeeper::start("), at("report_masks(masks)"));
+        assert!(
+            kept < ran && body[ran..].contains("masks.as_mut()") && ran < told && told < said,
+            "`{name}` starts the keeper, hands it the cage and says what it found"
         );
     }
 }
@@ -436,7 +444,7 @@ fn the_guardless_launch_paths_ask_the_predicate_and_not_the_observe_flag() {
             arms.len()
         );
         assert_eq!(
-            arms[0], "may_exec_replace(&prep.cfg, observe, git_watch.is_some())",
+            arms[0], "may_exec_replace(&prep.cfg, observe, git_watch.is_some() || masks.is_some())",
             "`{name}` decides the exec-replace shortcut with `{}` instead of asking \
              `may_exec_replace`, so a config-declared `[proc] mode = \"observe\"` — which sets \
              no flag — takes the shortcut again and its observation is lost with no error",

@@ -3522,7 +3522,8 @@ pub(super) fn build(
         crate::diag::error(&unlaid_pins_error(&unlaid));
         ExitCode::FAILURE
     })?
-    .with_parents_held(&holds);
+    .with_parents_held(&holds)
+    .with_kept_masks(crate::sandbox::fsmask::kept(&fs.binds));
     // The bind sources a cage could repoint, held open now that the plan is final, so bwrap mounts
     // the objects opened here rather than whatever their paths name by the time it reaches them
     // ([`binds::held_sources`]). A bubblewrap with no `--bind-fd` is handed the paths, and the race a

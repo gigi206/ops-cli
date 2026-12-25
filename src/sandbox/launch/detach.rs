@@ -217,9 +217,10 @@ fn detached_child(
 
     // Taken now, before the cage runs; what it finds goes to the session log.
     let git_watch = start_git_watch(&prep);
+    let mut masks = MaskKeeper::start(&spec);
 
     match guard {
-        None if may_exec_replace(&prep.cfg, observe, git_watch.is_some()) => {
+        None if may_exec_replace(&prep.cfg, observe, git_watch.is_some() || masks.is_some()) => {
             // exec-replace: bwrap (pid 1 of the cage's namespace) inherits the redirected stdio.
             //
             // This is the one launch that must not carry `--die-with-parent`. Replacing the daemon
@@ -236,9 +237,10 @@ fn detached_child(
             // observer, and bwrap (`--die-with-parent`) hang from. Drop the guard and observer
             // explicitly before exiting — a bare `process::exit` runs no destructors, so their
             // sockets would otherwise leak even on a clean exit.
-            let code = run_status(&prep.bwrap, &spec, &prep.cfg.limits);
+            let code = run_status(&prep.bwrap, &spec, &prep.cfg.limits, masks.as_mut());
             drop(observer);
             drop(maybe_guard);
+            report_masks(masks);
             report_git_watch(git_watch.as_ref());
             std::process::exit(code);
         }

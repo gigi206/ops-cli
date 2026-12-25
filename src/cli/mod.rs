@@ -1153,6 +1153,11 @@ pub(crate) fn dispatch(name: &str, rest: Vec<OsString>) -> ExitCode {
         // the launch for every upstream connection over the link it is handed. Never invoked by a
         // user directly, so it carries no page of its own. `rest` is `[<link descriptor>]`.
         "__proxy" => crate::sandbox::run_proxy(&rest),
+        // Internal: the mask keeper. Started by a launch beside its cage, it joins the cage's mount
+        // namespace and lays an `[fs]` mask again when the host replaced the file it was on. Never
+        // invoked by a user directly, so it carries no page of its own. It takes no argument: what
+        // it looks after comes on its standard input. It never returns.
+        "__mask-keeper" => crate::sandbox::run_keeper(),
         // Internal: one layer of a `distro` image, applied in a cage of its own (no network, and
         // nothing of the host but the read-only userland and the tree being assembled). Started by
         // a provision, once per layer, with the layer on its standard input. Never invoked by a

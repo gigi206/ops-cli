@@ -11256,8 +11256,8 @@ fn cage_scope_tasks_max(launcher: u32) -> Option<String> {
 }
 
 /// The session's payload once it runs: the first descendant of `session_pid` that
-/// `sbx session attach` would enter, in a child user namespace and a mount namespace of its own,
-/// not a `bwrap`, and carrying `project` at its own path. Its `/proc/<pid>/root` is the cage's
+/// `sbx session attach` would enter, in a child user namespace and a mount and pid namespace of its
+/// own, not a `bwrap`, and carrying `project` at its own path. Its `/proc/<pid>/root` is the cage's
 /// filesystem view, so the host can read what the cage sees.
 ///
 /// What comes up before it is not it. The launch starts the egress proxy's cage before it registers
@@ -11269,6 +11269,7 @@ fn cage_payload_pid(session_pid: u32, project: &Path) -> Option<u32> {
     let project = project.canonicalize().ok()?;
     let host_user = std::fs::read_link("/proc/self/ns/user").ok();
     let host_mnt = std::fs::read_link("/proc/self/ns/mnt").ok();
+    let host_pid = std::fs::read_link("/proc/self/ns/pid").ok();
     let children = proc_children();
     let mut queue = children.get(&session_pid).cloned().unwrap_or_default();
     while let Some(pid) = queue.pop() {
@@ -11285,6 +11286,7 @@ fn cage_payload_pid(session_pid: u32, project: &Path) -> Option<u32> {
             && user != host_user
             && mnt.is_some()
             && mnt != host_mnt
+            && ns("pid") != host_pid
             && comm.trim_end() != "bwrap"
             && root.is_dir()
         {
@@ -11627,6 +11629,152 @@ fn sbx_attach_runs_a_command_inheriting_stdio_and_propagating_status() {
         confine_out.contains(CONFINE),
         "the command's confinement was not re-applied on the direct (non-pty) path — want Seccomp 2 \
          (3 filters) / NoNewPrivs 1 / empty CapEff ({CONFINE}):\n{confine_out}"
+    );
+}
+
+/// A path `[fs]` closes stays closed when the host replaces what is there while the cage runs.
+///
+/// A mask is a mount on a directory entry, and the kernel takes it off when a process outside the
+/// cage renames another file over that entry or removes it, which is how many programs write a
+/// file. Each shape that takes one off is made here from the host: a rename over the file, a removal
+/// and a new file, the file moved away and another put in its place, and a directory made again. The
+/// cage then waits for each path to be closed to it, for far longer than the mask takes to come
+/// back, and says what it finds. A path outside `[fs]` is replaced the same way, so the cage is seen
+/// to reach what the host wrote.
+///
+/// A read-only file replaced by a link is the one shape left open, since writing through the link
+/// reaches what it leads to, and the session says so.
+///
+/// The session tells each file at its end, and a shell attached meanwhile is in the cage: what puts
+/// the masks back is on the cage's mounts as well, and is not something to enter.
+#[test]
+fn a_masked_path_stays_closed_when_the_host_replaces_it() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let project = TmpDir::prefixed("r", "remask-proj");
+    let data = TmpDir::prefixed("r", "remask-data");
+    let at = |name: &str| project.path().join(name);
+    let write = |name: &str, text: &str| std::fs::write(at(name), text).unwrap();
+    let replace = |name: &str, text: &str| {
+        write("new", text);
+        std::fs::rename(at("new"), at(name)).unwrap();
+    };
+    // An untrusted project's `[fs]` is honoured, since it only closes.
+    write(
+        ".sbx.toml",
+        "[fs]\ndeny = [\"renamed\", \"remade\", \"moved\", \"dir/\"]\nreadonly = [\"held\", \"linked\"]\n",
+    );
+    for name in ["renamed", "remade", "moved", "held", "linked", "open"] {
+        write(name, "at launch\n");
+    }
+    std::fs::create_dir(at("dir")).unwrap();
+    write("dir/file", "at launch\n");
+
+    probe_or_skip!("remask e2e", run_in(project.path(), data.path(), &["true"]));
+
+    // Each path is asked for until it is closed, or for ten seconds.
+    let script = r#"
+        echo up > ready
+        until [ -e go ]; do sleep 0.05; done
+        echo "open: $(cat open)"
+        for what in "-r renamed" "-r remade" "-r moved" "-r dir/file" "-w held"; do
+            n=0
+            while [ $what ] && [ $n -lt 200 ]; do n=$((n+1)); sleep 0.05; done
+            [ $what ] && echo "$what: open" || echo "$what: closed"
+        done
+        echo "held: $(cat held)"
+        until [ -e end ]; do sleep 0.05; done
+    "#;
+    let session = sbx()
+        .args(["run", "--", "sh", "-c", script])
+        .current_dir(project.path())
+        .env("XDG_DATA_HOME", data.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the background sbx run");
+    let mut session = KillOnDrop(session);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !at("ready").exists() {
+        assert!(
+            Instant::now() < deadline && matches!(session.0.try_wait(), Ok(None)),
+            "the cage did not come up, though one did before it"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    replace("renamed", "from the host\n");
+    std::fs::remove_file(at("remade")).unwrap();
+    write("remade", "from the host\n");
+    std::fs::rename(at("moved"), at("elsewhere")).unwrap();
+    write("moved", "from the host\n");
+    std::fs::remove_dir_all(at("dir")).unwrap();
+    std::fs::create_dir(at("dir")).unwrap();
+    write("dir/file", "from the host\n");
+    replace("held", "from the host\n");
+    std::os::unix::fs::symlink("open", at("new")).unwrap();
+    std::fs::rename(at("new"), at("linked")).unwrap();
+    replace("open", "from the host\n");
+
+    // `/proc/self` names the caller in the pid namespace the cage's `/proc` is of, so it resolves
+    // for a process of the cage and for no other.
+    let attached = sbx()
+        .args(["session", "attach", &session.0.id().to_string(), "--"])
+        .args(["readlink", "/proc/self"])
+        .current_dir(project.path())
+        .env("XDG_DATA_HOME", data.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run attach -- readlink");
+    write("go", "");
+    write("end", "");
+
+    let read = |pipe: Option<&mut dyn std::io::Read>| {
+        let mut text = String::new();
+        pipe.expect("piped").read_to_string(&mut text).unwrap();
+        text
+    };
+    let said = read(
+        session
+            .0
+            .stdout
+            .as_mut()
+            .map(|p| p as &mut dyn std::io::Read),
+    );
+    let told = read(
+        session
+            .0
+            .stderr
+            .as_mut()
+            .map(|p| p as &mut dyn std::io::Read),
+    );
+    assert!(session.0.wait().unwrap().success(), "{said}{told}");
+
+    assert!(
+        attached.status.success() && !attached.stdout.is_empty(),
+        "the attached command is not in the cage: {}",
+        String::from_utf8_lossy(&attached.stderr)
+    );
+    assert_eq!(
+        said,
+        "open: from the host\n-r renamed: closed\n-r remade: closed\n-r moved: closed\n\
+         -r dir/file: closed\n-w held: closed\nheld: from the host\n",
+        "a masked path the host replaced must be closed again: {told}"
+    );
+    for name in ["renamed", "remade", "moved", "dir", "held", "linked"] {
+        let path = format!("/{name}` was replaced on the host");
+        assert!(told.contains(&path), "`{name}` is not told: {told}");
+    }
+    assert!(
+        told.contains("/held` was replaced on the host")
+            && told.contains("It has a line it did not"),
+        "what a read-only file gained is told: {told}"
+    );
+    assert!(
+        told.contains("could not put the mask back (a symbolic link leads to it now)"),
+        "a mask that is not back is told with the reason: {told}"
     );
 }
 

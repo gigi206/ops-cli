@@ -923,6 +923,20 @@ pub(super) unsafe fn fork_with_pty(
     gui: bool,
     child: impl FnOnce(libc::c_int) -> std::convert::Infallible,
 ) -> Result<i32, PtyFailure> {
+    // SAFETY: the caller's own contract, passed on.
+    unsafe { fork_with_pty_telling(gui, child, |_| {}) }
+}
+
+/// [`fork_with_pty`], calling `started` in the parent with the child's pid once there is one.
+///
+/// # Safety
+///
+/// [`fork_with_pty`]'s, for `child` alone: `started` runs in the parent, where any code may.
+pub(super) unsafe fn fork_with_pty_telling(
+    gui: bool,
+    child: impl FnOnce(libc::c_int) -> std::convert::Infallible,
+    started: impl FnOnce(u32),
+) -> Result<i32, PtyFailure> {
     // Carry the real terminal's window size onto the pty so the inner shell wraps correctly from
     // the start.
     // SAFETY: all-zero is a valid `winsize` (four `c_ushort`s), and it is handed to `open_pty_pair`
@@ -958,6 +972,7 @@ pub(super) unsafe fn fork_with_pty(
         // parent keeps for the session is a handle held open for no reason (the attach path's
         // pidfd).
         drop(child);
+        started(pid as u32);
     }
 
     // Parent: drop the slave, catch the signals the relay carries, go raw, relay.

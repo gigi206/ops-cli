@@ -502,6 +502,7 @@ It comes in two tiers, and the difference between them is what a flaw would reac
 | `src/sandbox/theme_relay.rs` | nothing of the cage's, but it writes into the app's home, whose names are the cage's | the agent, names only | the same |
 | `src/sandbox/observe_feed.rs`, `src/observe.rs` | the command lines of the cage's processes | the agent | `--observe`, or `[proc] mode = "observe"` |
 | `src/sandbox/fs_watch.rs` | the names of what the agent writes in the project | the agent | `--observe` |
+| `src/sandbox/maskkeeper.rs` | what each masked path names in the cage's mounts, from a process of its own that joins them, and the lines a read-only file gained, once the cage has exited | the agent, in what it wrote before the mask was back | an `[fs]` entry, a project with a `.sbx.toml` or a `.git` |
 | `src/sandbox/forward.rs` | the name of the socket a forward dials; the bytes are relayed, never read | the agent, names only | `forward = [...]` |
 
 Of the secret sources in the project, a `sops` file is decrypted only as the bytes

@@ -844,7 +844,6 @@ fn still_child_of(pid: libc::pid_t, bwrap: libc::pid_t) -> io::Result<()> {
 /// A network namespace owned by the host's user namespace — a setuid bwrap creates it with real
 /// privilege — is refused before any join: this process holds no capability there.
 fn join_netns(pid: libc::pid_t, bwrap: libc::pid_t) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
     let net = std::fs::File::open(format!("/proc/{pid}/ns/net")).map_err(|e| {
         if e.kind() == io::ErrorKind::PermissionDenied {
             // A privileged bwrap's sandbox is not this user's to inspect: the kernel hides its
@@ -859,9 +858,32 @@ fn join_netns(pid: libc::pid_t, bwrap: libc::pid_t) -> io::Result<()> {
     // Asked once the namespace is held: a pid that ended and was reused before the open is no
     // longer bwrap's child, and one reused after it is refused rather than joined.
     still_child_of(pid, bwrap)?;
-    // SAFETY: `net` is a live namespace descriptor; `NS_GET_USERNS` takes no argument and returns a
+    join_owned(&net, libc::CLONE_NEWNET)?;
+    mapped(pid, ID_MAP_TIMEOUT)?;
+    // SAFETY: `setresgid`/`setresuid` take three ids and touch no memory. Becoming root is what
+    // keeps the capabilities across the `execve` of `nft`.
+    if unsafe { libc::setresgid(0, 0, 0) } != 0 || unsafe { libc::setresuid(0, 0, 0) } != 0 {
+        let e = io::Error::last_os_error();
+        // bwrap maps root in its outer namespace when it has to mount a `/dev` there, which every
+        // launch's cage does; a namespace it created for no such mount maps the invoking uid alone.
+        if e.raw_os_error() == Some(libc::EINVAL) {
+            return Err(io::Error::other(
+                "its user namespace maps no root to configure it as (a bwrap given no `--dev`)",
+            ));
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Join the namespace `ns` is open on, of the kind the `CLONE_NEW*` flag `kind` names, through the
+/// user namespace that owns it. The caller runs one thread ([`single_threaded`]) and leaves the
+/// host's user namespace for good.
+pub(super) fn join_owned(ns: &std::fs::File, kind: libc::c_int) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `ns` is a live namespace descriptor; `NS_GET_USERNS` takes no argument and returns a
     // new descriptor or `-1`.
-    let owner = unsafe { libc::ioctl(net.as_raw_fd(), NS_GET_USERNS as _) };
+    let owner = unsafe { libc::ioctl(ns.as_raw_fd(), NS_GET_USERNS as _) };
     if owner < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -878,27 +900,13 @@ fn join_netns(pid: libc::pid_t, bwrap: libc::pid_t) -> io::Result<()> {
     }
     for (fd, kind) in [
         (owner.as_raw_fd(), libc::CLONE_NEWUSER),
-        (net.as_raw_fd(), libc::CLONE_NEWNET),
+        (ns.as_raw_fd(), kind),
     ] {
         // SAFETY: `fd` is a live namespace descriptor of the kind named; the call changes only this
         // process's own namespace and reports a refusal through its return value.
         if unsafe { libc::setns(fd, kind) } != 0 {
             return Err(io::Error::last_os_error());
         }
-    }
-    mapped(pid, ID_MAP_TIMEOUT)?;
-    // SAFETY: `setresgid`/`setresuid` take three ids and touch no memory. Becoming root is what
-    // keeps the capabilities across the `execve` of `nft`.
-    if unsafe { libc::setresgid(0, 0, 0) } != 0 || unsafe { libc::setresuid(0, 0, 0) } != 0 {
-        let e = io::Error::last_os_error();
-        // bwrap maps root in its outer namespace when it has to mount a `/dev` there, which every
-        // launch's cage does; a namespace it created for no such mount maps the invoking uid alone.
-        if e.raw_os_error() == Some(libc::EINVAL) {
-            return Err(io::Error::other(
-                "its user namespace maps no root to configure it as (a bwrap given no `--dev`)",
-            ));
-        }
-        return Err(e);
     }
     Ok(())
 }

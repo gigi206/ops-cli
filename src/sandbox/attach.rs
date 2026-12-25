@@ -230,6 +230,9 @@ struct Candidate {
     /// Whether this process shares the host's mount namespace, which no process of a cage does —
     /// see [`choose_cage_pid`].
     host_mounts: bool,
+    /// Whether this process is in the host's pid namespace, which no command of a cage is — see
+    /// [`choose_cage_pid`].
+    host_pids: bool,
 }
 
 /// What a session's descendants hold: an agent to enter, or only the cage's own monitor.
@@ -273,6 +276,7 @@ pub(super) enum CageTarget {
 pub(super) fn find_cage_target(session_pid: u32, project: &Path) -> Option<CageTarget> {
     let host = ns_link(std::process::id(), "user")?;
     let host_mounts = ns_link(std::process::id(), "mnt");
+    let host_pids = ns_link(std::process::id(), "pid");
     let parents = parent_map();
     let candidates: Vec<Candidate> = descendants(session_pid, &parents)
         .into_iter()
@@ -282,9 +286,33 @@ pub(super) fn find_cage_target(session_pid: u32, project: &Path) -> Option<CageT
             comm: comm(pid),
             in_session_cage: in_session_cage(pid, project),
             host_mounts: host_mounts.is_some() && ns_link(pid, "mnt") == host_mounts,
+            host_pids: host_pids.is_some() && ns_link(pid, "pid") == host_pids,
         })
         .collect();
     choose_cage_pid(&candidates, &host)
+}
+
+/// The mount namespace of the cage started as the process `launched`, and the file that tells when
+/// its mounts change, both open. `None` while the cage runs no command of its own yet, its mounts
+/// being laid until then, and once it runs none any more.
+///
+/// The cage is asked for again once the two are open, as [`open_cage_handle`] does: a pid reused
+/// between the choice and the open would name another process's.
+pub(super) fn cage_mounts(
+    launched: u32,
+    project: &Path,
+) -> io::Result<Option<(std::fs::File, std::fs::File)>> {
+    let Some(CageTarget::Agent(pid)) = find_cage_target(launched, project) else {
+        return Ok(None);
+    };
+    let open = |name: &str| std::fs::File::open(format!("/proc/{pid}/{name}"));
+    match open("ns/mnt").and_then(|ns| Ok((ns, open("mountinfo")?))) {
+        Ok(files) if in_session_cage(pid, project) => Ok(Some(files)),
+        // An error is only one of a process that is still there: what one that is ending answers
+        // depends on how far it has gone.
+        Err(e) if in_session_cage(pid, project) => Err(e),
+        _ => Ok(None),
+    }
 }
 
 /// Whether `pid`'s mount namespace carries `project` — the mark that tells the session's own cage
@@ -542,8 +570,9 @@ fn walk_without_links(root: OwnedFd, components: &[&std::ffi::OsStr]) -> Option<
 
 /// Pick the cage process from the candidates: skip any in the host user namespace (`host_userns`)
 /// and any that is not in this session's own cage ([`in_session_cage`]), take the first process
-/// left that is neither `bwrap` nor on the host's mounts as the payload, and report one of those as
-/// a monitor — never as a payload — if that is all there is. Pure.
+/// left that is neither `bwrap`, nor on the host's mounts, nor in the host's pid namespace as the
+/// payload, and report one of those as a monitor — never as a payload — if that is all there is.
+/// Pure.
 ///
 /// A process in a child user namespace that still shares the host's mount namespace is part of the
 /// launch, not the cage. The network-namespace holder's configurer ([`super::netns`]) joins the
@@ -551,6 +580,10 @@ fn walk_without_links(root: OwnedFd, components: &[&std::ffi::OsStr]) -> Option<
 /// capture tap's parent for the whole session. It is root of that user namespace looking at the
 /// host's files, so it carries the project the way the cage does, and its `environ` is the
 /// launching one: entered, it would give a shell on the host's filesystem under the host's `HOME`.
+///
+/// One in the host's pid namespace is part of the launch too, on the cage's mounts or not: every
+/// command of a cage runs in the pid namespace bubblewrap makes for it. The keeper of the `[fs]`
+/// masks ([`super::maskkeeper`]) joins the cage's user and mount namespaces and stays in the host's.
 fn choose_cage_pid(candidates: &[Candidate], host_userns: &str) -> Option<CageTarget> {
     let mut monitor = None;
     for candidate in candidates {
@@ -560,7 +593,10 @@ fn choose_cage_pid(candidates: &[Candidate], host_userns: &str) -> Option<CageTa
         if userns == host_userns || !candidate.in_session_cage {
             continue;
         }
-        if candidate.comm.as_deref() != Some("bwrap") && !candidate.host_mounts {
+        if candidate.comm.as_deref() != Some("bwrap")
+            && !candidate.host_mounts
+            && !candidate.host_pids
+        {
             return Some(CageTarget::Agent(candidate.pid));
         }
         monitor.get_or_insert(candidate.pid);
@@ -1188,6 +1224,7 @@ mod tests {
             comm: comm.map(str::to_string),
             in_session_cage: mine,
             host_mounts: false,
+            host_pids: false,
         }
     }
 
@@ -1421,6 +1458,34 @@ mod tests {
         assert_eq!(
             choose_cage_pid(&candidates, host),
             Some(CageTarget::Agent(102))
+        );
+    }
+
+    /// The keeper of the `[fs]` masks is never entered as the agent.
+    ///
+    /// It is in the cage's user namespace and on the cage's mounts, so it carries the project as the
+    /// agent does, and it is not a `bwrap`. What it is not in is the cage's pid namespace: a shell
+    /// entered through it would see the host's processes and outlive the session.
+    #[test]
+    fn a_process_among_the_hosts_pids_is_never_the_agent() {
+        let host = "user:[4026531837]";
+        let cage = "user:[4026533809]";
+        let keeper = || Candidate {
+            host_pids: true,
+            ..candidate(200, Some(cage), Some("sbx"), true)
+        };
+        assert_eq!(
+            choose_cage_pid(
+                &[keeper(), candidate(102, Some(cage), Some("sleep"), true)],
+                host
+            ),
+            Some(CageTarget::Agent(102)),
+            "the walk meets the keeper first, started after the agent or before it"
+        );
+        assert_eq!(
+            choose_cage_pid(&[keeper()], host),
+            Some(CageTarget::MonitorOnly(200)),
+            "alone, it is no agent to enter"
         );
     }
 
