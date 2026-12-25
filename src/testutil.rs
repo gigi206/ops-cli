@@ -2230,6 +2230,19 @@ mod fixture_root_tests {
         assert_eq!(super::fixture_root(), root);
     }
 
+    /// A root named through a link is given by the path the link leads to, made when it is missing.
+    #[test]
+    fn a_root_behind_a_link_is_resolved() {
+        let base = TmpDir::new();
+        std::fs::create_dir(base.join("real")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        assert_eq!(
+            super::through_no_link(base.join("link/sbx/test-tmp")),
+            base.join("real/sbx/test-tmp")
+        );
+        assert!(base.join("real/sbx/test-tmp").is_dir());
+    }
+
     /// What a test does to `PATH` leaves every program the others start where they find it: an
     /// entry may be added in front, and none of the run's own may go.
     #[test]

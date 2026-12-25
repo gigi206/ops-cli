@@ -27,6 +27,9 @@
 /// away for its own case would otherwise move the fixtures the others make meanwhile to the
 /// fallback, a longer path a Unix socket may not fit.
 ///
+/// Given by its resolved path: sbx resolves the project it is asked about, and a test that compares
+/// a path of its own with the answer would otherwise fail where `~/.cache` is a link.
+///
 /// Keep the per-fixture tag a caller appends to this short: a launch's egress proxy binds a Unix
 /// socket under the data dir, and `sun_path` caps the whole path at 108 bytes, most of which this
 /// tree already spends.
@@ -40,14 +43,21 @@ fn fixture_root() -> std::path::PathBuf {
     // directory, so the run doing the sweeping never offers itself up to it.
     static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
-        let root = fixture_root_path();
+        let root = through_no_link(fixture_root_path());
         sweep_in(&root, std::path::Path::new("/proc"));
         root
     })
     .clone()
 }
 
-/// The root itself, with no sweep — what [`fixture_root`] resolves and what the sweep is handed.
+/// `root` made if it is missing, by the path that leads to it through no link. Returned as it came
+/// where that fails, for the fixture made in it to say what is wrong.
+fn through_no_link(root: std::path::PathBuf) -> std::path::PathBuf {
+    let _ = std::fs::create_dir_all(&root);
+    root.canonicalize().unwrap_or(root)
+}
+
+/// The root as the environment names it, before [`fixture_root`] resolves it.
 fn fixture_root_path() -> std::path::PathBuf {
     fixture_root_from(|key| std::env::var_os(key))
 }
