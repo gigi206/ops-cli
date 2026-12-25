@@ -202,8 +202,9 @@ during the session: there was nothing to approve.
 
 A name is a path inside the project that only descends: no absolute path, no `.` or
 `..`, no `:` (mise's separator), no pattern, and it ends in `.toml`. A file that resolves
-out of the project through a link is not read. Up to sixteen files; an entry that breaks
-one of these rules, or leads out through a link, is named in a warning and ignored. The key is read from a project's
+out of the project through a link is not read, nor is one that takes more than 4096 names
+looked up to reach, through each link met. Up to sixteen files; an entry that breaks one of these
+rules is named in a warning and ignored. The key is read from a project's
 `.sbx.toml` only: the global config, an app profile and a one-shot `--config` say so and
 ignore it, since the files belong to the project and to its approval. Like the fixed
 names, a listed name is looked for in every directory a `mise` walks up from, so a
@@ -249,10 +250,12 @@ A named sops file passes the same [safety gate](#the-safety-gate) as the config,
 ceiling of 1 MiB included. Together, the sops files a config names in the project come
 to 4 MiB at most, a file counted once for each way the config spells it: every sbx
 command that loads the project's config (`sbx run`, `sbx config show`, `sbx trust`)
-reads them all, before any verdict. A file the gate
-refuses, or one that takes the total past 4 MiB, makes the project unverifiable: a
-project you approved reads changed, so a launch stops, and one you never approved reads
-untrusted. `sbx trust` refuses too: it reads the same files. The error names the file.
+reads them all, before any verdict. Finding them is bounded too, at 65 536 steps in all: one
+for each name looked up on the way to a file, through each symbolic link met. A file the gate
+refuses, one that takes the total past 4 MiB, or names that lead further than that, makes the
+project unverifiable: a project you approved reads changed, so a launch stops, and one you never
+approved reads untrusted. `sbx trust` refuses too: it reads the same files. The error names the
+file, or the config whose names lead too far.
 Fix it or name fewer, or keep it outside the project and name it by its absolute path,
 which the trust does not hash.
 

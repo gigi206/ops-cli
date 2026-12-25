@@ -97,6 +97,11 @@ pub(crate) const MISE_FILES_KEY: &str = "mise_files";
 /// directory.
 const MAX_DECLARED_MISE_FILES: usize = 16;
 
+/// The most steps resolving one of them may take, a step being one name looked up on the way,
+/// through each link met: a project ships its links, and a way through as many as the kernel
+/// follows, of four kilobytes each, takes a quarter of a second.
+const MAX_MISE_FILE_STEPS: usize = 1 << 12;
+
 /// The mise files the `.sbx.toml` bytes add to [`MISE_CONFIG_NAMES`] under [`MISE_FILES_KEY`], in
 /// the order written, with a refusal for each entry that cannot be one. Read from the raw TOML, as
 /// the sops files are ([`sops_files_named`]), so the trust hash, the read-only binds and the list a
@@ -329,8 +334,20 @@ pub(crate) fn declared_out_of_project<'a>(
 /// its own, not a link out of it. Judged from `root` rather than from the config's path as given,
 /// which may be relative or reach the project through a link, so that every spelling of one project
 /// reads the same files and the verdicts computed over them agree.
+///
+/// One that takes more than [`MAX_MISE_FILE_STEPS`] to resolve is answered as one that leaves, and
+/// not read. One that meets more links than the kernel follows leads nowhere, in or out.
 fn stays_in_project(root: &Path, name: &str) -> bool {
-    canonicalize_existing_prefix(&root.join(name)).starts_with(root)
+    let mut steps = MAX_MISE_FILE_STEPS;
+    let resolved = resolution_walk(&root.join(name), |_, _| {
+        steps -= 1;
+        steps == 0
+    });
+    match resolved {
+        Ok(end) => end.starts_with(root),
+        Err(ResolutionStop::TooManyLinks(_)) => true,
+        Err(ResolutionStop::At(_)) => false,
+    }
 }
 
 /// Read every mise file beside `config_path` through the same safety gate the
@@ -382,6 +399,14 @@ pub(crate) const SOPS_TAG_PREFIX: &str = "sops:";
 /// more than a set of encrypted secrets weighs, and bounds that read to a few of them.
 const MAX_SOPS_BYTES: usize = 4 << 20;
 
+/// The most steps finding the sops files a config names may take together, a step being one name
+/// looked up on the way to a file, through each link met.
+///
+/// A name costs what the links on its way cost, and a project ships both: a config of a megabyte
+/// holds tens of thousands of names, and each may lead through as many links as the kernel follows,
+/// of four kilobytes each. Several hundred files, each a few directories down, take a tenth of this.
+const MAX_SOPS_STEPS: usize = 1 << 16;
+
 /// The directory a project's relative paths resolve against, resolved as far as it exists, so the
 /// same project yields the same sops parts whichever spelling of its config path was given.
 fn project_root_of(config_path: &Path) -> PathBuf {
@@ -396,6 +421,27 @@ fn in_project(root: &Path, path: &Path) -> bool {
     path.starts_with(root)
         || canonicalize_existing_prefix(path).starts_with(root)
         || resolution_visits(root, path)
+}
+
+/// [`in_project`] of an absolute `path`, taking each step of resolving it from `steps`; `None` once
+/// there are none left. The whole of it is resolved, under `root` as spelled or not, so that what is
+/// left bounds the reading of the file too, which goes the same way.
+///
+/// The walk alone answers: it goes through `root` when the path is spelled under it, and through
+/// where the path ends, the part of it that exists resolved.
+fn in_project_within(root: &Path, path: &Path, steps: &mut usize) -> Option<bool> {
+    let mut inside = false;
+    let walked = resolution_walk(path, |at, _| {
+        inside |= at.starts_with(root);
+        *steps = steps.saturating_sub(1);
+        *steps == 0
+    });
+    match walked {
+        Err(ResolutionStop::At(_)) => None,
+        // As [`resolution_visits`] answers past as many links as the kernel follows.
+        Err(ResolutionStop::TooManyLinks(_)) => Some(true),
+        Ok(_) => Some(inside),
+    }
 }
 
 /// Whether resolving the absolute `path` passes through `root` at any step ([`resolution_stop`]).
@@ -547,15 +593,29 @@ fn sops_files_named(sbx_bytes: &[u8]) -> std::collections::BTreeSet<PathBuf> {
 /// that appears later changes the hash a resolution recomputes, so it is refused, not admitted.
 /// `Err` when one is present but unsafe or unreadable, for the reason [`mise_inputs_for`] gives,
 /// and when together they come to more than [`MAX_SOPS_BYTES`], refused at the read that crosses
-/// it: the hash covers every file named or the project is not trusted, never the first few.
+/// it: the hash covers every file named or the project is not trusted, never the first few. So it is
+/// when finding them takes more than [`MAX_SOPS_STEPS`].
 pub(crate) fn sops_inputs_for(config_path: &Path, sbx_bytes: &[u8]) -> io::Result<TrustInputs> {
     let root = project_root_of(config_path);
     let mut out = Vec::new();
     let mut total = 0;
+    let mut steps = MAX_SOPS_STEPS;
     for file in sops_files_named(sbx_bytes) {
         let path = crate::sandbox::egress::sops_path(&file, &root);
-        if !in_project(&root, &path) {
-            continue;
+        match in_project_within(&root, &path, &mut steps) {
+            Some(true) => {}
+            Some(false) => continue,
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{}: refusing to look for the sops files it names: finding them takes more \
+                         than {MAX_SOPS_STEPS} steps, one for each name looked up and each link \
+                         followed; name fewer, or name them through fewer links",
+                        crate::diag::visible_path(config_path),
+                    ),
+                ));
+            }
         }
         match crate::config::safety::read_safe_bytes_as(&path, "sops file") {
             Ok(bytes) => {
@@ -1855,6 +1915,80 @@ mod tests {
         ] {
             assert!(text.contains(part), "missing `{part}`: {text}");
         }
+    }
+
+    /// What resolving the names a config gives may cost is bounded, and not only their number and
+    /// their files' size: a project ships its links, and each of its names may lead through as many
+    /// as the kernel follows. Past the bound the project is refused, with the way out, and a mise file
+    /// is left unread. Names that lead somewhere directly are far from it.
+    #[test]
+    fn the_names_a_config_gives_are_resolved_within_a_bound() {
+        let proj = TmpDir::new();
+        let cfg = proj.join(".sbx.toml");
+        std::fs::create_dir(proj.join("d")).unwrap();
+        std::fs::write(proj.join("d/x.toml"), b"").unwrap();
+        // Each link leads to the next one the long way round.
+        let round = "d/../".repeat(700);
+        for i in 0..30 {
+            let next = if i == 0 {
+                "d".into()
+            } else {
+                format!("l{}", i - 1)
+            };
+            std::os::unix::fs::symlink(format!("{round}{next}"), proj.join(&format!("l{i}")))
+                .unwrap();
+        }
+        let named = |count: usize, of: &str| {
+            let names = (0..count).map(|i| format!("\"sops://{of}/f{i}#k\","));
+            format!("x = [{}]\n", names.collect::<String>())
+        };
+        for few in [named(2, "l29"), named(2000, "s/a/b"), named(50, "l0")] {
+            let of = sops_inputs_for(&cfg, few.as_bytes());
+            assert_eq!(
+                of.map_err(|e| e.to_string()),
+                Ok(Vec::new()),
+                "{}",
+                &few[..40]
+            );
+        }
+        // A name from outside is the project's when its way goes through it, or has no end.
+        let out = TmpDir::new();
+        for (link, target) in [("in", proj.join("d")), ("loop", out.join("loop"))] {
+            std::os::unix::fs::symlink(target, out.join(link)).unwrap();
+        }
+        let of = |path: PathBuf| {
+            let text = format!("x = \"sops://{}#k\"\n", path.display());
+            let read = sops_inputs_for(&cfg, text.as_bytes()).map_err(|e| e.to_string());
+            read.map(|inputs| inputs.len())
+        };
+        assert_eq!(of(out.join("in/x.toml")), Ok(1));
+        assert_eq!(of(proj.join("d/x.toml")), Ok(1));
+        std::fs::write(out.join("x.toml"), b"").unwrap();
+        assert_eq!(of(out.join("x.toml")), Ok(0));
+        assert!(of(out.join("loop/x.toml")).is_err());
+
+        let err = sops_inputs_for(&cfg, named(4, "l29").as_bytes()).expect_err("too long a way");
+        let text = err.to_string();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{text}");
+        for part in [
+            ".sbx.toml: refusing",
+            "sops files",
+            "name fewer",
+            "fewer links",
+        ] {
+            assert!(text.contains(part), "missing `{part}`: {text}");
+        }
+
+        let mise = |name: &str| {
+            let text = format!("mise_files = [\"{name}\"]\n");
+            mise_files_for(&cfg, text.as_bytes())
+        };
+        assert_eq!(mise("l0/x.toml"), [proj.join("l0/x.toml")]);
+        assert_eq!(mise("l29/x.toml"), [] as [PathBuf; 0]);
+        assert_eq!(
+            declared_out_of_project(&cfg, &["l0/x.toml".into(), "l29/x.toml".into()]),
+            ["l29/x.toml"]
+        );
     }
 
     /// The bytes a resolution may hand `sops`: `None` outside the project, the approved bytes for a

@@ -1458,7 +1458,8 @@ fn read_project(
     }
     for name in trust::declared_out_of_project(&path, &declared) {
         warnings.push(format!(
-            "{}: `{}` entry `{}` ignored: it leads out of the project through a link",
+            "{}: `{}` entry `{}` ignored: it leads out of the project through a link, or \
+             through too many",
             path.display(),
             trust::MISE_FILES_KEY,
             crate::diag::visible(name)
@@ -3899,7 +3900,7 @@ mod tests {
                 ),
                 at(
                     "mise/conf.d/x.toml",
-                    "it leads out of the project through a link"
+                    "it leads out of the project through a link, or through too many"
                 ),
             ]
         );
