@@ -593,7 +593,28 @@ textarea.grows { min-height: 0; field-sizing: content; max-height: 16rem; }
 .journal .why:hover { text-decoration-thickness: 2px; }
 .journal:not([data-empty=""])::after { content: attr(data-empty); display: block; padding: 0 1.1rem; color: var(--stone-muted); }
 .journal.printed { width: 100%; max-height: 16rem; }
+.journal > [data-here] { background: var(--stone-raised); box-shadow: inset 3px 0 var(--stone-ink); }
 .latest { position: absolute; right: 1.1rem; bottom: 0.9rem; }
+
+/* When it happened, over the lines. What was refused stands as tall as its lane, and what was asked
+   about is hollow, so that neither is told by its colour alone. */
+.timeline { --lane: 1.25rem; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0 0.9rem; margin-bottom: 0.4rem; padding: 0.6rem 1.1rem; border-radius: var(--radius); background: var(--stone); color: var(--stone-muted); font: 400 0.78rem/1 var(--mono); }
+.timeline[hidden] { display: none; }
+.whose > span, .lanes > div { display: flex; align-items: center; height: var(--lane); }
+.marks { position: relative; }
+.lanes > div { position: relative; border-bottom: 1px solid var(--stone-line); }
+.lanes.lacks { border-left: 2px dashed var(--stone-string); }
+.lanes i { position: absolute; bottom: 0; width: max(2px, calc(100% / 120)); left: calc(var(--at) * (100% - max(2px, 100% / 120))); height: calc(15% + 45% * var(--share)); background: var(--stone-muted); }
+.lanes :is([data-tone="refused"], [data-tone="asked"], [data-tone="missing"]) { height: calc(100% - 3px); }
+.lanes [data-tone="refused"] { background: var(--stone-del); }
+.lanes [data-tone="asked"] { background: none; border: 1px solid var(--stone-string); }
+.lanes [data-tone="missing"] { background: repeating-linear-gradient(135deg, var(--stone-string) 0 2px, transparent 2px 5px); min-width: 6px; }
+.timeline input { appearance: none; position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; background: none; cursor: pointer; }
+.timeline input:focus { outline-color: var(--stone-ink); outline-offset: 2px; }
+.timeline input::-webkit-slider-runnable-track { height: 100%; }
+.timeline input::-webkit-slider-thumb { appearance: none; width: 3px; height: 100%; border-radius: 2px; background: var(--stone-ink); }
+.timeline input::-moz-range-thumb { width: 3px; height: 100%; border: 0; border-radius: 2px; background: var(--stone-ink); }
+.ends { grid-column: 2; display: flex; justify-content: space-between; gap: 1rem; padding-top: 0.35rem; }
 .tally .hint:empty { display: none; }
 .activity .notice { margin-top: 0.8rem; }
 .activity .more { margin-top: 0.9rem; }

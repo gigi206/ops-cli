@@ -373,6 +373,12 @@ you are, with a button that counts what came since and goes back to the end. The
 lines keep one feed, **Refused or asked only** keeps what was refused or waited for an answer, and a
 secret seen crossing a WebSocket, and the search keeps the lines that hold a text.
 
+Above the lines, a strip shows when they happened, with a row for each feed. What was refused stands
+as tall as its row, what was asked about is hollow, and a hatched mark stands where events went by
+unread. It is a slider: click a time to bring its line into view, or use the arrow keys to go from
+one mark to the next, over the times where nothing happened. It follows the choices above, and shows
+the lines the page holds, the last 2000: a dashed edge says that earlier ones are not among them.
+
 **Why?**, on a line that says a request or a program was refused, tells the reason and what changes
 it:
 

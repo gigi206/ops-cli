@@ -918,6 +918,38 @@ fn what_a_request_carried_is_read_from_its_line() {
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
+/// Answer at `socket` what `say` gives for each command, and leave without an answer the one it gives
+/// nothing for.
+fn answered(socket: &Path, mut say: impl FnMut(&str) -> Option<String> + Send + 'static) {
+    let listener = bound(socket);
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for mut conn in listener.incoming().flatten() {
+            let mut command = String::new();
+            let _ = BufReader::new(&conn).read_line(&mut command);
+            match say(command.trim()) {
+                Some(answer) => {
+                    let _ = conn.write_all(answer.as_bytes());
+                }
+                None => held.push(conn),
+            }
+        }
+    });
+}
+
+/// The requests a session tells of: when each was made, the answer it got and the host.
+fn requests_at(asked: &[(u64, &str, String)]) -> String {
+    let lines = asked.iter().enumerate().map(|(n, (at, verdict, host))| {
+        let seq = n + 1;
+        format!("event seq={seq} at={at} port=443 verdict={verdict} proto=https reason=x host={host} method=GET path=/\n")
+    });
+    format!(
+        "head={}\namended=0\n{}ok\n",
+        asked.len(),
+        lines.collect::<String>()
+    )
+}
+
 /// What a session does not say at once is asked for again: the lines read before are opened as the
 /// later ones are.
 #[test]
@@ -926,31 +958,21 @@ fn a_session_slow_to_say_it_keeps_traffic_has_its_lines_opened_later() {
     let Some(mut stage) = Stage::on(|desk| {
         let data = started.insert(TmpDir::new()).path().to_path_buf();
         let me = registered(&data, &desk.project());
-        let listener = bound(&sandbox::control::control_socket(&data, me.pid));
-        std::thread::spawn(move || {
-            let mut asked = 0;
-            let mut held = Vec::new();
-            for mut conn in listener.incoming().flatten() {
-                let mut command = String::new();
-                let _ = BufReader::new(&conn).read_line(&mut command);
-                let answer: &[u8] = match command.trim() {
-                    "TRAFFIC" => {
-                        asked += 1;
-                        if asked == 1 {
-                            held.push(conn);
-                            continue;
-                        }
-                        b"captures=bodies\nok\n"
-                    }
-                    of if of.starts_with("LOG after=1") => b"head=1\namended=0\nok\n",
-                    of if of.starts_with("LOG") => {
-                        b"head=1\namended=0\nevent seq=1 at=1 port=443 verdict=allow proto=https reason=allowed host=slow.test method=GET path=/\nok\n"
-                    }
-                    _ => b"ok\n",
-                };
-                let _ = conn.write_all(answer);
-            }
-        });
+        let mut asked = 0;
+        answered(
+            &sandbox::control::control_socket(&data, me.pid),
+            move |command| match command {
+                "TRAFFIC" => {
+                    asked += 1;
+                    (asked > 1).then(|| "captures=bodies\nok\n".into())
+                }
+                of if of.starts_with("LOG after=1") => Some("head=1\namended=0\nok\n".into()),
+                of if of.starts_with("LOG") => {
+                    Some(requests_at(&[(1, "allow", "slow.test".into())]))
+                }
+                _ => Some("ok\n".into()),
+            },
+        );
         data
     }) else {
         return;
@@ -965,6 +987,107 @@ fn a_session_slow_to_say_it_keeps_traffic_has_its_lines_opened_later() {
         .browser
         .until("document.querySelector('.journal .why')?.innerText === 'Open'");
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+/// The time line marks when the lines shown happened, and goes to one of them. It has one control,
+/// whose keys go over the times where nothing happened.
+#[test]
+fn the_time_line_of_a_session_goes_to_a_time() {
+    let mut started = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let data = started.insert(TmpDir::new()).path().to_path_buf();
+        let me = registered(&data, &desk.project());
+        // A minute of requests, one each second, an hour of silence, then the last one.
+        let hour = 3_600_000;
+        let from = 1_700_000_000_000;
+        let mut asked: Vec<_> = (0..60)
+            .map(|n| (from + 1000 * n, "allow", format!("h{n}.test")))
+            .collect();
+        asked[20].1 = "deny";
+        asked.push((from + hour, "allow", "last.test".into()));
+        let all = requests_at(&asked);
+        answered(
+            &sandbox::control::control_socket(&data, me.pid),
+            move |command| {
+                Some(match command {
+                    of if of.starts_with("LOG after=") => "head=61\namended=0\nok\n".into(),
+                    of if of.starts_with("LOG") => all.clone(),
+                    _ => "ok\n".into(),
+                })
+            },
+        );
+        data
+    }) else {
+        return;
+    };
+    within(
+        &mut stage.browser,
+        std::process::id(),
+        "Follow what it does",
+    );
+    stage.browser.reads("last.test");
+    let marks =
+        "[...document.querySelectorAll('.lanes [data-lane=net] i')].map((el) => el.dataset.tone)";
+    let here = "document.querySelector('[data-here] .what')?.textContent ?? ''";
+    let value = "Number(sbx.field('Go to a time').value)";
+    // The whole minute is within two parts of the hour.
+    assert_eq!(
+        stage.browser.tells(marks),
+        serde_json::json!(["refused", "", ""])
+    );
+    assert_eq!(stage.browser.tells(value), 119, "it is on the last line");
+    let tall = "(() => { const [a, b] = [...document.querySelectorAll('.lanes i')].map((el) => el.offsetHeight); return a > b; })()";
+    assert_eq!(
+        stage.browser.tells(tall),
+        true,
+        "a refusal is told by its height too"
+    );
+
+    stage.browser.tells("sbx.field('Go to a time').focus()");
+    stage.browser.press("ArrowLeft");
+    stage.browser.until(&format!("{here}.includes('h59.test')"));
+    assert_eq!(
+        stage.browser.tells(value),
+        1,
+        "the hour of silence is passed over"
+    );
+    let seen = "(() => { const [a, b] = ['[data-here]', '.journal'].map((of) => document.querySelector(of).getBoundingClientRect()); return a.top >= b.top && a.bottom <= b.bottom; })()";
+    assert_eq!(stage.browser.tells(seen), true, "the line is in view");
+    let said = "sbx.field('Go to a time').getAttribute('aria-valuetext').length > 0";
+    assert_eq!(stage.browser.tells(said), true);
+    stage.browser.press("ArrowRight");
+    stage
+        .browser
+        .until(&format!("{here}.includes('last.test')"));
+    let end = "(() => { const el = document.querySelector('.journal'); return el.scrollHeight - el.clientHeight - el.scrollTop < 1; })()";
+    assert_eq!(
+        stage.browser.tells(end),
+        true,
+        "the lines are followed again"
+    );
+
+    // Scrolled by hand, it follows what is in view.
+    stage
+        .browser
+        .tells("document.querySelector('.journal').scrollTop = 0");
+    stage.browser.until(&format!("{value} === 0"));
+    // It tells the lines that are shown, whatever chooses them.
+    stage.browser.fills("Find in these lines", "h2");
+    stage
+        .browser
+        .until(&format!("{marks}.join() === ',refused,,,,,,,,,'"));
+    stage.browser.fills("Find in these lines", "h20.test");
+    stage
+        .browser
+        .until("!sbx.field('Go to a time').checkVisibility()");
+    stage.browser.fills("Find in these lines", "");
+    for (width, dark) in [(1280, false), (375, true)] {
+        stage.browser.sized(width, 820, dark);
+        stage
+            .browser
+            .until("sbx.field('Go to a time').checkVisibility()");
+        assert_eq!(stage.browser.wrong(), Vec::<String>::new(), "at {width}");
+    }
 }
 
 /// A change of the network rules is tried on what the sessions of the project asked for, before it

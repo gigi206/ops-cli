@@ -2567,6 +2567,8 @@ function lineBox(label, fits, empty) {
     seen();
   };
   new ResizeObserver(() => away() || toEnd()).observe(log);
+  /** How far down the lines `line` begins. */
+  const topOf = (line) => line.getBoundingClientRect().top - log.getBoundingClientRect().top + log.scrollTop;
   const show = (line) => {
     line.hidden = !fits(line) || !(line.says ?? line.textContent).toLowerCase().includes(words);
     return !line.hidden;
@@ -2600,6 +2602,31 @@ function lineBox(label, fits, empty) {
       if (!held) toEnd();
       else if (unseen) { latest.hidden = false; latest.textContent = count(unseen, "new line"); }
     },
+    /** The one looked at of `lines`, which are shown in this order: the first when they are at their
+     * top, the last at their end, and in between at the same part of what is in view. */
+    looked(lines) {
+      if (!away()) return lines.at(-1);
+      const down = log.scrollTop * log.scrollHeight / (log.scrollHeight - log.clientHeight);
+      let [low, high] = [0, lines.length - 1];
+      while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        if (topOf(lines[middle]) <= down) low = middle;
+        else high = middle - 1;
+      }
+      return lines[low];
+    },
+    /** Bring `line` to where [`looked`] finds it. */
+    turnTo(line) {
+      for (const other of log.querySelectorAll("[data-here]")) delete other.dataset.here;
+      line.dataset.here = "";
+      let after = line.nextElementSibling;
+      while (after?.hidden) after = after.nextElementSibling;
+      // The last one is at the end, where the lines to come are followed.
+      if (after) log.scrollTop = (topOf(line) + line.offsetHeight / 2) * (log.scrollHeight - log.clientHeight) / log.scrollHeight;
+      else toEnd();
+    },
+    /** Whether lines came before the first of these. */
+    lacks: () => earlier > 0,
     /** How many lines are shown, and why there are not more. */
     count() {
       const all = log.children.length;
@@ -2613,6 +2640,89 @@ function lineBox(label, fits, empty) {
     tell() {},
   };
   return box;
+}
+
+/** How many parts a time line is cut in. */
+const PARTS_OF_TIME = 120;
+
+/** When the lines shown in `box` happened: a lane for each feed, marked where it has some, and a
+ * slider over them that goes to a time. Its arrow keys go from one mark to the next. */
+function timeLine(box) {
+  const { log } = box;
+  let lines = [];
+  let first = 0;
+  let span = 0;
+  /** The part the slider is on, and the line it was put on with how far that scrolled the lines. */
+  let part = 0;
+  let here;
+  let aimed;
+  const names = h("div", { class: "whose", "aria-hidden": "true" });
+  const lanes = h("div", { class: "lanes", "aria-hidden": "true" });
+  const ends = h("div", { class: "ends", "aria-hidden": "true" });
+  const slider = h("input", { type: "range", min: 0, max: PARTS_OF_TIME - 1, "aria-label": "Go to a time", oninput: () => go(Number(slider.value)) });
+  const el = h("div", { class: "timeline", hidden: true }, names, h("div", { class: "marks" }, lanes, slider), ends);
+  const partOf = (line) => Math.min(PARTS_OF_TIME - 1, Math.floor(((line.at - first) / span) * PARTS_OF_TIME));
+  const clock = (at) => new Date(at).toLocaleString([], { ...(log.classList.contains("days") ? { day: "numeric", month: "short" } : {}), hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+  const put = (line) => {
+    part = partOf(line);
+    slider.value = part;
+    slider.setAttribute("aria-valuetext", clock(line.at));
+  };
+  const go = (to) => {
+    const line = to < part ? lines.findLast((line) => partOf(line) <= to) ?? lines[0] : lines.find((line) => partOf(line) >= to) ?? lines.at(-1);
+    here = line;
+    box.turnTo(line);
+    aimed = log.scrollTop;
+    put(line);
+  };
+  log.addEventListener("scroll", () => {
+    if (el.hidden || (here && Math.abs(log.scrollTop - aimed) < 1)) return;
+    here = undefined;
+    put(box.looked(lines));
+  });
+  const mark = (at, tone, share) => {
+    const el = h("i", { "data-tone": tone });
+    el.style.setProperty("--at", at / (PARTS_OF_TIME - 1));
+    el.style.setProperty("--share", share);
+    return el;
+  };
+  /** What a lane has in each of the parts: how many lines, and the tone that matters most. */
+  const lane = (of) => {
+    const parts = new Map();
+    for (const line of of) {
+      const held = parts.get(partOf(line)) ?? { many: 0, tone: "" };
+      held.many += 1;
+      const { tone } = line.dataset;
+      if (tone === "refused" || (tone === "asked" && held.tone !== "refused")) held.tone = tone;
+      parts.set(partOf(line), held);
+    }
+    return [...parts];
+  };
+  return {
+    el,
+    /** Tell the lines shown now. */
+    draw() {
+      const shown = [...log.children].filter((line) => !line.hidden && line.at);
+      lines = shown.filter((line) => line.dataset.feed);
+      first = lines[0]?.at ?? 0;
+      span = (lines.at(-1)?.at ?? 0) - first;
+      el.hidden = span < 1000;
+      if (el.hidden) return;
+      const feeds = Object.keys(FEEDS).filter((feed) => lines.some((line) => line.dataset.feed === feed)).map((feed) => [feed, lane(lines.filter((line) => line.dataset.feed === feed))]);
+      const missing = [...new Set(shown.filter((line) => !line.dataset.feed && line.at >= first).map(partOf))];
+      redraw(names, feeds.map(([feed]) => feed), () => feeds.map(([feed]) => h("span", {}, FEEDS[feed])));
+      redraw(lanes, [feeds, missing], () => {
+        const most = Math.max(...feeds.flatMap(([, parts]) => parts.map(([, { many }]) => many)));
+        return feeds.map(([feed, parts]) => h("div", { "data-lane": feed },
+          parts.map(([at, { many, tone }]) => mark(at, tone, Math.sqrt(many / most))),
+          missing.map((at) => mark(at, "missing", 1))));
+      });
+      lanes.classList.toggle("lacks", box.lacks());
+      redraw(ends, [first, span], () => [h("span", {}, clock(first)), h("span", {}, clock(first + span))]);
+      if (!lines.includes(here)) here = undefined;
+      put(here ?? box.looked(lines));
+    },
+  };
 }
 
 /** A line that says some are missing where it is: `holds` of them. */
@@ -2693,6 +2803,7 @@ function drawActivity() {
   const tools = h("div", { class: "tools", hidden: true }, which,
     h("label", { class: "switch" }, h("input", { type: "checkbox", onchange: (e) => { refused = e.target.checked; box.filter(); } }), "Refused or asked only"),
     box.find);
+  const times = timeLine(box);
   const tally = h("div", { class: "tally" });
   const state = h("div", { class: "state", role: "status" });
   const others = h("div", {});
@@ -2739,6 +2850,7 @@ function drawActivity() {
     const read = Object.keys(after).length;
     const lines = log.children.length;
     box.el.hidden = tools.hidden = !lines && !read;
+    times.draw();
     const mute = Object.entries(silent).map(([feed, reason]) => `${FEEDS[feed]} (${reason})`);
     tally.replaceChildren(box.count());
     say(state,
@@ -2795,7 +2907,7 @@ function drawActivity() {
     return ended;
   }, (why) => { lost = why; box.tell(); });
 
-  return h("section", { class: "activity" }, head.el, tools, box.el, tally, state, others);
+  return h("section", { class: "activity" }, head.el, tools, times.el, box.el, tally, state, others);
 }
 
 /** What is said of the last change of a file. */
