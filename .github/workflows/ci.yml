@@ -256,6 +256,11 @@ jobs:
 
           exit $rc
 
+      # The check a release's SBOM goes through is a script of the publishing action, which no cargo
+      # test runs. The action runs these cases before it publishes; here they judge a pull request.
+      - name: What the SBOM check refuses
+        run: python3 -I .github/actions/build-static-sbx/sbom_test.py
+
       - name: Report the tests that reported ok without running
         if: always()
         shell: bash
