@@ -72,6 +72,7 @@ jobs:
           path: |
             ${{ matrix.asset }}
             ${{ matrix.asset }}.sha256
+            ${{ matrix.asset }}.cdx.json
           retention-days: 1
 
   publish:
@@ -94,8 +95,8 @@ jobs:
       - name: Every architecture's asset must be present
         run: |
           set -euo pipefail
-          for f in sbx-linux-x86_64 sbx-linux-x86_64.sha256 \
-                   sbx-linux-aarch64 sbx-linux-aarch64.sha256; do
+          for f in sbx-linux-x86_64 sbx-linux-x86_64.sha256 sbx-linux-x86_64.cdx.json \
+                   sbx-linux-aarch64 sbx-linux-aarch64.sha256 sbx-linux-aarch64.cdx.json; do
             test -f "$f" || { echo "missing release asset: $f"; exit 1; }
           done
 
@@ -105,8 +106,10 @@ jobs:
           files: |
             sbx-linux-x86_64
             sbx-linux-x86_64.sha256
+            sbx-linux-x86_64.cdx.json
             sbx-linux-aarch64
             sbx-linux-aarch64.sha256
+            sbx-linux-aarch64.cdx.json
           # A tag containing a hyphen (e.g. v2.0.0-alpha.0) is a pre-release.
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true

@@ -77,6 +77,7 @@ jobs:
           path: |
             ${{ matrix.asset }}
             ${{ matrix.asset }}.sha256
+            ${{ matrix.asset }}.cdx.json
           retention-days: 1
 
   publish:
@@ -114,8 +115,8 @@ jobs:
           set -euo pipefail
           # Every asset must be in hand before the old release is deleted: a missing file
           # here would replace a complete release with a partial one.
-          for f in sbx-linux-x86_64 sbx-linux-x86_64.sha256 \
-                   sbx-linux-aarch64 sbx-linux-aarch64.sha256; do
+          for f in sbx-linux-x86_64 sbx-linux-x86_64.sha256 sbx-linux-x86_64.cdx.json \
+                   sbx-linux-aarch64 sbx-linux-aarch64.sha256 sbx-linux-aarch64.cdx.json; do
             test -f "$f" || { echo "missing release asset: $f"; exit 1; }
           done
           gh release delete latest --yes || true
@@ -127,5 +128,7 @@ jobs:
             --notes "$NOTES" \
             sbx-linux-x86_64 \
             sbx-linux-x86_64.sha256 \
+            sbx-linux-x86_64.cdx.json \
             sbx-linux-aarch64 \
-            sbx-linux-aarch64.sha256
+            sbx-linux-aarch64.sha256 \
+            sbx-linux-aarch64.cdx.json

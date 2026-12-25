@@ -1,7 +1,7 @@
 name: Build the self-contained static sbx
 description: >
   Build the static musl `sbx` with its own `nix` and `bwrap` bundled in, and write it to the
-  workspace under the caller's asset name, beside its `.sha256`.
+  workspace under the caller's asset name, beside its `.sha256` and its software bill of materials.
 
 # WHY THIS IS AN ACTION AND NOT THREE COPIES.
 #
@@ -12,7 +12,8 @@ description: >
 # repository resolved locally, and nothing failed to report it, because a differently built binary
 # is still a binary. The build is written once here; what each workflow keeps is its own publish.
 #
-# The contract with the caller is the two files named by `asset`, left in the workspace. The caller
+# The contract with the caller is the three files named by `asset`, left in the workspace: the
+# binary, `<asset>.sha256`, and `<asset>.cdx.json`, which lists what the binary is made of. The caller
 # checks out first (this action does not, so a workflow that needs `fetch-depth: 0` for a tag push
 # can ask for it) and publishes after.
 #
@@ -50,9 +51,9 @@ inputs:
     default: x86_64-unknown-linux-musl
   asset:
     description: >
-      The file name the built binary is written to, beside `<asset>.sha256`. Named by the caller
-      rather than derived from `target`, so the file a release publishes is readable at the call
-      site — the same reason `nixpkgs-rev` is passed in.
+      The file name the built binary is written to, beside `<asset>.sha256` and
+      `<asset>.cdx.json`. Named by the caller rather than derived from `target`, so the file a
+      release publishes is readable at the call site — the same reason `nixpkgs-rev` is passed in.
     required: false
     default: sbx-linux-x86_64
   unpack-under-musl:
@@ -90,6 +91,8 @@ runs:
       uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
       with:
         targets: ${{ inputs.target }}
+        # The lockfile of the standard library, which names the crates compiled inside it.
+        components: rust-src
 
     - name: Install zig (linker for the musl target)
       uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
@@ -223,6 +226,15 @@ runs:
           cargo-zigbuild test --target "$TARGET" --bins -- "$t" | tee "$log"
         grep -q '^test result: ok\. 1 passed' "$log"
 
+    # Before the build it judges: a check that no longer refuses anything would let the SBOM below
+    # through whatever it left out.
+    - name: What the SBOM check refuses
+      shell: bash
+      run: python3 -I "$GITHUB_ACTION_PATH/sbom_test.py"
+
+    # `--locked`, so the versions built are those of `Cargo.lock`, which the SBOM quotes. The record of
+    # what cargo compiled is kept for the SBOM's check.
+    #
     # The release stamp rides this step alone. The unit gate above compiles without it, as every
     # build from source does, and `src/release.rs` refuses a stamp that is partial or malformed, so
     # a bad value fails here rather than shipping. An `unpublished` build exports none of the three:
@@ -242,10 +254,58 @@ runs:
         if [ "$TAG" != unpublished ]; then
           export SBX_RELEASE_TAG="$TAG" SBX_RELEASE_COMMIT="$COMMIT" SBX_RELEASE_REPO="$REPO"
         fi
-        cargo zigbuild --release --target "$TARGET" \
-          --features bundled-nix,bundled-bwrap
+        cargo zigbuild --locked --release --target "$TARGET" \
+          --features bundled-nix,bundled-bwrap \
+          --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.jsonl"
         cp "target/$TARGET/release/sbx" "$ASSET"
         sha256sum "$ASSET" | cut -d' ' -f1 > "$ASSET.sha256"
+
+    # The software bill of materials: what the binary is made of, in CycloneDX. `write` draws it from
+    # the lockfiles, the toolchains and nixpkgs; `check` reads it back and holds it to what cargo says
+    # it compiled, to the files rustc says it read and to the bytes of the binary. A crate, an embedded
+    # file or a linked C library on one side alone fails here, before anything is published. An
+    # `unpublished` build goes through it too.
+    - name: Write the SBOM, and refuse an incomplete one
+      shell: bash
+      env:
+        SBX_BUNDLED_NIX: ${{ steps.nix.outputs.path }}
+        SBX_BUNDLED_BWRAP: ${{ steps.bwrap.outputs.path }}
+        NIXPKGS_REV: ${{ inputs.nixpkgs-rev }}
+        TARGET: ${{ inputs.target }}
+        ASSET: ${{ inputs.asset }}
+      run: |
+        set -euo pipefail
+        nix-instantiate --eval --strict --json "$GITHUB_ACTION_PATH/engines.nix" \
+          --argstr rev "$NIXPKGS_REV" > "$RUNNER_TEMP/engines.json"
+        built=(--binary "$ASSET" --messages "$RUNNER_TEMP/build.jsonl" --target "$TARGET")
+        python3 -I "$GITHUB_ACTION_PATH/sbom.py" write "${built[@]}" \
+          --engines "$RUNNER_TEMP/engines.json" --output "$ASSET.cdx.json"
+        python3 -I "$GITHUB_ACTION_PATH/sbom.py" check "${built[@]}" --sbom "$ASSET.cdx.json"
+
+    # The check above knows what an SBOM of sbx must say, and not what CycloneDX allows. The format's
+    # own tool answers that. It is pinned by the hash of its file, one per architecture.
+    - name: Validate the SBOM against the CycloneDX schema
+      shell: bash
+      env:
+        ASSET: ${{ inputs.asset }}
+        CYCLONEDX_CLI: v0.33.1
+      run: |
+        set -euo pipefail
+        case "$(uname -m)" in
+          x86_64)
+            tool=cyclonedx-linux-x64
+            sha256=bfc8b2538da86fe239bc53658bbb63c1c8c510a293c1e6891aa5bea5d3c58746 ;;
+          aarch64)
+            tool=cyclonedx-linux-arm64
+            sha256=b2e9fdf9665ef49868a2ec012171c6e785dcd69745bc5869e53e4f4bfb096a5f ;;
+          *) echo "no cyclonedx-cli is pinned for $(uname -m)" >&2; exit 1 ;;
+        esac
+        curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 -o "$RUNNER_TEMP/cyclonedx" \
+          "https://github.com/CycloneDX/cyclonedx-cli/releases/download/$CYCLONEDX_CLI/$tool"
+        echo "$sha256  $RUNNER_TEMP/cyclonedx" | sha256sum --check
+        chmod +x "$RUNNER_TEMP/cyclonedx"
+        "$RUNNER_TEMP/cyclonedx" validate --input-file "$ASSET.cdx.json" \
+          --input-format json --input-version v1_6 --fail-on-errors
 
     # The binary just built is the one a release publishes and `install.sh` hands to a machine of
     # this architecture, and nothing above runs it: the unit gate runs the host's own build, not
