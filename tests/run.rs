@@ -3626,11 +3626,11 @@ fn a_gui_wayland_launch_provisions_fonts_the_cage_can_find() {
     // (`network = "none"`): `fc-list` (from the project's own `nix:fontconfig`) reads the cage's
     // fontconfig, and a hermetic cage carries no fonts and no `/etc/fonts` — so a non-empty
     // listing can only come from the hole's seeded fonts + generated config. Teeth on the store
-    // path, not just a family name: the output must contain the DejaVu *store path* the hole
-    // provisioned (`/nix/store/…dejavu-fonts…`), which appears only because the generated config
-    // points fontconfig at exactly that seeded directory. Skips (never fails) when the host cannot
-    // sandbox or the cache is unreachable (the fonts and fontconfig are provisioned host-side on
-    // the first launch).
+    // path, not just a family name: the output must contain the *store path* of the emoji face the
+    // hole provisioned (`/nix/store/…noto-fonts-color-emoji…`), which appears only because the
+    // generated config points fontconfig at exactly that seeded directory. Skips (never fails) when
+    // the host cannot sandbox or the cache is unreachable (the fonts and fontconfig are provisioned
+    // host-side on the first launch).
     let project = TmpDir::prefixed("r", "gui-fonts-proj");
     let data = TmpDir::prefixed("r", "gui-fonts-data");
     let state = TmpDir::prefixed("r", "gui-fonts-state");
@@ -3735,9 +3735,10 @@ fn an_offscreen_gui_posture_provisions_fonts_without_exposing_a_display() {
     // point: the font wiring and the display wiring live in the same block of the launch path, so a
     // regression that re-couples them fails here. Proven with the cage's network CUT
     // (`network = "none"`): a hermetic cage carries no fonts and no `/etc/fonts`, so `fc-list` can
-    // only list the hole's seeded DejaVu by store path; and `WAYLAND_DISPLAY` must be unset, which
-    // separates this posture from `wayland` (where the same font assertion also holds). Skips
-    // (never fails) when the host cannot sandbox or the cache is unreachable.
+    // only list the hole's seeded emoji face by store path. The display is a socket this test
+    // listens on, named by `WAYLAND_DISPLAY`: a launch under `wayland` binds it, one under
+    // `offscreen` does not, on a host with a compositor or without. Skips (never fails) when the
+    // host cannot sandbox or the cache is unreachable.
     let project = TmpDir::prefixed("r", "gui-off-proj");
     let data = TmpDir::prefixed("r", "gui-off-data");
     let state = TmpDir::prefixed("r", "gui-off-state");
@@ -3774,31 +3775,37 @@ fn an_offscreen_gui_posture_provisions_fonts_without_exposing_a_display() {
     // passthrough carries `TERM`/`LANG` only, so the host variable is absent under every posture
     // and testing it would have no teeth. The compositor socket, when the display hole binds it,
     // appears in the cage at its own host path — so probing that exact path distinguishes
-    // `offscreen` from `wayland`. Only meaningful on a host that has a compositor; without one
-    // there is no socket either way, and the fonts half still carries the test.
-    let socket = wayland_socket();
-    let probe_socket = socket
-        .as_deref()
-        .unwrap_or(Path::new("/nonexistent"))
-        .display()
-        .to_string();
-    let out = sbx_in(
-        project.path(),
-        data.path(),
-        state.path(),
-        &[
-            "run",
-            "--",
-            "sh",
-            "-c",
-            "fc-list; \
-             [ -e /opt/sbx/fonts.conf ] && echo FONTS-CONF-BOUND; \
-             echo \"PROBED=$1\"; \
-             [ -e \"$1\" ] && echo DISPLAY-BOUND || echo DISPLAY-ABSENT",
-            "sh",
-            &probe_socket,
-        ],
+    // `offscreen` from `wayland`.
+    let host = TmpDir::prefixed("r", "gui-off-host");
+    let socket = host.path().join("wayland.sock");
+    let _compositor =
+        std::os::unix::net::UnixListener::bind(&socket).expect("bind the display's socket");
+    let look = |given: &[&str]| {
+        sbx_session_in(project.path(), data.path(), state.path())
+            .env("WAYLAND_DISPLAY", &socket)
+            .arg("run")
+            .args(given)
+            .args([
+                "--",
+                "sh",
+                "-c",
+                "fc-list; \
+                 [ -e /opt/sbx/fonts.conf ] && echo FONTS-CONF-BOUND; \
+                 [ -e \"$1\" ] && echo DISPLAY-BOUND || echo DISPLAY-ABSENT",
+                "sh",
+            ])
+            .arg(&socket)
+            .output()
+            .expect("spawn sbx run")
+    };
+    let shown = look(&["--config", "gui = \"wayland\""]);
+    assert!(
+        String::from_utf8_lossy(&shown.stdout).contains("DISPLAY-BOUND"),
+        "a `wayland` cage must be handed the socket, or its absence below proves nothing: {}{}",
+        String::from_utf8_lossy(&shown.stdout),
+        String::from_utf8_lossy(&shown.stderr)
     );
+    let out = look(&[]);
     let log = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stderr),
@@ -3824,18 +3831,10 @@ fn an_offscreen_gui_posture_provisions_fonts_without_exposing_a_display() {
     );
     // The other half: renders, but no display. A future refactor that re-couples the compositor
     // socket to the rendering predicate fails right here.
-    if socket.is_some() {
-        // The script names the path it looked at, so an absence is not read off a probe that was
-        // never handed the socket.
-        assert!(
-            stdout.contains(&format!("PROBED={probe_socket}\n")),
-            "the probe did not look at the host's socket `{probe_socket}`: {log}"
-        );
-        assert!(
-            stdout.contains("DISPLAY-ABSENT"),
-            "an offscreen cage was handed the host compositor socket: {log}"
-        );
-    }
+    assert!(
+        stdout.contains("DISPLAY-ABSENT"),
+        "an offscreen cage was handed the host compositor socket: {log}"
+    );
 }
 
 #[test]
@@ -3846,10 +3845,11 @@ fn a_trusted_dbus_stands_up_an_in_cage_portal() {
     // CUT (`network = "none"`, empty netns): the only session bus reachable is the private one the
     // command wrapper created, so a `FileChooser` version probe that answers on it can only be the
     // in-cage portal — and the GTK backend that serves that interface needs the Wayland display to
-    // start, so the probe also exercises the display hole. Teeth on isolation too: the login keyring
-    // (`org.freedesktop.secrets`) must be ABSENT on the private bus. `gdbus` comes from the
-    // project's own `nix:glib.bin`. Skips (never fails) when the host cannot sandbox, has no
-    // compositor, or the cache is unreachable (the portal stack is provisioned on the first launch).
+    // start, so the probe also exercises the display hole. Teeth on isolation too: the keyring that
+    // answers on the private bus (`org.freedesktop.secrets`) must be the cage's own, not the host's
+    // login keyring. `gdbus` comes from the project's own `nix:glib.bin`. Skips (never fails) when
+    // the host cannot sandbox, has no compositor, or the cache is unreachable (the portal stack is
+    // provisioned on the first launch).
     let project = TmpDir::prefixed("r", "portal-proj");
     let data = TmpDir::prefixed("r", "portal-data");
     let state = TmpDir::prefixed("r", "portal-state");
@@ -3928,9 +3928,10 @@ fn a_trusted_dbus_stands_up_an_in_cage_portal() {
     );
     // Isolation teeth, and they are about WHOSE service answered, not whether one did: a host
     // keyring leaking onto the bus and a cage daemon of its own both reply `()` to a `Ping`, so the
-    // reply cannot separate them. What can is that the cage's `$HOME` is a fresh tmpfs — nothing
-    // but the cage's own `gnome-keyring-daemon` can leave a file under it, so a keyring file there
-    // is one this launch created and no host state reached.
+    // reply cannot separate them. What can is that the cage's `$HOME` is the project's own, empty
+    // until this launch in a data directory made for the test — nothing but the cage's own
+    // `gnome-keyring-daemon` can leave a file under it, so a keyring file there is one this launch
+    // created and no host state reached.
     assert!(
         stdout.contains("CAGEKEYRING: in the isolated home"),
         "the answering Secret Service must be the cage's own, keyring file and all: {log}"
@@ -6942,7 +6943,7 @@ fn a_gui_wayland_launch_composes_with_a_network_allowlist() {
     //   - a denied host is refused with `403`        ⇒ the allowlist is actually enforcing (not a
     //     `shared` posture leaking through) *with the display hole also open*;
     //   - an allowed host returns the known hash     ⇒ egress works through the proxy, gui open;
-    //   - `fc-list` lists the seeded DejaVu fonts    ⇒ the font layer is intact, gui open.
+    //   - `fc-list` lists the seeded emoji face      ⇒ the font layer is intact, gui open.
     //
     // The compose tooth is the denied-`403` AND the `wl_compositor` enumeration in the *same* run:
     // split across two launches they would only re-prove Slice A and 6.2d, not coexistence. Skips
@@ -7215,10 +7216,11 @@ fn a_tarball_resolve_command_runs_in_a_hermetic_cage_and_its_output_is_validated
     // cage (sbx's own base tools, sbx's store + CA bundle, shared network), captures the URL it prints,
     // and validates it before any fetch. This proves that mechanism end-to-end through the real `sbx
     // run` WITHOUT the heavy Electron build: the command prints a deliberately INVALID URL, so the
-    // launch must fail with that exact token named — which can only happen if the cage ran the command
-    // in the real base userland (a `printf` builtin under `/bin/sh`) and captured+validated its stdout.
-    // Teeth: the printed token appears AND the validation rejection appears. Skips (never fails) when
-    // the host cannot sandbox or the cache is unreachable (the base userland is fetched on first launch).
+    // launch must fail with that exact token named: the command ran, and its stdout was captured and
+    // validated. That it runs in a cage, under the mandatory filters, is held by the unit tests of
+    // `sandbox::resolve`: this command would print the same outside one. Teeth: the printed token
+    // appears AND the validation rejection appears. Skips (never fails) when the host cannot sandbox
+    // or the cache is unreachable (the base userland is fetched on first launch).
     let project = TmpDir::prefixed("r", "resolve-proj");
     let data = TmpDir::prefixed("r", "resolve-data");
     let state = TmpDir::prefixed("r", "resolve-state");
@@ -7285,8 +7287,8 @@ fn a_deb_resolve_command_runs_in_a_hermetic_cage_and_its_output_is_validated() {
     // profile's resolve command in the SAME hermetic bwrap cage, captures the URL it prints, and
     // validates it as a `.deb` before any fetch. Proven end-to-end through the real `sbx run` WITHOUT
     // the heavy Electron build: the command prints a deliberately INVALID URL, so the launch must fail
-    // naming that exact token — which can only happen if the cage ran the command in the real base
-    // userland (`printf` under `/bin/sh`) and captured+validated its stdout. Teeth: the printed token
+    // naming that exact token: the command ran, and its stdout was captured and validated (that it
+    // runs in a cage is held by the unit tests of `sandbox::resolve`). Teeth: the printed token
     // appears AND the `.deb` validation rejection appears. Skips (never fails) when the host cannot
     // sandbox or the cache is unreachable (the base userland is fetched on first launch).
     let project = TmpDir::prefixed("r", "deb-resolve-proj");
@@ -7352,14 +7354,13 @@ fn a_deb_resolve_command_runs_in_a_hermetic_cage_and_its_output_is_validated() {
 #[test]
 fn the_deb_roll_runs_a_deb_resolve_command_through_the_upgrade_cage() {
     // The `deb:` roll is the whole point of `deb:resolve` (the `apps-must-be-upgradable` rule): it
-    // must build its OWN resolver cage (`build_resolve_cage_parts` + `has_resolve_ref`, a code path
+    // must build its OWN resolver cage (`sandbox::resolve::UpgradeCage`, a code path
     // DISTINCT from the launch-time provisioning above) and re-run the command. The provisioning e2e
     // does not exercise that path, so this one drives `sbx upgrade` directly. A `deb:resolve` that
     // `printf`s an INVALID URL makes the upgrade FAIL, naming the token in the roll summary's
-    // `re-resolve failed` line — which can only happen if the upgrade cage ran the command and
-    // validated its stdout. Network-light: validation rejects before any `.deb` prefetch; only the
-    // base userland seed (already paid by the probe) costs. Skips when the host cannot sandbox or the
-    // cache is unreachable.
+    // `re-resolve failed` line: the roll ran the command and validated its stdout. Network-light:
+    // validation rejects before any `.deb` prefetch; only the base userland seed (already paid by the
+    // probe) costs. Skips when the host cannot sandbox or the cache is unreachable.
     let project = TmpDir::prefixed("r", "deb-up-proj");
     let data = TmpDir::prefixed("r", "deb-up-data");
     let state = TmpDir::prefixed("r", "deb-up-state");
@@ -7422,10 +7423,10 @@ fn an_appimage_resolve_command_runs_in_a_hermetic_cage_and_its_output_is_validat
     // `deb:resolve`: it runs the profile's resolve command in the SAME hermetic bwrap cage, captures
     // the URL it prints, and validates it as an `.AppImage` before any fetch. Proven end-to-end
     // through the real `sbx run` WITHOUT the heavy Electron build: the command prints a deliberately
-    // INVALID URL, so the launch must fail naming that exact token — which can only happen if the cage
-    // ran the command in the real base userland (`printf` under `/bin/sh`) and captured+validated its
-    // stdout. Teeth: the printed token appears AND the `.AppImage` validation rejection appears. Skips
-    // (never fails) when the host cannot sandbox or the cache is unreachable.
+    // INVALID URL, so the launch must fail naming that exact token: the command ran, and its stdout
+    // was captured and validated (that it runs in a cage is held by the unit tests of
+    // `sandbox::resolve`). Teeth: the printed token appears AND the `.AppImage` validation rejection
+    // appears. Skips (never fails) when the host cannot sandbox or the cache is unreachable.
     let project = TmpDir::prefixed("r", "ai-resolve-proj");
     let data = TmpDir::prefixed("r", "ai-resolve-data");
     let state = TmpDir::prefixed("r", "ai-resolve-state");
@@ -7486,9 +7487,9 @@ fn an_appimage_resolve_command_runs_in_a_hermetic_cage_and_its_output_is_validat
 
 #[test]
 fn the_appimage_roll_runs_an_appimage_resolve_command_through_the_upgrade_cage() {
-    // The `appimage:` twin of `sbx_upgrade_deb_runs_a_deb_resolve_command_through_the_upgrade_cage`:
-    // The `appimage:` roll must build its OWN resolver cage (appimage's `build_resolve_cage_parts` +
-    // `has_resolve_ref`, distinct code from the launch-time provisioning) and re-run the command. An
+    // The `appimage:` twin of `the_deb_roll_runs_a_deb_resolve_command_through_the_upgrade_cage`:
+    // the `appimage:` roll must build its OWN resolver cage (`sandbox::resolve::UpgradeCage`,
+    // distinct code from the launch-time provisioning) and re-run the command. An
     // `appimage:resolve` that `printf`s an INVALID URL makes the upgrade FAIL, naming the token in the
     // roll summary's `re-resolve failed` line. Network-light: validation rejects before any prefetch.
     let project = TmpDir::prefixed("r", "ai-up-proj");
@@ -8918,8 +8919,16 @@ fn a_launch_keeps_the_project_tool_it_has_and_only_sbx_upgrade_moves_it() {
 
     // The dry run names the move and installs nothing.
     let dry = step("sbx upgrade mise -n", &["upgrade", "mise", "-n"]);
+    let newer = dry
+        .split_once("npm:cowsay@")
+        .and_then(|(_, after)| {
+            after
+                .split(|c: char| !c.is_ascii_digit() && c != '.')
+                .next()
+        })
+        .unwrap_or_default();
     assert!(
-        dry.contains("project mise tools") && dry.contains("npm:cowsay@1.6"),
+        dry.contains("project mise tools") && newer.starts_with("1.") && newer != "1.5.0",
         "the dry run names the release it would install: {dry}"
     );
     assert_eq!(
@@ -8931,13 +8940,13 @@ fn a_launch_keeps_the_project_tool_it_has_and_only_sbx_upgrade_moves_it() {
     // The roll moves it.
     let rolled = step("sbx upgrade mise", &["upgrade", "mise"]);
     assert!(
-        rolled.contains("1.5.0 → 1.6"),
+        rolled.contains(&format!("1.5.0 → {newer}")),
         "the roll names the move: {rolled}"
     );
     assert!(
         project_pool_versions(data.path(), "npm-cowsay")
             .iter()
-            .any(|v| v.starts_with("1.6")),
+            .any(|v| v == newer),
         "the roll installs the newer release"
     );
 }
@@ -9120,8 +9129,8 @@ fn a_flake_package_builds_host_side_into_the_shared_store_and_a_fresh_project_re
     // Two teeth:
     //   * after a launch, the flake's output is in the SHARED store (`<data>/sbx/store/nix/store/
     //     …hello…`), which the old in-cage build (into the per-project store only) never touched;
-    //   * a SECOND, fresh project declaring the same flake runs `hello` too, reusing the shared build
-    //     (a content-addressed cache hit — no rebuild).
+    //   * a SECOND, fresh project declaring the same flake runs `hello` too. The shared store is
+    //     content-addressed, so what it runs is the build the first one left there.
     // The ref is rev-pinned in its URL, so nix evaluates it purely (no github round-trip). The build
     // fetches over the HOST network (host-side, like `nix:`/`deb:`), so it needs no cage allowlist —
     // which also removes the "a flake whose build self-fetches is blocked under the allowlist" wall.
@@ -9447,12 +9456,13 @@ fn a_locked_flake_package_builds_the_pinned_ref_host_side() {
     // The host-side locked-launch proof — the pin path, distinct from the floating one the
     // `..._builds_host_side_into_the_shared_store...` e2e proves. After `sbx upgrade` pins a
     // `flake:` package, a launch reads the per-project lock and builds the *locked* (narHash'd,
-    // immutable) reference host-side into the shared store, rooted like a `nix:` tool. Teeth:
-    // (1) `hello` prints "Hello, world!", proving the locked narHash ref (a different ref string than
-    // the narHash-*free* floating one) builds host-side and runs; (2) the launch wrote the data-dir
-    // out-link `<data>/sbx/gcroots/projects/<id>/hello` pointing at the build — the host-side rooting
-    // (like `nix:`), not the retired in-cage `home/.local/state/sbx/flake/` out-link. Skips (never
-    // fails) without sandbox or network.
+    // immutable) reference host-side into the shared store, rooted like a `nix:` tool. What is
+    // shown is that a pinned project builds and runs its package, `hello` printing its greeting,
+    // and that the launch wrote the data-dir out-link `<data>/sbx/gcroots/projects/<id>/hello`. The
+    // declared reference names the revision it is pinned to, so either one would build this `hello`:
+    // that the launch builds the pinned one is
+    // `sandbox::flake::tests::a_launch_builds_a_flake_package_at_the_reference_its_lock_pins`.
+    // Skips (never fails) without sandbox or network.
     let rev = "9ae611a455b90cf061d8f332b977e387bda8e1ca";
     let project = TmpDir::prefixed("r", "lfk-proj");
     let data = TmpDir::prefixed("r", "lfk-data");
@@ -9490,18 +9500,31 @@ fn a_locked_flake_package_builds_the_pinned_ref_host_side() {
     );
 
     // pin the flake package to its current revision (a host-side lock rewrite).
-    let pinned = sbx_in(project.path(), data.path(), state.path(), &["upgrade"]);
-    let pin_log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&pinned.stderr),
-        String::from_utf8_lossy(&pinned.stdout)
-    );
-    if !pinned.status.success() || pin_log.contains("re-resolve failed") {
-        skip_unreachable!(
-            "skipping locked `flake:` e2e: cannot resolve the flake upstream: {pin_log}"
-        );
-        return;
-    }
+    // The roll reports a reference that failed to resolve on standard output and the channel's
+    // failure on standard error, so both are read.
+    let upgrade = || {
+        let mut out = sbx_in(project.path(), data.path(), state.path(), &["upgrade"]);
+        out.stderr.extend_from_slice(&out.stdout);
+        out
+    };
+    let pinned = match common::probe_with(upgrade, common::metadata_fetch_fault) {
+        common::Probe::Ran(pinned) => pinned,
+        common::Probe::Unreachable(why) => {
+            skip_unreachable!(
+                "skipping locked `flake:` e2e: a resolution failed on a download, twice ({why})"
+            );
+            return;
+        }
+        common::Probe::Incapable(log) => {
+            need_reachable!(
+                common::github_api_has_quota(),
+                "skipping locked `flake:` e2e: github's api quota is spent, and the reference \
+                 resolves through it ({log})"
+            );
+            panic!("`sbx upgrade` failed, and not on a download: {log}");
+        }
+    };
+    let pin_log = String::from_utf8_lossy(&pinned.stderr);
     assert!(
         pin_log.contains("newly pinned"),
         "the flake package must pin: {pin_log}"
@@ -9706,28 +9729,22 @@ fn sbx_gc_keeps_a_current_flake_build_and_reclaims_a_rolled_away_one() {
     trust(project.path());
 
     // Build the flake package host-side. Floating is enough — no pin needed.
-    let built = sbx_in(
-        project.path(),
-        data.path(),
-        state.path(),
-        &["run", "--", "hello"],
-    );
-    let built_log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&built.stderr),
-        String::from_utf8_lossy(&built.stdout)
-    );
-    if !built.status.success() && transient_fetch_failure(&built_log) {
-        skip_unreachable!("skipping sbx gc e2e: transient nix download fault: {built_log}");
+    let Some(built) = trusted_launch("sbx gc e2e", || {
+        sbx_in(
+            project.path(),
+            data.path(),
+            state.path(),
+            &["run", "--", "hello"],
+        )
+    }) else {
         return;
-    }
-    if !built.status.success() || !String::from_utf8_lossy(&built.stdout).contains("Hello, world!")
-    {
-        skip_incapable!(
-            "skipping sbx gc e2e: the flake build did not complete host-side: {built_log}"
-        );
-        return;
-    }
+    };
+    assert!(
+        String::from_utf8_lossy(&built.stdout).contains("Hello, world!"),
+        "the package the launch built must run: {}{}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
 
     let store_dir = project_store_dir(data.path()).expect("project store");
     let hello_path =
@@ -10185,9 +10202,10 @@ fn an_outbound_secret_is_refused_at_the_proxy() {
         .args([
             "run",
             "--",
-            "nix-prefetch-url",
-            "--type",
-            "sha256",
+            "curl",
+            "-sS",
+            "-w",
+            "\nC=%{http_code}",
             &exfil_url,
         ])
         .current_dir(project.path())
@@ -10196,14 +10214,11 @@ fn an_outbound_secret_is_refused_at_the_proxy() {
         .env("SBX_E2E_LEAK", secret_value)
         .output()
         .expect("spawn sbx run");
+    // The reason is asked for beside the status: the cache could answer a 403 of its own.
+    let refused = String::from_utf8_lossy(&exfil.stdout);
     assert!(
-        !exfil.status.success(),
-        "an outbound secret unexpectedly succeeded: {}",
-        String::from_utf8_lossy(&exfil.stdout)
-    );
-    assert!(
-        String::from_utf8_lossy(&exfil.stderr).contains("HTTP error 403"),
-        "an outbound secret must be refused with a 403 at the proxy: {}",
+        refused.contains("C=403") && refused.contains("outbound credential leak refused"),
+        "an outbound secret must be refused with a 403 at the proxy: {refused}{}",
         String::from_utf8_lossy(&exfil.stderr)
     );
 
@@ -12268,11 +12283,11 @@ fn a_scan_closes_a_file_to_a_task_that_would_read_it_back() {
 
 #[test]
 fn a_one_shot_config_mask_closes_the_path_and_unions_with_the_project() {
-    // `[fs]` has no typed flag, so `--config` is the only way to close a path for a single launch —
-    // and it shipped broken: the override fold carried every other table and dropped this one, so the
-    // blob resolved, printed, and then never reached the cage. The failure was silent and in the
-    // dangerous direction (the file the invoker asked to close stayed readable), which is why the
-    // whole path is pinned here through the real binary rather than at the fold alone.
+    // `--config` closes a path for a single launch, as `--fs` does. The override fold carries the
+    // blob table by table, so one that dropped `[fs]` would leave a blob that resolves and prints and
+    // never reaches the cage: silent, and in the dangerous direction, since the file the invoker
+    // asked to close stays readable. The whole path is pinned here through the real binary rather
+    // than at the fold alone.
     let project = TmpDir::prefixed("r", "fsov-proj");
     let data = TmpDir::prefixed("r", "fsov-data");
     let p = project.path();
