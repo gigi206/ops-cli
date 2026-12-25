@@ -156,7 +156,7 @@ fn name_missed(missed: &sandbox::egress_stats::Missed, outcome: &str) -> ExitCod
 /// headers they belong to.
 const FOLD_LABEL: &str = "(other hosts)";
 
-/// Render the per-host egress stats table — a pure presenter (its colored layout is asserted in a
+/// Render the per-host egress stats table — a pure presenter (its layout is asserted in a
 /// test): a project/app header, then one row per destination with its allow/deny/blocked counts,
 /// busiest first (ties broken by host for stable output). An empty result says nothing has been
 /// recorded yet and when recording happens.

@@ -4373,6 +4373,111 @@ fn a_follow_whose_output_cannot_be_written_says_so() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// `--with-headers` and `--with-body` ask a session for the traffic it captured on every read: the
+/// listing, the one a follow opens with, and each poll of that follow. What comes back is shown under
+/// the exchange it was captured for and under no other. Without either flag no read asks for it.
+///
+/// The second and the fourth of the four exchanges have a captured body, each its own.
+#[test]
+fn captured_traffic_is_asked_for_on_every_read_and_shown_under_its_exchange() {
+    use std::time::{Duration, Instant};
+    const SECOND: (&str, &str) = ("captured-second", "Y2FwdHVyZWQtc2Vjb25k");
+    const FOURTH: (&str, &str) = ("captured-fourth", "Y2FwdHVyZWQtZm91cnRo");
+    let event = |seq: u32, captured: Option<(&str, &str)>| {
+        let event = format!(
+            "event seq={seq} at=1700000000000 port=443 verdict=allow proto=https reason=allowed \
+             status=200 method=GET host=api.test path=/exchange-{seq}\n"
+        );
+        let body =
+            captured.map(|(_, b64)| format!("cap seq={seq} part=res-body trunc=0 b64={b64}\n"));
+        event + &body.unwrap_or_default()
+    };
+    let opening = format!(
+        "head=2\namended=0\n{}{}ok\n",
+        event(1, None),
+        event(2, Some(SECOND))
+    );
+    let polled = format!(
+        "head=4\namended=0\n{}{}ok\n",
+        event(3, None),
+        event(4, Some(FOURTH))
+    );
+    let asks = |command: &str| command.split(' ').any(|word| word == "capture");
+
+    for (flags, asked_for, shown) in [
+        (&[][..], false, false),
+        (&["--with-headers"], true, false),
+        (&["--with-body"], true, true),
+    ] {
+        let fx = Project::new("net");
+        let session = StandIn::serve(&fx, 46_031, &[&opening]);
+        let out = fx.run_ok(&[&["net", "logs"], flags].concat());
+        let asked = session.asked();
+        assert_eq!(asks(&asked[0]), asked_for, "{flags:?}: {asked:?}");
+        let said = String::from_utf8_lossy(&out.stdout);
+        let after: Vec<bool> = said
+            .split("/exchange-")
+            .skip(1)
+            .map(|exchange| exchange.contains(SECOND.0))
+            .collect();
+        assert_eq!(after, [false, shown], "{flags:?}: {said}");
+    }
+
+    let fx = Project::new("net");
+    let session = StandIn::serve(&fx, 46_032, &[&opening]);
+    let out = fx.run_ok(&["net", "logs", "--with-body", "--json"]);
+    session.asked();
+    let document: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one document");
+    assert!(document["logs"][0]["capture"].is_null(), "{document}");
+    assert_eq!(
+        document["logs"][1]["capture"]["res_body"]["b64"], SECOND.1,
+        "{document}"
+    );
+
+    for json in [false, true] {
+        let fx = Project::new("net");
+        let session = StandIn::serve(&fx, 46_033, &[&opening, &polled]);
+        let said = fx.data_home.path().join("said");
+        let mut args = vec!["net", "logs", "--follow", "--with-body", "-i", "1"];
+        let (second, fourth) = match json {
+            true => {
+                args.push("--json");
+                (SECOND.1, FOURTH.1)
+            }
+            false => (SECOND.0, FOURTH.0),
+        };
+        let follow = common::pty::Reaped(
+            fx.cmd(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::fs::File::create(&said).expect("the output file"))
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn sbx net logs --follow"),
+        );
+        let read = || std::fs::read_to_string(&said).unwrap_or_default();
+        common::procs::wait_until(Instant::now() + Duration::from_secs(20), || {
+            read().contains(fourth)
+        });
+        drop(follow);
+        let said = read();
+        let asked = session.asked();
+        assert!(asked.iter().all(|command| asks(command)), "{asked:?}");
+        let exchanges: Vec<&str> = match json {
+            true => said.lines().collect(),
+            false => said.split("/exchange-").skip(1).collect(),
+        };
+        let under: Vec<(bool, bool)> = exchanges
+            .iter()
+            .map(|exchange| (exchange.contains(second), exchange.contains(fourth)))
+            .collect();
+        assert_eq!(
+            under,
+            [(false, false), (true, false), (false, false), (false, true)],
+            "--json {json}: {said}"
+        );
+    }
+}
+
 /// Traffic asked for and let go of by the session's bounded budget is said missing, so an exchange
 /// shown without it does not read as one that carried none: on standard error beside a JSON
 /// document, and by a follow for what went between two polls.
@@ -4571,6 +4676,10 @@ fn a_followed_event_sent_again_with_its_status_is_marked_as_an_update() {
 /// the session, or a later poll did. It also asks from that first read on for the amendments its
 /// view shows: all of them (`amended=0`) with a flag that shows a status, and with none only what
 /// every view shows (`noted=0`).
+///
+/// The listing asks for the refusals a rule mutes whatever the view shows, since they are numbered
+/// with the others and one left out would count as evicted. A poll asks for them under `--all` alone:
+/// it prints what it is handed.
 #[test]
 fn a_follow_names_itself_on_every_read_of_a_session() {
     use std::io::{BufRead, BufReader, Write};
@@ -4605,7 +4714,7 @@ fn a_follow_names_itself_on_every_read_of_a_session() {
         }
     };
 
-    for with_status in [true, false] {
+    for (with_status, all) in [(true, false), (false, false), (false, true)] {
         let fx = Project::new("net");
         let egress = fx.data_home.path().join("sbx").join("egress");
         std::fs::create_dir_all(&egress).unwrap();
@@ -4615,6 +4724,9 @@ fn a_follow_names_itself_on_every_read_of_a_session() {
         let mut args = vec!["net", "logs", "--follow"];
         if with_status {
             args.push("--with-status");
+        }
+        if all {
+            args.push("--all");
         }
         let mut follower = fx
             .cmd(&args)
@@ -4666,6 +4778,11 @@ fn a_follow_names_itself_on_every_read_of_a_session() {
             assert!(first.contains(asked), "{first:?}");
         }
         assert!(seeded_asked[1].contains("after=0"), "{seeded_asked:?}");
+        let muted = |command: &str| command.split(' ').any(|word| word == "all");
+        assert!(muted(&seeded_asked[0]), "the listing: {seeded_asked:?}");
+        for poll in [&seeded_asked[1], &polled_asked[0]] {
+            assert_eq!(muted(poll), all, "a poll: {poll:?}");
+        }
     }
 }
 

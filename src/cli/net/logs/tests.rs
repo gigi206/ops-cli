@@ -85,6 +85,11 @@ fn a_secret_seen_crossing_a_tunnel_shows_without_asking_and_says_it_was_not_stop
             incarnation: None,
         },
     }];
+    assert_eq!(
+        log_event_json(&ev, 42, None, None, &LogView::default(), None)["secrets_seen"],
+        serde_json::json!([{ "name": "demo-token", "way": "out" }]),
+        "the JSON names it and its direction too"
+    );
     let out = render_logs(&sessions, &[], &LogView::default(), &pal, false);
     assert!(
         out.contains("demo-token"),
@@ -192,6 +197,80 @@ fn asking_for_traffic_from_a_session_that_does_not_capture_says_so() {
     // Without the flags the note never appears.
     let plain = render_logs(&sessions, &[], &LogView::default(), &pal, false);
     assert!(!plain.contains("captured traffic"), "{plain}");
+}
+
+/// A session whose capture budget let go of some traffic says how much, to a reader who asked for
+/// traffic and to no other.
+#[test]
+fn a_listing_counts_the_captures_the_budget_let_go_of() {
+    let pal = style::Palette::plain();
+    let allowed = sandbox::control::LogVerdict::Allow;
+    let sessions = [sandbox::control::SessionLog {
+        pid: 42,
+        snapshot: sandbox::control::LogSnapshot {
+            events: vec![log_event(
+                1,
+                "api.test",
+                Some("GET"),
+                Some("/"),
+                allowed,
+                "allowed",
+            )],
+            dropped: 0,
+            head: 1,
+            amend_head: 0,
+            captures: vec![log_capture(1)],
+            capture_evicted: 3,
+            incarnation: None,
+        },
+    }];
+    let view = LogView {
+        with_headers: true,
+        ..LogView::default()
+    };
+    let out = render_logs(&sessions, &[], &view, &pal, false);
+    assert!(out.contains("(3 earlier capture(s) evicted"), "{out}");
+    let plain = render_logs(&sessions, &[], &LogView::default(), &pal, false);
+    assert!(!plain.contains("capture(s) evicted"), "{plain}");
+}
+
+/// The verdict and the status are what a scan of the log reads by their colour: a refusal must not
+/// show as an allow does, nor a failed response as one that succeeded.
+#[test]
+fn a_verdict_and_a_status_are_told_apart_by_their_colour() {
+    use sandbox::control::LogVerdict::*;
+    let pal = style::Palette::colored();
+    let view = LogView {
+        with_status: true,
+        ..LogView::default()
+    };
+    for (verdict, hue) in [
+        (Allow, "\x1b[32m"),
+        (Deny, "\x1b[1;31m"),
+        (Blocked, "\x1b[1;31m"),
+        (Error, "\x1b[33m"),
+        (Resolved, "\x1b[2m"),
+    ] {
+        let event = log_event(1, "api.test", Some("GET"), Some("/"), verdict, "why");
+        let line = render_log_line(&event, 42, &view, &pal);
+        let painted = format!("{hue}{}\x1b[0m", verdict.as_str());
+        assert!(line.contains(&painted), "{painted:?} in {line:?}");
+    }
+    for (status, hue) in [
+        (101, "\x1b[33m"),
+        (200, "\x1b[32m"),
+        (299, "\x1b[32m"),
+        (302, "\x1b[33m"),
+        (400, "\x1b[1;31m"),
+        (404, "\x1b[1;31m"),
+        (503, "\x1b[1;31m"),
+    ] {
+        let mut event = log_event(1, "api.test", Some("GET"), Some("/"), Allow, "allowed");
+        event.status = Some(status);
+        let line = render_log_line(&event, 42, &view, &pal);
+        let painted = format!("{hue}{status}\x1b[0m");
+        assert!(line.contains(&painted), "{painted:?} in {line:?}");
+    }
 }
 
 #[test]
@@ -310,7 +389,7 @@ fn with_headers_alone_shows_the_heads_and_withholds_both_bodies() {
 }
 
 #[test]
-fn with_body_implies_with_headers_and_both_ask_the_session_for_the_capture() {
+fn with_body_implies_with_headers_and_both_want_the_capture() {
     let osv = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
     let v = parse_log_args(&osv(&["--with-body"])).unwrap();
     assert!(
@@ -497,14 +576,19 @@ fn parse_log_args_reads_every_flag_and_rejects_bad_input() {
         "5",
         "--with-query",
         "--json",
+        "--all",
     ]))
     .unwrap();
     assert_eq!(v.app.as_deref(), Some("demo-app"));
     assert_eq!(v.host.as_deref(), Some("api.test"));
     assert_eq!(v.verdict, Some(LogVerdict::Error));
     assert_eq!(v.limit, Some(5));
-    assert!(v.with_query && v.json);
+    assert!(v.with_query && v.json && v.all);
     assert!(!v.follow, "follow is off unless asked");
+    assert!(
+        !parse_log_args(&osv(&["--json"])).unwrap().all,
+        "a muted refusal is left out unless asked for"
+    );
     assert!(!v.with_status, "status is off unless asked");
     assert!(
         parse_log_args(&osv(&["--with-status"]))
@@ -533,6 +617,7 @@ fn parse_log_args_reads_every_flag_and_rejects_bad_input() {
         ("deny", LogVerdict::Deny),
         ("blocked", LogVerdict::Blocked),
         ("error", LogVerdict::Error),
+        ("resolved", LogVerdict::Resolved),
     ] {
         assert_eq!(
             parse_log_args(&osv(&["--verdict", tok])).unwrap().verdict,
@@ -735,6 +820,8 @@ fn the_proto_column_names_the_transport_in_render_and_json() {
     // A request refused before its transport was known renders and serializes as `-`.
     let mut other = log_event(4, "", None, None, Blocked, "bad-request");
     other.proto = Proto::Other;
+    let line = render_log_line(&other, 42, &view, &p);
+    assert_eq!(line.split_whitespace().nth(2), Some("-"), "{line}");
     assert_eq!(
         log_event_json(&other, 7, None, None, &view, None)["proto"],
         serde_json::json!("-")
@@ -1186,8 +1273,9 @@ fn the_log_reader_asks_each_session_for_its_muted_ring_so_a_hole_is_not_an_evict
     let (swept, context) =
         collect_logs(data.path(), None, false, None).expect("no app filter, no registry to read");
     let sessions = swept.read;
-    let asked = session.join().expect("the stand-in session thread");
+    // Ahead of the join, which would wait for ever on a session nobody reached.
     assert_eq!(sessions.len(), 1, "the stand-in session must be reachable");
+    let asked = session.join().expect("the stand-in session thread");
     assert_eq!(
         snapshot_evicted(&sessions[0].snapshot),
         0,

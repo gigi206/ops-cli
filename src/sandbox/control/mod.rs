@@ -3175,6 +3175,39 @@ mod tests {
         }
     }
 
+    /// `LOG capture` answers each event with the traffic captured for it, on the lines that follow its
+    /// own, and says how much the budget let go of. A `LOG` that does not ask is answered no byte of
+    /// it, and so is one asked of a launch that captures nothing.
+    #[test]
+    fn a_log_answer_carries_the_captured_traffic_only_when_asked() {
+        let state = Arc::new(PendingState::new());
+        let manual = Arc::new(ManualRules::new());
+        let log = LogRing::new(LOG_RING_CAP);
+        let flows = FlowRegistry::new();
+        for host in ["first.test", "second.test", "third.test"] {
+            push_event(&log, host, LogVerdict::Allow, "allowed");
+        }
+        let ring = CaptureRing::new(CaptureCaps::new(CaptureLevel::Bodies, 64));
+        let mut capture = Capture::new(2);
+        capture.res_body.bytes = b"captured-second".to_vec();
+        ring.insert(capture.mask(&[], "second.test"));
+
+        let kinds = |command: &str, ring: Option<&CaptureRing>| -> Vec<String> {
+            dispatch(command, &state, &manual, &log, &flows, ring)
+                .lines()
+                .filter(|line| line.starts_with("event ") || line.starts_with("cap "))
+                .map(|line| line.split(' ').take(2).collect::<Vec<_>>().join(" "))
+                .collect()
+        };
+        let bare = ["event seq=1", "event seq=2", "event seq=3"];
+        assert_eq!(
+            kinds("LOG capture", Some(&ring)),
+            ["event seq=1", "event seq=2", "cap seq=2", "event seq=3"]
+        );
+        assert_eq!(kinds("LOG", Some(&ring)), bare);
+        assert_eq!(kinds("LOG capture", None), bare);
+    }
+
     /// The live log this `RESOLVED` lands in is bounded, so a cage that asks for enough names
     /// carries its own earlier entries off the end of it. The durable count is what survives that,
     /// which is why the verb reaches the stats register at all — and why it must keep working when

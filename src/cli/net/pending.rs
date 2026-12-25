@@ -325,7 +325,7 @@ pub(crate) fn group_pending(rows: &[sandbox::control::PendingRow]) -> Vec<Pendin
     groups
 }
 
-/// Render the pending-request listing — a pure presenter (its colored layout is asserted in a
+/// Render the pending-request listing — a pure presenter (its layout is asserted in a
 /// test): the parked requests grouped under a per-session header (the registry label + project, so
 /// several sessions are told apart; a session with nothing parked contributes no header), each
 /// request a `<pid>.<seq>` id, verb and target, and wait time. Identical retries collapse to a
