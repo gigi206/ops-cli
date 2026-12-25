@@ -77,11 +77,14 @@ updates it.
 Every cage of the project keeps its own copy, so the roll walks the same homes: the
 project's (`sbx run`) and each app's. An app that reads the pool `sbx run` fills
 ([`[apps] read_project_pool`](../configuration/packages#apps-read_project_pool-when-an-app-needs-the-tools-the-projects-shell-installed),
-on by default) is named as following the project's pool and not rolled itself: the project's
-roll moves the copy it runs. A home that never equipped the project's tools, an app never
+on by default) is rolled only for the tools it keeps a copy of itself, which is the copy it runs
+under `latest`: one it installed before `sbx run` did, or one whose shared copy
+[cannot run there](../configuration/packages#apps-share_install_pools-when-two-apps-in-one-project-equip-the-same-tool).
+The project's roll moves every other one, and an app that keeps none is named as following the
+project's pool. A home that never equipped the project's tools, an app never
 launched from this project, is named and left alone: its first launch installs what is missing,
 and a roll does not install a whole toolchain into it. `--app <name>` rolls that app's home only. Each home is rolled
-under its own egress, so an app that does not read the pool and whose egress refuses a tool's
+under its own egress, so an app that keeps a copy of a tool and whose egress refuses the tool's
 host fails there, and says so. The roll is trusted-only, like the project's `nix:` tools.
 `--dry-run` names what each home would install and installs nothing.
 

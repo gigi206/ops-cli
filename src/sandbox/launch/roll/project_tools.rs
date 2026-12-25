@@ -3,11 +3,13 @@
 //!
 //! Every cage launched from the project equips them in the pool of its own home, so the roll walks
 //! the same homes: the project's (`sbx run`) and each app's. An app that reads the pool `sbx run`
-//! fills is left out, since the project's roll is what moves the copy it runs, and rolling its own
-//! would fetch under an egress that usually refuses the tools' hosts.
+//! fills is rolled only for the tools it keeps a copy of itself, which is the copy it runs under
+//! `latest`; the project's roll is what moves every other one, and fetching those again in the app
+//! would ask an egress that usually refuses the tools' hosts.
 
 use super::*;
 use crate::config::Resolved;
+use crate::sandbox::inspect::{InstalledTool, mise_installed_in};
 
 /// One home whose copy of the project's tools the roll advances, with the merged configuration its
 /// cage is launched with and the tokens it equips.
@@ -21,23 +23,28 @@ pub(super) struct ProjectToolsGroup {
 pub(super) struct ProjectToolsPlan {
     /// The homes whose own copy is rolled, the project's first.
     pub(super) groups: Vec<ProjectToolsGroup>,
-    /// The global apps left to follow the project's pool, by name.
+    /// The global apps left to follow the project's pool, by name: those that keep no copy of a tool
+    /// the project asks for.
     pub(super) following: Vec<String>,
 }
 
 /// The homes the roll advances the project's tools in, and the apps that follow the project's
-/// pool instead. Pure over the resolved configuration, so the selection is tested without a cage.
+/// pool instead. Pure over the resolved configuration and `own`, the tools a global app's pool for
+/// this project holds, so the selection is tested without a cage.
 ///
 /// The project's own home is rolled unless `only` names an app, for the reason
 /// [`mise_package_groups`] drops the baseline there. An app is rolled in its own home when it is
 /// launchable and `only` selects it, except a global app that reads the project's pool, which is
 /// `cfg.apps_read_project_pool` on a bubblewrap that can mount the pool (`shares_pool`): that app
-/// runs the copy the project's roll moves. An app's tokens are read from its merged configuration,
+/// runs the copy the project's roll moves, but for a tool its own pool holds: that pool is searched
+/// first, and under `latest` the version it has is the answer. It is rolled for those tools alone, `mise upgrade` installing whatever it is handed that
+/// the home does not hold. An app's tokens are read from its merged configuration,
 /// since its `[env]` may name tools in `MISE_DISABLE_TOOLS` the project's does not.
 pub(super) fn project_tools_plan(
     cfg: &Resolved,
     only: Option<&str>,
     shares_pool: bool,
+    own: &dyn Fn(&str) -> Vec<InstalledTool>,
 ) -> ProjectToolsPlan {
     let mut plan = ProjectToolsPlan {
         groups: Vec::new(),
@@ -56,15 +63,19 @@ pub(super) fn project_tools_plan(
     for (name, app) in super::launchable_apps(cfg, only) {
         let mut merged = cfg.clone();
         merged.merge_app(app.clone());
-        let tokens = super::super::equip::auto_equip_tokens(&merged);
+        let mut tokens = super::super::equip::auto_equip_tokens(&merged);
         if tokens.is_empty() {
             continue;
         }
         let home = match app.home_scope {
             crate::config::AppHomeScope::Global => {
                 if cfg.apps_read_project_pool && shares_pool {
-                    plan.following.push(name.clone());
-                    continue;
+                    let own = own(name);
+                    tokens.retain(|token| own.iter().any(|tool| is_a_copy_of(tool, token)));
+                    if tokens.is_empty() {
+                        plan.following.push(name.clone());
+                        continue;
+                    }
                 }
                 GroupHome::GlobalApp(name.clone())
             }
@@ -79,6 +90,24 @@ pub(super) fn project_tools_plan(
     plan
 }
 
+/// Whether `tool` is an install of the tool a project's `token` names. mise files a `core:` tool
+/// under its bare name.
+fn is_a_copy_of(tool: &InstalledTool, token: &str) -> bool {
+    let key = mise_tool_key(token);
+    !tool.versions.is_empty() && tool.is(key.strip_prefix("core:").unwrap_or(&key))
+}
+
+/// The tools the pool of the global app `name` holds for the project at `cwd`.
+fn own_copies(cwd: &Path, name: &str) -> Vec<InstalledTool> {
+    crate::store::Layout::from_env()
+        .and_then(|layout| {
+            let runtime = binds::Runtime::GlobalApp(name);
+            binds::project_lane_pool(layout.data_dir(), cwd, runtime).ok()
+        })
+        .map(|pool| mise_installed_in(&pool.join("installs")))
+        .unwrap_or_default()
+}
+
 /// Whether the home `runtime` names has equipped the project's tools in this project: its pool for
 /// them holds an `installs` directory.
 pub(super) fn equipped(data_dir: &Path, cwd: &Path, runtime: binds::Runtime) -> bool {
@@ -86,15 +115,17 @@ pub(super) fn equipped(data_dir: &Path, cwd: &Path, runtime: binds::Runtime) -> 
         .is_ok_and(|pool| pool.join("installs").is_dir())
 }
 
-/// Whether `sbx upgrade --app <name>` has project tools to roll in that app's own home: the app
-/// equips some, and does not follow the project's pool. Read from the configuration alone, so an
-/// app granted the pool counts as following it whatever this host's bubblewrap can mount; the roll
-/// itself still rolls such an app's own copy where the pool cannot be mounted.
-pub(crate) fn app_rolls_project_tools(cfg: &Resolved, name: &str) -> bool {
+/// Whether `sbx upgrade --app <name>` has tools of the project at `cwd` to roll in that app's own
+/// home: the app equips some, and does not follow the project's pool for all of them. An app granted
+/// the pool counts as reading it whatever this host's bubblewrap can mount; the roll itself still
+/// rolls every tool of such an app where the pool cannot be mounted.
+pub(crate) fn app_rolls_project_tools(cfg: &Resolved, cwd: &Path, name: &str) -> bool {
     cfg.mise
         .as_ref()
         .is_some_and(|m| m.state == crate::trust::TrustState::Trusted)
-        && !project_tools_plan(cfg, Some(name), true).groups.is_empty()
+        && !project_tools_plan(cfg, Some(name), true, &|app| own_copies(cwd, app))
+            .groups
+            .is_empty()
 }
 
 /// The command a project-tools roll runs in one home's cage: `mise -C <project> upgrade --
@@ -114,6 +145,14 @@ pub(crate) fn app_rolls_project_tools(cfg: &Resolved, name: &str) -> bool {
 /// scheduling any deletion there; the other homes keep their state and their pool together and keep
 /// mise's default.
 ///
+/// A global app reads other pools beside its own, and mise counts a version one of them holds as
+/// installed: it then says it upgraded the tool and installs nothing, while the app's own copy, which
+/// is searched first, stays the one that runs. So once mise is done the roll asks `mise outdated`
+/// for each tool, and installs in the app's own pool the version it still names. A lookup that fails
+/// there exits 0 as well, so its warning is left in the output, where the report reads it. The other
+/// pools stay readable throughout, since what a tool installs with, the `node` of an `npm:` one, may
+/// be in one.
+///
 /// A roll that applies ends by making the links of what it installed relative, as a launch's equip
 /// does ([`super::super::equip::relative_pool_links`]), so the apps that read this pool run the version it moved to
 /// without a launch in between. The script exits with mise's own status.
@@ -131,28 +170,53 @@ pub(super) fn project_tools_upgrade_cmd(
     mode: RollMode,
 ) -> Vec<OsString> {
     use super::super::startup::shell_quote;
-    let prune = match runtime {
-        binds::Runtime::GlobalApp(_) => "export MISE_UPGRADE_AUTO_PRUNE=0; ",
-        _ => "",
+    let global = matches!(runtime, binds::Runtime::GlobalApp(_));
+    let prune = match global {
+        true => "export MISE_UPGRADE_AUTO_PRUNE=0; ",
+        false => "",
     };
     let (dry, links) = match mode {
         RollMode::Apply => ("", super::super::equip::relative_pool_links(env_bin)),
         RollMode::DryRun => (" --dry-run", String::new()),
     };
     let project = shell_quote(&project.to_string_lossy());
+    let mise = format!("{} -C {project}", shell_quote(&mise.to_string_lossy()));
+    // The spec each tool is installed again under, at the version `mise outdated` names.
+    let mut locators: Vec<String> = Vec::new();
+    let mut own = String::new();
+    if global && mode.applies() {
+        locators.extend(
+            tokens
+                .iter()
+                .map(|token| crate::sandbox::packages::without_version(token)),
+        );
+        own = format!(
+            "sbx_re='\"latest\": *\"([^\"]+)\"'; sbx_own=()\n\
+             [ \"$sbx_rc\" -ne 0 ] || for ((sbx_k = 1; sbx_k <= {n}; sbx_k++)); do\n\
+             sbx_l=\"$({mise} outdated --json -- \"${{!sbx_k}}\")\"\n\
+             [[ \"$sbx_l\" =~ $sbx_re ]] || continue; sbx_v=\"${{BASH_REMATCH[1]}}\"\n\
+             case \"$sbx_v\" in *[!0-9A-Za-z._+-]*) continue;; esac\n\
+             sbx_b=$(({n} + sbx_k)); sbx_own+=(\"${{!sbx_b}}@$sbx_v\")\n\
+             done\n\
+             if [ \"${{#sbx_own[@]}}\" -gt 0 ]; then \
+             {mise} install --force -- \"${{sbx_own[@]}}\"; sbx_rc=$?; fi\n",
+            n = tokens.len(),
+        );
+    }
     let script = format!(
-        "export MISE_TRUSTED_CONFIG_PATHS={project}; {prune}{} -C {project} upgrade{dry} -- \"$@\"; \
-         sbx_rc=$?\n{links}exit \"$sbx_rc\"",
-        shell_quote(&mise.to_string_lossy()),
+        "export MISE_TRUSTED_CONFIG_PATHS={project}; {prune}{mise} upgrade{dry} -- \"${{@:1:{n}}}\"; \
+         sbx_rc=$?\n{own}{links}exit \"$sbx_rc\"",
+        n = tokens.len(),
     );
     let mut cmd = vec![
         bash.as_os_str().to_os_string(),
         OsString::from("-c"),
         OsString::from(script),
-        // `$0` — a label; the tokens are `$1..$n`.
+        // `$0` — a label; the tokens are `$1..$n`, then a global app's locators, one per token.
         OsString::from("sbx-project-tools-upgrade"),
     ];
     cmd.extend(tokens.iter().map(OsString::from));
+    cmd.extend(locators.into_iter().map(OsString::from));
     cmd
 }
 
@@ -225,7 +289,7 @@ pub(crate) fn upgrade_project_tools(
     let shares_pool = crate::store::Layout::from_env()
         .and_then(|layout| crate::store::try_resolve_bwrap(Some(&layout)).ok())
         .is_some_and(|choice| super::super::cage::bwrap_binds_descriptors(&choice.path));
-    let plan = project_tools_plan(cfg, only, shares_pool);
+    let plan = project_tools_plan(cfg, only, shares_pool, &|app| own_copies(cwd, app));
     if plan.groups.is_empty() && plan.following.is_empty() {
         outln!("  {dim}no non-nix tools to roll.{r}");
         return true;

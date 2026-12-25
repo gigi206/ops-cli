@@ -8952,6 +8952,115 @@ fn a_launch_keeps_the_project_tool_it_has_and_only_sbx_upgrade_moves_it() {
 }
 
 #[test]
+fn an_apps_own_copy_of_a_project_tool_is_rolled_with_the_projects() {
+    // An app that reads the project's pool runs its own copy of a tool declared `latest` when it has
+    // one, as it does of a tool it installed before `sbx run` did: its pool is searched first.
+    // Teeth: both pools hold 1.5.0 under `latest`, and the version the app runs is read from the app
+    // itself. Under an egress that refuses the registry its copy cannot be moved, which the roll says
+    // and exits 1 on, the project's having moved; once allowed, `--app` moves it, though the
+    // project's pool the app reads already holds the newer release. Skips (never fails) without a
+    // sandbox or the network.
+    let project = TmpDir::prefixed("r", "own-proj");
+    let data = TmpDir::prefixed("r", "own-data");
+    let state = TmpDir::prefixed("r", "own-state");
+
+    probe_or_skip!(
+        "app's own copy e2e",
+        run_in(project.path(), data.path(), &["true"])
+    );
+    need_reachable!(
+        cache_reachable(),
+        "skipping app's own copy e2e: the network is unreachable"
+    );
+    // The project's pool is shared only from a held descriptor: without one the app reads its own
+    // pool alone, and nothing here is under test.
+    let bwrap = std::env::var_os("SBX_BWRAP_BIN").unwrap_or_else(|| "bwrap".into());
+    let help = std::process::Command::new(&bwrap).arg("--help").output();
+    if !help.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--ro-bind-fd")) {
+        skip_incapable!("skipping app's own copy e2e: the bubblewrap here has no `--ro-bind-fd`");
+        return;
+    }
+
+    let registry = "\"{GET,HEAD} https://registry.npmjs.org\"";
+    let declare = |version: &str, app_allows: &str| {
+        std::fs::write(
+            project.path().join("mise.toml"),
+            format!("[tools]\n\"npm:cowsay\" = \"{version}\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join(".sbx.toml"),
+            format!(
+                "[network]\nmode = \"deny\"\nallow = [{registry}]\n\
+                 [packages]\nnode = \"nix:nodejs\"\n\
+                 [app.own]\ncmd = [\"cowsay\", \"--version\"]\n\
+                 [app.own.network]\nmode = \"deny\"\nallow = [{app_allows}]\n"
+            ),
+        )
+        .unwrap();
+        let trusted = sbx_in(
+            project.path(),
+            data.path(),
+            state.path(),
+            &["trust", "--yes"],
+        );
+        assert!(
+            trusted.status.success(),
+            "sbx trust failed: {}",
+            String::from_utf8_lossy(&trusted.stderr)
+        );
+    };
+    let step = |args: &[&str]| {
+        let out = sbx_in(project.path(), data.path(), state.path(), args);
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            said,
+        )
+    };
+
+    // The app first, then the project's shell: each pool gets a copy of its own.
+    declare("1.5.0", registry);
+    let (code, ran, said) = step(&["app", "run", "own"]);
+    assert_eq!((code, ran.as_str()), (Some(0), "1.5.0"), "{said}");
+    let (code, _, said) = step(&["run", "--", "true"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(project_pool_versions(data.path(), "npm-cowsay"), ["1.5.0"]);
+
+    declare("latest", "");
+    let (code, _, said) = step(&["upgrade", "mise"]);
+    let moved = project_pool_versions(data.path(), "npm-cowsay");
+    let newer = moved
+        .iter()
+        .find(|v| v.as_str() != "1.5.0")
+        .unwrap_or_else(|| panic!("the project's own copy moves: {moved:?} {said}"));
+    assert!(
+        code == Some(1) && said.contains("could not be checked: npm:cowsay"),
+        "the app's copy that could not be moved is named: {code:?} {said}"
+    );
+
+    declare("latest", registry);
+    let (code, ran, said) = step(&["app", "run", "own"]);
+    assert_eq!(
+        (code, ran.as_str()),
+        (Some(0), "1.5.0"),
+        "a launch moves no version: {said}"
+    );
+    let (code, _, said) = step(&["upgrade", "--app", "own"]);
+    assert!(
+        code == Some(0) && said.contains(&format!("1.5.0 → {newer}")),
+        "the roll names the move: {code:?} {said}"
+    );
+    let (code, ran, said) = step(&["app", "run", "own"]);
+    assert_eq!((code, &ran), (Some(0), newer), "{said}");
+}
+
+#[test]
 fn an_app_finds_the_project_tools_sbx_run_installed_without_fetching_them() {
     // An app's `[network]` replaces the project's, so a tool the project's mise file declares from a
     // host only the project allows failed to install at every app launch, and the app never had it.

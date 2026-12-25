@@ -42,6 +42,11 @@ fn fixture(reads_project_pool: bool) -> Resolved {
     cfg
 }
 
+/// A pool that holds nothing.
+fn no_copies(_: &str) -> Vec<InstalledTool> {
+    Vec::new()
+}
+
 fn names(plan: &ProjectToolsPlan) -> (Vec<String>, Vec<String>) {
     (
         plan.groups.iter().map(|g| g.home.label()).collect(),
@@ -59,7 +64,7 @@ fn the_project_tools_roll_walks_each_home_that_keeps_its_own_copy() {
     let scoped = "app: scoped-app".to_string();
 
     // Not granted: every launchable app with a token keeps its own copy.
-    let plan = project_tools_plan(&fixture(false), None, true);
+    let plan = project_tools_plan(&fixture(false), None, true, &no_copies);
     assert_eq!(
         names(&plan),
         (
@@ -74,7 +79,7 @@ fn the_project_tools_roll_walks_each_home_that_keeps_its_own_copy() {
     );
 
     // Granted: the global app follows the project's pool; a project-scoped app cannot read it.
-    let plan = project_tools_plan(&fixture(true), None, true);
+    let plan = project_tools_plan(&fixture(true), None, true, &no_copies);
     assert_eq!(
         names(&plan),
         (
@@ -84,7 +89,7 @@ fn the_project_tools_roll_walks_each_home_that_keeps_its_own_copy() {
     );
 
     // Granted on a bubblewrap that cannot mount the pool: the app reads nothing, so it is rolled.
-    let plan = project_tools_plan(&fixture(true), None, false);
+    let plan = project_tools_plan(&fixture(true), None, false, &no_copies);
     assert_eq!(
         names(&plan),
         (
@@ -94,10 +99,77 @@ fn the_project_tools_roll_walks_each_home_that_keeps_its_own_copy() {
     );
 
     // `--app` narrows to that app's home and leaves the project's alone.
-    let plan = project_tools_plan(&fixture(false), Some("global-app"), true);
+    let plan = project_tools_plan(&fixture(false), Some("global-app"), true, &no_copies);
     assert_eq!(names(&plan), (vec![global], vec![]));
-    let plan = project_tools_plan(&fixture(true), Some("global-app"), true);
+    let plan = project_tools_plan(&fixture(true), Some("global-app"), true, &no_copies);
     assert_eq!(names(&plan), (vec![], vec!["global-app".to_string()]));
+}
+
+/// An app that reads the project's pool is rolled for the tools its own pool holds a copy of, which
+/// are the ones it runs, and for no other: handed one the home does not hold, mise installs it. A
+/// tool the project does not ask for, and one with no version installed, make no copy.
+#[test]
+fn an_app_that_reads_the_projects_pool_is_rolled_for_its_own_copies() {
+    let mut cfg = fixture(true);
+    let mise = cfg.mise.as_mut().expect("the fixture's mise file");
+    mise.files[0]
+        .1
+        .extend(b"\"npm:@demo/kept\" = \"latest\"\n\"pipx:followed\" = \"1\"\n");
+    // A tool of the app's pool: its directory, the token mise recorded there, its versions.
+    type Held<'a> = (&'a str, Option<&'a str>, &'a [&'a str]);
+    let cases: [(&[Held], &[&str]); 3] = [
+        // Told by the token mise recorded, and by the directory's name.
+        (
+            &[("npm-demo-kept", Some("npm:@demo/kept"), &["1.0"])],
+            &["npm:@demo/kept@latest"],
+        ),
+        (
+            &[
+                ("demo-runtime", None, &["2.1"]),
+                ("npm-demo-kept", None, &["1.0"]),
+            ],
+            &["core:demo-runtime@2", "npm:@demo/kept@latest"],
+        ),
+        (
+            &[
+                ("npm-other", Some("npm:other"), &["1.0"]),
+                ("pipx-followed", Some("pipx:followed"), &[]),
+            ],
+            &[],
+        ),
+    ];
+    for (held, rolled) in cases {
+        let own = |app: &str| match app {
+            "global-app" => held
+                .iter()
+                .map(|(name, token, versions)| InstalledTool {
+                    name: name.to_string(),
+                    dir_name: name.into(),
+                    token: token.map(str::to_string),
+                    versions: versions.iter().map(|v| v.to_string()).collect(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let plan = project_tools_plan(&cfg, Some("global-app"), true, &own);
+        let (groups, following) = names(&plan);
+        match plan.groups.as_slice() {
+            [] => {
+                assert_eq!(rolled, &[] as &[&str]);
+                assert_eq!(following, ["global-app"]);
+            }
+            [group] => {
+                assert_eq!(group.tokens, rolled);
+                assert_eq!(groups, ["app: global-app"]);
+                assert_eq!(following, Vec::<String>::new());
+            }
+            _ => panic!("one app was selected: {groups:?}"),
+        }
+    }
+    // One that does not read the pool is rolled for every tool, whatever it holds.
+    cfg.apps_read_project_pool = false;
+    let plan = project_tools_plan(&cfg, Some("global-app"), true, &no_copies);
+    assert_eq!(plan.groups[0].tokens.len(), 3);
 }
 
 /// A stand-in `mise` that appends its argv and the two variables the roll sets to
@@ -132,7 +204,9 @@ fn the_project_tools_roll_trusts_the_file_and_schedules_no_deletion_in_a_global_
         (
             binds::Runtime::GlobalApp("demo-app"),
             RollMode::Apply,
-            "trusted=/demo/project prune=0 mise -C /demo/project upgrade -- --help core:demo-runtime@2",
+            "trusted=/demo/project prune=0 mise -C /demo/project upgrade -- --help core:demo-runtime@2\n\
+             trusted=/demo/project prune=0 mise -C /demo/project outdated --json -- --help\n\
+             trusted=/demo/project prune=0 mise -C /demo/project outdated --json -- core:demo-runtime@2",
         ),
         (
             binds::Runtime::ProjectApp("demo-app"),
@@ -167,6 +241,122 @@ fn the_project_tools_roll_trusts_the_file_and_schedules_no_deletion_in_a_global_
             std::fs::read_to_string(&record).expect("the stand-in recorded its call"),
             format!("{called}\n")
         );
+    }
+}
+
+/// mise says it upgraded a tool whose new version another pool holds, and installs nothing. A global
+/// app's roll then installs in the app's own pool each tool `mise outdated` still names, at that
+/// version, its options kept, and exits as that install did. A tool that could not be looked up then
+/// is reported as one, whatever mise said it moved to. It asks nothing after an upgrade that
+/// failed, nor in a dry run, nor in a home that reads no other pool.
+#[test]
+fn a_global_apps_roll_installs_the_version_mise_only_said_it_moved_to() {
+    let bash = PathBuf::from("/bin/bash");
+    if !bash.is_file() {
+        skip_incapable!("skipping project tools roll run: no /bin/bash on this host");
+        return;
+    }
+    let dir = crate::testutil::TmpDir::new();
+    let outdated = |latest: &str| {
+        format!(
+            "{{\n  \"tool\": {{\n    \"requested\": \"latest\",\n    \"current\": \"1.5.0\",\n    \
+             \"latest\": \"{latest}\"\n  }}\n}}\n"
+        )
+    };
+    std::fs::write(dir.path().join("behind"), outdated("1.6.0")).unwrap();
+    std::fs::write(dir.path().join("named"), outdated("ref:main")).unwrap();
+    std::fs::write(dir.path().join("current"), "{}\n").unwrap();
+    crate::testutil::write_executable(
+        &dir.path().join("mise"),
+        "#!/bin/sh\nshift 2\necho \"$*\" >> record\n\
+         case \"$1 $4\" in\n\
+         upgrade*) exit \"$SBX_TEST_UPGRADE\";;\n\
+         install*) exit 5;;\n\
+         *behind*) exec cat behind;;\n\
+         *named*) exec cat named;;\n\
+         *refused*) echo 'mise WARN  Error getting latest version for npm:refused: 403' 1>&2;;\n\
+         *) exec cat current;;\n\
+         esac\n",
+    );
+    let tokens = [
+        "npm:current@latest",
+        "npm:behind@latest",
+        "pipx:behind[extras=a@b]@1",
+        "npm:named@latest",
+        "npm:refused@latest",
+    ]
+    .map(String::from);
+    let asked = tokens.join(" ");
+    let each: String = tokens
+        .iter()
+        .map(|token| format!("outdated --json -- {token}\n"))
+        .collect();
+    let app = binds::Runtime::GlobalApp("demo-app");
+    for (runtime, mode, upgrade, code, calls) in [
+        (
+            app,
+            RollMode::Apply,
+            "0",
+            5,
+            format!(
+                "upgrade -- {asked}\n{each}\
+                 install --force -- npm:behind@1.6.0 pipx:behind[extras=a@b]@1.6.0\n"
+            ),
+        ),
+        (
+            app,
+            RollMode::Apply,
+            "3",
+            3,
+            format!("upgrade -- {asked}\n"),
+        ),
+        (
+            app,
+            RollMode::DryRun,
+            "0",
+            0,
+            format!("upgrade --dry-run -- {asked}\n"),
+        ),
+        (
+            binds::Runtime::ProjectDefault,
+            RollMode::Apply,
+            "0",
+            0,
+            format!("upgrade -- {asked}\n"),
+        ),
+    ] {
+        let _ = std::fs::remove_file(dir.path().join("record"));
+        let argv = project_tools_upgrade_cmd(
+            runtime,
+            Path::new("./mise"),
+            &bash,
+            Path::new("/usr/bin/env"),
+            Path::new("/demo/project"),
+            &tokens,
+            mode,
+        );
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(dir.path())
+            .env("SBX_TEST_UPGRADE", upgrade)
+            .env("MISE_DATA_DIR", dir.path())
+            .output()
+            .expect("run the generated roll script");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("record")).expect("the stand-in's calls"),
+            calls,
+            "{said}"
+        );
+        assert_eq!(out.status.code(), Some(code), "{said}");
+        let refused: Vec<String> = project_tools_unchecked(&said, &tokens)
+            .into_iter()
+            .map(|(tool, _)| tool)
+            .collect();
+        match calls.contains("outdated") {
+            true => assert_eq!(refused, ["npm:refused"], "{said}"),
+            false => assert_eq!(refused, Vec::<String>::new(), "{said}"),
+        }
     }
 }
 

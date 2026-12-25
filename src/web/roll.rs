@@ -63,7 +63,7 @@ pub(super) fn choices(args: &OnProject) -> Answer {
         .map(|(app, declared)| {
             let refused: Map<String, Json> = targets()
                 .filter_map(|target| {
-                    let why = app_selector_refusal(&cfg, app, target, "upgrade")?;
+                    let why = app_selector_refusal(&cfg, &project, app, target, "upgrade")?;
                     Some((target.to_string(), as_shown(&why).into()))
                 })
                 .collect();

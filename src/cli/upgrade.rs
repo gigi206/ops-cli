@@ -487,7 +487,7 @@ fn run_upgrade(
     // answer, and it must say so instead of printing a clean "nothing to roll" that reads as
     // success.
     if let Some(name) = app_arg
-        && let Some(message) = app_selector_refusal(&cfg, name, what, verb)
+        && let Some(message) = app_selector_refusal(&cfg, &cwd, name, what, verb)
     {
         diag::error(&message);
         return ExitCode::from(2);
@@ -651,7 +651,7 @@ fn run_upgrade(
         if let Some(name) = only
             && cfg.apps.get(name).is_some_and(|a| !a.provisions.is_empty())
         {
-            outln!("{}", install_step_notice(name, &cfg, &pal));
+            outln!("{}", install_step_notice(name, &cfg, &cwd, &pal));
         }
         ok &= sandbox::upgrade_provision_steps(&cwd, &cfg, &pal, only, force);
     }
@@ -766,10 +766,12 @@ fn launchable_app<'a>(
 ///
 /// Three refusals, three answers, because an app can select nothing in three different ways and
 /// only one of them is a typo. The first two come from [`launchable_app`], which the per-app verb
-/// shares; the per-target arms below are this command's alone. Pure over the resolved config, so
-/// the taxonomy is unit-tested.
+/// shares; the per-target arms below are this command's alone. Read from the resolved config, but for
+/// the copies of the tools of `project` an app keeps, which are looked for in its pool when it reads
+/// the project's.
 pub(crate) fn app_selector_refusal(
     cfg: &config::Resolved,
+    project: &Path,
     name: &str,
     what: &str,
     verb: &str,
@@ -784,7 +786,8 @@ pub(crate) fn app_selector_refusal(
              backend, so `sbx upgrade --app {name}` advances it."
         )),
         "mise"
-            if !declares_mise_package(cfg, app) && !sandbox::app_rolls_project_tools(cfg, name) =>
+            if !declares_mise_package(cfg, app)
+                && !sandbox::app_rolls_project_tools(cfg, project, name) =>
         {
             Some(format!(
                 "sbx: {verb}: app `{name}` declares no `mise:` package and keeps no copy of the \
@@ -811,7 +814,7 @@ pub(crate) fn app_selector_refusal(
             if app.packages.is_empty()
                 && app.provisions.is_empty()
                 && !declares_mise_package(cfg, app)
-                && !sandbox::app_rolls_project_tools(cfg, name) =>
+                && !sandbox::app_rolls_project_tools(cfg, project, name) =>
         {
             Some(format!(
                 "sbx: {verb}: app `{name}` declares no packages and no install step — there is \
@@ -862,12 +865,17 @@ fn declares_mise_package(cfg: &config::Resolved, app: &config::ResolvedApp) -> b
 /// reader to a refusal, which is the failure this notice exists to remove, reintroduced one line
 /// above the work.
 ///
-/// Pure over the resolved config, so the wording is pinned by a test rather than by a reading of
-/// the code.
-fn install_step_notice(name: &str, cfg: &config::Resolved, pal: &style::Palette) -> String {
+/// Read from the resolved config as [`app_selector_refusal`] is, so the wording is pinned by a test
+/// rather than by a reading of the code.
+fn install_step_notice(
+    name: &str,
+    cfg: &config::Resolved,
+    project: &Path,
+    pal: &style::Palette,
+) -> String {
     let (dim, r) = (pal.dim, pal.reset);
     let rolls_mise = cfg.apps.get(name).is_some_and(|app| {
-        declares_mise_package(cfg, app) || sandbox::app_rolls_project_tools(cfg, name)
+        declares_mise_package(cfg, app) || sandbox::app_rolls_project_tools(cfg, project, name)
     });
     let cheaper = if rolls_mise {
         format!(" — `sbx upgrade mise --app {name}` rolls only its mise tools.")
@@ -2828,12 +2836,27 @@ mod tests {
             argv: vec!["true".into()],
         }];
         cfg.apps.insert("trae".into(), installs.clone());
-        assert!(app_selector_refusal(&cfg, "trae", "provision", "upgrade").is_none());
+        assert!(
+            app_selector_refusal(
+                &cfg,
+                Path::new("/demo/project"),
+                "trae",
+                "provision",
+                "upgrade"
+            )
+            .is_none()
+        );
 
         installs.refusals = vec!["cannot apply `[fs] deny` entry `../x`".into()];
         cfg.apps.insert("trae".into(), installs);
-        let refused = app_selector_refusal(&cfg, "trae", "provision", "upgrade")
-            .expect("a refused app is not rolled");
+        let refused = app_selector_refusal(
+            &cfg,
+            Path::new("/demo/project"),
+            "trae",
+            "provision",
+            "upgrade",
+        )
+        .expect("a refused app is not rolled");
         assert!(
             refused.contains("cannot launch") && refused.contains("../x"),
             "{refused}"
@@ -2858,28 +2881,56 @@ mod tests {
         cfg.apps.insert("ghost".into(), unlaunchable);
 
         // The app that has a step: no refusal, the roll runs.
-        assert!(app_selector_refusal(&cfg, "trae", "provision", "upgrade").is_none());
+        assert!(
+            app_selector_refusal(
+                &cfg,
+                Path::new("/demo/project"),
+                "trae",
+                "provision",
+                "upgrade"
+            )
+            .is_none()
+        );
 
         // A name no app carries — the typo case, pointed at the listing.
-        let unknown =
-            app_selector_refusal(&cfg, "nope", "provision", "upgrade").expect("unknown is refused");
+        let unknown = app_selector_refusal(
+            &cfg,
+            Path::new("/demo/project"),
+            "nope",
+            "provision",
+            "upgrade",
+        )
+        .expect("unknown is refused");
         assert!(unknown.contains("no app named"), "{unknown}");
         assert!(unknown.contains("sbx app ls"), "{unknown}");
 
         // An app that cannot launch is its own case: it is not "declares none", it can never run.
-        let dead = app_selector_refusal(&cfg, "ghost", "provision", "upgrade")
-            .expect("unlaunchable refused");
+        let dead = app_selector_refusal(
+            &cfg,
+            Path::new("/demo/project"),
+            "ghost",
+            "provision",
+            "upgrade",
+        )
+        .expect("unlaunchable refused");
         assert!(dead.contains("no command"), "{dead}");
 
         // An app that rides a backend instead: named with the command that DOES advance it.
-        let backend =
-            app_selector_refusal(&cfg, "plain", "provision", "upgrade").expect("no step refused");
+        let backend = app_selector_refusal(
+            &cfg,
+            Path::new("/demo/project"),
+            "plain",
+            "provision",
+            "upgrade",
+        )
+        .expect("no step refused");
         assert!(backend.contains("no install step"), "{backend}");
         assert!(backend.contains("sbx upgrade --app plain"), "{backend}");
 
         // The same taxonomy for the other in-cage roll: no `mise:` package, no work.
         let no_mise =
-            app_selector_refusal(&cfg, "trae", "mise", "upgrade").expect("no mise package refused");
+            app_selector_refusal(&cfg, Path::new("/demo/project"), "trae", "mise", "upgrade")
+                .expect("no mise package refused");
         assert!(no_mise.contains("no `mise:` package"), "{no_mise}");
 
         // An app whose only `mise:` package is withheld for being untrusted has nothing to roll
@@ -2896,7 +2947,8 @@ mod tests {
         }];
         cfg.apps.insert("shady".into(), untrusted);
         let withheld =
-            app_selector_refusal(&cfg, "shady", "mise", "upgrade").expect("withheld-only refused");
+            app_selector_refusal(&cfg, Path::new("/demo/project"), "shady", "mise", "upgrade")
+                .expect("withheld-only refused");
         assert!(withheld.contains("no `mise:` package"), "{withheld}");
 
         // The layers meet by *name*, so an app that re-declares a baseline `mise:` tool under
@@ -2908,15 +2960,27 @@ mod tests {
         let mut overrides = crate::testutil::app_with(vec![]);
         overrides.packages = vec![pkg("tool", config::Backend::Nix("hello".into()))];
         baseline.apps.insert("swapped".into(), overrides);
-        let shadowed = app_selector_refusal(&baseline, "swapped", "mise", "upgrade")
-            .expect("an overridden tool is gone");
+        let shadowed = app_selector_refusal(
+            &baseline,
+            Path::new("/demo/project"),
+            "swapped",
+            "mise",
+            "upgrade",
+        )
+        .expect("an overridden tool is gone");
         assert!(shadowed.contains("no `mise:` package"), "{shadowed}");
 
         // The image is the project's, and no app can declare one: a different answer from the two
         // above, so it names the command WITHOUT the selector rather than a narrower one that
         // would refuse in turn.
-        let image = app_selector_refusal(&cfg, "trae", "distro", "upgrade")
-            .expect("no app declares a distribution image");
+        let image = app_selector_refusal(
+            &cfg,
+            Path::new("/demo/project"),
+            "trae",
+            "distro",
+            "upgrade",
+        )
+        .expect("no app declares a distribution image");
         assert!(image.contains("the project's"), "{image}");
         assert!(image.contains("sbx upgrade distro"), "{image}");
         assert!(
@@ -2927,15 +2991,25 @@ mod tests {
         // The defaulted target, which both `sbx upgrade --app x` and `sbx app upgrade x` resolve
         // to. An app that declares nothing and installs nothing would otherwise print a header,
         // roll nothing and exit 0 — a clean report of work that never existed.
-        let empty = app_selector_refusal(&cfg, "plain", "all", "upgrade")
-            .expect("an app with nothing of its own is refused");
+        let empty =
+            app_selector_refusal(&cfg, Path::new("/demo/project"), "plain", "all", "upgrade")
+                .expect("an app with nothing of its own is refused");
         assert!(empty.contains("no packages and no install step"), "{empty}");
         // And the control: an app that has a step is not refused on the defaulted target.
-        assert!(app_selector_refusal(&cfg, "trae", "all", "upgrade").is_none());
+        assert!(
+            app_selector_refusal(&cfg, Path::new("/demo/project"), "trae", "all", "upgrade")
+                .is_none()
+        );
 
         // Each spelling names itself. One definition, two verbs.
-        let via_app_verb = app_selector_refusal(&cfg, "plain", "all", "app upgrade")
-            .expect("the per-app verb refuses it too");
+        let via_app_verb = app_selector_refusal(
+            &cfg,
+            Path::new("/demo/project"),
+            "plain",
+            "all",
+            "app upgrade",
+        )
+        .expect("the per-app verb refuses it too");
         assert!(
             via_app_verb.starts_with("sbx: app upgrade:"),
             "{via_app_verb}"
@@ -2947,7 +3021,14 @@ mod tests {
         beside.packages = vec![pkg("other", config::Backend::Nix("hello".into()))];
         baseline.apps.insert("beside".into(), beside);
         assert!(
-            app_selector_refusal(&baseline, "beside", "mise", "upgrade").is_none(),
+            app_selector_refusal(
+                &baseline,
+                Path::new("/demo/project"),
+                "beside",
+                "mise",
+                "upgrade"
+            )
+            .is_none(),
             "the baseline's tool is still equipped when the app names a different one"
         );
     }
@@ -3011,7 +3092,7 @@ mod tests {
         cfg.apps
             .insert("trae".into(), crate::testutil::app_with(vec![]));
 
-        let line = install_step_notice("junie", &cfg, &plain);
+        let line = install_step_notice("junie", &cfg, Path::new("/demo/project"), &plain);
         assert!(line.contains("re-runs in junie's own cage"), "{line}");
         assert!(line.contains("downloads again"), "{line}");
         // The forcing is named, not implied. An unscoped `sbx upgrade` leaves each guard in
@@ -3024,7 +3105,7 @@ mod tests {
         // But not offered where it would refuse. `sbx upgrade mise --app trae` answers "declares no
         // `mise:` package" for an app the install step is the whole of, and pointing a reader at a
         // refusal one line before the work is this notice's own failure mode, reintroduced.
-        let line = install_step_notice("trae", &cfg, &plain);
+        let line = install_step_notice("trae", &cfg, Path::new("/demo/project"), &plain);
         assert!(line.contains("downloads again."), "{line}");
         assert!(
             !line.contains("sbx upgrade mise"),
@@ -3046,7 +3127,9 @@ mod tests {
         cfg.apps.insert("ghost".into(), unlaunchable);
 
         for name in ["nope", "ghost"] {
-            let via_channel = app_selector_refusal(&cfg, name, "mise", "upgrade").expect("refused");
+            let via_channel =
+                app_selector_refusal(&cfg, Path::new("/demo/project"), name, "mise", "upgrade")
+                    .expect("refused");
             let Err(via_app_verb) = launchable_app(&cfg, name, "app upgrade") else {
                 panic!("`{name}` must be refused by the per-app verb too");
             };

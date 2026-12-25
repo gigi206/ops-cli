@@ -322,6 +322,8 @@ A tool the project's mise file asks for then resolves from that pool with no net
 whether it names an exact version, a range or `latest`: a launch installs only what no installed
 version satisfies (see [Non-`nix:` backends](tools#non-nix-backends-auto-equipped-in-cage)), so the
 version `sbx run` installed is the one the apps run until an upgrade in the project's cage moves it.
+Under `latest`, an app that has a copy of its own runs that one until
+[`sbx upgrade mise`](../housekeeping/upgrade#the-projects-own-mise-tools), which moves both.
 A tool `sbx run` has not installed yet is fetched by the app as before, and so is one whose commands
 [cannot run from the shared copy](#apps-share_install_pools-when-two-apps-in-one-project-equip-the-same-tool).
 
