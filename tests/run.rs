@@ -3197,8 +3197,10 @@ fn a_signer_that_asked_for_a_body_digest_is_told_it_and_the_body_still_arrives()
 /// up — a filtering proxy, a broker, an observer — has to fork and wait instead, because an exec
 /// would discard the threads and drop the guards that unlink its sockets. So does one that looks
 /// at the project's git again once the cage has exited, which a project without a repository at
-/// its root gets by default: the project here sets `git_writable`, under which nothing of git is
-/// watched, and a third launch without it is supervised.
+/// its root gets by default: the launches here set `git_writable`, under which nothing of git is
+/// watched, and a third one without it is supervised. And so does one with a mask to put back when
+/// the host replaces the file it is on: a project with a config has that file held read-only, so
+/// the settings here are the global config's, and a fourth launch, with one, is supervised.
 ///
 /// The middle case is the one that has no other witness, and the reason this test exists: a config
 /// that *declares* a broker whose plugin is missing stands nothing up, so it must exec like any
@@ -3216,25 +3218,10 @@ fn a_launch_execs_into_the_cage_unless_something_host_side_must_outlive_it() {
     // `network = "none"` is what leaves nothing host-side: no filtering proxy, so no guard. And
     // `git_writable` leaves no git watch, which a project without a repository gets otherwise.
     let lifted = "network = \"none\"\n[fs]\ngit_writable = true\n";
-    std::fs::write(project.path().join(".sbx.toml"), lifted).unwrap();
 
     probe_or_skip!(
         "supervision e2e",
         run_in(project.path(), data.path(), &["true"])
-    );
-    // `network` and `git_writable` are trusted-only: untrusted, the launch would fall back to the
-    // filtering default and stand a proxy up, which is the very thing this test is checking the
-    // absence of.
-    let trusted = sbx_in(
-        project.path(),
-        data.path(),
-        state.path(),
-        &["trust", "--yes", ".sbx.toml"],
-    );
-    assert!(
-        trusted.status.success(),
-        "sbx trust failed: {}",
-        String::from_utf8_lossy(&trusted.stderr)
     );
 
     let sbx_cfg = config.path().join("sbx");
@@ -3256,7 +3243,7 @@ fn a_launch_execs_into_the_cage_unless_something_host_side_must_outlive_it() {
     };
 
     // 1. Nothing declared: the process becomes the cage.
-    let mut plain = launch("");
+    let mut plain = launch(lifted);
     let execs = becomes_the_cage(plain.id());
     let _ = plain.kill();
     let _ = plain.wait();
@@ -3266,7 +3253,9 @@ fn a_launch_execs_into_the_cage_unless_something_host_side_must_outlive_it() {
     );
 
     // 2. A broker declared whose plugin is not installed: nothing stands up, so it execs too.
-    let mut declared = launch("[broker.nosuch]\nsocket = \"/dev/null\"\n");
+    let mut declared = launch(&format!(
+        "{lifted}[broker.nosuch]\nsocket = \"/dev/null\"\n"
+    ));
     let execs = becomes_the_cage(declared.id());
     let _ = declared.kill();
     let _ = declared.wait();
@@ -3276,28 +3265,22 @@ fn a_launch_execs_into_the_cage_unless_something_host_side_must_outlive_it() {
     );
 
     // 3. The git watch back on: the launch has to be there when the cage exits, so it supervises.
-    std::fs::write(project.path().join(".sbx.toml"), "network = \"none\"\n").unwrap();
-    let trusted = sbx_in(
-        project.path(),
-        data.path(),
-        state.path(),
-        &["trust", "--yes", ".sbx.toml"],
+    // 4. A project config, which is held read-only: the launch puts that back when it comes off.
+    let stays = |global: &str, why: &str| {
+        let mut watched = launch(global);
+        let started = command_settles(watched.id());
+        let comm = comm_of(watched.id());
+        let _ = watched.kill();
+        let _ = watched.wait();
+        assert!(started, "the cage's `sleep` started under the launch");
+        assert_eq!(comm, "sbx", "{why}");
+    };
+    stays(
+        "network = \"none\"\n",
+        "a launch that looks at git once the cage exits stays to do it",
     );
-    assert!(
-        trusted.status.success(),
-        "sbx trust failed: {}",
-        String::from_utf8_lossy(&trusted.stderr)
-    );
-    let mut watched = launch("");
-    let started = command_settles(watched.id());
-    let comm = comm_of(watched.id());
-    let _ = watched.kill();
-    let _ = watched.wait();
-    assert!(started, "the cage's `sleep` started under the launch");
-    assert_eq!(
-        comm, "sbx",
-        "a launch that looks at git once the cage exits stays to do it"
-    );
+    std::fs::write(project.path().join(".sbx.toml"), "\n").unwrap();
+    stays(lifted, "a launch with a mask to put back stays to do it");
 }
 
 /// Poll until the command the launch runs, `sleep`, is running below the pid, which it is under a
@@ -11485,8 +11468,8 @@ fn cage_scope_tasks_max(launcher: u32) -> Option<String> {
 }
 
 /// The session's payload once it runs: the first descendant of `session_pid` that
-/// `sbx session attach` would enter, in a child user namespace and a mount namespace of its own,
-/// not a `bwrap`, and carrying `project` at its own path. Its `/proc/<pid>/root` is the cage's
+/// `sbx session attach` would enter, in a child user namespace and a mount and pid namespace of its
+/// own, not a `bwrap`, and carrying `project` at its own path. Its `/proc/<pid>/root` is the cage's
 /// filesystem view, so the host can read what the cage sees.
 ///
 /// What comes up before it is not it. The launch starts the egress proxy's cage before it registers
@@ -11498,6 +11481,7 @@ fn cage_payload_pid(session_pid: u32, project: &Path) -> Option<u32> {
     let project = project.canonicalize().ok()?;
     let host_user = std::fs::read_link("/proc/self/ns/user").ok();
     let host_mnt = std::fs::read_link("/proc/self/ns/mnt").ok();
+    let host_pid = std::fs::read_link("/proc/self/ns/pid").ok();
     let children = proc_children();
     let mut queue = children.get(&session_pid).cloned().unwrap_or_default();
     while let Some(pid) = queue.pop() {
@@ -11514,6 +11498,7 @@ fn cage_payload_pid(session_pid: u32, project: &Path) -> Option<u32> {
             && user != host_user
             && mnt.is_some()
             && mnt != host_mnt
+            && ns("pid") != host_pid
             && comm.trim_end() != "bwrap"
             && root.is_dir()
         {
@@ -11591,10 +11576,10 @@ fn process_tree_report(root: u32) -> String {
 ///    but a true join of the running cage's mount namespace.
 ///  - **confinement re-applied over `setns` (the security ship-gate):** `setns` inherits none of the
 ///    cage's confinement, so the joined shell must re-apply it. `/proc/self/status` shows
-///    `Seccomp: 2` with **both** filters loaded (`Seccomp_filters: 2` — the EPERM *and* the ENOSYS
-///    denylist, so a regression installing only one is caught even though the mode would still read
-///    2), `NoNewPrivs: 1`, and an empty `CapEff` — a regression that skipped the re-application would
-///    read `Seccomp: 0` / `NoNewPrivs: 0` and fail.
+///    `Seccomp: 2` with **every** filter loaded (`Seccomp_filters: 3` — the EPERM, the ENOSYS *and*
+///    the EAFNOSUPPORT denylist, so a regression installing fewer is caught even though the mode
+///    would still read 2), `NoNewPrivs: 1`, and an empty `CapEff` — a regression that skipped the
+///    re-application would read `Seccomp: 0` / `NoNewPrivs: 0` and fail.
 ///
 /// This proves the confinement is **present and active**, not that it *blocks* a given syscall: no
 /// base-toolset command triggers a denied syscall distinguishably (the same reason `sandbox::seccomp`
@@ -11611,8 +11596,8 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
     const MARKER: &str = "ATTACH-LIVE-9c3f1a7e";
     // Assembled at runtime from /proc inside the joined shell, so it can never leak in from the
     // echoed command text — the assertion has real teeth on the re-applied confinement. The trailing
-    // `2` is `Seccomp_filters` (both denylists loaded, not just one).
-    const CONFINE: &str = "CONFINE=2-1-0000000000000000-2";
+    // `3` is `Seccomp_filters` (every denylist loaded, not just one).
+    const CONFINE: &str = "CONFINE=2-1-0000000000000000-3";
 
     let project = TmpDir::prefixed("r", "attach-proj");
     let data = TmpDir::prefixed("r", "attach-data");
@@ -11696,7 +11681,7 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
     );
     assert!(
         text.contains(CONFINE),
-        "the joined shell's confinement was not re-applied — want Seccomp 2 (both filters) / \
+        "the joined shell's confinement was not re-applied — want Seccomp 2 (3 filters) / \
          NoNewPrivs 1 / empty CapEff ({CONFINE}); a shell entered without re-applying it reads \
          Seccomp 0 / NoNewPrivs 0:\n{text}"
     );
@@ -11711,7 +11696,7 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
 ///    and a pty would have translated the bytes.
 ///  - **status propagation:** `-- sh -c 'exit 7'` makes sbx exit 7 (a plain command's status is sbx's).
 ///  - **confinement re-applied on the direct path (the security ship-gate):** `-- awk …/proc/self/status`
-///    reads `Seccomp: 2` with both filters, `NoNewPrivs: 1`, empty `CapEff` — the same `CONFINE` the
+///    reads `Seccomp: 2` with every filter, `NoNewPrivs: 1`, empty `CapEff` — the same `CONFINE` the
 ///    pty attach asserts, proving the non-pty path re-applies the cage's confinement just as tightly.
 ///
 /// Skips (never fails) where the host cannot sandbox.
@@ -11721,7 +11706,7 @@ fn sbx_attach_runs_a_command_inheriting_stdio_and_propagating_status() {
 
     const MARKER: &str = "ATTACH-CMD-4b81de20";
     // Assembled at runtime from /proc inside the joined command, so it cannot leak in from the argv.
-    const CONFINE: &str = "CONFINE=2-1-0000000000000000-2";
+    const CONFINE: &str = "CONFINE=2-1-0000000000000000-3";
 
     let project = TmpDir::prefixed("r", "attachcmd-proj");
     let data = TmpDir::prefixed("r", "attachcmd-data");
@@ -11823,7 +11808,153 @@ fn sbx_attach_runs_a_command_inheriting_stdio_and_propagating_status() {
     assert!(
         confine_out.contains(CONFINE),
         "the command's confinement was not re-applied on the direct (non-pty) path — want Seccomp 2 \
-         (both filters) / NoNewPrivs 1 / empty CapEff ({CONFINE}):\n{confine_out}"
+         (3 filters) / NoNewPrivs 1 / empty CapEff ({CONFINE}):\n{confine_out}"
+    );
+}
+
+/// A path `[fs]` closes stays closed when the host replaces what is there while the cage runs.
+///
+/// A mask is a mount on a directory entry, and the kernel takes it off when a process outside the
+/// cage renames another file over that entry or removes it, which is how many programs write a
+/// file. Each shape that takes one off is made here from the host: a rename over the file, a removal
+/// and a new file, the file moved away and another put in its place, and a directory made again. The
+/// cage then waits for each path to be closed to it, for far longer than the mask takes to come
+/// back, and says what it finds. A path outside `[fs]` is replaced the same way, so the cage is seen
+/// to reach what the host wrote.
+///
+/// A read-only file replaced by a link is the one shape left open, since writing through the link
+/// reaches what it leads to, and the session says so.
+///
+/// The session tells each file at its end, and a shell attached meanwhile is in the cage: what puts
+/// the masks back is on the cage's mounts as well, and is not something to enter.
+#[test]
+fn a_masked_path_stays_closed_when_the_host_replaces_it() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let project = TmpDir::prefixed("r", "remask-proj");
+    let data = TmpDir::prefixed("r", "remask-data");
+    let at = |name: &str| project.path().join(name);
+    let write = |name: &str, text: &str| std::fs::write(at(name), text).unwrap();
+    let replace = |name: &str, text: &str| {
+        write("new", text);
+        std::fs::rename(at("new"), at(name)).unwrap();
+    };
+    // An untrusted project's `[fs]` is honoured, since it only closes.
+    write(
+        ".sbx.toml",
+        "[fs]\ndeny = [\"renamed\", \"remade\", \"moved\", \"dir/\"]\nreadonly = [\"held\", \"linked\"]\n",
+    );
+    for name in ["renamed", "remade", "moved", "held", "linked", "open"] {
+        write(name, "at launch\n");
+    }
+    std::fs::create_dir(at("dir")).unwrap();
+    write("dir/file", "at launch\n");
+
+    probe_or_skip!("remask e2e", run_in(project.path(), data.path(), &["true"]));
+
+    // Each path is asked for until it is closed, or for ten seconds.
+    let script = r#"
+        echo up > ready
+        until [ -e go ]; do sleep 0.05; done
+        echo "open: $(cat open)"
+        for what in "-r renamed" "-r remade" "-r moved" "-r dir/file" "-w held"; do
+            n=0
+            while [ $what ] && [ $n -lt 200 ]; do n=$((n+1)); sleep 0.05; done
+            [ $what ] && echo "$what: open" || echo "$what: closed"
+        done
+        echo "held: $(cat held)"
+        until [ -e end ]; do sleep 0.05; done
+    "#;
+    let session = sbx()
+        .args(["run", "--", "sh", "-c", script])
+        .current_dir(project.path())
+        .env("XDG_DATA_HOME", data.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the background sbx run");
+    let mut session = KillOnDrop(session);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !at("ready").exists() {
+        assert!(
+            Instant::now() < deadline && matches!(session.0.try_wait(), Ok(None)),
+            "the cage did not come up, though one did before it"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    replace("renamed", "from the host\n");
+    std::fs::remove_file(at("remade")).unwrap();
+    write("remade", "from the host\n");
+    std::fs::rename(at("moved"), at("elsewhere")).unwrap();
+    write("moved", "from the host\n");
+    std::fs::remove_dir_all(at("dir")).unwrap();
+    std::fs::create_dir(at("dir")).unwrap();
+    write("dir/file", "from the host\n");
+    replace("held", "from the host\n");
+    std::os::unix::fs::symlink("open", at("new")).unwrap();
+    std::fs::rename(at("new"), at("linked")).unwrap();
+    replace("open", "from the host\n");
+
+    // `/proc/self` names the caller in the pid namespace the cage's `/proc` is of, so it resolves
+    // for a process of the cage and for no other.
+    let attached = sbx()
+        .args(["session", "attach", &session.0.id().to_string(), "--"])
+        .args(["readlink", "/proc/self"])
+        .current_dir(project.path())
+        .env("XDG_DATA_HOME", data.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run attach -- readlink");
+    write("go", "");
+    write("end", "");
+
+    let read = |pipe: Option<&mut dyn std::io::Read>| {
+        let mut text = String::new();
+        pipe.expect("piped").read_to_string(&mut text).unwrap();
+        text
+    };
+    let said = read(
+        session
+            .0
+            .stdout
+            .as_mut()
+            .map(|p| p as &mut dyn std::io::Read),
+    );
+    let told = read(
+        session
+            .0
+            .stderr
+            .as_mut()
+            .map(|p| p as &mut dyn std::io::Read),
+    );
+    assert!(session.0.wait().unwrap().success(), "{said}{told}");
+
+    assert!(
+        attached.status.success() && !attached.stdout.is_empty(),
+        "the attached command is not in the cage: {}",
+        String::from_utf8_lossy(&attached.stderr)
+    );
+    assert_eq!(
+        said,
+        "open: from the host\n-r renamed: closed\n-r remade: closed\n-r moved: closed\n\
+         -r dir/file: closed\n-w held: closed\nheld: from the host\n",
+        "a masked path the host replaced must be closed again: {told}"
+    );
+    for name in ["renamed", "remade", "moved", "dir", "held", "linked"] {
+        let path = format!("/{name}` was replaced on the host");
+        assert!(told.contains(&path), "`{name}` is not told: {told}");
+    }
+    assert!(
+        told.contains("/held` was replaced on the host")
+            && told.contains("It has a line it did not"),
+        "what a read-only file gained is told: {told}"
+    );
+    assert!(
+        told.contains("could not put the mask back (a symbolic link leads to it now)"),
+        "a mask that is not back is told with the reason: {told}"
     );
 }
 

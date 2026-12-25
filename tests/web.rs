@@ -355,7 +355,9 @@ fn the_page_reads_what_the_other_verbs_answer() {
     page.presses("Ask");
     page.until("sbx.text('.says') === 'It runs'");
     page.presses("Look for all of them");
-    page.reads("SBX_TEST_ABSENT");
+    // In its own box: the answer on the program names the key too. The box is over the next button,
+    // which moves when the answer is drawn.
+    page.until("sbx.text('#check-credentials ~ .answer').includes('SBX_TEST_ABSENT')");
     page.presses("Check this machine");
     page.until("/This machine can(not)? run a sandbox/.test(sbx.text('.page'))");
     assert_eq!(page.wrong(), Vec::<String>::new());

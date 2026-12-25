@@ -743,9 +743,9 @@ impl RawLimit {
 
 /// The `[seccomp]` table: a trusted relaxation of the cage's mandatory syscall denylist. `allow`
 /// lists syscalls (or argument-filtered sub-rules) to re-permit — a bare name lifts the whole
-/// syscall (`ptrace`, `unshare`, `mount`), while `clone`/`ioctl` (the two argument-filtered
-/// entries) also accept a `:selector` (`clone:newns`, `ioctl:tioclinux`) that lifts only that
-/// sub-rule. Each string may itself be a comma-separated list (`"ptrace,unshare"`), split downstream.
+/// syscall (`ptrace`, `unshare`, `mount`), while `clone`/`ioctl`/`socket` (the three
+/// argument-filtered entries) also accept a `:selector` (`clone:newns`, `ioctl:tioclinux`,
+/// `socket:vsock`) that lifts only that sub-rule. Each string may itself be a comma-separated list (`"ptrace,unshare"`), split downstream.
 /// A malformed or unknown entry is dropped with a warning (fail-closed); an entry that reopens a
 /// real escape surface is accepted with a caution. Empty or absent leaves the full mandatory denylist.
 #[derive(Debug, Default, Clone, Deserialize, Serialize, PartialEq, Eq)]

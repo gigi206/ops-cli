@@ -353,7 +353,8 @@ project (husky's `.husky/_`) or in a read-write bind: the directory, so a hook c
 through the session is refused as well as one that was already there (and made empty at
 launch when it is absent, so the cage cannot create it), and the config, because
 `core.hooksPath`, `core.fsmonitor`, a filter or an alias names a program as surely as a hook
-does. The files
+does. A `git config` of your own replaces that file, which takes the protection off it until `sbx`
+[puts it back](../configuration/fs#when-your-side-replaces-a-masked-file), a moment later. The files
 git reads as configuration beside it are held the same way (`.git/config.worktree`, and a
 linked worktree's `config.worktree`, `commondir` and `gitdir`), and a `.git/commondir` in the
 project's own repository, which would have git read its configuration from elsewhere, refuses

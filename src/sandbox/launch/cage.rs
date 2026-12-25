@@ -141,8 +141,9 @@ pub(super) fn run_supervised(
     bwrap: &Path,
     spec: &SandboxSpec,
     limits: &crate::sandbox::cgroup::Limits,
+    keeper: Option<&mut MaskKeeper>,
 ) -> ExitCode {
-    ExitCode::from(run_status(bwrap, spec, limits) as u8)
+    ExitCode::from(run_status(bwrap, spec, limits, keeper) as u8)
 }
 
 /// Fork the cage, wait, and return its exit status code (shell convention). The fork-and-wait
@@ -153,8 +154,9 @@ pub(super) fn run_status(
     bwrap: &Path,
     spec: &SandboxSpec,
     limits: &crate::sandbox::cgroup::Limits,
+    keeper: Option<&mut MaskKeeper>,
 ) -> i32 {
-    try_run_status(bwrap, spec, limits, None).unwrap_or(1)
+    try_run_status(bwrap, spec, limits, None, keeper).unwrap_or(1)
 }
 
 /// A cage the launcher could not start: nothing ran in it, and the cause is already on stderr.
@@ -237,12 +239,14 @@ fn reports_exit_code(status: &str) -> bool {
 /// A learning run needs the difference, which `1` erases: only a cage that ran has anything to
 /// learn from, and one that never started must not be reported as having been refused nothing.
 ///
-/// `status` asks bubblewrap to say whether it set the cage up ([`SetupReport`]).
+/// `status` asks bubblewrap to say whether it set the cage up ([`SetupReport`]), and `keeper` is
+/// told the cage to look after once it is started.
 pub(super) fn try_run_status(
     bwrap: &Path,
     spec: &SandboxSpec,
     limits: &crate::sandbox::cgroup::Limits,
     status: Option<&std::fs::File>,
+    keeper: Option<&mut MaskKeeper>,
 ) -> Result<i32, NotStarted> {
     let mut command = match cage_command_with(bwrap, spec, limits, status) {
         Ok(cage) => cage.into_command(),
@@ -253,7 +257,13 @@ pub(super) fn try_run_status(
             return Err(NotStarted);
         }
     };
-    match command.status() {
+    let ended = command.spawn().and_then(|mut cage| {
+        if let Some(keeper) = keeper {
+            keeper.follow(cage.id());
+        }
+        cage.wait()
+    });
+    match ended {
         Ok(status) => Ok(status_code(status)),
         Err(e) => {
             crate::diag::error(&format!("sbx: failed to launch the sandbox: {e}"));
@@ -291,8 +301,10 @@ pub(super) fn run_rolled(
     guard: Option<LaunchGuard>,
 ) -> (i32, String) {
     let git_watch = start_git_watch(prep);
-    let ran = run_captured(&prep.bwrap, spec, &prep.cfg.limits);
+    let mut masks = MaskKeeper::start(spec);
+    let ran = run_captured(&prep.bwrap, spec, &prep.cfg.limits, masks.as_mut());
     drop(guard);
+    report_masks(masks);
     report_git_watch(git_watch.as_ref());
     ran
 }
@@ -317,6 +329,7 @@ pub(super) fn run_captured(
     bwrap: &Path,
     spec: &SandboxSpec,
     limits: &crate::sandbox::cgroup::Limits,
+    keeper: Option<&mut MaskKeeper>,
 ) -> (i32, String) {
     let mut command = match cage_command(bwrap, spec, limits) {
         Ok(cage) => cage.into_command(),
@@ -332,6 +345,9 @@ pub(super) fn run_captured(
         Ok(child) => child,
         Err(e) => return (1, format!("failed to launch the sandbox: {e}")),
     };
+    if let Some(keeper) = keeper {
+        keeper.follow(child.id());
+    }
     let mut out_pipe = child.stdout.take().expect("stdout piped");
     let mut err_pipe = child.stderr.take().expect("stderr piped");
     let out_reader = std::thread::spawn(move || drain_capped(&mut out_pipe, CAPTURED_CAP));
@@ -547,13 +563,15 @@ pub(super) fn exec(
 /// Run `spec` under a pty supervisor and return its exit status code. sbx opens
 /// a pty, launches bwrap with the *slave* as its controlling terminal (via
 /// `login_tty`), keeps the *master* itself, puts the real terminal in raw mode,
-/// and relays bytes both ways until the session ends.
+/// and relays bytes both ways until the session ends. `keeper` is told the cage to look after once
+/// it is started.
 pub(super) fn supervise(
     bwrap: &Path,
     spec: &SandboxSpec,
     limits: &crate::sandbox::cgroup::Limits,
     gui: bool,
     status: Option<&std::fs::File>,
+    keeper: Option<&mut MaskKeeper>,
 ) -> Result<i32, PtyFailure> {
     // The command is built *before* the fork — nothing between fork and exec may allocate, and the
     // anonymous files behind it (the seccomp filters and the cage's environment) must be created
@@ -606,7 +624,13 @@ pub(super) fn supervise(
     };
     // SAFETY: the closure honours the async-signal-safe contract above, and `cage` holds the
     // filter/environment descriptors open for the whole relay.
-    unsafe { fork_with_pty(gui, in_child) }
+    unsafe {
+        fork_with_pty_telling(gui, in_child, |cage| {
+            if let Some(keeper) = keeper {
+                keeper.follow(cage);
+            }
+        })
+    }
 }
 
 /// `CString` from raw bytes, mapping an interior NUL to an I/O error.

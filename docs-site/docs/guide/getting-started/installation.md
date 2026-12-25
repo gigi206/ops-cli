@@ -59,6 +59,44 @@ corrupted or cut short, not a release that was tampered with: that one would car
 matching checksum. The script is also written so that a download of it cut short runs
 nothing, since everything it does is one function called on its last line.
 
+### What the binary is made of
+
+Each release carries a software bill of materials (SBOM) beside each binary, named after it:
+`sbx-linux-x86_64.cdx.json` and `sbx-linux-aarch64.cdx.json`. It is a
+[CycloneDX](https://cyclonedx.org) 1.6 file, which tools that look for known vulnerabilities or
+collect licenses can read. The install script does not download it:
+
+```sh
+curl -fsSLO https://github.com/gigi206/ops-cli/releases/download/latest/sbx-linux-x86_64.cdx.json
+```
+
+It describes the binary whose SHA-256 and SHA-512 it gives, and lists:
+
+- the Rust crates linked into `sbx`, and, with the scope `excluded`, those that only take part in
+  building it;
+- the libraries linked into it: AWS-LC, musl, zig's own C functions, the unwinder and the compiler
+  runtime;
+- the Rust standard library, the crates inside it and, on ARM, the part of LLVM's compiler runtime
+  it carries;
+- the `nix` and `bwrap` engines, the two helpers, the mise plugin and the fonts it embeds;
+- with the scope `optional`, what the first launch fetches. That is not in the binary, and its
+  versions are those of the nixpkgs revisions the machine has locked, which
+  [`sbx upgrade`](../cli/upgrade) moves.
+
+A release whose SBOM leaves out a crate, an embedded file or a library `sbx` links is not published.
+The build compares the file with the packages cargo compiled, the files the compiler read, the
+objects the linker kept and the bytes of the binary, and stops on a difference.
+
+What the build cannot establish, the file says:
+
+- a component whose version or license is not known carries the property `sbx:unknown`;
+- nixpkgs names the libraries an engine is built from, and not which of them its link kept. They
+  carry the property `sbx:linked` with the value `possible`, and no scope, which a tool reads as
+  `required`;
+- `compositions` states, for each component, whether the list of what it depends on is complete.
+
+Like the checksum, the SBOM is not signed. It lists components, and no vulnerability.
+
 ### Keeping it up to date
 
 Once installed, `sbx` replaces itself:
@@ -407,7 +445,7 @@ mise run build      # cargo zigbuild --release --target x86_64-unknown-linux-mus
 ```
 
 The resulting binary is self-contained and can be copied to another x86_64 Linux
-host. That task builds x86_64 only. A published release carries two assets,
+host. That task builds x86_64 only. A published release carries two binaries,
 `sbx-linux-x86_64` and `sbx-linux-aarch64`, each built on a runner of its own
 architecture; to build the other one here, name its target instead:
 

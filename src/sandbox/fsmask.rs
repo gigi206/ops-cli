@@ -16,8 +16,8 @@
 //! `[network] deny`. Four things it does not cover, each measured rather than assumed:
 //! a second **hard link** to the same file elsewhere in the project reads the content (a mount
 //! covers a *path*, not an inode); a file appearing **mid-session** outside a denied *directory* is
-//! not covered (mounts are resolved once, at launch — a denied directory, by contrast, stays sealed
-//! for the session); a file whose **name is not valid UTF-8** cannot be reached by a *wildcard*
+//! not covered (entries are resolved once, at launch — a denied directory, by contrast, covers
+//! whatever appears in it); a file whose **name is not valid UTF-8** cannot be reached by a *wildcard*
 //! entry at all, since the matcher compares text (naming the file or its directory literally closes
 //! it, and the launch warns rather than passing over it in silence); and a path nobody listed is
 //! simply open. What the cage cannot do is defeat a mask from inside: `umount2`, `mount`, `unshare`
@@ -28,22 +28,20 @@
 //! still names the file it protects when the host's git reads it after the session and when the
 //! next launch resolves `[fs]` again.
 //!
-//! **Why the mid-session gap is not closed by re-masking a live cage.** Applying a mask after
-//! launch is reachable — the user namespace bubblewrap creates is owned by the invoking user, which
-//! leaves the cage's namespaces joinable from the host, and the netns holder already joins them for
-//! another purpose. It is not done because of what it would be racing. The mask would have to be in place
-//! before the first open, and anything waiting for the file wins that moment reliably: the guard
-//! would hold against a path created by accident, never against one created by something that
-//! wanted it. A boundary that only holds when nobody is trying is not the class of boundary this
-//! table claims to be.
+//! **A mask is laid again in a live cage, and an entry is not resolved again.** The kernel takes a
+//! mask off when the host replaces the file it is on, and [`super::maskkeeper`] puts it back on
+//! what the path names now. That is a race: a program that tries the path over and over opens it
+//! in between, so what is put back is told at the end of the session rather than claimed as held.
+//! It is worth running all the same, since without it the file is open for the rest of the session
+//! to a program that does nothing special.
 //!
-//! What remains useful of the idea is served without joining anything. A path that exists at launch
-//! is masked here; a file whose *contents* become sensitive during a session is answered by the
+//! A name no mask was laid on at launch is another matter. Matching the entries against each file
+//! that appears would race its first open the same way, with no mask before it for the race to be
+//! an interruption of. A file whose *contents* become sensitive during a session is answered by the
 //! `[fs] scan` lens, which examines each open on the supervisor already in place and refuses the
-//! next one — no relaunch, and a different question asked at a different moment. What neither
-//! covers is closing a path by name when a file appears mid-session and `scan` does not recognise
-//! it: a denied *directory* seals that case outright, and a `deny` entry costs a relaunch. That
-//! residue is the trigger for reopening this, and the only one.
+//! next one. What neither covers is closing a path by name when a file appears mid-session and
+//! `scan` does not recognise it: a denied *directory* seals that case outright, and a `deny` entry
+//! costs a relaunch.
 //!
 //! The task plane is the deliberate exception. A masked path is closed in **every** cage the
 //! session builds, the agent's and each task's, and a task that legitimately needs the file names
@@ -6312,6 +6310,24 @@ pub(crate) fn agent_binds(
     // emits, one only ever lies under a shallower one.
     out.sort_by_key(|b| b.dest.components().count());
     out
+}
+
+/// The mounts of `binds`, which [`agent_binds`] made, as the keeper of a running cage is told them
+/// ([`super::maskkeeper`]): a directory held in place is bound writable over itself, a read-only
+/// path read-only over itself, and a denied one is covered by something else.
+pub(crate) fn kept(binds: &[ExtraBind]) -> Vec<super::maskkeeper::KeptMask> {
+    use super::maskkeeper::{Keeps, KeptMask};
+    binds
+        .iter()
+        .map(|bind| KeptMask {
+            path: bind.dest.clone(),
+            keeps: match (bind.src == bind.dest, bind.writable) {
+                (true, true) => Keeps::Held,
+                (true, false) => Keeps::ReadOnly,
+                (false, _) => Keeps::Denied,
+            },
+        })
+        .collect()
 }
 
 /// The mounts that realise this expansion in a task's cage, minus what the task's `unmask` lifts.

@@ -78,9 +78,43 @@ read-write [bind](binds#layering-with-the-structural-mounts) contains it, outsid
 `sbx` [pins its own directories](../concepts/security-model#the-control-plane-is-pinned) under
 `.config` and `.local`: those pins are laid around the masks, never over them.
 
-A **symbolic link** is the exception. An entry that names one, or a path through one, masks what the
-link leads to, and nothing holds the link itself: the cage can put another file in its place. The
-launch warns about each such entry, and names the path the link leads to:
+### When your side replaces a masked file
+
+Many programs write a file by putting a new one in its place, your git among them: `git config`,
+`git remote add` and `git push -u` all replace `.git/config`. The kernel then takes the mask off, in
+the cage, along with the file it was on. It does so for whatever you replace, rename or remove from
+outside the cage, a directory included.
+
+`sbx` watches for this for as long as the cage runs, and puts the mask back on what the path names
+now, usually well under a millisecond later. A file you remove is masked again when one of that name
+returns. So what you write to a masked path during a session is masked as well, with one limit: a
+program in the cage that tries the path over and over can open it in between, and keeps what it
+opened. Once the cage has exited, `sbx` names each file that was replaced, so that you can decide:
+
+- for `deny`, whether what it holds may have been read;
+- for `readonly`, and for the files `sbx` [holds without an
+  entry](#read-only-without-an-entry-the-project-config-and-git), whether it holds what you wrote.
+  `sbx` says how many lines it did not have at launch and which keys those set, never their values,
+  and does not name a file that holds what it held then, nor one that holds what you approved with
+  [`sbx trust`](../concepts/trust), as `.sbx.toml` does after a rule you save during the session.
+  Look at the file before your own tools read it: a program the cage named in `.git/config` runs on
+  your host at your next git command.
+
+A detached session writes this to its log. A session whose `sbx` is ended first, along with its
+terminal or by `sbx session stop`, cannot write it at all.
+
+A `readonly` path you replace with a symbolic link is not protected again, and is named with the
+reason. A [task](../tasks)'s own cage keeps the masks it started with: a denied file you
+replace while a task runs is open to that task until it ends.
+
+This takes Linux 5.12 or later, and a bubblewrap that is not setuid. Without them a file you replace
+is open to the cage from then on, and the end of every session with a mask says so.
+
+### Links
+
+A **symbolic link** is the exception to all of this. An entry that names one, or a path through one,
+masks what the link leads to, and nothing holds the link itself: the cage can put another file in
+its place. The launch warns about each such entry, and names the path the link leads to:
 
 - For `deny`, that path stays closed for the session, and the next launch would close the
   replacement and leave it open. Add the path to `deny` as well, and it is closed whatever becomes
@@ -795,7 +829,7 @@ is not affected.
 
 `[fs] deny` is **a reduction of exposure**, not a boundary of the same class as
 [`[network] deny`](network). Egress is fail-closed: what is not allowed does not pass.
-This is different, and it has five named holes:
+This is different, and it has six named holes:
 
 1. **A second hard link.** A mask covers a *path*, not an inode. If another name in the
    project points at the same file, the content is readable through it. `sbx` warns at
@@ -806,7 +840,8 @@ This is different, and it has five named holes:
    under it that another name in the project reaches is not warned about.
 2. **A file that appears mid-session**, outside a denied directory. The masks are resolved
    at launch; a file created afterwards matching a file pattern is not covered. A denied
-   directory does not have this hole.
+   directory does not have this hole, nor does a path that was masked at launch, whatever you
+   put there since.
 3. **A path nobody listed.** There is no allowlist form: what you did not name is open.
 4. **What git already holds.** A mask closes the file in the work tree. If it was ever committed,
    its content is in git's objects as well, and `git show HEAD:prod.key` in the cage prints it.
@@ -815,6 +850,9 @@ This is different, and it has five named holes:
    warned about. Rotating the secret is what closes this one.
 5. **A name that is not UTF-8.** A wildcard is compared as text, so it matches no such name: `sbx`
    warns at launch, and the path stays open. Close the directory it is in instead.
+6. **A masked file you replace, for a moment.** The mask comes off with the old file and `sbx` puts
+   it back on the new one ([above](#when-your-side-replaces-a-masked-file)). To change a secret
+   without that moment, end the session first.
 
 The cage cannot open any of these itself: it cannot create a hard link across a mask, and
 it cannot write a file into a denied directory. They are ways the *host side* can leave a
@@ -830,8 +868,8 @@ indistinguishable from one hidden on purpose, so the launch is **refused** namin
 rather than reported as matching nothing. An entry that is genuinely absent still only
 warns, since that is an ordinary thing for a config to name.
 
-The second one is structural rather than an omission. A mask is a mount, and a cage's mounts
-are fixed when it is built, so a pattern cannot cover a name that did not exist yet. Three
+The second one is structural rather than an omission. A pattern is read at launch, and what it
+matches is masked then, so it cannot cover a name that did not exist yet. Three
 things answer it, and all three are already here: **name the directory**, which closes it
 whatever appears inside; **[`scan`](#scan-closing-a-file-by-what-it-holds)**, which asks at
 every open instead of at launch and so covers a file that appears or changes mid-session, for

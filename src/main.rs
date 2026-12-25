@@ -88,6 +88,8 @@ mod plugins;
 mod proc_policy;
 mod release;
 mod sandbox;
+#[cfg(test)]
+mod sbom_coverage;
 mod session;
 mod storage;
 mod store;

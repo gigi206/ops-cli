@@ -6,8 +6,8 @@
 //! only confirm the detached session is a first-class registry citizen. Both launch paths are
 //! exercised under one data directory (so the base userland is provisioned once): the supervised
 //! path (a network allowlist, where the daemon hosts the filtering proxy thread) and the exec path
-//! (no network, where nothing on the host has to outlive the cage and the daemon becomes
-//! bubblewrap). Skipped, not failed, where the host cannot sandbox.
+//! (no network and nothing to look after, where nothing on the host has to outlive the cage and the
+//! daemon becomes bubblewrap). Skipped, not failed, where the host cannot sandbox.
 
 #[macro_use]
 mod common;
@@ -87,32 +87,25 @@ impl Drop for Cleanup {
 
 #[test]
 fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
-    // Two apps so both daemon paths run under one provisioning: `sup` has a network allowlist (the
+    // Both daemon paths run under one provisioning: the app `sup` has a network allowlist (the
     // supervised path — the daemon hosts the proxy thread, the registered pid is the supervisor),
-    // `plain` has no network at all (the exec path — the daemon becomes bubblewrap); the default
-    // posture filters, so it would stand a proxy up too. The project sets `git_writable`, since a
-    // project without a repository is otherwise watched for one the cage leaves there, which keeps
-    // the daemon to look once the cage exits. The unusual sleep durations are unique fingerprints
-    // in the host process table, and unique across test *binaries* too: cargo runs the suites as
-    // concurrent processes, so a duration this file shares with another would make each one's
-    // liveness assertions read the other's cage, and each one's cleanup kill it. Five minutes
-    // outlast the waits below, and bound what a test binary killed outright, which cleans nothing
-    // up, leaves behind.
+    // and a command of a project without a config has nothing to supervise (the exec path — the
+    // daemon becomes bubblewrap). The unusual sleep durations are unique fingerprints in the host
+    // process table, and unique across test *binaries* too: cargo runs the suites as concurrent
+    // processes, so a duration this file shares with another would make each one's liveness
+    // assertions read the other's cage, and each one's cleanup kill it. Five minutes outlast the
+    // waits below, and bound what a test binary killed outright, which cleans nothing up, leaves
+    // behind.
     let project = TmpDir::prefixed("d", "proj");
     let data = TmpDir::prefixed("d", "data");
     let state = TmpDir::prefixed("d", "state");
     std::fs::write(
         project.path().join(".sbx.toml"),
-        "[fs]\n\
-         git_writable = true\n\
-         [app.sup]\n\
+        "[app.sup]\n\
          cmd = [\"sleep\", \"300.351\"]\n\
          [app.sup.network]\n\
          mode = \"deny\"\n\
-         allow = [\"cache.nixos.org\"]\n\
-         [app.plain]\n\
-         cmd = [\"sleep\", \"300.352\"]\n\
-         network = \"none\"\n",
+         allow = [\"cache.nixos.org\"]\n",
     )
     .unwrap();
 
@@ -219,17 +212,23 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
     );
 
     // --- The exec path -------------------------------------------------------------------------
-    // Without a network the daemon exec-replaces into the cage's launcher, so the registered pid is
-    // the cage's own. Same detachment property, the other branch of the daemon.
-    let started = sbx_run(
-        project.path(),
-        data.path(),
-        state.path(),
-        &["app", "run", "plain", "--detach"],
-    );
+    // Nothing for the daemon to do beside the cage or after it: no proxy, no git to look at again,
+    // and no mask to look after, which a project with a config has on that config. The daemon
+    // exec-replaces into bubblewrap (the registered pid is bwrap, pid 1 of the cage's namespace).
+    // Same detachment property, the other branch of the daemon.
+    let bare = TmpDir::prefixed("d", "bare");
+    let started = sbx()
+        .args(["run", "--detach", "--net", "none", "--", "sleep", "300.352"])
+        .current_dir(bare.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env("XDG_STATE_HOME", state.path())
+        .env("SBX_CONFIG", "[fs]\ngit_writable = true\n")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run sbx");
     assert!(
         started.status.success(),
-        "sbx app run plain --detach must exit 0: {}",
+        "sbx run --detach must exit 0: {}",
         String::from_utf8_lossy(&started.stderr)
     );
     let plain_pid = parse_detach_pid(&started.stderr).unwrap_or_else(|| {

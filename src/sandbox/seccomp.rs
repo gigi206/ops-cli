@@ -9,9 +9,9 @@
 //! Codex, Anthropic), and it is **unconditional** — the launcher loads it on every
 //! cage, the same way [`super::argv`] emits the namespace hardening.
 //!
-//! ## Two filters, two actions
+//! ## Three filters, three actions
 //!
-//! seccompiler compiles one action per filter, and the denylist needs two:
+//! seccompiler compiles one action per filter, and the denylist needs three:
 //!
 //! - **EPERM** for the surface-reduction set (ptrace, the module/kexec/keyring
 //!   families, `bpf`, `perf_event_open`, `io_uring`, `userfaultfd`, …) **and** the
@@ -23,8 +23,15 @@
 //!   `fsmount`), and ENOSYS lets glibc and tools fall back gracefully
 //!   (`clone3`→`clone`, the new mount API→`mount`). Returning EPERM here would
 //!   break process creation, since glibc only falls back to `clone` on ENOSYS.
+//! - **EAFNOSUPPORT** for `socket` and `socketpair` asked for any family but the
+//!   four a cage uses ([`SOCKET_FAMILIES`]). It is what the kernel answers for a
+//!   family it was built without, so a program that tries one (a digest through
+//!   `AF_ALG`) goes on without it. The other families are kernel code the call alone
+//!   has a host load on request, and some reach past the network namespace: a vsock
+//!   connects a virtual machine to the host that runs it, where no `[network]` rule
+//!   sees it.
 //!
-//! The two denylists are disjoint and both filters run on every syscall; since a
+//! The three denylists are disjoint and every filter runs on every syscall; since a
 //! non-matching filter yields *allow* and an `errno` action outranks *allow*, each
 //! denied syscall gets exactly its own filter's action.
 //!
@@ -40,7 +47,7 @@
 //! already runs arbitrary code in the cage, so this is no escalation.
 //!
 //! Carve-outs kept *allowed* on purpose: `AF_UNIX` sockets (the egress forwarder's
-//! bridge), `socketpair`, and `recvfrom` (toolchain subprocess plumbing).
+//! bridge), a `socketpair` of them, and `recvfrom` (toolchain subprocess plumbing).
 //!
 //! ## Relaxing the denylist — `[seccomp] allow`
 //!
@@ -49,13 +56,13 @@
 //! debugger (`ptrace`), a profiler (`perf_event_open`), a runtime using `userfaultfd`, or
 //! nested-container tooling (`unshare`/`mount`) — can run in the cage. The grammar is
 //! **uniform**: a bare syscall name (`ptrace`, `unshare`, `mount`) lifts the whole syscall,
-//! while `clone`/`ioctl` — the two *argument-filtered* entries — additionally accept a
-//! `:selector` (`clone:newns`, `ioctl:tioclinux`) that lifts only one sub-rule and leaves the
-//! rest denied. An empty or absent `allow` list reproduces the mandatory baseline exactly.
+//! while `clone`/`ioctl`/`socket` — the three *argument-filtered* entries — additionally accept a
+//! `:selector` (`clone:newns`, `ioctl:tioclinux`, `socket:vsock`) that lifts only one sub-rule and
+//! leaves the rest denied. An empty or absent `allow` list reproduces the mandatory baseline exactly.
 //! Loosening is trusted-only (an untrusted project's `[seccomp]` is dropped), and each token
 //! that reopens a real escape surface (`clone`→userns, `ioctl`→terminal injection or a line
-//! discipline, `umount2`→tearing down a mount a nested namespace made) is surfaced with a
-//! [`Caution`] the resolver turns into a warning.
+//! discipline, `socket`→a way out `[network]` does not see, `umount2`→tearing down a mount a nested
+//! namespace made) is surfaced with a [`Caution`] the resolver turns into a warning.
 //!
 //! ## The helpers' own filters
 //!
@@ -151,6 +158,30 @@ const DENIED_IOCTLS: [DeniedIoctl; 3] = [
     },
 ];
 
+/// The socket families every cage opens: local sockets, the internet both ways, and netlink, which
+/// a program lists its own interfaces and routes with. Any other is refused ([`socket_rules`]), so
+/// a family a later kernel adds is refused with them.
+const SOCKET_FAMILIES: [libc::c_int; 4] = [
+    libc::AF_UNIX,
+    libc::AF_INET,
+    libc::AF_INET6,
+    libc::AF_NETLINK,
+];
+
+/// The refused families an `allow` entry can lift alone, each with the `:selector` that names it:
+/// the ones a program run in a cage may be made for. The others are lifted with `socket`, all
+/// together.
+const LIFTED_FAMILIES: [(&str, libc::c_int); 5] = [
+    ("alg", libc::AF_ALG),
+    ("bluetooth", libc::AF_BLUETOOTH),
+    ("can", libc::AF_CAN),
+    ("packet", libc::AF_PACKET),
+    ("vsock", libc::AF_VSOCK),
+];
+
+/// The two calls that open a socket of the family their first argument names.
+const SOCKET_CALLS: [i64; 2] = [libc::SYS_socket, libc::SYS_socketpair];
+
 type Rules = BTreeMap<i64, Vec<SeccompRule>>;
 
 /// Match `clone`/`unshare` calls that request the given namespace flag in arg0.
@@ -187,6 +218,22 @@ fn arg1_is(request: u64) -> SeccompRule {
             .expect("a constant condition is valid"),
     ])
     .expect("a single-condition rule is valid")
+}
+
+/// Match a `socket` or `socketpair` whose family (arg0) is none of `families`.
+///
+/// Compared as a `Dword`, the width the kernel reads: both calls take the family as an `int`, so the
+/// top half of the register is not part of it.
+fn arg0_is_none_of(families: impl Iterator<Item = libc::c_int>) -> SeccompRule {
+    SeccompRule::new(
+        families
+            .map(|family| {
+                SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, family as u64)
+                    .expect("a constant condition is valid")
+            })
+            .collect(),
+    )
+    .expect("a rule with conditions is valid")
 }
 
 /// The syscalls denied outright with EPERM (no namespace/mount semantics, so an unconditional
@@ -269,8 +316,9 @@ fn enosys_named() -> Vec<(&'static str, i64)> {
 }
 
 /// The number of a denied syscall by name — searching both the EPERM and ENOSYS unconditional
-/// sets (not `clone`/`ioctl`, which are argument-filtered and handled by name in [`resolve_allow`]).
-/// `None` for a name sbx does not deny, so an `allow` entry for it is refused (loosening nothing).
+/// sets, and not `clone`/`ioctl`/`socket`, which are argument-filtered and handled by name in
+/// [`resolve_allow`]. `None` for a name sbx does not deny, so an `allow` entry for it is refused
+/// (loosening nothing).
 fn denied_number(name: &str) -> Option<i64> {
     eperm_unconditional_named()
         .into_iter()
@@ -280,8 +328,8 @@ fn denied_number(name: &str) -> Option<i64> {
 }
 
 /// The canonical name of a denied syscall by number, for rendering a policy back to tokens
-/// (`sbx config`). `clone`/`ioctl` are recognized explicitly; every other number is looked up in
-/// the two named sets. `None` for a number that is not denied (never happens for a policy built by
+/// (`sbx config`). `clone`/`ioctl`/`socket` are recognized explicitly; every other number is looked
+/// up in the two named sets. `None` for a number that is not denied (never happens for a policy built by
 /// [`resolve_allow`], whose whole-syscall lifts are all drawn from these sets).
 fn denied_name(nr: i64) -> Option<&'static str> {
     if nr == libc::SYS_clone {
@@ -289,6 +337,9 @@ fn denied_name(nr: i64) -> Option<&'static str> {
     }
     if nr == libc::SYS_ioctl {
         return Some("ioctl");
+    }
+    if nr == libc::SYS_socket {
+        return Some("socket");
     }
     eperm_unconditional_named()
         .into_iter()
@@ -349,9 +400,9 @@ fn eperm_rules(policy: &SeccompPolicy) -> Rules {
 ///
 /// Derived from [`eperm_rules`], the same set the filter is compiled from, so a `[seccomp] allow`
 /// that lifts a syscall drops its family here rather than leaving the document asserting a refusal
-/// this cage no longer makes. The `ENOSYS` half is deliberately left out: it exists so a caller
-/// falls back to an older call and carries on, and a fallback that works is not a fact worth
-/// spending a reader's attention on.
+/// this cage no longer makes. The `ENOSYS` calls and the socket families are deliberately left out:
+/// what they answer is what a kernel without the call or the family answers, so a caller falls back
+/// and carries on, and a fallback that works is not a fact worth spending a reader's attention on.
 pub(crate) fn refused_families(policy: &SeccompPolicy) -> Vec<&'static str> {
     let rules = eperm_rules(policy);
     let mut out: Vec<&'static str> = Vec::new();
@@ -440,6 +491,23 @@ fn enosys_rules(policy: &SeccompPolicy) -> Rules {
         }
     }
     m
+}
+
+/// The EAFNOSUPPORT filter's rules for a given relaxation policy: `socket` and `socketpair`, for
+/// any family but [`SOCKET_FAMILIES`] and the ones the policy lifts. A bare `socket` lifts both
+/// calls, for every family.
+fn socket_rules(policy: &SeccompPolicy) -> Rules {
+    if policy.whole.contains(&libc::SYS_socket) {
+        return Rules::new();
+    }
+    let families = SOCKET_FAMILIES
+        .into_iter()
+        .chain(policy.socket_families.iter().copied());
+    let rule = arg0_is_none_of(families);
+    SOCKET_CALLS
+        .into_iter()
+        .map(|nr| (nr, vec![rule.clone()]))
+        .collect()
 }
 
 /// The bit an x32 system call carries in its number (`__X32_SYSCALL_BIT`).
@@ -535,10 +603,10 @@ fn serialize(program: &BpfProgram) -> Vec<u8> {
     bytes
 }
 
-/// The compiled filters in load order for a given relaxation policy: the EPERM denylist, then the
-/// ENOSYS denylist. Pure. A filter whose rule set the policy has fully emptied is **omitted**, an
-/// empty denylist being a no-op — so the result has two entries for the default (mandatory) policy
-/// and fewer only if a trusted config lifts an entire filter's worth of syscalls.
+/// The compiled filters in load order for a given relaxation policy: the EPERM denylist, the ENOSYS
+/// denylist, then the EAFNOSUPPORT one. Pure. A filter whose rule set the policy has fully emptied
+/// is **omitted**, an empty denylist being a no-op — so the result has three entries for the default
+/// (mandatory) policy and fewer only if a trusted config lifts an entire filter's worth of syscalls.
 ///
 /// **Never none, though.** A denylist is not all a compiled filter carries: each one opens with the
 /// x32 refusal [`refuse_x32`] prepends and the architecture check seccompiler emits ahead of the
@@ -546,21 +614,22 @@ fn serialize(program: &BpfProgram) -> Vec<u8> {
 /// ABI from presenting call numbers this cage's supervision was never written against. A policy
 /// that lifts every denied syscall would, with no filter left to carry it, hand the cage an
 /// `int 0x80` `execve` that the proc-shim's notification filter — native numbers, no `arch` load —
-/// never matches, so the exec would run unsupervised. So a policy that empties both rule sets still
+/// never matches, so the exec would run unsupervised. So a policy that empties every rule set still
 /// gets one filter: no rules, and the guard alone.
 ///
 /// An empty rule set compiles: seccompiler's `validate` rejects only identical match and mismatch
 /// actions, and its code generator short-circuits an empty rule map to the architecture check plus
 /// the default action.
 fn programs(policy: &SeccompPolicy) -> Vec<Vec<u8>> {
-    let mut out = Vec::with_capacity(2);
-    let eperm = eperm_rules(policy);
-    if !eperm.is_empty() {
-        out.push(compile(eperm, SeccompAction::Errno(libc::EPERM as u32)));
-    }
-    let enosys = enosys_rules(policy);
-    if !enosys.is_empty() {
-        out.push(compile(enosys, SeccompAction::Errno(libc::ENOSYS as u32)));
+    let mut out = Vec::with_capacity(3);
+    for (rules, errno) in [
+        (eperm_rules(policy), libc::EPERM),
+        (enosys_rules(policy), libc::ENOSYS),
+        (socket_rules(policy), libc::EAFNOSUPPORT),
+    ] {
+        if !rules.is_empty() {
+            out.push(compile(rules, SeccompAction::Errno(errno as u32)));
+        }
     }
     if out.is_empty() {
         out.push(compile(
@@ -633,7 +702,7 @@ pub(crate) fn filter_bytes(policy: &SeccompPolicy) -> Vec<Vec<u8>> {
 const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
 
 /// Install each compiled filter on the *calling thread* via `prctl`, stacking them
-/// exactly as bwrap's two `--add-seccomp-fd` do (a non-matching filter yields
+/// exactly as bwrap's `--add-seccomp-fd` do (a non-matching filter yields
 /// *allow*, an `errno` action outranks it). Returns `false` on the first failure.
 ///
 /// Async-signal-safe: called between `fork` and `exec` (in `sbx session attach`'s cage-entry
@@ -672,7 +741,7 @@ pub(crate) fn install_filters(filters: &[Vec<u8>]) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SeccompPolicy {
     /// Denied syscalls (by number) lifted wholesale — a bare token like `ptrace`, or a bare
-    /// `clone`/`ioctl` (which drops all of that syscall's argument-filtered rules).
+    /// `clone`/`ioctl`/`socket` (which drops all of that syscall's argument-filtered rules).
     whole: BTreeSet<i64>,
     /// `clone` namespace flags lifted individually (a `clone:newns` token), effective only while
     /// `clone` is not lifted wholesale.
@@ -680,17 +749,22 @@ pub(crate) struct SeccompPolicy {
     /// `ioctl` requests lifted individually (an `ioctl:tiocsti` token), effective only while
     /// `ioctl` is not lifted wholesale.
     ioctl_reqs: BTreeSet<u64>,
+    /// Socket families lifted individually (a `socket:vsock` token), effective only while `socket`
+    /// is not lifted wholesale.
+    socket_families: BTreeSet<libc::c_int>,
 }
 
 /// What one resolved `[seccomp] allow` token lifts, against the denylist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Allow {
-    /// Lift a whole denied syscall (a bare name, including a bare `clone`/`ioctl`).
+    /// Lift a whole denied syscall (a bare name, including a bare `clone`/`ioctl`/`socket`).
     Whole(i64),
     /// Lift one `clone` namespace flag (`clone:newns`/`clone:newuser`).
     CloneFlag(u64),
     /// Lift one `ioctl` request (`ioctl:tiocsti`, `ioctl:tioclinux`, `ioctl:tiocsetd`).
     IoctlReq(u64),
+    /// Lift one socket family (`socket:vsock`, and the others of `LIFTED_FAMILIES`).
+    SocketFamily(libc::c_int),
 }
 
 /// The escape surface a token reopens — surfaced by the resolver as a graduated warning so a
@@ -707,6 +781,10 @@ pub(crate) enum Caution {
     LineDiscipline,
     /// Reopens both of the two above (bare `ioctl`).
     EveryIoctl,
+    /// Reopens a socket family beside the four every cage opens (bare `socket`, `socket:vsock` and
+    /// the like): what goes through one meets no `[network]` rule and appears in no log, and the
+    /// call has a host load the family's kernel module on request.
+    SocketFamily,
     /// Reopens tearing down a mount (`umount2`). The cage's own mounts are out of its reach: the
     /// cage holds no capability, and a nested namespace receives them locked.
     Unmount,
@@ -725,6 +803,10 @@ impl Caution {
                 "terminal input injection, and setting a terminal's line discipline (kernel code \
                  a host may load on request)"
             }
+            Caution::SocketFamily => {
+                "a kind of socket `[network]` neither rules nor logs (kernel code a host may load \
+                 on request)"
+            }
             Caution::Unmount => {
                 "tearing down a mount (only one made in a nested namespace: the cage's own, \
                  control-plane pins and `[fs]` masks among them, stay locked)"
@@ -734,11 +816,12 @@ impl Caution {
 }
 
 /// Resolve one `[seccomp] allow` token against the denylist. A bare syscall name lifts the whole
-/// syscall; `clone`/`ioctl` additionally accept a `:selector` (`clone:newns`, `ioctl:tioclinux`)
-/// that lifts only that sub-rule. Returns the lift plus any [`Caution`] the caller should surface.
-/// `Err` names why the token is unusable (unknown syscall, bad or superfluous selector) so the
-/// caller drops it with a warning — an unrecognized token must loosen nothing (fail-closed). The
-/// token is trimmed here; comma-splitting a single string into several tokens is the caller's job.
+/// syscall; `clone`/`ioctl`/`socket` additionally accept a `:selector` (`clone:newns`,
+/// `ioctl:tioclinux`, `socket:vsock`) that lifts only that sub-rule. Returns the lift plus any
+/// [`Caution`] the caller should surface. `Err` names why the token is unusable (unknown syscall,
+/// bad or superfluous selector) so the caller drops it with a warning — an unrecognized token must
+/// loosen nothing (fail-closed). The token is trimmed here; comma-splitting a single string into
+/// several tokens is the caller's job.
 pub(crate) fn resolve_allow(token: &str) -> Result<(Allow, Option<Caution>), String> {
     let token = token.trim();
     if token.is_empty() {
@@ -760,16 +843,27 @@ pub(crate) fn resolve_allow(token: &str) -> Result<(Allow, Option<Caution>), Str
                      `tiocsetd`)"
                 )),
             },
+            "socket" => match LIFTED_FAMILIES.iter().find(|(name, _)| *name == selector) {
+                Some((_, family)) => {
+                    Ok((Allow::SocketFamily(*family), Some(Caution::SocketFamily)))
+                }
+                None => Err(format!(
+                    "unknown socket family `{selector}` (expected `alg`, `bluetooth`, `can`, \
+                     `packet` or `vsock`; `socket` gives every family back)"
+                )),
+            },
             other => Err(format!(
-                "`{other}` takes no `:selector` (only `clone` and `ioctl` are argument-filtered)"
+                "`{other}` takes no `:selector` (only `clone`, `ioctl` and `socket` are \
+                 argument-filtered)"
             )),
         };
     }
     match token {
-        // The two argument-filtered syscalls, lifted wholesale (every flag/request). The caution
+        // The argument-filtered syscalls, lifted wholesale (every flag/request/family). The caution
         // names what the coarse form reopens; the `:selector` form above is the narrow alternative.
         "clone" => Ok((Allow::Whole(libc::SYS_clone), Some(Caution::Userns))),
         "ioctl" => Ok((Allow::Whole(libc::SYS_ioctl), Some(Caution::EveryIoctl))),
+        "socket" => Ok((Allow::Whole(libc::SYS_socket), Some(Caution::SocketFamily))),
         name => match denied_number(name) {
             Some(nr) => {
                 let caution = match name {
@@ -804,13 +898,19 @@ impl SeccompPolicy {
             Allow::IoctlReq(r) => {
                 self.ioctl_reqs.insert(r);
             }
+            Allow::SocketFamily(f) => {
+                self.socket_families.insert(f);
+            }
         }
     }
 
     /// Whether this policy relaxes nothing — the mandatory baseline. When true, [`programs`]
-    /// yields exactly the two mandatory filters, identical to a cage with no `[seccomp]` config.
+    /// yields exactly the three mandatory filters, identical to a cage with no `[seccomp]` config.
     pub(crate) fn is_empty(&self) -> bool {
-        self.whole.is_empty() && self.clone_flags.is_empty() && self.ioctl_reqs.is_empty()
+        self.whole.is_empty()
+            && self.clone_flags.is_empty()
+            && self.ioctl_reqs.is_empty()
+            && self.socket_families.is_empty()
     }
 
     /// Union another policy's allowances into this one — the merge used for both the
@@ -820,12 +920,13 @@ impl SeccompPolicy {
         self.whole.extend(&other.whole);
         self.clone_flags.extend(&other.clone_flags);
         self.ioctl_reqs.extend(&other.ioctl_reqs);
+        self.socket_families.extend(&other.socket_families);
     }
 
     /// The canonical, sorted token strings this policy allows — for `sbx config` display. Derived
     /// from the same name tables the parse used, so what is shown can never drift from what the
-    /// cage enforces. A `clone`/`ioctl` lifted wholesale renders as the bare name; a lifted flag or
-    /// request renders in its `:selector` form.
+    /// cage enforces. A `clone`/`ioctl`/`socket` lifted wholesale renders as the bare name; a lifted
+    /// flag, request or family renders in its `:selector` form.
     pub(crate) fn tokens(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for nr in &self.whole {
@@ -841,6 +942,11 @@ impl SeccompPolicy {
         for denied in &DENIED_IOCTLS {
             if self.ioctl_reqs.contains(&denied.request) {
                 out.push(format!("ioctl:{}", denied.selector));
+            }
+        }
+        for (name, family) in LIFTED_FAMILIES {
+            if self.socket_families.contains(&family) {
+                out.push(format!("socket:{name}"));
             }
         }
         out.sort();
@@ -885,7 +991,7 @@ mod tests {
     #[test]
     fn every_filter_refuses_the_x32_abi_before_it_looks_at_anything_else() {
         let compiled = programs(&SeccompPolicy::default());
-        assert_eq!(compiled.len(), 2, "the default policy emits both filters");
+        assert_eq!(compiled.len(), 3, "the default policy emits every filter");
         for program in &compiled {
             // A <- seccomp_data.nr (a word at offset 0)
             assert_eq!(insn(program, 0), (0x20, 0, 0, 0));
@@ -1043,15 +1149,20 @@ mod tests {
     }
 
     #[test]
-    fn the_two_denylists_are_disjoint() {
+    fn the_denylists_are_disjoint() {
         let eperm = eperm_rules(&SeccompPolicy::default());
         let enosys = enosys_rules(&SeccompPolicy::default());
-        for nr in enosys.keys() {
-            assert!(
-                !eperm.contains_key(nr),
-                "syscall {nr} is in both filters; their actions would compete"
-            );
-        }
+        let sockets = socket_rules(&SeccompPolicy::default());
+        let every: Vec<&i64> = [&eperm, &enosys, &sockets]
+            .into_iter()
+            .flat_map(|rules| rules.keys())
+            .collect();
+        let once: BTreeSet<&i64> = every.iter().copied().collect();
+        assert_eq!(
+            once.len(),
+            every.len(),
+            "a syscall is in two filters; their actions would compete"
+        );
     }
 
     #[test]
@@ -1107,7 +1218,8 @@ mod tests {
     fn the_egress_and_toolchain_carve_outs_stay_allowed() {
         let eperm = eperm_rules(&SeccompPolicy::default());
         let enosys = enosys_rules(&SeccompPolicy::default());
-        // The egress forwarder (socat TCP-LISTEN→UNIX-CONNECT) needs socket/socketpair/recvfrom.
+        // The egress forwarder (socat TCP-LISTEN→UNIX-CONNECT) needs socket/socketpair/recvfrom;
+        // the first two are filtered on their family, elsewhere (`socket_rules`).
         // The inbound forwarder (socat UNIX-LISTEN→TCP-CONNECT) additionally needs the server
         // socket primitives — bind/listen/accept/connect/sendto — which were never denied, but
         // pinning them here guards against a future denylist that would silently break inbound.
@@ -1129,7 +1241,7 @@ mod tests {
         }
     }
 
-    /// A `[seccomp] allow` that names every denied syscall empties both rule sets — and a filter
+    /// A `[seccomp] allow` that names every denied syscall empties every rule set — and a filter
     /// carries more than its rules. The architecture check and the x32 refusal are not denylist
     /// entries a config can lift: they are what stops a second ABI from presenting call numbers
     /// this cage's supervision was never written against, and with no filter emitted at all an
@@ -1137,7 +1249,7 @@ mod tests {
     /// numbers and never matches it — an exec neither denied nor announced.
     ///
     /// The lift is built from the same name tables the filter denies from, so it cannot fall
-    /// behind a syscall added to the denylist later; that both rule sets really are empty is
+    /// behind a syscall added to the denylist later; that every rule set really is empty is
     /// asserted first, or the rest of this test would be about a policy that lifts nothing.
     #[test]
     fn a_policy_that_lifts_every_denied_syscall_still_carries_the_abi_guard() {
@@ -1149,12 +1261,14 @@ mod tests {
             let (allow, _) = resolve_allow(name).expect("a name the denylist itself spells");
             policy.allow(allow);
         }
-        for name in ["clone", "ioctl"] {
-            let (allow, _) = resolve_allow(name).expect("the argument-filtered pair, wholesale");
+        for name in ["clone", "ioctl", "socket"] {
+            let (allow, _) = resolve_allow(name).expect("an argument-filtered call, wholesale");
             policy.allow(allow);
         }
         assert!(
-            eperm_rules(&policy).is_empty() && enosys_rules(&policy).is_empty(),
+            eperm_rules(&policy).is_empty()
+                && enosys_rules(&policy).is_empty()
+                && socket_rules(&policy).is_empty(),
             "the lift must be total, or this test measures nothing"
         );
 
@@ -1181,12 +1295,12 @@ mod tests {
     }
 
     #[test]
-    fn both_filters_compile_to_non_empty_programs() {
+    fn every_filter_compiles_to_a_non_empty_program() {
         let progs = programs(&SeccompPolicy::default());
         assert_eq!(
             progs.len(),
-            2,
-            "the default policy yields both mandatory filters"
+            3,
+            "the default policy yields every mandatory filter"
         );
         for prog in &progs {
             assert!(!prog.is_empty() && prog.len() % 8 == 0);
@@ -1239,6 +1353,16 @@ mod tests {
             matches!(resolve_allow("ioctl:tiocsetd"), Ok((Allow::IoctlReq(r), Some(Caution::LineDiscipline))) if r == TIOCSETD)
         );
         assert!(resolve_allow("ioctl:tiocgetd").is_err());
+        assert!(
+            matches!(resolve_allow("socket:vsock"), Ok((Allow::SocketFamily(f), Some(Caution::SocketFamily))) if f == libc::AF_VSOCK)
+        );
+        assert!(
+            matches!(resolve_allow("socket"), Ok((Allow::Whole(nr), Some(Caution::SocketFamily))) if nr == libc::SYS_socket)
+        );
+        // A family every cage opens is not one an entry gives back, and a call filtered under
+        // another's name is named by that one.
+        assert!(resolve_allow("socket:inet").is_err());
+        assert!(resolve_allow("socketpair").is_err());
         // Each token is trimmed (the caller splits a string on commas, this trims the pieces).
         assert!(resolve_allow("  ptrace  ").is_ok());
         // Unknown syscall, unknown selector, a `:selector` on a non-filtered syscall, and empty
@@ -1329,6 +1453,8 @@ mod tests {
             "ioctl:tioclinux",
             "ioctl:tiocsetd",
             "clone3",
+            "socket:vsock",
+            "socket:alg",
         ] {
             p.allow(resolve_allow(t).unwrap().0);
         }
@@ -1340,14 +1466,17 @@ mod tests {
                 "ioctl:tioclinux",
                 "ioctl:tiocsetd",
                 "ptrace",
+                "socket:alg",
+                "socket:vsock",
                 "unshare"
             ]
         );
-        // A wholesale clone/ioctl renders as the bare name.
+        // A wholesale clone/ioctl/socket renders as the bare name.
         let mut p = SeccompPolicy::default();
-        p.allow(resolve_allow("clone").unwrap().0);
-        p.allow(resolve_allow("ioctl").unwrap().0);
-        assert_eq!(p.tokens(), vec!["clone", "ioctl"]);
+        for t in ["clone", "ioctl", "socket"] {
+            p.allow(resolve_allow(t).unwrap().0);
+        }
+        assert_eq!(p.tokens(), vec!["clone", "ioctl", "socket"]);
     }
 
     #[test]
@@ -1356,8 +1485,10 @@ mod tests {
         base.allow(resolve_allow("ptrace").unwrap().0);
         let mut over = SeccompPolicy::default();
         over.allow(resolve_allow("clone:newns").unwrap().0);
+        over.allow(resolve_allow("socket:can").unwrap().0);
+        assert!(!over.is_empty());
         base.union(&over);
-        assert_eq!(base.tokens(), vec!["clone:newns", "ptrace"]);
+        assert_eq!(base.tokens(), vec!["clone:newns", "ptrace", "socket:can"]);
     }
 
     #[test]
@@ -1418,7 +1549,7 @@ mod tests {
     fn each_memfd_holds_its_compiled_filter() {
         let files = memfds(&SeccompPolicy::default()).expect("memfds");
         let expected = programs(&SeccompPolicy::default());
-        assert_eq!(files.len(), 2);
+        assert_eq!(files.len(), 3);
         for (mut f, want) in files.into_iter().zip(expected) {
             let mut got = Vec::new();
             f.read_to_end(&mut got).expect("read memfd");
@@ -1554,6 +1685,142 @@ mod tests {
         );
     }
 
+    /// What opening a socket of each family answers under `policy`'s filters, through `socket` and,
+    /// for the second of each pair, `socketpair`: the errno, or 0 for one that opened. `None` where
+    /// the filters cannot be installed. Asked in a forked child, since a filter cannot be taken off
+    /// a live process, and of the kernel rather than of the emitted program.
+    fn opened_under(policy: &SeccompPolicy, families: &[u64]) -> Option<Vec<[i32; 2]>> {
+        let filters = filter_bytes(policy);
+        let mut answers = vec![[0i32; 2]; families.len()];
+        let mut ends = [0 as libc::c_int; 2];
+        // SAFETY: `pipe2` fills the two-element array it is handed.
+        assert_eq!(
+            unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        // SAFETY: the child makes only async-signal-safe calls on memory allocated before the fork,
+        // and never returns.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // SAFETY: as above.
+            unsafe {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || !install_filters(&filters)
+                {
+                    libc::_exit(2);
+                }
+                let mut pair = [0 as libc::c_int; 2];
+                for (family, answer) in families.iter().zip(answers.iter_mut()) {
+                    for (nr, errno) in SOCKET_CALLS.iter().zip(answer.iter_mut()) {
+                        let rc = libc::syscall(
+                            *nr,
+                            *family,
+                            libc::SOCK_DGRAM as libc::c_long,
+                            0 as libc::c_long,
+                            pair.as_mut_ptr(),
+                        );
+                        *errno = if rc < 0 { *libc::__errno_location() } else { 0 };
+                    }
+                }
+                let size = std::mem::size_of_val(answers.as_slice());
+                let wrote = libc::write(ends[1], answers.as_ptr().cast(), size);
+                libc::_exit(i32::from(wrote != size as isize));
+            }
+        }
+        // SAFETY: both ends were opened above; the read one is owned by the file from here on.
+        let mut read = unsafe {
+            libc::close(ends[1]);
+            <File as std::os::fd::FromRawFd>::from_raw_fd(ends[0])
+        };
+        let mut bytes = Vec::new();
+        read.read_to_end(&mut bytes).expect("read the answers");
+        let status = crate::testutil::reap(pid);
+        assert!(libc::WIFEXITED(status), "the child did not exit normally");
+        match libc::WEXITSTATUS(status) {
+            0 => {}
+            2 => return None,
+            code => panic!("the child could not hand its answers back (exit {code})"),
+        }
+        let mut numbers = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i32::from_ne_bytes(*b));
+        for answer in &mut answers {
+            *answer = [numbers.next().unwrap(), numbers.next().unwrap()];
+        }
+        Some(answers)
+    }
+
+    /// A cage opens the four families it uses and no other, whichever call asks for one.
+    ///
+    /// The families a cage uses are compared with what the same kernel answers when every family is
+    /// given back, so a host without IPv6 is not taken for a filter that refuses it. The others all
+    /// answer `EAFNOSUPPORT`, which a kernel that has the family does not: `AF_PACKET`, on every
+    /// kernel a distribution ships, answers `EPERM` to a process without `CAP_NET_RAW`.
+    #[test]
+    fn a_cage_opens_the_socket_families_it_uses_and_no_other() {
+        let mandatory = SeccompPolicy::default();
+        let used = SOCKET_FAMILIES.map(|f| f as u64);
+        let others: Vec<u64> = (0..64u64).filter(|f| !used.contains(f)).collect();
+        let Some(answers) = opened_under(&mandatory, &others) else {
+            skip_incapable!("skipping: this kernel installs no seccomp filter");
+            return;
+        };
+        for (family, answer) in others.iter().zip(answers) {
+            assert_eq!(
+                answer,
+                [libc::EAFNOSUPPORT; 2],
+                "family {family} was answered by the kernel, not by the filter"
+            );
+        }
+        let mut given_back = SeccompPolicy::default();
+        given_back.allow(resolve_allow("socket").unwrap().0);
+        let answers = opened_under(&mandatory, &used).expect("installed above");
+        assert_eq!(
+            Some(&answers),
+            opened_under(&given_back, &used).as_ref(),
+            "a family a cage uses is answered by the kernel: {used:?}"
+        );
+        // `SOCKET_FAMILIES` starts with the local one, which a `socketpair` is of.
+        assert_eq!(
+            answers[0], [0; 2],
+            "a local socket opens, and a pair of them"
+        );
+    }
+
+    /// `socket:<family>` gives one family back and `socket` every one, in the rules the kernel is
+    /// handed: whether this kernel then has the family is not this filter's answer.
+    #[test]
+    fn a_socket_family_is_given_back_alone_or_with_the_others() {
+        let conditions = |policy: &SeccompPolicy| -> BTreeMap<i64, usize> {
+            socket_rules(policy)
+                .into_iter()
+                .map(|(nr, rules)| (nr, rules.len()))
+                .collect()
+        };
+        let both: BTreeMap<i64, usize> = SOCKET_CALLS.into_iter().map(|nr| (nr, 1)).collect();
+        assert_eq!(conditions(&SeccompPolicy::default()), both);
+        for (name, family) in LIFTED_FAMILIES {
+            let mut one = SeccompPolicy::default();
+            one.allow(resolve_allow(&format!("socket:{name}")).unwrap().0);
+            assert_eq!(conditions(&one), both, "the other families stay refused");
+            let lifted = SOCKET_FAMILIES.into_iter().chain([family]);
+            assert_eq!(
+                socket_rules(&one),
+                SOCKET_CALLS
+                    .into_iter()
+                    .map(|nr| (nr, vec![arg0_is_none_of(lifted.clone())]))
+                    .collect::<Rules>()
+            );
+        }
+        let mut every = SeccompPolicy::default();
+        every.allow(resolve_allow("socket").unwrap().0);
+        assert!(socket_rules(&every).is_empty());
+        assert_eq!(programs(&every).len(), 2, "the two other filters stay");
+    }
+
     /// End-to-end teeth: load the DEFAULT (mandatory) filters into a real cage and confirm the
     /// kernel enforces them — a denied core syscall returns EPERM, a bypass route (`clone3`) returns
     /// ENOSYS, the arg-filtered `clone(CLONE_NEWUSER)`/`ioctl(TIOCSTI)` are refused, and `fork` plus
@@ -1629,7 +1896,7 @@ mod tests {
         {
             policy.allow(resolve_allow(name).unwrap().0);
         }
-        for name in ["clone", "ioctl"] {
+        for name in ["clone", "ioctl", "socket"] {
             policy.allow(resolve_allow(name).unwrap().0);
         }
         assert_eq!(programs(&policy).len(), 1, "one filter, the guard alone");

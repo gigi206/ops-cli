@@ -51,7 +51,8 @@ use super::broker;
 use super::contract::TextDelivery;
 use super::egress;
 use super::forward;
-use super::pty::{PtyFailure, fork_with_pty};
+use super::maskkeeper::MaskKeeper;
+use super::pty::{PtyFailure, fork_with_pty, fork_with_pty_telling};
 use super::spec::{NetPolicy, SandboxSpec, TerminalPolicy};
 use super::sshagent;
 use crate::config::ends_with_shell_payload;
@@ -294,12 +295,12 @@ fn observation_flags(cfg: &crate::config::Resolved, observe: bool) -> (bool, boo
 /// path never started one at all. Ask [`observation_flags`] — the same pair that decides whether
 /// to start the observer — so the two answers cannot disagree.
 ///
-/// `git_watch` is whether the launch looks at the project's git again once the cage has exited
-/// ([`crate::sandbox::fsmask::GitWatch`]), which needs this process alive at that moment just as
-/// an observer does.
-fn may_exec_replace(cfg: &crate::config::Resolved, observe: bool, git_watch: bool) -> bool {
+/// `beside` is whether the launch does something else beside the cage or once it has exited, which
+/// needs this process alive just as an observer does: it looks at the project's git again
+/// ([`crate::sandbox::fsmask::GitWatch`]), or has the `[fs]` masks looked after ([`MaskKeeper`]).
+fn may_exec_replace(cfg: &crate::config::Resolved, observe: bool, beside: bool) -> bool {
     let (exec_poll, fs) = observation_flags(cfg, observe);
-    !(exec_poll || fs || git_watch)
+    !(exec_poll || fs || beside)
 }
 
 /// Take what the end of the session compares the project's git against, to hand to
@@ -319,6 +320,15 @@ fn start_git_watch(prep: &Prepared) -> Option<crate::sandbox::fsmask::GitWatch> 
 /// git reads them.
 fn report_git_watch(watch: Option<&crate::sandbox::fsmask::GitWatch>) {
     for finding in watch.map(|w| w.findings()).unwrap_or_default() {
+        crate::diag::warn(&finding);
+    }
+}
+
+/// End the keeper of the `[fs]` masks once the cage has exited, and say which of the files they
+/// protect the host replaced during the session. Before [`report_git_watch`], whose questions take
+/// a while, since a keeper still running holds the cage's mounts.
+fn report_masks(keeper: Option<MaskKeeper>) {
+    for finding in keeper.map(MaskKeeper::findings).unwrap_or_default() {
         crate::diag::warn(&finding);
     }
 }
@@ -498,13 +508,14 @@ fn launch_foreground(
     // missed by the other.
     let (exec_poll, fs) = observation_flags(&prep.cfg, observe);
     let git_watch = start_git_watch(prep);
+    let mut masks = MaskKeeper::start(&spec);
 
     match guard {
         // The postures with no guard and nothing to do after the cage: exec-replace, so the
         // command's exit status becomes sbx's. The pid and its start time survive the exec, so the
         // registry record keeps matching the sandbox and is reclaimed by liveness pruning once it
         // exits.
-        None if may_exec_replace(&prep.cfg, observe, git_watch.is_some()) => {
+        None if may_exec_replace(&prep.cfg, observe, git_watch.is_some() || masks.is_some()) => {
             // On success this never returns; reaching past it means exec itself failed.
             let err = exec(&prep.bwrap, &spec, &prep.cfg.limits);
             crate::diag::error(&format!("sbx: failed to launch the sandbox: {err}"));
@@ -530,9 +541,10 @@ fn launch_foreground(
                     record.as_ref(),
                 )
             });
-            let code = run_supervised(&prep.bwrap, &spec, &prep.cfg.limits);
+            let code = run_supervised(&prep.bwrap, &spec, &prep.cfg.limits, masks.as_mut());
             drop(observer);
             drop(maybe_guard);
+            report_masks(masks);
             report_git_watch(git_watch.as_ref());
             code
         }
@@ -850,9 +862,17 @@ fn launch_foreground_learning(
     let report = SetupReport::new().ok();
     let status = report.as_ref().map(SetupReport::write_end);
     let git_watch = start_git_watch(prep);
+    let mut masks = MaskKeeper::start(&spec);
     let code: i32 = if interactive {
         let gui = matches!(prep.cfg.gui, crate::config::GuiPolicy::Wayland);
-        match supervise(&prep.bwrap, &spec, &prep.cfg.limits, gui, status) {
+        match supervise(
+            &prep.bwrap,
+            &spec,
+            &prep.cfg.limits,
+            gui,
+            status,
+            masks.as_mut(),
+        ) {
             Ok(c) => c,
             Err(e) => {
                 crate::diag::error(&format!("sbx: sandbox session failed: {e}"));
@@ -863,7 +883,7 @@ fn launch_foreground_learning(
             }
         }
     } else {
-        match try_run_status(&prep.bwrap, &spec, &prep.cfg.limits, status) {
+        match try_run_status(&prep.bwrap, &spec, &prep.cfg.limits, status, masks.as_mut()) {
             Ok(c) => c,
             Err(NotStarted) => return Err(ExitCode::FAILURE),
         }
@@ -878,6 +898,7 @@ fn launch_foreground_learning(
         execs: guard.as_ref().and_then(LaunchGuard::learned_execs),
     };
     drop(guard);
+    report_masks(masks);
     report_git_watch(git_watch.as_ref());
     let exit = ExitCode::from(code as u8);
     if !reached_its_command(code, setup, prep.learn_exec, run.execs.as_ref()) {
@@ -1060,11 +1081,20 @@ fn launch_pty_supervised(
 
     let gui = matches!(prep.cfg.gui, crate::config::GuiPolicy::Wayland);
     let git_watch = start_git_watch(prep);
-    let ended = supervise(&prep.bwrap, &spec, &prep.cfg.limits, gui, None);
+    let mut masks = MaskKeeper::start(&spec);
+    let ended = supervise(
+        &prep.bwrap,
+        &spec,
+        &prep.cfg.limits,
+        gui,
+        None,
+        masks.as_mut(),
+    );
     // The guard (egress proxy / forward forwarder threads) is held for the whole pty session. The
     // terminal is the user's again here, so what the watch found is not drawn over by a TUI.
     drop(observer);
     drop(guard);
+    report_masks(masks);
     report_git_watch(git_watch.as_ref());
     match ended {
         Ok(code) => ExitCode::from(code as u8),
