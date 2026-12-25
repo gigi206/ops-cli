@@ -255,8 +255,9 @@ fn a_signature_in_a_form_not_read_names_no_issuer_to_pin() {
 #[test]
 fn malformed_input_is_an_error_and_never_a_panic() {
     let key = parse_public_key(KEY).unwrap();
-    // Every prefix of the document: each one truncates a different structure — the armor headers,
-    // the message, the base64, a packet header, a subpacket, an MPI. None may panic.
+    // Every prefix of the text: the armor headers, the message, the base64. None may panic. An armor
+    // without its last line is refused before its packets are read, so a packet cut short is what
+    // [`a_packet_cut_anywhere_is_refused`] hands over.
     for cut in 0..CLEARSIGNED.len() {
         if !CLEARSIGNED.is_char_boundary(cut) {
             continue;
@@ -273,6 +274,137 @@ fn malformed_input_is_an_error_and_never_a_panic() {
     assert!(verify_clearsigned(&CLEARSIGNED[..CLEARSIGNED.len() - 40], &key, &pinned()).is_err());
     assert!(parse_public_key("").is_err());
     assert!(parse_public_key(CLEARSIGNED).is_err());
+}
+
+/// `body` as one packet in the old framing with a two-byte length, `ctb` its first byte: the framing
+/// GnuPG gives the fixtures' signature (`0x89`) and key (`0x99`).
+fn packet(ctb: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![ctb];
+    out.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+/// Each spelling of a packet's length is read, and a block that ends inside one, or inside the body
+/// it announces, is refused.
+#[test]
+fn every_form_of_packet_length_is_read_whole_or_refused() {
+    let long = [7u8; 192];
+    for (header, body) in [
+        (&[0x88, 3][..], &b"abc"[..]),
+        (&[0x89, 0, 3], b"abc"),
+        (&[0x8a, 0, 0, 0, 3], b"abc"),
+        (&[0xc2, 3], b"abc"),
+        (&[0xc2, 192, 0], &long),
+        (&[0xc2, 255, 0, 0, 0, 3], b"abc"),
+    ] {
+        let whole = [header, body].concat();
+        assert_eq!(packets(&whole).unwrap(), [(2, body)], "{header:x?}");
+        for cut in 1..whole.len() {
+            let err = packets(&whole[..cut]).expect_err("a block cut short");
+            let said = if cut < header.len() {
+                "truncated packet header"
+            } else {
+                "packet runs past the end of the block"
+            };
+            assert_eq!(err, said, "{header:x?} cut at {cut}");
+        }
+    }
+}
+
+/// A signature or a key whose packet is cut short is an error and never a panic, wherever the cut
+/// falls: in the block, which then ends before the length its packet announces, and in the body of a
+/// packet that announces what is left of it, which is what reaches the reading of the body.
+#[test]
+fn a_packet_cut_anywhere_is_refused() {
+    let signature = split_clearsigned(CLEARSIGNED).unwrap().signature;
+    let key = dearmor(KEY_BARE, KEY_ARMOR.0).unwrap();
+    let parse = |bytes: &[u8]| parse_signature(bytes, &pinned(), Form::Clearsigned);
+    // The packets written again from their bodies are the fixtures, so what a cut leaves differs
+    // from a packet that is read by the cut alone.
+    assert_eq!(packet(0x89, &signature[3..]), signature);
+    assert_eq!(packet(0x99, &key[3..]), key);
+    parse(&signature).expect("the whole signature parses");
+    parse_public_key(&armored_key(&key)).expect("the whole key parses");
+
+    for cut in 0..signature.len() {
+        assert!(parse(&signature[..cut]).is_err(), "the block cut at {cut}");
+    }
+    for cut in 0..signature.len() - 3 {
+        let body = &signature[3..3 + cut];
+        assert!(parse(&packet(0x89, body)).is_err(), "the body cut at {cut}");
+    }
+    for cut in 0..key.len() {
+        assert!(
+            parse_public_key(&armored_key(&key[..cut])).is_err(),
+            "the key block cut at {cut}"
+        );
+    }
+    for cut in 0..key.len() - 3 {
+        let body = &key[3..3 + cut];
+        assert!(
+            parse_public_key(&armored_key(&packet(0x99, body))).is_err(),
+            "the key's body cut at {cut}"
+        );
+    }
+}
+
+/// The issuer is read out of a document no key is pinned for yet, so the area that names it is read
+/// as whatever its author wrote: cut anywhere, each spelling of a subpacket's length cut short, and
+/// an issuer too short for a fingerprint.
+#[test]
+fn an_issuer_is_read_from_a_whole_subpacket_or_refused() {
+    let signature = split_clearsigned(CLEARSIGNED).unwrap().signature;
+    // A version 4 body carrying `hashed` as its whole hashed area, and nothing after it.
+    let carrying = |hashed: &[u8]| {
+        let mut body = signature[3..7].to_vec();
+        body.extend_from_slice(&u16::try_from(hashed.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(hashed);
+        body
+    };
+    let len = usize::from(u16::from_be_bytes([signature[7], signature[8]]));
+    let hashed = &signature[9..9 + len];
+    // The fixture's first subpacket names the issuer: its length, its type, the key's version, and
+    // the fingerprint.
+    let whole = 1 + 1 + 1 + 20;
+    assert_eq!(hashed[..3], [22, 33, 4], "the fixture's first subpacket");
+    for cut in 0..=hashed.len() {
+        assert_eq!(
+            issuer_of(&carrying(&hashed[..cut])).ok(),
+            (cut >= whole).then(pinned),
+            "the hashed area cut at {cut}"
+        );
+    }
+    // The same issuer after a subpacket whose length takes two bytes, and after one whose length
+    // takes five. Read from inside that subpacket's data, `0xff` opens a length no area here holds,
+    // so a length read wrong does not find its way back to the issuer.
+    for (length, data) in [
+        (&[192, 0][..], 192),
+        (&[193, 1], 449),
+        (&[255, 0, 0, 1, 1], 257),
+    ] {
+        let area = [length, &vec![0xff; data], hashed].concat();
+        assert_eq!(issuer_of(&carrying(&area)), Ok(pinned()), "{length:?}");
+    }
+    for (area, said) in [
+        (&[192][..], "truncated subpacket"),
+        (&[255], "truncated subpacket"),
+        (&[255, 0, 0, 0], "truncated subpacket"),
+        (&[192, 0], "subpacket runs past the hashed area"),
+        (&[255, 0, 0, 0, 1], "subpacket runs past the hashed area"),
+        (&[3, 33, 4, 0], "issuer fingerprint is truncated"),
+        (&[1, 33], "issuer fingerprint is truncated"),
+        (
+            &[0, 0, 0],
+            "the signature does not name its issuer's fingerprint",
+        ),
+    ] {
+        assert_eq!(
+            issuer_of(&carrying(area)),
+            Err(said.to_string()),
+            "{area:?}"
+        );
+    }
 }
 
 #[test]
@@ -442,7 +574,8 @@ fn a_signature_of_one_form_is_refused_in_the_other() {
     }
 }
 
-/// A detached signature cut anywhere is an error and never a panic.
+/// A detached signature whose armor is cut anywhere is an error and never a panic, whether it is
+/// verified or asked for its issuer.
 #[test]
 fn a_truncated_detached_signature_is_refused() {
     let key = parse_public_key(RELEASE_KEY).expect("the key parses");
@@ -452,7 +585,7 @@ fn a_truncated_detached_signature_is_refused() {
     for cut in 0..end - 4 {
         let cut = &RELEASE_SIGNATURE[..cut];
         assert!(verify_detached(RELEASE, cut, &key, &key.fingerprint).is_err());
-        let _ = detached_issuer_fingerprint(cut);
+        assert!(detached_issuer_fingerprint(cut).is_err());
     }
 }
 
