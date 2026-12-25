@@ -871,13 +871,13 @@ fn safe_bare_repository(git: &std::path::Path) -> Option<String> {
 /// The note `doctor` adds under git when the host's git reads a bare repository it finds in a
 /// directory, given the value of its `safe.bareRepository`, or `None` when that is `explicit`.
 ///
-/// A bare repository the cage plants below a project, which no mount holds, is read by a git
-/// command run in its directory, its configuration and hooks with it; sbx names it only once the
-/// cage has exited. With the setting, git refuses it, while submodules and worktrees keep working.
+/// A bare repository the cage plants in a project, below its root or beside a `.git` it breaks, which
+/// no mount holds, is read by a git command run in its directory, its configuration and hooks with
+/// it; sbx names it only once the cage has exited. With the setting, git refuses it, while submodules and worktrees keep working.
 fn bare_repository_note(value: Option<&str>) -> Option<&'static str> {
     (value != Some("explicit")).then_some(
-        "your git reads a bare repository it finds in a directory, one the cage could plant below \
-         a project, where sbx names it only after the session; this has git refuse it:",
+        "your git reads a bare repository it finds in a directory, one the cage could plant in a \
+         project, where sbx names it only after the session; this has git refuse it:",
     )
 }
 

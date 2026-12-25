@@ -262,6 +262,23 @@ warning to its log, and a session whose `sbx` is ended first, along with its ter
 `sbx session stop`, cannot write it at all: the next launch is then what catches a
 `.git/commondir`.
 
+Your git reads `.git` only while it recognizes it, and `.git/HEAD` is the cage's to write. With
+that file broken, git reads the project's root itself when it has the shape of a git directory: a
+`HEAD` with `objects` and `refs`, or with a `commondir`. What `.git` protects is then not what your
+git reads. sbx names that shape **beside a `.git`** once the cage has exited, at the root, in a
+repository below it and in another checkout held in a read-write bind, whether or not `.git` is
+mended by then, and a launch that finds it at the root warns.
+
+:::warning Your git while a cage runs
+
+All of this is named once the cage has **exited**. While it runs, a git command on your side, a
+`git status` included, can already read what the cage put there, a `.git/commondir`, a repository
+beside `.git` or a submodule added to the index, and run the program its configuration names. An
+editor or a shell prompt that asks git for the state of the project does the same without you. In
+a project where a cage you do not trust is running, ask git from a cage: `sbx run -- git status`.
+
+:::
+
 A project with **no repository at its root**, a directory of a larger repository or a tree not
 yet under version control, has no git file for sbx to hold, and the cage can make it one: a
 `.git`, or the `HEAD`, `objects` and `refs` of a bare repository, or a `HEAD` beside a
@@ -331,7 +348,8 @@ moves in with the directory it tags, is not honored.
 For a bare repository, your own git can refuse it outright:
 `git config --global safe.bareRepository explicit` has git read a bare repository only when
 named with `--git-dir`, which the cage cannot turn off from the repository's configuration,
-while submodules and worktrees keep working.
+while submodules and worktrees keep working. That covers one beside a `.git` too, during the session
+as after it; it does not cover a `.git/commondir` or a submodule added to the index.
 
 A **symbolic link** on the way to any of these refuses the launch, naming the link, wherever it
 leads: `.git` itself, `.git/hooks`, `.git/config`, a directory above the one `core.hooksPath`

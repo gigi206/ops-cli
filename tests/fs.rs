@@ -1874,8 +1874,8 @@ fn a_submodules_repository_is_read_only_in_a_superprojects_cage() {
 }
 
 /// What no mount can hold in the project's git is named once the cage has exited: a
-/// `.git/commondir` and a `config.worktree` that appeared during the session, and the next launch
-/// refuses on the first. Run under a network posture with no proxy, where a launch with nothing to
+/// `.git/commondir`, a `config.worktree` and a repository beside the `.git` whose `HEAD` it broke,
+/// that appeared during the session, and the next launch refuses on the first. Run under a network posture with no proxy, where a launch with nothing to
 /// do after the cage replaces sbx with it and would leave nothing to say so.
 #[test]
 fn what_appeared_in_the_projects_git_is_named_after_the_session() {
@@ -1909,12 +1909,13 @@ fn what_appeared_in_the_projects_git_is_named_after_the_session() {
     };
 
     let out = run("echo ../x > .git/commondir && mkdir -p .git/worktrees/w \
-         && : > .git/worktrees/w/config.worktree && echo WROTE");
+         && : > .git/worktrees/w/config.worktree && mkdir objects refs \
+         && mv .git/HEAD HEAD && echo broken > .git/HEAD && echo WROTE");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success() && stdout.contains("WROTE"),
-        "the cage wrote both files\nstdout: {stdout}\nstderr: {stderr}"
+        "the cage wrote all of it\nstdout: {stdout}\nstderr: {stderr}"
     );
     for path in [".git/commondir", ".git/worktrees/w/config.worktree"] {
         assert!(
@@ -1922,6 +1923,10 @@ fn what_appeared_in_the_projects_git_is_named_after_the_session() {
             "{path} is named\nstderr: {stderr}"
         );
     }
+    assert!(
+        stderr.contains("holds, beside its `.git`,"),
+        "the repository beside `.git` is named\nstderr: {stderr}"
+    );
 
     let again = run("true");
     let stderr = String::from_utf8_lossy(&again.stderr);
