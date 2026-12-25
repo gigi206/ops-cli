@@ -784,10 +784,32 @@ pub(crate) enum Plane {
     /// wrote, and letting its refusals widen the agent's allowlist would answer a question about
     /// the agent that nobody asked about the agent.
     Build,
-    /// The plane is not known. The control wire does not carry it, so an event decoded on the
-    /// client side reads as this — a fail-closed value, since nothing that writes policy may treat
-    /// an unattributed refusal as the agent's.
+    /// The plane is not known: the line an event was read from does not say it. A fail-closed
+    /// value, since nothing that writes policy may treat an unattributed refusal as the agent's.
     Unknown,
+}
+
+impl Plane {
+    /// Every plane an event line can name.
+    pub(crate) const NAMED: [Self; 3] = [Self::Agent, Self::Task, Self::Build];
+
+    /// The plane's token on an event line, or `None` where there is none to name.
+    pub(crate) fn as_wire(self) -> Option<&'static str> {
+        match self {
+            Self::Agent => Some("agent"),
+            Self::Task => Some("task"),
+            Self::Build => Some("build"),
+            Self::Unknown => None,
+        }
+    }
+
+    /// The plane `token` names, and [`Unknown`](Self::Unknown) for one no event line writes.
+    pub(crate) fn parse(token: &str) -> Self {
+        Self::NAMED
+            .into_iter()
+            .find(|plane| plane.as_wire() == Some(token))
+            .unwrap_or(Self::Unknown)
+    }
 }
 
 /// The transport the proxy used for a decided request — the *how*, distinct from the port. The three
@@ -1025,11 +1047,8 @@ pub(crate) struct LogEvent {
     /// record, so the event is re-emitted exactly once, carrying everything. Server-side only.
     pub(crate) awaiting_capture: bool,
     /// Which proxy pushed this event ([`Plane`]) — the session's own or a declared task's
-    /// per-invocation one, both of which append here.
-    ///
-    /// Server-side only — never sent over the wire, so a client-decoded event carries
-    /// [`Plane::Unknown`]. The one consumer that needs it, `--net-learn`, snapshots the ring
-    /// in-process while the launch still holds it.
+    /// per-invocation one, both of which append here. What proposes a rule from a refusal asks it
+    /// first: a line that names none is read as [`Plane::Unknown`], which no rule is proposed from.
     pub(crate) plane: Plane,
     /// Configured secrets seen crossing this exchange's WebSocket tunnel, if any. Empty for
     /// everything else: the two HTTP tripwires act on the exchange itself (a `403` outbound, a
@@ -2591,6 +2610,9 @@ fn format_event_line(ev: &LogEvent) -> String {
     }
     if ev.rpc != RpcKind::None {
         line.push_str(&format!(" l7={}", ev.rpc.as_str()));
+    }
+    if let Some(plane) = ev.plane.as_wire() {
+        line.push_str(&format!(" plane={plane}"));
     }
     if let Some(method) = &ev.method {
         line.push_str(&format!(" method={}", head_field(method)));

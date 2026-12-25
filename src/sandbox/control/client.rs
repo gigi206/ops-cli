@@ -657,6 +657,7 @@ fn parse_event_line(line: &str) -> Option<LogEvent> {
     let mut proto = Proto::Other;
     let mut http_ver = HttpVer::Unknown;
     let mut rpc = RpcKind::None;
+    let mut plane = Plane::Unknown;
     let mut tokens = line.split_whitespace();
     if tokens.next()? != "event" {
         return None;
@@ -671,6 +672,7 @@ fn parse_event_line(line: &str) -> Option<LogEvent> {
             "proto" => proto = Proto::parse(value),
             "ver" => http_ver = HttpVer::parse(value),
             "l7" => rpc = RpcKind::parse(value),
+            "plane" => plane = Plane::parse(value),
             "reason" => reason = Some(value.to_string()),
             "method" => method = Some(value.to_string()),
             "host" => host = Some(value.to_string()),
@@ -692,10 +694,7 @@ fn parse_event_line(line: &str) -> Option<LogEvent> {
         proto,
         http_ver,
         rpc,
-        // The wire does not name the proxy that pushed the event, so a parsed (client-side) event
-        // cannot claim one. Every client-side consumer renders the event; none writes policy from
-        // it, and the one that does (`--net-learn`) reads the ring in-process.
-        plane: crate::sandbox::control::Plane::Unknown,
+        plane,
         muted,
         status,
         // Amend bookkeeping is server-side; a parsed (client-side) event never carries it.
@@ -1390,10 +1389,7 @@ mod tests {
                 // HTTP/1.1 here exercises the `ver=h1` token alongside every verdict.
                 http_ver: HttpVer::H1,
                 rpc: RpcKind::None,
-                // The wire carries no plane, so a decoded event is `Unknown` and the fixture has to
-                // be too for the round-trip below to hold — the same server-side-only status
-                // `amend_seq` has.
-                plane: Plane::Unknown,
+                plane: Plane::Agent,
                 // A muted deny exercises the `muted=1` token on the wire (mute only ever applies to
                 // a deny), so its round-trip is covered here alongside every verdict token.
                 muted: verdict == LogVerdict::Deny,
@@ -1409,19 +1405,29 @@ mod tests {
                 "verdict {verdict:?} must round-trip"
             );
             assert_eq!(parsed, ev);
+            // Whose refusal it was decides whether a rule may be proposed from it.
+            for plane in Plane::NAMED {
+                let ev = LogEvent {
+                    plane,
+                    ..ev.clone()
+                };
+                let parsed = parse_event_line(format_event_line(&ev).trim()).unwrap();
+                assert_eq!(parsed.plane, plane);
+            }
         }
     }
 
     #[test]
-    fn a_line_without_ver_or_l7_parses_to_unknown_and_none() {
-        // Backward compatibility: a persisted line predating these two axes (no `ver=`/`l7=`) must
-        // still parse, defaulting them rather than failing the whole line.
+    fn a_line_without_ver_l7_or_plane_parses_to_none_of_them() {
+        // Backward compatibility: a persisted line without these tokens must still parse,
+        // defaulting them rather than failing the whole line.
         let old = "event seq=1 at=1700000000000 port=443 verdict=allow proto=https \
                reason=allowed host=h.test path=/p";
         let parsed = parse_event_line(old).expect("an older line still parses");
         assert_eq!(parsed.http_ver, HttpVer::Unknown);
         assert_eq!(parsed.rpc, RpcKind::None);
         assert_eq!(parsed.proto, Proto::Https);
+        assert_eq!(parsed.plane, Plane::Unknown);
     }
 
     /// The program named for an event round-trips over the control wire, a path with a space in it
