@@ -15,7 +15,8 @@ fn only_a_trailing_shell_script_takes_an_argv0_filler() {
     // The shape that eats an argument: the script is the last element, so whatever follows
     // becomes the shell's `$0`.
     assert!(ends_with_shell_payload(&argv(&["bash", "-c", "exec foo"])));
-    // Combined short flags still end in `c`, so the script still follows.
+    // The shell's other options do not hide the script, whether they share a cluster with `-c` or
+    // stand on either side of it.
     assert!(ends_with_shell_payload(&argv(&["bash", "-lc", "exec foo"])));
     assert!(ends_with_shell_payload(&argv(&["sh", "-euc", "exec foo"])));
     // The shell is matched on its file name, so an absolute path counts.
@@ -25,7 +26,16 @@ fn only_a_trailing_shell_script_takes_an_argv0_filler() {
         "exec foo"
     ])));
     assert!(ends_with_shell_payload(&argv(&["zsh", "-c", "exec foo"])));
-    // A leading wrapper does not hide the shape — only the last three elements decide.
+    for shape in [
+        &["bash", "-ci", "exec foo"][..],
+        &["bash", "-l", "-c", "exec foo"],
+        &["bash", "-c", "-e", "exec foo"],
+        &["bash", "-euo", "pipefail", "-c", "exec foo"],
+        &["env", "-i", "bash", "-l", "-c", "exec foo"],
+    ] {
+        assert!(ends_with_shell_payload(&argv(shape)), "{shape:?}");
+    }
+    // A leading wrapper does not hide the shape either.
     assert!(ends_with_shell_payload(&argv(&[
         "env", "-i", "bash", "-c", "exec foo"
     ])));
@@ -41,11 +51,8 @@ fn only_a_trailing_shell_script_takes_an_argv0_filler() {
     assert!(!ends_with_shell_payload(&argv(&[
         "python3", "-c", "print(1)"
     ])));
-    // A flag that does not end in `c` does not make the next element a script.
+    // Without a `-c` the element after the options is a file to run.
     assert!(!ends_with_shell_payload(&argv(&["bash", "-i", "exec foo"])));
-    assert!(!ends_with_shell_payload(&argv(&[
-        "bash", "-ci", "exec foo"
-    ])));
     // Too short to carry the shape at all — must not panic on the slice.
     assert!(!ends_with_shell_payload(&argv(&["bash", "-c"])));
     assert!(!ends_with_shell_payload(&argv(&["foo"])));
@@ -94,6 +101,78 @@ fn an_app_argv_carries_its_contract_between_cmd_and_the_callers_arguments() {
     assert_eq!(
         app_argv("demo", &script, Some(&file), os(&["-c"])),
         (os(&["bash", "-c", "exec agent \"$@\"", "demo", "-c"]), None)
+    );
+}
+
+/// The caller's first argument reaches the script as `$1` and the app's name as `$0`, whatever options
+/// the shell is given: read off the shells themselves, each run on the argv the launch composes.
+#[test]
+fn a_script_is_handed_the_callers_arguments_whatever_its_shells_options() {
+    let of_any: &[&[&str]] = &[
+        &["-c"],
+        &["-lc"],
+        &["-ce"],
+        &["-ci"],
+        &["-l", "-c"],
+        &["-e", "-c"],
+        &["+e", "-c"],
+        &["-o", "errexit", "-c"],
+        &["-euo", "errexit", "-c"],
+        &["-c", "-e"],
+        &["-c", "-o", "errexit"],
+        &["-c", "--"],
+        &["-c", "-"],
+    ];
+    let of_bash: &[&[&str]] = &[
+        &["--login", "-c"],
+        &["--norc", "-c"],
+        &["--rcfile", "/dev/null", "-c"],
+        &["-O", "extglob", "-c"],
+        &["+O", "extglob", "-c"],
+    ];
+    let of_zsh: &[&[&str]] = &[&["--emulate", "ksh", "-c"]];
+    let dir = TmpDir::new();
+    let read = dir.path().join("read");
+    let mut ran = Vec::new();
+    for (shell, options) in [
+        ("sh", of_any),
+        ("bash", of_any),
+        ("bash", of_bash),
+        ("dash", of_any),
+        ("zsh", of_any),
+        ("zsh", of_zsh),
+    ] {
+        let Some(program) = crate::pathfind::find_on_path(shell) else {
+            continue;
+        };
+        ran.push(shell);
+        for given in options {
+            let mut cmd = vec![program.to_str().expect("a UTF-8 path").to_string()];
+            cmd.extend(given.iter().map(|option| (*option).to_string()));
+            cmd.push("printf '%s\\n' \"$0\" \"$@\" > \"$SBX_TEST_READ\"".to_string());
+            let extra = vec![OsString::from("one"), OsString::from("two")];
+            let (argv, _) = app_argv("demo", &cmd, None, extra);
+            let _ = std::fs::remove_file(&read);
+            let mut command = std::process::Command::new(&argv[0]);
+            command
+                .args(&argv[1..])
+                .env("HOME", dir.path())
+                .env("SBX_TEST_READ", &read)
+                .stdin(std::process::Stdio::null());
+            // An interactive shell takes the terminal it finds for itself.
+            super::detach::away_from_the_terminal(&mut command);
+            let out = command.output().expect("run the shell");
+            assert_eq!(
+                std::fs::read_to_string(&read).unwrap_or_default(),
+                "demo\none\ntwo\n",
+                "{cmd:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    assert!(
+        ran.contains(&"sh") && ran.contains(&"bash"),
+        "a host without `sh` or `bash` shows nothing: {ran:?}"
     );
 }
 

@@ -33,6 +33,8 @@ pub(crate) mod view;
 
 pub(crate) use types::*;
 
+#[cfg(test)]
+pub(crate) use apps::shell_command_string;
 pub(crate) use apps::{
     AppContract, AppHomeScope, NAME_RULE, ResolvedApp, app_table, builtin_app_default_methods,
     ends_with_shell_payload, is_valid_app_name,

@@ -220,26 +220,52 @@ pub(crate) struct LeftOut {
 /// `$0` filler.
 const ARGV0_SHELLS: [&str; 5] = ["bash", "sh", "zsh", "dash", "ash"];
 
-/// Whether `cmd` ends in `<shell> -<flags>c <script>` — the shape whose trailing element is a
-/// script, not a program, so anything appended after it starts at `$0`.
+/// Where in `argv` stands the command string its shell runs, `argv[0]` being the shell: the first
+/// operand after its options, when one of them is `-c`, alone or in a cluster (`-lc`, `-ci`).
+///
+/// The options are read, so that one between the shell and `-c`, or between `-c` and the script,
+/// does not hide it. A cluster holding `o` or `O` (`-o`, `+O`, `-euo`) takes the next word as its
+/// argument, as `--rcfile`, `--init-file` and zsh's `--emulate` do; any other word opening on `-` or
+/// `+` is an option, and `--` or a lone `-` ends them. Other long options that take an argument are
+/// not known here, and theirs would read as the operand.
+pub(crate) fn shell_command_string<S: AsRef<std::ffi::OsStr>>(argv: &[S]) -> Option<usize> {
+    let mut runs_a_string = false;
+    let mut at = 1;
+    while let Some(word) = argv.get(at) {
+        at += match word.as_ref().as_encoded_bytes() {
+            b"--" | b"-" => {
+                return (runs_a_string && at + 1 < argv.len()).then_some(at + 1);
+            }
+            b"--rcfile" | b"--init-file" | b"--emulate" => 2,
+            [b'-', b'-', ..] => 1,
+            [sign @ (b'-' | b'+'), letters @ ..] if !letters.is_empty() => {
+                runs_a_string |= *sign == b'-' && letters.contains(&b'c');
+                match letters.iter().any(|letter| matches!(letter, b'o' | b'O')) {
+                    true => 2,
+                    false => 1,
+                }
+            }
+            _ => return runs_a_string.then_some(at),
+        };
+    }
+    None
+}
+
+/// Whether `cmd` ends in the script one of [`ARGV0_SHELLS`] runs ([`shell_command_string`]) — the
+/// shape whose trailing element is a script, not a program, so anything appended after it starts at
+/// `$0`.
 ///
 /// The script must be *last*: an argv that already carries an element after it has its `$0`, and a
 /// profile that wrote one is saying which name its script should report. The shell is matched on
-/// its file name so an absolute `/bin/bash` counts, and the flag must *end* in `c` because that is
-/// what makes the following element the script (`-c`, `-lc`, `-euc`); a flag with anything after
-/// the `c` consumes it differently and is left alone.
+/// its file name so an absolute `/bin/bash` counts, and wherever it stands, so that a wrapper ahead
+/// of it (`env -i bash …`) does not hide it.
 pub(crate) fn ends_with_shell_payload<S: AsRef<std::ffi::OsStr>>(cmd: &[S]) -> bool {
-    let [shell, flag, _script] = &cmd[cmd.len().saturating_sub(3)..] else {
-        return false;
-    };
-    let is_shell = std::path::Path::new(shell)
-        .file_name()
-        .is_some_and(|s| ARGV0_SHELLS.iter().any(|k| s == *k));
-    let is_c_flag = flag.as_ref().to_str().is_some_and(|f| {
-        f.strip_prefix('-')
-            .is_some_and(|rest| rest.ends_with('c') && rest.bytes().all(|b| b.is_ascii_lowercase()))
-    });
-    is_shell && is_c_flag
+    cmd.iter().enumerate().any(|(at, word)| {
+        std::path::Path::new(word)
+            .file_name()
+            .is_some_and(|name| ARGV0_SHELLS.iter().any(|shell| name == *shell))
+            && shell_command_string(&cmd[at..]).is_some_and(|script| at + script + 1 == cmd.len())
+    })
 }
 
 /// The warning for a `contract` in a layer that sets no `cmd`: the contract is bound to the command

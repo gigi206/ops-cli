@@ -17374,6 +17374,10 @@ fn a_contract_the_launch_cannot_honour_is_refused_with_its_reason() {
             "cmd = [\"bash\", \"-c\", \"exec agent\"]\ncontract = { arg = \"--prompt\" }",
             "ends in a shell script",
         ),
+        (
+            "cmd = [\"bash\", \"-l\", \"-c\", \"exec agent\"]\ncontract = { arg = \"--prompt\" }",
+            "ends in a shell script",
+        ),
         ("cmd = \"agent\"\ncontract = {}", "names no `arg`"),
         (
             "cmd = \"agent\"\ncontract = { arg = \"prompt\" }",
@@ -17422,6 +17426,60 @@ fn a_contract_the_launch_cannot_honour_is_refused_with_its_reason() {
             "{body}: expected {reason:?}\n{:#?}",
             app.warnings
         );
+    }
+}
+
+/// The script a shell runs is found past its options, wherever `-c` stands among them, and an argv
+/// that hands the shell a file, or nothing, runs none.
+///
+/// Every case is a literal argv: the rule decides what a launch appends and what the catalogue's
+/// guards read, so it has to be pinned from outside both.
+#[test]
+fn a_shells_script_is_found_past_its_other_options() {
+    for runs in [
+        &["bash", "-c", "s"][..],
+        &["bash", "-lc", "s"],
+        &["bash", "-ce", "s"],
+        &["bash", "-ci", "s"],
+        &["bash", "--login", "-c", "s"],
+        &["bash", "-l", "-c", "s"],
+        &["bash", "+e", "-c", "s"],
+        &["bash", "-c", "-e", "s"],
+        &["bash", "-c", "-o", "errexit", "s"],
+        &["bash", "-o", "pipefail", "-c", "s"],
+        &["bash", "-eo", "pipefail", "-c", "s"],
+        &["bash", "-euo", "pipefail", "-c", "s"],
+        &["bash", "-O", "extglob", "-c", "s"],
+        &["bash", "+O", "extglob", "-c", "s"],
+        &["bash", "--rcfile", "f", "-c", "s"],
+        &["bash", "--init-file", "f", "-c", "s"],
+        &["zsh", "--emulate", "ksh", "-c", "s"],
+        &["bash", "-c", "--", "s"],
+        &["bash", "-c", "-", "s"],
+    ] {
+        assert_eq!(shell_command_string(runs), Some(runs.len() - 1), "{runs:?}");
+        // What follows the script is the script's own, and does not move it.
+        let named = [runs, &["name", "-c", "t"]].concat();
+        assert_eq!(
+            shell_command_string(&named),
+            Some(runs.len() - 1),
+            "{named:?}"
+        );
+    }
+    for runs_none in [
+        &["bash"][..],
+        &["bash", "-c"],
+        &["bash", "-c", "--"],
+        &["bash", "-c", "-"],
+        &["bash", "-c", "-e"],
+        &["bash", "--", "s"],
+        &["bash", "--", "-c"],
+        &["bash", "script.sh"],
+        &["bash", "-l", "script.sh"],
+        &["bash", "script.sh", "-c", "s"],
+        &["bash", "+c", "s"],
+    ] {
+        assert_eq!(shell_command_string(runs_none), None, "{runs_none:?}");
     }
 }
 

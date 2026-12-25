@@ -41,12 +41,12 @@ launched program without editing the profile: e.g. `sbx app run claude-code -- -
 the profile's `claude` with `-c`. They are ordinary launch-time arguments; the app's
 posture (network, binds, secrets, home) is fixed by the profile.
 
-When the profile's `cmd` is a shell script (`["bash", "-c", "..."]`), sbx inserts the
-app's name as the script's `$0` before appending, so your first argument arrives as `$1`
-instead of being absorbed as the shell's own name. sbx inserts it only after `bash`, `sh`,
-`zsh`, `dash` and `ash`; behind any other shell it appends your arguments as they are. The
-script still has to expand `"$@"` for the arguments to reach the program it runs: see
-[`cmd`](../configuration/apps#the-cmd-field-and-trailing-arguments).
+When the profile's `cmd` is a shell script (`["bash", "-c", "..."]`, whatever other options
+the shell is given), sbx inserts the app's name as the script's `$0` before appending, so
+your first argument arrives as `$1` instead of being absorbed as the shell's own name. sbx
+inserts it only after `bash`, `sh`, `zsh`, `dash` and `ash`; behind any other shell it
+appends your arguments as they are. The script still has to expand `"$@"` for the arguments
+to reach the program it runs: see [`cmd`](../configuration/apps#the-cmd-field-and-trailing-arguments).
 
 A one-shot override is applied after the app's overlay, so it is the final word: e.g.
 `sbx app run claude-code --net none` cuts the app's network for one run. Note: overriding

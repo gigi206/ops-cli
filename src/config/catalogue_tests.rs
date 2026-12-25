@@ -237,34 +237,10 @@ fn no_shipped_profile_carries_a_key_sbx_does_not_know() {
     assert!(bundles >= 60, "only {bundles} bundles were read");
 }
 
-/// The command string the shell invocation `argv` runs, `argv[0]` being the shell: the first
-/// operand after its options, when one of them is `-c`, alone or in a cluster (`-lc`, `-ce`).
-///
-/// The options are read so that one between the shell and `-c` does not hide the script: a cluster
-/// holding `o` or `O` (`-o`, `+O`, `-euo`) takes the next word as its argument, as `--rcfile` and
-/// `--init-file` do, any other word opening on `-` or `+` is an option, and `--` ends them. Other
-/// long options that take an argument are not known here, and would read as the operand.
-fn shell_command_string(argv: &[String]) -> Option<&String> {
-    let mut words = argv.iter().skip(1);
-    let mut runs_a_string = false;
-    while let Some(word) = words.next() {
-        match word.as_str() {
-            "--" => return words.next().filter(|_| runs_a_string),
-            "--rcfile" | "--init-file" => {
-                words.next();
-            }
-            option if option.starts_with("--") => {}
-            option if option.len() > 1 && (option.starts_with('-') || option.starts_with('+')) => {
-                let letters = &option[1..];
-                runs_a_string |= option.starts_with('-') && letters.contains('c');
-                if letters.contains(['o', 'O']) {
-                    words.next();
-                }
-            }
-            _ => return runs_a_string.then_some(word),
-        }
-    }
-    None
+/// The script the shell invocation `argv` runs ([`super::shell_command_string`]), `argv[0]` being the
+/// shell.
+fn shell_script(argv: &[String]) -> Option<&String> {
+    super::shell_command_string(argv).map(|at| &argv[at])
 }
 
 /// The lines of `script` that are code: a line whose first non-blank character is `#` is a
@@ -320,10 +296,10 @@ fn forwards_its_arguments(launch: &str) -> bool {
 
 /// Whether the install step `argv` reads `SBX_UPGRADE` on a line of code ([`code_lines`]).
 ///
-/// The script is taken as its shell runs it ([`shell_command_string`]), so its first line is read
+/// The script is taken as its shell runs it ([`shell_script`]), so its first line is read
 /// like every other one; a step that is no shell script is searched as its argv.
 fn reads_the_upgrade_signal(argv: &[String]) -> bool {
-    let script = shell_command_string(argv)
+    let script = shell_script(argv)
         .cloned()
         .unwrap_or_else(|| argv.join(" "));
     code_lines(&script).any(|line| line.contains("SBX_UPGRADE"))
@@ -339,9 +315,10 @@ fn reads_the_upgrade_signal(argv: &[String]) -> bool {
 /// promise is kept by the launcher and broken by the profile, which is the half no launcher-side
 /// fix can reach.
 ///
-/// The shape is re-derived here rather than borrowed from `sandbox::launch`: a net that shares its
-/// rule with the code it guards agrees with that code when the rule itself is what drifted. A plain
-/// argv needs nothing — sbx appends to it and the program reads its own arguments.
+/// Where the script stands is read as the launch reads it, a rule held apart from this net, on literal
+/// argvs and on the shells themselves; which shells are looked for is written out here, so that a list
+/// that lost one does not hide its profiles. A plain argv needs nothing — sbx appends to it and the
+/// program reads its own arguments.
 #[test]
 fn every_shipped_shell_profile_forwards_its_trailing_arguments() {
     const SHELLS: [&str; 5] = ["bash", "sh", "zsh", "dash", "ash"];
@@ -372,7 +349,7 @@ fn every_shipped_shell_profile_forwards_its_trailing_arguments() {
                     .file_name()
                     .is_some_and(|s| SHELLS.iter().any(|k| s == *k))
             })
-            .find_map(|at| shell_command_string(&argv[at..]));
+            .find_map(|at| shell_script(&argv[at..]));
         let Some(script) = script else {
             plain += 1;
             continue;
@@ -1625,7 +1602,7 @@ fn the_reasonix_desktop_command_names_the_service_its_package_ships() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/app/reasonix-desktop.toml");
     let raw = schema::parse_app(&std::fs::read(&path).expect("read the profile")).unwrap();
     let argv = raw.cmd.expect("the profile declares a command").into_argv();
-    let script = shell_command_string(&argv).expect("the command is a shell script");
+    let script = shell_script(&argv).expect("the command is a shell script");
 
     let tmp = TmpDir::new();
     let pkg = tmp.path().join("pkg");
@@ -1681,7 +1658,7 @@ fn the_traycer_desktop_host_runs_in_the_cage_and_accepts_a_loss_only_on_a_first_
             .unwrap_or_default(),
         None => panic!("the profile declares no `host` service"),
     };
-    let script = shell_command_string(&argv).expect("the service is a shell script");
+    let script = shell_script(&argv).expect("the service is a shell script");
 
     let tmp = TmpDir::new();
     let pkg = tmp.path().join("pkg");
@@ -2687,44 +2664,6 @@ fn the_shipped_files_are_every_toml_directly_under_the_directory_links_included(
     std::os::unix::fs::symlink(dir.join("b.toml"), dir.join("a.toml")).unwrap();
     let listed = toml_files_in(dir.path());
     assert_eq!(listed, vec![dir.join("a.toml"), dir.join("b.toml")]);
-}
-
-/// The script a shell runs is found past any option between the shell and `-c`, and a shell that
-/// runs a file, or is given no `-c`, runs no string.
-#[test]
-fn a_shells_command_string_is_found_past_its_other_options() {
-    let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
-    for runs in [
-        &["bash", "-c", "s"][..],
-        &["bash", "-lc", "s"],
-        &["bash", "--login", "-c", "s"],
-        &["bash", "-l", "-c", "s"],
-        &["bash", "-o", "pipefail", "-c", "s"],
-        &["bash", "-ce", "s"],
-        &["bash", "--rcfile", "f", "-c", "s"],
-        &["bash", "-c", "--", "s"],
-        &["bash", "-eo", "pipefail", "-c", "s"],
-        &["bash", "-euo", "pipefail", "-c", "s"],
-        &["bash", "-O", "extglob", "-c", "s"],
-        &["bash", "+O", "extglob", "-c", "s"],
-    ] {
-        assert_eq!(
-            shell_command_string(&argv(runs)).map(String::as_str),
-            Some("s"),
-            "{runs:?}"
-        );
-    }
-    for runs_a_file in [
-        &["bash", "--", "s"][..],
-        &["bash", "script.sh"],
-        &["bash", "-l", "script.sh"],
-    ] {
-        assert_eq!(
-            shell_command_string(&argv(runs_a_file)),
-            None,
-            "{runs_a_file:?}"
-        );
-    }
 }
 
 /// A script's launches are read off its code, each to its end: a comment launches nothing, a word
