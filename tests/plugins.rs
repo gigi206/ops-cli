@@ -14,9 +14,11 @@ use common::fixture::TmpDir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// `sbx <args>` with a throwaway home (data, state, config all redirected). A path is added with
-/// `.arg`, as the OS string it is: the fixture root comes from the environment, and a root that is
-/// not UTF-8 has no `&str` to give.
+/// `sbx <args>` with a throwaway home (data, state, config all redirected). What else it would
+/// inherit is held as [`common::pin_inherited_environment`] says: an exported `SBX_DATA_DIR` wins over
+/// the data home, and every install here would land among the developer's own plugins. A path is added
+/// with `.arg`, as the OS string it is: the fixture root comes from the environment, and a root that
+/// is not UTF-8 has no `&str` to give.
 fn sbx(args: &[&str], home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sbx"));
     cmd.args(args)
@@ -25,7 +27,22 @@ fn sbx(args: &[&str], home: &Path) -> Command {
         .env("XDG_DATA_HOME", home)
         .env("XDG_STATE_HOME", home)
         .env("XDG_CONFIG_HOME", home);
+    common::pin_inherited_environment(&mut cmd);
     cmd
+}
+
+/// `sh`, with the environment `sbx` carries, for a program of its own to hand it on. What that
+/// command removes is removed here too: its variables alone would leave `sh` whatever else this
+/// process inherited.
+fn sh_as(sbx: &Command) -> Command {
+    let mut sh = Command::new("sh");
+    for (name, value) in sbx.get_envs() {
+        match value {
+            Some(value) => sh.env(name, value),
+            None => sh.env_remove(name),
+        };
+    }
+    sh
 }
 
 /// The arguments of `cmd`, for a failure message.
@@ -1574,8 +1591,7 @@ fn the_way_to_build_a_configured_program_works() {
     let gone = home.path().join("gone");
     std::fs::create_dir(&gone).unwrap();
     let dashed = with_program("dash", "dash");
-    let cmd = sbx(&[], home.path());
-    let out = Command::new("sh")
+    let out = sh_as(&sbx(&[], home.path()))
         .args([
             "-c",
             "cd \"$1\" && rmdir \"$1\" && exec \"$2\" plugins install \"$3\"",
@@ -1584,7 +1600,6 @@ fn the_way_to_build_a_configured_program_works() {
         .arg(&gone)
         .arg(env!("CARGO_BIN_EXE_sbx"))
         .arg(&dashed)
-        .envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
         .output()
         .expect("spawn sh");
     let said = String::from_utf8_lossy(&out.stderr).to_string();
@@ -1767,14 +1782,13 @@ fn run_from_a_removed_cwd(args: &[&str], home: &Path) -> (i32, String, String) {
     let gone = home.join("gone");
     std::fs::create_dir(&gone).unwrap();
     let sbx = sbx(args, home);
-    let mut sh = Command::new("sh");
+    let mut sh = sh_as(&sbx);
     sh.arg("-c")
         .arg(r#"cd "$1" && rmdir "$1" && shift && exec "$@""#)
         .arg("sh")
         .arg(&gone)
         .arg(sbx.get_program())
-        .args(sbx.get_args())
-        .envs(sbx.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        .args(sbx.get_args());
     both(&mut sh)
 }
 

@@ -1566,13 +1566,18 @@ fn app_list_shared_reports_what_purging_each_app_frees() {
 #[test]
 fn prune_stale_drops_a_pool_version_no_activation_asks_for() {
     let fx = fixture_with_a_leftover();
-    // The app's record names 2.0.0; its pool in a project still holds 1.0.0 from an earlier launch.
+    // The app's record names 2.0.0. Its home and its pool in a project each hold it, beside the 1.0.0
+    // of an earlier launch.
     fx.write_home_mise_config("demo-app", "[tools]\n\"aqua:demo/keep\" = \"2.0.0\"\n");
+    fx.install_mise_tool("demo-app", "aqua-demo-keep", "2.0.0");
     fx.install_pool_tool("demo-app", "testproj", "aqua-demo-keep", "1.0.0");
-    let pool = fx
+    fx.install_pool_tool("demo-app", "testproj", "aqua-demo-keep", "2.0.0");
+    let in_pool = fx
         .data_home
         .path()
-        .join("sbx/projects/testproj/apps/demo-app/mise/installs/aqua-demo-keep/1.0.0");
+        .join("sbx/projects/testproj/apps/demo-app/mise/installs/aqua-demo-keep");
+    let pool = in_pool.join("1.0.0");
+    let in_home = fx.installs_dir("demo-app").join("aqua-demo-keep");
     // The tree has to name a project that exists, or the pool is skipped: what that project's mise
     // file asks for is part of the answer, and it cannot be read once the directory is gone.
     let marker = fx.data_home.path().join("sbx/projects/testproj/project");
@@ -1581,11 +1586,22 @@ fn prune_stale_drops_a_pool_version_no_activation_asks_for() {
     let preview = fx.run(&["app", "prune", "demo-app", "--stale"]);
     assert!(preview.status.success(), "{}", text(&preview));
     let s = String::from_utf8_lossy(&preview.stdout);
+    // Under the heading of the pool, and not anywhere in the report: the home's own 1.0.0 is stale
+    // too, and is named in it.
+    let lines: Vec<&str> = s.lines().collect();
+    let named = lines.windows(2).any(|pair| {
+        pair[0] == "project testproj mise pool:"
+            && pair[1].trim_start().starts_with("aqua-demo-keep@1.0.0 ")
+            && pair[1].ends_with("(no activation asks for it)")
+    });
     assert!(
-        s.contains("1.0.0") && s.contains("stale version"),
-        "the preview must name the version and why:\n{s}"
+        named && s.contains(" 2 stale version(s)"),
+        "the preview must name the pool's version and why:\n{s}"
     );
-    assert!(pool.exists(), "a preview removes nothing");
+    assert!(
+        pool.exists() && in_home.join("1.0.0").exists(),
+        "a preview removes nothing"
+    );
 
     let applied = fx.run(&["app", "prune", "demo-app", "--stale", "--yes"]);
     assert!(applied.status.success(), "{}", text(&applied));
@@ -1595,9 +1611,18 @@ fn prune_stale_drops_a_pool_version_no_activation_asks_for() {
         text(&applied)
     );
     assert!(
-        fx.installs_dir("demo-app").join("aqua-demo-keep").is_dir(),
-        "the app's own current install is untouched"
+        !in_home.join("1.0.0").exists(),
+        "and the home's own: {}",
+        text(&applied)
     );
+    for current in [&in_home, &in_pool] {
+        assert!(
+            current.join("2.0.0/bin").is_file(),
+            "the version the record asks for is untouched in {}: {}",
+            current.display(),
+            text(&applied)
+        );
+    }
 }
 
 /// What a prune said of the apps it was run over: the lines naming a home and what went from it, and

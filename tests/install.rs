@@ -16,6 +16,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// The binary a fake release publishes. It answers `--version`, and `doctor` exits with the code
@@ -36,9 +38,10 @@ const FAKE_NOTIFY_SCRIPT: &str = "on open theFiles\nend open\n";
 /// The notifier's icon a fake release publishes. The script hands it to `sips`.
 const FAKE_ICON: &str = "png";
 
-/// How long one run of the script may take. Every address it fetches is a `file://` one and every
-/// tool it runs either the system's or a stand-in that returns at once, so a run takes well under a
-/// second; one still going at this bound waits on something no case set up, and is killed.
+/// How long one run of the script may take. Every address it is given is a `file://` one or a local
+/// one that answers nothing and hangs up, and every tool it runs either the system's or a stand-in
+/// that returns at once, so a run takes well under a second; one still going at this bound waits on
+/// something no case set up, and is killed.
 const RUN_WITHIN: Duration = Duration::from_secs(60);
 
 /// The file a stand-in tool appends its calls to, beside it. The stand-in reaches it from its own
@@ -158,6 +161,11 @@ impl Release {
         );
     }
 
+    /// Publish `body` in place of the file at `path` in the repository at `tag`.
+    fn republish_macos(&self, tag: &str, path: &str, body: &str) {
+        put(&self.root.join("source").join(tag).join(path), body);
+    }
+
     /// A directory holding the five macOS tools the notifier is built with, each appending its
     /// name and arguments to [`Release::tool_calls`]. `osacompile` lays out the application,
     /// `sips` and `iconutil` write the files they are asked for, and `plutil` and `codesign`
@@ -250,11 +258,30 @@ impl Release {
         put(&self.root.join("api/latest"), body);
     }
 
-    /// A directory holding a `uname` that answers `kernel` and `machine`, to put first on `PATH`.
+    /// A directory holding a `curl` that appends its arguments to [`Release::curl_calls`] and then
+    /// runs the system's.
+    fn recording_curl(&self) -> PathBuf {
+        let bin = self.root.join("curlbin");
+        let body = format!(
+            "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/{CALLS}\"\nPATH=/usr/bin:/bin\n\
+             exec curl \"$@\"\n"
+        );
+        put_executable(&bin.join("curl"), &body);
+        bin
+    }
+
+    /// Every `curl` call the script made, one per line.
+    #[track_caller]
+    fn curl_calls(&self) -> Vec<String> {
+        self.calls_in("curlbin")
+    }
+
+    /// A directory holding a `uname` that answers `kernel` and `machine`, to put first on `PATH`,
+    /// and appends each call to the log [`Release::calls_in`] reads there.
     fn fake_uname(&self, kernel: &str, machine: &str) -> PathBuf {
         let bin = self.root.join("fakebin");
         let body = format!(
-            "#!/bin/sh\ncase \"$1\" in\n  -s) echo {kernel} ;;\n  -m) echo {machine} ;;\nesac\n",
+            "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/{CALLS}\"\ncase \"$1\" in\n  -s) echo {kernel} ;;\n  -m) echo {machine} ;;\nesac\n",
             kernel = common::sh_word(kernel),
             machine = common::sh_word(machine)
         );
@@ -527,25 +554,75 @@ fn a_temporary_directory_named_with_a_backslash_still_checks_the_download() {
     );
 }
 
+/// A local address that drops every connection it is given, and the count of them. A fetch over
+/// plain http fails here as it does at a port nothing listens on; what the count adds is whether it
+/// was tried.
+fn dropping_address() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+    let address = listener.local_addr().expect("the port that was bound");
+    let reached = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&reached);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            // Counted before it is dropped, so that a client told of the end finds itself counted.
+            count.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (address, reached)
+}
+
+/// Neither address the script reads from is fetched over plain http: the refusal comes before any
+/// connection. A redirect to it is refused by the same command, whose arguments say so on every
+/// fetch: a redirect takes an https server to give, which nothing here is.
 #[test]
-fn plain_http_a_relative_directory_and_a_malformed_repository_are_refused() {
+fn nothing_is_fetched_over_plain_http() {
+    let (address, reached) = dropping_address();
+    let base = format!("http://{address}/x");
+    for (env, said) in [
+        (
+            &[("SBX_VERSION", "v2.0.0"), ("SBX_DOWNLOAD_BASE", &base)][..],
+            "could not download http://",
+        ),
+        (
+            &[("SBX_RELEASES_API", base.as_str())][..],
+            "could not look up the newest release at http://",
+        ),
+    ] {
+        let fx = Release::new();
+        let run = fx.run(&script(), env, &[&fx.fake_uname("Linux", "x86_64")]);
+        assert_ne!(run.code, Some(0), "{env:?}: {}", run.text);
+        assert!(run.text.contains(said), "{env:?}: {}", run.text);
+        assert!(!fx.installed().exists(), "{env:?}");
+        assert_eq!(
+            reached.load(Ordering::SeqCst),
+            0,
+            "{env:?}: the address was reached over plain http"
+        );
+    }
+
     let fx = Release::new();
+    fx.announce("v2.0.0");
+    fx.publish("v2.0.0", "sbx-linux-x86_64", FAKE_SBX, None);
     let run = fx.run(
         &script(),
-        &[
-            ("SBX_VERSION", "v2.0.0"),
-            ("SBX_DOWNLOAD_BASE", "http://127.0.0.1:9/download"),
-        ],
-        &[&fx.fake_uname("Linux", "x86_64")],
+        &[],
+        &[&fx.recording_curl(), &fx.fake_uname("Linux", "x86_64")],
     );
-    assert_ne!(run.code, Some(0), "{}", run.text);
-    assert!(
-        run.text.contains("could not download http://"),
-        "{}",
-        run.text
-    );
-    assert!(!fx.installed().exists());
+    assert_eq!(run.code, Some(0), "{}", run.text);
+    let calls = fx.curl_calls();
+    assert_eq!(calls.len(), 3, "the tag, the binary, its sum: {calls:?}");
+    for call in &calls {
+        assert!(
+            call.contains("--proto =https,file ") && call.contains("--proto-redir =https "),
+            "{call}"
+        );
+    }
+}
 
+#[test]
+fn a_relative_directory_and_a_malformed_repository_are_refused() {
+    let fx = Release::new();
     let run = fx.run(
         &script(),
         &[("SBX_VERSION", "v2.0.0"), ("SBX_INSTALL_DIR", "bin")],
@@ -613,34 +690,49 @@ fn a_doctor_that_reports_a_problem_leaves_the_install_in_place() {
     assert!(fx.installed().exists());
 }
 
+/// The script does nothing until its last line has arrived: cut at the end of any of the lines before
+/// it, it asks the machine nothing, fetches nothing and leaves nothing. A script run line by line as
+/// it arrives would have done all of that by then.
+///
+/// Cut at each of its last sixty lines, which hold the function that calls the others and what comes
+/// after it: the lines before them only define functions.
 #[test]
 fn a_script_cut_short_in_the_pipe_runs_nothing() {
-    // Cut just after the line that puts the binary in place: a script run line by line as it
-    // arrives would already have downloaded and installed by then.
     let fx = Release::new();
     fx.announce("v2.0.0");
     fx.publish("v2.0.0", "sbx-linux-x86_64", FAKE_SBX, None);
+    let path = [&fx.recording_curl(), &fx.fake_uname("Linux", "x86_64")];
+    let paths: Vec<&Path> = path.iter().map(|p| p.as_path()).collect();
     let whole = script();
-    // Looked for in the bytes the script is, and found once: a second such line would leave the
-    // cut ambiguous, and one earlier than this would cut short of what the test means.
-    let marker: &[u8] = b"mv -f \"$partial\" \"$dir/sbx\"\n";
-    let found: Vec<usize> = whole
-        .windows(marker.len())
+    assert!(whole.ends_with(b"\n"), "the last line is a whole one");
+    let ends: Vec<usize> = whole
+        .iter()
         .enumerate()
-        .filter_map(|(at, window)| (window == marker).then_some(at))
+        .filter_map(|(at, byte)| (*byte == b'\n').then_some(at + 1))
         .collect();
-    let &[at] = found.as_slice() else {
-        panic!(
-            "the install line is in the script once, not {} times",
-            found.len()
-        );
-    };
-    let cut = at + marker.len();
-    let run = fx.run(&whole[..cut], &[], &[&fx.fake_uname("Linux", "x86_64")]);
+    let (_, before_the_last) = ends.split_last().expect("a script has lines");
+    let mut ran = Vec::new();
+    for cut in before_the_last.iter().rev().take(60) {
+        let run = fx.run(&whole[..*cut], &[], &paths);
+        let did = [fx.calls_in("fakebin"), fx.curl_calls()].concat();
+        if !did.is_empty() || fx.installed().exists() || !entries(&fx.root.join("tmp")).is_empty() {
+            let last = whole[..*cut - 1].rsplit(|b| *b == b'\n').next();
+            ran.push(format!(
+                "cut after {:?}: {did:?}\n{}",
+                String::from_utf8_lossy(last.unwrap_or_default()),
+                run.text
+            ));
+            // The logs only grow, so what comes after would be blamed for this one.
+            break;
+        }
+    }
+    assert!(ran.is_empty(), "{}", ran.join("\n"));
 
-    assert_ne!(run.code, Some(0), "{}", run.text);
-    assert!(!run.text.contains("downloading"), "{}", run.text);
-    assert!(!fx.installed().exists());
+    // Whole, it calls both stand-ins and installs, so their silence above is the script's.
+    let run = fx.run(&whole, &[], &paths);
+    assert_eq!(run.code, Some(0), "{}", run.text);
+    assert!(!fx.calls_in("fakebin").is_empty() && !fx.curl_calls().is_empty());
+    assert!(fx.installed().exists());
 }
 
 #[test]
@@ -831,13 +923,31 @@ fn on_macos_the_bridge_and_its_two_agents_are_installed_and_replaced() {
         );
     }
 
-    // Again: the same files, replaced in place, and the agents reloaded rather than duplicated.
+    // Again, over another bridge: the files are replaced in place, and the agents reloaded rather
+    // than duplicated, since one that is left running keeps the bridge it was started from.
+    let next = FAKE_BRIDGE.replace("bridge", "next-bridge");
+    fx.republish_macos("latest", "dist/macos/sbx-bridge", &next);
     let run = fx.run(
         &script(),
         &[("SBX_VERSION", "latest"), ("FAKE_LIMA_EXISTS", "1")],
         &paths,
     );
     assert_eq!(run.code, Some(0), "{}", run.text);
+    assert_eq!(std::fs::read_to_string(&bridge).unwrap(), next);
+    let calls = fx.launchctl_calls();
+    for agent in ["org.sbx.lima.theme", "org.sbx.lima.notify"] {
+        let plist = format!("{agent}.plist");
+        let verbs: Vec<&str> = calls
+            .iter()
+            .filter(|c| c.ends_with(agent) || c.ends_with(&plist))
+            .filter_map(|c| c.split(' ').next())
+            .collect();
+        assert_eq!(
+            verbs,
+            ["bootout", "bootstrap", "bootout", "bootstrap"],
+            "{agent} is reloaded by each run: {calls:?}"
+        );
+    }
     let installed_agents = entries(&agents);
     assert_eq!(
         installed_agents.len(),
@@ -910,16 +1020,21 @@ fn on_macos_the_notifier_is_built_with_sbxs_identity_and_replaced() {
         run.text
     );
 
+    let next = "on open theNextFiles\nend open\n";
+    fx.republish_macos("latest", "dist/macos/sbx-notify.applescript", next);
     let run = fx.run(
         &script(),
         &[("SBX_VERSION", "latest"), ("FAKE_LIMA_EXISTS", "1")],
         &paths,
     );
     assert_eq!(run.code, Some(0), "{}", run.text);
-    assert!(
-        !app.join("sbx.app").exists(),
-        "a reinstall replaces, never nests"
+    assert_eq!(
+        std::fs::read_to_string(app.join("Contents/Resources/main")).unwrap(),
+        next,
+        "a reinstall replaces the application"
     );
+    // By its whole listing: a copy moved into the one in place keeps the name it was made under.
+    assert_eq!(entries(&app), ["Contents"], "and never nests one in it");
     let share = entries(app.parent().unwrap());
     assert!(
         !share.iter().any(|n| n.as_bytes().starts_with(b".sbx.app")),

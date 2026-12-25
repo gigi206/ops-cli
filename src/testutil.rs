@@ -1814,8 +1814,9 @@ mod fixture_root_tests {
             (
                 "plugins.rs",
                 2,
-                "the suite's own `sbx()` sets the global config and the trust store; the other \
-                 hands the binary to `sh` with that launcher's environment",
+                "the suite's own `sbx()` sets the global config, the trust store and the data home, \
+                 and holds what it inherits; the other hands the binary to `sh` with that \
+                 launcher's environment",
             ),
             (
                 "proc.rs",

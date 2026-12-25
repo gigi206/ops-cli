@@ -3,13 +3,12 @@
 //! `sbx storage init` on a host without `btrfs-progs`, where sbx formats the volume with a copy it
 //! provisions for itself. Where that copy is built decides whether the data directory can still
 //! adopt the volume: a `store` left in it reads as data `sbx storage use` would strand, and `use`
-//! refuses. Skipped, not failed, where the host cannot run the provisioned copy or the binary cache
-//! is out of reach.
+//! refuses. Skipped, not failed, where the host runs no cage or the binary cache is out of reach.
 //!
 //! The first interactive launch on a host a volume is worth it on, which adopts one without asking,
 //! and keeps the plain directory when the volume cannot be set up. `udisksctl` and `mkfs.btrfs` are
 //! stand-ins there, so no loop device is attached and nothing is mounted. Skipped where the host is
-//! not one a volume is adopted on.
+//! not one a volume is adopted on, which is asked of the host and not of the launch.
 
 #[macro_use]
 mod common;
@@ -48,8 +47,7 @@ fn a_volume_formatted_with_provisioned_btrfs_progs_leaves_the_data_directory_ado
 
     // Built once: the probe runs its launch a second time after a download failure.
     let path = path_without_mkfs_btrfs(root.path());
-    let out = probe_or_skip!(
-        "storage init without btrfs-progs",
+    let init = common::probe(|| {
         common::isolated_sbx("st-")
             .args(["storage", "init", "--size", "2G", "--image"])
             .arg(&image)
@@ -58,7 +56,35 @@ fn a_volume_formatted_with_provisioned_btrfs_progs_leaves_the_data_directory_ado
             .env_remove("SBX_DATA_DIR")
             .output()
             .expect("spawn sbx storage init")
-    );
+    });
+    let out = match init {
+        common::Probe::Ran(out) => out,
+        common::Probe::Unreachable(why) => {
+            skip_unreachable!(
+                "skipping storage init without btrfs-progs: it failed on a download, twice ({why})"
+            );
+            return;
+        }
+        // The provisioned copy runs in a cage, so a host that runs one with the same programs runs
+        // it too, and what stopped the format is then `init`'s own. Asked only here: a cage costs a
+        // userland.
+        common::Probe::Incapable(why) => {
+            // Beside the programs and not around them: sbx runs none that its cage could write.
+            let project = root.join("proj");
+            std::fs::create_dir_all(&project).unwrap();
+            probe_or_skip!(
+                "storage init without btrfs-progs",
+                common::isolated_sbx("st-")
+                    .args(["run", "--", "true"])
+                    .current_dir(&project)
+                    .env("PATH", &path)
+                    .env("XDG_DATA_HOME", root.join("capable"))
+                    .output()
+                    .expect("spawn sbx run")
+            );
+            panic!("this host runs a cage, and the volume was not formatted: {why}");
+        }
+    };
     let said = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -136,6 +162,62 @@ fn adoption_stand_ins(root: &Path) -> (PathBuf, PathBuf) {
     (bin, calls)
 }
 
+/// Whether the first launch in `data_home`, which wrote `said`, set about adopting a volume.
+///
+/// The record this reads is written by the step under test, so its absence says nothing of the host
+/// by itself: where the host is one a volume is adopted on ([`adopts_a_volume`]), it is the failure.
+#[track_caller]
+fn set_about_adopting(data_home: &Path, said: &str) -> bool {
+    if data_home.join("sbx/.storage-offered").exists() {
+        return true;
+    }
+    assert!(
+        !adopts_a_volume(data_home),
+        "this host has all a volume is adopted for, and the first launch did not set about it: \
+         {said}"
+    );
+    false
+}
+
+/// Whether the host has all a first launch adopts a volume for, `udisksctl` and `mkfs.btrfs` apart,
+/// which are stand-ins here: a loop device, a kernel that mounts btrfs, and an ext or XFS filesystem
+/// to hold `data_home`.
+///
+/// Narrower than what sbx asks, never wider: sbx measures a filesystem it does not know, and may
+/// adopt a volume on one that is answered `false` here.
+fn adopts_a_volume(data_home: &Path) -> bool {
+    let lists_btrfs = std::fs::read_to_string("/proc/filesystems").is_ok_and(|listed| {
+        listed
+            .lines()
+            .any(|line| line.split_whitespace().last() == Some("btrfs"))
+    });
+    let has_module = || {
+        std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|release| {
+            Path::new("/lib/modules")
+                .join(release.trim())
+                .join("kernel/fs/btrfs")
+                .exists()
+        })
+    };
+    let held = data_home.ancestors().find(|dir| dir.exists());
+    Path::new("/dev/loop-control").exists()
+        && (lists_btrfs || has_module())
+        && held.is_some_and(|dir| matches!(filesystem_magic(dir), Some(0xEF53 | 0x5846_5342)))
+}
+
+/// The magic number of the filesystem that holds `path`, or none when it cannot be asked.
+fn filesystem_magic(path: &Path) -> Option<u32> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `statfs` is integers throughout, for which all-zero is a value; it is read only once
+    // the call below has filled it.
+    let mut found: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a path that ends on its NUL, and a struct of the size the call writes.
+    let asked = unsafe { libc::statfs(path.as_ptr(), &mut found) };
+    // Held to 32 bits, since the field is signed on some targets.
+    (asked == 0).then_some((found.f_type as u64 & 0xffff_ffff) as u32)
+}
+
 /// Launch `sbx run` on a terminal, with `bin` as the whole `PATH` and `data_home` as the data home,
 /// and read the terminal until it exits, never past a minute. The launch stops on its configuration
 /// before it builds anything, so all it does is the first-launch step.
@@ -198,7 +280,7 @@ fn a_first_interactive_launch_adopts_a_volume_without_asking_and_keeps_the_plain
     assert!(exited, "the launch did not end within a minute: {said}");
 
     let data = data_home.join("sbx");
-    if !data.join(".storage-offered").exists() {
+    if !set_about_adopting(&data_home, &said) {
         skip_incapable!(
             "skipping first-launch adoption: this host is not one a volume is adopted on ({said})"
         );
@@ -322,7 +404,7 @@ fn a_storage_verb_run_by_hand_settles_the_first_launch() {
     let untouched = root.join("untouched");
     let (exited, said) = first_launch(&project, &bin, &untouched);
     assert!(exited, "the launch did not end within a minute: {said}");
-    if !untouched.join("sbx/.storage-offered").exists() {
+    if !set_about_adopting(&untouched, &said) {
         skip_incapable!(
             "skipping first-launch adoption: this host is not one a volume is adopted on ({said})"
         );
@@ -372,7 +454,7 @@ fn a_volume_created_by_hand_waits_for_use_rather_than_the_first_launch() {
     let untouched = root.join("untouched");
     let (exited, said) = first_launch(&project, &bin, &untouched);
     assert!(exited, "the launch did not end within a minute: {said}");
-    if !untouched.join("sbx/.storage-offered").exists() {
+    if !set_about_adopting(&untouched, &said) {
         skip_incapable!(
             "skipping first-launch adoption: this host is not one a volume is adopted on ({said})"
         );

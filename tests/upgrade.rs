@@ -385,7 +385,6 @@ fn upgrade_resolves_and_locks_the_default_channel() {
 /// fake nix stands in, so no network is needed, and `--dry-run` writes no lock.
 #[test]
 fn an_uppercase_revision_is_refused_not_rolled_as_a_branch() {
-    use std::os::unix::fs::PermissionsExt as _;
     let (bin, home, config, data, state, proj) = (
         TmpDir::new("upg"),
         TmpDir::new("upg"),
@@ -394,16 +393,8 @@ fn an_uppercase_revision_is_refused_not_rolled_as_a_branch() {
         TmpDir::new("upg"),
         TmpDir::new("upg"),
     );
-    let nix = bin.path().join("nix");
+    let nix = resolving_nix(bin.path());
     let log = bin.path().join("nix.log");
-    std::fs::write(
-        &nix,
-        "#!/bin/sh\necho \"$*\" >> \"$FAKE_NIX_LOG\"\ncase \"$*\" in\n*\"flake metadata\"*)\n  \
-         echo \"Revision:      9ae611a455b90cf061d8f332b977e387bda8e1ca\";;\n*) echo \"nix (Nix) \
-         2.34.0\";;\nesac\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&nix, std::fs::Permissions::from_mode(0o755)).unwrap();
     let upper = "9AE611A455B90CF061D8F332B977E387BDA8E1CA";
     std::fs::create_dir_all(config.path().join("sbx")).unwrap();
     std::fs::write(
@@ -424,7 +415,10 @@ fn an_uppercase_revision_is_refused_not_rolled_as_a_branch() {
         .expect("spawn sbx upgrade");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let asked = std::fs::read_to_string(&log).unwrap_or_default();
+    // Asked for the default channel in its place, so the stand-in is what answered.
+    let asked = std::fs::read_to_string(&log).expect("the stand-in nix was asked");
+    assert!(asked.contains("flake metadata"), "{asked}\n{stderr}");
+    assert_eq!(out.status.code(), Some(0), "{stderr}{stdout}");
     assert!(
         !asked.contains(upper),
         "nix was asked to resolve the pin as a branch:\n{asked}\n{stdout}"
@@ -456,18 +450,35 @@ fn app_upgrade(config: &Path, data: &Path, proj: &Path, name: &str) -> std::proc
 
 /// A narrowed roll reaches every backend the app rides, and reaches nothing else.
 ///
-/// This used to be the ROUTING case: the per-app verb rolled the two channels whose unit of work
-/// was already the app's cage and merely named the rest, because a `deb:` package is pinned in a
-/// lock that belongs to the project. The selector removed that limit, so the assertion inverts —
-/// what was "names the channel that rolls it" is now "attempts the `deb:` roll".
+/// A `deb:` package is pinned in a lock that belongs to the project, and the roll of one app attempts
+/// it all the same. What it must not touch is the rest of what belongs to the project: the mise
+/// engine, the pool of the tasks' tools and the distribution image. The configuration declares the
+/// last two, and a roll that is not narrowed is run beside this one to say all three: a word the
+/// report never carries would be missing from either.
 ///
-/// The load-bearing half is still the negative one, and it moved rather than disappeared: a roll
-/// narrowed to one app must not touch what belongs to the project. So this asserts that the run
-/// never announces the project-wide work (the mise engine, the task pool, the distribution image),
-/// which a run that quietly widened its scope would print.
+/// A stand-in resolves the channels, and neither address answers, so nothing is downloaded.
 #[test]
 fn a_narrowed_roll_reaches_the_app_s_backends_and_no_project_wide_work() {
     let (config, data, proj) = (TmpDir::new("upg"), TmpDir::new("upg"), TmpDir::new("upg"));
+    let bin = TmpDir::new("upg");
+    let nix = resolving_nix(bin.path());
+    let roll = |args: &[&str]| {
+        let out = sbx()
+            .args(args)
+            .current_dir(proj.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("XDG_DATA_HOME", data.path())
+            .env("SBX_NIX_BIN", &nix)
+            .env("FAKE_NIX_LOG", bin.path().join("nix.log"))
+            .output()
+            .expect("spawn sbx");
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        (out.status.code(), log)
+    };
     write_profile(
         config.path(),
         "reader",
@@ -475,19 +486,24 @@ fn a_narrowed_roll_reaches_the_app_s_backends_and_no_project_wide_work() {
          [packages]\n\
          reader = \"deb:https://example.invalid/reader.deb\"\n",
     );
-
-    let out = app_upgrade(config.path(), data.path(), proj.path(), "reader");
-    let log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stderr),
-        String::from_utf8_lossy(&out.stdout)
-    );
-    // The host may have no usable nix, in which case the roll cannot start at all; that is a
-    // capability, not a defect, and it is reported rather than asserted away.
-    if refused_before_any_roll(&log) {
-        skip_incapable!("skipping the narrowed roll: {log}");
-        return;
+    std::fs::write(
+        config.path().join("sbx/sbx.toml"),
+        "[distro]\nfrom = \"oci:registry.invalid/base:1\"\n\n\
+         [task.lint]\ncmd = [\"true\"]\npackages = [\"mise:aqua:demo/tool\"]\n",
+    )
+    .unwrap();
+    // The image is named by its reference: the registry does not resolve, and the line that says so
+    // is all the report has of it.
+    let project_wide = ["mise engine", "task pool", "oci:registry.invalid/base:1"];
+    let (_, whole) = roll(&["upgrade", "--dry-run"]);
+    for said in project_wide {
+        assert!(
+            whole.contains(said),
+            "a roll of everything names {said}:\n{whole}"
+        );
     }
+
+    let (code, log) = roll(&["app", "upgrade", "reader"]);
     // The `deb:` roll ran: the invalid URL cannot resolve, and the line that says so IS the proof
     // that the backend was attempted rather than named. A routing answer, or a roll that left the
     // app's package out, prints the group's heading and no such line.
@@ -496,12 +512,16 @@ fn a_narrowed_roll_reaches_the_app_s_backends_and_no_project_wide_work() {
         "the app's own backend must be rolled, not named:\n{log}"
     );
     assert_eq!(
-        out.status.code(),
+        code,
         Some(1),
         "a resolution that failed fails the roll:\n{log}"
     );
-    // And nothing project-wide announced itself.
-    for widened in ["mise engine", "task pool", "distribution image"] {
+    // And nothing project-wide announced itself, there or in the dry run, which is the one of the two
+    // that names the pool on every host: rolling it takes a cage, and the stand-in builds none.
+    let (code, dry) = roll(&["app", "upgrade", "reader", "--dry-run"]);
+    assert_eq!(code, Some(0), "{dry}");
+    let log = format!("{log}{dry}");
+    for widened in project_wide {
         assert!(
             !log.contains(widened),
             "a roll narrowed to one app must not do project-wide work ({widened}):\n{log}"

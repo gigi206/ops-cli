@@ -1594,16 +1594,10 @@ fn the_current_project_sweep_runs_before_the_shared_collection() {
 
     // The sweep's own line, not the shared pass's: both are prefixed `sbx gc`, so key on the
     // sweep-only wording. The cwd is a bare fixture directory, so the sweep finds no store here.
+    // That is found out before anything is asked of the host, so a sweep that does not say it is a
+    // failure on every one of them.
     let Some(sweep) = stdout.find("no per-project store yet") else {
-        // The sweep could not run at all (no nix, no sandbox capability): there is no order left to
-        // observe. Skip rather than fail — but the shared pass must still have run, which is the
-        // robustness half of the same property.
-        assert!(
-            stdout.contains("shared store") || text(&out).contains("cannot locate"),
-            "with the sweep unable to run, the shared pass must still run:\n{}",
-            text(&out)
-        );
-        return;
+        panic!("the sweep should report itself:\n{}", text(&out));
     };
     let Some(shared) = stdout.find("shared store") else {
         // The mirror of the branch above, for the other pass. The collection needs `nix-store` to
