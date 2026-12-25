@@ -1050,18 +1050,24 @@ fn a_refused_namespace_gives_a_capturing_cage_no_holder() {
 /// A cage is mapped to uid 0 by `SandboxSpec::rooted_in_its_namespace`, called or passed by name
 /// (the distribution build maps it over a spec), or by writing the `as_root` field, which the
 /// whole sandbox module can reach. Each is looked for in every file of the launch path, since a
-/// spec `build` returns can be changed in any of them before it runs.
+/// spec `build` returns can be changed in any of them before it runs. The `tests.rs` files are left
+/// out: this one spells both.
 #[test]
 fn nothing_on_the_launch_path_maps_the_cage_to_root() {
-    for (name, source) in [
-        ("launch/build.rs", include_str!("build.rs")),
-        ("launch/cage.rs", include_str!("cage.rs")),
-        ("launch/mod.rs", include_str!("mod.rs")),
-        ("launch/reclaim.rs", include_str!("reclaim.rs")),
-        ("launch/session.rs", include_str!("session.rs")),
-        ("launch/detach.rs", include_str!("detach.rs")),
-    ] {
-        let production = crate::testutil::production_half(source);
+    let launch = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sandbox/launch");
+    let sources: Vec<PathBuf> = crate::testutil::files_under(&launch, &["rs"])
+        .into_iter()
+        .filter(|path| !path.ends_with("tests.rs"))
+        .collect();
+    for read in ["build.rs", "roll/project_tools.rs"] {
+        assert!(sources.contains(&launch.join(read)), "{read}: {sources:?}");
+    }
+    for path in sources {
+        let Some(source) = crate::testutil::read_listed(&path) else {
+            continue;
+        };
+        let production = crate::testutil::production_half(&source);
+        let name = path.display();
         assert!(
             !production.contains("rooted_in_its_namespace") && !production.contains(".as_root ="),
             "{name} now maps a cage to uid 0; `holder_plan` is called with a hard-coded `false` \

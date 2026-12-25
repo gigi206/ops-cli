@@ -324,6 +324,13 @@ fn a_global_apps_roll_installs_the_version_mise_only_said_it_moved_to() {
             0,
             format!("upgrade -- {asked}\n"),
         ),
+        (
+            binds::Runtime::ProjectApp("demo-app"),
+            RollMode::Apply,
+            "0",
+            0,
+            format!("upgrade -- {asked}\n"),
+        ),
     ] {
         let _ = std::fs::remove_file(dir.path().join("record"));
         let argv = project_tools_upgrade_cmd(

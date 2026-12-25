@@ -61,17 +61,12 @@ struct Page {
 /// Option rows a page renders **folded under a heading** instead of one per line, keyed by command
 /// path.
 ///
-/// It exists for a page whose option list is mostly one repeated shape. `sbx upgrade` is the case:
-/// three of its eight rows are a channel name, each a way to narrow the roll to one piece of
-/// project-wide work, and listing them at the same level as the default made the command read as a
-/// choice to make when the answer is almost always `sbx upgrade` with no argument at all. Folding
-/// them says which rows are the decision and which are the narrowing, without taking a capability
-/// away.
-///
-/// The group carried eight members until the five package backends stopped being targets at all
-/// (see [`crate::cli::upgrade::TARGETS`]): a roll narrows by app now, so there is nothing left to
-/// type per backend. The counts above are this page's — the guard in `tests.rs` walks the same
-/// members, so a stale one fails rather than reads wrong.
+/// It exists for a page that repeats one shape of row. `sbx upgrade` is the case: several of its
+/// rows are a channel name (see [`crate::cli::upgrade::TARGETS`]), each a way to narrow the roll to
+/// one piece of project-wide work, and listed at the same level as the default they would make the
+/// command read as a choice to make when the answer is almost always `sbx upgrade` with no argument
+/// at all. Folding them says which rows are the decision and which are the narrowing, without taking
+/// a capability away.
 ///
 /// It governs the RENDERING only. The rows stay in [`Page::options`], which is what
 /// [`options_of`] answers and what completion walks — so a folded target still completes, and the

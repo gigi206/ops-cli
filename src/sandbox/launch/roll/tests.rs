@@ -870,6 +870,10 @@ fn a_dry_run_tally_counts_only_what_is_not_current() {
         },
         MiseCheck::NotEquipped { tool: "b".into() },
         MiseCheck::NotEquipped { tool: "c".into() },
+        MiseCheck::Unknown {
+            tool: "e".into(),
+            why: "refused".into(),
+        },
         MiseCheck::Current {
             tool: "d".into(),
             version: "1".into(),
@@ -877,7 +881,7 @@ fn a_dry_run_tally_counts_only_what_is_not_current() {
     ];
     assert_eq!(
         mise_check_tally(&checks),
-        "1 would roll, 2 not equipped yet"
+        "1 would roll, 2 not equipped yet, 1 not checked"
     );
 }
 

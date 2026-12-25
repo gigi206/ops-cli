@@ -406,6 +406,45 @@ fn an_expired_readiness_gate_runs_in_bash_and_names_the_budget_it_waited() {
     );
 }
 
+/// A service that answers opens the gate at once and is said nothing about, however long it was
+/// allowed.
+#[test]
+fn a_readiness_gate_opens_as_soon_as_the_port_answers() {
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+    let listening = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a loopback port");
+    let mut services = std::collections::BTreeMap::new();
+    services.insert(
+        "quick".to_string(),
+        crate::config::ServiceSpec {
+            argv: vec!["true".into()],
+            enable: Vec::new(),
+            ready: Some(crate::config::ServiceReady {
+                tcp: listening.local_addr().expect("its address").port(),
+                timeout: BUDGET,
+            }),
+        },
+    );
+    let home = crate::testutil::TmpDir::new();
+    let command = ["echo", "RAN"].map(OsString::from).to_vec();
+    let argv = compose_startup_cmd(&[], &services, &[], command);
+    let started = std::time::Instant::now();
+    let out = std::process::Command::new("bash")
+        .args(&argv[1..])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "RAN\n", "{said}");
+    assert!(!said.contains("did not answer"), "{said}");
+    assert!(
+        took < BUDGET / 2,
+        "the gate polled on after an answer: {took:?}"
+    );
+}
+
 /// A loopback port that refuses every connection for as long as the returned descriptor lives: a
 /// socket bound to it and never listening. Unlike a listener bound and dropped, nothing else in the
 /// test binary can take the port meanwhile and answer the gate.

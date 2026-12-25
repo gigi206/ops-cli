@@ -40,9 +40,8 @@ fn a_folded_option_group_moves_the_row_without_removing_it() {
     let page = find(&["upgrade"]).expect("upgrade page");
     let rendered = render(page, &Palette::plain());
     // Spelled out rather than read back from `OPTION_GROUPS`, so this asserts the members instead
-    // of restating the table — and every one of them, `distro` included. The literal was short of
-    // `distro` while the group carried eight, so a regression that gave that one row a line of its
-    // own would have passed green.
+    // of restating the table. Every one of them is here: a member left out could take a line of its
+    // own unseen.
     let folded = ["nix", "mise", "distro"];
 
     assert!(

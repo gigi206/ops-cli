@@ -263,10 +263,8 @@ fn a_session_header_needs_every_field_to_parse() {
 /// by a file per launch, for as long as the host was used. The ceiling is enforced where a new log
 /// is opened, which is the only moment the directory grows.
 ///
-/// The count is what this asserts, plus the one file that must survive whatever else does: the log
-/// this launch is about to append to. Which of the others go is decided by modification time, and
-/// a test that wrote a hundred files in one tick would be asserting the filesystem's timestamp
-/// resolution rather than the rule.
+/// The log this launch is about to append to stays, and beside it the newest of the others. Each is
+/// given a time of its own, in an order that is not the order of the names.
 #[test]
 fn opening_a_detached_log_trims_the_directory_to_its_ceiling() {
     let dir = crate::testutil::TmpDir::new();
@@ -275,9 +273,23 @@ fn opening_a_detached_log_trims_the_directory_to_its_ceiling() {
 
     // Comfortably past the ceiling, plus a file that is not a log at all: the reaper must leave
     // anything it does not own alone.
-    for i in 0..(super::MAX_KEPT_LOGS + 45) {
-        std::fs::write(logs.join(format!("{i}.log")), b"x").unwrap();
+    let written = super::MAX_KEPT_LOGS + 45;
+    let mut by_age = Vec::new();
+    for i in 0..written {
+        let path = logs.join(format!("{i}.log"));
+        // 37 shares no factor with the count, so every log has an age of its own.
+        let age = (i * 37 % written) as u64;
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(3600 + age);
+        let log = std::fs::File::create(&path).unwrap();
+        log.set_modified(at).unwrap();
+        by_age.push((age, path));
     }
+    by_age.sort();
+    let mut expected: Vec<_> = by_age
+        .into_iter()
+        .map(|(_, path)| path)
+        .take(super::MAX_KEPT_LOGS - 1)
+        .collect();
     std::fs::write(logs.join("not-a-log.txt"), b"x").unwrap();
 
     // Through the opening itself, where the trim is enforced: a test of the reaper alone would pass
@@ -285,7 +297,7 @@ fn opening_a_detached_log_trims_the_directory_to_its_ceiling() {
     let opening = logs.join("99999.log");
     drop(open_detach_log(&opening).expect("open this launch's log"));
 
-    let kept: Vec<_> = std::fs::read_dir(&logs)
+    let mut kept: Vec<_> = std::fs::read_dir(&logs)
         .unwrap()
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -300,6 +312,10 @@ fn opening_a_detached_log_trims_the_directory_to_its_ceiling() {
         kept.contains(&opening),
         "this launch's own log is never the one reaped"
     );
+    kept.sort();
+    expected.push(opening);
+    expected.sort();
+    assert_eq!(kept, expected, "the oldest of the others went");
     assert!(
         logs.join("not-a-log.txt").exists(),
         "a file that is not a session log is not the reaper's to remove"

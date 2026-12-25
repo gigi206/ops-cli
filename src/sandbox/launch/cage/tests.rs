@@ -64,6 +64,57 @@ fn a_captured_run_bounds_what_it_keeps_without_leaving_the_cage_blocked_on_a_ful
     assert!(!cut);
 }
 
+/// The run itself keeps [`CAPTURED_CAP`] bytes of each stream, reads both to their end, and says in
+/// the output that it cut one, whichever it was. The code is the cage's own. The program that stands
+/// in for bubblewrap writes one stream whole and then the other, so a run that read them in turn
+/// would leave it blocked.
+#[test]
+fn a_captured_run_keeps_the_head_of_each_stream_and_says_what_it_cut() {
+    const SHORT: usize = 3;
+    const LONG: usize = CAPTURED_CAP + 100_000;
+    let dir = crate::testutil::TmpDir::new();
+    let cut = format!(
+        "\n(sbx: the cage's output passed its {CAPTURED_CAP}-byte ceiling and was truncated)\n"
+    );
+    for (out, err) in [(LONG, LONG), (LONG, SHORT), (SHORT, LONG), (SHORT, SHORT)] {
+        let bwrap = dir.path().join(format!("{out}-{err}"));
+        crate::testutil::write_executable(
+            &bwrap,
+            &format!(
+                "#!/bin/sh\nhead -c {out} /dev/zero | tr '\\0' o\n\
+                 head -c {err} /dev/zero | tr '\\0' e >&2\nexit 3\n"
+            ),
+        );
+        let (code, said) =
+            crate::testutil::returns_within(Duration::from_secs(60), "a captured run", move || {
+                let spec = SandboxSpec::new(
+                    PathBuf::from("/work"),
+                    vec![],
+                    vec![],
+                    NetPolicy::Shared,
+                    vec![OsString::from("/bin/true")],
+                )
+                .unwrap()
+                .with_limit_scope(crate::sandbox::cgroup::Scope::unlimited());
+                run_captured(&bwrap, &spec, &crate::sandbox::cgroup::Limits::default())
+            });
+        let case = format!("{out} and {err} bytes");
+        assert_eq!(code, 3, "{case}: {said:.200}");
+        let kept = |stream: &str, written: usize| stream.repeat(written.min(CAPTURED_CAP));
+        let note = match out.max(err) > CAPTURED_CAP {
+            true => cut.as_str(),
+            false => "",
+        };
+        // Compared without being printed: each is hundreds of kilobytes of one letter.
+        assert!(
+            said == kept("o", out) + &kept("e", err) + note,
+            "{case}: {} bytes ending {:?}",
+            said.len(),
+            &said[said.len().saturating_sub(120)..]
+        );
+    }
+}
+
 #[test]
 fn session_runtime_maps_each_launch_runtime_to_its_owned_form() {
     // The owned record runtime `sbx session attach` reads back must mirror the launch-side runtime, so
@@ -297,27 +348,30 @@ fn only_an_exit_code_line_says_bubblewrap_set_the_cage_up() {
 #[test]
 fn a_setup_report_reads_what_was_written_without_waiting_for_the_end() {
     use std::io::Write as _;
+    let finished_setup = |report: SetupReport| {
+        crate::testutil::returns_within(
+            Duration::from_secs(30),
+            "the read of a report",
+            move || report.finished_setup(),
+        )
+    };
     let set_up = SetupReport::new().expect("a pipe");
     set_up
         .write_end()
         .write_all(b"{ \"child-pid\": 7 }\n{ \"exit-code\": 1 }\n")
         .expect("write the report");
-    assert_eq!(set_up.finished_setup(), Some(true));
+    assert_eq!(finished_setup(set_up), Some(true));
 
     let refused = SetupReport::new().expect("a pipe");
     refused
         .write_end()
         .write_all(b"{ \"child-pid\": 7 }\n")
         .expect("write the report");
-    assert_eq!(
-        refused.finished_setup(),
-        Some(false),
-        "cloned, then refused"
-    );
+    assert_eq!(finished_setup(refused), Some(false), "cloned, then refused");
 
     let silent = SetupReport::new().expect("a pipe");
     assert_eq!(
-        silent.finished_setup(),
+        finished_setup(silent),
         Some(false),
         "nothing written, and no wait"
     );

@@ -604,21 +604,24 @@ pub(super) fn wrap_mise_equip(
     out
 }
 
+/// Where the cage registers what a collection of its project's store keeps.
+pub(super) const FLAKE_GCROOTS: &str = "/nix/var/nix/gcroots";
+
 /// Wrap `cmd` so the cage builds a set of flake packages before running it: a static bash
 /// that, for each `(ref, target, good, key)` quadruple, runs `nix build <ref> --no-write-lock-file
 /// --out-link <target>` unless the target is already realised, points the `good` out-link, the one
 /// `PATH` resolves through, at the build, registers a host-resolvable gc root for it,
 /// then `exec`s the real command (which stays the cage's main process, leaving an interactive `sbx run`'s pty
 /// job control unchanged). Only the absolute `nix` path, the coreutils paths, the out-link parent
-/// directory, and the integer count of quadruples are interpolated into the script, each path through
-/// [`shell_quote`] — the refs, out-links, and keys ride `"$@"` positionally, so a value from config
-/// can never inject shell. The short-circuit
+/// directory, the gc-root directory, and the integer count of quadruples are interpolated into the
+/// script, each path through [`shell_quote`] — the refs, out-links, and keys ride `"$@"`
+/// positionally, so a value from config can never inject shell. The short-circuit
 /// `[ -e "$target/bin" ]` dereferences the out-link symlink into the cage's `/nix` (the per-project
 /// store): a path already present skips the build (a warm no-op that also works offline), while a
 /// dangling cross-project out-link (the `home_scope = "global"` residual) rebuilds.
 ///
-/// The gc root is the same pattern mise's plugin uses for its installs: a symlink under
-/// `/nix/var/nix/gcroots/` whose target is the build's `/nix/store/<hash>` path — host-resolvable
+/// The gc root is the same pattern mise's plugin uses for its installs: a symlink under `gcroots`
+/// ([`FLAKE_GCROOTS`] in a launch) whose target is the build's `/nix/store/<hash>` path — host-resolvable
 /// (the relocated store reads it both in-cage and host-side), unlike the in-cage `--out-link`
 /// indirect root nix also creates, whose `/home/sandbox/…` target dangles host-side. Keyed by the
 /// **package name** and overwritten (`ln -sfn`) every launch: a roll re-points the one root to the
@@ -640,6 +643,7 @@ pub(super) fn wrap_flake_equip(
     bash: &Path,
     env_bin: &Path,
     flake_dir: &Path,
+    gcroots: &Path,
     quads: &[(String, PathBuf, PathBuf, String)],
     cmd: Vec<OsString>,
 ) -> Vec<OsString> {
@@ -678,13 +682,14 @@ pub(super) fn wrap_flake_equip(
          echo \"sbx: flake '$sbx_key': the build failed and there is no prior build to fall back to; the next launch tries again\" 1>&2\n\
          exit 1\n\
          fi\n\
-         [ -n \"$sbx_sp\" ] && {mkdir} -p /nix/var/nix/gcroots \
-         && {ln} -sfn \"$sbx_sp\" \"/nix/var/nix/gcroots/sbx-flake-$sbx_key\"\n\
+         [ -n \"$sbx_sp\" ] && {mkdir} -p {roots} \
+         && {ln} -sfn \"$sbx_sp\" {roots}/sbx-flake-\"$sbx_key\"\n\
          shift 4\n\
          sbx_n=$((sbx_n - 1))\n\
          done\n\
          {exec}",
         dir = shell_quote(&flake_dir.to_string_lossy()),
+        roots = shell_quote(&gcroots.to_string_lossy()),
         exec = crate::sandbox::binds::EXEC_COMMAND,
         nix = shell_quote(&nix.to_string_lossy()),
         mkdir = shell_quote(&mkdir.to_string_lossy()),

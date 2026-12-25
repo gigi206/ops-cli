@@ -937,11 +937,13 @@ fn running_the_equip_script_gives_mise_the_pinned_dir_and_the_command_the_ambien
     }
 }
 
-/// A stand-in `mise` that appends its whole argv, one line per call, to `$SBX_TEST_RECORD`.
+/// A stand-in `mise` that appends its whole argv, one line per call, to `$SBX_TEST_RECORD`, and the
+/// pool it was given to `$SBX_TEST_RECORD.pool`.
 fn argv_recording_stub(path: &std::path::Path) {
     crate::testutil::write_executable(
         path,
-        "#!/bin/sh\necho \"mise $*\" >> \"$SBX_TEST_RECORD\"\n",
+        "#!/bin/sh\necho \"mise $*\" >> \"$SBX_TEST_RECORD\"\n\
+         echo \"$MISE_DATA_DIR\" >> \"$SBX_TEST_RECORD.pool\"\n",
     );
 }
 
@@ -990,10 +992,15 @@ fn running_the_equip_script_reinstalls_a_pipx_tool_whose_python_is_gone() {
     ];
 
     // `mise` and the pinned pool are named from the fixture the script runs in, as a launch names a
-    // store path and a constant: the fixture root never enters the script.
-    for pin in [Some("pool"), None] {
+    // store path and a constant: the fixture root never enters the script. Beside a pinned pool the
+    // ambient one is another, which holds nothing.
+    let elsewhere = dir.path().join("elsewhere");
+    for (pin, ambient) in [(Some("pool"), &elsewhere), (None, &pool)] {
         let record = dir.path().join("record");
-        let _ = std::fs::remove_file(&record);
+        let given = dir.path().join("record.pool");
+        for left in [&record, &given] {
+            let _ = std::fs::remove_file(left);
+        }
         let argv = wrap_mise_equip(
             Path::new("./mise"),
             &bash,
@@ -1007,7 +1014,7 @@ fn running_the_equip_script_reinstalls_a_pipx_tool_whose_python_is_gone() {
             .args(&argv[1..])
             .current_dir(dir.path())
             .env("SBX_TEST_RECORD", &record)
-            .env("MISE_DATA_DIR", &pool)
+            .env("MISE_DATA_DIR", ambient)
             .output()
             .expect("run the generated equip script");
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1019,6 +1026,12 @@ fn running_the_equip_script_reinstalls_a_pipx_tool_whose_python_is_gone() {
              mise -C / use -g --pin -- pipx:broken-tool pipx:healthy-tool@3.0 pipx:absent-tool \
              aqua:example/demo-tool\n",
             "exactly the broken pipx install is repaired, then the equip runs (pin {pin:?})"
+        );
+        let into = pin.map_or_else(|| pool.display().to_string(), String::from);
+        assert_eq!(
+            std::fs::read_to_string(&given).expect("the stub recorded its pool"),
+            format!("{into}\n{into}\n"),
+            "the repair and the equip write the pool the tools are read from (pin {pin:?})"
         );
         assert!(
             stderr.contains("sbx: pipx:broken-tool: the Python its environment was built on"),
@@ -1315,7 +1328,8 @@ fn wrap_flake_equip_passes_quads_and_command_positionally() {
     let cmd = vec![OsString::from("flake-tool"), OsString::from("-z")];
     let env_bin = PathBuf::from("/nix/store/coreutils/bin/env");
 
-    let argv = wrap_flake_equip(&nix, &bash, &env_bin, &dir, &quads, cmd);
+    let roots = Path::new(FLAKE_GCROOTS);
+    let argv = wrap_flake_equip(&nix, &bash, &env_bin, &dir, roots, &quads, cmd);
 
     assert_eq!(argv[0], OsString::from("/nix/store/bash/bin/bash"));
     assert_eq!(argv[1], OsString::from("-c"));
@@ -1339,7 +1353,7 @@ fn wrap_flake_equip_passes_quads_and_command_positionally() {
     // the gc root is keyed by the `$key` positional (the package name), targeting the used
     // build's store path resolved by `readlink -f` — host-resolvable, overwritten each launch
     assert!(script.contains(
-        "'/nix/store/coreutils/bin/ln' -sfn \"$sbx_sp\" \"/nix/var/nix/gcroots/sbx-flake-$sbx_key\""
+        "'/nix/store/coreutils/bin/ln' -sfn \"$sbx_sp\" '/nix/var/nix/gcroots'/sbx-flake-\"$sbx_key\""
     ));
     // Every helper is an absolute store path, never a bare name: this preamble is the cage's
     // first process, before the `[proc]` shim filters anything, and the cage writes its own PATH.
@@ -1396,7 +1410,9 @@ fn wrap_flake_equip_passes_quads_and_command_positionally() {
 fn wrap_flake_equip_quotes_every_path_it_interpolates() {
     let tmp = crate::testutil::TmpDir::new();
     let (tools, flake) = ("co'reutils \"bin\"", "it's \"flake\"");
+    let roots = "it's \"roots\"";
     std::fs::create_dir_all(tmp.join(tools)).unwrap();
+    std::fs::create_dir_all(tmp.join("built/bin")).unwrap();
     let host = host_env_bin();
     for name in ["env", "mkdir", "touch", "rm", "readlink", "ln"] {
         std::os::unix::fs::symlink(host.with_file_name(name), tmp.join(tools).join(name)).unwrap();
@@ -1406,7 +1422,13 @@ fn wrap_flake_equip_quotes_every_path_it_interpolates() {
         &PathBuf::from("bash"),
         &Path::new(tools).join("env"),
         Path::new(flake),
-        &[],
+        Path::new(roots),
+        &[(
+            "path:/x".to_string(),
+            PathBuf::from("built"),
+            PathBuf::from("built"),
+            "tool".to_string(),
+        )],
         vec![OsString::from("true")],
     );
 
@@ -1424,6 +1446,15 @@ fn wrap_flake_equip_quotes_every_path_it_interpolates() {
         tmp.join(flake).is_dir(),
         "the out-link parent is made at the path it was given"
     );
+    assert_eq!(
+        rooted(&tmp.join(roots)),
+        tmp.join("built").canonicalize().unwrap()
+    );
+}
+
+/// The build the gc root of the package `tool` keeps, under `roots`.
+fn rooted(roots: &Path) -> PathBuf {
+    std::fs::read_link(roots.join("sbx-flake-tool")).expect("the package's gc root")
 }
 
 /// The host's coreutils `env`, whose siblings the wrap invokes by absolute path.
@@ -1492,6 +1523,7 @@ fn wrap_flake_equip_falls_back_to_the_last_good_build_when_a_pinned_build_fails(
         &PathBuf::from("bash"),
         &host_env_bin(),
         Path::new("flake"),
+        Path::new("gcroots"),
         &quads,
         cmd,
     );
@@ -1523,6 +1555,12 @@ fn wrap_flake_equip_falls_back_to_the_last_good_build_when_a_pinned_build_fails(
         std::fs::read_to_string(&calls).unwrap().lines().count(),
         1,
         "the failing build is attempted exactly once"
+    );
+
+    assert_eq!(
+        rooted(&tmp.path().join("gcroots")),
+        good_store.canonicalize().unwrap(),
+        "the build it runs on is the one kept"
     );
 
     // Second launch: the marker short-circuits the doomed rebuild — still falls back, no new call.
@@ -1575,6 +1613,7 @@ fn the_equip_preambles_change_nothing_of_the_commands_environment() {
         bash,
         &host_env_bin(),
         Path::new("flake"),
+        Path::new("gcroots"),
         &[(
             "path:/x".to_string(),
             PathBuf::from("flake/tool-deadbeef"),
@@ -1632,6 +1671,7 @@ fn wrap_flake_equip_builds_again_after_a_failure_with_no_good_build() {
         &PathBuf::from("bash"),
         &host_env_bin(),
         Path::new("flake"),
+        Path::new("gcroots"),
         &quads,
         vec![OsString::from("echo"), OsString::from("RAN")],
     );
@@ -1651,12 +1691,16 @@ fn wrap_flake_equip_builds_again_after_a_failure_with_no_good_build() {
     assert!(err.contains("the next launch tries again"), "{err}");
     let marker = tmp.path().join("flake/tool-deadbeef.failed");
     assert!(!marker.exists(), "nothing marks a build with no fallback");
+    let roots = tmp.path().join("gcroots");
+    assert!(!roots.exists(), "no build, and so nothing to keep");
     // One an earlier launch left while it had a good build, since collected.
     std::fs::write(&marker, "").unwrap();
     std::fs::write(tmp.path().join("online"), "").unwrap();
     let (out, err) = run();
     assert_eq!(out, "RAN\n", "{err}");
     assert!(!marker.exists(), "a build that succeeds clears the marker");
+    let built = tmp.path().join("built").canonicalize().unwrap();
+    assert_eq!(rooted(&roots), built);
 }
 
 #[test]
@@ -1684,6 +1728,7 @@ fn wrap_flake_equip_hard_fails_when_a_build_fails_and_no_good_build_exists() {
         &PathBuf::from("bash"),
         &host_env_bin(),
         Path::new("flake"),
+        Path::new("gcroots"),
         &quads,
         cmd,
     );

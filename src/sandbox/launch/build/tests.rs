@@ -1268,18 +1268,25 @@ fn a_launch_roots_its_builds_in_its_runtimes_directory() {
     let lock = lock_file(&crate::sandbox::tarball::Tarball);
     write_pins(&prep.layout, &id, &lock, &[(url.to_string(), pin)].into()).unwrap();
     let roots = prep.layout.data_dir().join("gcroots/projects").join(&id);
+    // The project's shell first: an app's directory stands in the project's, and would make it.
     let launches = [
         (
             Backend::Nix("hello".into()),
+            binds::Runtime::ProjectDefault,
+            &[][..],
+        ),
+        (
+            Backend::Nix("hello".into()),
             binds::Runtime::GlobalApp("alpha"),
+            &["alpha"],
         ),
         (
             Backend::Tarball(url.into()),
             binds::Runtime::ProjectApp("beta"),
+            &["alpha", "beta"],
         ),
-        (Backend::Nix("hello".into()), binds::Runtime::ProjectDefault),
     ];
-    for (backend, runtime) in launches {
+    for (backend, runtime, expected) in launches {
         prep.cfg.packages = vec![Package {
             name: "tool".into(),
             backend,
@@ -1291,19 +1298,15 @@ fn a_launch_roots_its_builds_in_its_runtimes_directory() {
             provision_tools(&prep, runtime).is_err(),
             "nothing can be built without an engine"
         );
+        assert!(roots.is_dir(), "{runtime:?}");
+        let mut apps: Vec<_> = std::fs::read_dir(roots.join("apps"))
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        apps.sort();
+        assert_eq!(apps, expected, "after {runtime:?}");
     }
-    assert!(roots.is_dir());
-    let apps: Vec<_> = std::fs::read_dir(roots.join("apps"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    assert_eq!(
-        apps,
-        ["alpha", "beta"],
-        "each app's launch roots in its own directory"
-    );
 }
 
 // The in-cage task client is a script, so the programs its shebang and its body name must be the
@@ -1494,11 +1497,6 @@ fn egress_ca_overrides_the_structural_cacert() {
     );
 }
 
-/// The nesting is the enum's, not the order the blocks in `build` happen to run in.
-///
-/// Each marker wrap prepends its own name, so the composed argv reads outermost first — which is
-/// also the order the preambles run in. Registering them shuffled and still getting that order
-/// is what the layer tag buys: the four constraints below used to hold only because their blocks
 /// The composed startup is what the wraps nest around, not a peer of it.
 ///
 /// `build` takes a `&Prepared`, so no unit test can reach it, and this ordering lives nowhere
@@ -1546,7 +1544,12 @@ fn the_wraps_nest_around_the_composed_startup_and_not_the_bare_command() {
     );
 }
 
-/// sat in the right places, hundreds of lines apart, and nothing checked it.
+/// The nesting is the enum's, not the order the blocks in `build` happen to run in.
+///
+/// Each marker wrap prepends its own name, so the composed argv reads outermost first — which is
+/// also the order the preambles run in. Registering them shuffled and still getting that order
+/// is what the layer tag buys: without it the order would rest on where in `build` each block
+/// stands, hundreds of lines apart.
 #[test]
 fn the_wraps_nest_by_layer_however_the_blocks_registered_them() {
     let marker = |name: &'static str| -> CommandWrap<'static> {

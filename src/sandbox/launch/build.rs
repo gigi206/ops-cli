@@ -26,8 +26,8 @@
 //! fields out of them one at a time.
 
 use super::equip::{
-    EquipVerb, auto_equip_tokens, equip_announcement, mise_token_display, withheld_mise,
-    wrap_flake_equip, wrap_mise_equip,
+    EquipVerb, FLAKE_GCROOTS, auto_equip_tokens, equip_announcement, mise_token_display,
+    withheld_mise, wrap_flake_equip, wrap_mise_equip,
 };
 use super::startup::compose_startup_cmd;
 use super::*;
@@ -1560,6 +1560,7 @@ fn inline_flake_build<'a>(
                         &prep.userland.shell_bin,
                         &prep.userland.env_bin,
                         &binds::flake_roots_dir(),
+                        Path::new(FLAKE_GCROOTS),
                         flake_pairs,
                         cmd,
                     )
