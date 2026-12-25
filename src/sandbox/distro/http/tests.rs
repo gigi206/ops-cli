@@ -110,7 +110,10 @@ fn the_host_header_carries_the_port_when_it_is_not_the_default() {
         let w = wire();
         let seen = std::rc::Rc::clone(&w.written);
         send(w, u, &[], "GET").expect("an ordinary request composes");
-        String::from_utf8(seen.borrow().clone()).expect("the request is ASCII")
+        let text = String::from_utf8(seen.borrow().clone()).expect("the request is ASCII");
+        // The blank line that ends it: a server waits for it before it answers.
+        assert!(text.ends_with("\r\n\r\n"), "{text}");
+        text
     };
 
     let text = sent(&parse_url("https://localhost:5000/v2/x/manifests/1").unwrap());
@@ -409,6 +412,28 @@ fn an_announced_length_larger_than_the_cap_is_refused_before_the_body_is_read() 
         sink.is_empty(),
         "nothing is written for a body that was refused on its announced length"
     );
+}
+
+/// A document is held in memory up to the caller's cap and no further, whichever framing the server
+/// chose for it: one exactly at the cap is read whole, and one a byte over is refused rather than
+/// cut.
+#[test]
+fn a_document_is_held_to_its_cap_in_every_framing() {
+    let body = [b'a'; 64];
+    let mut chunked = b"40\r\n".to_vec();
+    chunked.extend_from_slice(&body);
+    chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+    for (header, wire) in [
+        ("Content-Length: 64\r\n", &body[..]),
+        ("Transfer-Encoding: chunked\r\n", &chunked),
+        ("", &body),
+    ] {
+        let head = format!("HTTP/1.1 200 OK\r\n{header}\r\n");
+        let read = |cap| read_body(&mut &wire[..], head.as_bytes(), cap);
+        assert_eq!(read(64).expect("at the cap"), body, "{header:?}");
+        let err = read(63).expect_err("a byte over the cap is refused");
+        assert!(err.to_string().contains("cap"), "{header:?}: {err}");
+    }
 }
 
 /// A trailer section is admitted up to the count the buffered path admits, and no further.

@@ -285,17 +285,15 @@ impl Write for Bounded {
     }
 }
 
+/// The refusal of a wait once nothing is left of the time its request was given.
+pub(super) const OUT_OF_TIME: &str = "the time given to this fetch has run out";
+
 /// What is left before `by`, at most [`TIMEOUT`], or the refusal once nothing is.
 fn time_left(by: Instant) -> io::Result<Duration> {
     by.checked_duration_since(Instant::now())
         .filter(|left| !left.is_zero())
         .map(|left| left.min(TIMEOUT))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the time given to this fetch has run out",
-            )
-        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, OUT_OF_TIME))
 }
 
 /// Refuse a request that cannot be written as it was meant, before any connection is made for it.

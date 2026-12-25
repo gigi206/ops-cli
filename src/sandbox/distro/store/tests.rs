@@ -164,6 +164,13 @@ fn a_tree_already_unpacked_is_given_the_mountpoints_it_lacks() {
     )
     .expect("the tree is there, and nothing is fetched");
     assert_eq!(found, rootfs);
+    let holder = image_dir(&layout, &digest).join(ROOTS_DIR).join("proj0001");
+    assert!(holder.is_file(), "the launch holds the tree it found");
+    assert_eq!(
+        crate::store::read_lock_lines(&lock).unwrap(),
+        Some((locator, Some(digest))),
+        "and pins it"
+    );
     for (path, kind) in crate::sandbox::binds::DISTRO_MOUNTPOINTS {
         let meta = std::fs::symlink_metadata(rootfs.join(path.trim_start_matches('/')))
             .unwrap_or_else(|e| panic!("`{path}` is not in the tree: {e}"));
@@ -215,6 +222,38 @@ fn the_registry_credential_is_resolved_only_to_ask_the_registry() {
         assert_eq!(e.to_string(), "the variable is not set", "{locator}");
     }
     assert_eq!(asked.get(), 2);
+}
+
+/// A provision that fails once its staging directory is made leaves none: a registry nothing
+/// answers for is asked for the manifest from inside it.
+#[test]
+fn a_provision_that_fails_leaves_no_staging_behind() {
+    let tmp = crate::testutil::TmpDir::new();
+    let layout = layout_under(&tmp.join("data"));
+    let locator = format!("oci:127.0.0.1:1/x/y@sha256:{}", "a".repeat(64));
+    let lock = tmp.join("distro.lock");
+    let err = provision(
+        &layout,
+        Path::new("bwrap"),
+        &locator,
+        &lock,
+        "proj0001",
+        &|| Ok(None),
+        None,
+    )
+    .expect_err("nothing listens there");
+    assert!(
+        err.to_string().starts_with("connecting to 127.0.0.1:1"),
+        "{err}"
+    );
+    // Every directory there, whatever its name: a staging is one, and no image landed.
+    let left: Vec<_> = std::fs::read_dir(layout.distro_dir())
+        .expect("the directory the staging was made in")
+        .map(|e| e.expect("an entry of the image store").path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(!lock.exists(), "nothing is pinned");
 }
 
 #[test]
@@ -285,14 +324,15 @@ fn a_provisioned_image_lands_with_its_lock_and_its_mountpoints() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 
-    // A second call is a lock read and a `stat`: same tree, and nothing fetched again.
+    // A second call is a lock read and a `stat`: same tree, and nothing fetched again, or the
+    // credential the registry is asked with would have been resolved.
     let again = provision(
         &layout,
         bwrap,
         locator,
         &lock,
         "proj0002",
-        &|| Ok(None),
+        &|| Err(io::Error::other("the registry is asked again")),
         None,
     )
     .expect("the second call reuses the tree");

@@ -356,10 +356,11 @@ fn an_unpack_stopped_for_a_stream_left_undrained_waits_for_the_cage_to_go() {
 #[test]
 fn the_unpacks_cage_holds_its_binary_the_userland_and_the_tree_alone() {
     let rootfs = Path::new("/data/distro/x.partial.1.1/rootfs");
-    let args = vec!["__unpack".into(), TAR.into(), "0".into(), "0".into()];
+    // What the unpack is given: the layer's type, the bytes and the entries spent, the bytes free.
+    let args = ["__unpack", TAR, "0", "0", "4096"].map(OsString::from);
     for copy in [false, true] {
         let argv: Vec<String> =
-            crate::sandbox::argv::to_argv(&cage(9, copy, rootfs, args.clone()).unwrap())
+            crate::sandbox::argv::to_argv(&cage(9, copy, rootfs, args.to_vec()).unwrap())
                 .iter()
                 .map(|w| w.to_string_lossy().into_owned())
                 .collect();
@@ -388,7 +389,7 @@ fn the_unpacks_cage_holds_its_binary_the_userland_and_the_tree_alone() {
             assert!(!argv.iter().any(|w| w == absent), "{absent} in {argv:?}");
         }
         assert!(
-            argv.ends_with(&["--", "/sbx", "__unpack", TAR, "0", "0"].map(String::from)),
+            argv.ends_with(&["--", "/sbx", "__unpack", TAR, "0", "0", "4096"].map(String::from)),
             "{argv:?}"
         );
     }
@@ -427,6 +428,8 @@ fn every_kind_of_member() -> Vec<u8> {
     add("dir2/y", Regular, "y", 0o644, None);
     add("dir2", Regular, "now a file", 0o644, None);
     add("locked", Regular, "l", 0o000, None);
+    add("private", Directory, "", 0o700, None);
+    add("private/tool", Regular, "#!/bin/sh\n", 0o4755, None);
     // A GNU sparse member: a mebibyte long, one byte at its middle and holes around it, the last
     // spelled as GNU tar spells it, an empty extent where the file ends.
     let mut header = tar::Header::new_gnu();
@@ -483,6 +486,18 @@ fn assert_every_kind_of_member_landed(root: &Path) {
     assert!(root.join("was").is_dir(), "a file replaced by a directory");
     assert_eq!(read("dir2"), "now a file", "a directory replaced by a file");
     assert_eq!(read("locked"), "l");
+    // The mode is put on with a call whose failure is not reported, so a filter that refused it
+    // would show here alone.
+    for (path, mode) in [
+        ("etc/os-release", 0o644),
+        ("locked", 0o600),
+        ("private", 0o700),
+        ("private/tool", 0o755),
+    ] {
+        let meta = root.join(path).symlink_metadata().unwrap();
+        let landed = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777;
+        assert_eq!(landed, mode, "{path} landed as {landed:o}");
+    }
     let sparse = std::fs::read(root.join("sparse")).unwrap();
     assert_eq!(sparse.len() as u64, SPARSE_LEN);
     assert_eq!(sparse[SPARSE_LEN as usize / 2], b's');

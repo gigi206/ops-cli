@@ -84,6 +84,12 @@ fn a_digest_is_computed_over_the_bytes_that_came_back() {
 /// The tests that provision an image ask it of the store's `provision`, which passes this client's
 /// errors on as they are.
 pub(in crate::sandbox) fn transient(e: &io::Error) -> bool {
+    let text = e.to_string();
+    // The time this client gives a fetch, or an image, is its own rule and not the network's: both
+    // refusals carry the kind of a read that timed out, and the text is what tells them from one.
+    if text == http::OUT_OF_TIME || text == out_of_fetch_time().to_string() {
+        return false;
+    }
     if matches!(
         e.kind(),
         io::ErrorKind::ConnectionReset
@@ -96,7 +102,6 @@ pub(in crate::sandbox) fn transient(e: &io::Error) -> bool {
     ) {
         return true;
     }
-    let text = e.to_string();
     ["resolving ", "connecting to ", "no complete response head "]
         .iter()
         .any(|shape| text.starts_with(shape))
@@ -175,6 +180,17 @@ fn a_registry_never_heard_from_is_told_apart_from_one_that_answered() {
         "a malformed header line from registry-1.docker.io",
     );
     assert!(!transient(&malformed), "{malformed}");
+    // Nor is the time the client gives a fetch and an image, though both refusals are of the kind a
+    // read that timed out has. Each is made where a fetch makes it.
+    let Err(spent) = http::get("https://127.0.0.1:1/v2/", &[], Instant::now()) else {
+        panic!("a fetch with no time left was answered");
+    };
+    let mut nothing = Duration::ZERO;
+    let of_the_image = spend(&mut nothing, |_| Ok(())).expect_err("an image with no time left");
+    for ours in [spent, of_the_image] {
+        assert_eq!(ours.kind(), io::ErrorKind::TimedOut, "{ours}");
+        assert!(!transient(&ours), "{ours}");
+    }
 }
 
 /// One `alpine:3.22` index, named by digest. It is deliberately not what that tag resolves to
@@ -599,6 +615,46 @@ fn a_nest_of_indexes_is_followed_only_so_deep() {
         MAX_INDEX_DEPTH + 1,
         "the level past the bound is refused before it is asked for"
     );
+}
+
+/// A document that names what it should by no digest, or that names no layer at all, is refused with
+/// what it lacks, before anything is asked for under what it wrote there.
+#[test]
+fn a_document_naming_no_usable_digest_is_refused() {
+    let image = reference::parse("oci:registry.example/team/app:1").expect("a valid reference");
+    let document = |doc: serde_json::Value| serde_json::to_vec(&doc).expect("a document");
+    let index = |digest: &str| {
+        document(serde_json::json!({
+            "manifests": [{
+                "digest": digest,
+                "platform": { "os": OS, "architecture": ARCH },
+            }],
+        }))
+    };
+    // A digest cut short, and one whose text would climb out of the directory a layer lands in.
+    for digest in [&LAYER[..70], "sha256:../../../../etc/passwd"] {
+        for (served, said) in [
+            (index(digest), "the index names a malformed digest"),
+            (manifest_naming(digest), "a layer names a malformed digest"),
+        ] {
+            let mut asked = 0;
+            let err = resolve_with(&image, |_| {
+                asked += 1;
+                Ok(served.clone())
+            })
+            .expect_err("a malformed digest is refused");
+            assert_eq!(err.to_string(), said, "{digest}");
+            assert_eq!(asked, 1, "nothing is asked for under `{digest}`");
+        }
+    }
+    for layers in [
+        serde_json::json!({ "schemaVersion": 2 }),
+        serde_json::json!({ "layers": {} }),
+    ] {
+        let err = resolve_with(&image, |_| Ok(document(layers.clone())))
+            .expect_err("a manifest without a list of layers is refused");
+        assert!(err.to_string().ends_with(" names no layers"), "{err}");
+    }
 }
 
 /// The platform manifest an index picks is held to the digest the index names, as a pin the

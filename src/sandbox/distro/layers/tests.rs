@@ -494,9 +494,11 @@ fn the_look_at_each_directory_refuses_a_directory_it_cannot_look_into() {
     fs::set_permissions(root.join("usr/locked"), fs::Permissions::from_mode(0o000)).unwrap();
     let dir = Root::open(&root).unwrap();
     let looked = dir.first_link(Path::new("usr/locked/deep/file"));
+    let resolved = safe_path(&dir, Path::new("usr/locked/deep/file"));
     fs::set_permissions(root.join("usr/locked"), fs::Permissions::from_mode(0o755)).unwrap();
     let err = looked.expect_err("a directory that cannot be looked into is not a clean path");
     assert_eq!(err.raw_os_error(), Some(libc::EACCES), "{err}");
+    assert!(resolved.is_err(), "the one resolution refuses it too");
     let err = safe_path(&dir, Path::new("usr/locked/deep/file")).err();
     assert!(err.is_none(), "unlocked again, the path is clean: {err:?}");
 }
@@ -800,6 +802,69 @@ fn a_layer_media_type_with_no_decoder_is_refused_by_name() {
     }
 }
 
+/// The spellings OCI and Docker use for a gzip layer are inflated, and so is a layer whose manifest
+/// states no type, gzip being what such a layer is.
+#[test]
+fn a_gzip_layer_is_inflated_under_each_spelling_of_its_media_type() {
+    let tmp = crate::testutil::TmpDir::new();
+    let blob = tmp.join("gzip");
+    fs::write(&blob, gzip_member(&tar_of(&[("f", Member::File("x"))]))).unwrap();
+    for media_type in [
+        "application/vnd.oci.image.layer.v1.tar+gzip",
+        "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip",
+        "application/vnd.docker.image.rootfs.diff.tar.gzip",
+        "",
+    ] {
+        let root = tmp.join(&format!("root-{}", media_type.replace('/', "_")));
+        apply(&blob, media_type, &root, &mut Budget::new())
+            .unwrap_or_else(|e| panic!("`{media_type}`: {e}"));
+        assert_eq!(
+            fs::read_to_string(root.join("f")).unwrap(),
+            "x",
+            "`{media_type}`"
+        );
+    }
+}
+
+/// A member lands with the mode the image gives it: what makes a program one that runs, and a
+/// directory one its owner alone enters. The owner's own access is added to it, a file's to be read
+/// and replaced and a directory's to be entered too, and the set-id and sticky bits are left out.
+#[test]
+fn a_member_lands_with_its_mode_and_without_its_set_id_bits() {
+    let mut builder = tar::Builder::new(Vec::new());
+    let members = [
+        ("tool", 0o755, 0o755),
+        ("text", 0o644, 0o644),
+        ("shut", 0o000, 0o600),
+        ("setuid", 0o6755, 0o755),
+        ("dir/", 0o755, 0o755),
+        ("private/", 0o700, 0o700),
+        ("group/", 0o050, 0o750),
+        ("sticky/", 0o1777, 0o777),
+    ];
+    for (path, mode, _) in members {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(if path.ends_with('/') {
+            tar::EntryType::Directory
+        } else {
+            tar::EntryType::Regular
+        });
+        header.set_mode(mode);
+        header.set_size(0);
+        builder.append_data(&mut header, path, &[][..]).unwrap();
+    }
+    let tmp = crate::testutil::TmpDir::new();
+    let root = tmp.join("root");
+    apply_tar(tmp.path(), &root, &builder.into_inner().unwrap()).expect("the layer applies");
+    for (path, _, lands) in members {
+        let mode = fs::symlink_metadata(root.join(path))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, lands, "{path}: {mode:o}");
+    }
+}
+
 #[test]
 fn a_real_image_unpacks_into_a_usable_root_filesystem() {
     // The end of the chain, against a real registry: resolve, fetch, apply. A synthetic archive
@@ -972,19 +1037,13 @@ fn a_member_with_no_final_component_that_climbs_is_still_refused() {
     }
 }
 
-/// A member an archiver spelled as contiguous or sparse is written, not dropped.
+/// A member an archiver spelled as contiguous is written, not dropped.
 ///
-/// `is_file()` answers for the `0`/`\0` types only. A `7` is a regular file on every filesystem
-/// this runs on, and a GNU sparse entry is read back with its holes filled by the tar reader, so
-/// both fell into the branch for device nodes and were skipped without a word: an image built by
-/// GNU tar with `--sparse` lost the file it declares. The witness is the same member as a plain
-/// regular file, in the same loop.
+/// `is_file()` answers for the `0`/`\0` types only, and a `7` is a regular file on every filesystem
+/// this runs on: it fell into the branch for device nodes and was skipped without a word. The
+/// witness is the same member as a plain regular file, in the same loop.
 #[test]
-fn a_contiguous_or_sparse_member_lands_like_the_regular_file_it_is() {
-    // A GNU sparse entry is covered by the predicate for the same reason and is not exercised
-    // here: a well-formed one carries header fields (`real_size`, the extent map) this fixture
-    // does not write, and the tar reader refuses the malformed header before the unpacker sees
-    // the member at all.
+fn a_contiguous_member_lands_like_the_regular_file_it_is() {
     for kind in [tar::EntryType::Continuous, tar::EntryType::Regular] {
         let tmp = crate::testutil::TmpDir::new();
         let root = tmp.join("root");
@@ -997,8 +1056,9 @@ fn a_contiguous_or_sparse_member_lands_like_the_regular_file_it_is() {
             ]),
         )
         .unwrap_or_else(|e| panic!("{kind:?} applies: {e}"));
-        assert!(
-            root.join("etc/data").is_file(),
+        assert_eq!(
+            fs::read_to_string(root.join("etc/data")).unwrap(),
+            "x",
             "{kind:?}: the member the image declares must land"
         );
     }

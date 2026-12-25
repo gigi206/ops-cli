@@ -109,6 +109,22 @@ fn something_that_is_not_gzip_is_refused_at_the_header() {
     ] {
         assert!(inflate_all(bad).is_err(), "{bad:?} is not a gzip member");
     }
+    // Long enough to hold a whole header, so what refuses them is what the header says and not
+    // where they end: a tar, a zstd frame, and a member of another compression method.
+    for (bad, said) in [
+        (&b"usr/bin/tool\0\0\0\0"[..], "not a gzip stream"),
+        (
+            &b"\x28\xb5\x2f\xfd\x04\x00\x01\x00\x00\x00\x99\xe9"[..],
+            "not a gzip stream",
+        ),
+        (
+            &b"\x1f\x8b\x01\x00\x00\x00\x00\x00\x00\x03\x03\x00"[..],
+            "gzip compression method 1 is not deflate",
+        ),
+    ] {
+        let err = inflate_all(bad).expect_err("not a gzip member");
+        assert_eq!(err.to_string(), said, "{bad:?}");
+    }
 }
 
 #[test]
