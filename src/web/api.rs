@@ -531,6 +531,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "answer" => on_data(body, data_dir, live::answer),
         "counts" => on_data(body, data_dir, counts::counts),
         "clear" => on_data(body, data_dir, counts::clear),
+        "unruled" => on_data(body, data_dir, counts::unruled),
         "start" => read(body).and_then(|args| start::start(runs, terminals, &state.kept, &args)),
         "starting" => on_data(body, data_dir, |at, seen| start::progress(at, runs, seen)),
         "attach" => on_data(body, data_dir, |at, args| {

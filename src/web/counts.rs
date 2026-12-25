@@ -8,8 +8,11 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::api::{Answer, project_key};
+use super::always::launched;
+use super::api::{Answer, project_dir, project_key};
 use super::http::Response;
+use crate::allowlist::{DefaultAction, is_request_host};
+use crate::config::{self, NetworkPolicy};
 use crate::diag;
 use crate::sandbox::egress_stats::{self, Counts, Missed};
 
@@ -62,6 +65,49 @@ fn counts_json(counts: &Counts) -> Json {
     json!({ "allow": counts.allow, "deny": counts.deny, "blocked": counts.blocked })
 }
 
+/// The most addresses [`unruled`] names.
+const UNRULED_MAX: usize = 3;
+
+/// The addresses the sessions of a project were refused and that no rule is about, the most refused
+/// first: a launch refuses them again until a person decides. One that a rule allows, denies or
+/// mutes is a decision taken, and one no rule can name would stay here for good.
+pub(super) fn unruled(data_dir: &Path, args: &Of) -> Answer {
+    let settings = config::load(&project_dir(&args.project)?);
+    let counted = egress_stats::by_app(&data_dir.join("egress"), &project_key(&args.project)?);
+    let mut found = Vec::new();
+    for (app, tally) in counted {
+        // An app the settings no longer hold is not launched.
+        if app
+            .as_ref()
+            .is_some_and(|app| !settings.apps.contains_key(app))
+        {
+            continue;
+        }
+        let NetworkPolicy::Allowlist(policy) = launched(settings.clone(), app.as_deref()).network
+        else {
+            continue;
+        };
+        if policy.default_action() != DefaultAction::Deny {
+            continue;
+        }
+        let open = |host: &str| is_request_host(host) && !policy.speaks_of(host);
+        let hosts = tally.hosts.into_iter();
+        found.extend(
+            hosts
+                .filter(|(host, counts)| counts.deny > 0 && open(host))
+                .map(|(host, counts)| (counts.deny, host, app.clone())),
+        );
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| (&a.1, &a.2).cmp(&(&b.1, &b.2))));
+    let hosts = found.iter().take(UNRULED_MAX).map(|(times, host, app)| {
+        json!({ "host": diag::visible(host), "app": app.as_deref().map(diag::visible), "times": times })
+    });
+    Ok(json!({
+        "hosts": hosts.collect::<Vec<_>>(),
+        "more": found.len().saturating_sub(UNRULED_MAX),
+    }))
+}
+
 /// Clear the counters [`counts`] shows, as `sbx net stats --reset` does it, and name the files that
 /// were not cleared.
 pub(super) fn clear(data_dir: &Path, args: &Of) -> Answer {
@@ -84,6 +130,7 @@ pub(super) fn clear(data_dir: &Path, args: &Of) -> Answer {
 pub(super) mod tests {
     use std::os::fd::AsRawFd as _;
 
+    use super::super::api::tests::Desk;
     use super::super::live::tests::Machine;
     use super::*;
     use crate::sandbox::egress_stats::{EgressStats, StatKind};
@@ -270,5 +317,91 @@ pub(super) mod tests {
                     .contains("nothing is kept of its sessions")
             );
         }
+    }
+
+    /// The addresses told of the project of `desk`, with the app that asked and how many times.
+    fn unnamed(desk: &Desk, machine: &Machine) -> (Vec<String>, u64) {
+        let said = machine.get("unruled", json!({ "project": desk.project() }));
+        let line = |row: &Json| {
+            let app = row["app"].as_str().unwrap_or("-");
+            format!("{} {app} x{}", row["host"].as_str().unwrap(), row["times"])
+        };
+        let hosts = said["hosts"].as_array().unwrap().iter().map(line).collect();
+        (hosts, said["more"].as_u64().unwrap())
+    }
+
+    /// What a rule is about, whatever it says, is a decision taken. Each app is judged by its own
+    /// rules, and an address no rule can name could never leave the list.
+    #[test]
+    fn an_address_is_told_as_refused_until_a_rule_is_about_it() {
+        let desk = Desk::new();
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        let machine = Machine::on(&desk.project());
+        let (data, project) = (machine.data.path(), desk.project());
+        let no = StatKind::Deny;
+        let asked = [
+            ("a.test", no),
+            ("b.test", no),
+            ("b.test", no),
+            ("no name", no),
+        ];
+        counted(data, &project, Some("demo"), &asked);
+        counted(
+            data,
+            &project,
+            None,
+            &[("a.test", no), ("a.test", no), ("a.test", no)],
+        );
+        counted(
+            data,
+            &project,
+            None,
+            &[("c.test", StatKind::Allow), ("d.test", StatKind::Blocked)],
+        );
+        counted(data, &project, Some("lost"), &[("e.test", no)]);
+        let rules = |text: &str| {
+            desk.approved(&format!("[network]\nmode = \"deny\"\n{text}"));
+            unnamed(&desk, &machine).0
+        };
+        assert_eq!(
+            rules(""),
+            ["a.test - x3", "b.test demo x2", "a.test demo x1"]
+        );
+        let one = "allow = [\"{GET} https://a.test/only\"]\n";
+        assert_eq!(rules(one), ["b.test demo x2"]);
+        assert_eq!(rules("deny = [\"*.test\"]\n"), Vec::<String>::new());
+        assert_eq!(
+            rules("mute = [\"b.test\"]\n"),
+            ["a.test - x3", "a.test demo x1"]
+        );
+        let app = "[app.demo.network]\nmode = \"deny\"\ndeny = [\"b.test\"]\n";
+        assert_eq!(rules(app), ["a.test - x3", "a.test demo x1"]);
+        // Rules that ask leave the next request to a person, and the others refuse nothing.
+        for mode in ["ask", "allow", "none", "shared"] {
+            desk.approved(&format!("[network]\nmode = \"{mode}\"\n"));
+            assert_eq!(unnamed(&desk, &machine).0, Vec::<String>::new(), "{mode}");
+        }
+        // Rules that wait for an approval decide nothing: the overview tells what applies without
+        // them, and so does this.
+        desk.write_global("config.toml", "[network]\nmode = \"deny\"\n");
+        let waiting = "[network]\nmode = \"allow\"\nallow = [\"b.test\"]\n";
+        std::fs::write(desk.config(), waiting).unwrap();
+        assert_eq!(desk.trust_word(), "changed");
+        assert_eq!(unnamed(&desk, &machine).0, rules(""));
+    }
+
+    #[test]
+    fn the_most_refused_addresses_are_told_and_the_others_counted() {
+        let desk = Desk::new();
+        desk.approved("[network]\nmode = \"deny\"\n");
+        let machine = Machine::on(&desk.project());
+        let hosts: Vec<_> = (0..5).map(|n| format!("h{n}.test")).collect();
+        let asked: Vec<_> = hosts
+            .iter()
+            .map(|host| (host.as_str(), StatKind::Deny))
+            .collect();
+        counted(machine.data.path(), &desk.project(), None, &asked);
+        let (told, more) = unnamed(&desk, &machine);
+        assert_eq!((told.len(), more), (UNRULED_MAX, 2));
     }
 }

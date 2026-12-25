@@ -1495,8 +1495,43 @@ function drawSums(view, scope) {
   return h("div", { class: "sums" }, sums.map(([label, section, text]) => h("a", { href: linkTo(scope, section) }, h("b", {}, label), h("span", {}, text))));
 }
 
+/** What the sandboxes of the project were refused that no rule is about, for the person to decide. */
+function drawUnruled({ hosts, more }) {
+  if (!hosts.length) return null;
+  const id = freshId();
+  const line = ({ host, app, times }) => {
+    const to = `https://${host.includes(":") ? `[${host}]` : host}`;
+    return h("li", {},
+      h("span", {}, h("code", {}, host), h("small", {}, `Refused ${count(times, "time")}${app ? ` in ${app}` : ""}`)),
+      h("a", { class: "button", "aria-label": `Check it: ${host}${app ? ` in ${app}` : ""}`, href: `#/checks/site/${enc(app || "-")}/${enc(to)}` }, "Check it"),
+      h("a", { class: "button", "aria-label": `Set a rule: ${host}${app ? ` in ${app}` : ""}`, href: linkTo(app ? scopeOfApp(app) : { kind: "project" }, "network") }, "Set a rule"));
+  };
+  return h("section", { class: "notice named", "aria-labelledby": id },
+    h("h2", { id }, "Refused by default"),
+    h("p", {}, "No rule is about these addresses. Allow, deny or mute one, and it leaves this list."),
+    h("ul", {}, hosts.map(line)),
+    more > 0 && h("p", {}, h("a", { href: "#/connections" }, `See ${more} more among the connections`)));
+}
+
+/** Tell on the overview what waits for an answer in this project. What waits in another is in the
+ * top bar alone, with what a session whose project is not known asks. */
+function drawAsked() {
+  const box = $(".page .awaits");
+  if (!box || !live) return;
+  const waiting = [...parkedCards().values()].filter(({ session }) => sessionOf(session)?.project === project);
+  const rows = waiting.slice(0, 3).map(({ session, to, program }) => [to, nameOf(session), Boolean(program)]);
+  redraw(box, [rows, waiting.length], () => waiting.length > 0 && h("section", { class: "notice waits named", "aria-label": "Waiting for your answer" },
+    h("h2", {}, "Waiting for your answer"),
+    h("ul", {}, rows.map(([to, name, program]) => h("li", {}, h("span", {}, h("code", {}, to), h("small", {}, `${name} ${program ? "stopped before it starts it" : "asks to reach it"}`))))),
+    h("a", { class: "button", href: "#/requests" }, waiting.length > rows.length ? `Answer all ${waiting.length}` : "Answer")));
+}
+
 async function drawHome() {
-  const view = await call("effective", { project });
+  const [view, unruled] = await Promise.all([
+    call("effective", { project }),
+    // The page is of what a sandbox gets, and is shown without what an earlier one was refused.
+    call("unruled", { project }).catch(() => ({ hosts: [] })),
+  ]);
   const warnings = [...new Set([...overview.warnings, ...view.warnings])];
   return [
     h("div", { class: "titled" }, h("h1", {}, project.split("/").pop() || "/"), h("a", { class: "button", href: "#/start" }, "Start a session")),
@@ -1505,6 +1540,8 @@ async function drawHome() {
       h("h2", {}, overview.trust === "changed" ? "This project's settings changed since you approved them" : "This project's settings wait for your approval"),
       h("p", {}, overview.trust === "changed" ? "A launch stops until you approve them again. Below is what applies without them." : "Until then sbx sets aside what they ask for. Below is what applies without them."),
       h("a", { class: "button", href: "#/trust" }, "Review them")),
+    h("div", { class: "awaits" }),
+    drawUnruled(unruled),
     h("div", { class: "two" },
       h("div", {},
         drawSums(view, { kind: "project" }),
@@ -1883,6 +1920,7 @@ function drawLive() {
   drawWaiting();
   drawMoved();
   drawRunning();
+  drawAsked();
   terminalHead?.();
   const box = $(".live");
   if (!box) return;

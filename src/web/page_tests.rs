@@ -1090,6 +1090,51 @@ fn the_time_line_of_a_session_goes_to_a_time() {
     }
 }
 
+/// The overview names what waits for a person in its project, and the addresses refused that no rule
+/// is about. What waits in another project is counted in the top bar, and is not named there.
+#[test]
+fn the_overview_names_what_waits_and_what_no_rule_is_about() {
+    let mut machine = None;
+    let mut other = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.approved("[network]\nmode = \"deny\"\n");
+        let machine = machine.insert(Machine::on(&desk.project()));
+        let data = machine.data.path();
+        let asked = [("api.test", StatKind::Deny), ("api.test", StatKind::Deny)];
+        counted(data, &desk.project(), Some("demo"), &asked);
+        other = Some(desk.config_dir());
+        data.into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    let asks = "(document.querySelector('.awaits')?.innerText ?? 'no page')";
+    stage.browser.reads("No rule is about these addresses.");
+    stage.browser.reads("Refused 2 times in demo");
+    assert_eq!(stage.browser.tells(asks), "");
+
+    let _waiting = machine.request("GET", "/v1");
+    stage
+        .browser
+        .until(&format!("{asks}.includes('asks to reach it')"));
+    for (width, dark) in [(1280, false), (375, true)] {
+        stage.browser.sized(width, 820, dark);
+        assert_eq!(stage.browser.wrong(), Vec::<String>::new(), "at {width}");
+    }
+    stage.browser.presses("Set a rule: api.test in demo");
+    stage
+        .browser
+        .until("location.hash === '#/edit/app/demo/network'");
+
+    // The same session, of another project. The page has read it once it tells the app runs there.
+    drop(registered(machine.data.path(), &other.unwrap()));
+    stage.browser.goes("#/");
+    stage.browser.reads("1 running elsewhere");
+    stage.browser.reads("1 waiting");
+    stage.browser.until(&format!("{asks} === ''"));
+}
+
 /// A change of the network rules is tried on what the sessions of the project asked for, before it
 /// is saved. A change of anything else has nothing to try.
 #[test]

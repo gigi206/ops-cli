@@ -641,6 +641,12 @@ dialog > input:focus { outline: none; border-color: var(--line-strong); }
 .tried span { color: var(--muted); font-size: 0.9rem; }
 .rule .carried { margin-top: 0.4rem; padding: 0.6rem 0.9rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 
+.named ul { justify-self: stretch; }
+.named li { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.4rem 0; }
+.named li > span { flex: 1 1 14rem; min-width: 0; }
+.named small { display: block; color: var(--muted); }
+.awaits:empty { display: none; }
+
 /* A terminal: rows of one height and columns of one width, whatever font has the character. */
 .terminal { --line: 1.3em; flex: 1; min-width: 0; position: relative; overflow: hidden auto; overscroll-behavior: contain; padding: 0.7rem 0.9rem; border-radius: var(--radius); background: var(--stone); color: var(--stone-ink); font: 400 0.87rem/1.3 var(--mono); font-variant-ligatures: none; font-kerning: none; scrollbar-color: var(--stone-line) transparent; cursor: text; }
 .terminal.on { box-shadow: 0 0 0 2px var(--edge); }

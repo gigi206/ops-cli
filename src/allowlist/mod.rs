@@ -2141,6 +2141,20 @@ impl EgressPolicy {
         self.mute.iter().any(|r| r.matches_mute(&req, &method))
     }
 
+    /// Whether a rule here is about `host`: one that allows it, denies it or mutes it, on whichever
+    /// port, path, method or transport. A `re:` pattern is tried on the root of the host alone.
+    /// For labelling, never for a verdict: it tells a host somebody took a decision on from one the
+    /// default action answered for.
+    pub(crate) fn speaks_of(&self, host: &str) -> bool {
+        let req = Request::new(host, 443, "/");
+        let about = |rule: &Rule| match &rule.kind {
+            RuleKind::Url { host, .. } => *host == req.host,
+            kind => kind.matches_any_port(&req),
+        };
+        let rules = self.allow.iter().chain(&self.deny).chain(&self.mute);
+        rules.into_iter().any(about)
+    }
+
     /// Whether a request to `host`:`port` for `path` is permitted: it must match some
     /// allow rule and no deny rule — **deny always wins**. A thin bool view over
     /// [`Self::explain`], for the verb `GET` (these tests exercise method-agnostic rules).

@@ -955,11 +955,18 @@ pub(crate) fn aggregate(egress_dir: &Path, project: &str, app: Option<&str>) -> 
 /// The apps `project` holds counters of, in the order of their names, as far as they can be read:
 /// [`aggregate`] tells what cannot.
 pub(crate) fn apps(egress_dir: &Path, project: &str) -> std::collections::BTreeSet<String> {
+    by_app(egress_dir, project).into_keys().flatten().collect()
+}
+
+/// What [`aggregate`] sums for `project`, by the app its sessions ran, `None` for those that ran
+/// none, as far as it can be read.
+pub(crate) fn by_app(egress_dir: &Path, project: &str) -> BTreeMap<Option<String>, Tally> {
     let (sessions, _) = session_files(egress_dir, project, None);
-    sessions
-        .into_iter()
-        .filter_map(|(_, session)| session.app)
-        .collect()
+    let mut apps = BTreeMap::<_, Tally>::new();
+    for (_, session) in sessions {
+        apps.entry(session.app).or_default().merge(&session.tally);
+    }
+    apps
 }
 
 /// Delete every session file matching `project` (and `app`, when given), returning how many were

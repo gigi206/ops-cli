@@ -45,7 +45,8 @@ and for a group the global settings, the profiles, the bundles and this project.
 project's own `[app.<name>]` is not looked for, and neither is a group that another project names.
 
 The overview and the list of apps tell what each app starts and how many sessions of it run now. Each
-has a button to start it and one to upgrade it.
+has a button to start it and one to upgrade it. The overview also names what waits for your answer in
+this project, and the addresses refused that [no rule is about](#connections).
 
 `Ctrl+K` finds a setting by its name, its key or what it does. It also finds a page, an app, a
 session that runs, and what can be done from anywhere, such as starting an app or opening another
@@ -489,6 +490,10 @@ rules say. The most asked for comes first. The list is kept to one app, to what 
 stopped, or to the addresses that hold a text.
 
 - **Check it**, beside an address that was refused, opens the [Checks](#checks) on it.
+- The overview names the three most refused addresses that no rule is about, those of the project's
+  apps included. One leaves that list once a rule allows it, denies it or
+  [mutes](../networking/observability#muting-noisy-refusals-network-mute-selinux-dontaudit) it.
+  Nothing is listed where the rules ask you, or refuse nothing by default.
 - The counts outlive the sessions. **Clear the counters** forgets them, for the project or for the
   app the list is on, after a confirmation. A session that still runs keeps its own, which show
   again at its next request.
