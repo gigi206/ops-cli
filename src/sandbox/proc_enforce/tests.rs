@@ -2339,6 +2339,203 @@ fn a_path_only_open_of_a_missing_name_makes_nothing() {
     assert!(!made.exists(), "and nothing is left under the name");
 }
 
+/// A default ACL on `dir`, `entries` being the tag and permissions of each of its entries that names
+/// no user or group. `false` on a file system that keeps none.
+fn default_acl(dir: &Path, entries: &[(u16, u16)]) -> bool {
+    // The version, then each entry's tag, permissions and identity, little-endian.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm) in entries {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(u32::MAX.to_le_bytes());
+    }
+    let dir = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).expect("a fixture path");
+    // SAFETY: both names are live and NUL-terminated, and `acl` is live for its length.
+    unsafe {
+        libc::setxattr(
+            dir.as_ptr(),
+            c"system.posix_acl_default".as_ptr(),
+            acl.as_ptr().cast(),
+            acl.len(),
+            0,
+        ) == 0
+    }
+}
+
+/// An open that asks for a file to be created ends under a scan as it does without one: with the
+/// errno the kernel refuses it with, and with the permissions the kernel gives the file, which a
+/// default ACL of the directory decides in place of the caller's umask.
+///
+/// The same payload runs without a supervisor and under one, each in a directory of its own, and
+/// what it prints is compared. What it is expected to print is written down too, so that a host
+/// where nothing is refused is told apart from a match.
+#[test]
+fn a_creation_ends_under_a_scan_as_the_kernel_ends_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(python) = ["/usr/bin/python3", "/bin/python3"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+    else {
+        skip_incapable!("CREATION-ERRNO: skipping, no python3 on this host");
+        return;
+    };
+    let payload = "import errno, os, sys\n\
+         os.umask(0o022)\n\
+         for name in sys.argv[2:]:\n\
+         \x20   flags = os.O_CREAT | (os.O_RDONLY if name.startswith('there') else os.O_WRONLY)\n\
+         \x20   flags |= os.O_DIRECTORY if name.endswith('+dir') else 0\n\
+         \x20   at = 'n' * 300 if name == 'long' else name.removesuffix('+dir')\n\
+         \x20   path = os.path.join(sys.argv[1], at)\n\
+         \x20   try:\n\
+         \x20       mode = os.fstat(os.open(path, flags, 0o666)).st_mode & 0o7777\n\
+         \x20       print(name, oct(mode)[2:])\n\
+         \x20   except OSError as e:\n\
+         \x20       print(name, errno.errorcode[e.errno])\n";
+    let tmp = TmpDir::new();
+    let fixture = |name: &str| {
+        let dir = tmp.path().join(name);
+        for sub in ["shut", "sealed", "there", "less", "more"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join("file"), "").unwrap();
+        // The owner's, the group's, the mask and the others' entries, by tag (`acl(5)`).
+        let acls = default_acl(&dir.join("less"), &[(0x01, 7), (0x04, 5), (0x20, 0)])
+            && default_acl(
+                &dir.join("more"),
+                &[(0x01, 7), (0x04, 7), (0x10, 7), (0x20, 0)],
+            );
+        for (sub, mode) in [("shut", 0o555), ("sealed", 0o000)] {
+            std::fs::set_permissions(dir.join(sub), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        (dir, acls)
+    };
+    let (plain, acls) = fixture("plain");
+    let (scanned, _) = fixture("scanned");
+    let privileged = std::fs::read_dir(plain.join("sealed")).is_ok();
+    let mut cases = vec![
+        ("absent/new", "ENOENT"),
+        ("file/new", "ENOTDIR"),
+        ("long", "ENAMETOOLONG"),
+        ("there", "EISDIR"),
+        ("new", "644"),
+    ];
+    // A directory asked for and created at once: which errno depends on the kernel's version.
+    let either = ["there+dir", "none+dir"];
+    cases.extend(either.map(|name| (name, "")));
+    if privileged {
+        skip_incapable!("CREATION-ERRNO: skipping the closed directories, this user writes any");
+    } else {
+        cases.extend([("shut/new", "EACCES"), ("sealed/new", "EACCES")]);
+    }
+    if acls {
+        cases.extend([("less/new", "640"), ("more/new", "660")]);
+    } else {
+        skip_incapable!("CREATION-ERRNO: skipping the default ACLs, none is kept here");
+    }
+    let (names, plain_at, scanned_at) = (
+        cases.iter().map(|(name, _)| *name),
+        plain.to_str().unwrap(),
+        scanned.to_str().unwrap(),
+    );
+    let args = |dir| {
+        let mut args = vec![python, "-I", "-c", payload];
+        args.push(dir);
+        args.extend(names.clone());
+        args
+    };
+    let unscanned = args(plain_at);
+    let kernel = std::process::Command::new(unscanned[0])
+        .args(&unscanned[1..])
+        .output()
+        .unwrap();
+    let kernel = String::from_utf8_lossy(&kernel.stdout).into_owned();
+    let (code, under_scan) =
+        run_with_open_lens(&args(scanned_at), &[r"sk-[A-Za-z0-9]{12,}"], &scanned);
+    for dir in [&plain, &scanned] {
+        for sub in ["shut", "sealed"] {
+            std::fs::set_permissions(dir.join(sub), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+    }
+    assert_eq!(kernel.lines().count(), cases.len(), "{kernel}");
+    for (line, (name, end)) in kernel.lines().zip(&cases) {
+        let wanted = format!("{name} {end}");
+        assert!(
+            line.starts_with(&wanted),
+            "{wanted}, and the kernel said: {line}"
+        );
+    }
+    assert_eq!(
+        code,
+        Some(0),
+        "the payload must run to the end: {under_scan}"
+    );
+    assert_eq!(under_scan, kernel, "left: under a scan, right: without");
+}
+
+/// Why a creation failed is passed on where the cage would have met the same reason, and not where it
+/// is this process's own: a descriptor table that is full here is not full in the cage.
+#[test]
+fn a_creation_is_refused_for_a_reason_the_cage_shares() {
+    let shared = [
+        libc::EACCES,
+        libc::ENOSPC,
+        libc::EDQUOT,
+        libc::ENAMETOOLONG,
+        libc::EINVAL,
+    ];
+    let passed_on =
+        shared.map(|e| matches!(creation_refused(e), Creation::Refused(told) if told == e));
+    assert_eq!(passed_on, [true; 5], "of {shared:?}");
+    for own in [libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
+        assert!(matches!(creation_refused(own), Creation::Declined), "{own}");
+    }
+}
+
+/// The devices that belong to whoever opens them are told by their number, and an ordinary one is
+/// not taken for one.
+#[test]
+fn a_device_that_belongs_to_its_opener_is_told_by_its_number() {
+    for (device, openers) in [
+        ("/dev/tty", true),
+        ("/dev/net/tun", true),
+        ("/dev/fuse", true),
+        ("/dev/null", false),
+        ("/dev/urandom", false),
+    ] {
+        let Ok(meta) = std::fs::metadata(device) else {
+            skip_incapable!("skipping {device}: not on this host");
+            continue;
+        };
+        assert_eq!(is_the_openers_device(&meta), openers, "{device}");
+    }
+}
+
+/// An open that lands on a file of a cgroup hierarchy is left to the caller, whose identity and
+/// cgroup namespace the kernel reads from the descriptor. An exclusive creation of a name that is
+/// there is answered here without a notification descriptor, which tells one from the other.
+#[test]
+fn an_open_that_lands_on_a_cgroup_file_is_left_to_the_caller() {
+    let serve = |named: &Path| {
+        let mut req: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+        req.pid = std::process::id();
+        req.data.nr = libc::SYS_openat as libc::c_int;
+        req.data.args[2] = (libc::O_CREAT | libc::O_EXCL) as u64;
+        let probe = o_path_probe(named);
+        serve_open(-1, &req, libc::AT_FDCWD, "named", Some(probe))
+    };
+    let dir = TmpDir::new();
+    let ordinary = dir.join("ordinary");
+    std::fs::write(&ordinary, "").unwrap();
+    assert!(serve(&ordinary), "answered `EEXIST` here");
+    let file = Path::new("/sys/fs/cgroup/cgroup.controllers");
+    if !file.exists() {
+        skip_incapable!("skipping a cgroup file: no cgroup v2 hierarchy on this host");
+        return;
+    }
+    assert!(!serve(file), "left to the caller");
+}
+
 /// `O_PATH` on a socket succeeds: it opens nothing, so the `ENXIO` an ordinary open meets is not
 /// its answer.
 #[test]

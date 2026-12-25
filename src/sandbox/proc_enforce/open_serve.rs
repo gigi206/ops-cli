@@ -5,16 +5,33 @@
 //! nothing about content, only how a verdict already formed is delivered to the cage.
 
 use std::io;
-use std::os::fd::AsFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::time::Duration;
 
-use super::cagepath::{PROC_SUPER_MAGIC, caller_umask, open_target_path};
+use super::cagepath::{
+    CGROUP_SUPER_MAGIC, CGROUP2_SUPER_MAGIC, PROC_SUPER_MAGIC, caller_umask, open_target_path,
+};
 use super::notify::{notif_id_valid, notif_of, respond_errno, respond_with_fd};
 use super::open_lens::{OpenLens, ends_on_a_link, errno_describes_the_file, vouched_probe};
 use super::target::{open_flags, open_mode, open_resolve};
 
-/// The device number of `/dev/tty`, the terminal of whichever process opens it (`tty(4)`).
-const OPENERS_TERMINAL: u64 = libc::makedev(5, 0);
+/// The character devices whose descriptor belongs to whichever process opened them, by number:
+///
+/// - `/dev/tty`, the opener's own terminal (`tty(4)`);
+/// - `/dev/net/tun`, bound to the opener's network: a descriptor opened on the host attaches to a
+///   tunnel of the host's that belongs to the user, which the cage's network does not have;
+/// - `/dev/fuse`, which mounts in the opener's user namespace and in no other.
+const OPENERS_DEVICES: [u64; 3] = [
+    libc::makedev(5, 0),
+    libc::makedev(10, 200),
+    libc::makedev(10, 229),
+];
+
+/// Whether `meta` is of a device in [`OPENERS_DEVICES`].
+pub(super) fn is_the_openers_device(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    meta.file_type().is_char_device() && OPENERS_DEVICES.contains(&meta.rdev())
+}
 
 /// Serve one allowed open from the descriptor the supervisor already holds, rather than letting the
 /// syscall run again.
@@ -32,8 +49,8 @@ const OPENERS_TERMINAL: u64 = libc::makedev(5, 0);
 /// the walk at this process's root — which is what the vouching is for.
 ///
 /// That holds for an object whose open gives the same thing to everyone the permissions let through.
-/// Two kinds answer for whoever opens them, whatever mount they sit on, and are not served: the files
-/// of a procfs, and `/dev/tty`.
+/// Three kinds answer for whoever opens them, whatever mount they sit on, and are not served: the
+/// files of a procfs, those of a cgroup hierarchy, and the devices of [`OPENERS_DEVICES`].
 ///
 /// Returns `false` when the call cannot be served this way, leaving the caller to answer `CONTINUE`
 /// — which is the pre-existing behaviour, and with it the pre-existing race.
@@ -58,9 +75,15 @@ pub(super) fn serve_open(
     // like any other. Whatever the flags ask: a directory lists what its opener may see, and one
     // held through `O_PATH` is where the next walk starts.
     //
+    // A file of a cgroup hierarchy is the same: the kernel moves a process, or refuses to, by the
+    // identity and the cgroup namespace its `cgroup.procs` was opened under.
+    //
     // The answer is `CONTINUE`, with the second walk of the path that comes with it: the window a
     // caller already opens by setting a `resolve` bit on an `openat2`, below, and no wider.
-    if crate::storage::fs_magic_of(probe.as_fd()) == Some(PROC_SUPER_MAGIC) {
+    if matches!(
+        crate::storage::fs_magic_of(probe.as_fd()),
+        Some(PROC_SUPER_MAGIC | CGROUP_SUPER_MAGIC | CGROUP2_SUPER_MAGIC)
+    ) {
         return false;
     }
     let Some(flags) = open_flags(
@@ -75,6 +98,12 @@ pub(super) fn serve_open(
     // `O_TMPFILE` names a directory and asks for a new unnamed inode under it. There is no existing
     // file to serve, and the probe is not it.
     if flags & libc::O_TMPFILE == libc::O_TMPFILE {
+        return false;
+    }
+    // Asked to create and to open a directory at once, the kernel opens nothing, whatever is there,
+    // and the errno it says so with is its own.
+    let created_directory = libc::O_CREAT | libc::O_DIRECTORY;
+    if flags & (created_directory | libc::O_PATH) == created_directory {
         return false;
     }
     // An `openat2` may ask for a stricter walk than the one this supervisor performed: the probe
@@ -175,7 +204,7 @@ pub(super) fn serve_open(
     let reopen = (flags & !libc::O_CREAT & !libc::O_NOFOLLOW) | libc::O_CLOEXEC;
     let cloexec = flags & libc::O_CLOEXEC != 0;
 
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::fs::FileTypeExt;
     let Ok(meta) = probe.metadata() else {
         return false;
     };
@@ -186,16 +215,23 @@ pub(super) fn serve_open(
     // the flag as the cage asked.
     let o_path = flags & libc::O_PATH != 0;
 
+    // The kernel creates no directory by this flag, and says so of one that is there.
+    if meta.is_dir() && !o_path && flags & libc::O_CREAT != 0 {
+        respond_errno(notif_fd, req.id, libc::EISDIR);
+        return true;
+    }
+
     // `/dev/tty` is no file of its own: opening it reaches the controlling terminal of whoever
     // opens it. Reopened here, that is the terminal sbx was launched from, which the cage runs in a
     // session of its own to be kept away from: the descriptor handed over would let it read what is
     // typed there and write to it. So the call runs in the cage, where the kernel answers it with
-    // the cage's own terminal, or with `ENXIO` where it has none.
+    // the cage's own terminal, or with `ENXIO` where it has none. The others of its kind are the
+    // opener's for reasons of their own ([`OPENERS_DEVICES`]).
     //
     // Told by the device number, so the name it was reached under does not matter. The answer is
     // `CONTINUE`, with the second walk of the path that comes with it: the window a caller already
     // opens by setting a `resolve` bit on an `openat2`, above, and no wider than that one.
-    if kind.is_char_device() && !o_path && meta.rdev() == OPENERS_TERMINAL {
+    if !o_path && is_the_openers_device(&meta) {
         return false;
     }
 
@@ -287,6 +323,9 @@ pub(super) enum Creation {
     /// The open asked for a stricter path walk than this supervisor performs. Nothing was made and
     /// nothing was answered, and the real syscall has to run.
     Restricted,
+    /// Nothing was made, for a reason that is the file's own and not this supervisor's: the errno the
+    /// kernel would have given the cage. Nothing was answered.
+    Refused(libc::c_int),
     /// Nothing was made, and nothing was answered.
     Declined,
 }
@@ -321,7 +360,7 @@ pub(super) fn serve_creation(
     dirfd: libc::c_int,
     path: &str,
 ) -> Creation {
-    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::os::unix::io::FromRawFd;
     let (Some(flags), Some(mode)) = (
         open_flags(
             req.pid,
@@ -399,29 +438,37 @@ pub(super) fn serve_creation(
     let Some(umask) = caller_umask(req.pid) else {
         return Creation::Declined;
     };
-    let wanted = mode as libc::c_uint & !umask;
+    // In a directory with a default ACL the kernel takes the file's permissions from the ACL and the
+    // mode asked for, and no umask counts, the cage's or this process's.
+    let by_acl = has_default_acl(&parent);
+    let wanted = if by_acl {
+        mode as libc::c_uint
+    } else {
+        mode as libc::c_uint & !umask
+    };
     // Ours is always close-on-exec; what the cage's copy carries is set on the response.
     let asked = flags | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
     // SAFETY: parent is a live directory descriptor and cbase a live NUL-terminated name.
     let made = unsafe { libc::openat(parent.as_raw_fd(), cbase.as_ptr(), asked, wanted) };
     if made < 0 {
-        let e = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let e = last_errno();
         return if e == libc::EEXIST {
             Creation::Exists
         } else {
-            Creation::Declined
+            creation_refused(e)
         };
     }
     // The supervisor's own umask was subtracted by the kernel a moment ago, so the file may have
     // landed narrower than the cage asked. `fchmod` is not umask-governed and settles it exactly.
     // Widening rather than narrowing, and only after `O_EXCL` proved the file is this call's, so the
-    // window before it is the narrower mode and never a wider one.
+    // window before it is the narrower mode and never a wider one. Under a default ACL the kernel
+    // has settled it already, and setting it again would undo what the ACL took away or gave.
     // A file left narrower than asked is not handed over: it is undone below like one the kernel
     // would not take.
     // SAFETY: made is a fresh owned descriptor; the File takes sole ownership and closes it.
     let made = unsafe { std::fs::File::from_raw_fd(made) };
     // SAFETY: made is this call's live descriptor, and fchmod only alters its mode bits.
-    let ok = unsafe { libc::fchmod(made.as_raw_fd(), wanted as libc::mode_t) } == 0
+    let ok = (by_acl || unsafe { libc::fchmod(made.as_raw_fd(), wanted as libc::mode_t) } == 0)
         && respond_with_fd(
             notif_fd,
             req.id,
@@ -447,6 +494,39 @@ pub(super) fn serve_creation(
         Creation::Unmade
     } else {
         Creation::Exists
+    }
+}
+
+/// What a creation that failed with `errno` comes to. The cage is told a reason that is the file's
+/// own ([`errno_describes_the_file`]), that the name or the flags are ones no file is made with, or
+/// that the file system or the user's quota is full, which this supervisor shares with the cage. One
+/// that is this process's own is not passed on.
+pub(super) fn creation_refused(errno: libc::c_int) -> Creation {
+    let asked = matches!(errno, libc::EINVAL | libc::ENAMETOOLONG);
+    let full = matches!(errno, libc::ENOSPC | libc::EDQUOT);
+    if asked || full || errno_describes_the_file(errno) {
+        Creation::Refused(errno)
+    } else {
+        Creation::Declined
+    }
+}
+
+/// Whether the directory `dir` is held on has a default ACL, which decides the permissions of what
+/// is made in it (`acl(5)`). Read by its `/proc` link: the descriptor is an `O_PATH` one, which
+/// `fgetxattr` does not take.
+fn has_default_acl(dir: &std::fs::File) -> bool {
+    let Ok(by_fd) = std::ffi::CString::new(format!("/proc/self/fd/{}", dir.as_raw_fd())) else {
+        return false;
+    };
+    // SAFETY: both names are live and NUL-terminated; a zero length asks for the size alone and
+    // writes nothing.
+    unsafe {
+        libc::getxattr(
+            by_fd.as_ptr(),
+            c"system.posix_acl_default".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        ) > 0
     }
 }
 
@@ -485,7 +565,6 @@ pub(super) fn unlink_if_still(
 /// supervisor would be ended by the `SIGHUP` that closing it sends. The kernel keeps the flag on no
 /// description, so the descriptor the cage receives is the same either way.
 fn reopen_probe(probe: &std::fs::File, flags: libc::c_int) -> libc::c_int {
-    use std::os::unix::io::AsRawFd;
     let by_fd = format!("/proc/self/fd/{}", probe.as_raw_fd());
     let Ok(c) = std::ffi::CString::new(by_fd) else {
         return -1;

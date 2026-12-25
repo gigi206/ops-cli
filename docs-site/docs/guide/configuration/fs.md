@@ -791,7 +791,11 @@ only the ones that hold a file. That breadth is the point rather than thoroughne
 the cage chooses what its path names **first**, so any shape `sbx` could not answer for would be the
 shape to name. A pipe, a device and a socket are each served or replied to on their own terms, and a
 path that is not there is answered with the same error the cage would have received, rather than
-being looked up a second time once something has been moved into place behind it.
+being looked up a second time once something has been moved into place behind it. A file the cage
+creates is made for it, with the permissions it would have had, and one it could not have created is
+refused for the reason the kernel gives. One answer differs: an open that creates, on a symbolic
+link whose target is missing, fails with "no such file or directory", where the kernel would create
+the target, or refuse the link itself to an open that is exclusive or follows none.
 
 Four gaps are left, and the last three **are** shapes a cage can arrange.
 
@@ -820,16 +824,19 @@ The third is `/dev/tty`. That name is the terminal of **whoever opens it**, so a
 performed would hand the cage the terminal `sbx` was launched from: what you type there, and a way to
 write to it. `sbx` therefore leaves this one open to the cage's own system call, which reaches the
 cage's private terminal in an interactive session and fails with "no such device" where the cage has
-none. The second walk comes with it, as it does for a restricted `openat2`.
+none. The second walk comes with it, as it does for a restricted `openat2`. Two devices a
+[`[devices]`](devices) grant can add are left to the cage in the same way: `/dev/net/tun`, which
+belongs to the network of whoever opens it, and `/dev/fuse`, which belongs to their user namespace.
 
 A terminal named outright (`/dev/pts/<n>`) is served like any other device, except that an open
 `sbx` serves makes it nobody's controlling terminal. A program that starts a session of its own
 takes its terminal with `TIOCSCTTY`, as `login_tty(3)` does, rather than by opening it.
 
-The fourth is what stands under `/proc`, for the same reason. The kernel answers those files for
-**whoever opens them**: `/proc/sys/net` holds the settings of the opener's own network,
-`/proc/<pid>/uid_map` is written as the opener's identities read it, and `/proc/<pid>/mem` is open to
-a process allowed to trace that one, which `sbx` is and the cage's other processes may not be. An
+The fourth is what stands under `/proc`, or in a cgroup hierarchy, for the same reason. The kernel
+answers those files for **whoever opens them**: `/proc/sys/net` holds the settings of the opener's
+own network, `/proc/<pid>/uid_map` is written as the opener's identities read it, `/proc/<pid>/mem`
+is open to a process allowed to trace that one, which `sbx` is and the cage's other processes may not
+be, and a `cgroup.procs` moves the processes its opener may move. An
 open of any of them therefore runs in the cage, by whatever name or link it was reached, and the
 second walk comes with it. A link of the kernel's that leads out of `/proc`, such as
 `/proc/self/fd/<n>` or `/proc/self/cwd`, is served and scanned like the file it leads to.
