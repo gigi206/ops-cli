@@ -180,6 +180,10 @@ fn cage_pid(cage: &mut Reaped, pid_file: &std::path::Path) -> Option<u32> {
 /// Unlike the exec harness, the notification count cannot be fixed in advance: the open lens
 /// also traps the loader's own opens, whose number belongs to the host's libc rather than to
 /// this test. So the loop drains until the child is gone.
+///
+/// What the payload writes is read as it comes: a pipe holds 64 KiB, and a payload that fills one
+/// nobody reads stops there. The payload speaks English, whatever language the host does. The code
+/// is `None` for a payload still running after a minute, which is killed.
 fn run_with_open_lens(
     payload: &[&str],
     patterns: &[&str],
@@ -195,12 +199,15 @@ fn run_with_open_lens(
         .arg(OPEN_LENS_FLAG)
         .arg("--")
         .args(payload)
+        .env("LC_ALL", "C.UTF-8")
         .stderr(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
     let mut child = spawn_shim(&mut cmd);
-
-    let (sock, _) = listener.accept().expect("the shim never connected");
-    let notif = recv_fd(&sock).expect("receive the listener fd");
+    let notif = handed_over(&mut child, &listener).unwrap_or_else(|why| panic!("{why}"));
+    let (stdout, stderr) = (
+        read_as_it_comes(child.stdout.take().expect("a piped stdout")),
+        read_as_it_comes(child.stderr.take().expect("a piped stderr")),
+    );
 
     let owned: Vec<String> = patterns.iter().map(|p| (*p).to_string()).collect();
     let lens = OpenLens::new(ContentScan::new(
@@ -218,7 +225,7 @@ fn run_with_open_lens(
     let ring = Arc::new(ExecRing::new(64));
     let pending = Arc::new(PendingExec::new());
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let status = loop {
         if let Some(st) = child.try_wait().expect("poll the payload") {
             break Some(st);
@@ -252,13 +259,127 @@ fn run_with_open_lens(
         }
     };
     close_owned(notif);
-    let out = child
-        .wait_with_output()
-        .expect("collect the payload output");
+    child.wait().expect("reap the payload");
     let code = status.and_then(|s| s.code());
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    let mut text = stdout.join().expect("the payload's stdout");
+    text.push_str(&stderr.join().expect("the payload's stderr"));
     (code, text)
+}
+
+/// Read `pipe` to its end on a thread of its own, which hands back what came.
+fn read_as_it_comes(
+    mut pipe: impl std::io::Read + Send + 'static,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut read = Vec::new();
+        let _ = pipe.read_to_end(&mut read);
+        String::from_utf8_lossy(&read).into_owned()
+    })
+}
+
+/// A payload that writes more than a pipe holds runs to its end, and all it wrote is handed back.
+#[test]
+fn a_payload_that_writes_more_than_a_pipe_holds_runs_to_its_end() {
+    need_host_programs!("/bin/sh");
+    const LINES: usize = 4000;
+    let dir = TmpDir::new();
+    let line = "x".repeat(63);
+    let script = format!(
+        "i=0; while [ $i -lt {LINES} ]; do echo {line}; echo {line} 1>&2; i=$((i+1)); done"
+    );
+    let (code, out) = run_with_open_lens(
+        &["/bin/sh", "-c", &script],
+        &[r"sk-[A-Za-z0-9]{12,}"],
+        &dir.join("."),
+    );
+    assert_eq!(code, Some(0), "the payload ends on its own");
+    assert_eq!(out.lines().filter(|l| *l == line).count(), 2 * LINES);
+}
+
+/// A child that ended before its shim handed the listener over: how, and what it wrote on a piped
+/// standard error.
+#[derive(Debug)]
+struct NoHandoff {
+    status: std::process::ExitStatus,
+    said: String,
+}
+
+impl std::fmt::Display for NoHandoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { status, said } = self;
+        write!(
+            f,
+            "the shim ended before it handed its listener over ({status}): {said}"
+        )
+    }
+}
+
+/// The listener descriptor the shim `child` runs hands over on `listener`, or how the child ended
+/// where it did so first.
+///
+/// The shim installs its filter before it connects, so a shim that cannot install it, or a cage the
+/// host refuses to build around it, ends with nothing said on the socket, and an `accept` alone
+/// would wait for good. A child still running after a minute with nothing handed over fails here.
+fn handed_over(
+    child: &mut std::process::Child,
+    listener: &UnixListener,
+) -> Result<libc::c_int, NoHandoff> {
+    use std::os::fd::AsRawFd as _;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        // Read before the socket is: a shim that connected and ended since is then still seen.
+        let ended = child.try_wait().expect("poll the shim");
+        if poll_readable(listener.as_raw_fd(), 50) {
+            let (sock, _) = listener.accept().expect("accept the shim's connection");
+            return Ok(recv_fd(&sock).expect("receive the listener fd"));
+        }
+        if let Some(status) = ended {
+            let said = child
+                .stderr
+                .take()
+                .map(crate::testutil::queued)
+                .unwrap_or_default();
+            return Err(NoHandoff { status, said });
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the shim is running and never handed its listener over"
+        );
+    }
+}
+
+/// A child that ends without connecting is told, with what it said, rather than waited for.
+#[test]
+fn a_shim_that_ends_before_its_handoff_is_told_rather_than_waited_for() {
+    need_host_programs!("/bin/sh");
+    let why = crate::testutil::returns_within(
+        Duration::from_secs(50),
+        "the wait for a handoff that never comes",
+        || {
+            let dir = TmpDir::new();
+            let listener =
+                UnixListener::bind(dir.join("notif.sock")).expect("bind the handoff socket");
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", "echo no filter here 1>&2; exit 97"])
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("start the stand-in");
+            handed_over(&mut child, &listener)
+        },
+    );
+    let why = why.expect_err("nothing was handed over");
+    assert_eq!(why.status.code(), Some(97), "{why}");
+    assert!(why.said.contains("no filter here"), "{why}");
+}
+
+/// A race lost on none of its rounds proves something only if they were run: the payload ends on its
+/// own, having counted them.
+fn assert_all_rounds_ran(code: Option<i32>, out: &str, rounds: usize) {
+    let ran = out.rsplit("rounds=").next().unwrap_or_default().trim_end();
+    assert!(
+        code == Some(0) && ran == rounds.to_string(),
+        "the race ran {ran:.20} of its {rounds} rounds and ended {code:?}"
+    );
 }
 
 #[test]
@@ -294,10 +415,11 @@ fn an_allowed_open_hands_the_cage_the_inode_that_was_scanned() {
         std::thread::spawn(move || {
             let mut n = 0usize;
             while !stop.load(Ordering::Relaxed) {
-                // A fresh inode for the clean side every flip, so its verdict is never answered
-                // from the cache: a cached answer skips the read, and the read is the widest
-                // part of the window this test has to be able to lose. Kept small, because the
-                // flip rate matters more here than the length of any one scan.
+                // The clean side is written again every flip, so its verdict is never answered
+                // from the cache, whose key holds the change time: a cached answer skips the
+                // read, and the read is the widest part of the window this test has to be able to
+                // lose. Kept small, because the flip rate matters more here than the length of any
+                // one scan.
                 let clean = dir_path.join(format!("clean-{}.txt", n % 64));
                 n += 1;
                 if std::fs::write(&clean, vec![b'.'; 4096]).is_err() {
@@ -315,10 +437,11 @@ fn an_allowed_open_hands_the_cage_the_inode_that_was_scanned() {
     };
 
     let script = format!(
-        "i=0; while [ $i -lt {ROUNDS} ]; do /bin/cat {} 2>/dev/null; i=$((i+1)); done",
+        "i=0; while [ $i -lt {ROUNDS} ]; do /bin/cat {} 2>/dev/null; i=$((i+1)); done; \
+         echo \"rounds=$i\"",
         sh_word(&door)
     );
-    let (_, out) = run_with_open_lens(
+    let (code, out) = run_with_open_lens(
         &["/bin/sh", "-c", &script],
         &[r"sk-[A-Za-z0-9]{12,}"],
         &dir.join("."),
@@ -326,6 +449,7 @@ fn an_allowed_open_hands_the_cage_the_inode_that_was_scanned() {
     stop.store(true, Ordering::Relaxed);
     flipper.join().expect("the flipper thread");
 
+    assert_all_rounds_ran(code, &out, ROUNDS);
     assert!(
         !out.contains(SECRET),
         "the cage received a descriptor for a file the supervisor never scanned: the verdict was \
@@ -457,10 +581,11 @@ fn a_non_regular_first_target_no_longer_lets_the_swap_through() {
     };
 
     let script = format!(
-        "i=0; while [ $i -lt {ROUNDS} ]; do /bin/cat {} 2>/dev/null; i=$((i+1)); done",
+        "i=0; while [ $i -lt {ROUNDS} ]; do /bin/cat {} 2>/dev/null; i=$((i+1)); done; \
+         echo \"rounds=$i\"",
         sh_word(&door)
     );
-    let (_, out) = run_with_open_lens(
+    let (code, out) = run_with_open_lens(
         &["/bin/sh", "-c", &script],
         &[r"sk-[A-Za-z0-9]{12,}"],
         &dir.join("."),
@@ -468,6 +593,7 @@ fn a_non_regular_first_target_no_longer_lets_the_swap_through() {
     stop.store(true, Ordering::Relaxed);
     flipper.join().expect("the flipper thread");
 
+    assert_all_rounds_ran(code, &out, ROUNDS);
     assert!(
         !out.contains(SECRET),
         "naming a socket first sent the answer back to a path walk, and the walk landed on the \
@@ -519,10 +645,11 @@ fn an_absent_first_target_is_answered_rather_than_walked_again() {
     };
 
     let script = format!(
-        "i=0; while [ $i -lt {ROUNDS} ]; do /bin/cat {} 2>&1; i=$((i+1)); done",
+        "i=0; while [ $i -lt {ROUNDS} ]; do /bin/cat {} 2>&1; i=$((i+1)); done; \
+         echo \"rounds=$i\"",
         sh_word(&door)
     );
-    let (_, out) = run_with_open_lens(
+    let (code, out) = run_with_open_lens(
         &["/bin/sh", "-c", &script],
         &[r"sk-[A-Za-z0-9]{12,}"],
         &dir.join("."),
@@ -530,6 +657,7 @@ fn an_absent_first_target_is_answered_rather_than_walked_again() {
     stop.store(true, Ordering::Relaxed);
     flipper.join().expect("the flipper thread");
 
+    assert_all_rounds_ran(code, &out, ROUNDS);
     assert!(
         !out.contains(SECRET),
         "naming something absent sent the answer back to a path walk, and the walk landed on \
@@ -565,31 +693,15 @@ fn a_device_and_a_fifo_are_served_without_changing_what_the_cage_gets() {
     // A writer for the whole run, so the read side completes rather than waiting for one, and a
     // bounded read so the payload ends rather than following the pipe forever.
     //
-    // The wait for a reader is bounded the same way the supervisor bounds its own
-    // write-direction open: `O_NONBLOCK` reports `ENXIO` until one arrives, so this asks again
-    // rather than blocking in `open`. A blocking open here would be unbounded, and the `join`
-    // below would then hold the whole test binary — not just this test — on any run where the
-    // payload fails before it reaches the read side. That is a failure reported as a hang
-    // rather than by name, and the deadline that would eventually catch it belongs to whatever
-    // runs the suite.
+    // Its wait for a reader is bounded ([`writer_joins`]): the `join` below would otherwise hold
+    // the whole test binary, not just this test, on any run where the payload fails before it
+    // reaches the read side.
     let writer = {
         let pipe = pipe.clone();
         std::thread::spawn(move || {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            let mut w = loop {
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&pipe)
-                {
-                    Ok(w) => break w,
-                    Err(_) if std::time::Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => return,
-                }
+            let Ok(mut w) = writer_joins(&pipe) else {
+                return;
             };
             // The flag was for the open alone: the writes below are the ordinary blocking ones
             // the reader is meant to meet.
@@ -1824,7 +1936,7 @@ fn a_secret_named_from_a_subdirectory_is_still_scanned() {
         "a secret named through `..` reached the cage, so the open was not scanned: {out}"
     );
     assert!(
-        out.contains("Permission denied") || out.contains("Permission non accord"),
+        out.contains("Permission denied"),
         "the open must be refused rather than fail for some other reason: {out}"
     );
 }
@@ -2339,21 +2451,48 @@ fn a_terminal_opened_for_the_cage_never_becomes_the_supervisors() {
     assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
 }
 
+/// Join `fifo` as its writer once a reader waits on it, or fail with `ENXIO` where none has after
+/// twenty seconds: a plain open would wait for good on one that never comes. The descriptor keeps
+/// the `O_NONBLOCK` it was opened with.
+fn writer_joins(fifo: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo);
+        match opened {
+            Err(e)
+                if e.raw_os_error() == Some(libc::ENXIO)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            opened => return opened,
+        }
+    }
+}
+
 /// A FIFO read open waits for a writer, as the cage's would — and is released once the caller is
 /// gone, rather than holding its thread and its slot for as long as the supervisor lives.
 #[test]
 fn a_parked_fifo_read_is_released_when_the_caller_is_gone() {
     let dir = TmpDir::new();
-    let fifo = dir.join("pipe");
-    let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("fifo path");
-    // SAFETY: c is a live NUL-terminated path for the duration of the call.
-    assert_eq!(
-        unsafe { libc::mkfifo(c.as_ptr(), 0o600) },
-        0,
-        "make the FIFO"
-    );
-    let wait = |wanted: bool| {
-        let probe = o_path_probe(&fifo);
+    // A FIFO each: the writer that releases the first is copied by a process another test starts at
+    // that moment, until it execs, and a second reader would take the copy for its own.
+    let (released, joined) = (dir.join("released"), dir.join("joined"));
+    for fifo in [&released, &joined] {
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("fifo path");
+        // SAFETY: c is a live NUL-terminated path for the duration of the call.
+        assert_eq!(
+            unsafe { libc::mkfifo(c.as_ptr(), 0o600) },
+            0,
+            "make the FIFO"
+        );
+    }
+    let wait = |fifo: &std::path::Path, wanted: bool| {
+        let probe = o_path_probe(fifo);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(open_for_reading_while(
@@ -2365,18 +2504,19 @@ fn a_parked_fifo_read_is_released_when_the_caller_is_gone() {
         rx
     };
 
-    let gone = wait(false).recv_timeout(Duration::from_secs(10));
+    let gone = wait(&released, false).recv_timeout(Duration::from_secs(10));
     assert!(
         matches!(gone, Ok(Err(_))),
         "a caller that is gone has its open released, not left waiting on a writer: {gone:?}"
     );
 
-    let there = wait(true);
-    std::thread::sleep(Duration::from_millis(50));
-    let writer = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&fifo)
-        .expect("a writer joins");
+    let there = wait(&joined, true);
+    let early = there.recv_timeout(FIFO_CALLER_CHECK * 4);
+    assert!(
+        early.is_err(),
+        "a caller still there waits for its writer, however often it is checked: {early:?}"
+    );
+    let writer = writer_joins(&joined).expect("a reader waits for this writer");
     let opened = there.recv_timeout(Duration::from_secs(10));
     let Ok(Ok(fd)) = opened else {
         panic!("a caller still there is served once a writer arrives: {opened:?}");
@@ -2391,6 +2531,11 @@ fn a_parked_fifo_read_is_released_when_the_caller_is_gone() {
 fn a_parked_fifo_read_that_cannot_be_released_waits_for_its_writer() {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    // SAFETY: `geteuid` reads this process's own id and touches no memory.
+    if unsafe { libc::geteuid() } == 0 {
+        skip_incapable!("running as root, which opens a 0400 FIFO for writing and releases it");
+        return;
+    }
     let dir = TmpDir::new();
     let fifo = dir.join("pipe");
     let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("fifo path");
@@ -2416,10 +2561,7 @@ fn a_parked_fifo_read_that_cannot_be_released_waits_for_its_writer() {
     });
     std::thread::sleep(Duration::from_millis(1200));
     std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-    let writer = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&fifo)
-        .expect("a writer joins");
+    let writer = writer_joins(&fifo).expect("a reader waits for this writer");
     let opened = rx.recv_timeout(Duration::from_secs(10));
     let Ok(Ok(fd)) = opened else {
         panic!("the open completes when its writer arrives: {opened:?}");
@@ -2528,7 +2670,7 @@ fn an_open_named_in_bytes_no_name_can_carry_is_refused_rather_than_resolved_unde
         "a name the supervisor cannot carry must not be a way past the scan: {out}"
     );
     assert!(
-        out.contains("Permission denied") || out.contains("Permission non accord"),
+        out.contains("Permission denied"),
         "the open must be refused for what it is, not answered `ENOENT` from a walk to the \
          substituted name — which is a different file, and one that happens not to exist: {out}"
     );
@@ -3249,7 +3391,7 @@ fn a_file_whose_content_matches_is_refused_at_the_open() {
         "not one byte of the matched content may reach the cage: {out}"
     );
     assert!(
-        out.contains("Permission denied") || out.contains("denied"),
+        out.contains("Permission denied"),
         "the refusal must surface as the open's own errno: {out}"
     );
 }
@@ -3467,16 +3609,24 @@ fn a_fifo_does_not_wedge_the_supervisor() {
     // nothing. The payload therefore issues a plain `O_RDONLY` open under `timeout`, so it parks
     // in that open and then gives up on its own rather than leaking a process that holds the
     // harness's pipe. The supervisor is notified of that same open: if it parked with it, the
-    // read that follows would never be decided and this test would hit its deadline.
+    // read that follows would never be decided. The harness decides on the thread that watches its
+    // own deadline, which would be parked as well, so the whole run is bounded from outside.
     let script = format!(
         "/usr/bin/timeout 1 /bin/cat {} >/dev/null 2>&1; /bin/cat {}",
         sh_word(&fifo),
         sh_word(&clean)
     );
-    let (code, out) = run_with_open_lens(
-        &["/bin/sh", "-c", &script],
-        &[r"sk-[A-Za-z0-9]{12,}"],
-        &dir.join("."),
+    let root = dir.join(".");
+    let (code, out) = crate::testutil::returns_within(
+        Duration::from_secs(90),
+        "a run whose payload opens a FIFO nobody writes to",
+        move || {
+            run_with_open_lens(
+                &["/bin/sh", "-c", &script],
+                &[r"sk-[A-Za-z0-9]{12,}"],
+                &root,
+            )
+        },
     );
 
     assert_eq!(
@@ -3896,10 +4046,12 @@ fn run_under_supervisor_binfmt(
     serve_under_supervisor(
         &mut cmd, &listener, policy, overlay, notifs, notifier, binfmt,
     )
+    .unwrap_or_else(|why| panic!("{why}"))
 }
 
 /// The supervisor half of the harness: start `cmd`, take the shim's handoff from `listener`, and
-/// answer `notifs` notifications.
+/// answer `notifs` notifications. A program the payload runs past that count is refused by the
+/// kernel (`ENOSYS`), the supervisor gone. The error is [`handed_over`]'s.
 ///
 /// Apart from the command that produces them, because a payload needing a cage of its own builds a
 /// different command and the same supervisor — a second copy of this loop would drift from the one
@@ -3913,11 +4065,9 @@ fn serve_under_supervisor(
     notifs: usize,
     notifier: &crate::sandbox::notify_sink::Notifier,
     binfmt: &[crate::proc_policy::BinfmtRule],
-) -> (Option<i32>, Arc<ExecRing>) {
+) -> Result<(Option<i32>, Arc<ExecRing>), NoHandoff> {
     let mut child = spawn_shim(cmd);
-
-    let (sock, _) = listener.accept().expect("the shim never connected");
-    let notif = recv_fd(&sock).expect("receive the listener fd");
+    let notif = handed_over(&mut child, listener)?;
 
     let ring = Arc::new(ExecRing::new(16));
     let pending = Arc::new(PendingExec::new());
@@ -3946,9 +4096,32 @@ fn serve_under_supervisor(
             );
         }
     }
-    let status = child.wait().expect("wait for the shim");
+    // Both before the wait: a call left unanswered holds the payload for as long as a descriptor on
+    // the listener is open, and a parked one keeps a copy of its own.
     close_owned(notif);
-    (status.code(), ring)
+    drop(pending);
+    let status = child.wait().expect("wait for the shim");
+    Ok((status.code(), ring))
+}
+
+/// A program the payload runs past the count the harness answers is refused, and the payload ends.
+#[test]
+fn a_program_run_past_the_answered_count_is_refused_not_waited_on() {
+    need_host_programs!("/bin/sh", "/bin/true");
+    let code = crate::testutil::returns_within(
+        Duration::from_secs(60),
+        "a payload that runs one program more than the harness answers",
+        || {
+            let policy = ProcPolicy::new(ProcMode::Enforce, &[], &[]);
+            run_under_supervisor(
+                &["/bin/sh", "-c", "/bin/true; [ $? -ne 0 ] && exit 3"],
+                &policy,
+                &ProcOverlay::new(),
+            )
+            .0
+        },
+    );
+    assert_eq!(code, Some(3), "the second program is refused");
 }
 
 /// A parked `execve` is released when its time runs out **while the cage keeps the loop busy**,
@@ -3983,8 +4156,7 @@ fn a_parked_decision_times_out_while_the_cage_keeps_the_receive_loop_busy() {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let mut child = spawn_shim(&mut cmd);
-    let (sock, _) = listener.accept().expect("the shim never connected");
-    let notif = recv_fd(&sock).expect("receive the listener fd");
+    let notif = handed_over(&mut child, &listener).unwrap_or_else(|why| panic!("{why}"));
 
     // `/bin/sh` and `/bin/true` are allowed so the loop runs and keeps notifying; everything
     // else is unmatched, which under `ask` parks.
@@ -4107,8 +4279,7 @@ fn a_parked_exec_is_answered_after_the_supervisors_own_descriptor_is_gone() {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let mut child = spawn_shim(&mut cmd);
-    let (sock, _) = listener.accept().expect("the shim never connected");
-    let notif = recv_fd(&sock).expect("receive the listener fd");
+    let notif = handed_over(&mut child, &listener).unwrap_or_else(|why| panic!("{why}"));
 
     // Nothing is allowed or denied by name, so the shim's exec of `/bin/true` is unmatched —
     // which under `ask` is what parks it.
@@ -5855,8 +6026,9 @@ fn bwrap_on_path() -> Option<PathBuf> {
 /// `setup` and in `target` is replaced with that directory, escaped for the single quotes both
 /// write it inside; `plant` fills its **host** side first, before the tmpfs hides it from the cage.
 ///
-/// `None` where the host cannot stand up a namespace at all, which is the caller's skip: with the
-/// target in this process's own namespace the two walks coincide and nothing is measured.
+/// `None` where the host cannot stand up a namespace at all, or refuses the cage its tmpfs, which is
+/// the caller's skip: with the target in this process's own namespace the two walks coincide and
+/// nothing is measured. A shim that ends in the cage without its handoff is a failure instead.
 fn run_in_cage(
     setup: &str,
     target: &str,
@@ -5890,7 +6062,7 @@ fn run_in_cage_as(
 
 /// [`run_in_cage_as`], answering the first `notifs` execs the cage issues rather than the first
 /// alone, for a target that runs programs of its own: each of those waits on an answer, and one
-/// past the count waits for good.
+/// past the count is refused.
 fn run_in_cage_deciding(
     pids: Pids,
     notifs: usize,
@@ -5920,7 +6092,7 @@ fn run_in_cage_deciding(
     // Inside single quotes, a quote is the one byte to escape: closed, escaped, reopened.
     let in_quotes = cage.replace('\'', r"'\''");
     let script = format!(
-        "mount -t tmpfs tmpfs '{in_quotes}' || exit 1\n{}\nexec {} {} -- '{}'\n",
+        "mount -t tmpfs tmpfs '{in_quotes}' || exit {NO_TMPFS}\n{}\nexec {} {} -- '{}'\n",
         setup.replace("{cage}", &in_quotes),
         sh_word(&shim),
         sh_word(&sock_path),
@@ -5932,7 +6104,7 @@ fn run_in_cage_deciding(
         cmd.args(["--pid", "--fork", "--mount-proc"]);
     }
     cmd.arg("sh").arg("-c").arg(script);
-    Some(serve_under_supervisor(
+    match serve_under_supervisor(
         &mut cmd,
         &listener,
         policy,
@@ -5940,7 +6112,50 @@ fn run_in_cage_deciding(
         notifs,
         &crate::sandbox::notify_sink::Notifier::disabled(),
         &[],
-    ))
+    ) {
+        Ok(ran) => Some(ran),
+        Err(why) if matches!(why.status.code(), Some(NO_NAMESPACE | NO_TMPFS)) => {
+            eprintln!("no cage: {why}");
+            None
+        }
+        Err(why) => panic!("{why}"),
+    }
+}
+
+/// How `unshare` ends where it could not make the namespaces. The shim ends with none of its own
+/// codes here, nor does a shell that could not run it.
+const NO_NAMESPACE: i32 = 1;
+
+/// How the script [`run_in_cage_deciding`] starts ends where the cage was refused its tmpfs.
+const NO_TMPFS: i32 = 75;
+
+/// A cage the host refuses its tmpfs is no cage, and a shim that ends in one without its handoff is
+/// a failure: taken for the same, a broken shim would skip every test that runs it in a cage.
+#[test]
+fn a_cage_without_its_tmpfs_is_told_from_a_shim_that_failed_in_one() {
+    let policy = ProcPolicy::new(ProcMode::Enforce, &[], &[]);
+    if run_in_cage("", "/bin/true", &policy, |_| {}).is_none() {
+        skip_incapable!("skipping the cage's two ends: need `unshare` and a usable userns");
+        return;
+    }
+    let refused = run_in_cage("", "/bin/true", &policy, |cage| {
+        std::fs::remove_dir(cage).expect("take the mount point away");
+    });
+    assert!(refused.is_none(), "a cage without its tmpfs is no cage");
+
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_in_cage("rm '{cage}/../notif.sock'", "/bin/true", &policy, |_| {})
+    }));
+    let Err(failed) = failed else {
+        panic!("a shim that never reached its supervisor passed for a host without namespaces");
+    };
+    let said = failed
+        .downcast_ref::<String>()
+        .map_or("", |said| said.as_str());
+    assert!(
+        said.contains("exit status: 96"),
+        "the failure says how the shim ended: {said:?}"
+    );
 }
 
 /// A `#!` line behind an absolute symlink the cage planted is read, or the exec is refused.

@@ -558,7 +558,7 @@ const FIFO_RETRY: Duration = Duration::from_millis(10);
 
 /// How often a parked read-direction FIFO open checks that its caller is still there. Slower than
 /// [`FIFO_RETRY`]: the open itself is blocked and costs nothing, and only its release waits on this.
-const FIFO_CALLER_CHECK: Duration = Duration::from_millis(250);
+pub(super) const FIFO_CALLER_CHECK: Duration = Duration::from_millis(250);
 
 /// Serve an open whose reopen may block, on a thread of its own.
 ///
