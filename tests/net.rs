@@ -2649,8 +2649,9 @@ fn a_saved_rule_that_could_not_be_trusted_is_not_left_to_write() {
 
 /// The project of an answered session that the registry cannot name is not guessed at: the rule is
 /// not saved, and what is said names the command that writes it, the rule quoted where a shell
-/// would read it otherwise, and that it is run in that project. Saved globally, the rule names its
-/// file without the registry and is written.
+/// would read it otherwise, and that it is run in that project. Saved globally, the rule needs no
+/// project but the app the session runs, whose own `[network]` would take it, and is not saved
+/// either.
 #[test]
 fn a_rule_saved_for_an_unknown_project_names_the_command_to_run_there() {
     for (scope, host, port, rule) in [
@@ -2677,25 +2678,17 @@ fn a_rule_saved_for_an_unknown_project_names_the_command_to_run_there() {
         session.asked();
         let err = String::from_utf8_lossy(&out.stderr);
         let global = fx.config_home.path().join("sbx/sbx.toml");
-        let global = std::fs::read_to_string(global).unwrap_or_default();
-        let written = !scope.is_empty();
-        assert_eq!(
-            !global.is_empty() && global.contains(rule),
-            written,
-            "{err}{global}"
-        );
-        if written {
-            assert!(out.status.success(), "{err}");
-        } else {
-            assert_eq!(out.status.code(), Some(1), "{err}");
-            assert_eq!(err.contains("in that project"), !rule.is_empty(), "{err}");
-            let command = match rule {
-                "" => String::new(),
-                _ => format!("`sbx net allow {rule}` (run in that project)"),
-            };
-            for said in ["is not known", &command] {
-                assert!(err.contains(said), "{err}");
-            }
+        assert!(!global.exists(), "{scope:?}: {err}");
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        let command = match (rule, scope) {
+            ("", _) => String::new(),
+            (_, []) => format!("`sbx net allow {rule}` (run in that project)"),
+            _ => format!("is not known — the rule left to write: `sbx net allow {rule} -g`"),
+        };
+        let there = err.contains("in that project");
+        assert_eq!(there, command.contains("in that project"), "{err}");
+        for said in ["is not known", &command] {
+            assert!(err.contains(said), "{err}");
         }
         assert!(!fx.proj.path().join(".sbx.toml").exists(), "{scope:?}");
     }
@@ -6565,6 +6558,388 @@ fn a_saved_answer_decides_its_request_in_the_launches_to_come() {
         }
     }
     assert!(missed.is_empty(), "{}", missed.join("\n---\n"));
+}
+
+/// A saved answer goes to the rules that the launches of the app that asked read, though no `-a`
+/// names it: its own `[network]` where it has one, in the project or in its profile as the scope
+/// says, and its project's where it has none. The rules it already had stay. An answer by id and a
+/// drain save the same rule.
+#[test]
+fn a_saved_answer_lands_where_the_app_that_asked_reads_it() {
+    let pid = std::process::id();
+    let own = "cmd = \"demo\"\n[network]\nmode = \"ask\"\nallow = [\"old.test\"]\n";
+    let inline = "[app.demo]\ncmd = \"demo\"\n[app.demo.network]\nmode = \"ask\"\n\
+                  allow = [\"old.test\"]\n";
+    let shared = "network = \"ask\"\n";
+    let under = "[network]\nmode = \"ask\"\nallow = [\"old.test\"]\n";
+    let bare = "cmd = \"demo\"\n";
+    let (project, profile) = (".sbx.toml", "demo.toml");
+    let mut missed = Vec::new();
+    for (app, config, scope, verb, method, port, file, rule) in [
+        (
+            Some(own),
+            shared,
+            "-l",
+            "allow",
+            "GET",
+            443,
+            project,
+            "api.test",
+        ),
+        (
+            Some(own),
+            shared,
+            "-l",
+            "allow",
+            "POST",
+            8443,
+            project,
+            "{*} api.test:8443",
+        ),
+        (
+            Some(own),
+            shared,
+            "-l",
+            "deny",
+            "POST",
+            443,
+            project,
+            "api.test",
+        ),
+        (
+            Some(own),
+            shared,
+            "-g",
+            "allow",
+            "POST",
+            443,
+            profile,
+            "{*} api.test",
+        ),
+        (
+            Some(own),
+            shared,
+            "-g",
+            "deny",
+            "GET",
+            8443,
+            profile,
+            "api.test:8443",
+        ),
+        (
+            Some(own),
+            "gpu = false\n",
+            "-l",
+            "allow",
+            "GET",
+            443,
+            project,
+            "api.test",
+        ),
+        (
+            None,
+            inline,
+            "-l",
+            "allow",
+            "POST",
+            443,
+            project,
+            "{*} api.test",
+        ),
+        (
+            Some(bare),
+            under,
+            "-l",
+            "allow",
+            "POST",
+            8443,
+            project,
+            "{*} api.test:8443",
+        ),
+    ] {
+        for drained in [false, true] {
+            let at = format!(
+                "{verb} {method} on {port} {scope}, drained: {drained}, of {app:?} over {config:?}"
+            );
+            let fx = Project::new("net");
+            fx.write_project(config);
+            fx.run_ok(&["trust", "--yes"]);
+            if let Some(app) = app {
+                fx.write_profile("demo", app);
+            }
+            let root = fx.proj.path().canonicalize().unwrap();
+            common::write_session_record(fx.data_home.path(), pid, "global-app:demo", &root);
+            let id = format!("{pid}.1");
+            let (which, replies): (&str, &[String]) = match drained {
+                false => (
+                    &id,
+                    &[
+                        format!(
+                            "pending seq=1 port={port} waiting=3 host=api.test method={method} \
+                             path=/v1\nok\n"
+                        ),
+                        "ok host=api.test count=1\n".to_string(),
+                    ],
+                ),
+                true => (
+                    "--all",
+                    &[format!(
+                        "answered host=api.test port={port} method={method}\nok\n"
+                    )],
+                ),
+            };
+            let replies: Vec<&str> = replies.iter().map(String::as_str).collect();
+            let session = StandIn::serve(&fx, pid, &replies);
+            let out = fx.run(&["net", "pending", verb, which, "--save", scope]);
+            session.asked();
+            let err = String::from_utf8_lossy(&out.stderr);
+            let written = match file {
+                ".sbx.toml" => std::fs::read_to_string(root.join(file)).unwrap(),
+                _ => std::fs::read_to_string(fx.profile_path("demo")).unwrap(),
+            };
+            let tested = |method: &str, url: &str| {
+                let tested = fx.run(&["test", "net", "--method", method, url, "--app", "demo"]);
+                String::from_utf8_lossy(&tested.stdout).into_owned()
+            };
+            let said = tested(method, &format!("https://api.test:{port}/v1"));
+            let kept = tested("GET", "https://old.test/");
+            let decided = if verb == "allow" { "ALLOWED" } else { "DENIED" };
+            if !out.status.success()
+                || !written.contains(&format!("\"{rule}\""))
+                || !said.contains(decided)
+                || !kept.contains("ALLOWED")
+            {
+                missed.push(format!("{at}:\n{err}{written}{said}{kept}"));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n---\n"));
+}
+
+/// A drain of several sessions saves each answer where the launches of the session it was given to
+/// read it: the app with a `[network]` of its own, the app that runs under its project's, and the
+/// project itself, each with the methods it reads a rule under. One destination asked under several
+/// methods takes one rule, which decides them all.
+#[test]
+fn a_drain_saves_each_answer_where_the_session_it_was_given_to_reads_it() {
+    let fx = Project::new("net");
+    fx.write_project("network = \"ask\"\n");
+    fx.run_ok(&["trust", "--yes"]);
+    fx.write_profile("own", "cmd = \"x\"\nnetwork = \"ask\"\n");
+    fx.write_profile("under", "cmd = \"x\"\n");
+    let root = fx.proj.path().canonicalize().unwrap();
+    let sessions: Vec<_> = [
+        (
+            "global-app:own",
+            "answered host=own.test port=443 method=GET\n\
+             answered host=own.test port=443 method=POST\n\
+             answered host=own.test port=8443 method=GET\nok\n",
+        ),
+        (
+            "global-app:under",
+            "answered host=under.test port=443 method=PUT\nok\n",
+        ),
+        (
+            "project",
+            "answered host=bare.test port=80 method=POST\nok\n",
+        ),
+    ]
+    .into_iter()
+    .map(|(runtime, reply)| live_session(&fx, runtime, &root, reply))
+    .collect();
+    let out = fx.run(&["net", "pending", "allow", "--all", "--save"]);
+    for (session, _process) in sessions {
+        session.asked();
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{err}");
+    assert!(!said.contains("covers port 443"), "{said}");
+    assert!(
+        said.contains("saved 2 allow rule(s) to the project config (app `own`)")
+            && said.contains("saved 2 allow rule(s) to the project config (re-trusted)"),
+        "{said}"
+    );
+    let written = std::fs::read_to_string(root.join(".sbx.toml")).unwrap();
+    let undecided: Vec<String> = [
+        (Some("own"), "GET", "https://own.test/"),
+        (Some("own"), "POST", "https://own.test/"),
+        (Some("own"), "GET", "https://own.test:8443/"),
+        (Some("under"), "PUT", "https://under.test/"),
+        (None, "POST", "https://bare.test:80/"),
+    ]
+    .into_iter()
+    .filter_map(|(app, method, url)| {
+        let mut args = vec!["test", "net", "--method", method, url];
+        args.extend(app.into_iter().flat_map(|app| ["--app", app]));
+        let said = String::from_utf8_lossy(&fx.run(&args).stdout).into_owned();
+        (!said.contains("ALLOWED")).then(|| format!("{args:?}: {said}"))
+    })
+    .collect();
+    assert!(undecided.is_empty(), "{written}\n{}", undecided.join("\n"));
+    let rules = written.matches("own.test\"").count();
+    assert_eq!(rules, 1, "one rule for the two methods: {written}");
+}
+
+/// An app whose `[network]` does not take a rule stops at that rule for itself alone: the rules of
+/// the other sessions are saved, whichever was answered first. The drain fails, and what it says is
+/// left to write names the app those rules go to, which was not typed. Run as a shell reads it, the
+/// command writes the rule there.
+#[test]
+fn a_drain_saves_the_rules_of_the_others_when_one_app_takes_none() {
+    let own = (
+        "global-app:own",
+        "answered host=a.test port=443 method=GET\n\
+         answered host=* port=443 method=GET\n\
+         answered host=later.test port=443 method=GET\nok\n",
+    );
+    let project = (
+        "project",
+        "answered host=bare.test port=443 method=GET\nok\n",
+    );
+    for order in [[own, project], [project, own]] {
+        let at = format!("{} first", order[0].0);
+        let fx = Project::new("net");
+        fx.write_project("network = \"ask\"\n");
+        fx.run_ok(&["trust", "--yes"]);
+        fx.write_profile("own", "cmd = \"x\"\nnetwork = \"ask\"\n");
+        let root = fx.proj.path().canonicalize().unwrap();
+        let sessions = order.map(|(runtime, reply)| live_session(&fx, runtime, &root, reply));
+        let out = fx.run(&["net", "pending", "allow", "--all", "--save"]);
+        for (session, _process) in sessions {
+            session.asked();
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{at}: {err}");
+        assert!(
+            err.contains("answered 3 request(s) and saved 1 of 3 rule(s), then stopped"),
+            "{at}: {err}"
+        );
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            said.contains("saved 1 allow rule(s) to the project config (re-trusted)"),
+            "{at}: {said}"
+        );
+        let left: Vec<&str> = err
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|span| span.starts_with("sbx net "))
+            .collect();
+        assert_eq!(left, ["sbx net allow later.test -a own"], "{at}: {err}");
+        run_as_a_shell_reads_it(&fx, left[0], "", &at);
+        for args in [
+            &["test", "net", "https://bare.test/"][..],
+            &["test", "net", "https://a.test/", "--app", "own"],
+            &["test", "net", "https://later.test/", "--app", "own"],
+        ] {
+            let said = String::from_utf8_lossy(&fx.run(args).stdout).into_owned();
+            assert!(said.contains("ALLOWED"), "{at}: {args:?}: {said}");
+        }
+    }
+}
+
+/// A drain that would save to the profile of an app nobody named, which is a link sbx writes nothing
+/// over, is refused before any session is asked: an answer could not be taken back.
+#[test]
+fn a_drain_that_would_save_to_a_linked_profile_answers_nothing() {
+    let fx = Project::new("net");
+    let file = fx.scratch().join("own.toml");
+    std::fs::write(&file, "cmd = \"x\"\nnetwork = \"ask\"\n").unwrap();
+    let link = fx.profile_path("own");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let root = fx.proj.path().canonicalize().unwrap();
+    let sessions = ["global-app:own", "project"]
+        .map(|runtime| live_session(&fx, runtime, &root, "answered host=a.test\nok\n"));
+    let out = fx.run(&["net", "pending", "allow", "--all", "--save", "-g"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("sbx writes no config over a link"), "{err}");
+    for (session, _process) in sessions {
+        assert!(session.left_alone(), "{err}");
+    }
+}
+
+/// A session of `runtime` running in `project`, which gives `reply` to the one drain it is asked
+/// for. Its process is one of its own, so several stand at once.
+fn live_session(
+    fx: &Project,
+    runtime: &str,
+    project: &std::path::Path,
+    reply: &str,
+) -> (StandIn, Reaped) {
+    let sleep = std::process::Command::new("sleep").arg("120").spawn();
+    let process = Reaped(sleep.expect("spawn sleep"));
+    let pid = process.0.id();
+    common::write_session_record(fx.data_home.path(), pid, runtime, project);
+    (StandIn::serve(fx, pid, &[reply]), process)
+}
+
+/// A save says that the rule it wrote does not decide the request it answered, where no rule of the
+/// scope it was given can: the project's own `[network]` replaces the global one, and an app that
+/// the project declares reads nothing global. The command it names tells what decides instead. A
+/// rule that decides the request is saved with no such line.
+#[test]
+fn a_save_says_when_its_rule_leaves_the_request_undecided() {
+    let pid = std::process::id();
+    let ask = "network = \"ask\"\n";
+    let inline = "[app.demo]\ncmd = \"demo\"\n[app.demo.network]\nmode = \"ask\"\n";
+    for (runtime, config, scope, undecided) in [
+        ("project", ask, "-g", true),
+        ("project", ask, "-l", false),
+        ("project", "gpu = false\n", "-g", false),
+        ("project-app:demo", inline, "-g", true),
+        ("project-app:demo", inline, "-l", false),
+    ] {
+        for drained in [false, true] {
+            let at = format!("{runtime} {scope}, drained: {drained}, over {config:?}");
+            let fx = Project::new("net");
+            fx.write_project(config);
+            fx.run_ok(&["trust", "--yes"]);
+            let root = fx.proj.path().canonicalize().unwrap();
+            common::write_session_record(fx.data_home.path(), pid, runtime, &root);
+            let id = format!("{pid}.1");
+            let (which, replies): (&str, &[&str]) = match drained {
+                false => (
+                    &id,
+                    &[
+                        "pending seq=1 port=8443 waiting=3 host=api.test method=POST path=/v1\nok\n",
+                        "ok host=api.test count=1\n",
+                    ],
+                ),
+                true => (
+                    "--all",
+                    &["answered host=api.test port=8443 method=POST\nok\n"],
+                ),
+            };
+            let session = StandIn::serve(&fx, pid, replies);
+            let out = fx.run(&["net", "pending", "allow", which, "--save", scope]);
+            session.asked();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{at}: {err}");
+            let told = err
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .find(|span| span.starts_with("sbx test net "));
+            assert_eq!(told.is_some(), undecided, "{at}: {err}");
+            if let Some(command) = told {
+                let ran = in_a_shell(&fx, &root, command, "");
+                let said = String::from_utf8_lossy(&ran.stdout);
+                assert!(command.contains("--method POST"), "{at}: {command}");
+                assert!(
+                    said.contains("WOULD ASK"),
+                    "{at}: {command}: {said}{}",
+                    String::from_utf8_lossy(&ran.stderr)
+                );
+            }
+            assert!(
+                !fx.profile_path("demo").exists(),
+                "{at}: a profile was made of an app the project declares"
+            );
+        }
+    }
 }
 
 /// A launch stops on a `deny` that references a group whose file has a key sbx does not know, and

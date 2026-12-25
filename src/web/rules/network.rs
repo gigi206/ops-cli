@@ -15,12 +15,11 @@ use std::net::IpAddr;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::super::always::launched;
 use super::super::api::project_dir;
 use super::super::http::Response;
 use super::{fault, row, sentence};
 use crate::allowlist::{EgressPolicy, Layer, Methods, Ports, Rule, RuleKind, Slot, classify_in};
-use crate::config::{self, HeaderSecret, NetworkPolicy, Source};
+use crate::config::{self, HeaderSecret, NetworkPolicy, Source, launched};
 use crate::diag;
 
 /// The list an entry stands in.

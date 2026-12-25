@@ -18,6 +18,7 @@ use crate::{
     session_pids_for_app, session_pids_for_project, split_for_flag, split_scope_without_trust,
 };
 use crate::{config, diag, help, sandbox, style};
+use sandbox::control::DrainedRequest;
 use sandbox::given::Held;
 
 use super::{write_session_header, write_unanswered};
@@ -45,32 +46,134 @@ fn collect_pending(
     Ok((swept, context))
 }
 
-/// The rule `--save` writes for a request answered on `host`, which a launch of `app` parked as
-/// `parked`: one that decides the same request in the launches to come.
+/// The rule `--save` writes for `request`, which a launch of `app` parked: one that decides the same
+/// request in the launches to come.
 ///
 /// A request parks inside TLS whatever its port, so the rule names the port and never the
 /// `http://` plane. A rule that names no method decides them all, except an allow rule of an app,
 /// which its `default_methods` narrow: where they leave out the method that parked, the rule
 /// names them all.
 ///
-/// A request no longer parked when it was read (`None`) is taken for one on port 443, and one whose
-/// session does not say its method for one the app's rules admit.
+/// A request whose port is not known is taken for one on port 443, and one whose method is not for
+/// one the app's rules admit: it was no longer parked when it was read, or its session does not
+/// say them.
 fn saved_rule(
     verdict: sandbox::control::Verdict,
-    host: &str,
-    parked: Option<&sandbox::control::PendingRow>,
+    request: &DrainedRequest,
     app: Option<&config::ResolvedApp>,
 ) -> String {
-    let port = parked.map_or(443, |row| row.port);
-    let destination = sandbox::rule_destination(sandbox::control::Proto::Https, host, port);
-    let method = parked.and_then(|row| row.method.as_deref());
-    match (verdict, method, app) {
+    let destination = destination(request);
+    match (verdict, &request.method, app) {
         (sandbox::control::Verdict::Allow, Some(method), Some(app))
             if !app.default_methods.admits(method) =>
         {
-            format!("{{*}} {destination}")
+            every_method(&destination)
         }
         _ => destination,
+    }
+}
+
+/// The destination of `request`, as a rule names it.
+fn destination(request: &DrainedRequest) -> String {
+    let port = request.port.unwrap_or(443);
+    sandbox::rule_destination(sandbox::control::Proto::Https, &request.host, port)
+}
+
+/// The rule that names `destination` under every method.
+fn every_method(destination: &str) -> String {
+    format!("{{*}} {destination}")
+}
+
+/// The launches a saved answer is for: those of the session it was given to.
+struct Launches {
+    /// The project they run in, or `None` for a session the registry does not know.
+    project: Option<PathBuf>,
+    /// The app they run, or `None` for those of the project itself.
+    app: Option<String>,
+    /// The app whose `[network]` the rule is written to, or `None` for the one of the scope's own
+    /// file ([`rule_table`]).
+    table: Option<String>,
+}
+
+impl Launches {
+    /// The launches of `session`, for a rule written to `scope` and to the app `named` with `-a`
+    /// when one is. `None` is a session the registry does not know, whose rule goes where it was
+    /// told to and no further.
+    fn of(
+        session: Option<&session::Session>,
+        scope: &config::manage::Scope,
+        named: Option<&str>,
+    ) -> Launches {
+        let project = session.map(|s| s.project.clone());
+        let app = session.and_then(|s| s.app()).map(str::to_string);
+        let table = match (named, &project, &app) {
+            (Some(named), _, _) => Some(named.to_string()),
+            (None, Some(project), Some(app)) => rule_table(app, scope, project),
+            _ => None,
+        };
+        Launches {
+            project,
+            app,
+            table,
+        }
+    }
+
+    /// What they run under, as the configuration stands, or `None` when their project is not known.
+    fn layers(&self) -> Option<config::Resolved> {
+        let project = self.project.as_deref()?;
+        Some(config::load_scoped(project, config::Source::All))
+    }
+
+    /// Why a rule just saved for `requests` leaves one of them undecided, `None` when they are all
+    /// answered as they were, each with the path it named where that is known. The rule can be one
+    /// that its launches do not read: the project's `[network]` replaces the global one, and a
+    /// `deny` wins over an `allow` wherever it is written.
+    ///
+    /// Where their project or the method of a request is not known, there is nothing to tell.
+    fn undecided(
+        &self,
+        verdict: sandbox::control::Verdict,
+        requests: &[(&DrainedRequest, &str)],
+    ) -> Option<String> {
+        let project = self.project.as_deref()?;
+        let network = config::launched(self.layers()?, self.app.as_deref()).network;
+        let allow = matches!(verdict, sandbox::control::Verdict::Allow);
+        let (request, method, path) = requests.iter().find_map(|&(request, path)| {
+            let method = request.method.as_deref()?;
+            let to = (request.host.as_str(), request.port?);
+            let https = sandbox::control::Proto::Https;
+            (!sandbox::netlearn::settles(&network, allow, https, to, path, method))
+                .then_some((request, method, path))
+        })?;
+        let word = |text: &str| config::view::shell_word(&diag::visible(text)).to_string();
+        let url = word(&format!("https://{}{path}", destination(request)));
+        let app = match &self.app {
+            Some(app) => format!(" --app {}", word(app)),
+            None => String::new(),
+        };
+        let there = match crate::is_current_dir(project) {
+            true => String::new(),
+            false => format!("cd {} && ", config::manage::path_word(project)),
+        };
+        Some(format!(
+            "`{}` is still not {} in the launches to come: the rule saved does not decide it there, \
+             and `{there}sbx test net --method {} {url}{app}` says what does",
+            diag::visible(&format!("{method} {}{path}", destination(request))),
+            past_tense(verdict),
+            word(method),
+        ))
+    }
+}
+
+/// The app whose `[network]` a rule saved in `scope` for a launch of `app` in `project` goes to:
+/// `app` itself where the layers the rule lands among give it a filtering `[network]` of its own,
+/// which its launches read in place of any other, and `None` where they read the one of the scope's
+/// own file.
+fn rule_table(app: &str, scope: &config::manage::Scope, project: &Path) -> Option<String> {
+    let layers = config::load_scoped(project, crate::layers_of(scope));
+    match layers.apps.get(app)?.network {
+        Some(config::NetworkPolicy::Allowlist(_)) => Some(app.to_string()),
+        _ => None,
     }
 }
 
@@ -428,9 +531,9 @@ fn render_pending(
 /// What a drain across sessions did, session by session.
 #[derive(Default)]
 struct Drain {
-    /// The hosts answered per session, in `session_pids` order, sessions with nothing parked
+    /// The requests answered per session, in `session_pids` order, sessions with nothing parked
     /// omitted.
-    answered: Vec<(u32, Vec<String>)>,
+    answered: Vec<(u32, Vec<DrainedRequest>)>,
     /// Sessions running an sbx too old to understand the command. Their requests stay parked, so
     /// they are named rather than folded into a misleading "nothing parked".
     unsupported: Vec<u32>,
@@ -480,8 +583,8 @@ fn drain_sessions(
             continue;
         }
         match sandbox::control::drain_session(data_dir, pid, verdict, session) {
-            Ok(sandbox::control::DrainOutcome::Drained(hosts)) if !hosts.is_empty() => {
-                drain.answered.push((pid, hosts))
+            Ok(sandbox::control::DrainOutcome::Drained(requests)) if !requests.is_empty() => {
+                drain.answered.push((pid, requests))
             }
             Ok(sandbox::control::DrainOutcome::Drained(_)) => {}
             Ok(sandbox::control::DrainOutcome::Unsupported) => drain.unsupported.push(pid),
@@ -538,22 +641,31 @@ fn app_assertion(
 /// standing, so it is the answered session's project as the registry records it, and the cwd only
 /// for a session the registry does not know. A registry that could not be read is not that: it
 /// leaves the project unknown rather than absent, and falling back to the cwd would write the rule
-/// into whatever project the user stands in, so a local save is refused with the reason. A global or
-/// `-c` save names its file without a base, and goes ahead.
+/// into whatever project the user stands in, so the save is refused with the reason. So is a global
+/// one, which needs no project: the app the session runs, which says whose rules take this one
+/// ([`rule_table`]), is not known either.
 fn save_base(
-    sessions: Result<Vec<session::Session>, String>,
+    sessions: &Result<Vec<session::Session>, String>,
     pid: u32,
     scope: &config::manage::Scope,
     cwd: Option<PathBuf>,
 ) -> Result<PathBuf, String> {
-    let recorded = match sessions {
-        Ok(live) => live.into_iter().find(|s| s.pid == pid).map(|s| s.project),
-        Err(why) if matches!(scope, config::manage::Scope::Local) => {
+    let recorded = match (sessions, scope) {
+        (Ok(live), _) => live
+            .iter()
+            .find(|s| s.pid == pid)
+            .map(|s| s.project.clone()),
+        (Err(why), config::manage::Scope::Local) => {
             return Err(format!(
                 "{why}, so the project session {pid} runs in is not known"
             ));
         }
-        Err(_) => None,
+        (Err(why), _) => {
+            return Err(format!(
+                "{why}, so whether session {pid} runs an app, whose own rules would take this one \
+                 with `-a <app>`, is not known"
+            ));
+        }
     };
     Ok(recorded.or(cwd).unwrap_or_else(|| PathBuf::from(".")))
 }
@@ -784,45 +896,65 @@ pub(super) fn net_pending_answer(
             sandbox::control::Verdict::Allow => EgressList::Allow,
             sandbox::control::Verdict::Deny => EgressList::Deny,
         };
-        let (scope, app) = (&parsed.scope, parsed.app.as_deref());
+        let (scope, named) = (&parsed.scope, parsed.app.as_deref());
         let cwd = std::env::current_dir().ok();
         let sessions = asked_sessions(&data_dir);
-        // The app whose launch asked, which reads the rule wherever it is saved.
-        let asked_by = app.map(str::to_string).or_else(|| {
-            let live = sessions.as_ref().ok()?;
-            live.iter()
-                .find(|s| s.pid == pid)?
-                .app()
-                .map(str::to_string)
-        });
-        let base = match save_base(sessions, pid, scope, cwd) {
+        let (request, path) = match parked {
+            Some(row) => (
+                DrainedRequest {
+                    host,
+                    port: Some(row.port),
+                    method: row.method,
+                },
+                row.path,
+            ),
+            None => (
+                DrainedRequest {
+                    host,
+                    port: None,
+                    method: None,
+                },
+                String::new(),
+            ),
+        };
+        let base = match save_base(&sessions, pid, scope, cwd) {
             Ok(base) => base,
             Err(why) => {
-                let rule = saved_rule(verdict, &host, parked.as_ref(), None);
+                let rule = saved_rule(verdict, &request, None);
                 // The answer stuck, so this is the save failure the line below reports, not an
                 // error that would read as the answer undone.
-                let left = rules_left(&why, list, &[rule], scope, app, None);
+                let left = rules_left(&why, list, &[rule], scope, named, None);
                 diag::warn(&format!("answered, but could not save the rule: {left}"));
                 return ExitCode::FAILURE;
             }
         };
-        // An allow rule is the one an app narrows, so the config is resolved for that alone.
-        let asked_by = asked_by
-            .filter(|_| matches!(verdict, sandbox::control::Verdict::Allow))
-            .and_then(|name| {
-                config::load_scoped(&base, config::Source::All)
-                    .apps
-                    .remove(&name)
-            });
-        let rule = saved_rule(verdict, &host, parked.as_ref(), asked_by.as_ref());
+        let asking = sessions
+            .as_ref()
+            .ok()
+            .and_then(|live| live.iter().find(|s| s.pid == pid));
+        let launches = Launches::of(asking, scope, named);
+        // The app that asked reads the rule wherever it is saved, and the one `-a` names stands for
+        // it where the registry does not know the session.
+        let reader = launches.app.as_deref().or(named).and_then(|name| {
+            config::load_scoped(&base, config::Source::All)
+                .apps
+                .remove(name)
+        });
+        let rule = saved_rule(verdict, &request, reader.as_ref());
+        let app = launches.table.as_deref();
         match persist_egress_rule(list, &rule, scope, app, &base) {
-            Ok(message) => outln!(
-                "{}",
-                style::prose(
-                    &message,
-                    &style::Palette::for_stream(std::io::stdout().is_terminal())
-                )
-            ),
+            Ok(message) => {
+                outln!(
+                    "{}",
+                    style::prose(
+                        &message,
+                        &style::Palette::for_stream(std::io::stdout().is_terminal())
+                    )
+                );
+                if let Some(why) = launches.undecided(verdict, &[(&request, &path)]) {
+                    diag::warn(&why);
+                }
+            }
             Err(failed) => {
                 // The persister's own code, not a flat failure: a refusal (an unwritable scope, an
                 // untrusted project config, a rule the grammar does not admit) is a `2` and an
@@ -887,17 +1019,16 @@ fn net_pending_answer_all(
     drain.exit_code()
 }
 
-/// Collapse a session's answered-host list — one entry per parked request, so a host repeats once per
-/// request — into first-seen order paired with an occurrence count. A burst of retries (or several
-/// paths) to one destination then reads as a single `host ×N` line instead of N identical lines. The
-/// fold is host-granular: the drain wire format carries only `answered host=`, so distinct paths and
-/// plain retries to the same host both add to the one count.
-fn collapse_hosts(hosts: &[String]) -> Vec<(&str, usize)> {
+/// Collapse the requests a session answered into its hosts, in first-seen order, each with how many
+/// of them it was asked. A burst of retries (or several paths) to one destination then reads as a
+/// single `host ×N` line instead of N identical lines. The fold is host-granular, as the answer by
+/// id names the host alone: two ports or two methods of one host add to the one count.
+fn collapse_hosts(requests: &[DrainedRequest]) -> Vec<(&str, usize)> {
     let mut order: Vec<(&str, usize)> = Vec::new();
-    for host in hosts {
-        match order.iter_mut().find(|(h, _)| *h == host.as_str()) {
+    for request in requests {
+        match order.iter_mut().find(|(h, _)| *h == request.host) {
             Some(entry) => entry.1 += 1,
-            None => order.push((host.as_str(), 1)),
+            None => order.push((&request.host, 1)),
         }
     }
     order
@@ -1134,8 +1265,9 @@ fn drain_scope_note(local: bool, app: Option<&str>) -> String {
 }
 
 /// `sbx net pending allow|deny --all --save [-l|-g|-a <app>]`: drain parked requests *and* persist a
-/// rule per answered host, so the same destinations are pre-decided next launch. The drain is scoped
-/// to match the save target: a `--local` save (the default) writes the **current project's** config,
+/// rule for each ([`saved_rule`]), in the `[network]` the launches of its session read
+/// ([`rule_table`]), so the same requests are pre-decided next launch. The drain is scoped to match
+/// the save target: a `--local` save (the default) writes the **current project's** config,
 /// so it drains only that project's sessions — never machine-wide — which is what makes a bulk local
 /// save unambiguous (one project's requests can never land in another's config). `--global` writes the
 /// one global file and so may drain across projects; `-a <app>` narrows by app and composes with the
@@ -1209,6 +1341,34 @@ fn net_pending_drain_and_save(
             return ExitCode::FAILURE;
         }
     };
+    // Where each session's rules go is settled before the drain too: the app it runs says which file
+    // takes them, and each of those files must take a rule for the reasons above.
+    let launches: Vec<(u32, Launches)> = match asked_sessions(&data_dir) {
+        Ok(live) => live
+            .iter()
+            .filter(|s| in_scope(s.pid, &project_pids, &app_pids))
+            .map(|s| (s.pid, Launches::of(Some(s), scope, app)))
+            .collect(),
+        Err(why) => {
+            diag::error(&format!(
+                "sbx: {why}, so which app each session runs, and with it where its rules go, is not \
+                 known: nothing was answered or saved"
+            ));
+            return ExitCode::FAILURE;
+        }
+    };
+    let held = sandbox::control::session_pids(&data_dir);
+    let tables: std::collections::BTreeSet<&str> = launches
+        .iter()
+        .filter(|(pid, _)| held.contains(pid))
+        .filter_map(|(_, launches)| launches.table.as_deref())
+        .collect();
+    for table in tables {
+        if let Err((code, msg)) = crate::precheck_rule_file(scope, Some(table), &cwd) {
+            diag::error(&format!("sbx: {msg}"));
+            return ExitCode::from(code);
+        }
+    }
 
     let context = pending_session_context(&data_dir);
     // Both filters must pass: `--app` and `--local` compose rather than override, so a session is
@@ -1216,13 +1376,6 @@ fn net_pending_drain_and_save(
     let drain = drain_sessions(&data_dir, verdict, session, |pid| {
         in_scope(pid, &project_pids, &app_pids)
     });
-    // The flat host list the rule-writing below turns into rules, derived from what was answered
-    // rather than accumulated a second time, so the two can never disagree about order.
-    let hosts: Vec<String> = drain
-        .answered
-        .iter()
-        .flat_map(|(_, h)| h.iter().cloned())
-        .collect();
 
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     let total: usize = drain.answered.iter().map(|(_, h)| h.len()).sum();
@@ -1241,43 +1394,68 @@ fn net_pending_drain_and_save(
         return drain.exit_code();
     }
 
-    // Persist a rule per *unique* answered host, preserving first-seen order. The base of a
-    // `--local` write is the cwd — every drained session is in this project. The live answers
-    // already stuck, so a save failure is a warning, not a rollback.
-    //
-    // The rule is the bare host, and that is a real limitation of the bulk path: the drain reply
-    // names hosts only, so unlike the by-id answer (which reads the parked request first — see
-    // [`saved_rule`]) it cannot tell the port or the method each host was answered on, and a bare
-    // host is port 443 alone and, for an allow rule of an app, its `default_methods`. The line
-    // below says so rather than leaving a rule that does not match to be discovered on the next
-    // launch.
-    let mut seen = std::collections::HashSet::new();
-    let unique: Vec<String> = hosts
-        .into_iter()
-        .filter(|h| seen.insert(h.clone()))
+    // Each table takes the rules of the sessions that read it, and is written on its own: one that
+    // refuses its rules keeps none from another. The base of a `--local` write is the cwd, since
+    // every drained session is in this project. The live answers already stuck, so a save failure is
+    // a warning, not a rollback.
+    let unknown = Launches::of(None, scope, app);
+    let launches_of = |pid: u32| {
+        let known = launches.iter().find(|(p, _)| *p == pid);
+        known.map_or(&unknown, |(_, launches)| launches)
+    };
+    let saves = Save::of(verdict, &drain.answered, launches_of);
+    let written: Vec<_> = saves
+        .iter()
+        .map(|save| persist_egress_rules(list, &save.rules, scope, save.table, &cwd))
         .collect();
-    let (said, save_error) = persist_egress_rules(list, &unique, scope, app, &cwd);
-    let saved = said.len();
 
     out!(
         "{}",
         render_drain(past, session, app, &drain, &context, &pal)
     );
-    // Name the real write target — the same resolution the per-host save just used — so a global
-    // app's save is reported as its profile file, not "the global config under app" (the profile is
-    // where the rule actually landed). The target already carries the app, so there is no separate
-    // " under app" suffix. Resolving cannot fail on this success path: every host was just persisted
-    // to this same target; the fallback covers only the theoretical no-config-dir case.
-    let target = egress_write_target(scope, app, &cwd)
-        .map(|(_, _, t)| t)
-        .unwrap_or_else(|_| {
-            if local {
-                "the project config".to_string()
-            } else {
-                "the global config".to_string()
+    let mut code = None;
+    let mut undecided = std::collections::BTreeSet::new();
+    for (save, (said, failed)) in saves.iter().zip(&written) {
+        let saved = said.len();
+        let Some(failed) = failed else {
+            // Name the real write target, by the resolution the write itself used, so a global app's
+            // save is reported as its profile file, where the rule landed. The target already carries
+            // the app. Resolving cannot fail on this success path; the fallback covers only the
+            // theoretical no-config-dir case.
+            let target = egress_write_target(scope, save.table, &cwd)
+                .map(|(_, _, t)| t)
+                .unwrap_or_else(|_| {
+                    if local {
+                        "the project config".to_string()
+                    } else {
+                        "the global config".to_string()
+                    }
+                });
+            outln!(
+                "  saved {saved} {verb} rule(s) to {target}{}",
+                if local { " (re-trusted)" } else { "" }
+            );
+            for (pid, requests) in &save.answered {
+                let requests: Vec<_> = requests.iter().map(|request| (request, "/")).collect();
+                undecided.extend(launches_of(*pid).undecided(verdict, &requests));
             }
-        });
-    let note_bare_hosts = || {
+            continue;
+        };
+        // The persister's own code, for the reason the by-id save states. What it stopped on and what
+        // follows is what the drain leaves to write, less a rule written but not yet trusted.
+        let left = &save.rules[saved + usize::from(failed.written)..];
+        let why = rules_left(&failed.message, list, left, scope, save.table, Some(&cwd));
+        let answered: usize = save.answered.iter().map(|(_, r)| r.len()).sum();
+        diag::warn(&format!(
+            "answered {answered} request(s) and saved {saved} of {} rule(s), then stopped: {why}",
+            save.rules.len()
+        ));
+        code.get_or_insert(failed.code);
+    }
+    // A session launched by an older sbx names the hosts it answered and nothing more. The line says
+    // what its rules leave out, rather than leaving it to be discovered on the next launch.
+    let mut requests = drain.answered.iter().flat_map(|(_, requests)| requests);
+    if requests.any(|request| request.port.is_none()) {
         let (methods, rule) = match verdict {
             sandbox::control::Verdict::Allow => (
                 " and, in an app, its `default_methods`",
@@ -1286,54 +1464,101 @@ fn net_pending_drain_and_save(
             sandbox::control::Verdict::Deny => ("", "<host>:<port>"),
         };
         outln!(
-            "{}  each rule names its host alone, which covers port 443{methods} — a request \
-             answered outside that needs `sbx net {verb} {rule}` as well{}",
+            "{}  a session launched by an older sbx names the host alone, and so does its rule, which \
+             covers port 443{methods} — a request answered outside that needs `sbx net {verb} {rule}` \
+             as well{}",
             pal.dim,
             pal.reset
         );
-    };
-    match save_error {
-        None => {
-            outln!(
-                "  saved {saved} {verb} rule(s) to {target}{}",
-                if local { " (re-trusted)" } else { "" }
-            );
-            note_bare_hosts();
-            if local {
-                outln!(
-                    "{}  scoped to this project — other projects' sessions are untouched \
-                     (use --global to widen){}",
-                    pal.dim,
-                    pal.reset
-                );
+    }
+    for why in undecided {
+        diag::warn(&why);
+    }
+    if let Some(code) = code {
+        return ExitCode::from(code);
+    }
+    if local {
+        outln!(
+            "{}  scoped to this project — other projects' sessions are untouched \
+             (use --global to widen){}",
+            pal.dim,
+            pal.reset
+        );
+    }
+    drain.exit_code()
+}
+
+/// The rules a drain saves into one table, and the requests they decide.
+struct Save<'a> {
+    /// The app whose `[network]` takes them, as in [`Launches::table`].
+    table: Option<&'a str>,
+    /// Each once, in the order the first of its requests was answered.
+    rules: Vec<String>,
+    answered: Vec<&'a (u32, Vec<DrainedRequest>)>,
+}
+
+impl<'a> Save<'a> {
+    /// What a drain that `answered` those requests saves, table by table. `launches_of` a session
+    /// says which table its rules go to and which app reads them ([`saved_rule`]). A rule that names
+    /// every method of a destination stands for the one that names none.
+    fn of(
+        verdict: sandbox::control::Verdict,
+        answered: &'a [(u32, Vec<DrainedRequest>)],
+        launches_of: impl Fn(u32) -> &'a Launches,
+    ) -> Vec<Save<'a>> {
+        let mut saves: Vec<Save> = Vec::new();
+        for given in answered {
+            let launches = launches_of(given.0);
+            let table = launches.table.as_deref();
+            let reader = launches.app.as_deref().and_then(|name| {
+                let mut layers = launches.layers()?;
+                layers.apps.remove(name)
+            });
+            let at = saves.iter().position(|save| save.table == table);
+            let at = at.unwrap_or_else(|| {
+                saves.push(Save {
+                    table,
+                    rules: Vec::new(),
+                    answered: Vec::new(),
+                });
+                saves.len() - 1
+            });
+            let save = &mut saves[at];
+            save.answered.push(given);
+            for request in &given.1 {
+                let rule = saved_rule(verdict, request, reader.as_ref());
+                if !save.rules.contains(&rule) {
+                    save.rules.push(rule);
+                }
             }
-            drain.exit_code()
         }
-        Some(failed) => {
-            // The persister's own code, for the reason the by-id save states. What it stopped on
-            // and what follows is what the drain leaves to write, less a rule written but not yet
-            // trusted.
-            let left = &unique[saved + usize::from(failed.written)..];
-            let why = rules_left(&failed.message, list, left, scope, app, Some(&cwd));
-            diag::warn(&format!(
-                "answered {total} request(s) and saved {saved} of {} rule(s), then stopped: {why}",
-                unique.len()
-            ));
-            note_bare_hosts();
-            ExitCode::from(failed.code)
+        for save in &mut saves {
+            let all = save.rules.clone();
+            save.rules.retain(|rule| !all.contains(&every_method(rule)));
         }
+        saves
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A request on `host` as a session launched by an older sbx answers it: the host alone.
+    fn named(host: &str) -> DrainedRequest {
+        DrainedRequest {
+            host: host.into(),
+            port: None,
+            method: None,
+        }
+    }
+
     /// A drain narrowed to an app answers nothing when the session registry cannot be read, and
     /// says so with a failure, rather than draining no session and reporting the app had nothing
-    /// parked. The same command against a registry that does not exist yet drains nothing and
+    /// parked. Nor does one that saves, narrowed or not: the app each session runs says where its
+    /// rules go. The same command against a registry that does not exist yet drains nothing and
     /// succeeds, which is what ties the failure to the registry rather than to the data directory.
     #[test]
-    fn a_drain_narrowed_to_an_app_refuses_an_unreadable_registry() {
+    fn a_drain_that_needs_the_registry_refuses_an_unreadable_one() {
         use crate::testutil::{EnvVar, TmpDir, env_lock};
         let _env = env_lock();
         let data = TmpDir::new();
@@ -1346,6 +1571,7 @@ mod tests {
         let drains = [
             argv(&["--all", "-a", "demo"]),
             argv(&["--all", "--save", "-g", "-a", "demo"]),
+            argv(&["--all", "--save", "-g"]),
         ];
         for args in &drains {
             assert!(
@@ -1433,10 +1659,11 @@ mod tests {
 
     /// A `--local` save of an answer lands in the project the answered session runs in, and in the
     /// cwd only for a session the registry does not know. An unreadable registry leaves that
-    /// project unknown, so the local save is refused instead of written into the cwd's project; a
-    /// global or `-c` save names its own file and goes ahead.
+    /// project unknown, so the local save is refused instead of written into the cwd's project. It
+    /// leaves the app unknown as well, which says whose rules take a global save, and that one is
+    /// refused too.
     #[test]
-    fn a_local_save_is_refused_when_the_registry_cannot_say_where_the_session_runs() {
+    fn a_save_is_refused_when_the_registry_cannot_say_whose_session_was_answered() {
         use config::manage::Scope;
         let project = PathBuf::from("/home/u/agent-project");
         let cwd = Some(PathBuf::from("/home/u/elsewhere"));
@@ -1454,34 +1681,26 @@ mod tests {
         let unread = || Err("cannot read the session registry: Not a directory".to_string());
 
         assert_eq!(
-            save_base(recorded(), me, &Scope::Local, cwd.clone()),
+            save_base(&recorded(), me, &Scope::Local, cwd.clone()),
             Ok(project.clone()),
             "the session's own project, not where the user stands"
         );
         assert_eq!(
-            save_base(recorded(), me + 1, &Scope::Local, cwd.clone()),
+            save_base(&recorded(), me + 1, &Scope::Local, cwd.clone()),
             Ok(PathBuf::from("/home/u/elsewhere")),
             "a session the registry does not know falls back to the cwd"
         );
-        let refused = save_base(unread(), me, &Scope::Local, cwd.clone())
+        let refused = save_base(&unread(), me, &Scope::Local, cwd.clone())
             .expect_err("an unknown project is not the cwd's");
         assert!(
             refused.contains("session registry") && refused.contains(&me.to_string()),
             "{refused}"
         );
+        let refused = save_base(&unread(), me, &Scope::Global, cwd)
+            .expect_err("an unknown app may have rules of its own");
         assert!(
-            save_base(unread(), me, &Scope::Global, cwd.clone()).is_ok(),
-            "a global save needs no project"
-        );
-        assert!(
-            save_base(
-                unread(),
-                me,
-                &Scope::File(PathBuf::from("/tmp/x.toml")),
-                cwd
-            )
-            .is_ok(),
-            "nor does a `-c` one"
+            refused.contains("session registry") && refused.contains("-a <app>"),
+            "{refused}"
         );
     }
 
@@ -1771,15 +1990,12 @@ mod tests {
                 ("2001:db8::1", 443, "[2001:db8::1]"),
                 ("2001:db8::1", 8443, "[2001:db8::1]:8443"),
             ] {
-                let row = sandbox::control::PendingRow {
-                    seq: 1,
+                let request = DrainedRequest {
                     host: host.into(),
-                    port,
+                    port: Some(port),
                     method: Some("POST".into()),
-                    path: "/v1".into(),
-                    waiting_secs: 0,
                 };
-                let saved = saved_rule(verdict, host, Some(&row), None);
+                let saved = saved_rule(verdict, &request, None);
                 assert_eq!(saved, text);
                 let saved = under(classify(&saved).expect("the rule is one a config takes"));
                 let remembered = under(host_port_rule(host, port));
@@ -1799,7 +2015,7 @@ mod tests {
                     );
                 }
             }
-            assert_eq!(saved_rule(verdict, "api.test", None, None), "api.test");
+            assert_eq!(saved_rule(verdict, &named("api.test"), None), "api.test");
         }
     }
 
@@ -2028,9 +2244,9 @@ mod tests {
             answered: vec![
                 (
                     12345u32,
-                    vec!["api.example.com".to_string(), "cdn.example.com".to_string()],
+                    vec![named("api.example.com"), named("cdn.example.com")],
                 ),
-                (67890u32, vec!["files.example.org".to_string()]),
+                (67890u32, vec![named("files.example.org")]),
             ],
             ..Drain::default()
         };
@@ -2065,8 +2281,8 @@ mod tests {
 
         // Duplication collapse (the regression): a session that retried one destination many times
         // must list that host ONCE with a ×count, not once per request.
-        let mut hosts = vec!["ziglang.org".to_string(); 20];
-        hosts.push("downloads.example.com".to_string());
+        let mut hosts = vec![named("ziglang.org"); 20];
+        hosts.push(named("downloads.example.com"));
         let bursty = Drain {
             answered: vec![(285706u32, hosts)],
             ..Drain::default()
@@ -2113,10 +2329,10 @@ mod tests {
     #[test]
     fn collapse_hosts_folds_repeats_in_first_seen_order_and_preserves_the_total() {
         let hosts = vec![
-            "a.test".to_string(),
-            "b.test".to_string(),
-            "a.test".to_string(),
-            "a.test".to_string(),
+            named("a.test"),
+            named("b.test"),
+            named("a.test"),
+            named("a.test"),
         ];
         let folded = collapse_hosts(&hosts);
         // First-seen order, each host once, with its count.

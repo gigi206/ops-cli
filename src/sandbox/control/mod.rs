@@ -21,8 +21,8 @@
 //! `ALLOW <seq>` / `DENY <seq>` answer one destination (every identical retry of it, since a tool
 //! re-parks one URL many times), naming the host so a `--save` can persist it; `RULES` lists the
 //! session's live manual `--session` rules; and `ALLOW *` / `DENY *` drain every parked request at
-//! once (one `answered host=…` line each, then `ok` — an older server that predates this replies
-//! `err …`, which the CLI reports as unsupported).
+//! once (one `answered host=… port=… method=…` line each, then `ok` — an older server that predates
+//! this replies `err …`, which the CLI reports as unsupported).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -67,6 +67,20 @@ struct Entry {
     path: String,
     since: Instant,
     answer: mpsc::Sender<Verdict>,
+}
+
+impl Entry {
+    /// This request as it is reported, `seq` being its id.
+    fn row(&self, seq: u64) -> PendingRow {
+        PendingRow {
+            seq,
+            host: self.host.clone(),
+            port: self.port,
+            method: Some(self.method.clone()),
+            path: self.path.clone(),
+            waiting_secs: self.since.elapsed().as_secs(),
+        }
+    }
 }
 
 /// A snapshot row of one pending request, for listing.
@@ -275,18 +289,7 @@ impl PendingState {
     /// The currently-parked requests, oldest id first (the `BTreeMap` orders by sequence).
     pub(crate) fn list(&self) -> Vec<PendingRow> {
         let inner = locked(&self.inner);
-        inner
-            .entries
-            .iter()
-            .map(|(&seq, e)| PendingRow {
-                seq,
-                host: e.host.clone(),
-                port: e.port,
-                method: Some(e.method.clone()),
-                path: e.path.clone(),
-                waiting_secs: e.since.elapsed().as_secs(),
-            })
-            .collect()
+        inner.entries.iter().map(|(&seq, e)| e.row(seq)).collect()
     }
 
     /// Answer every parked request that is the named one again — the same `(host, port, method, path)`
@@ -356,15 +359,15 @@ impl PendingState {
 
     /// [`answer_all_after`](Self::answer_all_after) with nothing to do first: how the requests of a
     /// proxy that is gone are let go, and what the tests of the queue itself call.
-    pub(crate) fn answer_all(&self, verdict: Verdict) -> Vec<(String, u16)> {
+    pub(crate) fn answer_all(&self, verdict: Verdict) -> Vec<PendingRow> {
         self.answer_all_after(verdict, |_| Ok(()))
             .unwrap_or_default()
     }
 
     /// Answer every request parked when this is called with `verdict`, wake each thread waiting for
-    /// one, and return the `(host, port)` of each, oldest id first (the `BTreeMap` orders by
-    /// sequence). A point-in-time drain: a request that parks after the call began is not affected,
-    /// save for the one below, and one that timed out meanwhile is not reported.
+    /// one, and return each, oldest id first (the `BTreeMap` orders by sequence). A point-in-time
+    /// drain: a request that parks after the call began is not affected, save for the one below, and
+    /// one that timed out meanwhile is not reported.
     ///
     /// `first` is run once, on every parked destination together, before any request is woken, with
     /// the queue unlocked, for the reasons [`answer_like_after`](Self::answer_like_after) gives. One
@@ -378,7 +381,7 @@ impl PendingState {
         &self,
         verdict: Verdict,
         first: impl FnOnce(&[(&str, u16)]) -> io::Result<()>,
-    ) -> io::Result<Vec<(String, u16)>> {
+    ) -> io::Result<Vec<PendingRow>> {
         let seen: Vec<(u64, String, u16)> = locked(&self.inner)
             .entries
             .iter()
@@ -395,7 +398,7 @@ impl PendingState {
         if !remembered.is_empty() {
             first(&remembered)?;
         }
-        let answered: Vec<Entry> = {
+        let answered: Vec<(u64, Entry)> = {
             let mut inner = locked(&self.inner);
             let taken: Vec<u64> = inner
                 .entries
@@ -408,16 +411,16 @@ impl PendingState {
                 .collect();
             taken
                 .iter()
-                .filter_map(|seq| inner.entries.remove(seq))
+                .filter_map(|&seq| Some((seq, inner.entries.remove(&seq)?)))
                 .collect()
         };
         // The lock is released before the sends, so a woken `park` thread's idempotent
         // self-`remove` does not contend (its entry is already gone).
         Ok(answered
             .into_iter()
-            .map(|e| {
+            .map(|(seq, e)| {
                 let _ = e.answer.send(verdict);
-                (e.host, e.port)
+                e.row(seq)
             })
             .collect())
     }
@@ -2058,10 +2061,11 @@ pub(crate) const UNCONFIRMED: &str = "err unconfirmed";
 const REPLY_MAX: u64 = 8 * 1024;
 
 /// The most an answer to `ALLOW *` or `DENY *` can hold: a line for each of the most a session parks
-/// at once ([`ASK_PENDING_CAP`]), its host as long as [`PendingState::enqueue`] keeps one, then its
-/// `ok`. A reader stops there, so an answer that runs on is read as one cut short
+/// at once ([`ASK_PENDING_CAP`]), its host and its method as long as [`PendingState::enqueue`] keeps
+/// them, then its `ok`. A reader stops there, so an answer that runs on is read as one cut short
 /// ([`crate::sandbox::reply`]) and never held in full.
-const DRAIN_MAX: u64 = (ASK_PENDING_CAP * ("answered host=\n".len() + 4 * super::SANITIZED_CHARS)
+const DRAIN_MAX: u64 = (ASK_PENDING_CAP
+    * ("answered host= port=65535 method=\n".len() + 2 * 4 * super::SANITIZED_CHARS)
     + "ok\n".len()) as u64;
 
 /// Handle one control connection: read a single command line, dispatch it, write the response, and
@@ -2093,8 +2097,9 @@ fn handle(stream: UnixStream, dispatch: &dyn Fn(&str) -> Option<String>) -> io::
 /// then `ok`; `ALLOW <seq>`/`DENY <seq>` answer every parked request to that request's destination
 /// (its `host:port/path` — identical retries are one decision; a trailing `session` token also
 /// remembers it as a manual rule), replying `ok host=<host> count=<n>` or `err not-found`;
-/// `ALLOW *`/`DENY *` drain *every* parked request, replying one `answered host=<host>` line each
-/// then `ok` (the `session` token remembers each); `REMEMBER ALLOW|DENY|MUTE <rule>` loads a
+/// `ALLOW *`/`DENY *` drain *every* parked request, replying one
+/// `answered host=<host> port=<port> method=<method>` line each then `ok` (the `session` token
+/// remembers each); `REMEMBER ALLOW|DENY|MUTE <rule>` loads a
 /// proactive `--session` rule into the overlay (`ok`, or `err bad-request` for an
 /// unclassifiable/absent rule), which the proxy folds into its effective policy. Every verb that
 /// remembers a rule replies [`UNCONFIRMED`] instead when the proxy did not confirm it holds it, and
@@ -2210,8 +2215,13 @@ fn dispatch(
                     return format!("{UNCONFIRMED}\n");
                 };
                 let mut out = String::new();
-                for (host, _) in answered {
-                    out.push_str(&format!("answered host={}\n", head_field(&host)));
+                for row in answered {
+                    out.push_str(&format!(
+                        "answered host={} port={} method={}\n",
+                        head_field(&row.host),
+                        row.port,
+                        head_field(row.method.as_deref().unwrap_or_default())
+                    ));
                 }
                 out.push_str("ok\n");
                 return out;
@@ -3024,7 +3034,8 @@ mod tests {
                 8081,
                 9081,
                 Some("*"),
-                "answered host=api.test\nanswered host=api.test\nok\n",
+                "answered host=api.test port=8081 method=GET\n\
+                 answered host=api.test port=8081 method=GET\nok\n",
             ),
         ] {
             let first = park(port);
@@ -4683,12 +4694,8 @@ mod tests {
         // One drain answers all three, oldest id first (so the parking order is preserved).
         let answered = state.answer_all(Verdict::Allow);
         assert_eq!(
-            answered,
-            vec![
-                ("a.test".to_string(), 443),
-                ("b.test".to_string(), 443),
-                ("c.test".to_string(), 443),
-            ]
+            answered.iter().map(PendingRow::target).collect::<Vec<_>>(),
+            ["GET a.test:443/", "GET b.test:443/", "GET c.test:443/"]
         );
         for p in parked {
             assert_eq!(p.join().unwrap(), Verdict::Allow);
@@ -4710,7 +4717,11 @@ mod tests {
         let _ = park_next(&state, "x.test", 8080, 0);
         let _ = park_next(&state, "y.test", 8080, 1);
         let response = dispatch("DENY *", &state, &manual, &log, &flows, None);
-        assert_eq!(response, "answered host=x.test\nanswered host=y.test\nok\n");
+        assert_eq!(
+            response,
+            "answered host=x.test port=8080 method=GET\n\
+             answered host=y.test port=8080 method=GET\nok\n"
+        );
         assert!(
             manual.snapshot().deny.rules().is_empty(),
             "a bare `DENY *` must not remember"
@@ -4772,9 +4783,14 @@ mod tests {
 
         // Drain ALLOW with `--session` (remember) over the real socket.
         match drain_session(data.path(), pid, Verdict::Allow, true).unwrap() {
-            DrainOutcome::Drained(hosts) => {
-                assert_eq!(hosts, vec!["one.test".to_string(), "two.test".to_string()])
-            }
+            DrainOutcome::Drained(requests) => assert_eq!(
+                requests,
+                ["one.test", "two.test"].map(|host| DrainedRequest {
+                    host: host.into(),
+                    port: Some(8080),
+                    method: Some("GET".into()),
+                })
+            ),
             DrainOutcome::Unsupported | DrainOutcome::Unconfirmed => {
                 panic!("a current server must drain, not report unsupported")
             }
@@ -4796,20 +4812,21 @@ mod tests {
         }
     }
 
-    /// The longest answer a drain is given is read whole: a full queue, each host as long as the queue
-    /// keeps one and written in four-byte characters. It fills the reader's bound to the byte, so the
-    /// bound is neither short of an answer a session writes nor past it.
+    /// The longest answer a drain is given is read whole: a full queue, each host and each method as
+    /// long as the queue keeps one and written in four-byte characters, on a port of the most digits.
+    /// It fills the reader's bound to the byte, so the bound is neither short of an answer a session
+    /// writes nor past it.
     #[test]
     fn a_full_queue_of_the_longest_hosts_is_drained_whole() {
         let data = crate::testutil::TmpDir::new();
         std::fs::create_dir_all(control_dir(data.path())).unwrap();
         let pid = 23232u32;
-        let host = "\u{1d11e}".repeat(crate::sandbox::SANITIZED_CHARS);
+        let longest = "\u{1d11e}".repeat(crate::sandbox::SANITIZED_CHARS);
         let fill = |state: &PendingState| -> Vec<Parked> {
             (0..ASK_PENDING_CAP)
                 .map(|_| {
                     state
-                        .enqueue(&host, 443, "GET", "/", ASK_PENDING_CAP)
+                        .enqueue(&longest, u16::MAX, &longest, "/", ASK_PENDING_CAP)
                         .unwrap()
                 })
                 .collect()
@@ -4837,10 +4854,15 @@ mod tests {
             let _ = serve(listener, planes, stop);
         });
         match drain_session(data.path(), pid, Verdict::Allow, false) {
-            Ok(DrainOutcome::Drained(hosts)) => assert!(
-                hosts.len() == ASK_PENDING_CAP && hosts.iter().all(|h| *h == host),
-                "{} hosts",
-                hosts.len()
+            Ok(DrainOutcome::Drained(requests)) => assert!(
+                requests.len() == ASK_PENDING_CAP
+                    && requests.iter().all(|request| {
+                        request.host == longest
+                            && request.port == Some(u16::MAX)
+                            && request.method.as_deref() == Some(&longest)
+                    }),
+                "{} requests",
+                requests.len()
             ),
             Ok(_) => panic!("a full queue is drained"),
             Err(e) => panic!("a whole answer read as {e}"),

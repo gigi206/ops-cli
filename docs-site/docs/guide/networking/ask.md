@@ -122,8 +122,13 @@ allowing a parked `GET` that way admits the next `POST` as well. An [app](../app
 saved allow, since it reads a rule with no method as its
 [`default_methods`](modes#default_methods-apps-only): the rule saved for a method they leave out is
 `{*} <host>`, which covers every method, and the one saved for a method they hold is the host alone.
-Name the app with `-a <app>` when it has a `[network]` of its own: without it the rule goes to the
-project's `[network]`, which that app does not read.
+
+The rule goes to the `[network]` that the launches of the session read: under
+`[app.<name>.network]` when it runs an app that has a `[network]` of its own, and to the config's own
+`[network]` otherwise. `-a <app>` puts it under that app in any case. When the rule still does not
+decide the request in later launches, a warning names the [`sbx test net`](../cli/test) command that
+says what does. That is so when a `deny` stands over it, or when a rule is saved with `-g` for a
+project whose config has a `[network]` of its own.
 
 To choose the methods, answer the request without a flag and write the
 [rule](rules#method-scoping) yourself, for the session or for good:
@@ -164,7 +169,8 @@ save names the file, and the commands a refused save recommends name it too.
 The request is gone from the session once it is answered, so running the same command again saves
 nothing. A save that fails says what to repair, then names the
 [`sbx net allow|deny`](../cli/net) command that writes the rule; `--all --save` stops at the first
-rule it cannot save and names each one left to write.
+rule a `[network]` does not take, names each one left to write there, and goes on with those of the
+other apps.
 
 A saved rule goes through the same grammar as one you type at
 [`sbx net allow`](rules): a destination no rule can be written for is refused, with
@@ -217,14 +223,15 @@ answered there, and the command exits with code 2.
 `--all` composes with `--save`, with a deliberate safety rule about scope:
 
 - `--all --save` (default `--local`) drains only the **current project's** sessions
-  and saves each host to the **project** config: never machine-wide, so one
+  and saves to the **project** config: never machine-wide, so one
   project's requests can never leak into another's config. A `--local` save
   pre-flights the trust gate before the (irreversible) drain.
 - `--all --save --global` drains across sessions and saves to the global config.
 
-A drain saves each host alone, which covers port 443 and, in an app, its `default_methods`. For a
-request on another port or with another method, answer it by its id, or write the rule with
-`sbx net allow`.
+A drain saves for each request the rule its answer by id would save, in the same `[network]`, and
+each rule once. A session on an older sbx says the host of a request and not its port or method:
+its rule names the host alone, which covers port 443 and, in an app, its `default_methods`, and the
+command says so. For a request outside that, write the rule with `sbx net allow`.
 
 ---
 

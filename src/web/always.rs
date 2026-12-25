@@ -19,11 +19,11 @@ use toml_edit::DocumentMut;
 use super::api::{self, Target, shown};
 use crate::allowlist::{Decision, EgressPolicy, Slot};
 use crate::config::manage::{self, EgressList, ProcList, Scope};
-use crate::config::{self, LayersBelow, NetworkPolicy, Provenance, Resolved};
+use crate::config::{self, LayersBelow, NetworkPolicy, Provenance, Resolved, launched};
 use crate::diag;
 use crate::proc_policy::{ProcMode, ProcPolicy, Verdict};
 use crate::sandbox::control::Proto;
-use crate::sandbox::netlearn::decision;
+use crate::sandbox::netlearn::{decision, settles};
 use crate::sandbox::rule_destination;
 use crate::session::Session;
 use crate::trust::{ConfigRead, TrustState};
@@ -182,15 +182,6 @@ fn planned(launches: &Launches, allow: bool, asked: &Asked) -> Result<Json, Unsa
     Err(asked.unsaved(&layers, &now, app, allow, refused))
 }
 
-/// What a launch of `app`, or of the project itself, runs under.
-pub(super) fn launched(mut layers: Resolved, app: Option<&str>) -> Resolved {
-    if let Some(app) = app.and_then(|name| layers.apps.remove(name)) {
-        layers.refusals.extend(app.refusals.iter().cloned());
-        layers.merge_app(app);
-    }
-    layers
-}
-
 impl Asked {
     /// The section of the page's settings that holds the rules for this.
     fn section(&self) -> &'static str {
@@ -267,19 +258,9 @@ impl Asked {
                 host,
                 port,
                 each,
-            } => {
-                match &policy.network {
-                    NetworkPolicy::Shared => allow,
-                    NetworkPolicy::Isolated => !allow,
-                    NetworkPolicy::Allowlist(egress) => each.iter().all(|(method, path)| {
-                        match decision(egress, *proto, (host, *port), path, method) {
-                            Decision::AllowedBy(_) | Decision::AllowedDefault => allow,
-                            Decision::DeniedBy(_) | Decision::DeniedDefault => !allow,
-                            Decision::Ask => false,
-                        }
-                    }),
-                }
-            }
+            } => each.iter().all(|(method, path)| {
+                settles(&policy.network, allow, *proto, (host, *port), path, method)
+            }),
             Asked::Program { path, .. } => match policy.proc.decide(&[], path) {
                 Verdict::Allow => allow,
                 Verdict::Deny => !allow,

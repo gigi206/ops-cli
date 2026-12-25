@@ -53,8 +53,8 @@ sbx net pending watch
 sbx net pending allow 12345.7@9657137 --save -a claude   # writes the rule into the project config
 ```
 
-`-a` writes the rule under `[app.claude.network]`. Without it the rule goes to the project's own
-`[network]`, which an app whose profile has a `[network]` of its own does not read.
+The rule goes under `[app.claude.network]`, the `[network]` that `claude` reads. `-a` also refuses an
+id that is not one of its sessions.
 
 The learn workflow end to end: [Ask mode](../networking/ask).
 

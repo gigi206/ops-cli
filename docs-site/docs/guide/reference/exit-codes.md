@@ -86,12 +86,12 @@ A listing narrowed to the current project or to an app with `-a` learns which se
 from the session registry, and one that cannot read the registry says so and exits 1 rather than
 showing an empty answer: `sbx net rules --source session`, `sbx proc rules` (which takes every
 session it lists from the registry, `--all` included), `sbx net pending -a` and `sbx net logs -a`.
-So does a drain narrowed the same way, `sbx net pending allow|deny --all` with `-a` or a `--local`
-save, before it answers anything. The views that run until stopped differ here from the way they
-treat a session that does not answer: `sbx net live -a`, `sbx net pending watch -a` and `sbx net
-logs --follow -a` end with exit 1 on whichever refresh finds the registry unreadable, since no
-frame can then say which sessions are the app's. A listing that is not narrowed only labels its
-sessions from the registry, so it warns and goes on.
+So does a drain, `sbx net pending allow|deny --all`, that `-a` narrows or that saves its rules,
+since the app a session runs says where they go: it exits 1 before it answers anything. The views
+that run until stopped differ here from the way they treat a session that does not answer: `sbx net
+live -a`, `sbx net pending watch -a` and `sbx net logs --follow -a` end with exit 1 on whichever
+refresh finds the registry unreadable, since no frame can then say which sessions are the app's. A
+listing that is not narrowed only labels its sessions from the registry, so it warns and goes on.
 
 `sbx task ls` names such a session too and still exits 0: what it lists, the declared operations,
 was read in full, and only the running count beside them is missing. When it is the listing itself
