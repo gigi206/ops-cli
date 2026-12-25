@@ -2370,6 +2370,48 @@ fn a_path_only_open_of_a_socket_is_not_refused() {
     );
 }
 
+/// An open that lands on a procfs is left to the caller's own system call, whatever name led there.
+///
+/// `/proc/mounts` is a link of the kernel's to a file of the procfs, so an `O_NOFOLLOW` open of it is
+/// one this supervisor answers `ELOOP` without a notification descriptor: that answer is what tells
+/// a call answered here from one left alone. The same link outside a procfs is the control.
+#[test]
+fn an_open_that_lands_on_a_procfs_is_left_to_the_caller() {
+    let dir = TmpDir::new();
+    let serve = |named: &Path| {
+        let mut req: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+        req.pid = std::process::id();
+        req.data.nr = libc::SYS_openat as libc::c_int;
+        req.data.args[2] = (libc::O_RDONLY | libc::O_NOFOLLOW) as u64;
+        serve_open(
+            -1,
+            &req,
+            libc::AT_FDCWD,
+            named.to_str().expect("utf-8 fixture path"),
+            Some(o_path_probe(named)),
+        )
+    };
+    let into_proc = dir.join("into_proc");
+    std::os::unix::fs::symlink("/proc/self/uid_map", &into_proc).expect("link into the procfs");
+    let real = dir.join("real.txt");
+    std::fs::write(&real, b"ordinary\n").expect("write the fixture");
+    let elsewhere = dir.join("elsewhere");
+    std::os::unix::fs::symlink(&real, &elsewhere).expect("link outside the procfs");
+
+    assert!(
+        !serve(Path::new("/proc/mounts")),
+        "a link of the procfs to one of its files was answered from here"
+    );
+    assert!(
+        !serve(&into_proc),
+        "a link outside `/proc` that leads into it was answered from here"
+    );
+    assert!(
+        serve(&elsewhere),
+        "a link to an ordinary file is still answered `ELOOP`"
+    );
+}
+
 /// The controlling terminal of this process, as `/proc/self/stat` numbers it; 0 for none.
 fn own_terminal() -> i32 {
     let stat = std::fs::read_to_string("/proc/self/stat").expect("this process's own state");

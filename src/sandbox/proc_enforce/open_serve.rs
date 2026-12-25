@@ -5,9 +5,10 @@
 //! nothing about content, only how a verdict already formed is delivered to the cage.
 
 use std::io;
+use std::os::fd::AsFd as _;
 use std::time::Duration;
 
-use super::cagepath::{caller_umask, open_target_path};
+use super::cagepath::{PROC_SUPER_MAGIC, caller_umask, open_target_path};
 use super::notify::{notif_id_valid, notif_of, respond_errno, respond_with_fd};
 use super::open_lens::{OpenLens, ends_on_a_link, errno_describes_the_file, vouched_probe};
 use super::target::{open_flags, open_mode, open_resolve};
@@ -30,6 +31,10 @@ const OPENERS_TERMINAL: u64 = libc::makedev(5, 0);
 /// the cage. The prefix alone does not carry that far — a symlink target beginning with `/` restarts
 /// the walk at this process's root — which is what the vouching is for.
 ///
+/// That holds for an object whose open gives the same thing to everyone the permissions let through.
+/// Two kinds answer for whoever opens them, whatever mount they sit on, and are not served: the files
+/// of a procfs, and `/dev/tty`.
+///
 /// Returns `false` when the call cannot be served this way, leaving the caller to answer `CONTINUE`
 /// — which is the pre-existing behaviour, and with it the pre-existing race.
 pub(super) fn serve_open(
@@ -40,6 +45,24 @@ pub(super) fn serve_open(
     probe: Option<std::fs::File>,
 ) -> bool {
     let Some(probe) = probe else { return false };
+    // What stands under `/proc` is answered for whoever opens it. A process's memory is given to
+    // one the kernel lets trace it, and this supervisor, an ancestor of the whole cage, is let
+    // where the process's neighbour is not; `/proc/sys/net` holds the settings of the opener's own
+    // network, which here is the host's; and `uid_map` is written from the opener's own user
+    // namespace. Served from here, the cage would be handed an access it was refused, or read the
+    // host's answer in place of its own. So the call runs in the cage.
+    //
+    // Told by the filesystem the probe landed on and never by the name, which can be a link of the
+    // project's or be walked from a directory already held. A link of the kernel's own there
+    // (`/proc/self/fd/<n>`, `cwd`, `root`) lands on what it leads to, off a procfs, and is served
+    // like any other. Whatever the flags ask: a directory lists what its opener may see, and one
+    // held through `O_PATH` is where the next walk starts.
+    //
+    // The answer is `CONTINUE`, with the second walk of the path that comes with it: the window a
+    // caller already opens by setting a `resolve` bit on an `openat2`, below, and no wider.
+    if crate::storage::fs_magic_of(probe.as_fd()) == Some(PROC_SUPER_MAGIC) {
+        return false;
+    }
     let Some(flags) = open_flags(
         req.pid,
         req.data.nr,

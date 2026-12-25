@@ -208,9 +208,9 @@ pub(super) fn handle_open(
         } else if !serve_open(notif_fd, req, dirfd, &named, outcome.probe) {
             // Nothing sound to serve it from, so the open runs the way it always did — and with it
             // the re-resolution a sibling thread can redirect. The cases that land here are named
-            // where each is decided: a target whose type would make a reopen block, a terminal that
-            // belongs to whoever opens it, flags that cannot be carried onto a descriptor, and a
-            // kernel without `ADDFD`.
+            // where each is decided: a target whose type would make a reopen block, a terminal or a
+            // file of `/proc` that answers for whoever opens it, flags that cannot be carried onto a
+            // descriptor, and a kernel without `ADDFD`.
             respond_continue(notif_fd, req.id);
         }
         return;

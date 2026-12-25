@@ -714,7 +714,8 @@ That distinction matters against a cage with more than one thread: an open that 
 path argument, and a sibling thread is free to have pointed it somewhere else while the scan was in
 progress, so the file that arrives would not be the file that was read. Serving the descriptor
 removes the second walk, and the descriptor carries no more authority than the cage had: a read-only
-bind refuses a write through it exactly as it refuses the cage.
+bind refuses a write through it exactly as it refuses the cage, and a name whose answer depends on
+who opens it is not served at all (the last two gaps below).
 
 Nearly every open a cage makes is answered this way, not only the ones under your project and not
 only the ones that hold a file. That breadth is the point rather than thoroughness for its own sake:
@@ -723,7 +724,7 @@ shape to name. A pipe, a device and a socket are each served or replied to on th
 path that is not there is answered with the same error the cage would have received, rather than
 being looked up a second time once something has been moved into place behind it.
 
-Three gaps are left, and the last two **are** shapes a cage can arrange.
+Four gaps are left, and the last three **are** shapes a cage can arrange.
 
 The first is a kernel older than 5.14, which does not offer the operation in the form `scan` needs;
 there `scan` behaves as it did before, swap included. (The `ADDFD` ioctl itself arrived in 5.9, but
@@ -755,6 +756,18 @@ none. The second walk comes with it, as it does for a restricted `openat2`.
 A terminal named outright (`/dev/pts/<n>`) is served like any other device, except that an open
 `sbx` serves makes it nobody's controlling terminal. A program that starts a session of its own
 takes its terminal with `TIOCSCTTY`, as `login_tty(3)` does, rather than by opening it.
+
+The fourth is what stands under `/proc`, for the same reason. The kernel answers those files for
+**whoever opens them**: `/proc/sys/net` holds the settings of the opener's own network,
+`/proc/<pid>/uid_map` is written as the opener's identities read it, and `/proc/<pid>/mem` is open to
+a process allowed to trace that one, which `sbx` is and the cage's other processes may not be. An
+open of any of them therefore runs in the cage, by whatever name or link it was reached, and the
+second walk comes with it. A link of the kernel's that leads out of `/proc`, such as
+`/proc/self/fd/<n>` or `/proc/self/cwd`, is served and scanned like the file it leads to.
+
+One answer still differs under a scan: `sbx` looks a name up before it leaves the open to the cage,
+so an entry of `/proc/sys/net` that exists in the cage's network and not in the host's, such as the
+settings of an interface only the cage has, is reported absent when it is opened by its full path.
 
 **What it does not do.** A pattern only finds the shapes you wrote: a password that looks like
 ordinary prose is not one of them, and a scan is a backstop rather than a proof. Rewriting a file

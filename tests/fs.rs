@@ -442,6 +442,66 @@ fn fs_scan_never_serves_the_cage_an_object_from_outside_it() {
     );
 }
 
+/// What the cage reads under `/proc` with `[fs] scan` is what the same cage reads without it.
+///
+/// `/proc` answers for whoever opens it, and under a scan it is the supervisor that answers an open.
+/// Its network is the host's, so `/proc/sys/net` lists the host's interfaces; its user namespace is
+/// the host's, so `uid_map` reads differently; and it is an ancestor of the whole cage, so the memory
+/// of a process its neighbour may not open is open to it.
+///
+/// The answers are compared rather than written down: they depend on the host's interfaces and on
+/// what it lets a process trace. The first two are read outright and through a link of the project's,
+/// since a rule that went by the name would hold for the first alone, and the tree is walked down as
+/// well as listed.
+#[test]
+fn fs_scan_answers_an_open_under_proc_as_the_cage_itself_is_answered() {
+    let (project, data) = (TmpDir::new("f"), TmpDir::new("f"));
+    probe_or_skip!(
+        "`[fs] scan` `/proc` e2e",
+        sandbox_probe(project.path(), data.path())
+    );
+    let script = "conf=/proc/sys/net/ipv4/conf\n\
+         ln -sfn $conf listed; ln -sfn /proc/self/uid_map mapped\n\
+         echo interfaces: $(ls $conf)\n\
+         echo interfaces through a link: $(ls listed/)\n\
+         echo interfaces walked down: $(find $conf -name forwarding | sort)\n\
+         echo identities: $(cat /proc/self/uid_map)\n\
+         echo identities through a link: $(cat mapped)\n\
+         sleep 60 & held=$!\n\
+         if (exec 3<>/proc/$held/mem) 2>/dev/null; then echo memory: open; \
+         else echo memory: refused; fi\n\
+         kill $held\n";
+    let answers = |config: &str| {
+        std::fs::write(project.path().join(".sbx.toml"), config).expect("write the project config");
+        let out = sbx_isolated()
+            .args(["run", "--", "sh", "-c", script])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .output()
+            .expect("run the cage");
+        let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            lines.len() == 6
+                && lines.iter().all(|line| line
+                    .split_once(": ")
+                    .is_some_and(|(_, said)| !said.is_empty())),
+            "every question is asked and answered: {lines:?}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        lines
+    };
+
+    let unscanned = answers("");
+    let scanned = answers("[fs]\nscan = [\"sk-[A-Za-z0-9]{12,}\"]\n");
+    assert_eq!(
+        scanned, unscanned,
+        "a content scan changed what the cage is answered under `/proc` (left: with the scan)"
+    );
+}
+
 /// `/dev/tty` opened under `[fs] scan` is the cage's own terminal, and none where it has none.
 ///
 /// Opening it reaches the controlling terminal of whoever opens it, and under a scan it is the
