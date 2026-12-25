@@ -22,7 +22,7 @@ use super::reports::Reports;
 use super::runs::{Kind, Runs};
 use super::terminal::Terminals;
 use super::volume::{self, Kept};
-use super::{carry, clean, counts, finished, plugins, roll, start, storage};
+use super::{carry, clean, counts, finished, plugins, refused, roll, start, storage};
 use super::{journal, live, output, reconcile, rules, tasks};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, UNENDED, line_diff};
@@ -442,6 +442,7 @@ const ANYWHERE: &[&str] = &[
     "revoke",
     "effective",
     "rules",
+    "refused",
     "live",
     "stop",
     "screen",
@@ -505,6 +506,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
                 now
             })
         }
+        "refused" => read(body).and_then(|args| refused::about(&args)),
         "inside" => on_data(body, data_dir, live::inside),
         "journal" => on_data(body, data_dir, journal::since),
         "finished" => on_data(body, data_dir, finished::finished),

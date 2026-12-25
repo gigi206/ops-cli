@@ -14,6 +14,7 @@ use super::api::{Answer, project_key};
 use super::finished;
 use super::http::Response;
 use super::live::{OnSession, SAYS_WITHIN, at_once, silence};
+use super::refused;
 use crate::cli::json_epoch_ms;
 use crate::cli::logs::{Answered, FEED_NAMES, Feed, Recorded, Row, Tone, feeds_for};
 use crate::diag;
@@ -144,6 +145,7 @@ fn row_json(row: &Row) -> Json {
             Tone::Asked => "asked",
             Tone::Seen => "seen",
         },
+        "about": refused::told(row),
     })
 }
 
@@ -378,6 +380,7 @@ mod tests {
             feed: "fs",
             token: "write\u{1b}[2J".into(),
             subject: "/tmp/\u{202e}tig".into(),
+            about: None,
         };
         let told = row_json(&row);
         assert_eq!(told["token"], "write\\x1b[2J");
@@ -391,6 +394,7 @@ mod tests {
             feed,
             token: "observe".into(),
             subject: String::new(),
+            about: None,
         };
         let most = ROWS_MAX as u128;
         let rows = (0..most).rev().map(|at| row(at, "proc"));

@@ -717,6 +717,123 @@ fn a_request_is_answered_and_its_rule_kept_from_the_page() {
     assert_eq!(stage.desk.trust_word(), "trusted");
 }
 
+/// A line that says something was refused says why, and leads to what lets it through: at once in its
+/// session, and in the later ones once the rule was read.
+#[test]
+fn what_was_refused_is_explained_and_let_through_from_its_line() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.approved("[network]\nmode = \"deny\"\nallow = [\"example.com\"]\n");
+        machine
+            .insert(Machine::on(&desk.project()))
+            .data
+            .path()
+            .into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    for (host, verdict, reason) in [
+        ("api.test", LogVerdict::Deny, "denied-default"),
+        ("leak.test", LogVerdict::Blocked, "outbound-secret"),
+        ("held.test", LogVerdict::Deny, "supervisor-denied"),
+        ("example.com", LogVerdict::Allow, "allowed"),
+    ] {
+        machine.log.push(
+            false,
+            host,
+            443,
+            Some("GET"),
+            Some("/v1"),
+            verdict,
+            reason,
+            Proto::Https,
+            HttpVer::H1,
+            RpcKind::None,
+            Plane::Agent,
+        );
+    }
+    within(
+        &mut stage.browser,
+        std::process::id(),
+        "Follow what it does",
+    );
+    stage.browser.reads("example.com");
+    let asks = "document.querySelectorAll('.journal .why').length";
+    assert_eq!(
+        stage.browser.tells(asks),
+        3,
+        "one for each that was not let through"
+    );
+    let why = |host: &str| {
+        format!(
+            "[...document.querySelectorAll('.journal .why')].find((el) => el.closest('.what').textContent.includes({host:?}))"
+        )
+    };
+    for (width, dark) in [(1280, false), (375, true)] {
+        stage.browser.sized(width, 820, dark);
+        assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+        stage.browser.clicks(&why("api.test"));
+        stage.browser.reads("api.test:443 was refused");
+        stage
+            .browser
+            .reads("No rule in the network policy allows this host.");
+        stage.browser.until("sbx.named('Save the rule')");
+        assert_eq!(stage.browser.wrong(), Vec::<String>::new(), "at {width}");
+        stage.browser.presses("Close");
+        stage.browser.until("!document.querySelector('dialog')");
+    }
+    stage.browser.sized(1280, 820, false);
+
+    stage.browser.clicks(&why("held.test"));
+    stage
+        .browser
+        .reads("No rule of the network settings changes that.");
+    stage.browser.presses("Close");
+
+    // A guard is no rule.
+    stage.browser.clicks(&why("leak.test"));
+    stage.browser.reads("leak.test:443 was stopped");
+    stage.browser.reads("No rule lets it through.");
+    assert_eq!(
+        stage.browser.tells(
+            "[...document.querySelectorAll('dialog button')].map((el) => el.innerText).join()"
+        ),
+        "Close"
+    );
+    stage.browser.presses("Close");
+
+    stage.browser.clicks(&why("api.test"));
+    stage.browser.presses("Allow in this session");
+    stage.browser.until("!document.querySelector('dialog')");
+    let me = machine.get("live", serde_json::json!({}))["sessions"][0].clone();
+    let about = serde_json::json!({ "pid": me["pid"], "start": me["start"] });
+    let given = machine.get("inside", about)["rules"].to_string();
+    assert!(given.contains("https://api.test"), "{given}");
+    let before = std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert!(!before.contains("api.test"), "{before}");
+
+    stage.browser.clicks(&why("api.test"));
+    stage.browser.presses("Save the rule");
+    stage.browser.until("!document.querySelector('dialog')");
+    let kept = std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert!(kept.contains("api.test"), "{kept}");
+    assert_eq!(stage.desk.trust_word(), "trusted");
+    stage.browser.clicks(&why("api.test"));
+    stage
+        .browser
+        .reads("The settings let it through as they are.");
+    stage.browser.presses("Close");
+
+    // What the search looks for is what a line says, and not the button beside it.
+    stage.browser.fills("Find in these lines", "why?");
+    stage
+        .browser
+        .until("document.querySelector('.journal').dataset.empty === 'No line matches.'");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
 #[test]
 fn a_terminal_sends_each_key_as_a_terminal_does() {
     let Some(mut stage) = Stage::open(with_programs) else {
@@ -1732,11 +1849,15 @@ fn where_the_project_connected_is_read_and_cleared_from_the_page() {
         browser.until(&format!("JSON.stringify({rows}) === {wanted:?}"));
     };
     stage.browser.goes("#/connections");
-    let whole = ["ads.test 0 1 0", "api.test 1 0 0", "shell.test 1 0 0"];
+    let whole = [
+        "ads.test Check it 0 1 0",
+        "api.test 1 0 0",
+        "shell.test 1 0 0",
+    ];
     reads(&mut stage.browser, &whole);
     stage.browser.reads("3 addresses, 3 requests in all.");
     // Only what was refused stands out, and a zero is no refusal.
-    let stands_out = "[...document.querySelectorAll('.counts td')].filter((cell) => getComputedStyle(cell).fontWeight > 500).map((cell) => cell.parentElement.firstChild.innerText)";
+    let stands_out = "[...document.querySelectorAll('.counts td')].filter((cell) => getComputedStyle(cell).fontWeight > 500).map((cell) => cell.parentElement.firstChild.firstChild.data)";
     assert_eq!(
         stage.browser.tells(stands_out),
         serde_json::json!(["ads.test"])
@@ -1745,7 +1866,15 @@ fn where_the_project_connected_is_read_and_cleared_from_the_page() {
     reads(&mut stage.browser, &whole[..2]);
     stage.browser.clicks("sbx.field('Refused or stopped only')");
     reads(&mut stage.browser, &whole[..1]);
-    stage.browser.clicks("sbx.field('Refused or stopped only')");
+    // An address that was refused leads to what the rules say of it today.
+    stage.browser.presses("Check it: ads.test");
+    stage
+        .browser
+        .until("sbx.field('Address')?.value === 'https://ads.test'");
+    stage.browser.goes("#/connections");
+    reads(&mut stage.browser, &whole);
+    stage.browser.picks("Whose connections", "agent");
+    reads(&mut stage.browser, &whole[..2]);
     stage.browser.fills("Find an address", "API");
     reads(&mut stage.browser, &whole[1..2]);
 
@@ -1841,7 +1970,9 @@ fn a_session_that_ended_is_found_again_and_read_whole() {
             "\u{1b}[1mbuilt\u{1b}[0m in 3 s\n",
         );
         let gone = was(std::process::id(), 1);
-        gone.execs(data).push(1, "git status");
+        let did = gone.execs(data);
+        did.push(1, "git status");
+        did.push_verdict(1, "", "/usr/bin/curl", "deny");
         let unread = record_path(&fs_control_dir(data), gone.pid, gone.ticks);
         std::fs::create_dir_all(unread).unwrap();
         // The ones that run keep a record too.
@@ -1875,6 +2006,10 @@ fn a_session_that_ended_is_found_again_and_read_whole() {
     stage.browser.reads("Files: cannot read the session record");
     let title = stage.browser.tells("sbx.text('h1')");
     assert_eq!(title, "sbx-agent");
+    // A line of it is asked about for the app it ran.
+    stage.browser.presses("Why? /usr/bin/curl");
+    stage.browser.reads("no app is named agent any more");
+    stage.browser.presses("Close");
     let before = stage.browser.tells(asked);
     stage
         .browser

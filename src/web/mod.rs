@@ -21,6 +21,7 @@ mod output;
 mod page_tests;
 mod plugins;
 mod reconcile;
+mod refused;
 mod reports;
 mod roll;
 mod rules;

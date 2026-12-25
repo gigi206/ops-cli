@@ -1,4 +1,5 @@
-//! The rule that has the launches to come answer as a person just did.
+//! The rule that has the launches to come answer as a person just did, or let through what a session
+//! was refused.
 //!
 //! An answer held for its session ends with it. [`plan`] lays the rule that outlives it onto the
 //! config of the project the session runs in, as `sbx net allow` and `sbx proc allow` lay theirs,
@@ -22,14 +23,36 @@ use crate::config::{self, LayersBelow, NetworkPolicy, Provenance, Resolved};
 use crate::diag;
 use crate::proc_policy::{ProcMode, ProcPolicy, Verdict};
 use crate::sandbox::control::Proto;
+use crate::sandbox::netlearn::decision;
 use crate::sandbox::rule_destination;
 use crate::session::Session;
 use crate::trust::{ConfigRead, TrustState};
 
-/// What was answered, as its session had it parked.
+/// The launches a rule is for.
+pub(super) struct Launches<'a> {
+    pub(super) project: &'a Path,
+    /// The app they run, or `None` for those of the project itself.
+    pub(super) app: Option<&'a str>,
+    /// Whether the session the rule comes from asked a person, and so ran under rules that ask.
+    pub(super) asked: bool,
+}
+
+impl<'a> Launches<'a> {
+    /// The launches that run what `session` does, which waits for a person.
+    pub(super) fn asking_like(session: &'a Session) -> Self {
+        Launches {
+            project: &session.project,
+            app: session.app(),
+            asked: true,
+        }
+    }
+}
+
+/// What a session asked for, as it had it parked or as it recorded that it was refused.
 pub(super) enum Asked {
-    /// Requests to one destination.
+    /// Requests to one destination, on one of the planes a request is read on.
     Requests {
+        proto: Proto,
         host: String,
         port: u16,
         /// The method, empty where the session does not say it, and the path of each.
@@ -43,6 +66,8 @@ pub(super) enum Asked {
 struct Unsaved {
     why: String,
     at: Json,
+    /// The `deny` rule of the configuration that wins over any rule there could be.
+    by: Option<String>,
 }
 
 impl Unsaved {
@@ -50,11 +75,16 @@ impl Unsaved {
         Unsaved {
             why: why.into(),
             at: Json::Null,
+            by: None,
         }
     }
 
     fn json(self) -> Json {
-        json!({ "why": diag::visible_lines(&self.why), "at": self.at })
+        json!({
+            "why": diag::visible_lines(&self.why),
+            "at": self.at,
+            "by": self.by.as_deref().map(diag::visible),
+        })
     }
 }
 
@@ -63,15 +93,25 @@ pub(super) fn none(why: &str) -> Json {
     Unsaved::because(why).json()
 }
 
-/// The rule that has the launches of `session`'s project answer `asked` as it was, and what writing
-/// it would do; that they already do; or why none is offered.
-pub(super) fn plan(session: &Session, allow: bool, asked: &Asked) -> Json {
-    planned(session, allow, asked).unwrap_or_else(Unsaved::json)
+/// [`none`], with the page of the settings, at `section`, where the person can act on it.
+pub(super) fn none_but_at(why: &str, section: &str) -> Json {
+    let at = json!({ "scope": { "kind": "project" }, "section": section });
+    Unsaved {
+        at,
+        ..Unsaved::because(why)
+    }
+    .json()
+}
+
+/// The rule that has `launches` answer `asked` with `allow`, and what writing it would do; that they
+/// already do; or why none is offered.
+pub(super) fn plan(launches: &Launches, allow: bool, asked: &Asked) -> Json {
+    planned(launches, allow, asked).unwrap_or_else(Unsaved::json)
 }
 
 /// [`plan`], with why there is none as an error.
-fn planned(session: &Session, allow: bool, asked: &Asked) -> Result<Json, Unsaved> {
-    let project = session.project.as_path();
+fn planned(launches: &Launches, allow: bool, asked: &Asked) -> Result<Json, Unsaved> {
+    let Launches { project, app, .. } = *launches;
     let Some(named) = project.to_str() else {
         return Err(Unsaved::because(
             "the path of its project is not text, and no trust can be recorded for it",
@@ -84,10 +124,10 @@ fn planned(session: &Session, allow: bool, asked: &Asked) -> Result<Json, Unsave
         return Err(Unsaved {
             why: format!("{}: {why}", shown(file)),
             at: json!({ "trust": true }),
+            by: None,
         });
     }
 
-    let app = session.app();
     let over = |text: &str| {
         config::load_as(project, text.as_bytes(), TrustState::Trusted)
             .map_err(|why| Unsaved::because(format!("{}: {why}", shown(file))))
@@ -129,7 +169,7 @@ fn planned(session: &Session, allow: bool, asked: &Asked) -> Result<Json, Unsave
         };
         let mut plan = api::outcome(project, &found, &text);
         let mut notes = LayersBelow::over(file, &was).replaced(&text);
-        notes.extend(asked.notes(&now, &rule, app.is_some() && table.is_none()));
+        notes.extend(asked.notes(launches, &now, &rule, app.is_some() && table.is_none()));
         if let Some(held) = plan["notes"].as_array_mut() {
             held.extend(notes.into_iter().map(|note| json!(diag::visible(&note))));
         }
@@ -162,17 +202,27 @@ impl Asked {
 
     /// The rules that may answer this, the narrowest first. A destination is named with its port,
     /// but for the one a bare host stands for. An allow rule with no method takes an app's
-    /// `default_methods`, so one that names every method follows it.
-    fn rules(&self, allow: bool) -> impl Iterator<Item = String> + use<> {
-        let (rule, every_method) = match self {
-            Asked::Requests { host, port, .. } => {
-                let to = rule_destination(Proto::Https, host, *port);
-                let every_method = allow.then(|| format!("{{*}} {to}"));
-                (to, every_method)
+    /// `default_methods`, so one that names every method follows it, and one that names `WS` where
+    /// a WebSocket was asked for: neither of the others opens one.
+    pub(super) fn rules(&self, allow: bool) -> impl Iterator<Item = String> + use<> {
+        let (rule, wider) = match self {
+            Asked::Requests {
+                proto,
+                host,
+                port,
+                each,
+            } => {
+                let to = rule_destination(*proto, host, *port);
+                let methods = match each.iter().all(|(method, _)| method == "WS") {
+                    true => "WS",
+                    false => "*",
+                };
+                let wider = allow.then(|| format!("{{{methods}}} {to}"));
+                (to, wider)
             }
             Asked::Program { rule, .. } => (rule.clone(), None),
         };
-        std::iter::once(rule).chain(every_method)
+        std::iter::once(rule).chain(wider)
     }
 
     /// `text`, what `file` holds, with `rule` laid onto the table of `app` or the project's own.
@@ -212,17 +262,24 @@ impl Asked {
     /// Whether a launch under `policy` answers all of this by itself, and as the person did.
     fn decided(&self, policy: &Resolved, allow: bool) -> bool {
         match self {
-            Asked::Requests { host, port, each } => match &policy.network {
-                NetworkPolicy::Shared => allow,
-                NetworkPolicy::Isolated => !allow,
-                NetworkPolicy::Allowlist(egress) => each.iter().all(|(method, path)| match egress
-                    .explain(host, *port, path, method)
-                {
-                    Decision::AllowedBy(_) | Decision::AllowedDefault => allow,
-                    Decision::DeniedBy(_) | Decision::DeniedDefault => !allow,
-                    Decision::Ask => false,
-                }),
-            },
+            Asked::Requests {
+                proto,
+                host,
+                port,
+                each,
+            } => {
+                match &policy.network {
+                    NetworkPolicy::Shared => allow,
+                    NetworkPolicy::Isolated => !allow,
+                    NetworkPolicy::Allowlist(egress) => each.iter().all(|(method, path)| {
+                        match decision(egress, *proto, (host, *port), path, method) {
+                            Decision::AllowedBy(_) | Decision::AllowedDefault => allow,
+                            Decision::DeniedBy(_) | Decision::DeniedDefault => !allow,
+                            Decision::Ask => false,
+                        }
+                    }),
+                }
+            }
             Asked::Program { path, .. } => match policy.proc.decide(&[], path) {
                 Verdict::Allow => allow,
                 Verdict::Deny => !allow,
@@ -246,7 +303,7 @@ impl Asked {
 
     /// What a person must know of `rule` besides its text. `whole` says that the rule of an app is
     /// written for its whole project.
-    fn notes(&self, now: &Resolved, rule: &str, whole: bool) -> Vec<String> {
+    fn notes(&self, launches: &Launches, now: &Resolved, rule: &str, whole: bool) -> Vec<String> {
         let (asks, what, flag) = match self {
             Asked::Requests { .. } => {
                 use crate::allowlist::DefaultAction::Ask;
@@ -262,7 +319,7 @@ impl Asked {
                  launch of the project that has none of its own."
             ));
         }
-        if !asks {
+        if launches.asked && !asks {
             notes.push(format!(
                 "The configuration does not ask here: this session was started with a {what} policy \
                  of its own, or the configuration changed since. A launch started with `{flag}` \
@@ -273,6 +330,13 @@ impl Asked {
             notes.push(
                 "`{*}` stands for every method. Without it, the rule of an app covers its \
                  `default_methods` alone, which are GET and HEAD unless it sets others."
+                    .into(),
+            );
+        }
+        if rule.starts_with("{WS} ") {
+            notes.push(
+                "`{WS}` stands for a WebSocket alone. An ordinary request to this address needs a \
+                 rule of its own."
                     .into(),
             );
         }
@@ -296,12 +360,6 @@ impl Asked {
         allow: bool,
         refused: Option<String>,
     ) -> Unsaved {
-        if allow && let Some(rule) = self.denied_by(now) {
-            return Unsaved::because(format!(
-                "the configuration denies it with `{}`, and a `deny` wins over an `allow`",
-                diag::visible(&rule)
-            ));
-        }
         let own = app.and_then(|name| Some((name, layers.apps.get(name)?)));
         let (own, origin, what) = match self {
             Asked::Requests { .. } => (
@@ -317,23 +375,37 @@ impl Asked {
                 "program",
             ),
         };
-        let held = match own {
-            Some((name, Provenance::Global)) => Some((
-                "the settings of the app",
+        // Where the policy is set, and what to call that when it is under the project's file.
+        let (under, scope) = match own {
+            Some((name, Provenance::Global)) => (
+                Some("the settings of the app"),
                 json!({ "kind": "app", "name": name }),
-            )),
+            ),
+            Some((name, _)) => (None, json!({ "kind": "here", "name": name })),
             None if origin == Provenance::Global => {
-                Some(("the global settings", json!({ "kind": "global" })))
+                (Some("the global settings"), json!({ "kind": "global" }))
             }
-            _ => None,
+            None => (None, json!({ "kind": "project" })),
         };
-        match held {
-            Some((held, scope)) => Unsaved {
+        let at = json!({ "scope": scope, "section": self.section() });
+        if allow && let Some(rule) = self.denied_by(now) {
+            return Unsaved {
+                why: format!(
+                    "the configuration denies it with `{}`, and a `deny` wins over an `allow`",
+                    diag::visible(&rule)
+                ),
+                at,
+                by: Some(rule),
+            };
+        }
+        match under {
+            Some(held) => Unsaved {
                 why: format!(
                     "its {what} policy is set in {held}, and a rule written in the project would \
                      replace that policy rather than add to it. Add the rule there"
                 ),
-                at: json!({ "scope": scope, "section": self.section() }),
+                at,
+                by: None,
             },
             None => Unsaved::because(refused.unwrap_or_else(|| {
                 format!("no {what} rule written in the project has its launches answer this way")
@@ -344,12 +416,17 @@ impl Asked {
     /// The `deny` rule that decides some of this in `now`.
     fn denied_by(&self, now: &Resolved) -> Option<String> {
         match self {
-            Asked::Requests { host, port, each } => {
+            Asked::Requests {
+                proto,
+                host,
+                port,
+                each,
+            } => {
                 let NetworkPolicy::Allowlist(egress) = &now.network else {
                     return None;
                 };
                 each.iter().find_map(|(method, path)| {
-                    match egress.explain(host, *port, path, method) {
+                    match decision(egress, *proto, (host, *port), path, method) {
                         Decision::DeniedBy(rule) => Some(rule.to_string()),
                         _ => None,
                     }
@@ -408,7 +485,7 @@ mod tests {
                 None => SessionRuntime::Project,
             };
             let session = Session::current(self.project(), Kind::Run, runtime).unwrap();
-            plan(&session, allow, asked)
+            plan(&Launches::asking_like(&session), allow, asked)
         }
 
         /// Write what `plan` showed, as the page does.
@@ -430,6 +507,7 @@ mod tests {
 
     fn request(port: u16, methods: &[&str]) -> Asked {
         Asked::Requests {
+            proto: Proto::Https,
             host: "api.test".into(),
             port,
             each: methods

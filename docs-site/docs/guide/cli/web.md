@@ -358,6 +358,21 @@ you are, with a button that counts what came since and goes back to the end. The
 lines keep one feed, **Refused or asked only** keeps what was refused or waited for an answer, and a
 secret seen crossing a WebSocket, and the search keeps the lines that hold a text.
 
+**Why?**, on a line that says a request or a program was refused, tells the reason and what changes
+it:
+
+- When the [rules](../networking/rules) refuse a request, the page shows the rule that has the later
+  launches let it through, and what writing it does to the project's config. **Save the rule** writes
+  it and trusts the result, as the [answer **Always**](#always) does. **Allow in this session** gives
+  the rule to the session alone, while it runs.
+- When a `deny` rule names it, no rule beats that one: the page names it, and leads to the settings
+  that hold it.
+- When one of the [guards](../networking/observability#sbx-net-stats) stopped it, whatever the rules
+  say, or when it was allowed and then failed, the page says so and offers no rule.
+- What a [task](../tasks/) asked for is set with the task, so no rule of the project is offered for
+  it. Nor is one for a request of an image build, or for a line that does not say who asked, which
+  is what a session started by an earlier sbx records.
+
 - A session records only what its launch set up. What it does not record is listed under the lines,
   each with [what it needs](logs#a-feed-that-is-not-recording-says-so).
 - The files are those written in the project, [by any session that shares it](fs#logs).
@@ -421,6 +436,7 @@ or stopped by one of the [guards](../networking/observability#sbx-net-stats) tha
 rules say. The most asked for comes first. The list is kept to one app, to what was refused or
 stopped, or to the addresses that hold a text.
 
+- **Check it**, beside an address that was refused, opens the [Checks](#checks) on it.
 - The counts outlive the sessions. **Clear the counters** forgets them, for the project or for the
   app the list is on, after a confirmation. A session that still runs keeps its own, which show
   again at its next request.

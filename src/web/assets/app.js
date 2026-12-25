@@ -1172,7 +1172,7 @@ function readRoute() {
   if (page === "activity") return { page, pid: Number(kind), start: name, view: section };
   if (page === "start" || page === "upgrade") return { page, app: kind };
   if (page === "terminal") return { page, id: kind };
-  if (page === "checks") return { page, about: kind, app: name };
+  if (page === "checks") return { page, about: kind, app: name === "-" ? undefined : name, what: section };
   if (page !== "edit") return { page: page || "home" };
   const scope = name === "-" ? { kind } : { kind, name };
   return { page, scope, section: section || sectionsOf(scope)[0].id, field };
@@ -1922,35 +1922,52 @@ async function decide(parked, allow, hold, buttons, width) {
   await listen();
 }
 
+/** Write a rule that was shown, for `to`. `still` says how things are when it could not be. */
+async function saveRule(rule, { to, allow, still }) {
+  try {
+    const written = await call("apply", { project: rule.project, target: { kind: "project" }, base: rule.base, text: rule.text, trust: true });
+    const said = [...written.stops.map((stop) => `A launch now stops: ${stop}`), ...written.notes.filter((note) => !rule.notes.includes(note))];
+    if (!written.trusted) said.unshift("A launch stops until you approve the project's config.");
+    if (rule.project === project) {
+      if (drafts.get("project/")?.touched) said.push("What you changed on this project's pages and did not save was made from the file as it was. Load the file again there before you save.");
+      await refreshTrust();
+    }
+    if (said.length) inform(written.trusted ? "The rule is saved" : "The rule is saved, and not trusted", said);
+    else toast(`Saved. Later launches ${allow ? "allow" : "deny"} ${to}.`);
+  } catch (e) {
+    inform("The rule was not saved", [e.message, still].filter(Boolean));
+  }
+}
+
+/** What writing a rule does to the file it goes in. */
+const ruleShown = (rule) => [
+  h("p", { class: "mono" }, rule.path),
+  h("pre", { class: "toml diff" }, drawDiff(rule.diff)),
+  told("A launch would stop", rule.stops, true),
+  told("Note", rule.notes),
+  rule.grants?.length > 0 && h("div", {}, h("h3", {}, "What this change grants"), drawGrants(rule.grants)),
+];
+
+/** Whether what `at` leads to is of one project, and not of the machine. */
+const ofProject = ({ trust, scope }) => Boolean(trust) || ["project", "here"].includes(scope.kind);
+/** Go where the person can act on what leaves no rule to offer, in the project at `path`. */
+async function goAbout(at, path) {
+  const { trust, scope, section } = at;
+  try {
+    if (path !== project && ofProject(at) && !(await openProject(path))) return;
+    location.hash = trust ? "#/trust" : linkTo(scope, section);
+  } catch (e) {
+    inform("This project could not be opened", [e.message]);
+  }
+}
+const goLabel = ({ trust }) => (trust ? "Review the project" : "Open those settings");
+
 /** The rule that has later launches answer as was just done, shown before it is written, or why there is none. */
 function offerRule(rule, { to, allow, session, missed }) {
   const until = `${allow ? "allowed" : "denied"} until this session ends.`;
   const close = (label) => h("button", { class: "button", type: "button", onclick: () => box.close() }, label);
   const act = (label, does) => h("button", { class: "button primary", type: "button", onclick: async (e) => { e.target.disabled = true; await does(); box.close(); } }, label);
-  const save = async () => {
-    try {
-      const written = await call("apply", { project: rule.project, target: { kind: "project" }, base: rule.base, text: rule.text, trust: true });
-      const said = [...written.stops.map((stop) => `A launch now stops: ${stop}`), ...written.notes.filter((note) => !rule.notes.includes(note))];
-      if (!written.trusted) said.unshift("A launch stops until you approve the project's config.");
-      if (rule.project === project) {
-        if (drafts.get("project/")?.touched) said.push("What you changed on this project's pages and did not save was made from the file as it was. Load the file again there before you save.");
-        await refreshTrust();
-      }
-      if (said.length) inform(written.trusted ? "The rule is saved" : "The rule is saved, and not trusted", said);
-      else toast(`Saved. Later launches ${allow ? "allow" : "deny"} ${to}.`);
-    } catch (e) {
-      inform("The rule was not saved", [e.message, `${to} is ${until}`]);
-    }
-  };
-  const go = async () => {
-    const { trust, scope, section } = rule.at;
-    try {
-      if (trust && !(await openProject(session.project))) return;
-      location.hash = trust ? "#/trust" : linkTo(scope, section);
-    } catch (e) {
-      inform("This project could not be opened", [e.message]);
-    }
-  };
+  const save = () => saveRule(rule, { to, allow, still: `${to} is ${until}` });
   const id = freshId();
   const box = h("dialog", { class: "rule", "aria-labelledby": id, onclose: () => box.remove() }, h("div", { class: "ask" }, rule.why
     ? [
@@ -1958,21 +1975,84 @@ function offerRule(rule, { to, allow, session, missed }) {
       h("p", {}, `${to} is ${until}`),
       h("p", {}, `No rule was offered: ${rule.why}.`),
       missed.length > 0 && h("ul", {}, missed.map((line) => h("li", {}, line))),
-      h("div", { class: "row" }, close("Close"), rule.at && (!rule.at.trust || session) && act(rule.at.trust ? "Review the project" : "Open those settings", go)),
+      h("div", { class: "row" }, close("Close"), rule.at && (session || !ofProject(rule.at)) && act(goLabel(rule.at), () => goAbout(rule.at, session?.project))),
     ]
     : [
       h("h2", { id }, `Always ${allow ? "allow" : "deny"} ${to}?`),
       h("p", {}, `It is ${until} Save this rule for later launches${session ? ` of ${session.name}` : ""} to answer the same way.`),
       missed.length > 0 && h("ul", {}, missed.map((line) => h("li", {}, line))),
-      h("p", { class: "mono" }, rule.path),
-      h("pre", { class: "toml diff" }, drawDiff(rule.diff)),
-      told("A launch would stop", rule.stops, true),
-      told("Note", rule.notes),
-      rule.grants?.length > 0 && h("div", {}, h("h3", {}, "What this change grants"), drawGrants(rule.grants)),
+      ruleShown(rule),
       h("div", { class: "row" }, close("Not now"), act("Save the rule", save)),
     ]));
   document.body.append(box);
   box.showModal();
+}
+
+/** What became of what a line of the activity tells of, by its word. */
+const ENDINGS = { deny: "was refused", blocked: "was stopped", error: "failed" };
+
+/** Why `row` of the activity was refused, and what lets the same thing through: in its session
+ * `about`, while it runs, and in the launches to come. `of` is the project and the app it ran. */
+async function showRefused(row, about, of) {
+  const { host, port, method, path } = row.about;
+  const to = host === undefined ? path : host ? `${host.includes(":") ? `[${host}]` : host}:${port}` : "A connection";
+  const id = freshId();
+  const body = h("div", { class: "ask" });
+  const box = h("dialog", { class: "rule", "aria-labelledby": id, onclose: () => box.remove() }, body);
+  const button = (label, does, main) => h("button", { class: main ? "button primary" : "button", type: "button", onclick: async (e) => {
+    e.target.disabled = true;
+    if (await does() !== false) box.close();
+    else e.target.disabled = false;
+  } }, label);
+  const top = [
+    h("h2", { id }, `${to} ${ENDINGS[row.token] ?? "was refused"}`),
+    host !== undefined && method && h("p", { class: "mono" }, `${method === "WS" ? "WebSocket" : method} ${path ?? ""}`),
+  ];
+  const close = () => button("Close", () => {});
+  const fill = (...parts) => {
+    body.replaceChildren(...[top, parts].flat(Infinity).filter(Boolean));
+    if (box.open) $(".row button", body).focus();
+  };
+  fill(h("p", { class: "help" }, "Looking at the rules…"), h("div", { class: "row" }, close()));
+  document.body.append(box);
+  box.showModal();
+
+  let said;
+  try {
+    said = await call("refused", { ...row.about, project: of.project, app: of.app ?? null });
+  } catch (e) {
+    fill(unread(e.message), h("div", { class: "row" }, close()));
+    return;
+  }
+  const { why, rule, session } = said;
+  const running = sessionOf(about.pid, about.start);
+  const give = async () => {
+    $(".notice", body)?.remove();
+    try {
+      const { note } = await call("give", { ...about, about: "network", verdict: "allow", rule: session });
+      toast(note ?? `This session allows ${to} from now on.`, Boolean(note));
+    } catch (e) {
+      $(".row", body).before(unread(e.message));
+      return false;
+    }
+  };
+  const says = () => {
+    if (!rule) {
+      return { blocked: "A guard of sbx stopped it, whatever the rules allow. No rule lets it through.", error: "The rules let it through: it failed on its way." }[row.token] ?? "No rule of the network settings changes that.";
+    }
+    if (rule.already) return "The settings let it through as they are. Its session was started with others, or was given a rule of its own.";
+    if (rule.why) return coded(`No rule is offered: ${rule.why}.`);
+    return `This rule has the later launches of ${of.name} let it through.`;
+  };
+  fill(
+    h("p", {}, coded(`${why[0].toUpperCase()}${why.slice(1).replace(/\.$/, "")}.`)),
+    h("p", {}, says()),
+    rule?.text !== undefined && ruleShown(rule),
+    h("div", { class: "row" }, close(),
+      session && running && button("Allow in this session", give),
+      rule?.at && button(goLabel(rule.at), () => goAbout(rule.at, of.project), true),
+      rule?.text !== undefined && button("Save the rule", () => saveRule(rule, { to, allow: true }), true)),
+  );
 }
 
 function parkedCard(first) {
@@ -2369,7 +2449,7 @@ function lineBox(label, fits, empty) {
   };
   new ResizeObserver(() => away() || toEnd()).observe(log);
   const show = (line) => {
-    line.hidden = !fits(line) || !line.textContent.toLowerCase().includes(words);
+    line.hidden = !fits(line) || !(line.says ?? line.textContent).toLowerCase().includes(words);
     return !line.hidden;
   };
   const box = {
@@ -2473,6 +2553,12 @@ function drawActivity() {
   let whole = false;
   let left = 0;
   let lost;
+  /** What it ran and where, as its session or the record it left says. */
+  let past;
+  const whose = () => {
+    const { app, name } = sessionOf(pid, start) ?? past ?? {};
+    return { project: projectOf(pid, start), app, name: name ?? "this project" };
+  };
 
   const box = lineBox(`What ${nameOf(pid, start)} does`,
     (line) => (only === "all" || line.dataset.feed === only) && (!refused || ["refused", "asked"].includes(line.dataset.tone)),
@@ -2493,7 +2579,10 @@ function drawActivity() {
     const line = h("div", { "data-feed": row.feed, "data-tone": row.tone },
       h("time", { datetime: at.toISOString() }, h("i", {}, at.toLocaleDateString([], { day: "numeric", month: "short" }), " "), at.toLocaleTimeString([], { hourCycle: "h23" })),
       h("span", {}, FEEDS[row.feed] ?? row.feed), h("b", {}, row.token), h("span", { class: "what" }, row.subject));
-    return Object.assign(line, { at: row.at });
+    // The button is no part of what the line says.
+    const says = line.textContent;
+    if (row.about) $(".what", line).append(" ", h("button", { class: "why", type: "button", "aria-label": `Why? ${row.subject}`, onclick: () => showRefused(row, { pid, start }, whose()) }, "Why?"));
+    return Object.assign(line, { at: row.at, says });
   };
   /** Put a line where it happened: an operation is told once it ends, at the time it began. */
   const place = (line) => {
@@ -2564,6 +2653,7 @@ function drawActivity() {
       return missed ? [missed, ...lines] : lines;
     }, left);
     lost = undefined;
+    past = answer.session ?? past;
     head.update(answer.session);
     drawWhich();
     box.tell();
@@ -2930,7 +3020,9 @@ function drawConnections() {
     const bar = h("span", { class: "parts", "aria-hidden": "true" }, Object.keys(DECIDED).filter((what) => row[what]).map((what) => h("i", { class: what })));
     bar.style.setProperty("--part", `${(100 * requestsOf(row)) / most}%`);
     [...bar.children].forEach((part) => part.style.setProperty("--of", row[part.className]));
-    return h("tr", {}, h("th", { scope: "row" }, name), h("td", {}, bar), Object.keys(DECIDED).map((what) => h("td", { "data-of": what, "data-none": row[what] === 0 }, row[what].toLocaleString())));
+    const to = `https://${name.includes(":") ? `[${name}]` : name}`;
+    const check = row !== told.others && row.deny > 0 && h("a", { class: "check", "aria-label": `Check it: ${name}`, href: `#/checks/site/${enc(app || "-")}/${enc(to)}` }, "Check it");
+    return h("tr", {}, h("th", { scope: "row" }, name, check && " ", check), h("td", {}, bar), Object.keys(DECIDED).map((what) => h("td", { "data-of": what, "data-none": row[what] === 0 }, row[what].toLocaleString())));
   };
   const draw = () => {
     const text = words.value.trim().toLowerCase();
@@ -3903,6 +3995,9 @@ async function drawChecks() {
   if (route.about) {
     asked.app = route.app;
     if (["site", "file", "program"].includes(route.about)) asked.about = route.about;
+    // Once: what the person types there since is theirs.
+    if (route.what) asked[asked.about] = route.what;
+    route.what = undefined;
   }
   if (!apps.some(({ name }) => name === asked.app)) asked.app = undefined;
 

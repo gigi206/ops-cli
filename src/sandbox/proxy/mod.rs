@@ -231,6 +231,7 @@ use capture::{CaptureGuard, tee_request_body, tee_response};
 use cleartext::handle_cleartext;
 use ctx::effective_policy;
 pub(crate) use ctx::{ProxyCtx, builtin_allow_rules, union_with_builtin};
+pub(crate) use events::reason_in_words;
 use forward::handle_https_forward;
 #[cfg(test)]
 pub(crate) use inject::NEEDLE_HISTORY_MAX;

@@ -875,7 +875,7 @@ fn unlisted_sighting(name: &str) -> String {
 ///
 /// Every word is the supervisor's, and the lens is the network's: which lens refused is no more the
 /// proxy's to say than the plane its decisions are recorded under. The sentence is the one
-/// [`refusal_detail`] keeps for the reason. The host is the one part of the toast the proxy
+/// [`reason_in_words`] keeps for the reason. The host is the one part of the toast the proxy
 /// supplies, in the summary and in the command, so it is shown only when it is a host the
 /// supervisor accepts ([`crate::allowlist::is_request_host`]): letters, digits, `-`, `_` and `.`,
 /// or an address, with nothing in it that means anything to a shell or to a notification's
@@ -924,19 +924,21 @@ fn announcement(
             "a connection".to_string()
         },
         reason: reason.to_string(),
-        detail: refusal_detail(reason).to_string(),
+        detail: reason_in_words(reason).to_string(),
         fix,
     })
 }
 
-/// One sentence explaining a refusal category to the person the notification is for.
+/// One sentence explaining the reason logged with a request to a person: the one a notification is
+/// for, or the one who asks the web console about a line of the log.
 ///
-/// The categories are the stable tokens the refusal bodies and `sbx net logs` already use, so a
-/// notification and the log line for the same request name the same thing. Pure, and total: an
+/// The reasons are the stable tokens the refusal bodies and `sbx net logs` already use, so a
+/// notification and the log line for the same request name the same thing. Those of a request the
+/// rules let through and that failed on its way are here as well. Pure, and total: an
 /// unrecognized token still yields a usable sentence rather than an empty body, which is what keeps
 /// a refusal category added later from silently announcing nothing, and what keeps a token a proxy
 /// made up from reaching the desktop as anything but this fallback.
-fn refusal_detail(reason: &str) -> &'static str {
+pub(crate) fn reason_in_words(reason: &str) -> &'static str {
     match reason {
         "denied-default" => "no rule in the network policy allows this host",
         "denied-by-rule" => "an explicit deny rule in the network policy blocked it",
@@ -967,6 +969,23 @@ fn refusal_detail(reason: &str) -> &'static str {
              (`[network] body_max_mb` moves it)"
         }
         "bad-request" => "the request could not be forwarded as it was written",
+        "by-mismatch" => "the destination is held for named programs, and another one asked for it",
+        "ip-literal" => "the target is an address with no name, which only a `tcp://` rule opens",
+        "method-not-allowed" => "the request names no destination the proxy can forward it to",
+        "dns-bypassed" => "the target is an address the sandbox was given no name for",
+        "dns-failure" => "the name of the host did not resolve",
+        "upstream-unreachable" => "no connection to the host could be made",
+        "upstream-cert-rejected" => {
+            "the TLS handshake with the host failed, or its certificate is not valid"
+        }
+        "upstream-http2-unsupported" => {
+            "the host does not speak HTTP/2, which `[network] http2` asks for"
+        }
+        "upstream-closed" => "the host closed the connection before it answered",
+        "upstream-not-websocket" => "the host answered with no WebSocket where one was asked for",
+        "upstream-head-too-large" => "the head of the host's answer is longer than the proxy reads",
+        "interim-head-cap" => "the host sent more interim answers than the proxy relays",
+        "injected-header-invalid" => "a header sbx was adding could not be one",
         _ => "the network policy refused it",
     }
 }
@@ -1697,9 +1716,9 @@ mod tests {
 
     #[test]
     fn every_refusal_category_the_proxy_emits_has_its_own_sentence() {
-        // A category with no sentence would announce the fallback's vague one. The list is the set
-        // of tokens a refusal reaching `ProxyCtx::outcome` carries, the announced ones; the
-        // fallback covers one added later, but every token that exists today must be spelled out.
+        // A category with no sentence would tell the fallback's vague one, and call a failure a
+        // refusal. The fallback covers one added later, but every token that exists today must be
+        // spelled out.
         for reason in [
             "denied-default",
             "denied-by-rule",
@@ -1718,10 +1737,23 @@ mod tests {
             "signer-refused",
             "signer-body-too-large",
             "bad-request",
+            "by-mismatch",
+            "ip-literal",
+            "method-not-allowed",
+            "dns-bypassed",
+            "dns-failure",
+            "upstream-unreachable",
+            "upstream-cert-rejected",
+            "upstream-http2-unsupported",
+            "upstream-closed",
+            "upstream-not-websocket",
+            "upstream-head-too-large",
+            "interim-head-cap",
+            "injected-header-invalid",
         ] {
             assert_ne!(
-                refusal_detail(reason),
-                refusal_detail("something-added-later"),
+                reason_in_words(reason),
+                reason_in_words("something-added-later"),
                 "`{reason}` must have its own sentence, not the fallback"
             );
         }

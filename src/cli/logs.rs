@@ -612,6 +612,17 @@ pub(crate) struct Row {
     pub(crate) token: String,
     /// The feed's verbatim field: a host, a command, a path, a key comment, an operation name.
     pub(crate) subject: String,
+    /// The event itself, where a view can act on what was decided about it.
+    pub(crate) about: Option<About>,
+}
+
+/// The event a [`Row`] was made from, whole: the text of a row is for a person to read, and holds
+/// neither what a rule is made of nor whose refusal it was.
+pub(crate) enum About {
+    /// A request, and what the network rules decided of it.
+    Request(Box<crate::sandbox::control::LogEvent>),
+    /// A program that started, or was kept from it.
+    Program(crate::sandbox::proc_control::ExecEvent),
 }
 
 /// What the token of a [`Row`] says of the event, whichever feed wrote it: a refusal has to read as
@@ -792,6 +803,7 @@ fn fs_row(e: crate::sandbox::fs_control::FsEvent) -> Row {
         feed: "fs",
         token: e.kind.token().to_string(),
         subject: e.path,
+        about: None,
     }
 }
 
@@ -807,8 +819,9 @@ fn proc_row(e: crate::sandbox::proc_control::ExecEvent) -> Row {
     Row {
         at_epoch_ms: e.at_epoch_ms,
         feed: "proc",
-        token: e.verdict,
-        subject: e.command,
+        token: e.verdict.clone(),
+        subject: e.command.clone(),
+        about: Some(About::Program(e)),
     }
 }
 
@@ -826,6 +839,7 @@ fn ssh_row(e: crate::sandbox::sshagent_control::AgentEvent) -> Row {
         feed: "ssh",
         token: e.kind.token().to_string(),
         subject: e.detail,
+        about: None,
     }
 }
 
@@ -843,6 +857,7 @@ fn broker_row(e: crate::sandbox::broker_control::BrokerEvent) -> Row {
         feed: "broker",
         token: e.kind.token().to_string(),
         subject: e.detail,
+        about: None,
     }
 }
 
@@ -860,6 +875,7 @@ fn signer_row(e: crate::sandbox::signer_control::SignerEvent) -> Row {
         feed: "signer",
         token: e.kind.token().to_string(),
         subject: e.detail,
+        about: None,
     }
 }
 
@@ -904,6 +920,7 @@ fn net_rows(e: crate::sandbox::control::LogEvent) -> Vec<Row> {
         feed: "net",
         token: token.to_string(),
         subject,
+        about: None,
     };
     let mut rows = vec![row(e.verdict.as_str(), subject)];
     rows.extend(
@@ -911,6 +928,7 @@ fn net_rows(e: crate::sandbox::control::LogEvent) -> Vec<Row> {
             .iter()
             .map(|seen| row(SECRET, format!("{destination}  {}", secret_crossing(seen)))),
     );
+    rows[0].about = Some(About::Request(Box::new(e)));
     rows
 }
 
@@ -961,6 +979,7 @@ fn task_row(e: crate::sandbox::task_control::LogEntry) -> Row {
             Some(reason) => format!("{}  ({reason})", e.task),
             None => e.task,
         },
+        about: None,
     }
 }
 
@@ -1865,6 +1884,7 @@ mod tests {
                     feed: "task",
                     token: "exit=0".to_string(),
                     subject: "sync".to_string(),
+                    about: None,
                 }],
                 None,
                 0,

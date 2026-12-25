@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::always::{self, Asked};
+use super::always::{self, Asked, Launches};
 use super::api::{Answer, shown};
 use super::http::Response;
 use crate::allowlist::Slot;
@@ -212,7 +212,7 @@ fn session_json(data_dir: &Path, s: &Session) -> Json {
 /// does. A script or a loader whose own program is what waits is listed with that program behind
 /// it, and a name cut or cleaned on its way here is not the file's: the first holds a space, and so
 /// does whatever a character was taken out of.
-fn rule_for(listed: &str, width: ProcGranularity) -> Result<&str, String> {
+pub(super) fn rule_for(listed: &str, width: ProcGranularity) -> Result<&str, String> {
     let whole = listed.chars().count() < sandbox::SANITIZED_CHARS;
     if !listed.starts_with('/') || listed.contains(char::is_whitespace) || !whole {
         return Err("it is not listed as one program".into());
@@ -609,7 +609,9 @@ pub(super) fn answer(data_dir: &Path, args: &Decision) -> Answer {
     let rule = asked
         .filter(|_| outcomes.iter().any(|of| of.answered > 0 || of.held))
         .map(|asked| match asked {
-            Ok((session, asked)) => always::plan(&session, args.allow, &asked),
+            Ok((session, asked)) => {
+                always::plan(&Launches::asking_like(&session), args.allow, &asked)
+            }
             Err(why) => always::none(&why),
         });
     let outcomes: Vec<Json> = outcomes
@@ -710,6 +712,8 @@ fn asked(data_dir: &Path, parked: &[Parked]) -> Result<(Session, Asked), String>
                 return Err(SEVERAL.into());
             }
             let asked = Asked::Requests {
+                // What is asked about on any port is a request inside TLS.
+                proto: control::Proto::Https,
                 host: first.host.clone(),
                 port: first.port,
                 each: rows
