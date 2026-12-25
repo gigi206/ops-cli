@@ -1597,50 +1597,33 @@ fn engine_with_project(root: &Path, tasks: Vec<TaskSpec>) -> TaskEngine {
 
 /// The claim refuses a name that would empty a tree the task does not own.
 ///
-/// `claim_output` joins the name onto the output tree and **empties** the result, so `..` reaches
-/// the project tree the store lives in and `.` reaches every other task's artifacts. The declaration
-/// side refuses both, and this is the second gate: a `TaskSpec` arriving here has not necessarily
-/// come through the validator, as this very test shows by building one directly.
-///
-/// The witness is what is still there afterwards. A refusal that came too late would leave the
-/// fixture emptied and the error returned all the same.
+/// `claim_output` joins the name onto the output tree, and the invocation holding the claim empties
+/// what that addresses ([`OutputClaim::prepare`]): `..` is the project tree the store lives in, `.`
+/// every other task's artifacts, and a name with a separator somewhere else again. The declaration
+/// side refuses them all, and this is the second gate: a `TaskSpec` arriving here has not
+/// necessarily come through the validator, as this very test shows by building one directly.
 #[test]
 fn an_output_claim_refuses_a_name_that_addresses_the_tree_holding_it() {
     let root = crate::testutil::TmpDir::new();
     let engine = engine_with_project(root.path(), vec![task()]);
 
-    let tree = engine.output_root().expect("the project tree");
-    std::fs::create_dir_all(tree.join("another-task")).expect("a neighbour's directory");
-    std::fs::write(tree.join("another-task/artifact"), b"kept").expect("its artifact");
-    let parent = tree
-        .parent()
-        .expect("the project tree's parent")
-        .to_path_buf();
-    std::fs::write(parent.join("witness"), b"kept").expect("something beside the output tree");
-
     // The empty name is the third spelling of the tree itself: `Path::join("")` answers the path
-    // it is joined onto, so the claim would empty every task's artifacts, as `.` would.
-    for name in [".", "..", ""] {
+    // it is joined onto. A separator descends out of the task's own directory, and joined to an
+    // absolute path the tree is gone from the answer altogether.
+    let absolute = format!("{}/elsewhere", root.path().display());
+    for name in [".", "..", "", "a/b", "../../elsewhere", &absolute] {
         let mut task = task();
         task.name = name.into();
         task.output = true;
         let e = engine
             .claim_output(&task)
-            .expect_err("a name addressing the tree that holds the outputs");
+            .err()
+            .unwrap_or_else(|| panic!("{name:?} was let name an output directory"));
         assert!(
             e.contains("cannot name an output directory"),
             "the refusal says what the name addresses: {e}"
         );
     }
-
-    assert!(
-        tree.join("another-task/artifact").exists(),
-        "`.` must not have emptied the tree the other tasks write into"
-    );
-    assert!(
-        parent.join("witness").exists(),
-        "`..` must not have emptied the project tree"
-    );
 }
 
 /// A task declaring `output` gets exactly one writable mount, and it is the directory the claim
@@ -1827,9 +1810,9 @@ fn a_task_without_output_keeps_a_cage_it_cannot_write() {
     );
 }
 
-/// The directory is emptied when it is claimed. A predictable path is only honest if what sits
-/// there is this invocation's work — otherwise a caller reads yesterday's artifact and cannot
-/// tell.
+/// The directory is emptied by the invocation that claimed it, before its command starts. A
+/// predictable path is only honest if what sits there is this invocation's work — otherwise a caller
+/// reads yesterday's artifact and cannot tell.
 #[test]
 fn claiming_the_directory_clears_what_a_previous_invocation_left() {
     let root = crate::testutil::TmpDir::new();

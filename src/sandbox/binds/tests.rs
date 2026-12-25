@@ -1279,8 +1279,8 @@ fn a_bind_the_project_covers_is_named_rather_than_silently_lost() {
 
 #[test]
 fn assemble_emits_launcher_extra_binds_after_the_structural_mounts() {
-    // The egress machinery binds (the socket, the CA) must land *after* the tmpfs, so the
-    // socket sits on a writable mountpoint, and carry their declared mode.
+    // The egress machinery binds (the socket, the CA) must land *after* the tmpfs each sits on,
+    // which would cover it otherwise, and carry their declared mode.
     let paths = base_paths();
     let overlay = Overlay {
         env: &[],
@@ -1336,11 +1336,20 @@ fn assemble_emits_launcher_extra_binds_after_the_structural_mounts() {
         .unwrap();
     assert_eq!(text[ca - 1], "/data/sbx/egress/ca.pem");
     assert_eq!(text[ca - 2], "--ro-bind");
-    // both come after the /tmp tmpfs — the socket needs a writable mountpoint under it
-    let tmpfs = text.iter().position(|s| s == "--tmpfs").unwrap();
+    // each comes after its own tmpfs, named by its destination: the first of the plan is `/opt`'s,
+    // which precedes every other mount
+    let tmpfs = |dest: &str| {
+        text.windows(2)
+            .position(|pair| pair[0] == "--tmpfs" && pair[1] == dest)
+            .unwrap_or_else(|| panic!("no tmpfs at {dest}: {text:?}"))
+    };
     assert!(
-        sock > tmpfs && ca > tmpfs,
-        "extra binds must follow the tmpfs"
+        sock > tmpfs("/tmp"),
+        "the socket must follow the tmpfs it sits on: {text:?}"
+    );
+    assert!(
+        ca > tmpfs("/opt/sbx"),
+        "the CA must follow the tmpfs it sits on: {text:?}"
     );
 }
 

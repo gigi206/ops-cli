@@ -456,9 +456,9 @@ fn a_connection_that_says_nothing_is_given_up_on_rather_than_holding_its_slot() 
     );
     drop(held);
 
-    // The negative control, on the same budget: a caller that speaks is served in full. Without
-    // it this test would pass just as well against a plane that dropped every connection.
-    let (mut client, rx) = cage_conn(budget);
+    // The negative control: a caller that speaks is served in full. Without it this test would pass
+    // just as well against a plane that dropped every connection.
+    let (mut client, rx) = cage_conn(FOR_ONE_THAT_SPEAKS);
     client.write_all(b"LIST\n").expect("write LIST");
     let mut reply = String::new();
     BufReader::new(client.try_clone().expect("clone"))
@@ -670,9 +670,9 @@ fn a_silent_caller_on_the_host_socket_is_given_up_on_rather_than_holding_its_slo
     );
     drop(held);
 
-    // The negative control, on the same budget: a caller that speaks is served in full. Without
-    // it this test would pass just as well against a plane that dropped every connection.
-    let (mut client, rx) = host_conn(budget);
+    // The negative control: a caller that speaks is served in full. Without it this test would pass
+    // just as well against a plane that dropped every connection.
+    let (mut client, rx) = host_conn(FOR_ONE_THAT_SPEAKS);
     client.write_all(b"STATUS\n").expect("write STATUS");
     let mut reply = String::new();
     BufReader::new(client.try_clone().expect("clone"))
@@ -694,6 +694,10 @@ fn a_silent_caller_on_the_host_socket_is_given_up_on_rather_than_holding_its_slo
 /// (which would forge a protocol line if it were not length-framed) and a multi-byte character
 /// (which a client counting characters instead of bytes would under-announce).
 const AWKWARD: &str = "SELECT 1\nFROM caf\u{e9}";
+
+/// How long a connection that speaks is given, where the test bounds one that does not far below: it
+/// is served at once, and a thread scheduled late must not read as a caller that kept quiet.
+const FOR_ONE_THAT_SPEAKS: Duration = Duration::from_secs(5);
 
 /// The value [`probe_task`] fixes for `PROBE_LABEL`, which no field about it may carry.
 const FIXED_VALUE: &str = "fixed-by-the-declaration";
@@ -1363,11 +1367,13 @@ fn a_finishing_invocation_is_never_reported_as_one_that_never_ran() {
 /// foreground invocation gets is that it is still running.
 ///
 /// A foreground caller learns its id only with the answer, so the test reads it from `STATUS`
-/// while the launcher waits on a file, and creates the file once it has.
+/// while the launcher waits on a file, and creates the file once it has. The launcher waits no longer
+/// than the fixture lasts: a test that fails before it creates the file takes the directory with it.
 #[test]
 fn a_finishing_foreground_invocation_is_never_reported_as_one_that_never_ran() {
     let Some((data, plane, _script)) = plane_with_launcher(
-        "gate=\"${0%/*}/gate\"\nwhile [ ! -e \"$gate\" ]; do sleep 0.01; done\nprintf 'done\\n'\n",
+        "dir=\"${0%/*}\"\nwhile [ -d \"$dir\" ] && [ ! -e \"$dir/gate\" ]; do sleep 0.01; done\n\
+         printf 'done\\n'\n",
     ) else {
         skip_incapable!("skipping: bash, socat or head is not on PATH");
         return;
@@ -2121,10 +2127,27 @@ fn a_running_invocation_is_stopped_by_the_id_status_shows() {
 
 /// `info` answers about a live invocation, and the answer carries the command with this
 /// invocation's parameters substituted in — but **no environment value**, which is the whole
-/// point of a task carrying a credential the caller never holds.
+/// point of a task carrying a credential the caller never holds: neither the one the declaration
+/// fixes, nor the credential's, nor the caller's own. The credential is named, and that is all.
 #[test]
 fn info_shows_what_an_invocation_runs_and_never_what_it_carries() {
-    let Some((_data, plane, _script)) = plane_with_launcher("exec sleep 20\n") else {
+    const CREDENTIAL: &str = "resolved-for-the-credential";
+    const CALLERS: &str = "given-by-the-caller";
+    let _guard = crate::testutil::env_lock();
+    let _held = crate::testutil::EnvVar::set("SBX_TEST_PROBE_TOKEN", CREDENTIAL);
+    let mut task = probe_task();
+    task.secrets = vec![crate::config::TaskSecret {
+        var: "PROBE_TOKEN".into(),
+        sources: vec![crate::config::SecretSource::Env(
+            "SBX_TEST_PROBE_TOKEN".into(),
+        )],
+        encode: crate::config::Encoding::Raw,
+        description: None,
+    }];
+    task.env_allow = vec!["PROBE_CALLER".into()];
+    let Some((_data, plane, _script)) =
+        plane_and_client_with_launcher(vec![task], "exec sleep 20\n")
+    else {
         skip_incapable!("skipping: bash, socat or head is not on PATH");
         return;
     };
@@ -2136,7 +2159,7 @@ fn info_shows_what_an_invocation_runs_and_never_what_it_carries() {
             client::Reach::Host,
             "probe",
             &BTreeMap::from([("sql".to_string(), AWKWARD.to_string())]),
-            &BTreeMap::new(),
+            &BTreeMap::from([("PROBE_CALLER".to_string(), CALLERS.to_string())]),
         )
     });
 
@@ -2170,8 +2193,15 @@ fn info_shows_what_an_invocation_runs_and_never_what_it_carries() {
     );
     assert_eq!(field("timeout_s"), "30", "the declaration travels with it");
     assert_eq!(field("env names"), "PROBE_LABEL");
+    assert_eq!(field("credentials"), "PROBE_TOKEN");
+    let carried = |fields: &[(String, String)]| {
+        let held = [FIXED_VALUE, CREDENTIAL, CALLERS];
+        fields
+            .iter()
+            .any(|(_, v)| held.iter().any(|value| v.contains(value)))
+    };
     assert!(
-        !fields.iter().any(|(_, v)| v.contains(FIXED_VALUE)),
+        !carried(&fields),
         "an environment value has no field to arrive in: {fields:?}"
     );
     // One line per field, always: a value with a newline in it (this parameter has one) must not
@@ -2192,6 +2222,7 @@ fn info_shows_what_an_invocation_runs_and_never_what_it_carries() {
     let after = read_info(&host, &id.to_string())
         .expect("info after")
         .expect("a record after");
+    assert!(!carried(&after), "nor once it is over: {after:?}");
     let state = after
         .iter()
         .find(|(k, _)| k == "state")

@@ -180,86 +180,77 @@ fn the_nix_ld_shim_serves_foreign_binaries_and_unskews_cross_channel_tools() {
         )
         .expect("provision")
     };
-    let run =
-        |spec: &SandboxSpec| super::super::argv::run_bwrap(&bwrap, spec).expect("spawn bwrap");
+    let project = TmpDir::new();
+    let proj = project.path().canonicalize().unwrap();
+    // Run `cmd` in a cage of that userland, over the project, with `bin_paths` ahead on its `PATH`.
+    let run = |bin_paths: &[PathBuf], cmd: Vec<OsString>| {
+        let overlay = Overlay {
+            env: &[],
+            binds: &[],
+            bin_paths,
+            timezone: DEFAULT_ZONE,
+            fresh_release_tokens: &[],
+            ignore_project_mise: false,
+            mise_files: &[],
+            share_install_pools: false,
+            share_project_pool: false,
+            git_config_read_only: false,
+        };
+        let spec = build_spec(
+            data.path(),
+            &proj,
+            Runtime::ProjectDefault,
+            &userland,
+            &nix_mount,
+            &overlay,
+            &[],
+            NetPolicy::Shared,
+            &Default::default(),
+            &Default::default(),
+            crate::sandbox::seccomp::SeccompPolicy::default(),
+            &[],
+            &Default::default(),
+            false,
+            cmd,
+        )
+        .expect("build spec");
+        super::super::argv::run_bwrap(&bwrap, &spec).expect("spawn bwrap")
+    };
 
     // --- a foreign binary is served by the shim --------------------------------
     // Forge one: take a nix `hello`, repoint its interpreter at the standard
     // loader path and strip its RPATH, so — like a real npm/pip artefact — it can
     // only reach libc through the loader the sandbox provides, never its own
-    // store path. Host-side patching needs the physical store path.
+    // store path. The copy needs the physical store path.
     let hello_base =
         crate::store::physical_path(&layout, &realise(&base_ref, "hello", "bin/hello", "hello"))
             .join("bin/hello");
-    let patchelf = crate::store::physical_path(
-        &layout,
-        &realise(&base_ref, "patchelf", "bin/patchelf", "patchelf"),
-    )
-    .join("bin/patchelf");
-
-    let project = TmpDir::new();
-    let proj = project.path().canonicalize().unwrap();
     let foreign = proj.join("foreign-hello");
     std::fs::copy(&hello_base, &foreign).unwrap();
     std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // Forging runs the provisioned `patchelf` host-side. Its ELF interpreter is an absolute
-    // `/nix/store/<glibc>/…ld-linux` path that resolves against the *host* store, not this
-    // relocated one — so on a host whose system `/nix` lacks the channel's exact glibc build
-    // (a fresh rolling-channel revision), `execve` returns ENOENT. That is an environment
-    // limitation of host-side forging, not a sandbox fault: skip, do not fail.
-    let pe = match Command::new(&patchelf)
-        .args(["--set-interpreter", LOADER_DEST, "--remove-rpath"])
-        .arg(&foreign)
-        .output()
-    {
-        Ok(pe) => pe,
-        Err(e) => {
-            skip_incapable!(
-                "skipping nix-ld smoke: cannot run a relocated-store patchelf host-side \
-                 (its loader is not in the host /nix store): {e}"
-            );
-            return;
-        }
-    };
-    if !pe.status.success() {
-        skip_incapable!(
-            "skipping nix-ld smoke: patchelf failed: {}",
-            String::from_utf8_lossy(&pe.stderr)
-        );
-        return;
-    }
-
-    let bare = Overlay {
-        env: &[],
-        binds: &[],
-        bin_paths: &[],
-        timezone: DEFAULT_ZONE,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
-    };
-    let foreign_spec = build_spec(
-        data.path(),
-        &proj,
-        Runtime::ProjectDefault,
-        &userland,
-        &nix_mount,
-        &bare,
-        &[],
-        NetPolicy::Shared,
-        &Default::default(),
-        &Default::default(),
-        crate::sandbox::seccomp::SeccompPolicy::default(),
-        &[],
-        &Default::default(),
-        false,
-        vec![foreign.clone().into_os_string()],
-    )
-    .expect("build foreign spec");
-    let foreign_out = run(&foreign_spec);
+    // Forged in a cage too: `patchelf` names its own loader by a `/nix/store` path, which is always
+    // there under the cage's `/nix`, and under the host's only where the host happens to hold that
+    // very build of glibc.
+    let patchelf = realise(&base_ref, "patchelf", "bin/patchelf", "patchelf").join("bin");
+    let forged = run(
+        &[patchelf],
+        [
+            "patchelf",
+            "--set-interpreter",
+            LOADER_DEST,
+            "--remove-rpath",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .chain([foreign.clone().into_os_string()])
+        .collect(),
+    );
+    assert!(
+        forged.status.success(),
+        "the foreign binary was not forged: {}",
+        String::from_utf8_lossy(&forged.stderr)
+    );
+    let foreign_out = run(&[], vec![foreign.into_os_string()]);
     assert!(
         foreign_out.status.success(),
         "foreign binary failed under nix-ld: {}",
@@ -282,38 +273,8 @@ fn the_nix_ld_shim_serves_foreign_binaries_and_unskews_cross_channel_tools() {
         return;
     }
     // the cross-channel tool's logical bin dir, prepended to PATH
-    let bin_paths = vec![realise(&cross_ref, "hello", "bin/hello", "hello-cross").join("bin")];
-    let with_tool = Overlay {
-        env: &[],
-        binds: &[],
-        bin_paths: &bin_paths,
-        timezone: DEFAULT_ZONE,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
-    };
-    let cross_spec = build_spec(
-        data.path(),
-        &proj,
-        Runtime::ProjectDefault,
-        &userland,
-        &nix_mount,
-        &with_tool,
-        &[],
-        NetPolicy::Shared,
-        &Default::default(),
-        &Default::default(),
-        crate::sandbox::seccomp::SeccompPolicy::default(),
-        &[],
-        &Default::default(),
-        false,
-        vec![OsString::from("hello")],
-    )
-    .expect("build cross spec");
-    let cross_out = run(&cross_spec);
+    let cross = realise(&cross_ref, "hello", "bin/hello", "hello-cross").join("bin");
+    let cross_out = run(&[cross], vec![OsString::from("hello")]);
     assert!(
         cross_out.status.success(),
         "cross-channel tool failed — glibc skew not resolved: {}",
@@ -740,7 +701,8 @@ fn the_cage_builds_a_fresh_derivation_offline_from_the_seeded_base() {
 /// `nix:` backend plugin registered, so `mise install nix:jq` resolves jq through
 /// nixhub and builds it into the project's **own** writable store. Two things are
 /// proven: the tool genuinely installs and runs (the plugin path works end to end
-/// against the relocated single-user store), and — the multi-tenant boundary — the
+/// against the relocated single-user store), read off what mise installed, since the base
+/// userland carries a jq of its own, and — the multi-tenant boundary — the
 /// **shared store stays byte-identical**, since an in-cage install can only reach
 /// the project's store. Untrusted by construction (no `sbx trust`): the open-cage
 /// self-equip posture works regardless of trust, unlike host-side provisioning.
@@ -793,11 +755,12 @@ fn the_cage_self_equips_a_nix_tool_via_mise() {
     // go to the test's stderr.
     let script = "set +e\n\
          mise --version > /dev/null 2>&1\n\
+         echo \"BEFORE=$(mise where nix:jq 2>/dev/null)\"\n\
          mise install nix:jq 1>&2\n\
          echo \"INSTALL_EXIT=$?\"\n\
-         p=$(ls -d /nix/store/*-jq-*/bin/jq 2>/dev/null | head -1)\n\
-         if [ -n \"$p\" ]; then echo JQSTORE=present; echo \"JQVER=$(\"$p\" --version 2>/dev/null)\"; \
-         else echo JQSTORE=absent; echo JQVER=; fi\n";
+         p=$(mise where nix:jq)/bin/jq\n\
+         echo \"JQSTORE=$(readlink -f \"$p\")\"\n\
+         echo \"JQVER=$(\"$p\" --version 2>/dev/null)\"\n";
 
     let nix_mount = NixMount {
         src: store.store_dir().join("nix"),
@@ -866,11 +829,16 @@ fn the_cage_self_equips_a_nix_tool_via_mise() {
         "`mise install nix:jq` failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // it landed in the per-project store — the only store bound at `/nix`
     assert_eq!(
-        marker("JQSTORE"),
-        "present",
-        "the installed jq is not in the per-project store"
+        marker("BEFORE"),
+        "",
+        "mise had a jq before it installed one"
+    );
+    // it landed in the per-project store — the only store bound at `/nix`
+    assert!(
+        marker("JQSTORE").starts_with("/nix/store/"),
+        "the installed jq is not in the per-project store: {}",
+        marker("JQSTORE")
     );
     // and it actually runs (the binary executes from the self-equipped install)
     assert!(
@@ -1378,7 +1346,7 @@ fn a_declared_distribution_is_the_cage_root_and_every_mount_still_lands() {
         OsString::from(format!(
             "echo ID=$(. /etc/os-release; echo $ID$VERSION_ID); \
              echo ENV=$(readlink -f /usr/bin/env); \
-             echo LD=$(readlink -f {LOADER_DEST}); \
+             echo LD=$(grep -cF NIX_LD {LOADER_DEST}); \
              echo NIX=$(ls /nix | tr '\\n' ','); \
              echo HOME_OK=$(touch $HOME/w && echo yes); \
              echo PROJ=$(ls); \
@@ -1447,10 +1415,10 @@ fn a_declared_distribution_is_the_cage_root_and_every_mount_still_lands() {
             .any(|l| l.starts_with("ENV=") && !l.contains("/nix/store")),
         "/usr/bin/env is not the image's:\n{stdout}"
     );
+    // Told by its content: the shim is a file bound at that path, and carries the variable it reads.
+    // The count is written only for a file that was read.
     assert!(
-        stdout
-            .lines()
-            .any(|l| l.starts_with("LD=") && !l.contains("/nix/store")),
+        stdout.lines().any(|l| l == "LD=0"),
         "the loader is not the image's:\n{stdout}"
     );
     // And everything sbx mounts still landed on top: the store at a mountpoint the image had no

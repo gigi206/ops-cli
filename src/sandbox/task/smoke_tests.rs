@@ -557,6 +557,13 @@ fn the_timeout_kills_a_hanging_task_and_the_cap_truncates_a_loud_one() {
         .expect("the hanging task returns");
     assert!(killed.timed_out, "the timeout must fire");
     assert_ne!(killed.exit, 0, "a killed command does not report success");
+    // Of the cage, and not of its launcher alone: a `sleep` that outlived it would hold the streams
+    // open, and the answer would wait for its thirty seconds.
+    assert!(
+        killed.elapsed_ms < 15_000,
+        "the command outlived its timeout: {}ms",
+        killed.elapsed_ms
+    );
 
     let cut = engine
         .run(
