@@ -7,6 +7,8 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use super::target::{ask_of_held, link_of_held};
+
 /// Replace the shortest prefix of `path` that is a symlink with what it points at.
 ///
 /// Left to right rather than whole-path, because the link is not always the last component:
@@ -342,19 +344,39 @@ pub(super) fn cage_absolute(pid: u32, dirfd: libc::c_int, path: &str) -> Option<
         return Some(Cow::Borrowed(path));
     }
     let base = if dirfd == libc::AT_FDCWD {
-        format!("/proc/{pid}/cwd")
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?
     } else {
-        format!("/proc/{pid}/fd/{dirfd}")
+        link_of_held(pid, dirfd).ok()?
     };
-    let base = std::fs::read_link(base)
-        .ok()?
-        .into_os_string()
-        .into_string()
-        .ok()?;
+    let base = base.into_os_string().into_string().ok()?;
     if !base.starts_with('/') || base.ends_with(" (deleted)") {
         return None;
     }
     Some(Cow::Owned(format!("{}/{path}", base.trim_end_matches('/'))))
+}
+
+/// `path` against `dirfd`, as this supervisor can walk it: the pair as given, unless the path is
+/// walked from a descriptor whose `/proc` entry this supervisor may not enter ([`ask_of_held`]).
+///
+/// Every walk made here is spelled through that entry, so the path is then joined to the name of
+/// the directory the descriptor holds, as the cage names it ([`cage_absolute`]). `EACCES` where that
+/// directory has no such name: the call is refused, as one whose target cannot be read.
+pub(super) fn walkable(
+    pid: u32,
+    dirfd: libc::c_int,
+    path: &str,
+) -> Result<(libc::c_int, Cow<'_, str>), libc::c_int> {
+    let entered = path.starts_with('/')
+        || dirfd == libc::AT_FDCWD
+        || !matches!(
+            std::fs::read_link(format!("/proc/{pid}/fd/{dirfd}")).map_err(|e| e.raw_os_error()),
+            Err(Some(libc::EACCES | libc::EPERM))
+        );
+    if entered {
+        return Ok((dirfd, Cow::Borrowed(path)));
+    }
+    let named = cage_absolute(pid, dirfd, path).ok_or(libc::EACCES)?;
+    Ok((libc::AT_FDCWD, named))
 }
 
 /// Rewrite a path that names `self` or `thread-self` into one that names the caller.
@@ -792,6 +814,10 @@ pub(super) fn cage_target(pid: u32, dirfd: libc::c_int, path: &str) -> CageTarge
 /// walk confined to the cage's root, the link in it has to be an inode of a procfs, and it is
 /// followed from that directory, never walked again from the top. Where `openat2` is missing the
 /// walk cannot be confined, and no waiver is given.
+///
+/// The directory of a caller that is not dumpable is one this supervisor reaches and may not enter.
+/// Where it is a procfs's and the target is one of the caller's own descriptors, a copy of that
+/// descriptor answers in place of the link ([`ask_of_held`]): it is what the caller holds.
 pub(super) fn open_held(pid: u32, target: &CageTarget) -> Option<std::fs::File> {
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
     if !target.held {
@@ -803,6 +829,7 @@ pub(super) fn open_held(pid: u32, target: &CageTarget) -> Option<std::fs::File> 
     let fd = super::open_lens::probe_in_cage_root(pid, Path::new(parent)).ok()?;
     // SAFETY: fd is a fresh owned descriptor; the OwnedFd takes sole ownership and closes it.
     let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    let number: Option<libc::c_int> = last.parse().ok();
     let last = std::ffi::CString::new(last).ok()?;
     let open = |flags: libc::c_int| {
         // SAFETY: dir is a live descriptor and last a live NUL-terminated name.
@@ -810,7 +837,15 @@ pub(super) fn open_held(pid: u32, target: &CageTarget) -> Option<std::fs::File> 
         // SAFETY: fd, when not negative, is a fresh descriptor the OwnedFd takes sole ownership of.
         (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
     };
-    let link = open(libc::O_PATH | libc::O_NOFOLLOW)?;
+    let Some(link) = open(libc::O_PATH | libc::O_NOFOLLOW) else {
+        let refused = std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES);
+        let own = target.descriptor
+            && refused
+            && crate::storage::fs_magic_of(dir.as_fd()) == Some(PROC_SUPER_MAGIC);
+        return number
+            .filter(|_| own)
+            .and_then(|n| ask_of_held(pid, n, super::open_lens::open_probe).ok());
+    };
     if crate::storage::fs_magic_of(link.as_fd())? != PROC_SUPER_MAGIC {
         return None;
     }

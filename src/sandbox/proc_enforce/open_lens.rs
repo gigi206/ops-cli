@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::cagepath::{
     CageTarget, cage_absolute, cage_spelling, cage_target, open_held, open_target_path,
-    proc_self_behind_a_link,
+    proc_self_behind_a_link, walkable,
 };
 use super::notify::{notif_of, respond_continue, respond_errno};
 use super::open_serve::{Creation, serve_creation, serve_open};
@@ -30,9 +30,8 @@ use super::target::read_path_bytes;
 pub(super) enum OpenName {
     /// A name this supervisor can carry, and so can resolve, scan and serve.
     Named(String),
-    /// This supervisor may not read the target's memory, or the target left its call, so there is
-    /// nothing to decide about. The lens allows these: it takes away what it can prove, and a cage
-    /// whose undecidable opens all failed would not run.
+    /// The target left its call, so there is nothing to decide about and no process an answer would
+    /// reach.
     Unreadable,
     /// The path was read but is not a name this supervisor can carry (see
     /// [`super::target::read_exec_path`]), so it is refused rather than allowed, because unlike a
@@ -44,11 +43,12 @@ pub(super) enum OpenName {
     Unusable,
     /// Bytes with no NUL in reach, which are not a path, or memory this supervisor opened and
     /// could not read at all ([`super::target::read_path_bytes`]), and the errno the kernel fails
-    /// such an open with; or nothing left to open that memory with, and the errno met. Answered
+    /// such an open with; or memory it cannot read, and the errno to refuse the open with. Answered
     /// with it, as the kernel would have:
     /// neither decided under the bytes read, which name a file the cage never finished naming, nor
     /// allowed unexamined like a read that did not work, where a sibling writing the NUL before the
-    /// kernel's own read would have it open a file the lens never scanned.
+    /// kernel's own read would have it open a file the lens never scanned. An empty path is one of
+    /// them, and its errno `ENOENT`.
     Unterminated(libc::c_int),
 }
 
@@ -87,14 +87,16 @@ pub(super) fn open_name(
                 return OpenName::Unusable;
             }
         },
-        // An empty pathname names no file; it is answered like a read that produced nothing.
-        Some(_) | None => {}
+        // An empty pathname names no file, and the kernel says so. Allowed instead, it would be read
+        // a second time by a call that runs, and a sibling thread is free to have written a name
+        // there by then.
+        Some(Ok(_)) => return OpenName::Unterminated(libc::ENOENT),
+        None => {}
     }
     if lens_armed && undecidable.open.fetch_add(1, Ordering::Relaxed) == 0 {
         crate::diag::warn(
-            "could not read the path an open asked for, so the content lens examined nothing and \
-             the open was allowed. That read needs this supervisor to be the caller's ancestor; \
-             where that does not hold, the lens examines nothing at all",
+            "the process that asked for an open had left the call before its path was read, so \
+             the content lens examined nothing",
         );
     }
     OpenName::Unreadable
@@ -123,8 +125,8 @@ pub(super) fn handle_open(
         notif_of(notif_fd, req.id),
     ) {
         OpenName::Named(named) => named,
-        // Nothing read: the empty name falls through to the allowing arm below, which is what
-        // the lens does with an open it could not examine.
+        // The caller is gone: the empty name falls through to the allowing arm below, an answer
+        // the kernel gives to no process.
         OpenName::Unreadable => String::new(),
         // Read, and not a name this supervisor can act on. Answered here rather than allowed —
         // see [`OpenName::Unusable`].
@@ -139,13 +141,19 @@ pub(super) fn handle_open(
             return;
         }
     };
+    let (dirfd, named) = match walkable(req.pid, dirfd, &named) {
+        Ok(walkable) => walkable,
+        Err(errno) => {
+            respond_errno(notif_fd, req.id, errno);
+            return;
+        }
+    };
     // Twice at most, and the second pass only when the first found nothing there and the open
     // asked for the name to be created. Creating it is what makes the second pass meaningful:
     // the file exists by then, so the ordinary decision has something to examine.
     for pass in 0..2 {
         let outcome = match lens {
-            // An unreadable path is allowed, like an unreadable exec target: the lens takes away
-            // what it can prove, and a cage whose undecidable opens all failed would not run.
+            // An empty path names no file, and neither does the call of a caller that is gone.
             Some(lens) if !named.is_empty() => open_is_refused(lens, req.pid, dirfd, &named),
             _ => OpenOutcome::ALLOWED,
         };
@@ -720,7 +728,7 @@ pub(super) fn probe_cage_path(
     if target.undecided {
         return Err(libc::EACCES);
     }
-    let probe = open_probe(&target.path)?;
+    let probe = probe_of(pid, &target)?;
     if let Some(id) = mount_id(probe.as_raw_fd())
         && mounts.holds(pid, id)
     {
@@ -730,6 +738,15 @@ pub(super) fn probe_cage_path(
         return probe_and_vouch(mounts, pid, &reached);
     }
     vouch_target(mounts, pid, probe, &target)
+}
+
+/// The [`open_probe`] of `target`'s path, or what [`open_held`] finds of a descriptor of the caller's
+/// behind a directory this supervisor may not enter.
+fn probe_of(pid: u32, target: &CageTarget) -> Result<std::fs::File, libc::c_int> {
+    open_probe(&target.path).or_else(|e| match e {
+        libc::EACCES => open_held(pid, target).ok_or(e),
+        e => Err(e),
+    })
 }
 
 /// [`vouched_probe`] for `probe`, taken on `target`'s path, with the waiver for a held object
@@ -770,7 +787,7 @@ pub(super) fn probe_and_vouch(
     if target.undecided {
         return Err(libc::EACCES);
     }
-    let probe = open_probe(&target.path)?;
+    let probe = probe_of(pid, target)?;
     // Before a byte is read from it or it is handed over: is this what the *cage's* walk would have
     // reached? Asked before the type test below, because a device and a FIFO are served from the
     // probe without ever being scanned — and `/dev/stdout` is exactly such a device.
@@ -869,10 +886,10 @@ pub(super) fn ends_on_a_link(
 /// errno rather than an approval, it is not exposed to the re-pointing race that makes an *allow*
 /// racy (module header).
 ///
-/// Anything the supervisor cannot read — a path it cannot resolve, a directory, a device, a file it
-/// has no permission on — is **allowed**. The lens closes what it can prove carries a secret; it is
-/// not an allowlist, and a launch whose every unreadable open failed would not survive its first
-/// `/proc` read.
+/// What carries no content, a directory or a device, is **allowed**, and so is a file the scan does
+/// not cover: the lens is not an allowlist. A file it covers and cannot read is refused
+/// ([`OpenOutcome::unexamined`]), and a path that leads nowhere is answered with the errno the walk
+/// met.
 pub(super) fn open_is_refused(
     lens: &OpenLens,
     pid: u32,

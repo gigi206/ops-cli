@@ -636,6 +636,13 @@ open fails with the error the cage would have met, and the launch says nothing o
 only writes to such a file, or asks only for its place in the tree (`O_PATH`), fails with it as
 well. Where `sbx` itself could not read the file, the launch names it.
 
+The scan holds for a program that hides from it as well. A process can close its memory to its
+neighbours, by running a file it may execute and not read (`chmod 111`) or by asking for it
+(`PR_SET_DUMPABLE`), and `sbx` reads the path it opens all the same. An open whose path `sbx` cannot
+read from a process still waiting on the answer is refused, and the launch says so once: on a host
+that restricts `ptrace` further than the usual scope, that can be every open, and the command does
+not start.
+
 Because the check happens at the open rather than at the read, it also covers a file the cage
 maps into memory: there is no descriptor to map without an open, and the open is what was
 refused. A symbolic link is followed the way the kernel is about to follow it, so pointing a

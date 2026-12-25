@@ -6080,6 +6080,392 @@ fn run_in_cage(
     run_in_cage_as(Pids::Shared, setup, target, policy, plant)
 }
 
+/// The arguments that run the ignored test `entry` alone, handed `with`, as the payload of one of
+/// the harnesses here. Such a process is not dumpable ([`crate::testutil::when_run_alone`]).
+///
+/// `caged` puts it in namespaces of its own, as a launch puts its cage. The user namespace is one this
+/// process owns, which is what the kernel asks of a reader by `process_vm_readv`, and holds no root:
+/// the files the kernel keeps for root would otherwise be this process's own. The mounts are copies,
+/// so that nothing this process holds passes for something of the cage's. Outside them, a process
+/// that is not dumpable is read by root alone. `None` where the host grants no such namespace.
+fn alone_as_payload(entry: &str, with: &std::path::Path, caged: bool) -> Option<Vec<String>> {
+    let alone = crate::testutil::alone(entry, with);
+    let text = |word: &std::ffi::OsStr| word.to_str().expect("utf-8 words").to_string();
+    let found = |name: &str| crate::pathfind::find_on_path(name).map(|at| text(at.as_os_str()));
+    let mut payload = Vec::new();
+    if caged {
+        let namespaces = [found("unshare")?]
+            .into_iter()
+            .chain(["--user", "--map-current-user", "--mount"].map(String::from));
+        payload.extend(namespaces);
+        // Asked of `unshare` itself: a host's AppArmor rules answer by the program that asks.
+        let made = std::process::Command::new(&payload[0])
+            .args(&payload[1..])
+            .arg("true")
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !made.is_ok_and(|ended| ended.success()) {
+            return None;
+        }
+    }
+    payload.push(found("env").expect("`env` on PATH"));
+    for (name, value) in alone.get_envs() {
+        payload.push(format!(
+            "{}={}",
+            text(name),
+            text(value.unwrap_or_default())
+        ));
+    }
+    payload.push(text(alone.get_program()));
+    payload.extend(alone.get_args().map(text));
+    Some(payload)
+}
+
+/// Fail unless this process is one the kernel keeps `/proc/<pid>/mem` and `/proc/<pid>/fd` of from
+/// anyone but root.
+fn assert_not_dumpable() {
+    // SAFETY: plain integer arguments, a question about the calling process.
+    let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+    assert_eq!(
+        dumpable, 0,
+        "this process is readable, so nothing is measured"
+    );
+}
+
+/// `openat(dirfd, name, flags)`, or the errno it met.
+fn opened_at(
+    dirfd: libc::c_int,
+    name: &str,
+    flags: libc::c_int,
+) -> Result<std::fs::File, libc::c_int> {
+    use std::os::fd::FromRawFd as _;
+    let name = std::ffi::CString::new(name).expect("a name with no NUL");
+    // SAFETY: `name` is a live NUL-terminated path for the duration of the call.
+    let fd = unsafe { libc::openat(dirfd, name.as_ptr(), flags | libc::O_CLOEXEC, 0o600) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+    }
+    // SAFETY: `fd` is a fresh descriptor nothing else owns.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// The body of [`a_process_that_is_not_dumpable_is_scanned_like_any_other`], in its cage; anywhere
+/// else it does nothing.
+#[test]
+#[ignore = "run alone, in a cage, by the test that reads how it ended"]
+fn a_process_that_is_not_dumpable_opens_files() {
+    crate::testutil::when_run_alone(|project| {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+        assert_not_dumpable();
+        std::env::set_current_dir(project)?;
+        let here = std::fs::File::open(".")?;
+        let read = |mut file: std::fs::File| {
+            let mut bytes = [0u8; 64];
+            let n = file.read(&mut bytes).expect("the file is read");
+            String::from_utf8_lossy(&bytes[..n]).into_owned()
+        };
+        let project = std::path::Path::new(project);
+        for (name, expected) in [
+            ("clear.txt", Ok("nothing here".to_string())),
+            ("secret.txt", Err(libc::EACCES)),
+        ] {
+            let outright = project.join(name);
+            let outright = outright.to_str().expect("utf-8 fixture path");
+            for (how, dirfd, path) in [
+                ("relative", libc::AT_FDCWD, name),
+                ("absolute", libc::AT_FDCWD, outright),
+                ("from a directory held open", here.as_raw_fd(), name),
+            ] {
+                assert_eq!(
+                    opened_at(dirfd, path, libc::O_RDONLY).map(read),
+                    expected,
+                    "{name}, {how}"
+                );
+            }
+        }
+        // From a thread that is not the leader of its group, which is the one the kernel names. A
+        // kernel that opens no pidfd on such a thread leaves this supervisor no copy to take.
+        let taken = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // SAFETY: `gettid` takes nothing; `pidfd_open` returns a new descriptor or -1.
+                    let own = unsafe {
+                        libc::syscall(libc::SYS_pidfd_open, libc::gettid(), libc::O_EXCL)
+                    };
+                    let opened = opened_at(here.as_raw_fd(), "clear.txt", libc::O_RDONLY);
+                    (own >= 0, opened.map(read))
+                })
+                .join()
+                .expect("the thread ends on its own")
+        });
+        assert!(
+            matches!(&taken, (true, Ok(text)) if text == "nothing here")
+                || taken == (false, Err(libc::EACCES)),
+            "from another thread: {taken:?}"
+        );
+        // What this process holds, by the kernel's own names for it: a file, and a pipe no mount
+        // vouches for.
+        let clear = std::fs::File::open("clear.txt")?;
+        let held = format!("/proc/self/fd/{}", clear.as_raw_fd());
+        assert_eq!(
+            opened_at(libc::AT_FDCWD, &held, libc::O_RDONLY).map(read),
+            Ok("nothing here".to_string()),
+            "a file held"
+        );
+        let (from, mut into) = std::io::pipe()?;
+        for named in ["/proc/self/fd", "/dev/fd"] {
+            into.write_all(b"through")?;
+            let held = format!("{named}/{}", from.as_raw_fd());
+            assert_eq!(
+                opened_at(libc::AT_FDCWD, &held, libc::O_RDONLY).map(read),
+                Ok("through".to_string()),
+                "a pipe held, by {named}"
+            );
+        }
+        let made = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+        assert_eq!(
+            opened_at(here.as_raw_fd(), "made.txt", made).map(|_| ()),
+            Ok(()),
+            "a file made from a directory held open"
+        );
+        Ok(())
+    });
+}
+
+/// The files the two tests of a scan below open, one of them matching the pattern given with it.
+fn scanned_project() -> (TmpDir, [&'static str; 1]) {
+    let project = TmpDir::new();
+    std::fs::write(project.join("clear.txt"), "nothing here").expect("write the clear file");
+    std::fs::write(project.join("secret.txt"), "sk-ABC123DEF456GHI789")
+        .expect("write the matching file");
+    (project, ["sk-[A-Za-z0-9]{12,}"])
+}
+
+/// A program that keeps this supervisor from opening its memory is scanned all the same.
+///
+/// The kernel gives `/proc/<pid>/mem` and `/proc/<pid>/fd` to root for a process that is not
+/// dumpable, and a program is one by its own choice: `prctl(PR_SET_DUMPABLE)`, or a copy of itself
+/// in mode `0111`. An open whose name was not read was allowed, so either was a way around the scan.
+/// Every form is asked of a file that matches and of one that does not, since a supervisor that
+/// refused such a process everything would keep the secret and stop the program.
+#[test]
+fn a_process_that_is_not_dumpable_is_scanned_like_any_other() {
+    let (project, patterns) = scanned_project();
+    let entry = concat!(
+        module_path!(),
+        "::a_process_that_is_not_dumpable_opens_files"
+    );
+    let Some(payload) = alone_as_payload(entry, project.path(), true) else {
+        skip_incapable!("skipping the unreadable process: need `unshare` and a usable userns");
+        return;
+    };
+    let payload: Vec<&str> = payload.iter().map(String::as_str).collect();
+    let (code, said) = run_with_open_lens(&payload, &patterns, project.path());
+    assert_eq!(code, Some(0), "{said}");
+}
+
+/// The body of [`a_process_nothing_here_can_read_is_refused_what_it_opens`]; anywhere else it does
+/// nothing.
+#[test]
+#[ignore = "run alone by the test that reads how it ended"]
+fn a_process_out_of_reach_opens_a_matching_file() {
+    crate::testutil::when_run_alone(|project| {
+        assert_not_dumpable();
+        std::env::set_current_dir(project)?;
+        assert_eq!(
+            opened_at(libc::AT_FDCWD, "secret.txt", libc::O_RDONLY).map(|_| ()),
+            Err(libc::EACCES)
+        );
+        Ok(())
+    });
+}
+
+/// And one whose memory this supervisor can read by neither way is refused what it opens, for as
+/// long as it waits on the answer: allowed, the open would run on a name nothing examined.
+#[test]
+fn a_process_nothing_here_can_read_is_refused_what_it_opens() {
+    let (project, patterns) = scanned_project();
+    let entry = concat!(
+        module_path!(),
+        "::a_process_out_of_reach_opens_a_matching_file"
+    );
+    let payload = alone_as_payload(entry, project.path(), false).expect("no namespace is asked");
+    let payload: Vec<&str> = payload.iter().map(String::as_str).collect();
+    let (code, said) = run_with_open_lens(&payload, &patterns, project.path());
+    assert_eq!(code, Some(0), "{said}");
+}
+
+/// Run what `dirfd` and `path` name with `execveat` in a child, and say how it ended, or the errno
+/// the call met.
+fn executed(dirfd: libc::c_int, path: &str) -> Result<i32, libc::c_int> {
+    /// No program run here ends with a status this high: an errno added to it is the call's own.
+    const REFUSED: i32 = 128;
+    let path = std::ffi::CString::new(path).expect("a name with no NUL");
+    let argv = [c"x".as_ptr(), std::ptr::null()];
+    let envp = [std::ptr::null::<libc::c_char>()];
+    // SAFETY: the child calls `execveat` and `_exit` alone, on memory made ahead of the fork.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        // SAFETY: as above; every pointer is live, and the two arrays end with a null.
+        unsafe {
+            libc::syscall(
+                libc::SYS_execveat,
+                dirfd,
+                path.as_ptr(),
+                argv.as_ptr(),
+                envp.as_ptr(),
+                libc::AT_EMPTY_PATH,
+            );
+            libc::_exit(REFUSED + *libc::__errno_location());
+        }
+    }
+    assert!(child > 0, "a child is forked");
+    let mut status = 0;
+    // SAFETY: `child` is this process's own, and `status` is live.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFEXITED(status), "the child ended on its own");
+    match libc::WEXITSTATUS(status) {
+        code if code > REFUSED => Err(code - REFUSED),
+        code => Ok(code),
+    }
+}
+
+/// The body of [`a_process_that_is_not_dumpable_is_held_to_the_exec_policy`], in its cage; anywhere
+/// else it does nothing.
+#[test]
+#[ignore = "run alone, in a cage, by the test that reads how it ended"]
+fn a_process_that_is_not_dumpable_runs_programs() {
+    crate::testutil::when_run_alone(|programs| {
+        use std::os::fd::AsRawFd as _;
+        assert_not_dumpable();
+        std::env::set_current_dir(programs)?;
+        let here = std::fs::File::open(".")?;
+        for (name, expected) in [("permitted", Ok(2)), ("refused", Err(libc::EPERM))] {
+            let held = std::fs::File::open(name)?;
+            for (how, dirfd, path) in [
+                ("by its name", libc::AT_FDCWD, name),
+                ("from a directory held open", here.as_raw_fd(), name),
+                ("by its descriptor", held.as_raw_fd(), ""),
+            ] {
+                assert_eq!(executed(dirfd, path), expected, "{name}, {how}");
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Two copies of a program that ends with 2 when run with no argument, under the names the tests
+/// below rule on.
+fn permitted_and_refused() -> TmpDir {
+    let programs = TmpDir::new();
+    let shim = materialized_shim(&programs);
+    for name in ["permitted", "refused"] {
+        let copy = programs.join(name);
+        std::fs::copy(&shim, &copy).expect("copy the program");
+        crate::testutil::wait_out_writers(&copy);
+    }
+    programs
+}
+
+/// A program that keeps this supervisor from opening its memory runs what the policy lets it, and
+/// nothing else, whether it names the program by a path, from a directory it holds, or by a
+/// descriptor. A name not read was given the mode's default, which allows under a denylist.
+#[test]
+fn a_process_that_is_not_dumpable_is_held_to_the_exec_policy() {
+    let programs = permitted_and_refused();
+    let entry = concat!(
+        module_path!(),
+        "::a_process_that_is_not_dumpable_runs_programs"
+    );
+    let Some(payload) = alone_as_payload(entry, programs.path(), true) else {
+        skip_incapable!("skipping the unreadable process: need `unshare` and a usable userns");
+        return;
+    };
+    let payload: Vec<&str> = payload.iter().map(String::as_str).collect();
+    let policy = ProcPolicy::new(ProcMode::Enforce, &[], &["refused".to_string()]);
+    let (code, ring) = run_under_supervisor_n(&payload, &policy, &ProcOverlay::new(), 32);
+    assert_eq!(code, Some(0), "{:?}", ring.snapshot(None).events);
+}
+
+/// The body of [`a_process_nothing_here_can_read_runs_only_where_no_rule_exists`], handed the
+/// program to run; anywhere else it does nothing.
+#[test]
+#[ignore = "run alone by the test that reads how it ended"]
+fn a_process_out_of_reach_runs_a_program() {
+    crate::testutil::when_run_alone(|program| {
+        assert_not_dumpable();
+        let program = program.to_str().expect("utf-8 fixture path");
+        // The status says which: 0 for a program that ran, 3 for one that did not.
+        assert_eq!(executed(libc::AT_FDCWD, program), Ok(2));
+        Ok(())
+    });
+}
+
+/// One whose memory this supervisor can read by neither way runs nothing where a rule could have
+/// spoken about the program, and is left alone where no rule exists: a launch that asked for no exec
+/// policy, and has its execs notified for another reason, loses no program to it.
+#[test]
+fn a_process_nothing_here_can_read_runs_only_where_no_rule_exists() {
+    let programs = permitted_and_refused();
+    let entry = concat!(module_path!(), "::a_process_out_of_reach_runs_a_program");
+    let payload =
+        alone_as_payload(entry, &programs.join("refused"), false).expect("no namespace is asked");
+    let payload: Vec<&str> = payload.iter().map(String::as_str).collect();
+    let under = |deny: &[String]| {
+        let policy = ProcPolicy::new(ProcMode::Enforce, &[], deny);
+        run_under_supervisor_n(&payload, &policy, &ProcOverlay::new(), 32).0
+    };
+    assert_eq!(
+        under(&["refused".to_string()]),
+        Some(3),
+        "a rule could speak"
+    );
+    assert_eq!(under(&[]), Some(0), "no rule exists");
+}
+
+/// Memory read by the target's number comes up to a page that is not there, as it does through
+/// `/proc/<pid>/mem`, and is the target's only while its notification stands.
+#[test]
+fn memory_read_by_number_stops_at_a_missing_page_and_asks_after_the_target() {
+    let me = std::process::id();
+    let edge = AtTheEdge::new(b"/etc/hostname\0");
+    let addr = edge.start() as u64;
+    for memory in [
+        open_target_mem(me, None).expect("this process reads itself"),
+        TargetMem::ByNumber(me, None),
+    ] {
+        let mut buf = [0u8; libc::PATH_MAX as usize];
+        assert_eq!(memory.read_at(&mut buf, addr).ok(), Some(14));
+        assert_eq!(&buf[..14], b"/etc/hostname\0");
+        assert_eq!(memory.word_at(addr), Some(u64::from_ne_bytes(*b"/etc/hos")));
+        assert_eq!(memory.word_at(addr + 8), None, "six bytes are no word");
+    }
+    // A notification of no descriptor is one that no longer stands.
+    let left = TargetMem::ByNumber(me, Some((-1, 0)));
+    assert_eq!(left.word_at(addr), None);
+}
+
+/// An empty path is answered with the errno the kernel has for one, and not allowed unexamined: the
+/// call would read it again, and a thread of the caller's may have written a name there meanwhile.
+#[test]
+fn an_open_of_an_empty_path_is_answered_rather_than_allowed() {
+    let empty = c"";
+    assert_eq!(kernel_open_errno(empty.as_ptr().cast()), libc::ENOENT);
+    let armed = DecidingParts::with_lens();
+    assert!(matches!(
+        open_name(
+            true,
+            &armed.undecidable,
+            std::process::id(),
+            empty.as_ptr() as u64,
+            None
+        ),
+        OpenName::Unterminated(libc::ENOENT)
+    ));
+    assert_eq!(armed.undecidable.open.load(Ordering::Relaxed), 0);
+}
+
 /// Whose pid namespace a [`run_in_cage_as`] cage runs in.
 #[derive(Clone, Copy, Debug)]
 enum Pids {

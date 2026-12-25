@@ -12,15 +12,14 @@ use crate::proc_policy::{ProcPolicy, Verdict};
 /// The decisions a supervisor could not base on what it was deciding about, counted by kind.
 ///
 /// Each of those decisions reads the parked target through `/proc/<pid>/…`, and each has a fallback
-/// that keeps the cage running rather than bricking it on a read that did not work. That fallback
-/// is right for one failure and wrong for a thousand: one is a process reaped between the
-/// notification and the read, a thousand is the ancestor invariant of the module header not holding
-/// on this host — and then the policy decides nothing by name. Nothing already recorded tells those
-/// two apart. The exec ring notes an undecidable target as `<unreadable>`, but it is bounded, so a
-/// collapse evicts every real entry and leaves a tail that reads like ordinary traffic; the open
-/// lens records refusals rather than decisions, so an open it could not name leaves no entry at
-/// all; and an unreadable caller is recorded as no caller, which is also what a policy that does
-/// not decide by caller records.
+/// for a target that left its call between the notification and the read. A target still parked
+/// that cannot be read is no such case, and is refused ([`super::target::Unopened::Refused`]). The
+/// fallback is right for one failure and worth telling for a thousand, and nothing already recorded
+/// tells those two apart. The exec ring notes an undecidable target as `<unreadable>`, but it is
+/// bounded, so a run of them evicts every real entry and leaves a tail that reads like ordinary
+/// traffic; the open lens records refusals rather than decisions, so an open it could not name
+/// leaves no entry at all; and an unreadable caller is recorded as no caller, which is also what a
+/// policy that does not decide by caller records.
 ///
 /// So the count is the finding, and it is said twice. The first of each kind warns while the run is
 /// still going. A kind that happened more than once is totalled at teardown — more than once and
@@ -29,11 +28,8 @@ use crate::proc_policy::{ProcPolicy, Verdict};
 ///
 /// Counted at the read and not by its caller, deliberately: a call site can be dropped and nothing
 /// downstream would notice, while a return value cannot. That shape is what a test can hold, because
-/// the two call sites in [`super::handle_notif`] are out of reach — getting there needs a read that
-/// fails while a real target is parked in its syscall, and a parked target's memory is precisely
-/// what is readable. Making it fail means raising the host's `ptrace_scope`, which is machine-wide
-/// and not a test's to change. Revisit if a way appears to close one process's memory to another
-/// without touching that sysctl.
+/// the two call sites in [`super::handle_notif`] are out of reach — getting there needs a target
+/// that leaves its syscall between the notification and the read.
 ///
 /// One step is held by nothing at all: that [`super::ProcEnforce`]'s own drop calls
 /// [`Undecidable::report`]. Driving it needs a supervisor `start_inner` built — sockets, a shim, a
@@ -44,9 +40,10 @@ use crate::proc_policy::{ProcPolicy, Verdict};
 /// teardown that reports nothing is one that also unlinks no socket.
 #[derive(Default)]
 pub(super) struct Undecidable {
-    /// An `execve` whose target path could not be read.
+    /// An `execve` that carried no name to decide by, or whose process had left the call.
     pub(super) exec: AtomicU64,
-    /// An open whose path could not be read, so the content lens examined nothing.
+    /// An open whose process had left the call before its path was read, so the content lens
+    /// examined nothing.
     pub(super) open: AtomicU64,
     /// An `execve` whose calling program could not be read, or is not a name a policy can hold.
     pub(super) caller: AtomicU64,
@@ -70,16 +67,16 @@ impl Undecidable {
         let n = self.exec.load(Ordering::Relaxed);
         if n > 1 {
             lines.push(format!(
-                "`[proc]`: {n} `execve`s were decided without reading what they would run — each \
-                 was {unmatched} by the mode's default rather than by a rule. A supervisor that \
-                 cannot read a parked target decides nothing by name"
+                "`[proc]`: {n} `execve`s carried no name a rule could match (an empty path, a \
+                 descriptor that is not open, or a process that had left the call) — each was \
+                 {unmatched} by the mode's default"
             ));
         }
         let n = self.open.load(Ordering::Relaxed);
         if n > 1 {
             lines.push(format!(
-                "`[proc]`: {n} opens were allowed without the content lens reading what they asked \
-                 for. A supervisor that cannot read a parked caller examines nothing"
+                "`[proc]`: {n} opens were not examined by the content lens, their process having \
+                 left the call before its path was read"
             ));
         }
         let n = self.caller.load(Ordering::Relaxed);

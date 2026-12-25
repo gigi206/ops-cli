@@ -502,6 +502,69 @@ fn fs_scan_answers_an_open_under_proc_as_the_cage_itself_is_answered() {
     );
 }
 
+/// A program the cage made unreadable is scanned like any other.
+///
+/// The kernel keeps the memory and the descriptors of a process that ran a file it may not read from
+/// a supervisor that opens them under `/proc`, and `chmod 111` on a copy of its own is all a cage
+/// needs for one. The same programs are run from a readable copy and from an unreadable one, and the
+/// two have to answer alike: the file that matches is closed, and everything else opens, by its name,
+/// from a directory held open (`find` walks a tree that way), and by the kernel's name for a pipe.
+#[test]
+fn fs_scan_holds_for_a_program_the_cage_made_unreadable() {
+    let (project, data) = (TmpDir::new("f"), TmpDir::new("f"));
+    probe_or_skip!(
+        "`[fs] scan` unreadable program e2e",
+        sandbox_probe(project.path(), data.path())
+    );
+    std::fs::write(
+        project.path().join(".sbx.toml"),
+        "[fs]\nscan = [\"sk-[A-Za-z0-9]{12,}\"]\n",
+    )
+    .expect("write the project config");
+    std::fs::write(
+        project.path().join("carries.txt"),
+        "sk-ABC123DEF456GHI789\n",
+    )
+    .expect("write the matching fixture");
+    std::fs::write(project.path().join("ordinary.txt"), "no credential here\n")
+        .expect("write the clean fixture");
+    std::fs::create_dir_all(project.path().join("tree/a/b")).expect("make the tree");
+
+    let script = "for mode in 755 111; do\n\
+         mkdir $mode; cp $(command -v cat) $mode/cat; cp $(command -v find) $mode/find\n\
+         chmod $mode $mode/cat $mode/find\n\
+         if $mode/cat carries.txt > /dev/null 2>&1; then echo $mode matching: opened; \
+         else echo $mode matching: closed; fi\n\
+         echo $mode ordinary: $($mode/cat ordinary.txt)\n\
+         echo $mode piped: $(echo through | $mode/cat /dev/stdin)\n\
+         echo $mode walked: $($mode/find tree | sort)\n\
+         done\n";
+    let out = sbx_isolated()
+        .args(["run", "--", "sh", "-c", script])
+        .current_dir(project.path())
+        .env("XDG_DATA_HOME", data.path())
+        .output()
+        .expect("run the cage");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let expected: Vec<String> = ["755", "111"]
+        .iter()
+        .flat_map(|mode| {
+            [
+                format!("{mode} matching: closed"),
+                format!("{mode} ordinary: no credential here"),
+                format!("{mode} piped: through"),
+                format!("{mode} walked: tree tree/a tree/a/b"),
+            ]
+        })
+        .collect();
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        expected,
+        "stderr: {stderr}"
+    );
+}
+
 /// `/dev/tty` opened under `[fs] scan` is the cage's own terminal, and none where it has none.
 ///
 /// Opening it reaches the controlling terminal of whoever opens it, and under a scan it is the

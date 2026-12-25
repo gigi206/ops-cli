@@ -142,12 +142,14 @@ guardrail rather than a full containment boundary:
   the path argument after the check, so *refusing* a path is hard, but *approving* a specific one is
   a guardrail;
 - deciding by **name** means reading the target out of the process that is parked in the `execve`,
-  which the kernel grants only to that process's ancestor. A launch is one, so this holds in the
-  ordinary case; on a host that restricts `ptrace` further than the usual scope, nothing can be read
-  and every decision falls to the mode's default, which under the denylist posture is an allow. sbx
-  does not go quiet about it: the first such decision warns, and the total is reported when the run
-  ends, so a policy that decided nothing by name says so instead of reading like a run in which
-  nothing needed refusing. Where sbx is allowed to read the process but the name sits in memory
+  which the kernel grants only to a process allowed to trace that one. A launch is allowed for what
+  its own cage starts, a process that closes its memory to its neighbours (`PR_SET_DUMPABLE`)
+  included. A process it still cannot read has its `execve` refused as soon as the policy holds one
+  rule, and sbx says so once. On a host that restricts `ptrace` further than the usual scope that can
+  be every one of them, and the command does not start. The mode's default decides only an `execve`
+  that carries no name at all, one with an empty path or through a descriptor that is not open: the
+  first such decision warns, and the total is reported when the run ends. Where sbx is allowed to
+  read the process but the name sits in memory
   its read does not reach, `memfd_secret` memory for instance, the call is refused with `EFAULT`
   instead of given the default, because the kernel itself reads that name. A path that sbx reads
   and that is not UTF-8 text is refused as well, under `ask` and under `enforce` with at least one

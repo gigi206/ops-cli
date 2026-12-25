@@ -29,10 +29,15 @@
 //!
 //! Deciding a notified `execve` needs the target path, read from `/proc/<pid>/mem` at the notified
 //! argument pointer while the target is parked in the syscall. Under YAMA `ptrace_scope = 1` that read
-//! is permitted only to an ancestor of the target — which the supervisor (a thread in the launching
-//! sbx process) is: the cage is its descendant in host pid-space for the whole live run (the
-//! `systemd-run --scope` wrapper exec-chains, so bwrap stays a child of sbx; reparenting onto the
-//! systemd manager only happens at teardown, after the run).
+//! is permitted to an ancestor of the target, or to a holder of `CAP_SYS_PTRACE` over it. The
+//! supervisor (a thread in the launching sbx process) is the first: the cage is its descendant in
+//! host pid-space for the whole live run (the `systemd-run --scope` wrapper exec-chains, so bwrap
+//! stays a child of sbx; reparenting onto the systemd manager only happens at teardown, after the
+//! run).
+//!
+//! A target that is not dumpable is read through `process_vm_readv` instead, which the kernel grants
+//! to the owner of the cage's user namespace ([`target::TargetMem`]). One that neither way reads,
+//! while it waits on the answer, is refused: the cage chooses what it makes unreadable.
 //!
 //! That read is guarded against a reaped-and-reused pid in the order `seccomp_unotify(2)`
 //! prescribes: **open the handle, then validate, then read** ([`target::open_target_mem`]).
@@ -192,7 +197,7 @@ pub(crate) use notify::poll_events;
 
 use cagepath::{
     cage_absolute, cage_spelling, cage_target, open_held, proc_self_behind_a_link,
-    stopped_at_a_link_of_no_text,
+    stopped_at_a_link_of_no_text, walkable,
 };
 use notify::{
     notif_id_valid, notif_of, notif_recv_code, poll_readable, recv_fd, respond_continue,
@@ -202,7 +207,8 @@ use open_lens::{CageMounts, OpenLens, handle_open, probe_and_vouch, probe_in_cag
 use pending::SWEEP_EVERY;
 use report::{Undecidable, unmatched_word};
 use target::{
-    ExecName, exec_args, exec_argv_arg, open_args, out_of_means, read_argv, read_exec_path,
+    ExecName, ask_of_held, exec_args, exec_argv_arg, link_of_held, name_not_read, open_args,
+    read_argv, read_exec_path,
 };
 
 /// Where the exec shim is bound read-only inside the cage, and where the notification handoff
@@ -741,16 +747,15 @@ fn decide_behind(
 /// Decide one notified `execve` by the name written at `addr` in the target's memory, and say what
 /// to record for it.
 ///
-/// The verdict and the record travel together because one read produces both: a target this
-/// supervisor may not read, or one that left its call, is decided by the mode's default and
-/// recorded as `<unreadable>`, and splitting them across two reads would let a supervisor record a
-/// decision it did not take.
+/// The verdict and the record travel together because one read produces both: a target that left
+/// its call is decided by the mode's default and recorded as `<unreadable>`, and splitting them
+/// across two reads would let a supervisor record a decision it did not take.
 ///
-/// The fallback is deliberate and stays: one that refused every target it could not read would
-/// brick a whole cage on a single process reaped mid-decision. It does not reach memory this
-/// supervisor opened and could not read while the target is still parked, which [`read_exec_path`]
-/// answers as a pathname the kernel faults on: taking the default there would let a cage hide the
-/// name it executes in memory only the kernel's copy reads. Nor does it reach a name that was read
+/// The fallback is for that target alone, where the answer reaches no process. It does not reach
+/// memory this supervisor could not read while the target is still parked, which [`read_exec_path`]
+/// answers with an errno: taking the default there would let a cage hide the name it executes in
+/// memory only the kernel's copy reads, or in a process it made unreadable. Nor does it reach a
+/// name that was read
 /// and is no text, which the cage chooses as freely ([`unnameable`]). What the fallback must not be
 /// is unremarked, so the read that did not work is counted here — at the read, where the failure is
 /// known — and the first of them is said out loud.
@@ -764,9 +769,9 @@ fn exec_verdict(
     notif: Option<(libc::c_int, u64)>,
 ) -> Decided {
     let read = match read_exec_path(pid, addr, notif) {
-        // This supervisor had nothing left to read the name with, and no rule could have spoken
-        // about it: refusing would stop a program over a shortage that is not the cage's.
-        ExecName::Unterminated(errno) if out_of_means(errno) && !cx.governs() => {
+        // This supervisor could not read the name, and no rule could have spoken about it: refusing
+        // would stop a program for nothing the policy asks.
+        ExecName::Unterminated(errno) if name_not_read(errno) && !cx.governs() => {
             return Decided {
                 verdict: cx.policy.unmatched(),
                 shown: "<unreadable>".to_string(),
@@ -808,7 +813,7 @@ fn exec_verdict(
         // shape rather than an exotic one. The descriptor's own `/proc` link is the program, read in
         // the target's namespace like every other path here, so the policy gets a name to match
         // instead of the mode's unmatched default.
-        let link = std::fs::read_link(format!("/proc/{pid}/fd/{dirfd}"));
+        let link = link_of_held(pid, dirfd);
         // `into_string` and not `to_string_lossy`, for the reason [`read_exec_path`] gives about
         // the path beside it: a link whose bytes no name can carry would arrive here with each of
         // them replaced, and the policy would decide — and the ring record — a program that is not
@@ -818,6 +823,16 @@ fn exec_verdict(
             // What a descriptor holds is there, whatever its link reads.
             Ok(Err(link)) => {
                 return unnameable(cx, link.as_encoded_bytes(), || libc::EPERM);
+            }
+            // A descriptor whose link this supervisor may not read hides what runs, like a path it
+            // may not read.
+            Err(errno) if name_not_read(errno) && cx.governs() => {
+                return Decided {
+                    verdict: Verdict::Deny,
+                    shown: "<unreadable>".to_string(),
+                    probed: "<unreadable>".to_string(),
+                    because: Because::Unterminated(errno),
+                };
             }
             Err(_) => None,
         }
@@ -933,9 +948,9 @@ fn exec_verdict(
     // the one that must not run.
     if cx.undecidable.exec.fetch_add(1, Ordering::Relaxed) == 0 {
         crate::diag::warn(&format!(
-            "could not read what an `execve` was about to run, so the `[proc]` policy had no name \
-             to match and the mode's default decided it: {}. That read needs this supervisor to be \
-             the target's ancestor; where that does not hold, nothing is decided by name",
+            "an `execve` carried no name the `[proc]` policy could match (an empty path, a \
+             descriptor that is not open, or a process that had left the call), so the mode's \
+             default decided it: {}",
             unmatched_word(cx.policy)
         ));
     }
@@ -1119,8 +1134,9 @@ enum Because {
     /// kernel's own reason.
     ShebangTooDeep,
     /// The path the `execve` carried has no NUL in reach ([`target::read_path_bytes`]), so it is
-    /// not a path, and the kernel fails the call with this errno; or this supervisor had nothing
-    /// left to read it with, and met this errno. The refusal answers with it and is not announced:
+    /// not a path, and the kernel fails the call with this errno; or this supervisor could not read
+    /// it, or the descriptor that names the target, and met this errno. The refusal answers with it
+    /// and is not announced:
     /// no rule refused anything, and the second case is said where it is met.
     Unterminated(libc::c_int),
 }
@@ -1224,13 +1240,18 @@ fn exec_head(
     // A link into that entry is read for what it means to the cage before any walk follows it:
     // `/dev/stdin` is `/proc/self/fd/0`, and a walk from here would follow it to this process's own
     // descriptor 0 and read the head of a file the exec does not run ([`proc_self_behind_a_link`]).
+    let (dirfd, path) = &match by_descriptor {
+        true => (dirfd, path.into()),
+        false => walkable(pid, dirfd, path)?,
+    };
+    let dirfd = *dirfd;
     let target = (!by_descriptor).then(|| {
         proc_self_behind_a_link(pid, dirfd, path).unwrap_or_else(|| cage_target(pid, dirfd, path))
     });
     // A probe on either side, never a plain open: what the caller holds can be a FIFO or a device as
     // easily as what a path names, and [`open_regular`] asks its type before anything opens it.
     let probe = match &target {
-        None => open_probe(Path::new(&format!("/proc/{pid}/fd/{dirfd}"))),
+        None => ask_of_held(pid, dirfd, open_probe),
         // Only where the kernel's own link is found where the text names it ([`open_held`]): a
         // `/proc` the cage covered holds a link of its choosing there, which this process would
         // follow from its own root to a file other than the one the exec runs.

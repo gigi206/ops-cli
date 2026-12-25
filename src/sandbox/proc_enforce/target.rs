@@ -1,11 +1,67 @@
 //! Reading a parked target: its memory, under the open-then-validate ordering the module header
-//! proves, and its syscall arguments, decoded per syscall number.
+//! proves, the descriptors it holds, and its syscall arguments, decoded per syscall number.
 //!
 //! Pure ABI knowledge — where each of the five notified calls keeps its dirfd, path pointer,
 //! flags, mode and resolve word — with no opinion about what any of it means. A sixth notified
 //! syscall is a change to this file and to nothing else.
 
 use super::notify::notif_id_valid;
+
+/// A parked target's memory, as this supervisor reaches it ([`open_target_mem`]).
+pub(super) enum TargetMem {
+    /// `/proc/<pid>/mem`, held open.
+    Held(std::fs::File),
+    /// `process_vm_readv`, which names the target by its number at every read.
+    ///
+    /// The kernel gives `/proc/<pid>/mem` to root, in mode `0600`, for a process that is not
+    /// dumpable: one that ran a file it may execute and not read, or that cleared the flag with
+    /// `prctl(PR_SET_DUMPABLE)`. Those permissions are the file's own, and refuse an open this
+    /// supervisor is otherwise allowed to make: it owns the cage's user namespace, which is what the
+    /// kernel asks of a reader of such a process, and `process_vm_readv` asks that alone.
+    ByNumber(u32, Option<(libc::c_int, u64)>),
+}
+
+impl TargetMem {
+    /// Read at `addr` into `buf`, and say how much came: up to the first byte that could not be
+    /// read, or an error where that is the first one.
+    pub(super) fn read_at(&self, buf: &mut [u8], addr: u64) -> std::io::Result<usize> {
+        match self {
+            TargetMem::Held(file) => std::os::unix::fs::FileExt::read_at(file, buf, addr),
+            TargetMem::ByNumber(pid, notif) => {
+                let read = read_by_number(*pid, buf, addr);
+                // Asked after each read and not once ahead of them: no descriptor holds the target
+                // here, so what a read brought is the target's only if it is still parked now.
+                if !still_parked(*notif) {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                read
+            }
+        }
+    }
+
+    /// One `u64` at `addr`, or `None` where its eight bytes did not all come.
+    pub(super) fn word_at(&self, addr: u64) -> Option<u64> {
+        let mut word = [0u8; 8];
+        (self.read_at(&mut word, addr).ok()? == word.len()).then(|| u64::from_ne_bytes(word))
+    }
+}
+
+/// Read `pid`'s memory at `addr` into `buf` with `process_vm_readv`, up to the first page that is not
+/// there.
+fn read_by_number(pid: u32, buf: &mut [u8], addr: u64) -> std::io::Result<usize> {
+    let into = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let from = libc::iovec {
+        iov_base: addr as *mut libc::c_void,
+        iov_len: buf.len(),
+    };
+    // SAFETY: `into` describes `buf`, live and writable for its whole length; the address in `from` is
+    // the target's, and the kernel alone reads it.
+    let read = unsafe { libc::process_vm_readv(pid as libc::pid_t, &into, 1, &from, 1, 0) };
+    usize::try_from(read).map_err(|_| std::io::Error::last_os_error())
+}
 
 /// Open a target's memory, and confirm afterwards that it is still the target's.
 ///
@@ -26,14 +82,25 @@ use super::notify::notif_id_valid;
 pub(super) fn open_target_mem(
     pid: u32,
     notif: Option<(libc::c_int, u64)>,
-) -> Result<std::fs::File, Unopened> {
-    let opened = std::fs::File::open(format!("/proc/{pid}/mem"));
+) -> Result<TargetMem, Unopened> {
+    let opened = match std::fs::File::open(format!("/proc/{pid}/mem")) {
+        Ok(file) => Ok(TargetMem::Held(file)),
+        Err(e) if e.raw_os_error().is_some_and(out_of_means) => Err(e),
+        // A read of nothing the target holds, for its errno: `EFAULT` where this supervisor is let
+        // read the target, and `EPERM` where it is not.
+        Err(_) => match read_by_number(pid, &mut [0], 0) {
+            Err(e) if e.raw_os_error() != Some(libc::EFAULT) => Err(e),
+            _ => Ok(TargetMem::ByNumber(pid, notif)),
+        },
+    };
     if !still_parked(notif) {
-        return Err(Unopened::OutOfReach);
+        return Err(Unopened::Gone);
     }
     opened.map_err(|e| match e.raw_os_error() {
-        Some(errno) if out_of_means(errno) => Unopened::Short(errno),
-        _ => Unopened::OutOfReach,
+        Some(errno) if out_of_means(errno) => Unopened::Refused(errno),
+        // Of a caller with no notification in hand, whose target nothing says is still there.
+        Some(libc::ESRCH) if notif.is_none() => Unopened::Gone,
+        _ => Unopened::Refused(libc::EACCES),
     })
 }
 
@@ -46,12 +113,78 @@ pub(super) fn out_of_means(errno: libc::c_int) -> bool {
 /// Why a target's memory was not opened ([`open_target_mem`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Unopened {
-    /// This supervisor may not read it, or the target left its call.
-    OutOfReach,
-    /// This process has no descriptor or no memory left to open it with, and the errno it met. It
-    /// says nothing of the target, which is still parked: read as out of reach, it would let a
-    /// call through unexamined for as long as the supervisor is short.
-    Short(libc::c_int),
+    /// The target left its call, so no answer reaches a process.
+    Gone,
+    /// The target is still parked and this supervisor cannot read it, and the errno its call is to
+    /// be refused with. Either this process has no descriptor or no memory left to read it with, or
+    /// the kernel lets it read that process neither way ([`TargetMem`]), which is `EACCES`. Read as
+    /// a target that left, it would let the call through unexamined, for as long as the supervisor
+    /// is short or whenever a process of the cage makes itself unreadable.
+    Refused(libc::c_int),
+}
+
+/// Whether `errno`, one a call is refused with, says that this supervisor could not read the name
+/// the call carries ([`Unopened::Refused`]), rather than anything of that name.
+pub(super) fn name_not_read(errno: libc::c_int) -> bool {
+    out_of_means(errno) || errno == libc::EACCES
+}
+
+/// What `ask` says of descriptor `fd` of the parked caller `pid`, given the `/proc` path that names
+/// it, or the errno it met.
+///
+/// That path runs through `/proc/<pid>/fd`, which the kernel gives to root, in mode `0500`, for a
+/// process that is not dumpable ([`TargetMem::ByNumber`]). Where this supervisor may not enter it,
+/// `ask` is put to a copy of the descriptor, which names the same open file: what the copy is asked
+/// is its link or its place in the tree, and neither moves the offset the two share.
+///
+/// `EACCES` for a caller that will not give the copy, never the errno of the attempt: an `ENOENT` or
+/// an `ENOSYS` would read as an answer about what the descriptor holds.
+pub(super) fn ask_of_held<T>(
+    pid: u32,
+    fd: libc::c_int,
+    ask: impl Fn(&std::path::Path) -> Result<T, libc::c_int>,
+) -> Result<T, libc::c_int> {
+    use std::os::fd::AsRawFd as _;
+    match ask(format!("/proc/{pid}/fd/{fd}").as_ref()) {
+        Err(libc::EACCES | libc::EPERM) => {
+            let copy = copy_of_held(pid, fd).map_err(|e| match e.raw_os_error() {
+                Some(errno) if out_of_means(errno) => errno,
+                _ => libc::EACCES,
+            })?;
+            ask(format!("/proc/self/fd/{}", copy.as_raw_fd()).as_ref())
+        }
+        answer => answer,
+    }
+}
+
+/// The text of the link that names descriptor `fd` of the parked caller `pid` ([`ask_of_held`]).
+pub(super) fn link_of_held(pid: u32, fd: libc::c_int) -> Result<std::path::PathBuf, libc::c_int> {
+    ask_of_held(pid, fd, |link| {
+        std::fs::read_link(link).map_err(|e| e.raw_os_error().unwrap_or(libc::EACCES))
+    })
+}
+
+/// A copy of descriptor `fd` of the parked caller `pid`, taken with `pidfd_getfd`.
+///
+/// A notification names the thread that made the call, and a kernel that opens a pidfd on a thread
+/// alone (`PIDFD_THREAD`) is asked for that one. An older kernel opens one on the leader of a thread
+/// group only, and refuses any other thread.
+fn copy_of_held(pid: u32, fd: libc::c_int) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    /// `PIDFD_THREAD`, which the kernel defines as `O_EXCL`.
+    const THREAD: libc::c_int = libc::O_EXCL;
+    let owned = |raw: libc::c_long| match libc::c_int::try_from(raw) {
+        // SAFETY: `raw` is a fresh descriptor the call returned, owned by nothing else.
+        Ok(raw) if raw >= 0 => Ok(unsafe { OwnedFd::from_raw_fd(raw) }),
+        _ => Err(std::io::Error::last_os_error()),
+    };
+    let open = |flags: libc::c_int| {
+        // SAFETY: `pidfd_open` takes a number and flags, and returns a new descriptor or -1.
+        owned(unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, flags) })
+    };
+    let caller = open(THREAD).or_else(|_| open(0))?;
+    // SAFETY: `caller` is a live descriptor; `pidfd_getfd` returns a new one, close-on-exec, or -1.
+    owned(unsafe { libc::syscall(libc::SYS_pidfd_getfd, caller.as_raw_fd(), fd, 0) })
 }
 
 /// Whether the target of `notif` is still parked in its call, which a caller with no notification
@@ -63,12 +196,7 @@ fn still_parked(notif: Option<(libc::c_int, u64)>) -> bool {
 /// Read one `u64` from a target's memory. `openat2` passes its flags behind a pointer rather than in
 /// a register, and that word has to be read the same careful way the path is.
 pub(super) fn read_u64(pid: u32, addr: u64, notif: Option<(libc::c_int, u64)>) -> Option<u64> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = open_target_mem(pid, notif).ok()?;
-    file.seek(SeekFrom::Start(addr)).ok()?;
-    let mut buf = [0u8; 8];
-    file.read_exact(&mut buf).ok()?;
-    Some(u64::from_ne_bytes(buf))
+    open_target_mem(pid, notif).ok()?.word_at(addr)
 }
 
 /// The smallest `struct open_how` the kernel will accept from an `openat2` caller.
@@ -220,9 +348,9 @@ pub(super) fn open_resolve(
 /// `CONTINUE`, which is why allowing a named path is TOCTOU-racy while refusing one is not (module
 /// header). Nothing here closes that window.
 ///
-/// `None` is a read that did not work: this supervisor may not open the target's memory, or the
-/// target left its call. `Some(Err(errno))` is a call whose pathname the kernel's own copy fails,
-/// or one this supervisor cannot tell from such a call. Bytes read with no NUL among them are not a
+/// `None` is a target that left its call. `Some(Err(errno))` is a call whose pathname the kernel's
+/// own copy fails, one this supervisor cannot tell from such a call, or one whose pathname it cannot
+/// read at all ([`Unopened::Refused`]). Bytes read with no NUL among them are not a
 /// path, failed with `ENAMETOOLONG` where the read filled the `PATH_MAX` window and with `EFAULT`
 /// where it stopped short; memory opened and not read at all is answered `EFAULT` too, while the
 /// target is still parked. A caller answers such a call with that errno: deciding it under the
@@ -236,30 +364,27 @@ pub(super) fn open_resolve(
 /// a call the kernel refuses with `EFAULT`, which gives the cage nothing. It reads less where it
 /// cannot reach memory the kernel's copy reads, a `memfd_secret` page for one: such a call is
 /// refused with `EFAULT`, which costs the cage a call the kernel would have run and gives it
-/// nothing either. `process_vm_readv` honours the protections, so it would refuse that way every
-/// name held in a page the target can write but not read.
+/// nothing either. `process_vm_readv` honours the protections, so it refuses that way every name
+/// held in a page the target can write but not read, which is why it is asked only of a process
+/// whose memory this supervisor may not open ([`TargetMem::ByNumber`]).
 ///
-/// A supervisor with no descriptor or no memory left to open that memory with refuses the call with
-/// the errno it met, one both `open` and `execve` answer on their own account, and says so once.
+/// A supervisor that cannot read a target still parked refuses the call with an errno both `open`
+/// and `execve` answer on their own account, and says so once.
 pub(super) fn read_path_bytes(
     pid: u32,
     addr: u64,
     notif: Option<(libc::c_int, u64)>,
 ) -> Option<Result<Vec<u8>, libc::c_int>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = match open_target_mem(pid, notif) {
-        Ok(file) => file,
-        Err(Unopened::OutOfReach) => return None,
-        Err(Unopened::Short(errno)) => {
+    let memory = match open_target_mem(pid, notif) {
+        Ok(memory) => memory,
+        Err(Unopened::Gone) => return None,
+        Err(Unopened::Refused(errno)) => {
             say_once_that_reads_are_refused(errno);
             return Some(Err(errno));
         }
     };
     let mut buf = [0u8; libc::PATH_MAX as usize];
-    let n = match file
-        .seek(SeekFrom::Start(addr))
-        .and_then(|_| file.read(&mut buf))
-    {
+    let n = match memory.read_at(&mut buf, addr) {
         Ok(n) if n > 0 => n,
         // Memory this supervisor may read and could not read here. A target still parked will have
         // the kernel copy this pathname, from memory that copy reaches and this read may not, so
@@ -274,14 +399,15 @@ pub(super) fn read_path_bytes(
     })
 }
 
-/// Say, the first time, that this supervisor is refusing the calls whose path it has nothing left to
-/// read with: the cage sees an errno of its own, and nothing there points at the supervisor.
+/// Say, the first time, that this supervisor is refusing the calls whose path it cannot read: the
+/// cage sees an errno of its own, and nothing there points at the supervisor.
 fn say_once_that_reads_are_refused(errno: libc::c_int) {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
         crate::diag::warn(&format!(
-            "the supervisor of this session cannot read what the cage opens or runs ({}), so each \
-             such call a rule could speak about is refused with that error until it can",
+            "the supervisor of this session cannot read what a process of the cage opens or runs \
+             ({}), so each such call a rule could speak about is refused with that error until it \
+             can",
             std::io::Error::from_raw_os_error(errno)
         ));
     }
@@ -299,10 +425,10 @@ pub(super) enum ExecName {
     /// The path was read and is no UTF-8 text, so it is a name no rule can be matched against.
     Unnameable(Vec<u8>),
     /// Bytes with no NUL in reach, or memory opened and not read at all, and the errno the kernel
-    /// fails such a call with; or nothing left to open that memory with, and the errno met
-    /// ([`read_path_bytes`]).
+    /// fails such a call with; or memory this supervisor cannot read, and the errno to refuse the
+    /// call with ([`read_path_bytes`]).
     Unterminated(libc::c_int),
-    /// This supervisor may not read the target's memory, or the target left its call.
+    /// The target left its call.
     Unreadable,
 }
 
@@ -358,19 +484,15 @@ pub(super) fn read_argv(
     addr: u64,
     notif: Option<(libc::c_int, u64)>,
 ) -> Option<(Vec<Vec<u8>>, bool)> {
-    use std::io::{Read, Seek, SeekFrom};
     if addr == 0 {
         return None;
     }
-    let mut file = open_target_mem(pid, notif).ok()?;
+    let memory = open_target_mem(pid, notif).ok()?;
     let mut pointers: Vec<u64> = Vec::new();
     let mut complete = false;
     for i in 0..ARGV_WORDS_READ {
         let at = addr.checked_add((i as u64).checked_mul(8)?)?;
-        file.seek(SeekFrom::Start(at)).ok()?;
-        let mut word = [0u8; 8];
-        file.read_exact(&mut word).ok()?;
-        let p = u64::from_ne_bytes(word);
+        let p = memory.word_at(at)?;
         if p == 0 {
             complete = true;
             break;
@@ -379,9 +501,8 @@ pub(super) fn read_argv(
     }
     let mut words = Vec::with_capacity(pointers.len());
     for p in pointers {
-        file.seek(SeekFrom::Start(p)).ok()?;
         let mut buf = [0u8; 4096];
-        let n = file.read(&mut buf).ok()?;
+        let n = memory.read_at(&mut buf, p).ok()?;
         // A word the read stopped short of its NUL is not the word the kernel passes on: the
         // kernel copies the whole string from the target's own memory, which reaches pages this
         // read may not. Deciding on the prefix would judge a program the loader is not given, so

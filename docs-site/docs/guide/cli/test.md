@@ -153,7 +153,7 @@ The verdict is what the **rules** say about the program you named. It is not wha
 `execve` would resolve to, because that part needs a live process: on a real exec the supervisor
 resolves the target through the calling process's own `/proc` entry, follows a `#!` line and a
 dynamic loader's argument to the programs they really run, and decides each of them; a target it
-cannot read is decided by the mode's default.
+cannot read is refused as soon as the policy holds a rule.
 
 So a script that passes here may still be refused in the cage for its interpreter, and the way to
 see that is the feed: [`sbx proc logs`](proc#logs) on an observed session.
