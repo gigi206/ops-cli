@@ -506,6 +506,73 @@ pub(crate) fn collect(store: &StoreAt<'_>, prune: bool) -> io::Result<GcReport> 
     })
 }
 
+/// [`collect`] on the shared store, whose builds are rooted by the out-links under `data_gcroots`,
+/// `<data>/gcroots`: each is registered first ([`register_out_links`]). An out-link that cannot be
+/// read is an error, and nothing is collected, since the build it roots would be.
+pub(crate) fn collect_shared(
+    store: &StoreAt<'_>,
+    data_gcroots: &Path,
+    prune: bool,
+) -> io::Result<GcReport> {
+    register_out_links(store.store_dir(), data_gcroots)?;
+    collect(store, prune)
+}
+
+/// Registers in the store at `store_dir` each out-link under `data_gcroots` it has no registration
+/// for.
+///
+/// nix roots an out-link by a link in its `gcroots/auto` that holds the out-link's absolute path,
+/// and removes that link once the path is gone. A data directory that moved, copied into a volume by
+/// `sbx storage migrate` or on a volume mounted under another name, holds every out-link and no
+/// registration that leads to one. A launch does not make them again, since it finds its builds by
+/// the out-links and runs no nix, so a collection would take everything the store holds.
+///
+/// The names nix gives its own registrations are a hash of the path, and any name does: these are
+/// told apart from them, and one path always gets the same.
+fn register_out_links(store_dir: &Path, data_gcroots: &Path) -> io::Result<()> {
+    use sha2::Digest as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let named = |path: &Path, e: io::Error| {
+        let path = crate::diag::visible_path(path);
+        io::Error::new(e.kind(), format!("cannot read {path}: {e}"))
+    };
+    let listed = |dir: &Path| match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|e| named(dir, e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(named(dir, e)),
+    };
+    let auto = store_dir.join("nix/var/nix/gcroots/auto");
+    let registered: BTreeSet<PathBuf> = listed(&auto)?
+        .iter()
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .collect();
+    let mut dirs = vec![data_gcroots.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in listed(&dir)? {
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| named(&path, e))?;
+            if kind.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if !kind.is_symlink() || registered.contains(&path) {
+                continue;
+            }
+            let target = std::fs::read_link(&path).map_err(|e| named(&path, e))?;
+            if !target.starts_with("/nix/store") {
+                continue;
+            }
+            let digest = sha2::Sha256::digest(path.as_os_str().as_bytes());
+            let name = format!("sbx-{}", crate::plugins::catalogue::to_hex(&digest));
+            std::fs::create_dir_all(&auto)?;
+            std::os::unix::fs::symlink(&path, auto.join(name))?;
+        }
+    }
+    Ok(())
+}
+
 /// The store paths `nix-store --gc` would collect, without collecting them: nix still deletes an
 /// entry of the store directory it has no record of, as on any collection. Only lines that are
 /// store paths are kept; nix prints its progress ("finding roots…") on stderr.
@@ -6946,6 +7013,106 @@ done"#,
             outside.exists(),
             "a symlink target was followed and deleted"
         );
+    }
+
+    /// The shared store's builds are rooted by the out-links of the data directory it is in, wherever
+    /// that directory was when nix registered them: after a migration into a volume, or on a volume
+    /// mounted elsewhere, every registration leads to where it was, and a collection took all the
+    /// store holds, a dry run removing the registrations by itself.
+    #[test]
+    fn the_shared_store_keeps_its_builds_once_the_data_directory_moved() {
+        use std::os::unix::fs::symlink;
+        let Some(nix_store) = crate::store::resolve_nix_store(None) else {
+            skip_incapable!("skipping a collection of a moved data directory: no nix-store");
+            return;
+        };
+        let base = TmpDir::new();
+        let data = base.join("volume/sbx");
+        let store_dir = data.join("store");
+        let add = |name: &str| {
+            let file = base.join(name);
+            std::fs::write(&file, format!("{name}\n")).unwrap();
+            let out = Command::new(&nix_store)
+                .env("NIX_REMOTE", "")
+                .arg("--store")
+                .arg(&store_dir)
+                .arg("--add")
+                .arg(&file)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{said}");
+            PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+        };
+        let [base_build, tool, orphan] = ["base-build", "tool", "orphan"].map(add);
+        let gcroots = data.join("gcroots");
+        let auto = store_dir.join("nix/var/nix/gcroots/auto");
+        std::fs::create_dir_all(&auto).unwrap();
+        for (link, built) in [
+            ("base/rev/busybox", &base_build),
+            ("projects/id/apps/demo/tool", &tool),
+        ] {
+            let link = Path::new(link);
+            std::fs::create_dir_all(gcroots.join(link).parent().unwrap()).unwrap();
+            symlink(built, gcroots.join(link)).unwrap();
+            // As nix registered it, where the data directory was.
+            let was = base.join("home/sbx/gcroots").join(link);
+            symlink(was, auto.join(built.file_name().unwrap())).unwrap();
+        }
+        // Beside an out-link, and rooting nothing.
+        std::fs::write(gcroots.join("base/rev/busybox.expr"), "stamp").unwrap();
+        symlink("/etc/hostname", gcroots.join("base/rev/elsewhere")).unwrap();
+
+        let store = StoreAt::Host {
+            nix_store: &nix_store,
+            store_dir: &store_dir,
+        };
+        let held = |path: &Path| store_dir.join(path.strip_prefix("/").unwrap()).exists();
+        let dead = [false, false, true, true].map(|prune| {
+            let report = collect_shared(&store, &gcroots, prune).unwrap();
+            assert!(held(&base_build), "prune {prune}: the base is gone");
+            assert!(held(&tool), "prune {prune}: a project's tool is gone");
+            report.paths
+        });
+        assert_eq!(dead, [1, 1, 1, 0], "the one build no out-link leads to");
+        assert!(!held(&orphan));
+        assert_eq!(
+            std::fs::read_dir(&auto).unwrap().count(),
+            2,
+            "one registration for each out-link, made once"
+        );
+
+        // An out-link that goes takes its registration with it.
+        std::fs::remove_file(gcroots.join("projects/id/apps/demo/tool")).unwrap();
+        assert_eq!(collect_shared(&store, &gcroots, true).unwrap().paths, 1);
+        assert!(held(&base_build) && !held(&tool));
+        assert_eq!(std::fs::read_dir(&auto).unwrap().count(), 1);
+    }
+
+    /// Out-links that cannot be listed stop the collection: the builds they root would go.
+    #[test]
+    fn out_links_that_cannot_be_read_stop_the_collection_of_the_shared_store() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = TmpDir::new();
+        let gcroots = base.join("gcroots");
+        let shut = gcroots.join("base/rev");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let ran = base.join("ran");
+        let store = StoreAt::Host {
+            nix_store: &ran,
+            store_dir: &base.join("store"),
+        };
+        let refused = collect_shared(&store, &gcroots, true).map(|report| report.paths);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root reads a directory no mode opens to it.
+        if unsafe { libc::geteuid() } != 0 {
+            let why = refused.expect_err("nothing to collect on").to_string();
+            assert!(
+                why.starts_with("cannot read ") && why.contains("base/rev"),
+                "{why}"
+            );
+        }
     }
 
     #[test]

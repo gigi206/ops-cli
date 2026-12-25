@@ -157,6 +157,11 @@ collection reads none of the host's nix configuration (`/etc/nix/nix.conf`, `NIX
 so a setting there such as `keep-outputs` applies to the shared store and not to a
 project's.
 
+The shared store's collection runs on the host. What it keeps is what the links under
+`<data>/gcroots/` point to, wherever the data directory was when they were made: one moved into a
+[volume](storage), or on a volume mounted under another name, keeps its builds. A directory there that
+cannot be read stops the collection, with its path.
+
 ## Runtime files
 
 A launch stands up per-launch plumbing under the data directory: the egress MITM CA and

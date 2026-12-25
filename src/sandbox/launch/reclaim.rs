@@ -230,8 +230,9 @@ pub(in crate::sandbox) fn shared_store_gc(
         }
     };
 
+    let data_gcroots = layout.data_dir().join("gcroots");
     let stale = crate::sandbox::gc::prune_shared_gcroots(
-        &layout.data_dir().join("gcroots"),
+        &data_gcroots,
         &layout.data_dir().join("projects"),
         &live_base,
         &live_mise,
@@ -243,7 +244,7 @@ pub(in crate::sandbox) fn shared_store_gc(
         nix_store: &nix_store,
         store_dir: &shared_dir,
     };
-    let report = match crate::sandbox::gc::collect(&shared, prune) {
+    let report = match crate::sandbox::gc::collect_shared(&shared, &data_gcroots, prune) {
         Ok(r) => r,
         Err(e) => {
             crate::diag::error(&format!("sbx gc: shared-store gc failed: {e}"));
