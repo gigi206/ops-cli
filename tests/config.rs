@@ -81,6 +81,13 @@ impl Project {
     }
 }
 
+/// Whether one line of `text` holds every one of `parts`. Looked for one at a time, a value and the
+/// layer it is tagged with can each be met by the line of another field.
+fn on_one_line(text: &str, parts: &[&str]) -> bool {
+    text.lines()
+        .any(|line| parts.iter().all(|part| line.contains(part)))
+}
+
 #[test]
 fn no_config_files_resolves_to_empty_defaults() {
     let fx = Project::new("cfg");
@@ -256,7 +263,7 @@ fn config_show_reflects_and_tags_an_ambient_override() {
     assert!(out.status.success(), "config show should exit 0");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("network: none") && stdout.contains("(override)"),
+        on_one_line(&stdout, &["network: none", "(override)"]),
         "config show must reflect and tag the ambient override:\n{stdout}"
     );
 
@@ -298,7 +305,7 @@ fn an_empty_ambient_override_reads_as_absent_while_an_empty_flag_is_a_usage_erro
     let set = common::output_ok(fx.cmd(&["config", "show"]).env("SBX_NET", "none"));
     let set_out = String::from_utf8_lossy(&set.stdout);
     assert!(
-        set_out.contains("network: none") && set_out.contains("(override)"),
+        on_one_line(&set_out, &["network: none", "(override)"]),
         "SBX_NET must reach the view, or the empty case proves nothing:\n{set_out}"
     );
 
@@ -542,7 +549,7 @@ fn config_show_reflects_an_ambient_typed_override() {
     assert!(out.status.success(), "config show should exit 0");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("network: none") && stdout.contains("(override)"),
+        on_one_line(&stdout, &["network: none", "(override)"]),
         "config show must reflect and tag the ambient typed override:\n{stdout}"
     );
 }
@@ -563,11 +570,11 @@ fn config_show_reflects_an_ambient_seccomp_and_device_override() {
     assert!(out.status.success(), "config show should exit 0");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("seccomp allow: ptrace, unshare") && stdout.contains("(override)"),
+        on_one_line(&stdout, &["seccomp allow: ptrace, unshare", "(override)"]),
         "config show must reflect and tag the ambient seccomp relaxation:\n{stdout}"
     );
     assert!(
-        stdout.contains("devices: /dev/kvm") && stdout.contains("(override)"),
+        on_one_line(&stdout, &["devices: /dev/kvm", "(override)"]),
         "config show must reflect and tag the ambient device grant:\n{stdout}"
     );
 }
@@ -588,7 +595,7 @@ fn config_show_reflects_an_ambient_proc_override() {
     assert!(out.status.success(), "config show should exit 0");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("proc:") && stdout.contains("enforce") && stdout.contains("(override)"),
+        on_one_line(&stdout, &["proc: enforce", "(override)"]),
         "config show must reflect and tag the ambient proc override:\n{stdout}"
     );
 
@@ -617,7 +624,7 @@ fn config_show_reflects_an_ambient_notify_override() {
     assert!(out.status.success(), "config show should exit 0");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("notify:") && stdout.contains("off") && stdout.contains("(override)"),
+        on_one_line(&stdout, &["notify: off", "(override)"]),
         "config show must reflect and tag the ambient notify override:\n{stdout}"
     );
 
@@ -1366,7 +1373,7 @@ fn the_network_allowlist_is_a_trust_gated_security_field() {
     );
     // the deny carve-out is shown too (deny wins over allow)
     assert!(
-        stdout.contains("deny") && stdout.contains("evil.nixos.org"),
+        on_one_line(&stdout, &["deny ", "evil.nixos.org"]),
         "stdout:\n{stdout}"
     );
     // the built-in allow-set is shown (always allowed so self-equip works), so it
@@ -1480,7 +1487,7 @@ fn the_allow_mode_is_a_denylist_default_allow_with_deny_carve_outs() {
         "allow mode must read as a denylist:\n{stdout}"
     );
     assert!(
-        stdout.contains("deny") && stdout.contains("evil.example/secret"),
+        on_one_line(&stdout, &["deny ", "evil.example/secret"]),
         "the deny carve-out must be shown:\n{stdout}"
     );
 
@@ -2091,7 +2098,7 @@ fn an_unregistered_resolver_scheme_drops_the_secret_with_a_warning() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !stdout.contains("Authorization -> api.github.com"),
+        !stdout.contains("Authorization ->"),
         "a secret with an unknown scheme must be dropped:\n{stdout}"
     );
     assert!(
@@ -2140,8 +2147,12 @@ fn plugins_list_shows_installed_plugins_builtins_and_drop_warnings() {
         "the description must be shown:\n{stdout}"
     );
     // the ambiguous scheme dropped both, and the malformed manifest was dropped — explained
+    let installed = stdout
+        .split_once("installed resolver plugins:")
+        .and_then(|(_, rest)| rest.split_once("scheme conflicts"))
+        .map_or("", |(installed, _)| installed);
     assert!(
-        !stdout.contains("installed resolver plugins:\n  vault://"),
+        installed.contains("pass://") && !installed.contains("vault://"),
         "an ambiguous scheme must resolve to nothing:\n{stdout}"
     );
     // the conflict is state of the installed set, so it is reported in the listing itself, naming
@@ -2418,34 +2429,26 @@ fn plugins_install_refuses_a_path_that_is_not_a_plugin() {
 /// Whether `git` is on PATH, so the publish→clone→install end-to-end can run (it clones a
 /// `file://` store the publish produced). Absent → the test skips rather than fails.
 fn git_available() -> bool {
-    Command::new("git")
+    common::git()
         .arg("--version")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
 
-/// Run a git subcommand in `dir` with an explicit identity and no signing, independent of the
-/// host's git configuration. Asserts success.
+/// Run a git subcommand in `dir` under an identity of its own, held from the host's git as
+/// [`common::git`] says. Asserts success.
 ///
 /// git's output is captured and carried by the failure, which is located at the line that called
 /// this. Inherited, it reached the test binary's own stderr, outside the report of the test that
 /// failed.
 #[track_caller]
 fn git_in(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = common::git()
         .arg("-C")
         .arg(dir)
-        .args([
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "user.name=t",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "init.defaultBranch=main",
-        ])
+        .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+        .args(["-c", "init.defaultBranch=main"])
         .args(args)
         .output()
         .expect("spawn git");
@@ -2637,8 +2640,9 @@ fn an_imported_profile_is_a_trusted_by_location_app() {
         stdout.contains("demo-app: demo-app"),
         "the imported profile must resolve as an app:\n{stdout}"
     );
+    // The count is the profile's own rule: the project's line names its layer there instead.
     assert!(
-        stdout.contains("network: deny"),
+        stdout.contains("network: deny (1 allow"),
         "a profile's security field must be honored (trusted by location):\n{stdout}"
     );
 }
@@ -2690,7 +2694,7 @@ fn an_app_allowlist_shows_counts_by_default_and_rules_under_details() {
         "--details must list the allow rules with the app's read-by-default verbs:\n{stdout}"
     );
     assert!(
-        stdout.contains("deny") && stdout.contains("github.com/secret"),
+        on_one_line(&stdout, &["deny ", "github.com/secret"]),
         "--details must list the deny rule:\n{stdout}"
     );
     assert!(
@@ -3024,9 +3028,7 @@ fn config_show_single_source_views_restrict_to_one_layer() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("PROJECT_VAR=p  (project)")
-            && stdout.contains("network: deny")
-            && stdout.contains("(default)"),
+        stdout.contains("PROJECT_VAR=p  (project)") && stdout.contains("network: deny  (default)"),
         "--local shows the project's contributions over the defaults:\n{stdout}"
     );
     assert!(
@@ -3043,7 +3045,7 @@ fn config_show_single_source_views_restrict_to_one_layer() {
         "--default shows neither config layer:\n{stdout}"
     );
     assert!(
-        stdout.contains("network: deny") && stdout.contains("(default)"),
+        stdout.contains("network: deny  (default)"),
         "--default shows the built-in default network:\n{stdout}"
     );
 }
@@ -3715,7 +3717,7 @@ fn an_imported_profile_keeps_its_command_and_posture_under_an_untrusted_project(
     // The profile's network posture stands (the untrusted `shared` is dropped), and the refusals
     // are explained on the app.
     assert!(
-        stdout.contains("network: deny"),
+        stdout.contains("network: deny (1 allow"),
         "the profile network must stand:\n{stdout}"
     );
     assert!(
@@ -4015,8 +4017,8 @@ fn the_shipped_profiles_import_and_resolve() {
         // filtered, ships `shared` on purpose — see its header); a `[network]` filtering table must
         // resolve to an allowlist. The regression this guards is a silently dropped `[network]`: the
         // profile's own rules would go missing and the launch would fall back to the ruleless
-        // deny-by-default baseline, which opens nothing the profile asked for — caught for every
-        // profile that declares a table.
+        // deny-by-default baseline, which opens nothing the profile asked for. That baseline is an
+        // allowlist too, so what tells the two apart is the layer the posture came from.
         let declared_scalar_net = text
             .lines()
             .map(str::trim_start)
@@ -4040,9 +4042,15 @@ fn the_shipped_profiles_import_and_resolve() {
             other => assert!(
                 doc["network"].get("Allowlist").is_some(),
                 "profile `{name}` (declared network {other:?}) must resolve to a filtering allowlist, \
-                 not `{}` — a silently dropped `[network]` is a fail-open:\n{doc:#}",
+                 not `{}`:\n{doc:#}",
                 doc["network"]
             ),
+        }
+        if declared_scalar_net.is_some() || declares("[network]") {
+            assert_eq!(
+                doc["network_origin"], "Global",
+                "profile `{name}` declares a `network` and resolved to the baseline's:\n{doc:#}"
+            );
         }
 
         // A `forward` the file declares must resolve to a non-empty port set. This is the class of
@@ -5590,12 +5598,16 @@ fn a_write_to_a_profile_is_held_to_how_the_loader_reads_one() {
         fx.run(&all)
     };
     assert!(set(&["cmd", "agent"]).status.success());
-    for (key, value) in [("contract", "bogus"), ("home_scope", "projet")] {
+    const NO_APP: &str = "the profile would no longer read as an app";
+    for (key, value, why) in [
+        ("contract", "bogus", NO_APP),
+        ("home_scope", "projet", "unknown home_scope `projet`"),
+    ] {
         let out = set(&[key, value]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            !out.status.success(),
-            "`{key} = {value}` must be refused:\n{}",
-            String::from_utf8_lossy(&out.stderr)
+            out.status.code() == Some(1) && stderr.contains(why),
+            "`{key} = {value}` must be refused:\n{stderr}"
         );
     }
     let shown = fx.run(&["config", "show", "--app", "demo"]);
@@ -5623,12 +5635,12 @@ fn a_write_to_a_profile_is_held_to_how_the_loader_reads_one() {
             .arg(file)
             .output()
             .expect("spawn sbx");
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            !out.status.success(),
-            "`-c {}` from {} must be refused:\n{}",
+            out.status.code() == Some(1) && stderr.contains(NO_APP),
+            "`-c {}` from {} must be refused:\n{stderr}",
             file.display(),
-            dir.display(),
-            String::from_utf8_lossy(&out.stderr)
+            dir.display()
         );
     }
 }
@@ -6064,7 +6076,10 @@ fn an_untrusted_seccomp_relaxation_is_dropped_but_trusting_applies_it() {
         "trusted seccomp tokens must render canonically:\n{stdout}"
     );
     assert!(
-        stdout.contains("(project)"),
+        on_one_line(
+            &stdout,
+            &["seccomp allow: clone:newns, ptrace, unshare", "(project)"]
+        ),
         "the seccomp origin must be tagged with its layer:\n{stdout}"
     );
 }
@@ -6170,7 +6185,7 @@ fn an_untrusted_devices_grant_is_dropped_but_trusting_applies_it() {
         "trusted device paths must render sorted:\n{stdout}"
     );
     assert!(
-        stdout.contains("(project)"),
+        on_one_line(&stdout, &["devices: /dev/dri, /dev/net/tun", "(project)"]),
         "the devices origin must be tagged with its layer:\n{stdout}"
     );
 }
@@ -6271,7 +6286,7 @@ fn an_untrusted_gpu_posture_is_dropped_but_trusting_applies_it() {
         "a trusted gpu posture must render:\n{stdout}"
     );
     assert!(
-        stdout.contains("(project)"),
+        on_one_line(&stdout, &["gpu: enabled", "(project)"]),
         "the gpu origin must be tagged with its layer:\n{stdout}"
     );
 }
@@ -6334,7 +6349,7 @@ fn an_untrusted_audio_posture_is_dropped_but_trusting_applies_it() {
         "a trusted audio posture must render:\n{stdout}"
     );
     assert!(
-        stdout.contains("(project)"),
+        on_one_line(&stdout, &["audio: enabled", "(project)"]),
         "the audio origin must be tagged with its layer:\n{stdout}"
     );
 }
@@ -6397,7 +6412,7 @@ fn an_untrusted_dbus_posture_is_dropped_but_trusting_applies_it() {
         "a trusted dbus posture must render:\n{stdout}"
     );
     assert!(
-        stdout.contains("(project)"),
+        on_one_line(&stdout, &["dbus: in-cage portal", "(project)"]),
         "the dbus origin must be tagged with its layer:\n{stdout}"
     );
 }
@@ -6759,7 +6774,7 @@ fn the_network_policy_is_listed_but_its_machinery_stays_behind_details() {
         "an allow rule must be readable without a second command:\n{stdout}"
     );
     assert!(
-        stdout.contains("deny") && stdout.contains("evil.example.com"),
+        on_one_line(&stdout, &["deny ", "evil.example.com"]),
         "a deny rule too — it is the half that overrides the other:\n{stdout}"
     );
     assert!(
@@ -6939,7 +6954,7 @@ fn config_edit_reaches_a_global_config_linked_to_a_file_not_there_yet() {
 #[test]
 fn config_edit_makes_nothing_where_a_projects_link_leads() {
     let fx = Project::new("cfg");
-    let editor = fx.stage_editor("#!/bin/sh\nexit 0\n");
+    let editor = fx.stage_editor("#!/bin/sh\n: > ./editor-ran\n");
     let target = fx.scratch().join("elsewhere/planted.toml");
     std::os::unix::fs::symlink(&target, fx.proj.path().join(".sbx.toml")).unwrap();
     let out = fx
@@ -6948,10 +6963,15 @@ fn config_edit_makes_nothing_where_a_projects_link_leads() {
         .env("EDITOR", editor)
         .output()
         .expect("spawn sbx");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        fx.proj.path().join("editor-ran").exists(),
+        "the editor ran: {stderr}"
+    );
     assert!(
         !target.parent().unwrap().exists(),
-        "nothing is made there:\n{}",
-        String::from_utf8_lossy(&out.stderr)
+        "nothing is made there:\n{stderr}"
     );
 }
 
@@ -6979,24 +6999,34 @@ fn config_edit_trusts_nothing_when_the_editor_never_ran() {
         String::from_utf8_lossy(&before.stderr)
     );
 
-    let out = fx
-        .cmd(&["config", "edit", "--trust"])
-        .env("EDITOR", "sbx-no-such-editor-by-construction")
-        .env_remove("VISUAL")
-        .output()
-        .expect("spawn sbx");
-
-    assert!(
-        !out.status.success(),
-        "an editor that never ran must not be a success:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        !stdout.contains("trusted") && !stderr.contains("the whole file is now trusted"),
-        "nothing may be trusted:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+    // `--yes` answers the review, so that the editor's own end is all that stands in the way. A
+    // name alone is looked up by sbx, and a command line is `sh`'s to run.
+    for (editor, said) in [
+        ("sbx-no-such-editor", "could not launch the editor"),
+        (
+            "sbx-no-such-editor --wait",
+            "was not edited, and nothing was trusted",
+        ),
+    ] {
+        let out = fx
+            .cmd(&["config", "edit", "--trust", "--yes"])
+            .env("EDITOR", editor)
+            .env_remove("VISUAL")
+            .output()
+            .expect("spawn sbx");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "an editor that never ran must not be a success:\n{stderr}"
+        );
+        assert!(stderr.contains(said), "`{editor}`: {stderr}");
+        assert!(
+            !stdout.contains("trusted") && !stderr.contains("the whole file is now trusted"),
+            "nothing may be trusted:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
 
     // And the trust store agrees — the marker is what a later launch actually reads.
     let after = fx.run_ok(&["trust", "--show", ".sbx.toml"]);
@@ -7433,6 +7463,11 @@ fn every_listing_verb_that_offers_json_emits_a_document_even_when_empty() {
         vec!["bundle"],
         vec!["net", "rules"],
         vec!["net", "groups"],
+        vec!["net", "logs"],
+        vec!["net", "pending"],
+        vec!["net", "stats"],
+        vec!["projects", "list"],
+        vec!["store"],
         vec!["config", "show"],
     ] {
         let mut args = verb.clone();
@@ -7820,22 +7855,11 @@ fn a_diagnostic_that_cannot_be_written_leaves_the_exit_code_alone() {
 /// the suite runs as root.
 #[test]
 fn an_unreadable_global_config_refuses_a_launch_but_not_the_verb_that_shows_it() {
-    let home = TmpDir::new("gc");
-    let dir = home.path().join("sbx");
-    std::fs::create_dir_all(&dir).unwrap();
-    let global = dir.join("sbx.toml");
-    std::fs::create_dir(&global).unwrap();
+    let fx = Project::new("gc");
+    let global = fx.config_home.path().join("sbx/sbx.toml");
+    std::fs::create_dir_all(&global).unwrap();
 
-    let run = |args: &[&str]| {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_sbx"));
-        common::pin_inherited_environment(&mut cmd)
-            .args(args)
-            .env("XDG_CONFIG_HOME", home.path())
-            .output()
-            .expect("spawn sbx")
-    };
-
-    let launched = run(&["run", "true"]);
+    let launched = fx.run(&["run", "true"]);
     let stderr = String::from_utf8_lossy(&launched.stderr).into_owned();
     assert!(
         !launched.status.success(),
@@ -7851,16 +7875,21 @@ fn an_unreadable_global_config_refuses_a_launch_but_not_the_verb_that_shows_it()
     );
 
     // The diagnosing verb keeps working: it is the one a person runs next.
-    let shown = run(&["config", "show"]);
+    let shown = fx.run(&["config", "show"]);
+    let stderr = String::from_utf8_lossy(&shown.stderr);
     assert!(
-        !String::from_utf8_lossy(&shown.stderr).contains("a launch is refused"),
-        "a read-only verb must not inherit the launch's refusal"
+        shown.status.success() && stderr.contains("sbx.toml"),
+        "it answers, and names the file it leaves out: {stderr}"
+    );
+    assert!(
+        !stderr.contains("a launch is refused"),
+        "a read-only verb must not inherit the launch's refusal: {stderr}"
     );
 
     // And with a readable file in its place, the config layer loads without a refusal.
     std::fs::remove_dir(&global).unwrap();
     std::fs::write(&global, b"[proc]\nmode = \"enforce\"\n").unwrap();
-    let readable = run(&["config", "show"]);
+    let readable = fx.run(&["config", "show"]);
     assert!(
         readable.status.success(),
         "stderr: {}",
@@ -8131,16 +8160,20 @@ fn what_a_config_verb_names_is_written_out() {
         o("-g"),
         o("--trust"),
     );
+    // The exit code, the phrase and the command that answers with both.
     let rows = [
         (
+            1,
             "is not set in",
             config(&[get, c, present.as_os_str(), o("env.X")]),
         ),
         (
+            1,
             "is not set in",
             config(&[get, c, plain.as_os_str(), o(&key)]),
         ),
         (
+            2,
             "create the config",
             config(&[
                 set,
@@ -8152,54 +8185,62 @@ fn what_a_config_verb_names_is_written_out() {
             ]),
         ),
         (
+            2,
             "blesses the whole file",
             config(&[set, c, present.as_os_str(), trust, o("env.X"), o("1")]),
         ),
         (
+            2,
             "invalid app name",
             config(&[get, g, o("--app"), o(&name), o("k")]),
         ),
         (
+            2,
             "not beginning with",
             config(&[get, c, plain.as_os_str(), o("--app"), o(&name), o("k")]),
         ),
         (
+            1,
             "cannot create",
             editing("true", &[edit, c, lf.join("f/sub/c.toml").as_os_str()]),
         ),
-        ("no `sh` on PATH", {
+        (1, "no `sh` on PATH", {
             let mut cmd = editing(&command, &[edit, c, plain.as_os_str()]);
             cmd.env("PATH", &empty);
             cmd
         }),
-        ("(os error", {
+        (1, "(os error", {
             let mut cmd = editing(&command, &[edit, c, plain.as_os_str()]);
             cmd.env("PATH", &bin);
             cmd
         }),
         (
+            1,
             "was not edited",
             editing(&script, &[edit, c, plain.as_os_str()]),
         ),
         (
+            1,
             "was not edited",
             editing("false", &[edit, c, present.as_os_str()]),
         ),
-        ("trusted by location", {
+        (0, "trusted by location", {
             let mut cmd = editing("true", &[edit, g, trust]);
             cmd.env("XDG_CONFIG_HOME", lf.join("cfg"));
             cmd
         }),
         (
+            0,
             "holds security fields",
             editing("true", &[edit, c, lf.join("sec/.sbx.toml").as_os_str()]),
         ),
-        ("trusted by location", {
+        (0, "trusted by location", {
             let mut cmd = config(&[set, g, trust, o("env.X"), o("1")]);
             cmd.env("XDG_CONFIG_HOME", lf.join("cfg"));
             cmd
         }),
         (
+            0,
             "is a security field",
             config(&[
                 set,
@@ -8210,6 +8251,7 @@ fn what_a_config_verb_names_is_written_out() {
             ]),
         ),
         (
+            0,
             "is a security field",
             config(&[
                 set,
@@ -8220,14 +8262,17 @@ fn what_a_config_verb_names_is_written_out() {
             ]),
         ),
         (
+            1,
             "not trusting",
             editing("true", &[edit, c, present.as_os_str(), trust]),
         ),
         (
+            1,
             "could not trust",
             editing("true", &[edit, c, open.as_os_str(), trust, o("--yes")]),
         ),
         (
+            0,
             "re-armed the trust gate",
             config(&[
                 set,
@@ -8238,10 +8283,12 @@ fn what_a_config_verb_names_is_written_out() {
             ]),
         ),
         (
+            0,
             "re-armed the trust gate",
             editing(rearm, &[edit, c, lf.join("t2/.sbx.toml").as_os_str()]),
         ),
         (
+            0,
             "no trust is recorded for",
             config(&[
                 set,
@@ -8253,11 +8300,14 @@ fn what_a_config_verb_names_is_written_out() {
         ),
     ];
     let mut failed = Vec::new();
-    for (phrase, mut cmd) in rows {
+    for (code, phrase, mut cmd) in rows {
         let out = cmd.output().expect("spawn sbx config");
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        if !err.contains(phrase) || err.lines().any(|line| line.starts_with(forged)) {
-            failed.push((phrase, err));
+        if out.status.code() != Some(code)
+            || !err.contains(phrase)
+            || err.lines().any(|line| line.starts_with(forged))
+        {
+            failed.push((phrase, out.status.code(), err));
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
@@ -8346,6 +8396,21 @@ fn config_check_says_what_the_launch_says() {
             .collect();
         assert_eq!(errors.len(), 1, "{refused:?}: {stdout}");
         assert!(launch.contains(errors[0]), "{refused:?}: {stdout}{launch}");
+    }
+    // The launch of an app nobody declared stops right after the configuration is read, on the
+    // missing app: past any refusal of the file, and short of a cage.
+    for passed in [
+        "[proc]\nmode = \"enforce\"\n",
+        "[fs]\ndeny = [\"x\"]\n",
+        "[network]\nmode = \"deny\"\n",
+    ] {
+        let fx = Project::new("check");
+        fx.write_project(passed);
+        fx.run_ok(&["trust", "--yes"]);
+        let (exit, stdout, _) = answered(fx.run(&["config", "check"]));
+        assert_eq!(exit, Some(0), "{passed:?}: {stdout}");
+        let (_, _, launch) = answered(fx.run(&["app", "run", "nope"]));
+        assert!(launch.contains("no app named"), "{passed:?}: {launch}");
     }
 }
 

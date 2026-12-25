@@ -144,7 +144,7 @@ fn re_trusting_a_changed_config_shows_the_added_line_only() {
     let state = TmpDir::new("trust");
     let proj = TmpDir::new("trust");
     let cfg = proj.path().join(".sbx.toml");
-    std::fs::write(&cfg, b"network = \"isolated\"\n").unwrap();
+    std::fs::write(&cfg, b"network = \"none\"\n").unwrap();
     let trust = || {
         sbx()
             .args(["trust", "--yes"])
@@ -155,7 +155,7 @@ fn re_trusting_a_changed_config_shows_the_added_line_only() {
     };
     assert!(trust().status.success());
 
-    std::fs::write(&cfg, b"network = \"isolated\"\nbinds = [\"/srv/decoy\"]\n").unwrap();
+    std::fs::write(&cfg, b"network = \"none\"\nbinds = [\"/srv/decoy\"]\n").unwrap();
     let show = sbx()
         .args(["config", "show"])
         .current_dir(proj.path())
@@ -178,7 +178,7 @@ fn re_trusting_a_changed_config_shows_the_added_line_only() {
     assert!(stderr.contains("changed since it was trusted"), "{stderr}");
     assert!(stderr.contains("+binds = [\"/srv/decoy\"]"), "{stderr}");
     assert!(
-        !stderr.contains("network = \"isolated\""),
+        !stderr.contains("network = \"none\""),
         "an unchanged line is not shown:\n{stderr}"
     );
 }
@@ -239,7 +239,7 @@ fn trust_then_untrust_records_and_revokes_a_marker() {
     let state = TmpDir::new("trust");
     let proj = TmpDir::new("trust");
     let cfg = proj.path().join(".sbx.toml");
-    std::fs::write(&cfg, b"network = \"isolated\"\n").unwrap();
+    std::fs::write(&cfg, b"network = \"none\"\n").unwrap();
 
     assert_eq!(marker_count(state.path()), 0, "no markers before trust");
 
@@ -282,7 +282,7 @@ fn show_reports_untrusted_then_trusted_then_changed() {
     let state = TmpDir::new("trust");
     let proj = TmpDir::new("trust");
     let cfg = proj.path().join(".sbx.toml");
-    std::fs::write(&cfg, b"network = \"isolated\"\n").unwrap();
+    std::fs::write(&cfg, b"network = \"none\"\n").unwrap();
 
     let show = |label: &str| {
         let out = sbx()
@@ -314,7 +314,7 @@ fn show_reports_untrusted_then_trusted_then_changed() {
     );
     assert!(show("after trust").contains("is trusted"));
 
-    std::fs::write(&cfg, b"network = \"isolated\"\nbinds = [\"/etc/ssh\"]\n").unwrap();
+    std::fs::write(&cfg, b"network = \"none\"\nbinds = [\"/etc/ssh\"]\n").unwrap();
     let edited = show("after edit");
     assert!(edited.contains("changed since it was trusted"), "{edited}");
     assert!(
@@ -331,7 +331,7 @@ fn a_tool_a_mise_file_gains_is_named_among_the_grants() {
     let proj = TmpDir::new("trust");
     let cfg = proj.path().join(".sbx.toml");
     let mise = proj.path().join("mise.toml");
-    std::fs::write(&cfg, b"network = \"isolated\"\n").unwrap();
+    std::fs::write(&cfg, b"network = \"none\"\n").unwrap();
     std::fs::write(&mise, b"[tools]\nnode = \"20\"\n").unwrap();
     let trust = || {
         sbx()
@@ -478,7 +478,8 @@ fn a_path_a_trust_cannot_be_recorded_for_is_written_out() {
             .output()
             .expect("spawn sbx trust");
         let err = String::from_utf8_lossy(&out.stderr);
-        (!err.contains(phrase) || err.lines().any(|l| l.starts_with(forged)))
+        let told = out.status.code() == Some(1) && err.contains(phrase);
+        (!told || err.lines().any(|l| l.starts_with(forged)))
             .then(|| format!("{phrase}: exit {:?}\n{err}", out.status.code()))
     })
     .collect();
@@ -526,13 +527,13 @@ fn a_path_trust_or_untrust_reports_on_is_written_out() {
     std::fs::create_dir(&marker).unwrap();
 
     let failed: Vec<String> = [
-        ("trust", &declined, "not trusting"),
-        ("trust", &global, "`sbx trust` is not needed"),
-        ("untrust", &global, "there is no marker to revoke"),
-        ("untrust", &stuck, "cannot revoke trust for"),
+        ("trust", &declined, 1, "not trusting"),
+        ("trust", &global, 0, "`sbx trust` is not needed"),
+        ("untrust", &global, 0, "there is no marker to revoke"),
+        ("untrust", &stuck, 1, "cannot revoke trust for"),
     ]
     .into_iter()
-    .filter_map(|(verb, path, phrase)| {
+    .filter_map(|(verb, path, code, phrase)| {
         let out = sbx()
             .arg(verb)
             .arg(path)
@@ -541,7 +542,8 @@ fn a_path_trust_or_untrust_reports_on_is_written_out() {
             .output()
             .expect("spawn sbx");
         let err = String::from_utf8_lossy(&out.stderr);
-        (!err.contains(phrase) || err.lines().any(|l| l.starts_with(forged)))
+        let told = out.status.code() == Some(code) && err.contains(phrase);
+        (!told || err.lines().any(|l| l.starts_with(forged)))
             .then(|| format!("{verb} {phrase}: exit {:?}\n{err}", out.status.code()))
     })
     .collect();
@@ -876,8 +878,9 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
 
 /// Taking a field trust gates out of a project not approved says that it waits for trust, as its
 /// removal changes what a launch reads: the comparison the note is decided on has to hold each
-/// field below, one of every gated table a project may carry and every key of `[network]`. A field
-/// added to the configuration is added here.
+/// field below, one of every gated table a project may carry and every key of `[network]` a load
+/// reads there: a group is declared in a file of its own, and `default_methods` is an app's. A
+/// field added to the configuration is added here.
 #[test]
 fn every_gated_field_taken_out_waits_for_trust() {
     let (state, home, proj) = (
@@ -906,6 +909,11 @@ fn every_gated_field_taken_out_waits_for_trust() {
     ]
     .map(|(key, value)| (key, format!("{key} = {value}\n")));
     let networks = [
+        ("network.mode", ""),
+        (
+            "network.capture_max_kb",
+            "capture = \"bodies\"\ncapture_max_kb = 4",
+        ),
         ("network.allow", "allow = [\"a.test\"]"),
         ("network.ask_notice", "ask_notice = false"),
         ("network.ask_timeout", "ask_timeout = \"5s\""),
@@ -1155,7 +1163,7 @@ fn an_edit_that_trusts_names_a_launch_it_stops_once() {
             .args(scope)
             .current_dir(proj.path())
             .env("XDG_CONFIG_HOME", home.path())
-            .env("VISUAL", format!("cp {}", saved.display()));
+            .env("VISUAL", format!("cp {}", common::sh(&saved)));
         match stored {
             true => cmd.env("XDG_STATE_HOME", state.path()),
             false => cmd.env_remove("XDG_STATE_HOME").env_remove("HOME"),
@@ -1233,7 +1241,7 @@ fn the_trust_command_a_config_write_prints_trusts_the_file_it_wrote() {
             let out = cmd
                 .current_dir(&proj)
                 .env("XDG_STATE_HOME", state.path())
-                .env("EDITOR", format!("cp {}", saved.display()))
+                .env("EDITOR", format!("cp {}", common::sh(&saved)))
                 .env_remove("VISUAL")
                 .stdin(std::process::Stdio::null())
                 .output()
@@ -1469,7 +1477,7 @@ fn a_file_no_launch_reads_a_marker_for_has_no_trust_recorded() {
         .current_dir(proj.path())
         .env("XDG_CONFIG_HOME", config.path())
         .env("XDG_STATE_HOME", state.path())
-        .env("EDITOR", &editor)
+        .env("EDITOR", common::sh(&editor))
         .env_remove("VISUAL")
         .stdin(std::process::Stdio::null())
         .output()
@@ -1524,7 +1532,7 @@ fn a_file_the_projects_config_links_to_is_written_under_the_links_gate() {
             .current_dir(dir)
             .env("XDG_CONFIG_HOME", config.path())
             .env("XDG_STATE_HOME", state.path())
-            .env("EDITOR", &editor)
+            .env("EDITOR", common::sh(&editor))
             .env_remove("VISUAL")
             .stdin(std::process::Stdio::null())
             .output()
@@ -1541,13 +1549,21 @@ fn a_file_the_projects_config_links_to_is_written_under_the_links_gate() {
         let (_, said) = run(&["trust", "--show"]);
         said.starts_with("sbx: .sbx.toml is trusted\n")
     };
-    let gate = link.display().to_string();
-    let waits = format!("it applies only once {gate} is trusted (`sbx trust {gate}`)");
+    // Named as it resolves, whatever link the fixture root is reached by.
+    let gate = std::fs::canonicalize(proj.path()).unwrap();
+    let gate = gate.join(".sbx.toml").display().to_string();
+    let waits = |said: &str| {
+        let words = [gate.clone(), common::sh_word(&gate)];
+        said.contains(&format!("it applies only once {gate} is trusted"))
+            && words
+                .iter()
+                .any(|word| said.contains(&format!("(`sbx trust {word}`)")))
+    };
     let c = ["-c", "shared/x.toml"];
 
     // Never approved, then approved, then changed since.
     let (code, said) = run(&[&["config", "set", "gpu", "true"][..], &c].concat());
-    assert!(code == Some(0) && said.contains(&waits), "{said}");
+    assert!(code == Some(0) && waits(&said), "{said}");
     let (code, said) = run(&[&["config", "set", "gpu", "false", "--trust"][..], &c].concat());
     assert!(
         code == Some(2) && said.contains(&format!("{gate} is not trusted")),

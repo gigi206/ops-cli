@@ -1796,12 +1796,6 @@ mod fixture_root_tests {
                  shells the suite drives, which `common::isolate` holds",
             ),
             (
-                "config.rs",
-                1,
-                "launched from the crate root with the trust store left as it is; its \
-                 assertions do not depend on whether that store trusts the root",
-            ),
-            (
                 "fs.rs",
                 7,
                 "four sites, the suite's own `sbx()` among them, run verbs that read neither the \
@@ -1941,13 +1935,6 @@ mod fixture_root_tests {
     fn every_git_a_suite_starts_outside_the_common_helper_is_accounted_for() {
         // (file under `tests/`, sites, what keeps them from the configuration)
         let accounted: &[(&str, usize, &str)] = &[
-            (
-                "config.rs",
-                2,
-                "`git_in` names the identity, the signing and the default branch on its command \
-                 line; `git_available` asks for the version, which reads the configuration, so one \
-                 git cannot parse reads as git being absent",
-            ),
             (
                 "fs.rs",
                 1,
