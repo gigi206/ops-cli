@@ -933,12 +933,15 @@ impl Capture {
 /// Serve one captured connection: turn its address back into a name, introduce it to the proxy,
 /// and pump. `dest` is passed in rather than read from the socket so the whole decision can be
 /// exercised over an ordinary loopback connection, with no redirect rule and no privilege.
+///
+/// `answer` bounds each read and each write until the proxy has answered, and nothing after it.
 pub(crate) fn serve_capture(
     client: TcpStream,
     dest: SocketAddrV4,
     source: Option<std::net::SocketAddr>,
     table: &Mutex<FakeIps>,
     uds: &Path,
+    answer: Duration,
 ) -> Capture {
     // A connection made straight to the tap's port carries no destination: the redirect did not
     // create it, so the "original" address conntrack reports is the tap's own. Refuse it under its
@@ -965,8 +968,8 @@ pub(crate) fn serve_capture(
             return Capture::ProxyUnreachable { host, port };
         }
     };
-    let _ = proxy.set_read_timeout(Some(CONNECT_TIMEOUT));
-    let _ = proxy.set_write_timeout(Some(CONNECT_TIMEOUT));
+    let _ = proxy.set_read_timeout(Some(answer));
+    let _ = proxy.set_write_timeout(Some(answer));
 
     let stated = source.map(|from| super::caller::Stated {
         from,
@@ -1238,7 +1241,7 @@ fn serve_captured(
         let uds = uds.to_path_buf();
         super::conncap::spawn_conn("net-tap", move || {
             let _slot = slot;
-            let outcome = serve_capture(stream, dest, source, &table, &uds);
+            let outcome = serve_capture(stream, dest, source, &table, &uds, CONNECT_TIMEOUT);
             // Two audiences. The egress record gets what [`Capture::report`] judges it is owed, and
             // is the only one a launch has: the configurer stops reading this process's standard
             // error once the tap serves, so that no line of it lands on the session's terminal. A

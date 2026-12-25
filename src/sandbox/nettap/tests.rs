@@ -119,11 +119,12 @@ fn a_malformed_question_is_refused_not_parsed() {
         );
     }
 
-    // Longer than any query this tap answers.
-    assert!(
-        parse_question(&vec![0u8; DNS_MAX + 1]).is_none(),
-        "over DNS_MAX"
-    );
+    // Longer than any query this tap answers: the same question, with bytes behind it.
+    let mut padded = good;
+    padded.resize(DNS_MAX, 0);
+    assert!(parse_question(&padded).is_some(), "at DNS_MAX");
+    padded.push(0);
+    assert!(parse_question(&padded).is_none(), "over DNS_MAX");
 }
 
 /// Only a standard query is a question: a response is never answered, nor a message whose opcode
@@ -375,27 +376,42 @@ fn capture_through(
     uds: &Path,
     payload: &[u8],
 ) -> (Capture, Vec<u8>) {
+    let (outcome, echoed, _) = capture_within(dest_ip, table, uds, payload, CONNECT_TIMEOUT);
+    (outcome, echoed)
+}
+
+/// [`capture_through`], with the time the proxy is given to answer, and with the address the client
+/// says it connected from.
+fn capture_within(
+    dest_ip: Ipv4Addr,
+    table: &Mutex<FakeIps>,
+    uds: &Path,
+    payload: &[u8],
+    answer: Duration,
+) -> (Capture, Vec<u8>, std::net::SocketAddr) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind the client side");
     let addr = listener.local_addr().expect("addr");
     let payload = payload.to_vec();
     let client = std::thread::spawn(move || {
         let mut c = TcpStream::connect(addr).expect("connect");
+        let from = c.local_addr().expect("the client's own address");
         let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
         if !payload.is_empty() {
             let _ = c.write_all(&payload);
         }
         let mut back = Vec::new();
         let _ = c.read_to_end(&mut back);
-        back
+        (back, from)
     });
-    let (server_side, _) = listener.accept().expect("accept");
+    let (server_side, source) = listener.accept().expect("accept");
     let kept = server_side.try_clone().expect("a second descriptor");
     let outcome = serve_capture(
         server_side,
         SocketAddrV4::new(dest_ip, 443),
-        None,
+        Some(source),
         table,
         uds,
+        answer,
     );
     if matches!(outcome, Capture::Proxied { .. }) {
         assert!(
@@ -404,8 +420,15 @@ fn capture_through(
         );
     }
     drop(kept);
-    let echoed = client.join().expect("client thread");
-    (outcome, echoed)
+    let (echoed, from) = client.join().expect("client thread");
+    (outcome, echoed, from)
+}
+
+/// A table that has handed out one address, and that address, for `name`.
+fn one_name(name: &str) -> (Mutex<FakeIps>, Ipv4Addr) {
+    let mut table = FakeIps::new();
+    let ip = table.alloc(name).expect("allocated").0;
+    (Mutex::new(table), ip)
 }
 
 #[test]
@@ -414,15 +437,9 @@ fn a_named_address_reaches_the_proxy_as_a_connect_and_then_pumps() {
     let uds = dir.join("egress.sock");
     let heads = stand_in_proxy(&uds, "HTTP/1.1 200 Connection established\r\n\r\n");
 
-    let table = Mutex::new(FakeIps::new());
-    let ip = table
-        .lock()
-        .expect("lock")
-        .alloc("github.com")
-        .expect("allocated")
-        .0;
+    let (table, ip) = one_name("github.com");
 
-    let (outcome, echoed) = capture_through(ip, &table, &uds, b"hello");
+    let (outcome, echoed, from) = capture_within(ip, &table, &uds, b"hello", CONNECT_TIMEOUT);
     assert_eq!(
         outcome,
         Capture::Proxied {
@@ -431,10 +448,94 @@ fn a_named_address_reaches_the_proxy_as_a_connect_and_then_pumps() {
         }
     );
     let head = heads.recv_timeout(Duration::from_secs(5)).expect("head");
-    assert_eq!(head, synthesize_connect("github.com", 443, None));
+    // The two ends of the client's connection, its own first: the program behind it is looked for
+    // by that pair, which the other way round is no connection's.
+    assert_eq!(
+        head,
+        format!(
+            "CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\
+             Sbx-Tap-Source: {from} {ip}:443\r\n\r\n"
+        )
+    );
     assert_eq!(
         echoed, b"hello",
         "bytes must flow both ways once the tunnel is open"
+    );
+}
+
+/// A proxy that takes the connection and never answers is given up on once its time is out, and the
+/// captured client is let go: a stuck proxy would otherwise hold the client, and one of the tap's
+/// threads and slots with it, for the life of the cage.
+#[test]
+fn a_proxy_that_never_answers_is_given_up_on() {
+    let dir = TmpDir::new();
+    let uds = dir.join("mute.sock");
+    // Connected to and never accepted: the kernel holds the connection open behind it.
+    let _mute = UnixListener::bind(&uds).expect("bind the mute proxy");
+    let (table, ip) = one_name("github.com");
+
+    let (outcome, echoed, _) = crate::testutil::returns_within(
+        Duration::from_secs(20),
+        "the capture of a client whose proxy never answers",
+        move || capture_within(ip, &table, &uds, b"x", Duration::from_millis(200)),
+    );
+    assert_eq!(
+        outcome,
+        Capture::ProxyUnreachable {
+            host: "github.com".to_string(),
+            port: 443
+        }
+    );
+    assert!(echoed.is_empty());
+}
+
+/// The time the proxy has to answer in is not the tunnel's: one that stays silent for longer than
+/// it, as a connection kept open between two requests does, still carries what comes next.
+#[test]
+fn an_open_tunnel_may_stay_silent_past_the_time_the_proxy_had() {
+    let answer = Duration::from_secs(1);
+    let dir = TmpDir::new();
+    let uds = dir.join("egress.sock");
+    let listener = UnixListener::bind(&uds).expect("bind the stand-in proxy");
+    let proxy = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        read_head(&mut stream).expect("the tap's request");
+        stream
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .expect("the answer");
+        std::thread::sleep(answer * 2);
+        // Refused when the tunnel is gone, which the client's empty reading says below.
+        let _ = stream.write_all(b"late");
+    });
+    let (table, ip) = one_name("github.com");
+
+    let (outcome, echoed, _) = capture_within(ip, &table, &uds, b"", answer);
+    proxy.join().expect("the stand-in proxy");
+    assert_eq!(
+        outcome,
+        Capture::Proxied {
+            host: "github.com".to_string(),
+            port: 443
+        }
+    );
+    assert_eq!(echoed, b"late", "what the silence was followed by");
+}
+
+/// A proxy socket at `uds` that must not be dialled: it listens without waiting, so
+/// [`assert_not_dialled`] can ask it whether anything came.
+fn proxy_not_to_dial(uds: &Path) -> UnixListener {
+    let listener = UnixListener::bind(uds).expect("bind the proxy's socket");
+    listener.set_nonblocking(true).expect("a listener to poll");
+    listener
+}
+
+/// Nothing connected to `proxy`.
+fn assert_not_dialled(proxy: &UnixListener) {
+    let came = proxy.accept().map(|_| ()).map_err(|e| e.kind());
+    assert_eq!(
+        came,
+        Err(io::ErrorKind::WouldBlock),
+        "the proxy was dialled"
     );
 }
 
@@ -446,13 +547,7 @@ fn a_refused_request_closes_the_captured_connection() {
     let uds = dir.join("egress.sock");
     let heads = stand_in_proxy(&uds, "HTTP/1.1 403 Forbidden\r\n\r\n");
 
-    let table = Mutex::new(FakeIps::new());
-    let ip = table
-        .lock()
-        .expect("lock")
-        .alloc("blocked.test")
-        .expect("allocated")
-        .0;
+    let (table, ip) = one_name("blocked.test");
 
     let (outcome, echoed) = capture_through(ip, &table, &uds, b"hello");
     assert_eq!(
@@ -472,8 +567,8 @@ fn a_refused_request_closes_the_captured_connection() {
 #[test]
 fn an_address_the_tap_never_handed_out_is_refused_and_named() {
     let dir = TmpDir::new();
-    // No stand-in proxy: nothing must be dialed for an unmapped address.
     let uds = dir.join("never-dialed.sock");
+    let proxy = proxy_not_to_dial(&uds);
     let table = Mutex::new(FakeIps::new());
 
     let (outcome, echoed) = capture_through(Ipv4Addr::new(93, 184, 216, 34), &table, &uds, b"x");
@@ -485,7 +580,7 @@ fn an_address_the_tap_never_handed_out_is_refused_and_named() {
     );
     assert!(echoed.is_empty());
     assert!(outcome.describe().contains("bypassed DNS"));
-    assert!(!uds.exists(), "an unmapped capture dials nothing");
+    assert_not_dialled(&proxy);
 }
 
 /// `SO_ORIGINAL_DST` does *not* fail on a connection that was never redirected — it answers with
@@ -497,6 +592,7 @@ fn an_address_the_tap_never_handed_out_is_refused_and_named() {
 fn a_connection_made_to_the_tap_itself_is_refused_under_its_own_name() {
     let dir = TmpDir::new();
     let uds = dir.join("never-dialed.sock");
+    let proxy = proxy_not_to_dial(&uds);
     let table = Mutex::new(FakeIps::new());
 
     let (outcome, echoed) = capture_through(Ipv4Addr::LOCALHOST, &table, &uds, b"x");
@@ -508,20 +604,14 @@ fn a_connection_made_to_the_tap_itself_is_refused_under_its_own_name() {
         "a direct connection must not be reported as a DNS bypass: {}",
         outcome.describe()
     );
-    assert!(!uds.exists(), "nothing is dialed for a direct connection");
+    assert_not_dialled(&proxy);
 }
 
 #[test]
 fn a_proxy_that_is_not_there_is_reported_not_hung() {
     let dir = TmpDir::new();
     let uds = dir.join("absent.sock");
-    let table = Mutex::new(FakeIps::new());
-    let ip = table
-        .lock()
-        .expect("lock")
-        .alloc("github.com")
-        .expect("allocated")
-        .0;
+    let (table, ip) = one_name("github.com");
 
     let (outcome, _) = capture_through(ip, &table, &uds, b"x");
     assert_eq!(
@@ -1106,7 +1196,8 @@ fn the_taps_work_under_its_filter(dir: &Path) {
         let reply = answer_query(&query("github.com", QTYPE_A), &table, &reporter).expect("answer");
         let at = reply.len() - 4;
         let ip = Ipv4Addr::new(reply[at], reply[at + 1], reply[at + 2], reply[at + 3]);
-        let outcome = serve_capture(stream, SocketAddrV4::new(ip, 443), None, &table, &uds);
+        let dest = SocketAddrV4::new(ip, 443);
+        let outcome = serve_capture(stream, dest, None, &table, &uds, CONNECT_TIMEOUT);
         (unredirected, outcome)
     })
     .join()

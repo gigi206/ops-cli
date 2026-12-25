@@ -4789,9 +4789,13 @@ fn a_destination_or_credential_held_for_named_programs_follows_the_real_caller()
 /// A client that ignores the proxy variables is still judged by the proxy. The capture tap answers
 /// its name, bends its connection, and hands it to the proxy as a `CONNECT`; the proxy, in a process
 /// of its own, decides it like any other: an allowed host answers, a denied one is refused with the
-/// proxy's 403. Skips (never fails) when the host cannot sandbox, the binary cache is unreachable,
-/// no `nft` is there to install the redirect (a launch then wires no tap at all), or the kernel
-/// refuses the redirect or its route. A tap that does not start in its cage fails it.
+/// proxy's 403. A host held for a named program is asked for that program and refused to another,
+/// told apart by what the tap states of the connection it captured; neither exists, so the one that
+/// is asked for fails at its name, after the reservation.
+///
+/// Skips (never fails) when the host cannot sandbox, the binary cache is unreachable, no `nft` is
+/// there to install the redirect (a launch then wires no tap at all), or the kernel refuses the
+/// redirect or its route. A tap that does not start in its cage fails it.
 #[test]
 fn a_client_that_ignores_the_proxy_variables_is_judged_by_the_proxy_through_the_tap() {
     let project = TmpDir::prefixed("r", "tap-proj");
@@ -4799,7 +4803,9 @@ fn a_client_that_ignores_the_proxy_variables_is_judged_by_the_proxy_through_the_
     let state = TmpDir::prefixed("r", "tap-state");
     std::fs::write(
         project.path().join(".sbx.toml"),
-        "[network]\nmode = \"deny\"\nallow = [\"cache.nixos.org\"]\n",
+        "[network]\nmode = \"deny\"\nallow = [\"cache.nixos.org\"]\n\
+         [network.reserve.\"mine.invalid\"]\nby = [\"curl\"]\n\
+         [network.reserve.\"other.invalid\"]\nby = [\"git\"]\n",
     )
     .unwrap();
     probe_or_skip!("tap e2e", run_in(project.path(), data.path(), &["true"]));
@@ -4833,9 +4839,11 @@ fn a_client_that_ignores_the_proxy_variables_is_judged_by_the_proxy_through_the_
             "sh",
             "-c",
             r#"unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
-               code() { curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$1"; }
+               code() { curl -s -o /dev/null -w '%{http_code} %header{x-sbx-egress-reason}' --max-time 20 "$1"; }
                printf 'allowed=%s\n' "$(code https://cache.nixos.org/nix-cache-info)"
                printf 'denied=%s\n' "$(code https://example.com/)"
+               printf 'mine=%s\n' "$(code https://mine.invalid/)"
+               printf 'other=%s\n' "$(code https://other.invalid/)"
                for f in /proc/$$/fd/*; do
                  l=$(readlink "$f")
                  printf 'fd=%s %s\n' "${f##*/}" "$l"
@@ -4864,12 +4872,20 @@ fn a_client_that_ignores_the_proxy_variables_is_judged_by_the_proxy_through_the_
     }
     assert!(out.status.success(), "the launch must stand: {stderr}");
     assert!(
-        stdout.contains("allowed=200\n"),
+        stdout.contains("allowed=200 \n"),
         "an allowed host must answer through the tap: {stdout}{stderr}"
     );
     assert!(
-        stdout.contains("denied=403\n"),
+        stdout.contains("denied=403 denied-default\n"),
         "a denied host must be refused by the proxy through the tap: {stdout}{stderr}"
+    );
+    assert!(
+        stdout.contains("mine=502 dns-failure\n"),
+        "a host held for the program that asks must be asked for through the tap: {stdout}{stderr}"
+    );
+    assert!(
+        stdout.contains("other=403 by-mismatch\n"),
+        "a host held for another program must be refused through the tap: {stdout}{stderr}"
     );
     // The agent's command holds no socket: the tap's end of the report channel went to the holder
     // and the tap alone, and the holder keeps it from the cage it becomes. Each descriptor it holds

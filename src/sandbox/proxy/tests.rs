@@ -10076,6 +10076,31 @@ fn header_name_eq_is_case_and_underscore_insensitive() {
     assert!(!header_name_eq("Authorization", "X-Auth"));
 }
 
+/// What the tap states about its client's connection is read back out of the head it wrote, and a
+/// head that states nothing, or something other than two addresses, states no connection.
+#[test]
+fn a_taps_statement_is_read_from_the_head_it_wrote() {
+    use crate::sandbox::caller::Stated;
+    use crate::sandbox::nettap::synthesize_connect;
+    let read = |head: &str| stated_source(&parse_head(head.as_bytes()).expect("a head"));
+    let stated = Stated {
+        from: "127.0.0.1:43210".parse().unwrap(),
+        to: "198.18.0.1:443".parse().unwrap(),
+    };
+    let wrote = synthesize_connect("github.com", 443, Some(stated));
+    assert_eq!(read(&wrote), Some(stated));
+    assert_eq!(read(&synthesize_connect("github.com", 443, None)), None);
+    // A header's name is read in any case, and its value is two addresses or nothing.
+    let lower = wrote.replace(TAP_SOURCE_HEADER, "sbx-tap-source");
+    assert_ne!(lower, wrote);
+    assert_eq!(read(&lower), Some(stated));
+    for other in ["", "127.0.0.1:43210", "127.0.0.1 198.18.0.1:443", "a b"] {
+        let head = wrote.replace("127.0.0.1:43210 198.18.0.1:443", other);
+        assert_ne!(head, wrote);
+        assert_eq!(read(&head), None, "{other:?}");
+    }
+}
+
 /// Strip-and-replace at the byte level: every spelling of an injected header (case, `_`/`-`,
 /// duplicates) is removed and sbx's value appended exactly once, while unrelated headers and
 /// the forced `Connection: close` survive.
