@@ -30,6 +30,9 @@ const NAMES: [&str; 4] = [
     "chromium-browser",
 ];
 
+/// What Chrome answers of a page that was left while it was asked something.
+const LEFT: &str = "Inspected target navigated or closed";
+
 /// The descriptors Chrome reads its commands from and answers on.
 const COMMANDS: RawFd = 3;
 const ANSWERS: RawFd = 4;
@@ -137,7 +140,17 @@ impl Browser {
     }
 
     /// What the browser answers to the command `method`.
+    #[track_caller]
     pub(super) fn ask(&mut self, method: &str, params: Json) -> Json {
+        match self.asks(method, params) {
+            Ok(answer) => answer,
+            Err(error) => panic!("`{method}`: {error}"),
+        }
+    }
+
+    /// What the browser answers to the command `method`, or the error it gives.
+    #[track_caller]
+    fn asks(&mut self, method: &str, params: Json) -> Result<Json, Json> {
         self.count += 1;
         let id = self.count;
         let mut command = json!({ "id": id, "method": method, "params": params });
@@ -154,8 +167,10 @@ impl Browser {
             let mut said = said.unwrap_or_else(|e| panic!("no answer to `{method}`: {e}"));
             // The rest is what it tells of by itself.
             if said["id"] == id {
-                assert!(said["error"].is_null(), "`{method}`: {}", said["error"]);
-                return said["result"].take();
+                return match said["error"].take() {
+                    Json::Null => Ok(said["result"].take()),
+                    error => Err(error),
+                };
             }
         }
     }
@@ -179,22 +194,35 @@ impl Browser {
     /// What `expression` is worth in the page, once it is known if it is a promise.
     #[track_caller]
     pub(super) fn tells(&mut self, expression: &str) -> Json {
+        match self.told(expression) {
+            Some(told) => told,
+            None => panic!("the page was left before it told: {expression}"),
+        }
+    }
+
+    /// What `expression` is worth in the page, or nothing when the page was left before it told.
+    #[track_caller]
+    fn told(&mut self, expression: &str) -> Option<Json> {
         let asked = json!({
             "expression": expression, "awaitPromise": true, "returnByValue": true,
             "userGesture": true,
         });
-        let mut told = self.ask("Runtime.evaluate", asked);
+        let mut told = match self.asks("Runtime.evaluate", asked) {
+            Ok(told) => told,
+            Err(error) if error["message"] == LEFT => return None,
+            Err(error) => panic!("{expression}\n{error}"),
+        };
         let failed = &told["exceptionDetails"];
         assert!(failed.is_null(), "{expression}\n{failed:#}");
-        told["result"]["value"].take()
+        Some(told["result"]["value"].take())
     }
 
-    /// Wait until `expression` is true in the page.
+    /// Wait until `expression` is true in the page, or in the one that takes its place meanwhile.
     #[track_caller]
     pub(super) fn until(&mut self, expression: &str) {
         let by = Instant::now() + PATIENCE;
-        let asked = format!("Boolean({expression})");
-        while self.tells(&asked) != true {
+        let asked = format!("Promise.resolve({expression}).then(Boolean)");
+        while self.told(&asked) != Some(Json::Bool(true)) {
             if Instant::now() > by {
                 let page = self.tells("location.hash + '\\n' + document.body.innerText");
                 let page = page.as_str().unwrap_or_default();

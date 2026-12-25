@@ -1617,6 +1617,18 @@ fn a_task_of_a_session_is_run_followed_and_stopped_from_the_page() {
             "[...document.querySelectorAll('.tasks .entry')].find((e) => e.querySelector('summary').innerText.includes({of:?}))"
         )
     };
+    // The runs are listed from the latest, and numbered on from those of every session this process
+    // stood for. One number is drawn here, so that none of them is ever the first.
+    sandbox::task::next_invocation();
+    let numbers =
+        "[...document.querySelectorAll('.tasks .no')].map((n) => Number(n.textContent.slice(1)))";
+    let latest = |browser: &mut Browser, nth: usize| {
+        browser.until(&format!("{numbers}.length === {nth}"));
+        let no = browser.tells(&format!("{numbers}[0]"));
+        format!(
+            "[...document.querySelectorAll('.tasks .entry')].find((e) => e.querySelector('.no')?.textContent === '#{no}')"
+        )
+    };
     within(browser, std::process::id(), "Run its tasks");
     browser.until("sbx.text('.tasks').includes('None yet.')");
     browser.until(&format!("Boolean({})", entry("What dump does")));
@@ -1637,7 +1649,8 @@ fn a_task_of_a_session_is_run_followed_and_stopped_from_the_page() {
     browser.until(
         "sbx.text('.tasks form .notice.bad').includes('does not match its declared pattern')",
     );
-    browser.until(&format!("{}?.innerText.includes('Refused')", entry("#1")));
+    let refused = latest(browser, 1);
+    browser.until(&format!("{refused}?.innerText.includes('Refused')"));
     assert_eq!(
         browser.tells("sent.map(({ params, env }) => ({ params, env }))"),
         serde_json::json!([{ "params": { "table": "USERS" }, "env": {} }])
@@ -1646,7 +1659,7 @@ fn a_task_of_a_session_is_run_followed_and_stopped_from_the_page() {
     browser.fills("table", "users");
     browser.picks("depth", "0");
     browser.press("Enter");
-    let first = entry("#2");
+    let first = latest(browser, 2);
     browser.until(&format!(
         "{first}?.open && {first}.innerText.includes('Running for')"
     ));
@@ -1665,7 +1678,7 @@ fn a_task_of_a_session_is_run_followed_and_stopped_from_the_page() {
     browser.press("Shift+Enter");
     browser.types("roles");
     browser.press("Enter");
-    let second = entry("#3");
+    let second = latest(browser, 3);
     browser.until(&format!("{second}?.innerText.includes('Failed with 3')"));
     browser.until(&format!(
         "{second}.innerText.includes('Its errors') && {second}.innerText.includes('broken')"
@@ -1674,14 +1687,18 @@ fn a_task_of_a_session_is_run_followed_and_stopped_from_the_page() {
     // One that would wait for ever is stopped where it is.
     browser.fills("table", "nowhere");
     browser.press("Enter");
-    let third = entry("#4");
+    let third = latest(browser, 4);
     browser.until(&format!("{third}?.innerText.includes('Running for')"));
     browser.clicks(&format!("sbx.named('Stop it', {third})"));
     browser.agrees("Stop it");
     browser.until(&format!("{third}.innerText.includes('Stopped after')"));
-    let order =
-        browser.tells("[...document.querySelectorAll('.tasks .no')].map((n) => n.textContent)");
-    assert_eq!(order, serde_json::json!(["#4", "#3", "#2", "#1"]));
+    assert_eq!(
+        browser.tells(&format!(
+            "((all) => all.every((no, i) => !i || no < all[i - 1]))({numbers})"
+        )),
+        true,
+        "from the latest"
+    );
     assert_eq!(browser.wrong(), Vec::<String>::new());
 
     // A session that offers one task has it open, until it ends.
@@ -2341,4 +2358,16 @@ fn a_volume_is_detached_mounted_again_and_left_from_the_page() {
     page.reads("sbx keeps its data in the plain folder");
     page.reads("asked: unuse");
     page.until(&format!("{STRIP}.includes('run sbx web again')"));
+}
+
+/// A page that is left while a test asks it something answers with an error, and the one that takes its
+/// place is asked in turn.
+#[test]
+fn what_a_page_was_left_with_is_asked_of_the_next_one() {
+    let Some(mut stage) = Stage::open(|_| {}) else {
+        return;
+    };
+    stage.browser.until(
+        "sessionStorage.again ? globalThis.sbx?.settled() : new Promise(() => { sessionStorage.again = 1; location.reload(); })",
+    );
 }
