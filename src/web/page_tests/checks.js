@@ -103,8 +103,37 @@ addEventListener("hashchange", follow);
 const replace = history.replaceState.bind(history);
 history.replaceState = (...asked) => { replace(...asked); follow(); };
 
+/** What the next press is for, and whether it fell on it, told where it goes down. One that fell on
+ * something else is kept from it. */
+let aim;
+const isOn = (el, at) => el.contains(at) || at.closest?.("label")?.control === el;
+for (const kind of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+  addEventListener(kind, (e) => {
+    if (!aim) return;
+    aim.fell ??= isOn(aim.el, e.target);
+    if (!aim.fell) { e.preventDefault(); e.stopImmediatePropagation(); }
+  }, true);
+}
+
 globalThis.sbx = {
   shown,
+  /** Bring `el` in sight and have the next press be for it. Tells its middle, or nothing while it moves. */
+  aims: async (el) => {
+    if (!el?.isConnected) return null;
+    el.scrollIntoView({ block: "center" });
+    const before = el.getBoundingClientRect();
+    await new Promise(requestAnimationFrame);
+    const { x, y, width, height } = el.getBoundingClientRect();
+    if (!el.isConnected || x !== before.x || y !== before.y) return null;
+    aim = { el };
+    return [x + width / 2, y + height / 2];
+  },
+  /** Whether the last press fell on what it was for. A page that came since has none to tell of. */
+  fell: () => {
+    const fell = !aim || aim.fell === true;
+    aim = undefined;
+    return fell;
+  },
   /** Have what the page asks for from now on be answered `by` milliseconds later. */
   delays: (by) => { late = by; },
   settled: () => document.readyState === "complete" && drawn === location.hash && !calls.size && Boolean(document.querySelector(".page")?.childElementCount),

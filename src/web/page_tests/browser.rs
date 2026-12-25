@@ -387,17 +387,25 @@ impl Browser {
         serde_json::from_value(self.tells("sbx.wrong()")).expect("a list")
     }
 
-    /// Click in the middle of the element that `expression` finds, once it is there.
+    /// Click what `expression` is, once it is there. The page may move between the look and the
+    /// press, as a pane slides or an answer comes above: a press that falls beside is kept from
+    /// what is there, and done again where the thing is by then.
     #[track_caller]
     pub(super) fn clicks(&mut self, expression: &str) {
-        self.until(expression);
-        let at = self.tells(&format!(
-            "(() => {{ const el = {expression}; el.scrollIntoView({{ block: 'center' }}); \
-             const {{ x, y, width, height }} = el.getBoundingClientRect(); \
-             return [x + width / 2, y + height / 2]; }})()"
-        ));
-        let middle = |axis: usize| at[axis].as_f64().expect("a place");
-        self.clicks_at((middle(0), middle(1)));
+        let by = Instant::now() + PATIENCE;
+        loop {
+            self.until(expression);
+            let at = self.tells(&format!("sbx.aims({expression})"));
+            if let (Some(x), Some(y)) = (at[0].as_f64(), at[1].as_f64()) {
+                self.clicks_at((x, y));
+                // A press may have had the page be left.
+                if self.told("sbx.fell()") != Some(Json::Bool(false)) {
+                    return;
+                }
+            }
+            assert!(Instant::now() < by, "no press reached it: {expression}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 

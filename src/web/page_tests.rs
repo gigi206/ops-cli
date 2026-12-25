@@ -1686,6 +1686,30 @@ fn what_is_typed_after_a_link_goes_in_the_page_it_leads_to() {
     assert_eq!(stage.browser.wrong(), [""; 0]);
 }
 
+/// A button that moves as it is about to be pressed is pressed where it goes, and what takes its
+/// place is not.
+#[test]
+fn a_press_reaches_what_it_is_for_though_the_page_moves() {
+    let Some(mut stage) = Stage::open(|_| ()) else {
+        return;
+    };
+    stage.browser.tells(
+        "(() => { globalThis.pressed = []; \
+         const button = (name) => { const el = document.createElement('button'); \
+         el.textContent = name; el.style.cssText = 'display: block; height: 60px'; \
+         el.onclick = () => pressed.push(name); return el; }; \
+         const wanted = button('Wanted'); \
+         document.querySelector('.page').prepend(wanted); \
+         addEventListener('mousemove', () => wanted.before(button('In its place')), \
+         { once: true, capture: true }); })()",
+    );
+    stage.browser.presses("Wanted");
+    assert_eq!(
+        stage.browser.tells("pressed"),
+        serde_json::json!(["Wanted"])
+    );
+}
+
 /// An app, a bundle and a group are each a file of their own, made from the page and deleted there.
 #[test]
 fn what_the_library_holds_is_created_and_deleted_from_the_page() {
