@@ -80,21 +80,34 @@ function wide() {
 
 /** The calls the page waits for, but for the ones the server holds until something happens. */
 const calls = new Set();
+/** For how long an answer is held back, in milliseconds. */
+let late = 0;
 const real = globalThis.fetch;
 globalThis.fetch = async (address, ...rest) => {
   const asked = {};
   if (!/\/api\/(live|screen|type)$/.test(address)) calls.add(asked);
   try {
-    return await real(address, ...rest);
+    const answer = await real(address, ...rest);
+    if (late && calls.has(asked)) await new Promise((then) => setTimeout(then, late));
+    return answer;
   } finally {
     // What is drawn from the answer is drawn by then.
     setTimeout(() => calls.delete(asked), 30);
   }
 };
 
+/** The address the page draws. One a link leads to is told to it a moment later. */
+let drawn = location.hash;
+const follow = () => { drawn = location.hash; };
+addEventListener("hashchange", follow);
+const replace = history.replaceState.bind(history);
+history.replaceState = (...asked) => { replace(...asked); follow(); };
+
 globalThis.sbx = {
   shown,
-  settled: () => document.readyState === "complete" && !calls.size && Boolean(document.querySelector(".page")?.childElementCount),
+  /** Have what the page asks for from now on be answered `by` milliseconds later. */
+  delays: (by) => { late = by; },
+  settled: () => document.readyState === "complete" && drawn === location.hash && !calls.size && Boolean(document.querySelector(".page")?.childElementCount),
   links: () => [...new Set([...document.querySelectorAll('a[href^="#/"]')].map((el) => el.getAttribute("href")))],
   /** What a terminal on the page reads, its rows joined as one line that wraps. */
   screen: () => [...document.querySelectorAll(".terminal .past > div, .terminal .sheet > div")].map((row) => row.textContent).join(""),

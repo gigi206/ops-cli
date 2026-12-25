@@ -340,9 +340,11 @@ impl Browser {
         self.until("!document.querySelector('dialog[open]')");
     }
 
-    /// Put `text` in the field labelled `name`, in place of what it holds.
+    /// Put `text` in the field labelled `name`, in place of what it holds, once the page has drawn
+    /// all it asked for: a page on its way out has the same field, and goes in the middle of a word.
     #[track_caller]
     pub(super) fn fills(&mut self, name: &str, text: &str) {
+        self.settles();
         self.clicks(&format!("sbx.field({name:?})"));
         self.tells(&format!("sbx.field({name:?}).select()"));
         match text {
