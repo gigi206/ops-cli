@@ -73,7 +73,8 @@ const MASK_WARN: usize = 64;
 /// ceiling bubblewrap shares with every other mount comes into view, so the launch refuses rather
 /// than quietly dropping the tail: a truncated mask list reads exactly like a complete one. It
 /// also bounds the submodules with a `.git` a launch looks at ([`submodule_carrier`]), the files
-/// git includes that it follows ([`git_include_files`]) and the linked worktrees it reads.
+/// git includes that it follows and the hooks directories they name ([`git_include_files`]), and
+/// the linked worktrees it reads.
 const MASK_MAX: usize = 256;
 
 /// How many gitlinks a launch looks at in all, with a repository in their directory or not, those
@@ -615,22 +616,30 @@ fn expand_against(
     {
         git_global_held(&reach, &mut carrier, &mut out.warnings, &mut out.refused);
     }
+    // A `modules` directory sbx holds does not cover what lies in a repository reopened inside it:
+    // the mask is what holds that path once the repository is writable again.
+    let reopened_between = |above: &Path, path: &Path| {
+        let mut reopened = carried.reopened.iter();
+        reopened.any(|r| r.starts_with(above) && r != above && path.starts_with(r))
+    };
+    // Each path that is masked, and for a directory whether it is a `modules` one of sbx's own.
+    // Looked up by path rather than gone through: a configuration can name as many paths as the
+    // ceilings let it.
+    let mut laid: HashMap<PathBuf, Option<bool>> = out
+        .denied
+        .iter()
+        .chain(&out.readonly)
+        .map(|m| (m.path.clone(), m.is_dir.then_some(false)))
+        .collect();
     for mut m in builtin.into_iter().chain(carrier) {
         m.builtin = true;
-        // A `modules` directory sbx holds does not cover what lies in a repository reopened inside
-        // it: the mask is what holds that path once the repository is writable again.
-        let reopened_between = |c: &Masked| {
-            c.builtin
-                && carried.modules.contains(&c.path)
-                && carried
-                    .reopened
-                    .iter()
-                    .any(|r| r.starts_with(&c.path) && *r != c.path && m.path.starts_with(r))
+        let covers = |above: &Path| match laid.get(above) {
+            Some(Some(modules)) => !(*modules && reopened_between(above, &m.path)),
+            _ => false,
         };
-        let covered = out.denied.iter().chain(&out.readonly).any(|c| {
-            c.path == m.path || (c.is_dir && m.path.starts_with(&c.path) && !reopened_between(c))
-        });
-        if !covered {
+        if !laid.contains_key(&m.path) && !m.path.ancestors().skip(1).any(covers) {
+            let modules = m.is_dir.then(|| carried.modules.contains(&m.path));
+            laid.insert(m.path.clone(), modules);
             out.readonly.push(m);
         }
     }
@@ -2667,8 +2676,10 @@ const GIT_PATH_SETTINGS: [&str; 4] = [
 /// each and the ones the cage does not write among them, and one more refuses the launch before
 /// git is asked for what it includes. Each costs a process to ask, and a configuration that came
 /// with the project can name any number: the mount budget would refuse the ones the cage writes
-/// only once all had been asked, and the others never. No mask is returned then, so that the
-/// budget does not refuse in words of its own what was refused for this.
+/// only once all had been asked, and the others never. The hooks directories the included files name
+/// are bounded the same way, each value counted once: one answer of git's holds tens of thousands,
+/// and every one costs a resolution of a path the project chose. No mask is returned then, so that
+/// the budget does not refuse in words of its own what was refused for this.
 fn git_include_files(
     reach: &Reach,
     repo: &GitRepo,
@@ -2681,6 +2692,7 @@ fn git_include_files(
     // file sets itself.
     let mut in_force: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut hooks: Vec<Vec<u8>> = Vec::new();
+    let mut named: HashSet<Vec<u8>> = HashSet::new();
     // The files whose own includes are still to be asked, each with its depth, and every file
     // asked or queued, so a cycle of includes is asked once.
     let mut pending: Vec<(PathBuf, usize)> = Vec::new();
@@ -2713,8 +2725,25 @@ fn git_include_files(
         match answer {
             Ok(Some(out)) => {
                 for (origin, value) in hooks_settings(&out) {
-                    if from.is_some() {
+                    if let Some((file, _)) = &from {
+                        if !named.insert(value.to_vec()) {
+                            continue;
+                        }
                         hooks.push(value.to_vec());
+                        if hooks.len() > MASK_MAX {
+                            refused.get_or_insert_with(|| {
+                                visible(&format!(
+                                    "the files that the configuration your git reads for `{}` \
+                                     includes set `core.hooksPath` to more than {MASK_MAX} \
+                                     directories, more than sbx looks at to protect them; the \
+                                     first past it is in `{}`. Remove the settings you do not \
+                                     use, then launch again. {GIT_WRITABLE_HINT}",
+                                    repo.work_tree.display(),
+                                    file.display()
+                                ))
+                            });
+                            return (Vec::new(), Vec::new());
+                        }
                     } else {
                         let origin = origin.strip_prefix(b"file:").unwrap_or(origin);
                         let origin = Path::new(std::ffi::OsStr::from_bytes(origin));
@@ -8280,6 +8309,48 @@ mod tests {
             None,
             "a span keeps nothing of the one before"
         );
+    }
+
+    /// The hooks directories an included file names are bounded, each counted once however often it
+    /// is set: one past the ceiling refuses the launch, naming the setting and the file, and no
+    /// mask comes of those before it. At the ceiling the launch goes on.
+    #[test]
+    fn more_hooks_directories_than_are_looked_at_refuse_the_launch() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping the hooks ceiling: no git on this host");
+            return;
+        };
+        let file = root.join("hooks.cfg");
+        std::fs::write(&file, "").unwrap();
+        assert!(git(&git_args!["config", "include.path", file.as_os_str()]));
+        let hooked = |e: &Expanded| {
+            let dirs = e.readonly.iter();
+            dirs.filter(|m| m.pattern.contains("core.hooksPath"))
+                .count()
+        };
+        // Out of the cage's reach but for the first, so that the mount ceiling is not what refuses.
+        let set = |distinct: usize| {
+            let one = |i: usize| match i {
+                0 => "\thooksPath = .husky\n".to_string(),
+                i => format!("\thooksPath = /elsewhere/{i}\n").repeat(2),
+            };
+            let all: String = (0..distinct).map(one).collect();
+            std::fs::write(&file, format!("[core]\n{all}")).unwrap();
+            expand(&root, &FsPolicy::default(), &[], None)
+        };
+        let e = set(MASK_MAX);
+        assert_eq!((e.refused.as_deref(), hooked(&e)), (None, 1));
+        let e = set(MASK_MAX + 1);
+        let why = e.refused.as_deref().expect("one past the ceiling");
+        for what in [
+            "`core.hooksPath`",
+            &format!("more than {MASK_MAX} directories"),
+            "hooks.cfg`",
+        ] {
+            assert!(why.contains(what), "`{what}` is not in: {why}");
+        }
+        assert_eq!(hooked(&e), 0, "no mask of those before it");
     }
 
     /// An answer of the host's git longer than sbx reads refuses the launch rather than being read

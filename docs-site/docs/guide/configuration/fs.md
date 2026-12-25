@@ -218,8 +218,9 @@ it and git would read it, and sbx does not write a configuration file into your 
 it (empty is enough), remove the include, or set `git_writable`. sbx follows no more than 256
 included files, those of your global config and of every repository it protects counted once
 each, whether or not the cage writes them, and **refuses the launch** past that, naming the first
-one: a project handed over could otherwise include thousands, each a question to your `git`. It
-reads no more than 1 MiB of any one answer of your `git`, and refuses a longer one.
+one: a project handed over could otherwise include thousands, each a question to your `git`. The
+different `core.hooksPath` values the included files set are held to 256 for each repository in the
+same way. It reads no more than 1 MiB of any one answer of your `git`, and refuses a longer one.
 
 A repository with no `config` of its own, where the cage writes, refuses the launch the way an
 include that does not exist does: git reads one whenever it is there, and there is nothing to
