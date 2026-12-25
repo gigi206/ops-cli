@@ -227,6 +227,27 @@ pub(crate) fn result_past_etxtbsy<T>(
     panic!("{what}: the file stayed held open for writing by another thread");
 }
 
+/// Raise this process's soft limit on open descriptors as far as the hard one allows, up to what the
+/// tests that walk a deep tree hold open together, one descriptor a level. A login shell leaves the
+/// soft limit at 1024, under which such a walk ends on `EMFILE`.
+pub(crate) fn hold_a_descriptor_a_level() {
+    const WANTED: libc::rlim_t = 16_384;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` writes the one `rlimit` it is handed.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(read, 0, "{}", std::io::Error::last_os_error());
+    let raised = limit.rlim_max.min(WANTED);
+    if raised > limit.rlim_cur {
+        limit.rlim_cur = raised;
+        // SAFETY: `setrlimit` reads the one `rlimit` it is handed.
+        let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+    }
+}
+
 /// Write `body` as an executable `/bin/sh` script at `path`, a stand-in for a program sbx runs,
 /// through [`write_executable`]. A test that can retry its start still does so, past the `ETXTBSY`
 /// [`past_etxtbsy`] describes: a filesystem that grants no lease gives that wait nothing to ask.

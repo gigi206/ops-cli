@@ -5345,6 +5345,7 @@ mod tests {
     /// running nix at the same time).
     #[test]
     fn a_source_deeper_than_its_stack_is_copied() {
+        crate::testutil::hold_a_descriptor_a_level();
         let tmp = crate::testutil::TmpDir::new();
         let source = tmp.path().join("deep");
         let mut dir = source.clone();

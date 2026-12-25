@@ -4958,6 +4958,7 @@ mod tests {
     /// `a_tree_deeper_than_its_stack_is_removed` gives.
     #[test]
     fn a_tree_deeper_than_its_stack_is_sized() {
+        crate::testutil::hold_a_descriptor_a_level();
         let tmp = TmpDir::new();
         let root = tmp.path().join("deep");
         let mut dir = root.clone();
@@ -5271,6 +5272,7 @@ mod tests {
     /// on a path longer than `PATH_MAX` fails it for a test running nix at the same time.
     #[test]
     fn a_tree_deeper_than_its_stack_is_removed() {
+        crate::testutil::hold_a_descriptor_a_level();
         let tmp = TmpDir::new();
         let root = tmp.path().join("deep");
         let mut dir = root.clone();
@@ -8513,6 +8515,7 @@ done"#,
     /// depth and the small stack are those of [`a_tree_deeper_than_its_stack_is_removed`].
     #[test]
     fn a_distribution_tree_deeper_than_its_stack_is_swept() {
+        crate::testutil::hold_a_descriptor_a_level();
         let data = TmpDir::new();
         let dir = data.path().join("distro");
         let published = |c: char| format!("sha256-{}", c.to_string().repeat(64));
