@@ -1362,6 +1362,51 @@ mod tests {
         );
     }
 
+    /// A launch builds each `flake:` package at the reference its lock pins, and at the declared
+    /// one when the lock holds nothing for it. The stand-in records its arguments and fails the
+    /// build, whose error names the declared reference either way, so what it was asked for is read
+    /// from its arguments.
+    #[test]
+    fn a_launch_builds_a_flake_package_at_the_reference_its_lock_pins() {
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        let project = TmpDir::new();
+        let id = super::super::binds::project_runtime_id(project.path()).expect("project id");
+        let (pinned, floating) = ("github:o/r#default", "github:o/other#default");
+        let locked = format!("github:o/r/{REV}#default");
+        let pin = FlakePin {
+            rev: REV.to_string(),
+            locked_ref: locked.clone(),
+        };
+        write_pins(&layout, &id, &BTreeMap::from([(pinned.to_string(), pin)])).unwrap();
+        let nix = data.path().join("nix");
+        crate::testutil::write_script(
+            &nix,
+            "printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/argv\"\nexit 1",
+        );
+        for (declared, built) in [(pinned, locked.as_str()), (floating, floating)] {
+            let launched = crate::testutil::result_past_etxtbsy("nix", || {
+                super::super::packages::provision(
+                    &nix,
+                    &layout,
+                    project.path(),
+                    None,
+                    &format!("github:NixOS/nixpkgs/{REV}"),
+                    &[flake_pkg("tool", declared, true)],
+                )
+            });
+            assert!(launched.is_err(), "the stand-in fails the build");
+            let argv = std::fs::read_to_string(data.path().join("argv")).unwrap();
+            std::fs::remove_file(data.path().join("argv")).unwrap();
+            let argv: Vec<&str> = argv.lines().collect();
+            assert_eq!(
+                argv[argv.len().saturating_sub(2)..],
+                ["--", built],
+                "`{declared}` was built from {argv:?}"
+            );
+        }
+    }
+
     /// The flake lock a failed read names is written out. It lies under sbx's data directory,
     /// which the environment places, so a line break in that directory's name would start a line
     /// that reads as sbx's own.

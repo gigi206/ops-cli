@@ -1870,6 +1870,51 @@ fn a_pin_over_the_home_is_mounted_from_the_directory_the_plan_made() {
     );
 }
 
+/// The relaxation a launch hands over is the one its cage is composed with: the spec carries it as
+/// given, and one nobody declared stays the whole denylist.
+#[test]
+fn the_seccomp_relaxation_given_is_the_one_the_spec_carries() {
+    use crate::sandbox::seccomp::{SeccompPolicy, resolve_allow};
+    let data = TmpDir::new();
+    let project = TmpDir::new();
+    let mut relaxed = SeccompPolicy::default();
+    for token in ["ptrace", "clone:newns"] {
+        relaxed.allow(resolve_allow(token).unwrap().0);
+    }
+    for policy in [relaxed, SeccompPolicy::default()] {
+        let spec = build_spec(
+            data.path(),
+            project.path(),
+            Runtime::ProjectDefault,
+            &userland(),
+            &nix_mount(),
+            &Overlay {
+                env: &[],
+                binds: &[],
+                bin_paths: &[],
+                timezone: DEFAULT_ZONE,
+                fresh_release_tokens: &[],
+                ignore_project_mise: false,
+                mise_files: &[],
+                share_install_pools: false,
+                share_project_pool: false,
+                git_config_read_only: false,
+            },
+            &[],
+            NetPolicy::Shared,
+            &Default::default(),
+            &Default::default(),
+            policy.clone(),
+            &[],
+            &Default::default(),
+            false,
+            vec![OsString::from("/bin/sh")],
+        )
+        .expect("build spec");
+        assert_eq!(spec.seccomp, policy);
+    }
+}
+
 /// The router the launch stages carries the cage's final `PATH`, so a handler named by its program
 /// resolves on the cage's package directories whoever calls `xdg-open`. Claude Desktop opens its
 /// sign-in link with a reduced `PATH`, and a router that kept the caller's never found `chromium`.
