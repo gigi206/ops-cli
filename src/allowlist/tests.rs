@@ -133,6 +133,8 @@ fn every_setting() -> EgressPolicy {
         .with_body_max(Some(64 * 1024 * 1024))
         .with_ca_roots(false)
         .with_capture(crate::sandbox::control::CaptureLevel::Bodies, Some(32))
+        .with_websocket_secret(WebsocketSecret::Block)
+        .with_shared_credential(vec![vec!["a.example.com".into(), "b.example.com".into()]])
         .with_ask_timeout(Some(Duration::from_secs(90)))
         .with_ask_notice(false)
 }
@@ -153,6 +155,7 @@ fn a_table_gives_up_every_setting_the_layer_below_carried() {
         one_rule(DefaultAction::Ask).settings_dropped_from(&parent),
         vec![
             "mute",
+            "shared_credential",
             "http2",
             "dns_cache_ttl",
             "pool",
@@ -161,6 +164,7 @@ fn a_table_gives_up_every_setting_the_layer_below_carried() {
             "body_max_mb",
             "ca_roots",
             "capture",
+            "websocket_secret",
             "ask_timeout",
             "ask_notice",
         ],
@@ -174,6 +178,7 @@ fn a_table_gives_up_every_setting_the_layer_below_carried() {
         one_rule(DefaultAction::Deny).settings_dropped_from(&parent),
         vec![
             "mute",
+            "shared_credential",
             "http2",
             "dns_cache_ttl",
             "pool",
@@ -182,6 +187,7 @@ fn a_table_gives_up_every_setting_the_layer_below_carried() {
             "body_max_mb",
             "ca_roots",
             "capture",
+            "websocket_secret",
         ],
         "the `ask` settings are the mode's, not this table's to keep"
     );
@@ -1215,10 +1221,18 @@ fn rejects_malformed_entries() {
     }
 }
 
-/// Every scheme-free spelling of the bare `*` host: plain, with a port spec, and as a path rule.
-/// (A *scheme*-prefixed `*` is rejected one step earlier by the scheme guard — see
-/// `rejects_a_scheme_in_an_entry`.)
-const CATCH_ALL_SPELLINGS: [&str; 5] = ["*", "*:*", "*:80", "*/path", "*:*/admin"];
+/// The spellings of the bare `*` host: plain, with a port spec, as a path rule, and under each
+/// scheme a rule may name.
+const CATCH_ALL_SPELLINGS: [&str; 8] = [
+    "*",
+    "*:*",
+    "*:80",
+    "*/path",
+    "*:*/admin",
+    "https://*",
+    "http://*",
+    "tcp://*:*",
+];
 
 #[test]
 fn rejects_the_catch_all_wildcard_with_a_pointer_to_shared() {
@@ -2004,8 +2018,8 @@ fn an_empty_policy_permits_nothing() {
 
 #[test]
 fn ask_notice_shows_by_default_and_inverts_cleanly() {
-    // The notice is shown by default, and crucially `new()` and the derived `default()` must
-    // agree (the field is stored inverted so the derive's `false` means "shown").
+    // The notice is shown by default, from `new()` and from `default()` alike: the field is stored
+    // inverted, so its `false` means "shown".
     assert!(EgressPolicy::new(vec![], vec![]).ask_notice());
     assert!(EgressPolicy::default().ask_notice());
     // `with_ask_notice(false)` silences it; `true` restores it.
@@ -2695,8 +2709,7 @@ fn a_splice_suppression_is_port_scoped_for_structured_denies_but_not_regex() {
     // The asymmetry to know: a host-level regex deny matches *every* port (the synthetic URL is
     // `https://host:port/`, and `^https://h` matches any of them), so it blocks a splice on any
     // port. A *structured* host deny is bound to its port set, so it blocks only those ports.
-    // (Port 22 is outside both the old {80,443} and the later {443} bare default, so the
-    // structured-deny case stays `Splice` across that change — a stable assertion.)
+    // Port 22 is outside a bare host's default, 443, so the structured deny leaves it to splice.
     let by_regex = EgressPolicy::new(
         vec![rule("tcp://evil.com:22")],
         vec![rule(r"re:^https://evil\.com")],
@@ -2776,7 +2789,7 @@ fn l4_l7_conflicts_flags_an_overlapping_host_conservatively() {
     );
     assert_eq!(q.l4_l7_conflicts(), vec!["api.example.com".to_string()]);
 
-    // disjoint ports are NOT a conflict (tcp on :22, the bare L7 host on {80,443})
+    // disjoint ports are NOT a conflict (tcp on :22, the bare L7 host on 443)
     let r = EgressPolicy::new(
         vec![rule("tcp://ssh.example.com:22"), rule("ssh.example.com")],
         vec![],
@@ -3190,8 +3203,10 @@ fn every_field_of_a_policy_survives_the_transfer() {
     grouped.group = Some("example".to_string());
     let mut builtin = rule("*.nixos.org");
     builtin.builtin = true;
+    let reserved =
+        Reservation::new(rule("github.com:22"), vec!["/usr/bin/git".to_string()]).unwrap();
     let policy = EgressPolicy {
-        reserved: None,
+        reserved: Some([reserved].into()),
         unscoped: Methods::Only(vec!["GET".into(), "HEAD".into()]),
         allow: vec![
             grouped,

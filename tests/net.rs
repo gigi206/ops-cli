@@ -1,10 +1,11 @@
 //! Integration tests for `sbx net` — the egress-policy listing/management surface — exercising
 //! the built binary end to end against redirected config/state/data dirs and a temp project as
-//! the working directory. Read-only and host-side: no launch, no nix, no network.
+//! the working directory. Host-side: no cage, no nix, no network.
 
 #[macro_use]
 mod common;
 use common::project::Project;
+use common::pty::Reaped;
 
 use std::process::Output;
 
@@ -1377,6 +1378,9 @@ fn net_allow_app_local_amends_the_profile_rather_than_replacing_it() {
     }
 
     let body = std::fs::read_to_string(fx.proj.path().join(".sbx.toml")).unwrap();
+    for rule in ["x.test", "evil.test", "noisy.test"] {
+        assert!(body.contains(rule), "`{rule}` was not written:\n{body}");
+    }
     assert!(
         body.contains("[app.demo.network]") && !body.contains("mode ="),
         "the overlay must stay mode-less, which is what makes it amend:\n{body}"
@@ -1787,13 +1791,7 @@ fn an_answer_that_names_a_file_to_save_into_is_refused_before_it_lands() {
             assert!(out.stdout.is_empty(), "{args:?}: {:?}", out.stdout);
         }
     }
-    // The one reply is still there for a probe, so no run reached the session.
-    let socket = format!("sbx/egress/control-{pid}.sock");
-    let mut probe =
-        std::os::unix::net::UnixStream::connect(fx.data_home.path().join(socket)).unwrap();
-    std::io::Write::write_all(&mut probe, b"PROBE\n").unwrap();
-    std::io::Read::read_to_end(&mut probe, &mut Vec::new()).unwrap();
-    assert_eq!(session.asked(), ["PROBE"]);
+    assert!(session.left_alone(), "a refused answer reached the session");
 }
 
 #[test]
@@ -2061,6 +2059,7 @@ enum Reply<'a> {
 /// run sbx again to show that a second run is refused before it would connect.
 struct StandIn {
     pid: u32,
+    socket: std::path::PathBuf,
     replies: usize,
     asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     server: std::thread::JoinHandle<()>,
@@ -2075,12 +2074,17 @@ impl StandIn {
     /// [`StandIn::serve`], with each connection handled as its [`Reply`] says. A connection closed
     /// before its command is read leaves no command line behind.
     fn serve_with(fx: &Project, pid: u32, replies: &[Reply]) -> StandIn {
+        Self::serve_on(fx, "egress", pid, replies)
+    }
+
+    /// [`StandIn::serve_with`], on the control socket the session holds under `plane`, the directory
+    /// of one of the planes a session is controlled through: `egress`, or `proc`.
+    fn serve_on(fx: &Project, plane: &str, pid: u32, replies: &[Reply]) -> StandIn {
         use std::io::{BufRead, BufReader, Write};
-        let egress = fx.data_home.path().join("sbx").join("egress");
-        std::fs::create_dir_all(&egress).unwrap();
-        let listener =
-            std::os::unix::net::UnixListener::bind(egress.join(format!("control-{pid}.sock")))
-                .unwrap();
+        let sockets = fx.data_home.path().join("sbx").join(plane);
+        std::fs::create_dir_all(&sockets).unwrap();
+        let socket = sockets.join(format!("control-{pid}.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = std::sync::Arc::clone(&asked);
         let replies: Vec<Option<Vec<u8>>> = replies
@@ -2106,10 +2110,23 @@ impl StandIn {
         });
         StandIn {
             pid,
+            socket,
             replies: count,
             asked,
             server,
         }
+    }
+
+    /// Whether no sbx run connected to this session, which has one reply to give: it is still there
+    /// for a probe of the test's own.
+    #[track_caller]
+    fn left_alone(self) -> bool {
+        use std::io::{Read as _, Write as _};
+        if let Ok(mut probe) = std::os::unix::net::UnixStream::connect(&self.socket) {
+            probe.write_all(b"PROBE\n").unwrap();
+            probe.read_to_end(&mut Vec::new()).unwrap();
+        }
+        self.asked() == ["PROBE"]
     }
 
     /// The command line of each connection, once the sbx run that was to make them has exited. A
@@ -2121,6 +2138,7 @@ impl StandIn {
             replies,
             asked,
             server,
+            ..
         } = self;
         join_within(server, || {
             format!(
@@ -2645,6 +2663,7 @@ fn a_save_no_project_can_take_names_the_rule_the_global_config_does() {
         let out = save.output().expect("spawn sbx");
         session.asked();
         let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
         assert!(
             err.contains("use --global") && !err.contains("`cd "),
             "{err}"
@@ -2804,8 +2823,9 @@ fn net_pending_all_save_global_app_writes_the_profile_and_names_it_not_the_globa
 
 #[test]
 fn net_pending_all_save_local_drains_this_project_and_writes_its_config() {
-    // The headline, proven end to end: `--all --save --local` drains only THIS project's session and
-    // persists the host to THIS project's `.sbx.toml`. The project filter needs a *live* registered
+    // The headline, proven end to end: `--all --save --local` drains THIS project's session and
+    // persists the host to THIS project's `.sbx.toml`; that it leaves the others alone is
+    // `a_command_scoped_to_some_sessions_asks_the_others_nothing`. The project filter needs a *live* registered
     // session, so register THIS test process (alive → survives liveness pruning) as a project session
     // of fx.proj, and bind its control socket; the child `fx.run` then drains it via the project
     // filter. The one coupling is the registry record format, which `common::write_session_record`
@@ -2847,6 +2867,126 @@ fn net_pending_all_save_local_drains_this_project_and_writes_its_config() {
         cfg.contains("blocked.example"),
         "the rule must be persisted to THIS project's config:\n{cfg}"
     );
+}
+
+/// A command that acts on this project's sessions, or on one app's, reaches no other: what it does
+/// there cannot be taken back, a parked request answered or a live rule loaded. Three sessions stand
+/// out of reach beside the one in scope: one of the same app in another project, one of another app
+/// in this project, and one the registry does not know. Each row names those it must leave alone.
+#[test]
+fn a_command_scoped_to_some_sessions_asks_the_others_nothing() {
+    const DRAINED: &str = "answered host=blocked.example\nok\n";
+    const APP: [&str; 2] = ["-a", "claude-code"];
+    let (elsewhere, other_app, unknown) = ("another project", "another app", "unregistered");
+    let load = |verb| vec!["net", verb, "x.test", "--session"];
+    let drain = vec!["net", "pending", "allow", "--all"];
+    let with = |args: &[&'static str], more: &[&'static str]| [args, more].concat();
+    let rows = [
+        (
+            "egress",
+            with(&drain, &["--save", "--local"]),
+            DRAINED,
+            "ALLOW *",
+            vec![elsewhere, unknown],
+        ),
+        (
+            "egress",
+            with(&drain, &with(&APP, &["--session"])),
+            DRAINED,
+            "ALLOW *",
+            vec![other_app, unknown],
+        ),
+        (
+            "egress",
+            with(&drain, &with(&APP, &["--save", "--local"])),
+            DRAINED,
+            "ALLOW *",
+            vec![elsewhere, other_app, unknown],
+        ),
+        (
+            "egress",
+            load("allow"),
+            "ok\n",
+            "REMEMBER ALLOW",
+            vec![elsewhere, unknown],
+        ),
+        (
+            "egress",
+            load("deny"),
+            "ok\n",
+            "REMEMBER DENY",
+            vec![elsewhere, unknown],
+        ),
+        (
+            "egress",
+            load("mute"),
+            "ok\n",
+            "REMEMBER MUTE",
+            vec![elsewhere, unknown],
+        ),
+        (
+            "egress",
+            with(&load("allow"), &APP),
+            "ok\n",
+            "REMEMBER ALLOW",
+            vec![elsewhere, other_app, unknown],
+        ),
+        (
+            "proc",
+            vec!["proc", "deny", "curl", "--session"],
+            "ok\n",
+            "REMEMBER DENY",
+            vec![elsewhere, unknown],
+        ),
+        (
+            "proc",
+            with(&["proc", "deny", "curl", "--session"], &APP),
+            "ok\n",
+            "REMEMBER DENY",
+            vec![elsewhere, other_app, unknown],
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (plane, args, reply, command, outside) in rows {
+        let fx = Project::new("net");
+        fx.write_profile("claude-code", "cmd = \"x\"\nnetwork = \"ask\"\n");
+        let here = fx.proj.path().canonicalize().unwrap();
+        let there = fx.scratch().canonicalize().unwrap();
+        let reply = [Reply::Bytes(reply.as_bytes())];
+        let register = |pid, app: &str, project| {
+            let runtime = format!("global-app:{app}");
+            common::write_session_record(fx.data_home.path(), pid, &runtime, project);
+        };
+        let pid = std::process::id();
+        register(pid, "claude-code", &here);
+        let session = StandIn::serve_on(&fx, plane, pid, &reply);
+        // Each under a live process of its own, which the registry asks for.
+        let others: Vec<_> = outside
+            .into_iter()
+            .map(|which| {
+                let sleep = std::process::Command::new("sleep").arg("120").spawn();
+                let process = Reaped(sleep.expect("spawn sleep"));
+                let pid = process.0.id();
+                if which == elsewhere {
+                    register(pid, "claude-code", &there);
+                } else if which == other_app {
+                    register(pid, "other", &here);
+                }
+                (which, StandIn::serve_on(&fx, plane, pid, &reply), process)
+            })
+            .collect();
+        let out = fx.run(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {err}");
+        let asked = session.asked();
+        assert!(asked[0].starts_with(command), "{args:?}: {asked:?}");
+        for (which, other, _process) in others {
+            if !other.left_alone() {
+                failed.push(format!("{args:?} reached the session of {which}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 #[test]
@@ -3332,18 +3472,22 @@ fn net_stats_in_a_project_whose_path_is_not_text_reads_and_resets_no_other_proje
             let out = fx.run_in(&here, args);
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            (stdout.contains("neighbour.test") || !stderr.contains("not UTF-8"))
-                .then(|| format!("{args:?}: stdout {stdout:?}, stderr {stderr:?}"))
+            let told = out.status.code() == Some(1) && stderr.contains("not UTF-8");
+            (stdout.contains("neighbour.test") || !told)
+                .then(|| format!("{args:?}: {}, {stdout:?}, {stderr:?}", out.status))
         })
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 
     let out = fx.run_in(&here, &["net", "stats", "--reset"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.code() == Some(1) && err.contains("not UTF-8"),
+        "`--reset` says why it has nothing to reset: {err}"
+    );
     assert!(
         neighbours.exists(),
-        "`--reset` removed another project's file: stdout {:?}, stderr {:?}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        "`--reset` removed another project's file: {err}"
     );
 }
 
@@ -3757,7 +3901,11 @@ fn test_net_targets_an_app_effective_policy() {
 
     // Same host under the app: ALLOWED by the app's own rule, with the injection noted by header
     // and source (never the value).
-    let app = fx.run(&["test", "net", "--app", "demo", "https://api.demo.test/v1"]);
+    let app = fx
+        .cmd(&["test", "net", "--app", "demo", "https://api.demo.test/v1"])
+        .env("DEMO_API_KEY", "the-value-of-the-key")
+        .output()
+        .expect("spawn sbx");
     assert!(app.status.success());
     let a = String::from_utf8_lossy(&app.stdout);
     assert!(
@@ -3775,8 +3923,8 @@ fn test_net_targets_an_app_effective_policy() {
         "the injection note must name the header and source, never the value:\n{a}"
     );
     assert!(
-        !a.contains("DEMO_API_KEY=") && !a.contains("placeholder"),
-        "no plaintext or value may appear:\n{a}"
+        !a.contains("the-value-of-the-key"),
+        "the value may not appear:\n{a}"
     );
 
     // A bare host (no scheme) is completed to https and decides the same way.
@@ -4114,7 +4262,8 @@ fn an_app_declares_a_write_host_with_a_star_prefix() {
 // `--session` loads a rule into a running session's live overlay instead of a config file. These
 // exercise the host-side argument handling and the no-session path (no live cage needed); the
 // overlay decision itself is proven by the proxy/control unit tests. All fail-closed cases stay
-// exit 2 with a pointed message; the no-session case is a clean exit 0 with a persist hint.
+// exit 2 with a pointed message; a load that reaches no session applied nothing and exits 1, with a
+// hint to persist the rule.
 #[test]
 fn net_allow_session_validates_flags_and_reports_when_no_session_is_reachable() {
     let fx = Project::new("net");
@@ -6699,8 +6848,10 @@ fn a_rule_that_would_close_an_app_under_a_denylist_is_refused() {
         let out = fx.run(&rule);
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
         if !refused {
-            if !out.status.success() {
-                failed.push(format!("{at}: refused\n{err}"));
+            let written = held();
+            let written = if scope == "-l" { written.1 } else { written.0 };
+            if !out.status.success() || !written.contains("bad.test") {
+                failed.push(format!("{at}: {}, {written:?}\n{err}", out.status));
             }
             continue;
         }
@@ -7231,10 +7382,10 @@ fn a_config_write_names_a_group_or_a_broker_field_no_load_reads() {
 /// A `[broker.<name>]` of the global config the load would start no broker from is told where it is
 /// written. A value at fault by itself is refused and the file left as it was: a name longer than a
 /// socket path leaves room for, a `socket` that is neither an absolute path nor a
-/// `tcp://host:port`, a `secret` that is an empty list or holds a ref no scheme reads. One whose variable this session does not set
-/// is taken, as a launch expands it in its own. A table left with no `socket` is written with a
-/// note, whether a key made it or the `socket` was taken out, since the keys of a table are written
-/// one at a time.
+/// `tcp://host:port`, a `secret` that is an empty list or holds a ref no scheme reads. A `socket`
+/// whose variable this session does not set is taken, as a launch expands it in its own, with a note
+/// that one from here would not: the writes run without `XDG_RUNTIME_DIR`. A table left with no `socket` is written with a note, whether a
+/// key made it or the `socket` was taken out, since the keys of a table are written one at a time.
 #[test]
 fn a_write_names_a_global_broker_the_load_would_not_start() {
     const BOUND: &str = "[broker.x]\nsocket = \"/run/x.sock\"\n";
@@ -7251,7 +7402,9 @@ fn a_write_names_a_global_broker_the_load_would_not_start() {
     let write = |before: &str, args: &[String]| {
         fx.write_global(before);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = fx.run(&args);
+        let mut write = fx.cmd(&args);
+        write.env_remove("XDG_RUNTIME_DIR");
+        let out = write.output().expect("spawn sbx");
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
         let held = std::fs::read_to_string(&global).unwrap();
         (out.status.success(), err, held)
@@ -7293,7 +7446,6 @@ fn a_write_names_a_global_broker_the_load_would_not_start() {
         assert_eq!(held, before, "{args:?}");
     }
     for (before, args) in [
-        ("", set("broker.x.socket", "$XDG_RUNTIME_DIR/x.sock")),
         ("", set("broker.x.socket", "~/x.sock")),
         ("", set("broker.x.socket", "tcp://db.test:5432")),
         ("", set(&fits, "/run/x.sock")),
@@ -7309,6 +7461,10 @@ fn a_write_names_a_global_broker_the_load_would_not_start() {
         let (done, err, _) = write(before, &args);
         assert!(done && !err.contains("sbx: note:"), "{args:?}: {err}");
     }
+    let (done, err, held) = write("", &set("broker.x.socket", "$XDG_RUNTIME_DIR/x.sock"));
+    assert!(done && held.contains("$XDG_RUNTIME_DIR/x.sock"), "{err}");
+    let unset_here = "needs `$XDG_RUNTIME_DIR`, which is not set";
+    assert_eq!(err.matches(unset_here).count(), 1, "{err}");
     for (before, args) in [
         ("", set("broker.x.allow", "[\"a\"]")),
         (BOUND, unset("broker.x.socket")),
