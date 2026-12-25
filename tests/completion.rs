@@ -60,9 +60,9 @@ fn cases(paths: &[Vec<String>]) -> String {
 /// `Registry::list` is the reclaiming walk, unlinking every record it finds dead. Offering a pid
 /// therefore used to reap the registry behind the prompt, taking the work `sbx gc` reports.
 ///
-/// That the value path is reached at all is what the defect shows: run against `list`, this record
-/// is gone. A record that reads dead without depending on a pid being free — pid 1 is always taken
-/// and its start ticks are never this, so the pair fails — is exactly what such a walk removes.
+/// That the value path is reached at all is what the live record beside it shows, offered by its
+/// pid. The dead one reads so without depending on a pid being free — pid 1 is always taken and its
+/// start ticks are never this, so the pair fails — which is exactly what such a walk removes.
 #[test]
 fn the_oracle_reads_the_session_registry_without_reclaiming_it() {
     let dir = scratch("registry");
@@ -75,15 +75,22 @@ fn the_oracle_reads_the_session_registry_without_reclaiming_it() {
     )
     .unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
-        .args(["__complete", "--", "session", "logs", ""])
+    let live = std::process::id();
+    common::write_session_record(dir.path(), live, "project", Path::new("/nowhere"));
+
+    let out = sbx_command(&["__complete", "--", "session", "logs", ""])
         .env("XDG_DATA_HOME", dir.path())
-        .env("XDG_CONFIG_HOME", dir.join("config"))
-        .env("LC_ALL", "C.UTF-8")
         .output()
         .expect("spawn sbx");
 
     assert!(out.status.success(), "the oracle failed: {out:?}");
+    let offered = stdout_of(&out);
+    assert!(
+        offered
+            .lines()
+            .any(|l| l.split('\t').next() == Some(live.to_string().as_str())),
+        "the registry was not read: {offered:?}"
+    );
     assert!(
         record.exists(),
         "a keystroke reclaimed the session registry: {out:?}"
@@ -100,16 +107,54 @@ fn shell_available(shell: &str) -> bool {
 
 /// Run a script through `shell`, with the sbx under test first on `PATH`.
 fn run_shell(shell: &str, script: &str) -> Output {
+    shell_command(shell, script)
+        .output()
+        .unwrap_or_else(|e| panic!("spawn {shell}: {e}"))
+}
+
+/// The command [`run_shell`] runs. The `PATH` is set by the script and not by the environment alone:
+/// both shells read a startup file first (`~/.zshenv`, `$BASH_ENV`), and one that puts a directory
+/// in front would have the emitted script ask an installed `sbx`.
+fn shell_command(shell: &str, script: &str) -> Command {
     let inherited = std::env::var_os("PATH").unwrap_or_default();
     let path =
         std::env::join_paths(std::iter::once(bin_dir()).chain(std::env::split_paths(&inherited)))
             .expect("a PATH entry holds a `:`");
-    Command::new(shell)
-        .arg("-c")
-        .arg(script)
-        .env("PATH", path)
-        .output()
-        .unwrap_or_else(|e| panic!("spawn {shell}: {e}"))
+    let mut cmd = Command::new(shell);
+    common::isolate(&mut cmd, "");
+    cmd.arg("-c")
+        .arg(format!("export PATH={}\n{script}", sh(Path::new(&path))));
+    cmd
+}
+
+/// A shell driven here asks the binary under test, whatever a startup file does to `PATH`.
+#[test]
+fn a_driven_shell_reaches_the_binary_under_test_past_a_startup_file() {
+    let dir = scratch("startup");
+    let installed = dir.join("installed");
+    std::fs::create_dir(&installed).unwrap();
+    common::write_executable(&installed.join("sbx"), "#!/bin/sh\nexit 0\n");
+    let startup = dir.join(".zshenv");
+    std::fs::write(&startup, format!("PATH={}:$PATH\n", sh(&installed))).unwrap();
+    let (mut asked, mut astray) = (0, Vec::new());
+    for shell in ["bash", "zsh"] {
+        if !shell_available(shell) {
+            continue;
+        }
+        asked += 1;
+        let out = shell_command(shell, "command -v sbx")
+            .env("BASH_ENV", &startup)
+            .env("ZDOTDIR", dir.path())
+            .output()
+            .unwrap_or_else(|e| panic!("spawn {shell}: {e}"));
+        if Path::new(stdout_of(&out).trim_end()) != Path::new(env!("CARGO_BIN_EXE_sbx")) {
+            astray.push((shell, out));
+        }
+    }
+    assert!(astray.is_empty(), "{astray:?}");
+    if asked == 0 {
+        skip_incapable!("skipping the driven shells: neither bash nor zsh is installed");
+    }
 }
 
 #[test]
@@ -924,12 +969,10 @@ fn the_oracle_offers_no_rule_from_outside_the_profiles_directory() {
     // And the oracle must have answered, in silence: a failed one offers nothing, which would pass
     // the traversal assertion below for the wrong reason.
     let ask = |app: &str| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
-            .args(["__complete", "--", "net", "unallow", "--app", app, ""])
+        let out = sbx_command(&["__complete", "--", "net", "unallow", "--app", app, ""])
             .current_dir(dir.path())
             .env("XDG_CONFIG_HOME", dir.path())
             .env("XDG_DATA_HOME", dir.join("data"))
-            .env("LC_ALL", "C.UTF-8")
             .output()
             .expect("spawn sbx");
         assert!(

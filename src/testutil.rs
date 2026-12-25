@@ -1791,11 +1791,9 @@ mod fixture_root_tests {
             ("color.rs", 1, SET_BY_SITE),
             (
                 "completion.rs",
-                3,
-                "the oracle's two launches set the global config, one completing a session pid, \
-                 which reads no trust marker, the other where no project config is; the third puts \
-                 the binary first on the `PATH` of the shells the suite drives, which inherit the \
-                 rest of the environment",
+                2,
+                "both name the binary and start nothing: it is put first on the `PATH` of the \
+                 shells the suite drives, which `common::isolate` holds",
             ),
             (
                 "config.rs",

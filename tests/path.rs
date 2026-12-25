@@ -296,6 +296,31 @@ fn every_shared_launcher_leaves_an_inherited_data_dir_out() {
     );
 }
 
+/// No shared launcher falls back on a directory of whoever runs the suite. Reading a configuration
+/// resolves the data directory and mounts the volume it points at, so a launcher that names none
+/// mounts the developer's own.
+#[test]
+fn every_shared_launcher_names_the_directories_sbx_works_in() {
+    let fx = Project::new("path");
+    let launchers = [
+        ("common::sbx", common::sbx_command(&[])),
+        ("common::isolated_sbx", common::isolated_sbx("")),
+        ("Project::cmd_in", fx.cmd(&[])),
+    ];
+    let mut unnamed = Vec::new();
+    for (name, cmd) in &launchers {
+        for wanted in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"] {
+            let named = cmd
+                .get_envs()
+                .any(|(var, value)| var == wanted && value.is_some());
+            if !named {
+                unnamed.push(format!("{name}: {wanted}"));
+            }
+        }
+    }
+    assert!(unnamed.is_empty(), "{unnamed:?}");
+}
+
 /// A one-shot override the shell of whoever runs the suite carries reaches no `sbx` a test starts:
 /// each would answer for that posture, and not for the configuration the test wrote. The engines of
 /// the machine, and what the suite is run under, are left as they are.

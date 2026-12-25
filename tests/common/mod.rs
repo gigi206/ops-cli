@@ -493,45 +493,50 @@ pub fn pin_environment(
 
 /// Run the binary under test with `args`.
 ///
-/// The global config is isolated the way the launching suites isolate theirs: a fixed empty
-/// directory under the test tree. Without it, a verb that reads the global config — the apps a
-/// completion offers, the profiles a listing names — answers out of the developer's own
-/// `~/.config/sbx`, and the assertion then measures that machine. The locale, the data directory
-/// and the host's git are held as [`pin_inherited_environment`] says.
+/// It is held as [`isolated_sbx`] says. Without that, a verb that reads the global config — the apps
+/// a completion offers, the profiles a listing names — answers out of the developer's own
+/// `~/.config/sbx`, and the assertion then measures that machine.
 pub fn sbx(args: &[&str]) -> Output {
     sbx_command(args).output().expect("spawn sbx")
 }
 
 /// The command [`sbx`] runs, for a caller that hands it to [`output_ok`].
 pub fn sbx_command(args: &[&str]) -> Command {
-    let config = fixture_root().join("isolated-config");
-    let _ = std::fs::create_dir_all(&config);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sbx"));
-    cmd.args(args).env("XDG_CONFIG_HOME", config);
-    pin_inherited_environment(&mut cmd);
+    let mut cmd = isolated_sbx("");
+    cmd.args(args);
     cmd
 }
 
-/// The binary under test, its global config and its trust store read from fixed empty directories
-/// under the test tree, `<prefix>isolated-config` and `<prefix>isolated-state`, rather than from the
-/// developer's own. A launch in a project that carries a config otherwise looks its trust marker up
-/// in their `~/.local/state/sbx`, and a cage would answer in their locale, which is held, with the
-/// data directory and the host's git, as [`pin_inherited_environment`] says.
+/// The binary under test, held as [`isolate`] says.
 ///
 /// A variable the caller sets again afterwards wins, since [`Command::env`] keeps the last value.
 pub fn isolated_sbx(prefix: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sbx"));
+    isolate(&mut cmd, prefix);
+    cmd
+}
+
+/// Hold `cmd`, an `sbx` or a program that starts one, to a global config, a trust store and a data
+/// directory of the test tree, `<prefix>isolated-config`, `-state` and `-data`, rather than to the
+/// developer's own.
+///
+/// A launch in a project that carries a config otherwise looks its trust marker up in their
+/// `~/.local/state/sbx`. Reading a configuration resolves the data directory, for the plugins
+/// installed there, and mounts the volume it points at: in their own, that is their volume, and
+/// their password asked for. What else would be inherited is held as [`pin_inherited_environment`]
+/// says.
+pub fn isolate(cmd: &mut Command, prefix: &str) {
     for (var, dir) in [
         ("XDG_CONFIG_HOME", "isolated-config"),
         ("XDG_STATE_HOME", "isolated-state"),
+        ("XDG_DATA_HOME", "isolated-data"),
     ] {
         let path = fixture_root().join(format!("{prefix}{dir}"));
         std::fs::create_dir_all(&path)
             .unwrap_or_else(|e| panic!("`{}` cannot be created: {e}", path.display()));
         cmd.env(var, path);
     }
-    pin_inherited_environment(&mut cmd);
-    cmd
+    pin_inherited_environment(cmd);
 }
 
 /// Whether GitHub's API will still answer, which for a `mise:aqua:` tool or a `github:` flake
