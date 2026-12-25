@@ -1990,11 +1990,12 @@ function parkedCards() {
 }
 const idsOf = (parked) => (parked.program ? [parked.program.id] : parked.requests.map(({ id }) => id));
 
-/** What answering `parked` sends: the ids on screen, and what the session is to remember. */
+/** What answering `parked` sends: the ids on screen, what the session is to remember, and for how long. */
 function answersTo(parked, hold, width) {
   const { program } = parked;
-  if (program) return [{ kind: "program", pid: program.session, start: program.start, id: program.id, remember: hold === "once" ? null : width }];
-  return parked.requests.map(({ id }) => ({ kind: "request", id, remember: hold !== "once" }));
+  const seconds = hold === "hour" ? 3600 : null;
+  if (program) return [{ kind: "program", pid: program.session, start: program.start, id: program.id, remember: hold === "once" ? null : width, seconds }];
+  return parked.requests.map(({ id }) => ({ kind: "request", id, remember: hold !== "once", seconds }));
 }
 
 async function decide(parked, allow, hold, buttons, width) {
@@ -2004,9 +2005,11 @@ async function decide(parked, allow, hold, buttons, width) {
   const session = sessionOf(parked[0].session);
   try {
     const { outcomes, rule } = await call("answer", { allow, always: hold === "always", parked: sent.map(({ item }) => item) });
-    const missed = [...new Set(outcomes.map(({ why }, i) => why && `${sent[i].about}: ${why}.`).filter(Boolean))];
+    const told = (what) => [...new Set(outcomes.map((of, i) => of[what] && `${sent[i].about}: ${of[what]}.`).filter(Boolean))];
+    const [missed, notes] = [told("why"), told("note")];
     if (rule && !rule.already) offerRule(rule, { to: parked[0].program?.rules[width] ?? parked[0].to, allow, session, missed });
-    else if (missed.length) inform(outcomes.some(({ answered }) => answered) ? "Not everything was answered" : "Nothing was answered", missed);
+    else if (missed.length) inform(outcomes.some(({ answered }) => answered) ? "Not everything was answered" : "Nothing was answered", [...missed, ...notes]);
+    else if (notes.length) inform(allow ? "Allowed" : "Denied", notes);
     else toast(`${allow ? "Allowed" : "Denied"} ${parked.length === 1 ? parked[0].to : `all ${parked.length}`}${rule ? ". Later launches already answer this way." : ""}`);
   } catch (e) {
     inform("The answer did not go through", [e.message]);
@@ -2219,13 +2222,17 @@ function parkedCard(first) {
   const { rules } = first.program ?? {};
   const widths = [rules?.path && ["path", "This file"], rules?.name && ["name", `Any ${rules.name}`]].filter(Boolean);
   let width = widths[0]?.[0];
-  const holds = [["once", "Once"], ...(!first.program || width ? [["session", "This session"], ["always", "Always"]] : [])];
+  const holds = [["once", "Once"], ...(!first.program || width ? [["hour", "One hour"], ["session", "This session"], ["always", "Always"]] : [])];
   const meaning = () => {
     if (hold === "once") {
       if (!parked.program) return `Answers ${parked.requests.length === 1 ? "this request" : `these ${parked.requests.length} requests`} alone. The next one asks again.`;
       return width ? "Answers this start alone. The next one asks again." : "No rule names it alone, so it can only be answered this once.";
     }
-    const until = hold === "session" ? "until the session ends." : "until the session ends, then shows you the rule to save for later launches.";
+    const until = {
+      hour: `for an hour, then asks again.${first.program ? "" : " What was let through by then is not cut."}`,
+      session: "until the session ends.",
+      always: "until the session ends, then shows you the rule to save for later launches.",
+    }[hold];
     if (!parked.program) return `Answers every request to ${parked.to} the same way, whatever its method or path, ${until} A WebSocket still needs a rule of its own.`;
     return width === "path" ? `Answers every start of ${rules.path} the same way ${until}` : `Answers every program named ${rules.name} the same way, wherever its file is, ${until}`;
   };
@@ -2348,12 +2355,14 @@ const GIVEN = {
   network: { label: "An address", verdicts: { allow: "Allow", deny: "Refuse", mute: "Leave out of the log" }, placeholder: "api.example.com" },
   programs: { label: "A program", verdicts: { allow: "Allow", deny: "Refuse" }, placeholder: "git" },
 };
+/** How long a session holds a rule it is given, in seconds. */
+const HELD = [["", "Until the session ends"], ["600", "For 10 minutes"], ["3600", "For an hour"], ["28800", "For 8 hours"]];
 /** A form that gives the session `about` a rule of what it `takes`, then has it read again. */
 function drawGive(about, takes, silent, then) {
   const kinds = Object.keys(GIVEN).filter((kind) => takes[kind]);
   // One that did not answer is not known to have nothing that takes a rule.
   if (!kinds.length) return silent ? null : h("p", { class: "help" }, "It filters neither its network nor its programs, so there is no rule to give it.");
-  const rule = { about: kinds[0], verdict: "allow", rule: "" };
+  const rule = { about: kinds[0], verdict: "allow", rule: "", seconds: "" };
   const failed = h("div", { role: "status" });
   const form = h("form", { class: "row", onsubmit: async (e) => {
     e.preventDefault();
@@ -2361,12 +2370,13 @@ function drawGive(about, takes, silent, then) {
     go.disabled = true;
     failed.replaceChildren();
     try {
-      const { note } = await call("give", { ...about, ...rule });
+      const { note } = await call("give", { ...about, ...rule, seconds: Number(rule.seconds) || null });
       await then();
       rule.rule = "";
       draw();
       $("input", form).focus();
-      toast(note ?? "It decides from now on", Boolean(note));
+      const time = HELD.find(([seconds]) => seconds && seconds === rule.seconds)?.[1].toLowerCase() ?? "from now on";
+      toast(note ?? `It decides ${time}`, Boolean(note));
     } catch (error) {
       go.disabled = false;
       failed.replaceChildren(unread(error.message));
@@ -2377,14 +2387,17 @@ function drawGive(about, takes, silent, then) {
   const draw = () => {
     const { verdicts, placeholder } = GIVEN[rule.about];
     if (!verdicts[rule.verdict]) rule.verdict = "allow";
+    // What is left out of the log is until the session ends.
+    if (rule.verdict === "mute") rule.seconds = "";
     form.replaceChildren(
       pick("verdict", "What the rule does", Object.entries(verdicts)),
       pick("about", "What it is about", kinds.map((kind) => [kind, GIVEN[kind].label])),
       h("input", { class: "mono", "aria-label": "Rule", autocomplete: "off", autocapitalize: "off", spellcheck: "false", placeholder, value: rule.rule, oninput: (e) => { rule.rule = e.target.value; } }),
+      rule.verdict !== "mute" && pick("seconds", "How long it decides", HELD),
       h("button", { class: "button" }, "Give it this rule"));
   };
   draw();
-  return h("div", {}, form, h("p", { class: "hint" }, "It goes when the session ends, and cannot be taken back before."), failed);
+  return h("div", {}, form, h("p", { class: "hint" }, "It goes when the session ends or its time is over, and cannot be taken back before. What it let through by then is not cut."), failed);
 }
 
 /** What a session runs: the programs of its command, then on request what sbx runs around them. Part
@@ -2489,9 +2502,11 @@ function sessionCard(session) {
     found.hidden = false;
     runs.update(detail);
     open.update(detail, silent);
-    redraw(rules, [detail.rules, silent], () => [
-      detail.rules.length
-        ? h("ul", { class: "given" }, detail.rules.map(({ about: on, verdict, rule }) => h("li", {}, h("span", {}, `${VERDICTS[verdict]}${on === "programs" ? " the program" : ""}`), h("code", {}, rule))))
+    // As it is told and no closer, so that the list is not drawn again each second.
+    const held = detail.rules.map((rule) => ({ ...rule, left: rule.left && `${span(rule.left)} left` }));
+    redraw(rules, [held, silent], () => [
+      held.length
+        ? h("ul", { class: "given" }, held.map(({ about: on, verdict, rule, left }) => h("li", {}, h("span", {}, `${VERDICTS[verdict]}${on === "programs" ? " the program" : ""}`), h("code", {}, rule), left && h("span", {}, left))))
         : !silent && h("p", { class: "help" }, "None. An answer given for the session shows here."),
       silent && h("p", { class: "help" }, `The session did not say all of them (${silent}).`),
     ]);

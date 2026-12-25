@@ -205,15 +205,21 @@ Each one says which session asks and what for, and is allowed or denied for as l
 | Choice | What it decides |
 |---|---|
 | **Once** | what waits, and nothing after it |
+| **One hour** | the same thing asked again within the hour, then it asks again |
 | **This session** | the same thing asked again, until the session ends |
 | **Always** | the same, and then in later launches, once you save the [rule](#always) it shows |
 
-The last two decide a request by its host and port, whatever its method and path. A
+The last three decide a request by its host and port, whatever its method and path. A
 [WebSocket](../networking/ask#remembering-vs-persisting-an-answer) still needs a rule of its own.
 They decide a program by **This file**, the one at that path, or by **Any *name***, every program
 of that name wherever it is. A program that no rule names alone can only be answered this once. A
 script whose interpreter is what waits is one: add a rule for the interpreter on the **Programs**
 page.
+
+**One hour** ends what the session remembers, not what it let through: a tunnel, a WebSocket or a
+long answer opened within the hour is not cut. A session started by an older sbx holds no answer for
+a time. It answers a request this once, or leaves a program waiting, and the page says so. A session
+that already answers this way until it ends goes on doing so.
 
 A request that a tool retried is one line, answered at once with its retries. **Deny all** and
 **Allow all** answer what the page shows, one by one and this once: what arrives after the page was
@@ -260,9 +266,10 @@ went each way. All of it follows the session while it is unfolded.
 **Give it this rule** adds one without waiting for the session to ask: an address or a program it
 allows or refuses from then on, or an address it leaves out of its log. It is what
 [`sbx net allow --session`](net#sbx-net-allow-and-deny) and [`sbx proc allow --session`](proc#--session-load-a-rule-into-a-running-session) do, for that
-session alone. It goes when the session ends, and cannot be taken back before. A session is offered
-only the rules it applies: none about addresses when nothing filters its network, none about programs
-when it does not control them.
+session alone. It decides until the session ends, or for the time you choose, and cannot be taken back
+before: a rule given for a time shows how much of it is left. A session is offered only the rules it
+applies: none about addresses when nothing filters its network, none about programs when it does not
+control them.
 
 A session that was reached and did not say what it has waiting is named as such on both pages, and
 the top bar says that it does not answer. It may be stopped or stuck, and it may have something

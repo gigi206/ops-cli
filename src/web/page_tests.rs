@@ -686,12 +686,12 @@ fn a_request_is_answered_and_its_rule_kept_from_the_page() {
         .until("document.querySelectorAll('.parked').length === 2");
     let rows = "[...document.querySelectorAll('.parked .segments')].filter(sbx.shown).map((of) => \
                 [of.children.length, new Set([...of.children].map((button) => button.offsetTop)).size].join()).sort().join(' ')";
-    assert_eq!(stage.browser.tells(rows), "3,1 3,1");
+    assert_eq!(stage.browser.tells(rows), "4,1 4,1");
     let git = |button: &str| {
         format!("sbx.named({button:?}, document.querySelector('.parked[aria-label=git]'))")
     };
     stage.browser.clicks(&git("Always"));
-    stage.browser.until(&format!("{rows} === '2,1 3,1 3,1'"));
+    stage.browser.until(&format!("{rows} === '2,1 4,1 4,1'"));
     stage.browser.clicks(&git("Once"));
     stage.browser.sized(1280, 820, false);
     // What just came under the pointer is not answered by a press meant for something else.
@@ -707,6 +707,29 @@ fn a_request_is_answered_and_its_rule_kept_from_the_page() {
         .until("!document.querySelector('.parked[aria-label=git]')");
     assert_eq!(machine.waiting(), Vec::<u64>::new());
 
+    // For an hour: the session decides alone after that answer, and says how long it still does.
+    machine.program(2, "/usr/bin/git");
+    stage
+        .browser
+        .until("document.querySelector('.parked[aria-label=git]')");
+    stage
+        .browser
+        .tells("new Promise((then) => setTimeout(then, 700))");
+    stage.browser.clicks(&of("git", "One hour"));
+    stage.browser.clicks(&of("git", "Any git"));
+    stage
+        .browser
+        .reads("the same way, wherever its file is, for an hour, then asks again.");
+    stage.browser.clicks(&of("git", "Allow"));
+    stage
+        .browser
+        .until("!document.querySelector('.parked[aria-label=git]')");
+    assert_eq!(machine.waiting(), Vec::<u64>::new());
+    let held = machine.overlay.snapshot();
+    let left = held[0].2.expect("held for a time").as_secs();
+    assert_eq!((held.len(), held[0].0, &*held[0].1), (1, "allow", "git"));
+    assert!((3500..=3600).contains(&left), "{left}");
+
     stage
         .browser
         .tells("new Promise((then) => setTimeout(then, 700))");
@@ -719,6 +742,25 @@ fn a_request_is_answered_and_its_rule_kept_from_the_page() {
     let kept = std::fs::read_to_string(stage.desk.config()).unwrap();
     assert!(kept.contains("api.test"), "{kept}");
     assert_eq!(stage.desk.trust_word(), "trusted");
+
+    // The session now holds that answer until it ends: an hour changes nothing, and that is said.
+    let again = machine.request("GET", "/v2");
+    stage.browser.until("document.querySelector('.parked')");
+    stage
+        .browser
+        .tells("new Promise((then) => setTimeout(then, 700))");
+    stage.browser.clicks(&of("api.test:443", "One hour"));
+    stage.browser.clicks(&of("api.test:443", "Allow"));
+    stage
+        .browser
+        .until("document.querySelector('dialog[open]')");
+    stage
+        .browser
+        .reads("its session already answers this way until it ends, so the time changes nothing.");
+    assert_eq!(machine.requests.wait(again, None), Verdict::Allow);
+    stage.browser.presses("Close");
+    stage.browser.until("!document.querySelector('dialog')");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
 /// A line that says something was refused says why, and leads to what lets it through: at once in its
@@ -1909,6 +1951,22 @@ fn what_a_session_does_and_prints_is_read_then_it_is_stopped() {
     stage
         .browser
         .until("sbx.field('Rule').value === '' && document.activeElement === sbx.field('Rule')");
+    // For a time, it says how much of it is left. What is left out of the log has none to choose.
+    stage.browser.picks("What the rule does", "mute");
+    assert_eq!(
+        stage
+            .browser
+            .tells("sbx.field('How long it decides') ?? 'none'"),
+        "none"
+    );
+    stage.browser.picks("What the rule does", "allow");
+    stage.browser.picks("How long it decides", "600");
+    stage.browser.fills("Rule", "for.example.com");
+    stage.browser.press("Enter");
+    stage.browser.reads("It decides for 10 minutes");
+    stage.browser.until(&format!(
+        "/Allows https:\\/\\/for\\.example\\.com \\d+ min left/.test({own}.querySelector('.given:not(.flows)')?.innerText.replace(/\\s+/g, ' '))"
+    ));
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 
     // One that filters nothing is offered no rule to give it.
