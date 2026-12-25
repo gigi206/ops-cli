@@ -3,9 +3,9 @@
 //! The headline property: stopping a **supervised** session (the `network = "deny"` path,
 //! where the registered pid is the sbx supervisor rather than bubblewrap itself) tears the whole
 //! cage down — the supervisor exits *and* no in-cage process is left orphaned. That is the path
-//! where teardown is non-trivial: it relies on bubblewrap dying with its parent. The exec path
-//! (default posture, registered pid == bubblewrap) is trivially correct and covered by the unit
-//! tests of the stop primitive. Skipped, not failed, where the host cannot sandbox.
+//! where teardown is non-trivial: it relies on bubblewrap dying with its parent. A session whose
+//! registered pid is the cage's own, which a launch without a network becomes, is stopped in
+//! `tests/detach.rs`. Skipped, not failed, where the host cannot sandbox.
 
 #[macro_use]
 mod common;
@@ -135,7 +135,7 @@ fn stop_takes_the_name_the_listing_leads_with() {
     let project = TmpDir::prefixed("s", "byname-proj");
     let data = TmpDir::prefixed("s", "byname-data");
     let state = TmpDir::prefixed("s", "byname-state");
-    let _sweep = FingerprintCleanup(vec!["31344"]);
+    let _sweep = FingerprintCleanup(vec!["300.344"]);
 
     probe_or_skip!(
         "stop-by-name e2e",
@@ -146,7 +146,7 @@ fn stop_takes_the_name_the_listing_leads_with() {
         project.path(),
         data.path(),
         state.path(),
-        &["run", "--detach", "--", "sleep", "31344"],
+        &["run", "--detach", "--", "sleep", "300.344"],
     );
     assert!(
         started.status.success(),
@@ -160,6 +160,12 @@ fn stop_takes_the_name_the_listing_leads_with() {
     assert!(
         wait_for_session(data.path(), pid, Instant::now() + Duration::from_secs(60)).is_some(),
         "the detached session never registered: {said}"
+    );
+    assert!(
+        wait_until(Instant::now() + Duration::from_secs(30), || {
+            any_sleeping_for("300.344")
+        }),
+        "the detached agent never appeared: {said}"
     );
 
     // The name as the operator reads it: the first column of the listing's one data row.
@@ -196,6 +202,13 @@ fn stop_takes_the_name_the_listing_leads_with() {
         !String::from_utf8_lossy(&stopped.stderr).contains("no live session"),
         "the name must resolve, not be refused: {}",
         String::from_utf8_lossy(&stopped.stderr)
+    );
+    // The cage itself, and not only its line in the listing read next.
+    assert!(
+        wait_until(Instant::now() + Duration::from_secs(10), || {
+            !any_sleeping_for("300.344")
+        }),
+        "a stop by name left the cage running"
     );
 
     let after = sbx_run(
@@ -261,7 +274,7 @@ fn stop_tears_down_a_supervised_app_session() {
     // A trusted app with a network allowlist runs supervised: the registered pid is the sbx
     // supervisor, and the cage (bubblewrap + the `sleep`) is its child, kept alive only by
     // `--die-with-parent`. `sbx session stop` of that pid must take the whole thing down. Teeth: the
-    // in-cage `sleep 31337` is running before the stop and gone after — an orphan would survive
+    // in-cage `sleep 300.337` is running before the stop and gone after — an orphan would survive
     // only if the supervisor were killed without the cage following, the failure mode this path
     // alone can exhibit. The unusual sleep duration is a unique fingerprint in the host's process
     // table.
@@ -270,11 +283,11 @@ fn stop_tears_down_a_supervised_app_session() {
     let state = TmpDir::prefixed("s", "sup-state");
     // Backstop for an assertion that fails before the stop: the supervisor is killed with `agent`,
     // and the cage is meant to follow it, which is the very property under test.
-    let _sweep = FingerprintCleanup(vec!["31337"]);
+    let _sweep = FingerprintCleanup(vec!["300.337"]);
     std::fs::write(
         project.path().join(".sbx.toml"),
         "[app.probe]\n\
-         cmd = [\"sleep\", \"31337\"]\n\
+         cmd = [\"sleep\", \"300.337\"]\n\
          [app.probe.network]\n\
          mode = \"deny\"\n\
          allow = [\"cache.nixos.org\"]\n",
@@ -286,9 +299,8 @@ fn stop_tears_down_a_supervised_app_session() {
         sandbox_probe(project.path(), data.path(), state.path())
     );
 
-    // Trust so the app's allowlist takes effect — otherwise the network field is dropped, the app
-    // falls back to the default posture, and the launch would take the exec path instead of the
-    // supervised one this test exists to exercise.
+    // Trust so the app's own allowlist takes effect — otherwise the network field is dropped and
+    // the app falls back to the default posture. That one filters too, so it is supervised as well.
     let trusted = sbx_run(
         project.path(),
         data.path(),
@@ -336,7 +348,7 @@ fn stop_tears_down_a_supervised_app_session() {
     // Precondition with teeth: the in-cage `sleep` is actually running before we stop.
     assert!(
         wait_until(Instant::now() + Duration::from_secs(30), || {
-            any_sleeping_for("31337")
+            any_sleeping_for("300.337")
         }),
         "the cage's sleep never started: {}",
         said()
@@ -356,7 +368,7 @@ fn stop_tears_down_a_supervised_app_session() {
     );
 
     // The supervisor exits (reap its zombie so it is truly gone), and the cage follows it down: no
-    // `sleep 31337` is left orphaned in the host's process table. The wait is bounded, so a
+    // `sleep 300.337` is left orphaned in the host's process table. The wait is bounded, so a
     // supervisor that outlives its stop fails the test instead of holding the suite.
     assert!(
         wait_until(Instant::now() + Duration::from_secs(20), || {
@@ -370,7 +382,7 @@ fn stop_tears_down_a_supervised_app_session() {
     );
     assert!(
         wait_until(Instant::now() + Duration::from_secs(10), || {
-            !any_sleeping_for("31337")
+            !any_sleeping_for("300.337")
         }),
         "the cage's `sleep` was orphaned — stopping the supervisor did not tear the cage down"
     );
@@ -393,18 +405,18 @@ fn stop_all_stops_every_session() {
     // `sbx session stop --all` must tear down *every* live session at once, not just one. Two background
     // agents are started with `--detach` (so each is a first-class registry session); a single
     // `sbx session stop --all` must leave neither running. The unusual sleep durations are unique
-    // fingerprints in the host's process table. Both apps use the default posture (the exec path),
-    // which keeps the fixture to one provisioning and is enough to prove the fan-out — the
-    // supervised teardown itself is covered by `stop_tears_down_a_supervised_app_session`.
+    // fingerprints in the host's process table. Both apps use the default posture, which keeps the
+    // fixture to one provisioning and is enough to prove the fan-out — the teardown itself is
+    // covered by `stop_tears_down_a_supervised_app_session`.
     let project = TmpDir::prefixed("s", "all-proj");
     let data = TmpDir::prefixed("s", "all-data");
     let state = TmpDir::prefixed("s", "all-state");
     std::fs::write(
         project.path().join(".sbx.toml"),
         "[app.one]\n\
-         cmd = [\"sleep\", \"31341\"]\n\
+         cmd = [\"sleep\", \"300.341\"]\n\
          [app.two]\n\
-         cmd = [\"sleep\", \"31342\"]\n",
+         cmd = [\"sleep\", \"300.342\"]\n",
     )
     .unwrap();
 
@@ -426,7 +438,7 @@ fn stop_all_stops_every_session() {
 
     // Backstop: SIGKILL either agent if an assertion panics before `sbx session stop --all` runs (a detached
     // daemon is reparented to init and cannot be reaped by the test).
-    let _cleanup = FingerprintCleanup(vec!["31341", "31342"]);
+    let _cleanup = FingerprintCleanup(vec!["300.341", "300.342"]);
 
     // Start two background sessions with `--detach`; each returns once its cage is ready, printing
     // its session pid.
@@ -455,7 +467,7 @@ fn stop_all_stops_every_session() {
     // Both agents are running before the stop.
     assert!(
         wait_until(Instant::now() + Duration::from_secs(30), || {
-            any_sleeping_for("31341") && any_sleeping_for("31342")
+            any_sleeping_for("300.341") && any_sleeping_for("300.342")
         }),
         "both detached agents should be running before `sbx session stop --all`"
     );
@@ -491,7 +503,7 @@ fn stop_all_stops_every_session() {
     // Neither cage is left running.
     assert!(
         wait_until(Instant::now() + Duration::from_secs(10), || {
-            !any_sleeping_for("31341") && !any_sleeping_for("31342")
+            !any_sleeping_for("300.341") && !any_sleeping_for("300.342")
         }),
         "`sbx session stop --all` left an agent running"
     );
@@ -513,7 +525,7 @@ fn stop_all_stops_every_session() {
 }
 
 /// The fingerprints are bare numbers, and the sweep matched them as a substring of every command
-/// line on the machine: `sleep 131399` contains `31399`, so a test run signalled a process of the
+/// line on the machine: `sleep 1300.399` contains `300.399`, so a test run signalled a process of the
 /// developer's that had nothing to do with it, and the liveness assertions read it as one of the
 /// cage's agents still running. Matched argument by argument now, against an argv that must be
 /// exactly `sleep <fingerprint>`.
@@ -524,16 +536,16 @@ fn stop_all_stops_every_session() {
 #[test]
 fn the_fingerprint_sweep_matches_a_whole_argv_and_not_a_substring_of_one() {
     // Both are killed and reaped however the test ends: a failed assertion that left them would
-    // leave two `sleep`s of over eight hours behind, holding the harness's output pipe.
+    // leave two `sleep`s behind for minutes, holding the harness's output pipe.
     let neighbour = KillOnDrop(
         Command::new("sleep")
-            .arg("131399")
+            .arg("1300.399")
             .spawn()
             .expect("spawn the neighbour"),
     );
     let ours = KillOnDrop(
         Command::new("sleep")
-            .arg("31399")
+            .arg("300.399")
             .spawn()
             .expect("spawn the fingerprinted process"),
     );
@@ -541,12 +553,12 @@ fn the_fingerprint_sweep_matches_a_whole_argv_and_not_a_substring_of_one() {
     // Both are up before either is looked for.
     assert!(
         wait_until(Instant::now() + Duration::from_secs(5), || {
-            pids_sleeping_for("31399").contains(&ours_pid)
+            pids_sleeping_for("300.399").contains(&ours_pid)
         }),
         "the fingerprinted process was never listed"
     );
 
-    let matched = pids_sleeping_for("31399");
+    let matched = pids_sleeping_for("300.399");
     assert!(
         matched.contains(&ours_pid),
         "the fingerprinted process must be found: {matched:?}"
@@ -566,25 +578,25 @@ fn the_fingerprint_kill_ends_the_fingerprinted_process_and_spares_its_neighbour(
 
     let mut neighbour = KillOnDrop(
         Command::new("sleep")
-            .arg("131398")
+            .arg("1300.398")
             .spawn()
             .expect("spawn the neighbour"),
     );
     let mut ours = KillOnDrop(
         Command::new("sleep")
-            .arg("31398")
+            .arg("300.398")
             .spawn()
             .expect("spawn the fingerprinted process"),
     );
     let pid = ours.0.id() as i32;
     assert!(
         wait_until(Instant::now() + Duration::from_secs(5), || {
-            pids_sleeping_for("31398").contains(&pid)
+            pids_sleeping_for("300.398").contains(&pid)
         }),
         "the fingerprinted process was never listed"
     );
 
-    kill_sleeping_for("31398");
+    kill_sleeping_for("300.398");
 
     let mut ended = None;
     assert!(

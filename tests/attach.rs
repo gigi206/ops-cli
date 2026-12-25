@@ -42,7 +42,8 @@ fn attach_to_an_unknown_id_reports_and_exits_two() {
             "attach to a missing id must exit 2 ({id})"
         );
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("no live session"),
+            String::from_utf8_lossy(&out.stderr).contains("no live session")
+                && String::from_utf8_lossy(&out.stderr).contains("`sbx session ls`"),
             "missing-id message: {}",
             String::from_utf8_lossy(&out.stderr)
         );
@@ -144,8 +145,8 @@ fn attach_to_a_running_app_lands_in_the_apps_isolated_home() {
     // minutes outlast the registration and attach waits, and bound what a test binary killed
     // outright, which runs no sweep, leaves behind.
     let _sweep = common::procs::FingerprintCleanup(vec!["300.381"]);
-    // Launch the app in the background: it registers a global-app session and `exec`s into the
-    // cage running `sleep`, so the spawned pid is the session's pid throughout.
+    // Launch the app in the background: it registers a global-app session under the spawned pid,
+    // which supervises the cage running `sleep`.
     let mut agent = sbx()
         .arg("app")
         .arg("run")
@@ -302,17 +303,18 @@ fn an_attached_command_ends_with_its_client_and_is_told_what_does_not_cover_it()
         sbx
     };
 
-    let plain = agent("network = \"none\"", "31617");
-    let mut client = attach(plain.0.id(), &["sleep", "31618"])
+    let plain = agent("network = \"none\"", "300.617");
+    let mut client = attach(plain.0.id(), &["sleep", "300.618"])
         .spawn()
         .expect("spawn the attach");
-    let started = common::procs::wait_until(deadline, || common::procs::any_sleeping_for("31618"));
+    let started =
+        common::procs::wait_until(deadline, || common::procs::any_sleeping_for("300.618"));
     // SAFETY: the client this test spawned and has not reaped.
     unsafe { libc::kill(client.id() as libc::pid_t, libc::SIGTERM) };
     let _ = client.wait();
     let soon = Instant::now() + Duration::from_secs(10);
-    let ended = common::procs::wait_until(soon, || !common::procs::any_sleeping_for("31618"));
-    common::procs::kill_sleeping_for("31618");
+    let ended = common::procs::wait_until(soon, || !common::procs::any_sleeping_for("300.618"));
+    common::procs::kill_sleeping_for("300.618");
     assert!(started && ended, "started {started}, ended {ended}");
     let said = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
     let quiet = attach(plain.0.id(), &["true"]).output().expect("attach");
@@ -324,7 +326,7 @@ fn an_attached_command_ends_with_its_client_and_is_told_what_does_not_cover_it()
 
     let filtered = agent(
         "network = \"none\"\nproc = { mode = \"enforce\", deny = [\"uname\"] }",
-        "31619",
+        "300.619",
     );
     let warned = attach(filtered.0.id(), &["true"]).output().expect("attach");
     assert!(

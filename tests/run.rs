@@ -6,6 +6,7 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
+use common::procs::{becomes_the_cage, comm_of};
 use common::{toml_str, transient_fetch_failure};
 
 use std::path::{Path, PathBuf};
@@ -3189,26 +3190,6 @@ fn a_signer_that_asked_for_a_body_digest_is_told_it_and_the_body_still_arrives()
     );
 }
 
-/// What a pid's process is called right now: `sbx` until it execs into the cage, the cage's own
-/// launcher afterwards (`bwrap`, or `systemd-run` where a scope is used).
-fn comm_of(pid: u32) -> String {
-    std::fs::read_to_string(format!("/proc/{pid}/comm"))
-        .unwrap_or_default()
-        .trim()
-        .to_string()
-}
-
-/// Poll until `want` holds of the pid's `comm`, and report whether it ever did.
-fn comm_settles(pid: u32, want: impl Fn(&str) -> bool) -> String {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let mut comm = comm_of(pid);
-    while !want(&comm) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        comm = comm_of(pid);
-    }
-    comm
-}
-
 /// Whether a launch keeps a live parent, and when it must.
 ///
 /// A launch with nothing host-side to outlive the cage **execs into it**: the pid stays, the
@@ -3276,21 +3257,21 @@ fn a_launch_execs_into_the_cage_unless_something_host_side_must_outlive_it() {
 
     // 1. Nothing declared: the process becomes the cage.
     let mut plain = launch("");
-    let comm = comm_settles(plain.id(), |c| c != "sbx" && !c.is_empty());
+    let execs = becomes_the_cage(plain.id());
     let _ = plain.kill();
     let _ = plain.wait();
-    assert_ne!(
-        comm, "sbx",
+    assert!(
+        execs,
         "a launch with nothing to outlive the cage execs into it"
     );
 
     // 2. A broker declared whose plugin is not installed: nothing stands up, so it execs too.
     let mut declared = launch("[broker.nosuch]\nsocket = \"/dev/null\"\n");
-    let comm = comm_settles(declared.id(), |c| c != "sbx" && !c.is_empty());
+    let execs = becomes_the_cage(declared.id());
     let _ = declared.kill();
     let _ = declared.wait();
-    assert_ne!(
-        comm, "sbx",
+    assert!(
+        execs,
         "a broker that could not start leaves nothing behind, so the launch still execs"
     );
 

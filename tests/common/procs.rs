@@ -119,6 +119,24 @@ fn real_uid(pid: i32) -> Option<u32> {
         .ok()
 }
 
+/// What the process `pid` is called right now: `sbx` until it execs into the cage, the cage's own
+/// launcher afterwards (`bwrap`, or `systemd-run` where a scope is used), and nothing once it is
+/// gone.
+pub fn comm_of(pid: u32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// Whether the `sbx` running as `pid` becomes the cage within thirty seconds: the pid goes on under
+/// the name of the cage's launcher. One that ended first did not.
+pub fn becomes_the_cage(pid: u32) -> bool {
+    wait_until(Instant::now() + Duration::from_secs(30), || {
+        !matches!(comm_of(pid).as_str(), "" | "sbx")
+    })
+}
+
 /// Poll `cond` until it is `true` or the deadline passes; returns the final value.
 pub fn wait_until(deadline: Instant, mut cond: impl FnMut() -> bool) -> bool {
     while Instant::now() < deadline {

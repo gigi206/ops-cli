@@ -6,15 +6,15 @@
 //! only confirm the detached session is a first-class registry citizen. Both launch paths are
 //! exercised under one data directory (so the base userland is provisioned once): the supervised
 //! path (a network allowlist, where the daemon hosts the filtering proxy thread) and the exec path
-//! (the default posture, where the daemon becomes bubblewrap). Skipped, not failed, where the host
-//! cannot sandbox.
+//! (no network, where nothing on the host has to outlive the cage and the daemon becomes
+//! bubblewrap). Skipped, not failed, where the host cannot sandbox.
 
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
 use common::procs::{
-    any_sleeping_for, egress_socket_exists, finish_within, kill_sleeping_for, lists_pid,
-    parse_detach_pid, pids_sleeping_for, wait_until,
+    any_sleeping_for, becomes_the_cage, comm_of, egress_socket_exists, finish_within,
+    kill_sleeping_for, lists_pid, parse_detach_pid, pids_sleeping_for, wait_until,
 };
 
 use std::path::{Path, PathBuf};
@@ -89,13 +89,15 @@ impl Drop for Cleanup {
 fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
     // Two apps so both daemon paths run under one provisioning: `sup` has a network allowlist (the
     // supervised path — the daemon hosts the proxy thread, the registered pid is the supervisor),
-    // `plain` has none (the exec path — the daemon becomes bubblewrap). The project sets
-    // `git_writable`, since a project without a repository is otherwise watched for one the cage
-    // leaves there, which keeps the daemon to look once the cage exits. The unusual sleep durations
-    // are unique fingerprints in the host process table, and unique across test *binaries* too:
-    // cargo runs the suites as concurrent processes, so a duration this file shares with another
-    // would make each one's liveness assertions read the other's cage, and each one's cleanup kill
-    // it.
+    // `plain` has no network at all (the exec path — the daemon becomes bubblewrap); the default
+    // posture filters, so it would stand a proxy up too. The project sets `git_writable`, since a
+    // project without a repository is otherwise watched for one the cage leaves there, which keeps
+    // the daemon to look once the cage exits. The unusual sleep durations are unique fingerprints
+    // in the host process table, and unique across test *binaries* too: cargo runs the suites as
+    // concurrent processes, so a duration this file shares with another would make each one's
+    // liveness assertions read the other's cage, and each one's cleanup kill it. Five minutes
+    // outlast the waits below, and bound what a test binary killed outright, which cleans nothing
+    // up, leaves behind.
     let project = TmpDir::prefixed("d", "proj");
     let data = TmpDir::prefixed("d", "data");
     let state = TmpDir::prefixed("d", "state");
@@ -104,12 +106,13 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
         "[fs]\n\
          git_writable = true\n\
          [app.sup]\n\
-         cmd = [\"sleep\", \"31351\"]\n\
+         cmd = [\"sleep\", \"300.351\"]\n\
          [app.sup.network]\n\
          mode = \"deny\"\n\
          allow = [\"cache.nixos.org\"]\n\
          [app.plain]\n\
-         cmd = [\"sleep\", \"31352\"]\n",
+         cmd = [\"sleep\", \"300.352\"]\n\
+         network = \"none\"\n",
     )
     .unwrap();
 
@@ -118,8 +121,8 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
         sandbox_probe(project.path(), data.path(), state.path())
     );
 
-    // Trust so the app's allowlist takes effect — otherwise `sup` falls back to the default posture
-    // and would not exercise the supervised path.
+    // Trust so each app's own network takes effect — otherwise both fall back to the default
+    // posture, which filters, and neither would take the exec path.
     let trusted = sbx_run(
         project.path(),
         data.path(),
@@ -137,13 +140,13 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
         state: state.path().to_path_buf(),
         project: project.path().to_path_buf(),
         pids: Vec::new(),
-        fingerprints: vec!["31351", "31352"],
+        fingerprints: vec!["300.351", "300.352"],
     };
 
     // --- The supervised path -------------------------------------------------------------------
-    // `sbx app run sup --detach` must RETURN (the teeth: a foreground launch would block until the
-    // agent exits, ~8.7h from now — so the mere fact this call completes proves detachment). It
-    // returns only once the cage is ready, so the session is real by the time we get the pid.
+    // `sbx app run sup --detach` must return while the agent runs, which is what is looked for once
+    // it has: a foreground launch returns only when its agent has exited. It returns only once the
+    // cage is ready, so the session is real by the time we get the pid.
     let started = sbx_run(
         project.path(),
         data.path(),
@@ -172,9 +175,15 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
     // The discriminating property: the launch command has already returned, yet the agent runs.
     assert!(
         wait_until(Instant::now() + Duration::from_secs(30), || {
-            any_sleeping_for("31351")
+            any_sleeping_for("300.351")
         }),
         "the detached agent never appeared — `--detach` did not start it in the background"
+    );
+    // Read with the agent running, past the point where the daemon would have become the cage.
+    assert_eq!(
+        comm_of(sup_pid),
+        "sbx",
+        "the daemon that hosts the proxy did not stay to host it"
     );
 
     // It is a first-class session: `sbx session ls` lists it.
@@ -204,14 +213,14 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
     );
     assert!(
         wait_until(Instant::now() + Duration::from_secs(10), || {
-            !any_sleeping_for("31351")
+            !any_sleeping_for("300.351")
         }),
         "the supervised cage was orphaned — stopping the supervisor did not tear it down"
     );
 
     // --- The exec path -------------------------------------------------------------------------
-    // The default posture: the daemon exec-replaces into bubblewrap (the registered pid is bwrap,
-    // pid 1 of the cage's namespace). Same detachment property, the other branch of the daemon.
+    // Without a network the daemon exec-replaces into the cage's launcher, so the registered pid is
+    // the cage's own. Same detachment property, the other branch of the daemon.
     let started = sbx_run(
         project.path(),
         data.path(),
@@ -233,9 +242,13 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
 
     assert!(
         wait_until(Instant::now() + Duration::from_secs(30), || {
-            any_sleeping_for("31352")
+            any_sleeping_for("300.352")
         }),
         "the detached exec-path agent never appeared"
+    );
+    assert!(
+        becomes_the_cage(plain_pid),
+        "a daemon with nothing to outlive the cage stayed `sbx` beside it"
     );
     let stopped = sbx_run(
         project.path(),
@@ -250,7 +263,7 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
     );
     assert!(
         wait_until(Instant::now() + Duration::from_secs(10), || {
-            !any_sleeping_for("31352")
+            !any_sleeping_for("300.352")
         }),
         "the exec-path cage was orphaned after stop"
     );
@@ -276,7 +289,7 @@ fn a_detached_session_keeps_no_descriptor_of_its_invoker() {
         state: state.path().to_path_buf(),
         project: project.path().to_path_buf(),
         pids: Vec::new(),
-        fingerprints: vec!["31353"],
+        fingerprints: vec!["300.353"],
     };
 
     let mut fds = [0 as libc::c_int; 2];
@@ -294,7 +307,7 @@ fn a_detached_session_keeps_no_descriptor_of_its_invoker() {
     // its own rather than becoming bubblewrap, whose `exec` would close the descriptor anyway.
     let mut cmd = sbx();
     cmd.args(["run", "--detach", "--net", "allow=example.com", "--"])
-        .args(["sleep", "31353"])
+        .args(["sleep", "300.353"])
         .current_dir(project.path())
         .env("XDG_DATA_HOME", data.path())
         .env("XDG_STATE_HOME", state.path())
@@ -321,7 +334,7 @@ fn a_detached_session_keeps_no_descriptor_of_its_invoker() {
     );
     assert!(
         wait_until(Instant::now() + Duration::from_secs(30), || {
-            any_sleeping_for("31353")
+            any_sleeping_for("300.353")
         }),
         "the detached agent never appeared"
     );
@@ -358,7 +371,7 @@ fn a_detached_session_keeps_no_descriptor_of_its_invoker() {
 fn a_teardown_command_is_killed_at_its_limit() {
     let started = Instant::now();
     let hung = finish_within(
-        Command::new("sleep").arg("31354"),
+        Command::new("sleep").arg("300.354"),
         Duration::from_millis(300),
     );
     assert_eq!(hung, None, "a command past its limit has no status");
@@ -368,7 +381,7 @@ fn a_teardown_command_is_killed_at_its_limit() {
         started.elapsed()
     );
     assert!(
-        pids_sleeping_for("31354").is_empty(),
+        pids_sleeping_for("300.354").is_empty(),
         "the command past its limit was left running"
     );
     let done = finish_within(&mut Command::new("true"), Duration::from_secs(5));
