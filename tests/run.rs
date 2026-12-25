@@ -278,14 +278,13 @@ fn a_descriptor_held_open_for_a_program_reaches_it() {
 
 #[test]
 fn the_cage_resolves_localhost_via_a_synthetic_hosts_file() {
-    // A hermetic cage carries no `/etc/hosts`, so the *name* `localhost` would fall through to
-    // DNS — which the empty-netns posture (Model B) has no resolver for. A tool that resolves the
-    // name to bind or reach an internal loopback server (an in-process language server, a dev
-    // server, a local MCP) then fails hard. sbx synthesises an `/etc/hosts` mapping localhost →
-    // loopback. Prove resolution with teeth in the exact failing posture (`network = "none"`, an
-    // empty netns where only `/etc/hosts` can answer): `curl -v http://localhost:1` must resolve
-    // to 127.0.0.1 (then a connection error, nothing listening), NOT report "could not resolve
-    // host". `curl` is in the base toolset.
+    // A hermetic cage carries no `/etc/hosts` of its own, so a name such as `localhost` would fall
+    // through to DNS, which an empty network namespace has no resolver for. A tool that resolves the
+    // name to bind or reach a loopback server (an in-process language server, a dev server, a local
+    // MCP) then fails. sbx synthesises an `/etc/hosts` mapping `localhost` and the cage's own
+    // hostname to loopback. Read here in the posture where nothing else can answer
+    // (`network = "none"`), through the cage's C library: a name it resolves is refused a connection
+    // at a port nobody listens on, and a name it does not is refused a lookup.
     let project = TmpDir::prefixed("r", "hosts-proj");
     let data = TmpDir::prefixed("r", "hosts-data");
     let state = TmpDir::prefixed("r", "hosts-state");
@@ -325,34 +324,51 @@ fn the_cage_resolves_localhost_via_a_synthetic_hosts_file() {
         project.path(),
         data.path(),
         state.path(),
-        &["run", "--", "cat", "/etc/hosts"],
+        &[
+            "run",
+            "--",
+            "cat",
+            "/proc/sys/kernel/hostname",
+            "/etc/hosts",
+        ],
     );
     let hosts_out = String::from_utf8_lossy(&hosts.stdout);
+    let (hostname, mapped) = hosts_out.split_once('\n').unwrap_or_default();
     assert!(
-        hosts_out.contains("127.0.0.1") && hosts_out.contains("localhost"),
+        mapped.contains("127.0.0.1") && mapped.contains("localhost"),
         "the cage's /etc/hosts must map localhost to loopback: {hosts_out}"
     );
 
-    // teeth: the NAME resolves to loopback in the empty netns (only /etc/hosts can do this here).
-    let curl = sbx_in(
+    // Asked of bash, whose `/dev/tcp` resolves through the C library: `curl` answers `localhost`
+    // itself, without opening the file. The third name is the control, one no file maps.
+    let asked = sbx_in(
         project.path(),
         data.path(),
         state.path(),
-        &["run", "--", "curl", "-sS", "-v", "http://localhost:1"],
+        &[
+            "run",
+            "--",
+            "bash",
+            "-c",
+            "export LC_ALL=C; for name; do (: <\"/dev/tcp/$name/1\"); done",
+            "bash",
+            "localhost",
+            hostname,
+            "absent.invalid",
+        ],
     );
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&curl.stdout),
-        String::from_utf8_lossy(&curl.stderr)
-    );
+    let said = String::from_utf8_lossy(&asked.stderr);
+    let refused = |name: &str| said.contains(&format!("/dev/tcp/{name}/1: Connection refused"));
     assert!(
-        combined.contains("127.0.0.1"),
-        "localhost must resolve to loopback in the cage (the /etc/hosts fix): {combined}"
+        said.contains("absent.invalid") && !refused("absent.invalid"),
+        "a name nothing maps must fail its lookup, or the two below prove nothing: {said}"
     );
-    assert!(
-        !combined.to_lowercase().contains("could not resolve"),
-        "localhost must not fail name resolution: {combined}"
-    );
+    for name in ["localhost", hostname] {
+        assert!(
+            refused(name),
+            "`{name}` must resolve to loopback in the cage: {said}"
+        );
+    }
 }
 
 #[test]
@@ -561,38 +577,19 @@ fn a_one_shot_env_override_reaches_the_cage_and_the_cli_beats_the_environment() 
     );
 }
 
-#[test]
-fn a_cage_environment_value_is_never_substituted_from_the_host() {
-    // A cage argument must reach the cage byte for byte. The launch runs the cage inside a systemd
-    // scope, and systemd substitutes variable references in the command line it is handed, against
-    // the *host* environment — so without the escaping applied when that scope is used, a `${VAR}`
-    // in a cage environment value would be replaced by the host's value (carrying a host
-    // environment value INTO the cage, which the deliberately narrow passthrough exists to prevent)
-    // and a shell expansion systemd cannot read as a name would collapse to an empty string. Both
-    // are asserted through a real launch, read back with `printenv`. Skips (never fails) when the
-    // host cannot sandbox.
-    //
-    // The teeth are host-conditional: only a launch that actually takes the scope path has anything
-    // in a position to substitute. Where no user manager can create one, the cage is launched
-    // directly, the property holds trivially, and a green run proves nothing — so that case is
-    // reported rather than left to look like coverage.
-    let project = TmpDir::prefixed("r", "nosub-proj");
-    let data = TmpDir::prefixed("r", "nosub-data");
-
-    // capability probe
-    probe_or_skip!(
-        "substitution e2e",
-        run_in(project.path(), data.path(), &["true"])
-    );
-
-    // Whether a launch takes the scope path is the launcher's own decision (`cgroup::limiter`),
-    // which `sbx doctor` reports on its resource-limits line after running a live scope, in the
-    // environment these launches inherit. A copy of that decision here would drift from it, as a
-    // check for the session bus did: the user manager is reached through `systemd/private`.
+/// The properties of the systemd scope a launch made here is placed in, as `sbx doctor` reports
+/// them, or `None` where a launch takes no scope.
+///
+/// Whether a launch takes one is the launcher's own decision (`cgroup::limiter`), which the
+/// resource-limits line of the report gives after running a live scope, in the environment these
+/// launches inherit. A copy of that decision here would drift from it: the user manager is reached
+/// through `systemd/private`, not only through the session bus. A limit is named only where the
+/// host delegates its controller.
+fn scope_properties(project: &Path, data: &Path) -> Option<String> {
     let doctor = sbx()
         .arg("doctor")
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
+        .current_dir(project)
+        .env("XDG_DATA_HOME", data)
         .output()
         .expect("spawn sbx doctor");
     let said = format!(
@@ -604,32 +601,61 @@ fn a_cage_environment_value_is_never_substituted_from_the_host() {
         said.contains("resource limits"),
         "sbx doctor must report on resource limits: {said}"
     );
-    if !said.contains("cage capped via a systemd scope") {
-        eprintln!("note: no systemd user scope on this host — the assertions below hold vacuously");
+    let (_, after) = said.split_once("cage capped via a systemd scope (")?;
+    Some(after.split_once(')')?.0.to_string())
+}
+
+#[test]
+fn what_a_cage_is_given_is_never_substituted_from_the_host() {
+    // A cage argument must reach the cage byte for byte. The launch runs the cage inside a systemd
+    // scope, and systemd can substitute variable references in the command line it is handed,
+    // against the *host* environment. Unless it is told not to, a `${VAR}` in the cage's command is
+    // replaced by the host's value, which the deliberately narrow passthrough exists to keep out,
+    // and a shell expansion systemd cannot read as a name becomes an empty string. Skips (never
+    // fails) when the host cannot sandbox, and where a launch takes no scope: nothing is then in a
+    // position to substitute, and a green run would prove nothing.
+    let project = TmpDir::prefixed("r", "nosub-proj");
+    let data = TmpDir::prefixed("r", "nosub-data");
+
+    // capability probe
+    probe_or_skip!(
+        "substitution e2e",
+        run_in(project.path(), data.path(), &["true"])
+    );
+    if scope_properties(project.path(), data.path()).is_none() {
+        skip_incapable!("skipping substitution e2e: a launch takes no systemd user scope here");
+        return;
     }
 
     // The value is read back from inside the cage; the host carries a variable of the same name so
     // a substitution would be visible rather than silently empty.
-    let read = |value: &str| -> String {
+    let read = |args: &[&str]| -> String {
         let out = sbx()
             .arg("run")
-            .args(["--env", &format!("NOSUB={value}")])
-            .args(["--", "printenv", "NOSUB"])
+            .args(args)
             .current_dir(project.path())
             .env("XDG_DATA_HOME", data.path())
             .env("SBX_HOST_ONLY_PROBE", "host-side-value")
             .output()
             .expect("spawn sbx run");
+        assert!(
+            out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
 
-    // A braced reference to a variable that exists on the host: the cage must see the reference,
-    // never the host's value.
-    assert_eq!(read("${SBX_HOST_ONLY_PROBE}"), "${SBX_HOST_ONLY_PROBE}");
-    // A bare reference opening the value — the form systemd substitutes at the start of an argument.
-    assert_eq!(read("$SBX_HOST_ONLY_PROBE"), "$SBX_HOST_ONLY_PROBE");
-    // A shell expansion, which is not a variable name at all: it must survive, not become empty.
-    assert_eq!(read("${dir%/}"), "${dir%/}");
+    // A braced reference to a variable that exists on the host; a bare reference opening the value,
+    // the form systemd substitutes at the start of an argument; and a shell expansion, which is no
+    // variable name at all.
+    for value in ["${SBX_HOST_ONLY_PROBE}", "$SBX_HOST_ONLY_PROBE", "${dir%/}"] {
+        assert_eq!(read(&["--", "printf", "%s", value]), value);
+    }
+    // An environment value does not travel on that command line. It is held to the same.
+    let value = "${SBX_HOST_ONLY_PROBE}";
+    let env = format!("NOSUB={value}");
+    assert_eq!(read(&["--env", &env, "--", "printenv", "NOSUB"]), value);
 }
 
 #[test]
@@ -10215,15 +10241,85 @@ fn an_outbound_secret_is_refused_at_the_proxy() {
     );
 }
 
-/// The cage runs inside a transient systemd scope carrying the anti-DoS resource
-/// limits. The scope is named after the launcher's pid, so the scope that names the
-/// pid this test spawned is the one this launch was placed in; finding `pids.max`
-/// equal to the configured task cap there is conclusive proof the limit landed
-/// through the full launch path — no unrelated process carries that exact value.
+/// Check that the cage of `launch`, a command that sleeps, runs under a task cap of `cap`.
 ///
-/// Read from the scope and not from the launcher's own cgroup: the supervisor stays
-/// alongside the cage rather than becoming it. Skips (does not fail) where the host
-/// cannot sandbox or has no systemd user session that delegates the pids controller.
+/// The cap is read from the host, off the scope that holds the command ([`cage_scope_tasks_max`]).
+/// It is polled until it reads `cap`, and judged on the last value it carried: a scope with another
+/// cap, or none at all where `sbx doctor` says a launch is given one, is a limit lost on its way.
+/// Skips (does not fail) where a launch is given no task cap: no systemd user scope, or a user
+/// manager that delegates no `pids` controller.
+fn assert_task_cap(what: &str, project: &Path, data: &Path, launch: &mut Command, cap: &str) {
+    if !scope_properties(project, data).is_some_and(|given| given.contains("TasksMax=")) {
+        skip_incapable!("skipping {what}: a launch is given no task cap on this host");
+        return;
+    }
+    let (mut child, said) = in_background(launch, data);
+    let mut carried = None;
+    // Long enough for a launch to reach the point where its scope exists: the capability probe
+    // primed the store, but the cage still has to be assembled before systemd has anything to place.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    common::procs::wait_until(deadline, || {
+        if let Some(value) = cage_scope_tasks_max(child.id()) {
+            carried = Some(value);
+        }
+        carried.as_deref() == Some(cap) || !matches!(child.try_wait(), Ok(None))
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(
+        carried.as_deref(),
+        Some(cap),
+        "{what}: the cage's scope does not carry the task cap it was given; the launch said: {}",
+        std::fs::read_to_string(&said).unwrap_or_default()
+    );
+}
+
+/// Start `launch` in the background with its standard error kept in a file under `data`, for a test
+/// to quote when the launch does not do what it waits for. A pipe nobody reads would stop a launch
+/// that fills it.
+fn in_background(launch: &mut Command, data: &Path) -> (std::process::Child, PathBuf) {
+    let said = data.join("background.stderr");
+    let kept = std::fs::File::create(&said).expect("create the background launch's error file");
+    let child = launch
+        .stdout(std::process::Stdio::null())
+        .stderr(kept)
+        .spawn()
+        .expect("spawn the background sbx");
+    (child, said)
+}
+
+/// Wait for the payload of the background session `agent` to satisfy `ready`, and fail once the
+/// session has ended without it or the deadline has passed: the host has just run a cage, so a session that does not come up is a
+/// defect of the launch. The failure quotes what the launch said and the processes it left.
+fn wait_for_payload(
+    what: &str,
+    agent: &mut std::process::Child,
+    said: &Path,
+    project: &Path,
+    ready: impl Fn(u32) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let session = agent.id();
+    let mut up = false;
+    common::procs::wait_until(deadline, || {
+        up = cage_payload_pid(session, project).is_some_and(&ready);
+        up || !matches!(agent.try_wait(), Ok(None))
+    });
+    if up {
+        return;
+    }
+    let left = process_tree_report(session);
+    let _ = agent.kill();
+    let _ = agent.wait();
+    panic!(
+        "{what}: the background session's payload never came up; the launch said: {}\nand left:\n{left}",
+        std::fs::read_to_string(said).unwrap_or_default()
+    );
+}
+
+/// The cage runs inside a transient systemd scope carrying the anti-DoS resource limits: with
+/// nothing configured, the built-in task cap, through the full launch path. Skips as
+/// [`assert_task_cap`] says, and where the host cannot sandbox.
 #[test]
 fn the_cage_runs_under_a_resource_limit_scope() {
     const TASK_CAP: &str = "16384"; // mirrors sandbox::cgroup::TASKS_MAX
@@ -10236,54 +10332,25 @@ fn the_cage_runs_under_a_resource_limit_scope() {
         run_in(project.path(), data.path(), &["true"])
     );
 
-    let mut child = sbx()
-        .arg("run")
-        .arg("--")
-        .args(["sleep", "5"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn sbx run");
-    let pid = child.id();
-
-    // Poll the cage's host-visible cgroup until the scope's task cap appears.
-    let mut pids_max = String::new();
-    // Long enough for a launch to reach the point where its scope exists: the probe above primes
-    // the store, but the cage still has to be assembled before systemd has anything to place.
-    for _ in 0..300 {
-        if let Some(v) = cage_scope_tasks_max(pid) {
-            pids_max = v;
-            if pids_max == TASK_CAP {
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-
-    // A match means a real `sbx run` placed the cage in a scope with the
-    // configured cap; otherwise skip (no systemd user session delegating pids).
-    if pids_max != TASK_CAP {
-        skip_incapable!(
-            "skipping resource-limit e2e: the cage is not under a task-capped scope \
-             (pids.max={pids_max:?}, empty meaning no scope of that name exists); a host whose \
-             user manager delegates no `pids` controller is the usual reason"
-        );
-    }
+    assert_task_cap(
+        "resource-limit e2e",
+        project.path(),
+        data.path(),
+        sbx()
+            .args(["run", "--", "sleep", "90"])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path()),
+        TASK_CAP,
+    );
 }
 
 /// A trusted `[limits]` override reaches the cage's scope. A project lowers the task cap to a
 /// value distinct from the built-in default, trusts it (the limits are a security field), then
 /// launches; the cage's host-visible `pids.max` equal to the *override* — not the default — is
-/// conclusive proof the config threaded through resolve → `cgroup::wrap` → the systemd scope. A
-/// leak of the default would be a real regression (panic), while no scope at all is a host skip.
+/// conclusive proof the config threaded through resolve → `cgroup::wrap` → the systemd scope.
 #[test]
 fn a_trusted_limits_override_lands_in_the_cage_scope() {
     const OVERRIDE_CAP: &str = "4096"; // distinct from the default sandbox::cgroup::TASKS_MAX (16384)
-    const DEFAULT_CAP: &str = "16384";
     let project = TmpDir::prefixed("r", "cglim-proj");
     let data = TmpDir::prefixed("r", "cglim-data");
     let state = TmpDir::prefixed("r", "cglim-state");
@@ -10321,82 +10388,91 @@ fn a_trusted_limits_override_lands_in_the_cage_scope() {
         String::from_utf8_lossy(&trusted.stderr)
     );
 
-    let mut child = sbx()
-        .arg("run")
-        .arg("--")
-        .args(["sleep", "5"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .env("XDG_STATE_HOME", state.path())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn sbx run");
-    let pid = child.id();
-
-    let mut pids_max = String::new();
-    for _ in 0..300 {
-        if let Some(v) = cage_scope_tasks_max(pid) {
-            pids_max = v;
-            if pids_max == OVERRIDE_CAP {
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-
-    if pids_max != OVERRIDE_CAP {
-        // The default leaking through means the scope applied but the override did not — a real
-        // regression in the config→cgroup threading, so fail. Any other value (or none) is the
-        // host having no systemd user session that delegates the pids controller — skip.
-        assert_ne!(
-            pids_max, DEFAULT_CAP,
-            "the cage ran under the default task cap, not the trusted override {OVERRIDE_CAP} — \
-             the `[limits]` override did not thread through to the scope"
-        );
-        skip_incapable!(
-            "skipping limits-override e2e: the cage is not under a task-capped scope \
-             (pids.max={pids_max:?}, empty meaning no scope of that name exists); a host whose \
-             user manager delegates no `pids` controller is the usual reason"
-        );
-    }
+    assert_task_cap(
+        "limits-override e2e",
+        project.path(),
+        data.path(),
+        sbx_session_in(project.path(), data.path(), state.path())
+            .args(["run", "--", "sleep", "90"]),
+        OVERRIDE_CAP,
+    );
 }
 
-/// A trusted `[seccomp] allow` relaxation threads through the real launch path — the
-/// config → spec → `memfds(&policy)` → bwrap `--add-seccomp-fd` chain a `build_spec` unit test
-/// cannot cover (it never invokes bwrap with the compiled filters). The kernel *enforcement* of a
-/// fine-grained lift is proven in `src/sandbox/seccomp.rs`'s real-cage tests; this proves the
-/// relaxed filters still compile, load, and launch a working cage through `sbx run` — a
-/// non-regression that a `[seccomp]` config never breaks a launch.
+/// Every call the denylist answers with `ENOSYS`. That action has a filter of its own, which a
+/// launch loads only while a call is left in it, so lifting all of them shows as one filter fewer.
+const EVERY_ENOSYS_CALL: &str = "clone3,open_tree,open_tree_attr,move_mount,fsopen,fsconfig,\
+                                 fsmount,fspick,mount_setattr";
+
+/// A seccomp relaxation reaches the filters the cage runs under, from a trusted `[seccomp] allow`
+/// and from the one-shot `--seccomp` alike: the config → spec → `memfds(&policy)` → bwrap
+/// `--add-seccomp-fd` chain a `build_spec` unit test cannot cover.
+///
+/// Read off the number of filters the cage's own process carries ([`EVERY_ENOSYS_CALL`]), against
+/// the number it carries with the relaxation withheld. A cage under the whole denylist runs every
+/// base tool, so a command that merely succeeds says nothing of whether the relaxation arrived. What
+/// a filter then allows is proven in `src/sandbox/seccomp.rs`'s real-cage tests.
 #[test]
-fn a_trusted_seccomp_relaxation_launches_a_working_cage() {
+fn a_seccomp_relaxation_reaches_the_filters_of_the_cage() {
     let project = TmpDir::prefixed("r", "sec-proj");
     let data = TmpDir::prefixed("r", "sec-data");
     let state = TmpDir::prefixed("r", "sec-state");
 
-    // A relaxation mixing a whole-syscall lift (comma-separated in one string) and a fine-grained
-    // selector — the union of both must thread through. `[seccomp]` is a security field, so it
-    // applies only after `sbx trust`.
+    // Whole-syscall lifts comma-separated in one string beside a fine-grained selector: the union
+    // of both must thread through. `[seccomp]` is a security field, so it applies only after
+    // `sbx trust`.
     std::fs::write(
         project.path().join(".sbx.toml"),
-        b"[seccomp]\nallow = [\"ptrace,perf_event_open\", \"clone:newns\"]\n",
+        format!("[seccomp]\nallow = [\"{EVERY_ENOSYS_CALL}\", \"clone:newns\"]\n"),
     )
     .unwrap();
+    let count = "id -un; awk '/^Seccomp_filters:/{print $2}' /proc/self/status";
+    let filters = |out: &Output| -> u32 {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let filters = stdout
+            .strip_prefix("sandbox\n")
+            .and_then(|count| count.trim().parse().ok());
+        filters.unwrap_or_else(|| {
+            panic!(
+                "the cage must run as its own identity and count its filters: {stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    };
 
-    // Capability probe (also seeds the base userland); skip if the host cannot sandbox.
-    probe_or_skip!(
+    // Capability probe (also seeds the base userland), and the count with the project's relaxation
+    // withheld for want of trust.
+    let withheld = probe_or_skip!(
         "seccomp-relaxation e2e",
         sbx_in(
             project.path(),
             data.path(),
             state.path(),
-            &["run", "--", "true"],
+            &["run", "--", "sh", "-c", count],
         )
     );
+    let whole = filters(&withheld);
 
-    // Trust the project so its `[seccomp]` relaxation applies.
+    // The one-shot flag is trusted by invocation, so it applies while the project's own is withheld.
+    let flagged = sbx_in(
+        project.path(),
+        data.path(),
+        state.path(),
+        &[
+            "run",
+            "--seccomp",
+            EVERY_ENOSYS_CALL,
+            "--",
+            "sh",
+            "-c",
+            count,
+        ],
+    );
+    assert_eq!(
+        filters(&flagged) + 1,
+        whole,
+        "`--seccomp` must reach the cage's filters"
+    );
+
     let trusted = sbx_in(
         project.path(),
         data.path(),
@@ -10408,24 +10484,16 @@ fn a_trusted_seccomp_relaxation_launches_a_working_cage() {
         "sbx trust failed: {}",
         String::from_utf8_lossy(&trusted.stderr)
     );
-
-    // The relaxed cage launches and runs `id` to success — the policy threaded to the real bwrap
-    // invocation, the modified filters loaded, and the synthetic identity resolves (hermetic).
-    let out = sbx_in(
+    let configured = sbx_in(
         project.path(),
         data.path(),
         state.path(),
-        &["run", "--", "id"],
+        &["run", "--", "sh", "-c", count],
     );
-    assert!(
-        out.status.success(),
-        "a trusted seccomp relaxation must launch a working cage; stderr:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("(sandbox)"),
-        "the relaxed cage must run hermetically as the synthetic identity:\n{}",
-        String::from_utf8_lossy(&out.stdout)
+    assert_eq!(
+        filters(&configured) + 1,
+        whole,
+        "a trusted `[seccomp] allow` must reach the cage's filters"
     );
 }
 
@@ -10963,9 +11031,11 @@ fn a_program_held_open_for_writing_is_waited_out_before_a_launch() {
 /// itself, so a refusal below cannot come from a tool that fails on everything. `uid=0` proves the
 /// namespace mapped root.
 ///
-/// The launch goes through a copy of the host's bwrap, because `/usr/bin/bwrap` attaches to the
-/// AppArmor profile on Ubuntu, whose denial follows the cage and would refuse the `uid_map` write
-/// before anything here was tried. Skips where the host refuses that namespace anyway.
+/// The script succeeds whatever became of the namespace, so a refusal is read below and not taken
+/// by the probe for a host that cannot sandbox. The launch goes through a copy of the host's bwrap,
+/// because `/usr/bin/bwrap` attaches to the AppArmor profile on Ubuntu, whose denial follows the
+/// cage and would refuse the `uid_map` write before anything here was tried. Skips where the host
+/// refuses that namespace anyway.
 #[test]
 fn a_nested_namespace_cannot_unmount_what_the_cage_mounted() {
     let Some(bwrap) = common::bwrap_on_path() else {
@@ -10985,7 +11055,7 @@ fn a_nested_namespace_cannot_unmount_what_the_cage_mounted() {
         mkdir -p "$HOME/own" && mount -t tmpfs t "$HOME/own" && umount "$HOME/own" \
             && echo OWN-UNMOUNTED
         umount -l "$PWD/k.key"; echo "unmount=$?"
-        echo "read=$(cat k.key)"'"#;
+        echo "read=$(cat k.key)"' || true"#;
     let out = probe_or_skip!(
         "nested unmount e2e",
         sbx_session_in(project.path(), data.path(), state.path())
@@ -11008,6 +11078,23 @@ fn a_nested_namespace_cannot_unmount_what_the_cage_mounted() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     if !stdout.contains("uid=0") {
+        // The same namespace, under the same bubblewrap and no filter of sbx's: refused there too,
+        // the refusal is the host's.
+        let host = common::program_in("unshare", &std::env::var_os("PATH").unwrap_or_default());
+        let host_allows = host.is_some_and(|unshare| {
+            Command::new(&stand_in)
+                .args(["--dev-bind", "/", "/"])
+                .arg(unshare)
+                .args(["-Urm", "id", "-u"])
+                .output()
+                .is_ok_and(|out| out.stdout.starts_with(b"0\n"))
+        });
+        assert!(
+            !host_allows,
+            "the host allows the nested namespace and the cage refused it, with `--seccomp` lifting \
+             the calls that make one:\n{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         skip_incapable!("skipping nested unmount e2e: the host refused the nested namespace");
         return;
     }
@@ -11025,19 +11112,12 @@ fn a_nested_namespace_cannot_unmount_what_the_cage_mounted() {
     );
 }
 
-/// The one-shot `--device` / `--seccomp` security overrides reach the cage — the CLI
-/// flag→collect→`apply_override`→build_spec→bwrap thread a config-file e2e cannot reach. Two arms,
-/// which build_spec consumes differently:
-///   - `--device`: measurable teeth. The SAME project (no trusted `[devices]`) leaves the device
-///     ABSENT without the flag and PRESENT with it → the grant threads to a real `--dev-bind-try`,
-///     and applies with NO `sbx trust` (trusted **by invocation**).
-///   - `--seccomp`: threading coverage. The grant launch also carries `--seccomp ptrace`, so an
-///     override-sourced `SeccompPolicy` threads through the real launch path
-///     (`apply_override` → `cfg.seccomp` → `build_spec` → `with_seccomp` → `memfds` →
-///     `--add-seccomp-fd`); a malformed policy from the union/apply would fail here. Kernel
-///     *enforcement* of the relaxation is proven separately in `seccomp.rs` real-cage tests on a
-///     byte-identical policy — no base tool triggers a denied syscall distinguishably, so this arm is
-///     threading, not enforcement.
+/// The one-shot `--device` override reaches the cage — the CLI
+/// flag→collect→`apply_override`→build_spec→bwrap thread a config-file e2e cannot reach. The SAME
+/// project (no trusted `[devices]`) leaves the device ABSENT without the flag and PRESENT with it →
+/// the grant threads to a real `--dev-bind-try`, and applies with NO `sbx trust` (trusted **by
+/// invocation**). `--seccomp` rides the same launch, so two security overrides are given together;
+/// that its relaxation arrives is [`a_seccomp_relaxation_reaches_the_filters_of_the_cage`]'s.
 ///
 /// Skips if the host cannot sandbox or no candidate device exists.
 #[test]
@@ -11072,9 +11152,7 @@ fn a_typed_one_shot_security_override_reaches_the_cage() {
         String::from_utf8_lossy(&probe.stdout)
     );
 
-    // The one-shot grants — trusted by invocation, so they apply with NO `sbx trust`. `--seccomp
-    // ptrace` rides the same launch: its success proves the override's seccomp policy threaded to a
-    // valid filter (a union/apply bug corrupting the policy would fail `memfds`/`--add-seccomp-fd`).
+    // The one-shot grants — trusted by invocation, so they apply with NO `sbx trust`.
     let out = sbx_in(
         project.path(),
         data.path(),
@@ -11108,12 +11186,9 @@ fn a_typed_one_shot_security_override_reaches_the_cage() {
 /// consumes the limits. An inline `[app.cap]` caps tasks below the default; after trust, `sbx app
 /// cap` runs `sleep`, and the cage's host-visible `pids.max` equal to the *app override* — not the
 /// default — proves the overlay threaded resolve → merge_app → `cgroup::wrap` → the systemd scope.
-/// The default leaking through would be a real regression in that threading (panic); no scope at
-/// all is a host without a pids-delegating systemd session (skip).
 #[test]
 fn a_trusted_app_limits_override_lands_in_the_cage_scope() {
     const OVERRIDE_CAP: &str = "2048"; // distinct from the default (16384) and the baseline e2e's 4096
-    const DEFAULT_CAP: &str = "16384";
     let project = TmpDir::prefixed("r", "applim-proj");
     let data = TmpDir::prefixed("r", "applim-data");
     let state = TmpDir::prefixed("r", "applim-state");
@@ -11122,7 +11197,7 @@ fn a_trusted_app_limits_override_lands_in_the_cage_scope() {
     // security field, so the app must be trusted for the cap to apply.
     std::fs::write(
         project.path().join(".sbx.toml"),
-        b"[app.cap]\ncmd = [\"sleep\", \"5\"]\n[app.cap.limits]\ntasks_max = 2048\n",
+        b"[app.cap]\ncmd = [\"sleep\", \"90\"]\n[app.cap.limits]\ntasks_max = 2048\n",
     )
     .unwrap();
 
@@ -11150,44 +11225,13 @@ fn a_trusted_app_limits_override_lands_in_the_cage_scope() {
         String::from_utf8_lossy(&trusted.stderr)
     );
 
-    let mut child = sbx()
-        .arg("app")
-        .arg("run")
-        .arg("cap")
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .env("XDG_STATE_HOME", state.path())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn sbx app");
-    let pid = child.id();
-
-    let mut pids_max = String::new();
-    for _ in 0..300 {
-        if let Some(v) = cage_scope_tasks_max(pid) {
-            pids_max = v;
-            if pids_max == OVERRIDE_CAP {
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-
-    if pids_max != OVERRIDE_CAP {
-        assert_ne!(
-            pids_max, DEFAULT_CAP,
-            "the app cage ran under the default task cap, not the trusted app override \
-             {OVERRIDE_CAP} — the app `[limits]` overlay did not thread through merge_app to the scope"
-        );
-        skip_incapable!(
-            "skipping app-limits e2e: the cage is not under a task-capped scope \
-             (pids.max={pids_max:?}, empty meaning no scope of that name exists); a host whose \
-             user manager delegates no `pids` controller is the usual reason"
-        );
-    }
+    assert_task_cap(
+        "app-limits e2e",
+        project.path(),
+        data.path(),
+        sbx_session_in(project.path(), data.path(), state.path()).args(["app", "run", "cap"]),
+        OVERRIDE_CAP,
+    );
 }
 
 /// A typed one-shot `--limit` reaches the cage's scope — no project config, no trust: the override
@@ -11198,7 +11242,6 @@ fn a_trusted_app_limits_override_lands_in_the_cage_scope() {
 #[test]
 fn a_typed_one_shot_limit_flag_lands_in_the_cage_scope() {
     const OVERRIDE_CAP: &str = "8192"; // distinct from the default TASKS_MAX (16384)
-    const DEFAULT_CAP: &str = "16384";
     let project = TmpDir::prefixed("r", "cgtyped-proj");
     let data = TmpDir::prefixed("r", "cgtyped-data");
     let state = TmpDir::prefixed("r", "cgtyped-state");
@@ -11215,46 +11258,20 @@ fn a_typed_one_shot_limit_flag_lands_in_the_cage_scope() {
         )
     );
 
-    let mut child = sbx()
-        .args(["run", "--limit", "tasks_max=8192", "--"])
-        .args(["sleep", "5"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .env("XDG_STATE_HOME", state.path())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn sbx run");
-    let pid = child.id();
-
-    let mut pids_max = String::new();
-    for _ in 0..300 {
-        if let Some(v) = cage_scope_tasks_max(pid) {
-            pids_max = v;
-            if pids_max == OVERRIDE_CAP {
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-
-    if pids_max != OVERRIDE_CAP {
-        // The default leaking through means the scope applied but the typed flag did not — a real
-        // regression in the flag→collect→cgroup threading, so fail. Any other value (or none) is the
-        // host having no systemd user session that delegates the pids controller — skip.
-        assert_ne!(
-            pids_max, DEFAULT_CAP,
-            "the cage ran under the default task cap, not the typed `--limit tasks_max=8192` — the \
-             typed one-shot flag did not thread through to the scope"
-        );
-        skip_incapable!(
-            "skipping typed-limit e2e: the cage is not under a task-capped scope \
-             (pids.max={pids_max:?}, empty meaning no scope of that name exists); a host whose \
-             user manager delegates no `pids` controller is the usual reason"
-        );
-    }
+    assert_task_cap(
+        "typed-limit e2e",
+        project.path(),
+        data.path(),
+        sbx_session_in(project.path(), data.path(), state.path()).args([
+            "run",
+            "--limit",
+            "tasks_max=8192",
+            "--",
+            "sleep",
+            "90",
+        ]),
+        OVERRIDE_CAP,
+    );
 }
 
 /// Whether a daemon on the host session bus owns `org.freedesktop.Notifications`.
@@ -11283,51 +11300,40 @@ fn host_serves_notifications() -> bool {
         .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("true"))
 }
 
-/// The `pids.max` of the transient scope a launch was placed in, or `None` while no such scope is
-/// there to read.
+/// The `pids.max` of the scope around the `sleep` that `launcher` runs in its cage, or `None` while
+/// there is no such command, or no scope of this launcher's around it.
 ///
 /// Read from the scope rather than from the launcher's own cgroup, because `sbx run` does not
 /// become the cage: the supervisor stays alongside it holding the egress proxy and the brokers, so
-/// its cgroup is the one the test itself runs in and carries whatever cap that has. Reading it
-/// reported the host's `pids.max` and the tests concluded the host delegated nothing, on a host
-/// where the scope existed and carried the cap.
+/// its cgroup is the one the test itself runs in and carries whatever cap that has.
 ///
-/// The scope is found by name, not by walking for a descendant: `sandbox::naming::scope_unit`
-/// builds it as `sbx-<slug>-<pid>.scope` from the launcher's pid, which is the pid the caller
-/// already holds, while a launch has more than one `bwrap` alive at once and only one of them is
-/// the cage.
+/// The scope is reached from the command, by the cgroup the kernel says it is in, and not by its
+/// name. One launcher stands up several cages, the update of the project's store and a pool install
+/// among them, and each runs in a scope whose name ends on that launcher's pid
+/// (`sandbox::naming::scope_unit`), under the same limits: the first one found may not be the
+/// session's.
 fn cage_scope_tasks_max(launcher: u32) -> Option<String> {
-    fn find(dir: &Path, suffix: &str, depth: usize) -> Option<PathBuf> {
-        if depth == 0 {
-            return None;
+    let children = proc_children();
+    let mut queue = vec![launcher];
+    while let Some(pid) = queue.pop() {
+        queue.extend(children.get(&pid).into_iter().flatten());
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        if comm.trim_end() != "sleep" {
+            continue;
         }
-        for entry in std::fs::read_dir(dir).ok()?.flatten() {
-            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            let path = entry.path();
-            let named = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("sbx-") && n.ends_with(suffix));
-            if named {
-                return Some(path);
-            }
-            if let Some(hit) = find(&path, suffix, depth - 1) {
-                return Some(hit);
-            }
-        }
-        None
+        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let path = cgroup.lines().find_map(|line| line.strip_prefix("0::/"))?;
+        let ours = format!("-{launcher}.scope");
+        let below = Path::new("/sys/fs/cgroup").join(path);
+        let scope = below.ancestors().find(|dir| {
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("sbx-") && name.ends_with(&ours))
+        })?;
+        let cap = std::fs::read_to_string(scope.join("pids.max")).ok()?;
+        return Some(cap.trim().to_string());
     }
-
-    let scope = find(
-        Path::new("/sys/fs/cgroup"),
-        &format!("-{launcher}.scope"),
-        8,
-    )?;
-    std::fs::read_to_string(scope.join("pids.max"))
-        .ok()
-        .map(|v| v.trim().to_string())
+    None
 }
 
 /// The session's payload once it runs: the first descendant of `session_pid` that
@@ -11447,10 +11453,9 @@ fn process_tree_report(root: u32) -> String {
 /// owns the real-cage *enforcement* tests, on the identical baseline policy this path installs). So
 /// the teeth here are re-application + live-cage, not enforcement.
 ///
-/// Skips (never fails) where the host cannot sandbox or the cage does not come up.
+/// Skips (never fails) where the host cannot sandbox.
 #[test]
 fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
-    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     // A distinctive token the agent writes into the cage /tmp; it appears in the joined shell's
@@ -11470,19 +11475,19 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
 
     // A background agent: write the marker into the cage's own /tmp, then sleep so the cage stays
     // alive to be attached. `child.id()` is the session pid `sbx session ls`/`sbx session attach` use.
-    let mut agent = sbx()
-        .args(["run", "--"])
-        .args([
-            "sh",
-            "-c",
-            &format!("echo {MARKER} > /tmp/attach-marker; exec sleep 120"),
-        ])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the background sbx run");
+    let (mut agent, said) = in_background(
+        sbx()
+            .args([
+                "run",
+                "--",
+                "sh",
+                "-c",
+                &format!("echo {MARKER} > /tmp/attach-marker; exec sleep 120"),
+            ])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path()),
+        data.path(),
+    );
     let session_pid = agent.id();
 
     // Wait for the marker itself, not for the namespaces. The namespaces exist as soon as bubblewrap
@@ -11490,29 +11495,13 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
     // still populating its store for this launch, the gap between the two is seconds. Attaching in
     // that gap reads an empty `/tmp` and reports a true join of the running cage as a failure to
     // join it, which is the opposite of what this test exists to say. The cage's own view is
-    // readable through the `/proc/<pid>/root` of any process inside it.
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let mut inside = None;
-    while Instant::now() < deadline {
-        inside = cage_payload_pid(session_pid, project.path());
-        // `metadata` rather than a read: the file exists before its bytes land, and what this wait
-        // needs to know is that the payload has started writing, not what it wrote. The joined
-        // shell's own `cat` is what reads it, and `echo` is one write.
-        if inside.is_some_and(|pid| {
-            std::fs::metadata(format!("/proc/{pid}/root/tmp/attach-marker")).is_ok()
-        }) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    if inside.is_none() {
-        let _ = agent.kill();
-        let _ = agent.wait();
-        skip_incapable!(
-            "skipping attach e2e: the background cage never came up (userns not created)"
-        );
-        return;
-    }
+    // readable through the `/proc/<pid>/root` of any process inside it. `metadata` rather than a
+    // read: the file exists before its bytes land, and what this wait needs to know is that the
+    // payload has started writing, not what it wrote. The joined shell's own `cat` is what reads it,
+    // and `echo` is one write.
+    wait_for_payload("attach e2e", &mut agent, &said, project.path(), |pid| {
+        std::fs::metadata(format!("/proc/{pid}/root/tmp/attach-marker")).is_ok()
+    });
 
     // Drive `sbx session attach` through a pty (it needs a real terminal on stdin), exactly like the
     // interactive `sbx run` supervisor test.
@@ -11577,11 +11566,10 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
 ///    reads `Seccomp: 2` with both filters, `NoNewPrivs: 1`, empty `CapEff` — the same `CONFINE` the
 ///    pty attach asserts, proving the non-pty path re-applies the cage's confinement just as tightly.
 ///
-/// Skips (never fails) where the host cannot sandbox or the cage does not come up.
+/// Skips (never fails) where the host cannot sandbox.
 #[test]
 fn sbx_attach_runs_a_command_inheriting_stdio_and_propagating_status() {
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
 
     const MARKER: &str = "ATTACH-CMD-4b81de20";
     // Assembled at runtime from /proc inside the joined command, so it cannot leak in from the argv.
@@ -11597,39 +11585,25 @@ fn sbx_attach_runs_a_command_inheriting_stdio_and_propagating_status() {
 
     // A background agent writes the marker into the cage's own /tmp, then sleeps so the cage stays
     // alive to be attached. `child.id()` is the session pid `sbx session attach` uses.
-    let mut agent = sbx()
-        .args(["run", "--"])
-        .args([
-            "sh",
-            "-c",
-            &format!("echo {MARKER} > /tmp/attach-cmd-marker; exec sleep 120"),
-        ])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the background sbx run");
+    let (mut agent, said) = in_background(
+        sbx()
+            .args([
+                "run",
+                "--",
+                "sh",
+                "-c",
+                &format!("echo {MARKER} > /tmp/attach-cmd-marker; exec sleep 120"),
+            ])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path()),
+        data.path(),
+    );
     let session_pid = agent.id();
 
     // Wait for the marker in the payload's own /tmp, which the payload writes before `exec sleep`.
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let mut inside = None;
-    while Instant::now() < deadline {
-        inside = cage_payload_pid(session_pid, project.path());
-        if inside.is_some_and(|pid| {
-            std::fs::metadata(format!("/proc/{pid}/root/tmp/attach-cmd-marker")).is_ok()
-        }) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    if inside.is_none() {
-        let _ = agent.kill();
-        let _ = agent.wait();
-        skip_incapable!("skipping attach-cmd e2e: the background cage's payload never came up");
-        return;
-    }
+    wait_for_payload("attach-cmd e2e", &mut agent, &said, project.path(), |pid| {
+        std::fs::metadata(format!("/proc/{pid}/root/tmp/attach-cmd-marker")).is_ok()
+    });
 
     // Every attach below sets stdin to a non-terminal (`Stdio::null()`), so all take the direct
     // inherited-stdio path — the one an interactive shell could not reach.
@@ -11718,7 +11692,6 @@ fn sbx_attach_runs_a_command_inheriting_stdio_and_propagating_status() {
 /// shell escaped the cage's pid namespace). Skips where the host cannot sandbox.
 #[test]
 fn ending_a_session_kills_a_shell_attached_to_it() {
-    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     let project = TmpDir::prefixed("r", "attachkill-proj");
@@ -11731,26 +11704,18 @@ fn ending_a_session_kills_a_shell_attached_to_it() {
     );
 
     // A background agent to attach to.
-    let mut agent = sbx()
-        .args(["run", "--", "sleep", "120"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the background sbx run");
+    let (mut agent, said) = in_background(
+        sbx()
+            .args(["run", "--", "sleep", "120"])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path()),
+        data.path(),
+    );
     let session_pid = agent.id();
 
-    let deadline = Instant::now() + Duration::from_secs(90);
-    while cage_payload_pid(session_pid, project.path()).is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    if cage_payload_pid(session_pid, project.path()).is_none() {
-        let _ = agent.kill();
-        let _ = agent.wait();
-        skip_incapable!("skipping attach-kill e2e: the background cage's payload never came up");
-        return;
-    }
+    wait_for_payload("attach-kill e2e", &mut agent, &said, project.path(), |_| {
+        true
+    });
 
     // Attach a shell under a pty.
     let attach_under_pty = || -> (std::process::Child, common::pty::Pty) {

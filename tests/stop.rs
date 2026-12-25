@@ -137,13 +137,10 @@ fn stop_takes_the_name_the_listing_leads_with() {
     let state = TmpDir::prefixed("s", "byname-state");
     let _sweep = FingerprintCleanup(vec!["31344"]);
 
-    if !sandbox_probe(project.path(), data.path(), state.path())
-        .status
-        .success()
-    {
-        skip_incapable!("skipping stop-by-name e2e: host cannot sandbox");
-        return;
-    }
+    probe_or_skip!(
+        "stop-by-name e2e",
+        sandbox_probe(project.path(), data.path(), state.path())
+    );
 
     let started = sbx_run(
         project.path(),
@@ -156,14 +153,14 @@ fn stop_takes_the_name_the_listing_leads_with() {
         "the detached run must start: {}",
         String::from_utf8_lossy(&started.stderr)
     );
+    let said = String::from_utf8_lossy(&started.stderr);
     let Some(pid) = parse_detach_pid(&started.stderr) else {
-        skip_incapable!("skipping stop-by-name e2e: the detached run printed no session pid");
-        return;
+        panic!("the detached run printed no session pid: {said}");
     };
-    if wait_for_session(data.path(), pid, Instant::now() + Duration::from_secs(20)).is_none() {
-        skip_incapable!("skipping stop-by-name e2e: the session never registered");
-        return;
-    }
+    assert!(
+        wait_for_session(data.path(), pid, Instant::now() + Duration::from_secs(60)).is_some(),
+        "the detached session never registered: {said}"
+    );
 
     // The name as the operator reads it: the first column of the listing's one data row.
     let listed = sbx_run(
@@ -305,7 +302,10 @@ fn stop_tears_down_a_supervised_app_session() {
     );
 
     // Launch the app in the background: under the allowlist it registers a session whose pid is the
-    // supervisor and supervises the cage running `sleep`.
+    // supervisor and supervises the cage running `sleep`. What it says is kept for the failures
+    // below: the host has just run a cage, so a session that does not come up is the launch's own.
+    let kept = data.path().join("app.stderr");
+    let said = || std::fs::read_to_string(&kept).unwrap_or_default();
     let mut agent = KillOnDrop(
         sbx()
             .args(["app", "run", "probe"])
@@ -314,16 +314,17 @@ fn stop_tears_down_a_supervised_app_session() {
             .env("XDG_STATE_HOME", state.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&kept).expect("create the app's error file"))
             .spawn()
             .expect("spawn sbx app probe"),
     );
     let pid = agent.0.id();
 
-    if wait_for_session(data.path(), pid, Instant::now() + Duration::from_secs(60)).is_none() {
-        skip_incapable!("skipping sbx stop supervised e2e: the app session never registered");
-        return;
-    }
+    assert!(
+        wait_for_session(data.path(), pid, Instant::now() + Duration::from_secs(60)).is_some(),
+        "the app session never registered: {}",
+        said()
+    );
 
     // Confirm this is genuinely the supervised path (the only one with the egress proxy), so the
     // teardown assertion below is testing what it claims to.
@@ -333,12 +334,13 @@ fn stop_tears_down_a_supervised_app_session() {
     );
 
     // Precondition with teeth: the in-cage `sleep` is actually running before we stop.
-    if !wait_until(Instant::now() + Duration::from_secs(30), || {
-        any_sleeping_for("31337")
-    }) {
-        skip_incapable!("skipping sbx stop supervised e2e: the cage's sleep never started");
-        return;
-    }
+    assert!(
+        wait_until(Instant::now() + Duration::from_secs(30), || {
+            any_sleeping_for("31337")
+        }),
+        "the cage's sleep never started: {}",
+        said()
+    );
 
     // Stop the session by its pid.
     let stopped = sbx_run(
