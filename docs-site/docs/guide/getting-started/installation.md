@@ -74,16 +74,18 @@ It describes the binary whose SHA-256 and SHA-512 it gives, and lists:
 
 - the Rust crates linked into `sbx`, and, with the scope `excluded`, those that only take part in
   building it;
-- the C code linked into it: AWS-LC, musl, the unwinder and the compiler runtime;
-- the Rust standard library and the crates inside it;
+- the libraries linked into it: AWS-LC, musl, zig's own C functions, the unwinder and the compiler
+  runtime;
+- the Rust standard library, the crates inside it and, on ARM, the part of LLVM's compiler runtime
+  it carries;
 - the `nix` and `bwrap` engines, the two helpers, the mise plugin and the fonts it embeds;
 - with the scope `optional`, what the first launch fetches. That is not in the binary, and its
   versions are those of the nixpkgs revisions the machine has locked, which
   [`sbx upgrade`](../cli/upgrade) moves.
 
-A release whose SBOM leaves out a crate, an embedded file or a C library `sbx` links is not
-published. The build compares the file with the packages cargo compiled, the files the compiler read
-and the bytes of the binary, and stops on a difference.
+A release whose SBOM leaves out a crate, an embedded file or a library `sbx` links is not published.
+The build compares the file with the packages cargo compiled, the files the compiler read, the
+objects the linker kept and the bytes of the binary, and stops on a difference.
 
 What the build cannot establish, the file says:
 

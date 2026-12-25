@@ -27,6 +27,45 @@ PROGRAM = b"\x7fELF\x02\x01\x01"
 HELPERS = {"sbx-proc-shim": PROGRAM + b" shim", "sbx-cgroup-leaf": PROGRAM + b" leaf"}
 FONT = b"a font someone else drew"
 COMPILERS = {"rustc version 1.0.0", "clang version 2.0.0"}
+GCC = "GCC: (GNU) 3.0.0"
+TOOLCHAINS = ("rust-std", "musl", "libzigc", "libunwind", "compiler-rt")
+CRATES = f"/t/{TARGET}/release/build/sbx/0a1b/out/rustc0a1b"
+RUST = f"/home/me/.rustup/toolchains/1.0.0/lib/rustlib/{TARGET}/lib"
+BUILTINS = f"{RUST}/libcompiler_builtins-0a1b.rlib"
+
+
+def zig(name):
+    return f"/cache/zig/o/{'0a1b' * 8}/{name}"
+
+
+# What the linker kept: the objects rustc compiled, one C library, and what the toolchains link.
+KEPT = [
+    f"/t/{TARGET}/release/build/sbx/0a1b/out/sbx-0a1b.sbx.0a1b-cgu.0.rcgu.o",
+    f"{CRATES}/libaws_lc_sys-0a1b.rlib(0a1b-bcm.o)",
+    f"{BUILTINS}(compiler_builtins-0a1b.compiler_builtins.0a1b-cgu.007.rcgu.o)",
+    zig("crt1.o"),
+    zig("libc.a(/cache/zig/o/0a1b/memchr.o)"),
+    zig("libzigc.a(/cache/zig/o/0a1b/zigc_zcu.o)"),
+    zig("libunwind.a(/cache/zig/o/0a1b/libunwind.o)"),
+    zig("libcompiler_rt.a(/cache/zig/o/0a1b/compiler_rt_zcu.o)"),
+]
+
+
+def link_map(kept, package, kind="bin"):
+    """The message rustc reports the map in, with rows that name no file: a section, a symbol."""
+    rows = [
+        "linker stdout:              VMA              LMA     Size Align Out     In      Symbol",
+        "         1000238          1000238     34c0     4 .text",
+        *(f"         1000238          1000238       2c     4         {it}:(.text.f)" for it in kept),
+        "         1000264          1000264       10     4                 a::symbol",
+        "         1000274          1000274       10     4         <internal>:(.comment)",
+    ]
+    return {
+        "reason": "compiler-message",
+        "package_id": package,
+        "target": {"kind": [kind]},
+        "message": {"message": "\n".join(rows)},
+    }
 
 
 def artifact(package, kind="lib", target=TARGET):
@@ -67,6 +106,7 @@ class Checked(unittest.TestCase):
             artifact(f"path+file://{self.root}/sbx#0.1.0", kind="bin"),
             self.build_script(f"{REGISTRY}#aws-lc-sys@2.0.0", ["static=crypto"]),
             self.build_script(f"path+file://{self.root}/sbx#0.1.0", []),
+            link_map(KEPT, f"path+file://{self.root}/sbx#0.1.0"),
             {"reason": "build-finished", "success": True},
         ]
         self.document = self.describe()
@@ -102,7 +142,7 @@ class Checked(unittest.TestCase):
             sbom.component("library", "aws_lc", "AWS-LC", None, **licensed),
             *(
                 sbom.component("library", ref, ref, "1.0", **licensed)
-                for ref in ("rust-std", "musl", "libunwind", "compiler-rt")
+                for ref in TOOLCHAINS
             ),
             sbom.component(
                 "file", "font", "A Font", "1.0", hashes=sbom.sha256_of(FONT), **licensed
@@ -137,6 +177,7 @@ class Checked(unittest.TestCase):
         return [
             *sbom.check_crates(self.document, build),
             *sbom.check_c_libraries(self.document, build),
+            *sbom.check_toolchains(self.document, build),
             *sbom.check_files(self.document, self.binary, self.files, self.root),
             *sbom.check_compilers(self.document, self.signed),
             *sbom.check_graph(self.document, self.binary),
@@ -149,6 +190,19 @@ class Checked(unittest.TestCase):
         self.document["components"] = [
             one for one in self.document["components"] if one["bom-ref"] != ref
         ]
+
+    def keep(self, *objects):
+        """Have the linker keep `objects`, and nothing else."""
+        self.messages[-2] = link_map(objects, self.messages[-2]["package_id"])
+
+    def describe_rust_compiler_rt(self):
+        one = sbom.component(
+            "library", sbom.RUST_COMPILER_RT, "compiler-rt", "3.0", licenses=sbom.expression("MIT")
+        )
+        one["properties"] = [sbom.prop("sbx:compiled-by", GCC)]
+        self.component("rust-std")["components"] = [one]
+        self.document["dependencies"][0]["dependsOn"].append(one["bom-ref"])
+        self.document["compositions"][0]["dependencies"].append(one["bom-ref"])
 
     def assert_refused(self, problem):
         self.assertIn(problem, self.problems())
@@ -201,10 +255,55 @@ class Checked(unittest.TestCase):
             "crates linking a C library: aws-lc-sys is in the build and not in the SBOM"
         )
 
-    def test_what_the_toolchains_link_left_out(self):
-        for ref in ("rust-std", "musl", "libunwind", "compiler-rt"):
+    # --- what the toolchains link
+
+    def test_a_library_of_a_toolchain_left_out(self):
+        for ref in TOOLCHAINS:
             self.drop(ref)
-            self.assert_refused(f"toolchains: {ref} is linked by every build and not in the SBOM")
+            self.assert_refused(f"toolchains: {ref} is in the build and not in the SBOM")
+
+    def test_a_library_of_a_toolchain_the_linker_did_not_keep(self):
+        self.keep(*(one for one in KEPT if "libzigc.a" not in one))
+        self.assert_refused("toolchains: libzigc is in the SBOM and not in the build")
+
+    def test_a_library_nothing_describes(self):
+        unknown = (
+            # One zig adds, then the C library Rust ships, which is not the one described.
+            zig("libubsan_rt.a"),
+            f"{RUST}/self-contained/libc.a",
+            f"{RUST}/libprofiler_builtins-0a1b.rlib",
+            # C code in the archive of a crate that declares none, and a library of the machine.
+            f"{CRATES}/liblinked-0a1b.rlib",
+            "/usr/lib/libc.a",
+        )
+        for path in unknown:
+            self.keep(*KEPT, f"{path}(0a1b.o)")
+            self.assertEqual(
+                self.problems(), [f"toolchains: {path} is linked, and nothing says what it is"]
+            )
+
+    def test_the_c_of_rust_left_out(self):
+        self.keep(*KEPT, f"{BUILTINS}(0a1b-aarch64.o)")
+        self.signed["sbx"].add(GCC)
+        self.assertEqual(
+            self.problems(),
+            [
+                "toolchains: rust-std/compiler-rt is in the build and not in the SBOM",
+                f"compilers of sbx: {GCC} is in the build and not in the SBOM",
+            ],
+        )
+        self.describe_rust_compiler_rt()
+        self.assertEqual(self.problems(), [])
+
+    def test_the_c_of_rust_where_the_linker_kept_none(self):
+        self.describe_rust_compiler_rt()
+        self.assertEqual(
+            self.problems(),
+            [
+                "toolchains: rust-std/compiler-rt is in the SBOM and not in the build",
+                f"compilers of sbx: {GCC} is in the SBOM and not in the build",
+            ],
+        )
 
     # --- files
 
@@ -240,10 +339,8 @@ class Checked(unittest.TestCase):
     # --- compilers
 
     def test_a_compiler_the_sbom_does_not_name(self):
-        self.signed["sbx"].add("GCC: (GNU) 9.4.0")
-        self.assert_refused(
-            "compilers of sbx: GCC: (GNU) 9.4.0 is in the build and not in the SBOM"
-        )
+        self.signed["sbx"].add(GCC)
+        self.assert_refused(f"compilers of sbx: {GCC} is in the build and not in the SBOM")
 
     def test_a_compiler_that_signed_nothing(self):
         self.signed["sbx"].remove("clang version 2.0.0")
@@ -292,6 +389,20 @@ class Checked(unittest.TestCase):
 
     # --- the records themselves
 
+    def test_a_build_without_a_link_map_is_no_record(self):
+        sbx = self.messages[-2]["package_id"]
+        others = (
+            artifact(sbx, kind="bin"),
+            link_map([], sbx),
+            # A map of another link is not the one of the binary.
+            link_map(KEPT, sbx, kind="custom-build"),
+            link_map(KEPT, f"{REGISTRY}#linked@1.0.0"),
+        )
+        for message in others:
+            self.messages[-2] = message
+            with self.assertRaisesRegex(sbom.Refused, "does not record what the linker kept"):
+                self.build()
+
     def test_a_build_that_did_not_finish_is_no_record(self):
         for last in ([], [{"reason": "build-finished", "success": False}]):
             self.messages = self.messages[:-1] + last
@@ -333,6 +444,23 @@ class Written(unittest.TestCase):
     def test_an_engine_described_without_a_library_is_refused(self):
         with self.assertRaisesRegex(sbom.Refused, "describes no library nix is built from"):
             self.embed_nix({"out": "/nix/store/one", "components": [{}]})
+
+    def test_only_the_objects_kept_say_who_compiled_the_c_of_rust(self):
+        """The archive holds objects the linker left out, and their compiler is not the binary's."""
+        listing = "".join(
+            f"\nFile: {BUILTINS}({member})\n\n"
+            f"String dump of section '.comment':\n  [     1]  {by}\n\n"
+            for member, by in (("0a1b-aarch64.o", GCC), ("0a1b-absvdi2.o", "GCC: (GNU) 4.0.0"))
+        )
+        kept = {BUILTINS: {"0a1b-aarch64.o", "compiler_builtins-0a1b.0a1b-cgu.007.rcgu.o"}}
+        build = type("Build", (), {"kept": kept})
+        with unittest.mock.patch.object(sbom, "run", return_value=listing):
+            (made,) = sbom.rust_compiler_rt(build, "LLVM version: 9.8.7\n", "1.0.0")
+        self.assertEqual((made["bom-ref"], made["version"]), (sbom.RUST_COMPILER_RT, "9.8.7"))
+        self.assertEqual(sbom.values(made, "sbx:compiled-by"), [GCC])
+        # Only Rust objects: nothing to describe.
+        kept[BUILTINS].remove("0a1b-aarch64.o")
+        self.assertEqual(list(sbom.rust_compiler_rt(build, "LLVM version: 9.8.7\n", "1.0.0")), [])
 
     def test_a_package_id_is_read_in_both_spellings(self):
         self.assertEqual(sbom.package_of(f"{REGISTRY}#serde@1.2.3"), ("serde", "1.2.3"))

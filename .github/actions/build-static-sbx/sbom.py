@@ -5,12 +5,19 @@
 
 `write` describes what the repository, its lockfiles and its toolchains say goes into the binary.
 `check` reads the file back and compares it with records `write` does not draw its list from: the
-packages cargo says it compiled, the files rustc says it read, and the bytes of the binary. A crate,
-an embedded file or a linked C library that one side knows and the other does not is an error.
+packages cargo says it compiled, the files rustc says it read, the objects the linker says it kept,
+and the bytes of the binary. A crate, an embedded file or a linked library that one side knows and
+the other does not is an error.
 
 No such record exists for what others compiled: the inside of the two engines and of Rust's standard
 library. They are listed from what nixpkgs and the toolchain describe, and the SBOM says so: their
 dependencies are of unknown completeness, and a library of an engine is one its link may have kept.
+The link of the two helpers is not recorded either. What is compared for them is their crates and
+the compilers that signed them.
+
+`write` reads one thing in the record of the linker: whether it kept the C code that Rust's standard
+library carries, and which compiler signed that code. For that component, what `check` compares with
+is the bytes of the binary, where the same compiler has to have signed.
 
 The format is CycloneDX 1.6. The SBOM names no vulnerability: what is known of one changes after the
 release, and the list of components does not.
@@ -71,9 +78,22 @@ THIRD_PARTY_FILES = {
 # `check` reads the same fact from cargo's own report, so a second such package stops the build.
 C_LIBRARIES = {"aws-lc-sys": "aws_lc"}
 
-# What enters every build without a crate, a file or a C library cargo reports: the toolchains link
-# it. Nothing the build records names these, so the check asks for each one.
-LINKED_BY_THE_TOOLCHAINS = {"rust-std", "musl", "libunwind", "compiler-rt"}
+# The files zig links, each with the reference of the component that describes it. `cargo-zigbuild`
+# leaves out the copies of the C library and of the unwinder that Rust ships.
+LINKED_BY_ZIG = {
+    "crt1.o": "musl",
+    "libc.a": "musl",
+    "libzigc.a": "libzigc",
+    "libunwind.a": "libunwind",
+    "libcompiler_rt.a": "compiler-rt",
+}
+
+# What sbx and each of its two helpers link, whatever their crates.
+FROM_THE_TOOLCHAINS = ["rust-std", *sorted(set(LINKED_BY_ZIG.values()))]
+
+# The part of LLVM's compiler-rt that Rust ships compiled, in the archive of `compiler_builtins`.
+# Zig's runtime of the same name is another library.
+RUST_COMPILER_RT = "rust-std/compiler-rt"
 
 # What a first launch fetches from nixpkgs: outside the binary, and named because a cage runs on it.
 # `src/sbom_coverage.rs` holds this list to `src/sandbox/fhs.rs`.
@@ -110,7 +130,9 @@ class Refused(Exception):
 
 
 def run(*command, cwd=ROOT):
-    done = subprocess.run(command, cwd=cwd, capture_output=True, text=True)
+    # What a command prints is read below, so it speaks one language.
+    env = {**os.environ, "LC_ALL": "C"}
+    done = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True)
     if done.returncode != 0:
         raise Refused(f"`{' '.join(command)}` failed: {done.stderr.strip()}")
     return done.stdout
@@ -136,14 +158,23 @@ def first(pattern, text, what):
 # --- What the build recorded -----------------------------------------------------------------------
 
 
+# A row of the linker's map: two addresses, a size, an alignment, and the section of an object,
+# which is a file or the member of an archive.
+MAP_ROW = re.compile(
+    r"^ *[0-9a-f]+ +[0-9a-f]+ +[0-9a-f]+ +[0-9]+ {9}([^\s<].*?)(?:\(([^()]+)\))?:\(",
+    re.MULTILINE,
+)
+
+
 class Build:
-    """What cargo and rustc wrote down while they built the binary."""
+    """What cargo, rustc and the linker wrote down while they built the binary."""
 
     def __init__(self, messages, target):
         self.target = target
         self.linked = set()
         self.compiled = set()
         self.c_libraries = {}
+        self.kept = {}
         self.out_dir = None
         finished = False
         with open(messages, encoding="utf-8") as lines:
@@ -153,12 +184,16 @@ class Build:
                     self._artifact(message)
                 elif reason == "build-script-executed":
                     self._build_script(message)
+                elif reason == "compiler-message":
+                    self._link_map(message)
                 elif reason == "build-finished":
                     finished = message["success"]
         if not finished:
             raise Refused(f"{messages} does not record a build that finished")
         if self.out_dir is None:
             raise Refused(f"{messages} does not record the build script of sbx")
+        if not self.kept:
+            raise Refused(f"{messages} does not record what the linker kept: it holds no link map")
 
     def _artifact(self, message):
         package = package_of(message["package_id"])
@@ -174,6 +209,38 @@ class Build:
             self.c_libraries[name] = message["out_dir"]
         if name == "sbx":
             self.out_dir = message["out_dir"]
+
+    def _link_map(self, message):
+        """The objects of the binary, from the map zig prints and rustc reports as a message."""
+        name, _ = package_of(message["package_id"])
+        if name == "sbx" and "bin" in message["target"]["kind"]:
+            for path, member in MAP_ROW.findall(message["message"]["message"]):
+                self.kept.setdefault(path, set()).add(member or os.path.basename(path))
+
+    def from_toolchains(self):
+        """The references of what the linker kept from the toolchains, and the files nothing names.
+
+        A file is told by the directory it is in as much as by its name: Rust and zig each ship a
+        `libc.a`, and only zig's is described.
+        """
+        parts, unknown = set(), set()
+        for path, objects in self.kept.items():
+            name, not_rust = os.path.basename(path), not_from_rustc(objects)
+            if f"/lib/rustlib/{self.target}/lib/" in path:
+                parts.add("rust-std")
+                if not_rust and name.startswith("libcompiler_builtins-"):
+                    parts.add(RUST_COMPILER_RT)
+                elif not_rust:
+                    unknown.add(path)
+            elif f"/{self.target}/release/" in path:
+                crates = {crate.replace("-", "_") for crate in C_LIBRARIES}
+                if not_rust and re.sub(r"^lib|-[0-9a-f]+\.rlib$", "", name) not in crates:
+                    unknown.add(path)
+            elif re.search(r"(^|/)o/[0-9a-f]{32}/[^/]+$", path) and name in LINKED_BY_ZIG:
+                parts.add(LINKED_BY_ZIG[name])
+            else:
+                unknown.add(path)
+        return parts, unknown
 
     def helper_crates(self):
         """The crates compiled into the helpers, a build of its own that `build.rs` runs."""
@@ -192,6 +259,11 @@ def package_of(package_id):
     return (name, version) if at else (os.path.basename(source), rest)
 
 
+def not_from_rustc(objects):
+    """The `objects` rustc did not compile: it names its own `*.rcgu.o`."""
+    return {name for name in objects if not name.endswith(".rcgu.o")}
+
+
 def files_compiled_in(binary):
     """The files rustc and the build script read, from the `.d` file cargo writes beside `binary`."""
     line = read(f"{binary}.d").decode().splitlines()[0]
@@ -199,10 +271,23 @@ def files_compiled_in(binary):
     return [name.replace("\\ ", " ") for name in names]
 
 
+def signatures_in(section):
+    return set(re.findall(r"^\s*\[\s*[0-9a-f]+\]\s+(.+?)\s*$", section, re.MULTILINE))
+
+
 def compilers_of(path):
     """What the compilers and the linker signed in the `.comment` section of the ELF file `path`."""
-    section = run("readelf", "-p", ".comment", path)
-    return set(re.findall(r"^\s*\[\s*[0-9a-f]+\]\s+(.+?)\s*$", section, re.MULTILINE))
+    return signatures_in(run("readelf", "-p", ".comment", path))
+
+
+def compilers_of_members(archive, members):
+    """What the compilers signed in the `members` of `archive`."""
+    signed = set()
+    for part in run("readelf", "-p", ".comment", archive).split("\nFile: ")[1:]:
+        name, _, section = part.partition("\n")
+        if name.removeprefix(f"{archive}(").removesuffix(")") in members:
+            signed |= signatures_in(section)
+    return signed
 
 
 def elf_files_in(data):
@@ -376,15 +461,15 @@ def add_aws_lc(sbom, build):
         sbom.describe(part["bom-ref"])
 
 
-def add_rust_std(sbom, target):
-    """Rust's standard library, shipped compiled with the toolchain, and the crates inside it."""
+def add_rust_std(sbom, build):
+    """Rust's standard library, shipped compiled with the toolchain, and what is inside it."""
     rustc = run("rustc", "-vV")
     version = first(r"^release: (\S+)$", rustc, "the version of rustc")
     commit = first(r"^commit-hash: ([0-9a-f]{40})$", rustc, "the commit of rustc")
     rustlib = os.path.join(run("rustc", "--print", "sysroot").strip(), "lib/rustlib")
     compiled = {
         re.sub(r"^lib|-[0-9a-f]+\.rlib$", "", os.path.basename(path))
-        for path in glob.glob(f"{glob.escape(rustlib)}/{target}/lib/*.rlib")
+        for path in glob.glob(f"{glob.escape(rustlib)}/{build.target}/lib/*.rlib")
     }
     lock_file = f"{rustlib}/src/rust/library/Cargo.lock"
     if not os.path.exists(lock_file):
@@ -411,7 +496,8 @@ def add_rust_std(sbom, target):
         if "source" in package
     ]
     if not parts:
-        raise Refused(f"no crate of the standard library was found for {target}")
+        raise Refused(f"no crate of the standard library was found for {build.target}")
+    parts += rust_compiler_rt(build, rustc, version)
     sbom.add(
         component(
             "library",
@@ -432,8 +518,32 @@ def add_rust_std(sbom, target):
         sbom.describe(part["bom-ref"])
 
 
+def rust_compiler_rt(build, rustc, version):
+    """The part of LLVM's compiler-rt that Rust ships compiled, where the linker kept some of it."""
+    # Built from the sources of LLVM the compiler itself is built from.
+    llvm = first(r"^LLVM version: (\S+)$", rustc, "the version of rustc's LLVM")
+    for path, objects in build.kept.items():
+        members = not_from_rustc(objects)
+        if members and os.path.basename(path).startswith("libcompiler_builtins-"):
+            compilers = sorted(compilers_of_members(path, members))
+            yield component(
+                "library",
+                RUST_COMPILER_RT,
+                "compiler-rt",
+                llvm,
+                scope="required",
+                licenses=expression("Apache-2.0 WITH LLVM-exception"),
+                description="What Rust's standard library carries of LLVM's compiler-rt, compiled.",
+                purl=f"pkg:generic/compiler-rt@{llvm}",
+                properties=[
+                    prop("sbx:shipped-by", f"rust {version}"),
+                    *(prop("sbx:compiled-by", one) for one in compilers),
+                ],
+            )
+
+
 def add_zig_runtime(sbom):
-    """What zig links into a static binary: the C library, the unwinder and the compiler runtime."""
+    """What zig links into a static binary: two C libraries, the unwinder, the compiler runtime."""
     version = run("zig", "version").strip()
     library = first(r'\.?"?lib_dir"?\s*[=:]\s*"([^"]+)"', run("zig", "env"), "the library of zig")
     musl = first(
@@ -446,7 +556,9 @@ def add_zig_runtime(sbom):
     for name, its_version, license_id, purl in (
         ("musl", musl, "MIT", f"pkg:generic/musl@{musl}"),
         ("libunwind", llvm, "Apache-2.0 WITH LLVM-exception", f"pkg:generic/libunwind@{llvm}"),
-        ("compiler-rt", version, "MIT", f"pkg:generic/zig@{version}"),
+        # The C functions zig writes itself, linked beside musl.
+        ("libzigc", version, "MIT", f"pkg:generic/zig@{version}#lib/c"),
+        ("compiler-rt", version, "MIT", f"pkg:generic/zig@{version}#lib/compiler_rt"),
     ):
         sbom.add(
             component(
@@ -536,7 +648,7 @@ def add_helpers(sbom, build):
                 hashes=sha256_of(data),
                 components=parts,
             ),
-            [part["bom-ref"] for part in parts] + ["rust-std", "musl", "compiler-rt"],
+            [part["bom-ref"] for part in parts] + FROM_THE_TOOLCHAINS,
         )
         for part in parts:
             needs = graph[part["name"], part["version"]]
@@ -651,13 +763,13 @@ def write(options):
     sbom = Sbom()
     manifest, needs = add_crates(sbom, options.target, features)
     add_aws_lc(sbom, build)
-    add_rust_std(sbom, options.target)
+    add_rust_std(sbom, build)
     add_zig_runtime(sbom)
     add_mise_plugin(sbom)
     helpers = add_helpers(sbom, build)
     add_files(sbom)
     needs += add_engines(sbom, build, engines) + add_fetched(sbom) + helpers
-    needs += [*LINKED_BY_THE_TOOLCHAINS, "mise-plugin", *THIRD_PARTY_FILES]
+    needs += [*FROM_THE_TOOLCHAINS, "mise-plugin", *THIRD_PARTY_FILES]
     sbom.describe("sbx", needs, "incomplete")
 
     binary = read(options.binary)
@@ -767,10 +879,18 @@ def check_crates(document, build):
 
 def check_c_libraries(document, build):
     refs = {one["bom-ref"] for one in walk(document["components"])}
-    for ref in sorted(LINKED_BY_THE_TOOLCHAINS - refs):
-        yield f"toolchains: {ref} is linked by every build and not in the SBOM"
     declared = {name for name, ref in C_LIBRARIES.items() if ref in refs}
     yield from differences("crates linking a C library", declared, set(build.c_libraries))
+
+
+def check_toolchains(document, build):
+    """What the toolchains link has a component where the linker kept it, and only there."""
+    refs = {one["bom-ref"] for one in walk(document["components"])}
+    kept, unknown = build.from_toolchains()
+    for path in sorted(unknown):
+        yield f"toolchains: {path} is linked, and nothing says what it is"
+    declared = refs & {*FROM_THE_TOOLCHAINS, RUST_COMPILER_RT}
+    yield from differences("toolchains", declared, kept)
 
 
 def check_files(document, binary, files, root):
@@ -810,6 +930,8 @@ def check_files(document, binary, files, root):
 
 def check_compilers(document, signed):
     declared = set(values(document["metadata"], "sbx:build:compiler"))
+    for one in walk(document["components"]):
+        declared.update(values(one, "sbx:compiled-by"))
     for path, compilers in signed.items():
         yield from differences(f"compilers of {path}", declared, compilers)
 
@@ -863,6 +985,7 @@ def check(options):
     problems = [
         *check_crates(document, build),
         *check_c_libraries(document, build),
+        *check_toolchains(document, build),
         *check_files(document, binary, files_compiled_in(built), ROOT),
         *check_compilers(document, signed),
         *check_graph(document, binary),

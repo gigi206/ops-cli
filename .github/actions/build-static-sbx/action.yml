@@ -233,7 +233,9 @@ runs:
       run: python3 -I "$GITHUB_ACTION_PATH/sbom_test.py"
 
     # `--locked`, so the versions built are those of `Cargo.lock`, which the SBOM quotes. The record of
-    # what cargo compiled is kept for the SBOM's check.
+    # what cargo compiled is kept for the SBOM's check. `--print-map` has the linker write what it
+    # kept into that record too: some 40 MB, which `json` leaves out of the log. The diagnostics go
+    # the same way, so a build that fails prints them.
     #
     # The release stamp rides this step alone. The unit gate above compiles without it, as every
     # build from source does, and `src/release.rs` refuses a stamp that is partial or malformed, so
@@ -254,17 +256,21 @@ runs:
         if [ "$TAG" != unpublished ]; then
           export SBX_RELEASE_TAG="$TAG" SBX_RELEASE_COMMIT="$COMMIT" SBX_RELEASE_REPO="$REPO"
         fi
-        cargo zigbuild --locked --release --target "$TARGET" \
-          --features bundled-nix,bundled-bwrap \
-          --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.jsonl"
+        if ! RUSTFLAGS="-C link-arg=-Wl,--print-map" cargo zigbuild --locked --release \
+          --target "$TARGET" --features bundled-nix,bundled-bwrap \
+          --message-format=json > "$RUNNER_TEMP/build.jsonl"; then
+          jq -r 'select(.reason == "compiler-message") | .message.rendered' \
+            "$RUNNER_TEMP/build.jsonl"
+          exit 1
+        fi
         cp "target/$TARGET/release/sbx" "$ASSET"
         sha256sum "$ASSET" | cut -d' ' -f1 > "$ASSET.sha256"
 
     # The software bill of materials: what the binary is made of, in CycloneDX. `write` draws it from
     # the lockfiles, the toolchains and nixpkgs; `check` reads it back and holds it to what cargo says
-    # it compiled, to the files rustc says it read and to the bytes of the binary. A crate, an embedded
-    # file or a linked C library on one side alone fails here, before anything is published. An
-    # `unpublished` build goes through it too.
+    # it compiled, to the files rustc says it read, to what the linker says it kept and to the bytes
+    # of the binary. A crate, an embedded file or a linked library on one side alone fails here,
+    # before anything is published. An `unpublished` build goes through it too.
     - name: Write the SBOM, and refuse an incomplete one
       shell: bash
       env:
