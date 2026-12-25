@@ -26,6 +26,10 @@ const EGRESS_RULE_ARG: &str = "an egress rule. A bare host (or `https://host`) i
 /// leaving them apart.
 const EGRESS_SESSION_OPT: &str = "load the rule into the live overlay of the running session(s) instead of a config file (writes nothing, no re-trust); the proxy folds it into its effective policy, so it takes effect immediately on any filtering-posture session (allowlist, denylist, ask). It dies with the session. Scopes to the current project by default";
 
+/// What `--for` does on a verb that loads a rule into running sessions, for the network and for
+/// programs alike.
+const HELD_FOR_OPT: &str = "with `--session`, hold the rule for this long (`90s`, `10m`, `1h`) instead of until the session ends. Given again, the time asked last counts; a rule already held until the session ends stays so";
+
 /// Every command and subcommand. Entries may be declared in any order — the renderer sorts
 /// both the top-level command list and each subcommand listing alphabetically.
 pub(super) const PAGES: &[Page] = &[
@@ -624,7 +628,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["proc", "allow"],
-        synopsis: "sbx proc allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]",
+        synopsis: "sbx proc allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]",
         summary: "persist an allow rule to a config file's [proc] list (or load it live with --session)",
         options: &[
             (
@@ -641,6 +645,7 @@ pub(super) const PAGES: &[Page] = &[
                 "--session",
                 "load the rule into the live overlay of the running enforcing session(s) instead of a config file (writes nothing, no re-trust); it takes effect immediately and dies with the session. An `allow` only loads into an `ask` session (inert under `enforce`). Scopes to the current project by default",
             ),
+            ("--for <duration>", HELD_FOR_OPT),
             (
                 "--all",
                 "with `--session`, widen the live load to every reachable session (all projects), not just the current one",
@@ -657,7 +662,11 @@ pub(super) const PAGES: &[Page] = &[
             session(s), which the supervisor folds into every decision — so a `--session allow`\n\
             un-parks a target on an `ask` session immediately. It writes no file (no re-trust) and dies\n\
             with the session; the config-scope flags do not apply. It does not un-park an `execve`\n\
-            already waiting (decide that with `sbx proc pending`); it governs future execs.",
+            already waiting (decide that with `sbx proc pending`); it governs future execs.\n\
+            \n\
+            `--for` ends the rule before the session does: an exec after that time parks again. A\n\
+            program started within it runs on. `sbx proc rules` lists what is left. A session on an\n\
+            older sbx refuses the load rather than hold the rule for good.",
     },
     Page {
         path: &["proc", "unallow"],
@@ -688,11 +697,11 @@ pub(super) const PAGES: &[Page] = &[
             the config layer this verb edits.\n\
             \n\
             Config only: a rule loaded with `--session` cannot be un-loaded (the overlay takes rules\n\
-            and has no retraction), so it ends with the session rather than with this verb.",
+            and has no retraction). It ends with the session, or with the time `--for` gave it.",
     },
     Page {
         path: &["proc", "deny"],
-        synopsis: "sbx proc deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]",
+        synopsis: "sbx proc deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]",
         summary: "persist a deny rule to a config file's [proc] list (or load it live with --session)",
         options: &[
             (
@@ -709,6 +718,7 @@ pub(super) const PAGES: &[Page] = &[
                 "--session",
                 "load the rule into the live overlay of the running enforcing session(s) instead of a config file (writes nothing, no re-trust); it takes effect immediately and dies with the session. Scopes to the current project by default",
             ),
+            ("--for <duration>", HELD_FOR_OPT),
             (
                 "--all",
                 "with `--session`, widen the live load to every reachable session (all projects), not just the current one",
@@ -727,7 +737,11 @@ pub(super) const PAGES: &[Page] = &[
             session(s) — so a `--session deny` cuts a target immediately (deny wins over any allow). It\n\
             writes no file (no re-trust) and dies with the session; the config-scope flags do not\n\
             apply. It does not retroactively deny an `execve` already parked (decide that with\n\
-            `sbx proc pending`); it governs future execs.",
+            `sbx proc pending`); it governs future execs.\n\
+            \n\
+            `--for` lifts the deny before the session ends: once that time is over, what the session\n\
+            was started with decides again. `sbx proc rules` lists what is left. A session on an older\n\
+            sbx refuses the load, and denies nothing more.",
     },
     Page {
         path: &["proc", "undeny"],
@@ -759,7 +773,7 @@ pub(super) const PAGES: &[Page] = &[
             the config layer this verb edits.\n\
             \n\
             Config only: a rule loaded with `--session` cannot be un-loaded (the overlay takes rules\n\
-            and has no retraction), so it ends with the session rather than with this verb.",
+            and has no retraction). It ends with the session, or with the time `--for` gave it.",
     },
     Page {
         path: &["proc", "rules"],
@@ -776,7 +790,8 @@ pub(super) const PAGES: &[Page] = &[
         details: "Lists the exec rules loaded live with `sbx proc allow`/`deny --session` across the running\n\
             enforcing session(s). These are session-scoped and never written to config, so nothing else\n\
             surfaces them — the config-file `[proc]` rules are shown by `sbx config show`. Scopes to the\n\
-            current project by default; `-a <app>` narrows it to one app's sessions, `--all` widens it.",
+            current project by default; `-a <app>` narrows it to one app's sessions, `--all` widens it.\n\
+            A rule given a time with `--for` is listed with what is left of it.",
     },
     Page {
         path: &["logs"],
@@ -3072,7 +3087,7 @@ pub(super) const PAGES: &[Page] = &[
             test net --app` tests a URL against. `--source session` instead queries the live sessions\n\
             for the rules loaded into their overlay with `sbx net allow|deny --session` (or a `net\n\
             pending … --session` answer) — this project's sessions by default, or `-a <app>`'s\n\
-            session(s). No launch, no nix.",
+            session(s) — each with the time left when it was given one (`--for`). No launch, no nix.",
     },
     Page {
         path: &["bundle"],
@@ -3258,7 +3273,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["net", "allow"],
-        synopsis: "sbx net allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]",
+        synopsis: "sbx net allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]",
         summary: "persist an allow rule to a config file (or load it live with --session)",
         options: &[
             ("<rule>", EGRESS_RULE_ARG),
@@ -3269,6 +3284,7 @@ pub(super) const PAGES: &[Page] = &[
                 "write the rule under that app's `[app.<name>.network]`; with `--session`, scope the live load to that app's session(s)",
             ),
             ("--session", EGRESS_SESSION_OPT),
+            ("--for <duration>", HELD_FOR_OPT),
             (
                 "--all",
                 "with `--session`, widen the live load to every reachable session (all projects), not just the current one",
@@ -3288,7 +3304,14 @@ pub(super) const PAGES: &[Page] = &[
             file — so, unlike a config write, it never re-trusts the project — and dies with the session.\n\
             The config-scope flags (`-l`/`-g`) do not apply with `--session`; scope the sessions\n\
             with `-a <app>`/`--all`. Only a filtering posture runs the proxy, so a `shared`/`none`\n\
-            session has nothing to load into.",
+            session has nothing to load into.\n\
+            \n\
+            `--for` ends the rule before the session does: every request is judged as it comes, so\n\
+            the first one after that time is judged without it, on a connection the rule let in too.\n\
+            What it let through is not cut: a tunnel (`tcp://`), a WebSocket or a long answer opened\n\
+            within the time runs on until one side ends it. `sbx net rules --source session` lists\n\
+            what is left. A session on an older sbx refuses the load rather than hold the rule for\n\
+            good.",
     },
     Page {
         path: &["net", "unallow"],
@@ -3318,11 +3341,11 @@ pub(super) const PAGES: &[Page] = &[
             which keeps the empty list to state that this layer closes nothing.\n\
             \n\
             Config only: a rule loaded with `--session` cannot be un-loaded (the live overlay takes\n\
-            rules and has no retraction), so it ends with the session rather than with this verb.",
+            rules and has no retraction). It ends with the session, or with the time `--for` gave it.",
     },
     Page {
         path: &["net", "deny"],
-        synopsis: "sbx net deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]",
+        synopsis: "sbx net deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]",
         summary: "persist a deny rule to a config file (or load it live with --session)",
         options: &[
             ("<rule>", EGRESS_RULE_ARG),
@@ -3333,6 +3356,7 @@ pub(super) const PAGES: &[Page] = &[
                 "write the rule under that app's `[app.<name>.network]`; with `--session`, scope the live load to that app's session(s)",
             ),
             ("--session", EGRESS_SESSION_OPT),
+            ("--for <duration>", HELD_FOR_OPT),
             (
                 "--all",
                 "with `--session`, widen the live load to every reachable session (all projects), not just the current one",
@@ -3346,7 +3370,12 @@ pub(super) const PAGES: &[Page] = &[
             the proxy folds into its effective policy — so a `--session deny` cuts a host immediately on\n\
             an allowlist or denylist session as well as `ask` (deny wins over any allow). It writes no\n\
             file and dies with the session. The config-scope flags (`-l`/`-g`) do not apply with\n\
-            `--session`; scope the sessions with `-a <app>`/`--all`.",
+            `--session`; scope the sessions with `-a <app>`/`--all`.\n\
+            \n\
+            `--for` lifts the deny before the session ends: once that time is over, what the session\n\
+            was started with decides again, and a host it allows is reached again. `sbx net rules\n\
+            --source session` lists what is left. A session on an older sbx refuses the load, and\n\
+            denies nothing more.",
     },
     Page {
         path: &["net", "undeny"],
@@ -3378,7 +3407,7 @@ pub(super) const PAGES: &[Page] = &[
             keeps the empty list to state that this layer closes nothing.\n\
             \n\
             Config only: a rule loaded with `--session` cannot be un-loaded (the live overlay takes\n\
-            rules and has no retraction), so it ends with the session rather than with this verb.",
+            rules and has no retraction). It ends with the session, or with the time `--for` gave it.",
     },
     Page {
         path: &["net", "mute"],
@@ -3494,7 +3523,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["net", "pending", "allow"],
-        synopsis: "sbx net pending allow <id> [-a <app>] [--session] [--save [-l|-g]] | sbx net pending allow --all [-a <app>] [--session] [--save [-l|-g]]",
+        synopsis: "sbx net pending allow <id> [-a <app>] [--session [--for <duration>]] [--save [-l|-g]] | sbx net pending allow --all [-a <app>] [--session] [--save [-l|-g]]",
         summary: "allow a parked egress request (optionally remembering or saving a rule)",
         options: &[
             ("<id>", "the id from `sbx net pending` or the launch notice"),
@@ -3505,6 +3534,10 @@ pub(super) const PAGES: &[Page] = &[
             (
                 "--session",
                 "also remember the host:port for this live session, so it is not re-asked",
+            ),
+            (
+                "--for <duration>",
+                "with `<id>` and `--session`, remember it for this long (`90s`, `10m`, `1h`) instead of until the session ends; not with `--save`, which keeps a rule",
             ),
             (
                 "--save",
@@ -3532,6 +3565,10 @@ pub(super) const PAGES: &[Page] = &[
             did not give its answer in full is named, and the command exits 2: whether the request was\n\
             answered is not known.\n\
             \n\
+            `--for` has the session ask again once that time is over. What the answer let through runs\n\
+            on past it: see `sbx net allow --help`. A session on an older sbx remembers nothing for a\n\
+            time: it answers this one request, and the command says so.\n\
+            \n\
             `--all` instead drains every request parked across every reachable session at once — or,\n\
             with `-a <app>`, only that app's session(s). A point-in-time bulk allow (one parked after\n\
             the drain still waits), reported per session so a cross-agent grant is visible. It composes\n\
@@ -3545,7 +3582,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["net", "pending", "deny"],
-        synopsis: "sbx net pending deny <id> [-a <app>] [--session] [--save [-l|-g]] | sbx net pending deny --all [-a <app>] [--session] [--save [-l|-g]]",
+        synopsis: "sbx net pending deny <id> [-a <app>] [--session [--for <duration>]] [--save [-l|-g]] | sbx net pending deny --all [-a <app>] [--session] [--save [-l|-g]]",
         summary: "deny a parked egress request (optionally remembering or saving a rule)",
         options: &[
             ("<id>", "the id from `sbx net pending` or the launch notice"),
@@ -3556,6 +3593,10 @@ pub(super) const PAGES: &[Page] = &[
             (
                 "--session",
                 "also remember the host:port as denied for this live session, so it is not re-asked",
+            ),
+            (
+                "--for <duration>",
+                "with `<id>` and `--session`, remember it for this long (`90s`, `10m`, `1h`) instead of until the session ends; not with `--save`, which keeps a rule",
             ),
             (
                 "--save",
@@ -3578,6 +3619,9 @@ pub(super) const PAGES: &[Page] = &[
             same grammar `sbx net deny` applies, so a destination no rule can be written for is\n\
             refused (exit 2) and nothing is written. A session that did not give its answer in full is\n\
             named, and the command exits 2: whether the request was answered is not known.\n\
+            \n\
+            `--for` has the session ask again once that time is over. A session on an older sbx\n\
+            remembers nothing for a time: it answers this one request, and the command says so.\n\
             \n\
             `--all` instead drains every request parked across every reachable session at once — or,\n\
             with `-a <app>`, only that app's session(s). A point-in-time bulk deny (one parked after\n\

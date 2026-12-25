@@ -356,17 +356,17 @@ impl ProcPolicy {
     /// The target is folded to its canonical spelling here, at the one gate every rule set passes
     /// through — the config's, the graph's and the live overlay's — so no caller can decide against
     /// a spelling the kernel will re-resolve. See [`lexical_path`] and the module's rule grammar.
-    pub(crate) fn decide_chain(
+    pub(crate) fn decide_chain<'a>(
         &self,
         caller: &[String],
         exec_path: &str,
-        overlay_allow: &[ProcRule],
-        overlay_deny: &[ProcRule],
+        overlay_allow: impl IntoIterator<Item = &'a ProcRule>,
+        overlay_deny: impl IntoIterator<Item = &'a ProcRule>,
     ) -> Verdict {
         let exec_path = lexical_path(exec_path);
         let basename = basename(&exec_path);
-        let any = |rules: &[ProcRule]| rules.iter().any(|r| r.matches(&exec_path, basename));
-        if any(&self.deny) || any(overlay_deny) {
+        let hit = |rule: &ProcRule| rule.matches(&exec_path, basename);
+        if self.deny.iter().any(hit) || overlay_deny.into_iter().any(hit) {
             return Verdict::Deny;
         }
         if let Some(graph) = &self.graph {
@@ -378,11 +378,11 @@ impl ProcPolicy {
                 .last()
                 .and_then(|c| graph.callers.get(lexical_path(c).as_ref()));
             return match allowed {
-                Some(rules) if any(rules) => Verdict::Allow,
+                Some(rules) if rules.iter().any(hit) => Verdict::Allow,
                 _ => self.unmatched(),
             };
         }
-        if any(&self.allow) || any(overlay_allow) {
+        if self.allow.iter().any(hit) || overlay_allow.into_iter().any(hit) {
             return Verdict::Allow;
         }
         self.unmatched()

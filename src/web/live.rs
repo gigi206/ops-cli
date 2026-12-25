@@ -23,6 +23,7 @@ use crate::cli::net::group_pending;
 use crate::cli::session::{STOP_DEFAULT_DELAY, age_seconds};
 use crate::config::manage::admit_egress_rule;
 use crate::proc_policy;
+use crate::sandbox::given::Held;
 use crate::sandbox::proc_control::{self, proc_control_socket};
 use crate::sandbox::proc_enforce::ASK_TIMEOUT;
 use crate::sandbox::proclearn::rule_naming;
@@ -365,12 +366,20 @@ pub(super) fn give(data_dir: &Path, args: &Given) -> Answer {
             }
             let pid = args.session.found(data_dir)?.pid;
             let given = match args.verdict {
-                Does::Allow => control::inject_rule(data_dir, pid, control::Verdict::Allow, rule),
-                Does::Deny => control::inject_rule(data_dir, pid, control::Verdict::Deny, rule),
+                Does::Allow => control::inject_rule(
+                    data_dir,
+                    pid,
+                    control::Verdict::Allow,
+                    rule,
+                    Held::Session,
+                ),
+                Does::Deny => {
+                    control::inject_rule(data_dir, pid, control::Verdict::Deny, rule, Held::Session)
+                }
                 Does::Mute => control::inject_mute(data_dir, pid, rule),
             };
             match given {
-                Ok(control::InjectOutcome::Loaded) => {}
+                Ok(control::InjectOutcome::Loaded | control::InjectOutcome::Kept) => {}
                 Ok(control::InjectOutcome::Unconfirmed) => {
                     note = Some(
                         "The session kept it, and what filters its network did not confirm that it \
@@ -403,8 +412,8 @@ pub(super) fn give(data_dir: &Path, args: &Given) -> Answer {
                 let why = "this session decides of no program, so no rule applies there";
                 Response::refusal(409, why)
             };
-            match proc_control::inject_proc_rule(&socket, verdict, rule) {
-                Ok(proc_control::InjectOutcome::Loaded) => {}
+            match proc_control::inject_proc_rule(&socket, verdict, rule, Held::Session) {
+                Ok(proc_control::InjectOutcome::Loaded | proc_control::InjectOutcome::Kept) => {}
                 Ok(proc_control::InjectOutcome::Inert) => {
                     let why = "this session runs every program it does not refuse, so there is \
                                nothing to allow: a refusal alone changes what it does";
@@ -738,6 +747,7 @@ fn answer_request(
         true => control::Verdict::Allow,
         false => control::Verdict::Deny,
     };
+    let remember = remember.then_some(Held::Session);
     match control::answer_request(data_dir, pid, seq, incarnation, verdict, remember) {
         Ok(control::AnswerOutcome::Answered { count: 0, .. }) => Outcome::late("destination"),
         Ok(control::AnswerOutcome::Answered { count, .. }) => Outcome::answered(count),
@@ -805,8 +815,8 @@ fn remember_program(
         true => proc_policy::Verdict::Allow,
         false => proc_policy::Verdict::Deny,
     };
-    match proc_control::inject_proc_rule(socket, verdict, rule).map_err(not_asked)? {
-        proc_control::InjectOutcome::Loaded => Ok(()),
+    match proc_control::inject_proc_rule(socket, verdict, rule, Held::Session).map_err(not_asked)? {
+        proc_control::InjectOutcome::Loaded | proc_control::InjectOutcome::Kept => Ok(()),
         _ => Err(Outcome::not(
             "its session refused to remember it, so nothing was answered",
         )),

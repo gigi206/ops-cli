@@ -12,15 +12,17 @@ use std::time::Duration;
 
 use crate::cli::logs;
 use crate::{
-    ALL_NEEDS_SESSION, SESSION_IGNORES_FILE_SCOPE, ScopeFilter, egress_dir_or_fail,
-    format_log_time, in_scope, interval_seconds, persist_proc_rule, pids_of_app,
-    removal_takes_no_session_flags, report_rule_write, resolve_session_target, session_scope_pids,
-    sessions_of_project, split_one_rule, split_scope_without_trust, split_session_flags,
+    ALL_NEEDS_SESSION, FOR_NEEDS_SESSION, SESSION_IGNORES_FILE_SCOPE, ScopeFilter, already_held,
+    egress_dir_or_fail, format_age, format_log_time, held_for, in_scope, interval_seconds,
+    persist_proc_rule, pids_of_app, removal_takes_no_session_flags, report_rule_write,
+    resolve_session_target, session_scope_pids, sessions_of_project, split_for_flag,
+    split_one_rule, split_scope_without_trust, split_session_flags,
 };
 use crate::{
     config, config_cwd, diag, help, layout_or_fail, live_sessions, observe, proc_policy, sandbox,
     style,
 };
+use sandbox::given::Held;
 
 /// `sbx proc <subcommand>`: observe what a running sandbox is doing inside its cage. `ls` snapshots
 /// a session's process tree. Read-only and host-side — the observability sibling of `sbx net`.
@@ -37,7 +39,7 @@ pub(crate) fn proc_cmd(args: &[OsString]) -> ExitCode {
         // Each list is added to and taken back out with one vocabulary, so undoing a rule never
         // means dropping to the schema key it was written under. The removal verbs are config-only:
         // a `--session` overlay rule cannot be un-loaded (the control plane injects, it does not
-        // retract), so it dies with the session instead.
+        // retract), so it ends with the session, or with the time it was given (`--for`).
         Some("allow") => proc_add_rule(config::manage::ProcList::Allow, &args[1..]),
         Some("unallow") => proc_remove_rule(config::manage::ProcList::Allow, &args[1..]),
         Some("deny") => proc_add_rule(config::manage::ProcList::Deny, &args[1..]),
@@ -58,7 +60,14 @@ fn proc_add_rule(list: config::manage::ProcList, args: &[OsString]) -> ExitCode 
         config::manage::ProcList::Allow => "allow",
         config::manage::ProcList::Deny => "deny",
     };
-    let (session, all, rest) = split_session_flags(args);
+    let (time, rest) = match split_for_flag(args) {
+        Ok(split) => split,
+        Err(e) => {
+            diag::error(&format!("sbx: proc {verb}: {e}"));
+            return ExitCode::from(2);
+        }
+    };
+    let (session, all, rest) = split_session_flags(&rest);
     let (parsed, rule) = match split_one_rule("proc", verb, &rest) {
         Ok(v) => v,
         Err(code) => return code,
@@ -79,7 +88,13 @@ fn proc_add_rule(list: config::manage::ProcList, args: &[OsString]) -> ExitCode 
             diag::error(SESSION_IGNORES_FILE_SCOPE);
             return ExitCode::from(2);
         }
-        return proc_inject_session(list, &rule, all, parsed.app.as_deref(), &cwd);
+        let held = time.unwrap_or(Held::Session);
+        return proc_inject_session(list, &rule, held, all, parsed.app.as_deref(), &cwd);
+    }
+
+    if time.is_some() {
+        diag::error(FOR_NEEDS_SESSION);
+        return ExitCode::from(2);
     }
 
     // `--all` is a session-scope widener, meaningless for a config write (which targets one file).
@@ -115,8 +130,8 @@ fn removal_words(list: config::manage::ProcList) -> (&'static str, &'static str)
 /// vocabulary it was written in. Idempotent (removing a rule that is not there is a reported no-op,
 /// not an error); a project `.sbx.toml` write is trust-gated and re-trusted exactly like the add
 /// path. There is no `--session` form: the live overlay only takes rules
-/// ([`sandbox::proc_control::inject_proc_rule`] has no retraction), so an overlay rule dies with the
-/// session rather than being un-loaded.
+/// ([`sandbox::proc_control::inject_proc_rule`] has no retraction), so an overlay rule ends with the
+/// session, or with the time it was given, rather than being un-loaded.
 ///
 /// The posture is deliberately left alone. The add path refuses a rule that would sit inert under
 /// the current mode; taking one back out cannot create that state, so `mode` is untouched.
@@ -172,15 +187,17 @@ fn persist_proc_removal(
     )
 }
 
-/// `sbx proc allow|deny <rule> --session [-a <app>] [--all]`: load a rule into the **live overlay** of
-/// the running enforcing session(s) instead of a config file — the proactive sibling of
-/// `sbx proc pending`, and the proc analogue of `sbx net allow|deny --session`. The supervisor folds
-/// the overlay into every decision (deny wins over any allow), so a `--session deny` cuts a target
-/// immediately and a `--session allow` un-parks one under `ask`. It writes no config (no re-trust) and
-/// dies with the session. Scopes to the current project; `-a <app>` narrows, `--all` widens it.
+/// `sbx proc allow|deny <rule> --session [--for <time>] [-a <app>] [--all]`: load a rule into the
+/// **live overlay** of the running enforcing session(s) instead of a config file — the proactive
+/// sibling of `sbx proc pending`, and the proc analogue of `sbx net allow|deny --session`. The
+/// supervisor folds the overlay into every decision (deny wins over any allow), so a `--session deny`
+/// cuts a target immediately and a `--session allow` un-parks one under `ask`. It writes no config (no
+/// re-trust) and dies with the session, or before it when `held` is a time. Scopes to the current
+/// project; `-a <app>` narrows, `--all` widens it.
 fn proc_inject_session(
     list: config::manage::ProcList,
     rule: &str,
+    held: Held,
     all: bool,
     app: Option<&str>,
     cwd: &Path,
@@ -207,6 +224,7 @@ fn proc_inject_session(
         Err(code) => return code,
     };
     let mut loaded: Vec<u32> = Vec::new();
+    let mut kept: Vec<u32> = Vec::new();
     let mut inert: Vec<u32> = Vec::new();
     let mut refused: Vec<u32> = Vec::new();
     let mut unread: Vec<(u32, std::io::Error)> = Vec::new();
@@ -216,8 +234,9 @@ fn proc_inject_session(
             continue;
         }
         let socket = sandbox::proc_control::proc_control_socket(&data_dir, pid);
-        match sandbox::proc_control::inject_proc_rule(&socket, verdict, rule) {
+        match sandbox::proc_control::inject_proc_rule(&socket, verdict, rule, held) {
             Ok(sandbox::proc_control::InjectOutcome::Loaded) => loaded.push(pid),
+            Ok(sandbox::proc_control::InjectOutcome::Kept) => kept.push(pid),
             Ok(sandbox::proc_control::InjectOutcome::Inert) => inert.push(pid),
             Ok(sandbox::proc_control::InjectOutcome::Refused) => refused.push(pid),
             // An observing session applies no `[proc]` rule, so there is nothing to load into: it
@@ -237,9 +256,10 @@ fn proc_inject_session(
             "{}",
             style::prose(
                 &format!(
-                    "loaded {verb} rule `{}` into {} live session(s): {}",
+                    "loaded {verb} rule `{}` into {} live session(s){}: {}",
                     diag::visible(rule),
                     loaded.len(),
+                    held_for(held),
                     loaded
                         .iter()
                         .map(u32::to_string)
@@ -249,6 +269,9 @@ fn proc_inject_session(
                 &pal
             )
         );
+    }
+    if !kept.is_empty() {
+        diag::warn(&already_held(verb, &kept));
     }
     if !inert.is_empty() {
         diag::warn(&format!(
@@ -267,15 +290,15 @@ fn proc_inject_session(
     }
     if !refused.is_empty() {
         diag::error(&format!(
-            "sbx: session(s) {} refused the rule (an older sbx without --session rule support, or a \
-             rule its server cannot load): it is not in force there",
+            "sbx: session(s) {} refused the rule (an older sbx without --session rule support or \
+             without --for, or a rule its server cannot load): it is not in force there",
             refused
                 .iter()
                 .map(u32::to_string)
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
-    } else if loaded.is_empty() && inert.is_empty() && unread.is_empty() {
+    } else if loaded.is_empty() && kept.is_empty() && inert.is_empty() && unread.is_empty() {
         diag::error(
             "sbx: no enforcing session in scope to load the rule into — launch one with `[proc] mode \
              = \"enforce\"`/`\"ask\"`, or write it to config (drop --session)",
@@ -284,7 +307,8 @@ fn proc_inject_session(
     // An inert `allow` holds its effect already: under `enforce` everything not denied runs. A
     // session that could not be asked is in the state an unconfirmed egress load is in: whether the
     // rule is in force there is not known, and running the load again settles it.
-    crate::session_load_code(loaded.len() + inert.len(), refused.len(), unread.len())
+    let holding = loaded.len() + kept.len() + inert.len();
+    crate::session_load_code(holding, refused.len(), unread.len())
 }
 
 /// `sbx proc rules [-a <app>] [--all]`: list the live `--session` rule overlay of the running
@@ -350,7 +374,7 @@ fn proc_rules(args: &[OsString]) -> ExitCode {
             .collect()
     });
     let app_pids: ScopeFilter = parsed.app.as_deref().map(|n| pids_of_app(&sessions, n));
-    let mut rows: Vec<(u32, &'static str, String)> = Vec::new();
+    let mut rows: Vec<LiveRule> = Vec::new();
     // A session with no exec supervisor has no socket to connect to and holds no rule; one that was
     // reached and did not answer in full may hold some, so it is named rather than left out.
     let mut unanswered = false;
@@ -362,9 +386,7 @@ fn proc_rules(args: &[OsString]) -> ExitCode {
         let socket = sandbox::proc_control::proc_control_socket(&data_dir, pid);
         match sandbox::proc_control::read_overlay_rules(&socket) {
             Ok(overlay) => {
-                for r in overlay {
-                    rows.push((pid, r.verdict, r.rule));
-                }
+                rows.extend(overlay.into_iter().map(|rule| (pid, rule)));
             }
             Err(e) if sandbox::lens::unanswered(&e) => {
                 crate::cli::warn_unanswered("proc rules", pid, &e, "its rules are not listed");
@@ -379,13 +401,8 @@ fn proc_rules(args: &[OsString]) -> ExitCode {
         ExitCode::SUCCESS
     };
     if json {
-        let out: Vec<serde_json::Value> = rows
-            .iter()
-            .map(|(pid, verdict, rule)| {
-                serde_json::json!({ "session_pid": pid, "verdict": verdict, "rule": rule })
-            })
-            .collect();
-        if let Err(code) = crate::print_json("proc rules", &serde_json::json!({ "rules": out })) {
+        let rows: Vec<_> = rows.iter().map(live_rule_json).collect();
+        if let Err(code) = crate::print_json("proc rules", &serde_json::json!({ "rules": rows })) {
             return code;
         }
         return listed;
@@ -398,18 +415,38 @@ fn proc_rules(args: &[OsString]) -> ExitCode {
     }
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     outln!("{}live session rules{}", pal.head, pal.reset);
-    for (pid, verdict, rule) in rows {
-        let hue = if verdict == "deny" { pal.err } else { pal.ok };
-        // Shown escaped, as the load that put it there names it: a pattern may carry a character
-        // that reorders a line.
-        outln!(
-            "  {dim}{pid}{r}  {hue}{verdict}{r}  {rule}",
-            dim = pal.dim,
-            r = pal.reset,
-            rule = diag::visible(&rule),
-        );
+    for row in &rows {
+        outln!("{}", live_rule_line(row, &pal));
     }
     listed
+}
+
+/// A rule a running session holds, with that session's pid.
+type LiveRule = (u32, sandbox::proc_control::OverlayRule);
+
+/// A live rule as `sbx proc rules --json` lists it: `left`, in seconds, comes with one given for a
+/// time alone.
+fn live_rule_json((pid, held): &LiveRule) -> serde_json::Value {
+    let (verdict, rule) = (held.verdict, &held.rule);
+    let mut row = serde_json::json!({ "session_pid": pid, "verdict": verdict, "rule": rule });
+    if let Some(secs) = held.left {
+        row["left"] = secs.into();
+    }
+    row
+}
+
+/// A live rule as `sbx proc rules` lists it. Shown escaped, as the load that put it there names it: a
+/// pattern may carry a character that reorders a line.
+fn live_rule_line((pid, held): &LiveRule, pal: &style::Palette) -> String {
+    let (dim, r) = (pal.dim, pal.reset);
+    let verdict = held.verdict;
+    let hue = if verdict == "deny" { pal.err } else { pal.ok };
+    let rule = diag::visible(&held.rule);
+    let left = held
+        .left
+        .map(|secs| format!("  {dim}({} left){r}", format_age(secs)))
+        .unwrap_or_default();
+    format!("  {dim}{pid}{r}  {hue}{verdict}{r}  {rule}{left}")
 }
 
 /// `sbx proc pending [allow|deny <id>]`: list the `execve`s an `ask`-mode session has parked awaiting a
@@ -927,6 +964,36 @@ fn write_exec_event(
 mod tests {
     use super::*;
 
+    /// A live rule given for a time is listed with what is left of it, and one held until the session
+    /// ends with nothing said of a time. A character that reorders a line is not written as it is.
+    #[test]
+    fn a_live_rule_is_listed_with_what_is_left_of_its_time() {
+        let row = |rule: &str, left| {
+            let verdict = "deny";
+            let rule = rule.to_string();
+            (
+                7,
+                sandbox::proc_control::OverlayRule {
+                    verdict,
+                    rule,
+                    left,
+                },
+            )
+        };
+        let line = |row| live_rule_line(&row, &style::Palette::plain());
+        assert_eq!(line(row("curl", None)), "  7  deny  curl");
+        assert_eq!(
+            line(row("curl", Some(5400))),
+            "  7  deny  curl  (1h30m left)"
+        );
+        assert!(!line(row("cu\u{202e}rl", Some(5))).contains('\u{202e}'));
+        assert_eq!(
+            live_rule_json(&row("curl", None)),
+            serde_json::json!({ "session_pid": 7, "verdict": "deny", "rule": "curl" })
+        );
+        assert_eq!(live_rule_json(&row("curl", Some(5400)))["left"], 5400);
+    }
+
     /// `sbx proc rules` takes every session it lists from the registry, `--all` included, so a
     /// registry that cannot be read fails the listing rather than showing no rules. Against a
     /// registry that does not exist yet the same listing succeeds with nothing to show.
@@ -1100,6 +1167,7 @@ mod tests {
         let code = proc_inject_session(
             config::manage::ProcList::Deny,
             "curl",
+            Held::Session,
             true,
             None,
             data.path(),

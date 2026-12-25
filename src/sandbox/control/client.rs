@@ -7,6 +7,7 @@
 use super::*;
 // Every verb below goes through the one connect the lenses use: it is bounded, and refuses a server
 // outside this PID namespace.
+use crate::sandbox::given::LEFT;
 use crate::sandbox::lens::connect;
 
 /// The egress control directory under the data dir, where the per-session control sockets live.
@@ -764,7 +765,14 @@ pub(crate) enum AnswerOutcome {
     /// that destination the answer woke (identical retries collapse to one decision). A count of 0
     /// is a request gone (timed out, or answered by another command) while its `--session` rule was
     /// being confirmed: the rule is in force, and nothing was woken.
-    Answered { host: String, count: usize },
+    Answered {
+        host: String,
+        count: usize,
+        /// How the session holds the destination now, or `None` when it was not to remember it. A
+        /// session that cannot hold a rule for a time answers the request alone, and is told here
+        /// as one that remembers nothing.
+        held: Option<Held>,
+    },
     /// No such request is parked (already answered, timed out, or a wrong id).
     NotFound,
     /// The answer was to remember its destination for the session, and the session's proxy did not
@@ -772,7 +780,8 @@ pub(crate) enum AnswerOutcome {
     Unconfirmed,
 }
 
-/// Parse a control `ALLOW`/`DENY` reply line into an outcome. `ok host=<h> count=<n>` is an answer;
+/// Parse a control `ALLOW`/`DENY` reply line into an outcome. `ok host=<h> count=<n>` is an answer,
+/// followed by `for=<secs>` or `session` when a time was asked for, for how the destination is held;
 /// `count` is **optional** (defaults to 1) so a freshly-built client degrades cleanly against an
 /// older server that omits it — a long-lived session serves the wire protocol of the binary that
 /// launched it, so new-client ↔ older-server skew is real before a release. Anything else (`err …`)
@@ -784,23 +793,29 @@ fn parse_answer_reply(line: &str) -> AnswerOutcome {
     if let Some(rest) = line.strip_prefix("ok ") {
         let mut host = None;
         let mut count = 1usize;
+        let mut held = None;
         for token in rest.split_whitespace() {
             if let Some(h) = token.strip_prefix("host=") {
                 host = Some(h.to_string());
             } else if let Some(c) = token.strip_prefix("count=") {
                 count = c.parse().unwrap_or(1);
+            } else if let Some(secs) = token.strip_prefix("for=") {
+                held = Held::read(secs);
+            } else if token == "session" {
+                held = Some(Held::Session);
             }
         }
         if let Some(host) = host {
-            return AnswerOutcome::Answered { host, count };
+            return AnswerOutcome::Answered { host, count, held };
         }
     }
     AnswerOutcome::NotFound
 }
 
 /// Answer the parked request `<pid>.<seq>`: connect to that session's control socket and send the
-/// verdict. With `remember`, a trailing `session` token also records the decision as a live manual
-/// rule (so the same request is not re-asked this session). A missing socket / dead session surfaces
+/// verdict. With `remember`, a trailing `session` or `for=<secs>` token also records the decision as a
+/// live manual rule, held as it says (so the same request is not re-asked meanwhile). A missing
+/// socket / dead session surfaces
 /// as a connect error; a live session that has no such request returns [`AnswerOutcome::NotFound`].
 /// One whose answer ends before it is given is an [`io::ErrorKind::UnexpectedEof`] error, since
 /// the verdict may have landed by then.
@@ -815,22 +830,23 @@ pub(crate) fn answer_request(
     seq: u64,
     incarnation: Option<u64>,
     verdict: Verdict,
-    remember: bool,
+    remember: Option<Held>,
 ) -> io::Result<AnswerOutcome> {
     let stream = connect(&control_socket(data_dir, pid), Duration::from_secs(10))?;
     let verb = match verdict {
         Verdict::Allow => "ALLOW",
         Verdict::Deny => "DENY",
     };
-    // `inc` before `session`, because the server reads the verdict's target and then scans what
+    // `inc` before what to remember, because the server reads the verdict's target and then scans what
     // follows for tokens it knows: a value that is not a token it knows is ignored, and both orders
     // would work — this one keeps the line readable in a log.
     let tag = incarnation.map_or_else(String::new, |ticks| format!(" inc={ticks}"));
-    let cmd = if remember {
-        format!("{verb} {seq}{tag} session\n")
-    } else {
-        format!("{verb} {seq}{tag}\n")
+    let remembered = match remember {
+        None => String::new(),
+        Some(Held::Session) => " session".to_string(),
+        Some(Held::For(time)) => format!(" for={}", time.as_secs()),
     };
+    let cmd = format!("{verb} {seq}{tag}{remembered}\n");
     (&stream).write_all(cmd.as_bytes())?;
     (&stream).flush()?;
     let mut response = String::new();
@@ -849,7 +865,12 @@ pub(crate) fn answer_request(
     if n as u64 >= REPLY_MAX && !response.ends_with('\n') {
         return Ok(AnswerOutcome::NotFound);
     }
-    Ok(parse_answer_reply(response.trim()))
+    let mut outcome = parse_answer_reply(response.trim());
+    // `session` is not echoed: every session has known that word.
+    if let (AnswerOutcome::Answered { held, .. }, Some(Held::Session)) = (&mut outcome, remember) {
+        *held = remember;
+    }
+    Ok(outcome)
 }
 
 /// The outcome of a bulk drain (`ALLOW *`/`DENY *`) of one session.
@@ -926,6 +947,8 @@ pub(crate) enum ManualKind {
 pub(crate) struct ManualRuleRow {
     pub(crate) kind: ManualKind,
     pub(crate) rule: String,
+    /// The seconds it is still held for, or `None` for one held until the session ends.
+    pub(crate) left: Option<u64>,
 }
 
 /// The outcome of loading a proactive `--session` rule into one session's overlay.
@@ -933,28 +956,33 @@ pub(crate) enum InjectOutcome {
     /// The rule was loaded into the live overlay — the proxy folds it into its effective policy, so
     /// it decides the matching request from now on.
     Loaded,
+    /// The session already holds the rule until it ends, so the time asked for changed nothing.
+    Kept,
     /// The server refused it (a rule it could not classify, or a control server too old to know
-    /// `REMEMBER`) — reported so the caller does not present it as loaded.
+    /// `REMEMBER`, or a time to hold a rule for) — reported so the caller does not present it as
+    /// loaded.
     Refused,
     /// The session kept the rule, and its proxy did not confirm it holds it
     /// ([`super::UNCONFIRMED`]): reported so the caller does not present it as deciding requests.
     Unconfirmed,
 }
 
-/// Load a proactive egress `rule` into one session's live manual overlay (`REMEMBER ALLOW|DENY
-/// <rule>`) — the `sbx net allow|deny <rule> --session` path. A connect error (the session is gone,
+/// Load a proactive egress `rule` into one session's live manual overlay, held as `held` says
+/// (`REMEMBER [FOR <secs>] ALLOW|DENY <rule>`) — the `sbx net allow|deny <rule> --session` path. A
+/// connect error (the session is gone,
 /// or a stale socket) propagates so the caller skips that session.
 pub(crate) fn inject_rule(
     data_dir: &Path,
     pid: u32,
     verdict: Verdict,
     rule: &str,
+    held: Held,
 ) -> io::Result<InjectOutcome> {
     let verb = match verdict {
         Verdict::Allow => "ALLOW",
         Verdict::Deny => "DENY",
     };
-    send_remember(data_dir, pid, verb, rule)
+    send_remember(data_dir, pid, verb, rule, held)
 }
 
 /// Load a proactive **mute** (`dontaudit`) `rule` into one session's live overlay — the
@@ -962,7 +990,7 @@ pub(crate) fn inject_rule(
 /// for this session; the verdict and the `sbx net stats` count are untouched. Same wire shape as
 /// [`inject_rule`], with the `MUTE` verb.
 pub(crate) fn inject_mute(data_dir: &Path, pid: u32, rule: &str) -> io::Result<InjectOutcome> {
-    send_remember(data_dir, pid, "MUTE", rule)
+    send_remember(data_dir, pid, "MUTE", rule, Held::Session)
 }
 
 /// Send one `REMEMBER <verb> <rule>` to a session's control socket and read its one-line reply.
@@ -973,7 +1001,13 @@ pub(crate) fn inject_mute(data_dir: &Path, pid: u32, rule: &str) -> io::Result<I
 /// line, so a newline would end the command early and load the part of the rule before it as a rule
 /// of its own. The rule grammar every caller admits rules through refuses them already; this keeps
 /// the wire from depending on that.
-fn send_remember(data_dir: &Path, pid: u32, verb: &str, rule: &str) -> io::Result<InjectOutcome> {
+fn send_remember(
+    data_dir: &Path,
+    pid: u32,
+    verb: &str,
+    rule: &str,
+    held: Held,
+) -> io::Result<InjectOutcome> {
     if rule.chars().any(char::is_control) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -981,12 +1015,13 @@ fn send_remember(data_dir: &Path, pid: u32, verb: &str, rule: &str) -> io::Resul
         ));
     }
     let stream = connect(&control_socket(data_dir, pid), Duration::from_secs(10))?;
-    (&stream).write_all(format!("REMEMBER {verb} {rule}\n").as_bytes())?;
+    (&stream).write_all(format!("{}{verb} {rule}\n", given::remember(held)).as_bytes())?;
     (&stream).flush()?;
     let mut response = String::new();
     BufReader::new((&stream).take(REPLY_MAX)).read_line(&mut response)?;
     Ok(match response.trim() {
         "ok" => InjectOutcome::Loaded,
+        KEPT => InjectOutcome::Kept,
         reply if reply == super::UNCONFIRMED => InjectOutcome::Unconfirmed,
         _ => InjectOutcome::Refused,
     })
@@ -1009,6 +1044,7 @@ pub(crate) fn query_manual_within(
     (&stream).write_all(b"RULES\n")?;
     (&stream).flush()?;
     let mut rules = Vec::new();
+    let mut left = None;
     for line in crate::sandbox::reply::answer(BufReader::new(&stream)) {
         let line = line?;
         // An `err` ends the answer before any rule: read as a whole one, it would list a session
@@ -1016,22 +1052,25 @@ pub(crate) fn query_manual_within(
         if line.starts_with("err ") {
             return Err(crate::sandbox::reply::refused(&line));
         }
+        if let Some(secs) = line.strip_prefix(LEFT) {
+            left = secs.parse().ok();
+            continue;
+        }
         // The rule text is everything after the kind prefix — taken as the whole remainder, so a
         // rule carrying whitespace (a `re:` regex loaded with `--session`) round-trips intact.
-        if let Some(rule) = line.strip_prefix("manual allow ") {
+        let kinds = [
+            (ManualKind::Allow, "manual allow "),
+            (ManualKind::Deny, "manual deny "),
+            (ManualKind::Mute, "manual mute "),
+        ];
+        let row = kinds
+            .into_iter()
+            .find_map(|(kind, head)| Some((kind, line.strip_prefix(head)?)));
+        if let Some((kind, rule)) = row {
             rules.push(ManualRuleRow {
-                kind: ManualKind::Allow,
+                kind,
                 rule: rule.to_string(),
-            });
-        } else if let Some(rule) = line.strip_prefix("manual deny ") {
-            rules.push(ManualRuleRow {
-                kind: ManualKind::Deny,
-                rule: rule.to_string(),
-            });
-        } else if let Some(rule) = line.strip_prefix("manual mute ") {
-            rules.push(ManualRuleRow {
-                kind: ManualKind::Mute,
-                rule: rule.to_string(),
+                left: left.take(),
             });
         }
     }
@@ -1065,8 +1104,9 @@ mod tests {
     #[test]
     fn parse_answer_reply_reads_count_and_tolerates_its_absence() {
         match parse_answer_reply("ok host=api.test count=9") {
-            AnswerOutcome::Answered { host, count } => {
+            AnswerOutcome::Answered { host, count, held } => {
                 assert_eq!(host, "api.test");
+                assert_eq!(held, None);
                 assert_eq!(count, 9);
             }
             AnswerOutcome::NotFound | AnswerOutcome::Unconfirmed => {
@@ -1075,8 +1115,9 @@ mod tests {
         }
         // An older server omits `count` → defaults to 1 (new-client ↔ older-server version skew).
         match parse_answer_reply("ok host=api.test") {
-            AnswerOutcome::Answered { host, count } => {
+            AnswerOutcome::Answered { host, count, held } => {
                 assert_eq!(host, "api.test");
+                assert_eq!(held, None);
                 assert_eq!(count, 1);
             }
             AnswerOutcome::NotFound | AnswerOutcome::Unconfirmed => {
@@ -1229,7 +1270,7 @@ mod tests {
             }
         }
         let server = serve(13, b"");
-        let answered = answer_request(data.path(), 13, 1, None, Verdict::Allow, false);
+        let answered = answer_request(data.path(), 13, 1, None, Verdict::Allow, None);
         server.join().unwrap();
         match answered {
             Err(e) if crate::sandbox::reply::unanswered(&e) => {}
@@ -1314,14 +1355,62 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
     }
 
+    /// How a session holds what it was asked to remember is read from its answer: a session that
+    /// does not know a time answers the request alone and says nothing of one.
+    #[test]
+    fn an_answer_says_how_its_session_holds_the_destination() {
+        let hour = crate::sandbox::given::tests::HOUR;
+        for (asked, reply, want) in [
+            (None, "ok host=a.test count=1", None),
+            (
+                Some(Held::Session),
+                "ok host=a.test count=1",
+                Some(Held::Session),
+            ),
+            (Some(hour), "ok host=a.test count=1 for=3600", Some(hour)),
+            (
+                Some(hour),
+                "ok host=a.test count=1 session",
+                Some(Held::Session),
+            ),
+            (Some(hour), "ok host=a.test count=1", None),
+        ] {
+            let data = crate::testutil::TmpDir::new();
+            std::fs::create_dir_all(control_dir(data.path())).unwrap();
+            let socket = control_socket(data.path(), 7);
+            let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+            let session = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut cmd = String::new();
+                BufReader::new(&stream).read_line(&mut cmd).unwrap();
+                (&stream)
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .unwrap();
+                cmd
+            });
+            let outcome = answer_request(data.path(), 7, 3, None, Verdict::Allow, asked).unwrap();
+            let AnswerOutcome::Answered { held, .. } = outcome else {
+                panic!("answered: {reply}");
+            };
+            assert_eq!(held, want, "{asked:?} answered {reply:?}");
+            let sent = session.join().unwrap();
+            let tail = match asked {
+                None => "",
+                Some(Held::Session) => " session",
+                Some(Held::For(_)) => " for=3600",
+            };
+            assert_eq!(sent, format!("ALLOW 3{tail}\n"));
+        }
+    }
+
     /// A rule is refused before it reaches the wire when it carries a control character, so a
     /// newline cannot end the command and load what precedes it as a rule.
     #[test]
     fn a_rule_with_a_control_character_never_reaches_the_socket() {
         let data = crate::testutil::TmpDir::new();
         // No socket at all: a rule that got as far as connecting would fail with `NotFound`.
-        let Err(err) = inject_rule(data.path(), 1, Verdict::Allow, "a.test\nREMEMBER ALLOW *")
-        else {
+        let rule = "a.test\nREMEMBER ALLOW *";
+        let Err(err) = inject_rule(data.path(), 1, Verdict::Allow, rule, Held::Session) else {
             panic!("a rule carrying a newline is refused");
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");

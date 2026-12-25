@@ -33,6 +33,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::allowlist::Rule;
+use crate::sandbox::given::{self, Given, Held, KEPT};
 use crate::sandbox::lens::{head_field, trailing_field};
 use crate::sandbox::locks::{locked, read_locked, write_locked};
 
@@ -439,11 +440,14 @@ impl PendingState {
 /// Its lock recovers from a poisoning panic ([`crate::sandbox::locks`]) on the argument
 /// [`super::proc_enforce::ProcOverlay`] gives rather than the module's, because it is the same
 /// shape: **live policy**, not a record kept for a reader, so it owes that argument here. The lists
-/// cannot be left incomplete by an unwind — every mutation is a `contains` followed by a `push`,
-/// neither of which can unwind, so a poisoned overlay holds exactly what a completed
+/// cannot be left incomplete by an unwind — every mutation compares rules, then adds, moves or drops
+/// one, none of which can unwind, so a poisoned overlay holds exactly what a completed
 /// [`remember_rule`](Self::remember_rule) put there. And the alternative is worse in the direction
 /// that matters: propagating the panic would make every later `--session` command fail while the
 /// rest of the plane keeps running.
+///
+/// A rule given for a time ([`Held::For`]) stops deciding when its time is over, in every copy at
+/// once and with no push ([`Given`]).
 #[derive(Default)]
 pub(crate) struct ManualRules {
     inner: RwLock<ManualInner>,
@@ -454,13 +458,8 @@ pub(crate) struct ManualRules {
 
 #[derive(Default)]
 struct ManualInner {
-    allow: Vec<Rule>,
-    deny: Vec<Rule>,
-    /// Live `--session` mute (`dontaudit`) rules — a denied request matching one has its log line
-    /// suppressed for this session, never its verdict. Folded into the effective policy's mute set
-    /// alongside the config mutes; carried separately from allow/deny because it is a log filter,
-    /// not a verdict rule.
-    mute: Vec<Rule>,
+    /// The rules, as the proxy is sent them.
+    rules: crate::sandbox::proxy::link::Overlay,
     /// Counts the changes, so the proxy installs the newest overlay it was sent and the supervisor
     /// knows which one it confirmed.
     version: u64,
@@ -480,50 +479,46 @@ impl ManualRules {
     }
 
     /// Remember an answered `host:port` as a manual allow or deny, so re-running that exact request
-    /// is decided without re-asking. Deduped — re-answering the same `host:port` does not stack.
-    pub(crate) fn remember(&self, verdict: Verdict, host: &str, port: u16) -> io::Result<()> {
-        self.remember_all(verdict, &[(host, port)])
+    /// is decided without re-asking, and say how it is held then ([`Given::hold`]). Deduped —
+    /// re-answering the same `host:port` does not stack.
+    pub(crate) fn remember(
+        &self,
+        verdict: Verdict,
+        host: &str,
+        port: u16,
+        held: Held,
+    ) -> io::Result<Held> {
+        self.remember_rule(verdict, crate::allowlist::host_port_rule(host, port), held)
     }
 
-    /// [`remember`](Self::remember) for several destinations as one change: the proxy is sent one
-    /// overlay holding them all, and confirms it or does not, so a failure never leaves some of them
-    /// in force and the rest not.
+    /// [`remember`](Self::remember) for several destinations as one change, each held until the
+    /// session ends: the proxy is sent one overlay holding them all, and confirms it or does not, so
+    /// a failure never leaves some of them in force and the rest not.
     pub(crate) fn remember_all(&self, verdict: Verdict, dests: &[(&str, u16)]) -> io::Result<()> {
         self.change(|inner| {
-            let list = match verdict {
-                Verdict::Allow => &mut inner.allow,
-                Verdict::Deny => &mut inner.deny,
-            };
             let mut changed = false;
             for &(host, port) in dests {
                 let rule = crate::allowlist::host_port_rule(host, port);
-                if !list.contains(&rule) {
-                    list.push(rule);
-                    changed = true;
-                }
+                changed |= inner.given(verdict).hold(rule, Held::Session).1;
             }
-            changed
+            ((), changed)
         })
     }
 
     /// Add an arbitrary egress `rule` to the overlay as a manual allow or deny — the proactive
-    /// `sbx net allow|deny <rule> --session` path. Deduped, so re-loading the same rule does not
-    /// stack. A deny takes precedence over an allow at decision time (deny wins in the policy).
+    /// `sbx net allow|deny <rule> --session` path — and say how it is held then ([`Given::hold`]).
+    /// Deduped, so re-loading the same rule does not stack. A deny takes precedence over an allow at
+    /// decision time (deny wins in the policy).
     ///
     /// An error when the proxy did not confirm the overlay holding it: the rule is kept here, and
     /// the next change, or the same one again, pushes it once more.
-    pub(crate) fn remember_rule(&self, verdict: Verdict, rule: Rule) -> io::Result<()> {
-        self.change(|inner| {
-            let list = match verdict {
-                Verdict::Allow => &mut inner.allow,
-                Verdict::Deny => &mut inner.deny,
-            };
-            if list.contains(&rule) {
-                return false;
-            }
-            list.push(rule);
-            true
-        })
+    pub(crate) fn remember_rule(
+        &self,
+        verdict: Verdict,
+        rule: Rule,
+        held: Held,
+    ) -> io::Result<Held> {
+        self.change(|inner| inner.given(verdict).hold(rule, held))
     }
 
     /// Add an egress `rule` to the live **mute** overlay — the `sbx net mute <rule> --session` path.
@@ -533,24 +528,28 @@ impl ManualRules {
     /// allow/deny/ask verdict paths. Fails as [`Self::remember_rule`] does.
     pub(crate) fn remember_mute(&self, rule: Rule) -> io::Result<()> {
         self.change(|inner| {
-            if inner.mute.contains(&rule) {
-                return false;
+            if inner.rules.mute.contains(&rule) {
+                return ((), false);
             }
-            inner.mute.push(rule);
-            true
+            inner.rules.mute.push(rule);
+            ((), true)
         })
     }
 
-    /// Apply `edit`, which reports whether it changed anything, and bring the proxy up to date.
-    fn change(&self, edit: impl FnOnce(&mut ManualInner) -> bool) -> io::Result<()> {
+    /// Apply `edit`, which gives its outcome and whether it changed anything, and bring the proxy up
+    /// to date.
+    fn change<T>(&self, edit: impl FnOnce(&mut ManualInner) -> (T, bool)) -> io::Result<T> {
         let held = locked(&self.proxy);
-        {
+        let outcome = {
             let mut inner = write_locked(&self.inner);
-            if edit(&mut inner) {
+            let (outcome, changed) = edit(&mut inner);
+            if changed {
                 inner.version += 1;
             }
-        }
-        self.confirm(held.as_ref())
+            outcome
+        };
+        self.confirm(held.as_ref())?;
+        Ok(outcome)
     }
 
     /// Push the overlay unless the proxy has already confirmed it. Checked on every change, the ones
@@ -562,14 +561,7 @@ impl ManualRules {
         };
         let (version, overlay) = {
             let inner = read_locked(&self.inner);
-            (
-                inner.version,
-                crate::sandbox::proxy::link::Overlay {
-                    allow: inner.allow.clone(),
-                    deny: inner.deny.clone(),
-                    mute: inner.mute.clone(),
-                },
-            )
+            (inner.version, inner.rules.clone())
         };
         if proxy.installed() >= version {
             return Ok(());
@@ -581,20 +573,22 @@ impl ManualRules {
     /// this copy is asked only by the tests of what it holds.
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        let inner = read_locked(&self.inner);
-        inner.allow.is_empty() && inner.deny.is_empty() && inner.mute.is_empty()
+        read_locked(&self.inner).rules.is_empty()
     }
 
-    /// A snapshot of the manual verdict rules `(allow, deny)` — cloned out so the read lock is not
-    /// held across listing or I/O.
-    pub(crate) fn snapshot(&self) -> (Vec<Rule>, Vec<Rule>) {
-        let inner = read_locked(&self.inner);
-        (inner.allow.clone(), inner.deny.clone())
+    /// A snapshot of the rules held — cloned out so the read lock is not held across listing or I/O.
+    pub(crate) fn snapshot(&self) -> crate::sandbox::proxy::link::Overlay {
+        read_locked(&self.inner).rules.clone()
     }
+}
 
-    /// A snapshot of the manual **mute** rules — cloned out like [`Self::snapshot`].
-    pub(crate) fn mute_snapshot(&self) -> Vec<Rule> {
-        read_locked(&self.inner).mute.clone()
+impl ManualInner {
+    /// The rules of one verdict.
+    fn given(&mut self, verdict: Verdict) -> &mut Given<Rule> {
+        match verdict {
+            Verdict::Allow => &mut self.rules.allow,
+            Verdict::Deny => &mut self.rules.deny,
+        }
     }
 }
 
@@ -2164,18 +2158,23 @@ fn dispatch(
                 return "err bad-request\n".to_string();
             };
             // What follows the target is a set of tokens rather than a position: `session` has been
-            // one from the start, `inc=` was added beside it, and an unknown one is ignored so a
-            // client newer than this server is answered rather than refused.
-            let mut remember = false;
+            // one from the start, `inc=` and `for=` were added beside it, and an unknown one is
+            // ignored so a client newer than this server is answered rather than refused.
+            let mut remember = None;
             let mut claimed: Option<&str> = None;
             for token in parts {
-                match token {
-                    "session" => remember = true,
-                    _ => {
-                        if let Some(ticks) = token.strip_prefix("inc=") {
-                            claimed = Some(ticks);
-                        }
-                    }
+                if token == "session" {
+                    remember = Some(Held::Session);
+                } else if let Some(secs) = token.strip_prefix("for=") {
+                    // One destination for a time. A server that does not know the token answers the
+                    // request alone, and leaves `for=` out of its reply: narrower than asked, and
+                    // told as such.
+                    let Some(held) = Held::read(secs) else {
+                        return "err bad-request\n".to_string();
+                    };
+                    remember = Some(held);
+                } else if let Some(ticks) = token.strip_prefix("inc=") {
+                    claimed = Some(ticks);
                 }
             }
             if let Some(claimed) = claimed
@@ -2186,19 +2185,26 @@ fn dispatch(
                 // Answered as a request this session does not have, which is exactly what it is.
                 return "err not-found\n".to_string();
             }
-            // With `session`, the destination is remembered before the request is freed, so its
-            // retry is decided by the rule rather than parked again, and a rule the proxy did not
+            // With `session` or `for=`, the destination is remembered before the request is freed, so
+            // its retry is decided by the rule rather than parked again, and a rule the proxy did not
             // confirm answers nothing: the operator is told, and nothing is half done.
-            let first = |host: &str, port: u16| match remember {
-                true => manual.remember(verdict, host, port),
-                false => Ok(()),
+            let mut in_force = None;
+            let first = |host: &str, port: u16| {
+                if let Some(held) = remember {
+                    in_force = Some(manual.remember(verdict, host, port, held)?);
+                }
+                Ok(())
             };
             if target == "*" {
+                // A time is given to one destination: the drain has no line to say it back on.
+                if matches!(remember, Some(Held::For(_))) {
+                    return "err bad-request\n".to_string();
+                }
                 // Drain framing mirrors `LIST`: one `answered host=…` line per request, then `ok`.
                 // An empty queue is a clean `ok` (nothing to answer is not an error).
                 let remember_all = |dests: &[(&str, u16)]| match remember {
-                    true => manual.remember_all(verdict, dests),
-                    false => Ok(()),
+                    Some(_) => manual.remember_all(verdict, dests),
+                    None => Ok(()),
                 };
                 let Ok(answered) = state.answer_all_after(verdict, remember_all) else {
                     return format!("{UNCONFIRMED}\n");
@@ -2214,24 +2220,35 @@ fn dispatch(
                 return "err bad-request\n".to_string();
             };
             match state.answer_like_after(seq, verdict, first) {
-                // A count of 0 is a request gone while `first` ran: with `session` its rule is in
-                // force and the reply says so, without it nothing was done.
+                // A count of 0 is a request gone while `first` ran: when it was remembered its rule is
+                // in force and the reply says so, otherwise nothing was done.
                 //
                 // `host` is not the last token here — `count` follows it — so whitespace in it would
                 // shift what the reader reads as the count.
-                Ok(Some((host, _, count))) if count > 0 || remember => {
-                    format!("ok host={} count={count}\n", head_field(&host))
+                Ok(Some((host, _, count))) if count > 0 || remember.is_some() => {
+                    // How the destination is held, for a client that asked for a time.
+                    let held = match (remember, in_force) {
+                        (Some(Held::For(_)), Some(Held::For(time))) => {
+                            format!(" for={}", time.as_secs())
+                        }
+                        (Some(Held::For(_)), Some(Held::Session)) => " session".to_string(),
+                        _ => String::new(),
+                    };
+                    format!("ok host={} count={count}{held}\n", head_field(&host))
                 }
                 Ok(_) => "err not-found\n".to_string(),
                 Err(_) => format!("{UNCONFIRMED}\n"),
             }
         }
         Some("REMEMBER") => {
-            // `REMEMBER ALLOW|DENY <rule>` loads a proactive `--session` rule. The rule is the
-            // remainder of the line taken **verbatim** (not whitespace-split): an egress rule can be a
-            // `re:` regex carrying spaces. Re-validated here through the same classifier the config
-            // resolver uses, so a malformed rule the CLI somehow let through cannot enter the overlay.
-            let body = cmd["REMEMBER".len()..].trim_start();
+            // `REMEMBER [FOR <secs>] ALLOW|DENY <rule>` loads a proactive `--session` rule. The rule
+            // is the remainder of the line taken **verbatim** (not whitespace-split): an egress rule
+            // can be a `re:` regex carrying spaces. Re-validated here through the same classifier the
+            // config resolver uses, so a malformed rule the CLI somehow let through cannot enter the
+            // overlay.
+            let Some((held, body)) = given::asked(cmd["REMEMBER".len()..].trim_start()) else {
+                return "err bad-request\n".to_string();
+            };
             // `MUTE` is a log-suppression rule, not a verdict, so it routes to the mute overlay
             // rather than [`ManualRules::remember_rule`]; `ALLOW`/`DENY` stay verdict rules.
             enum Kind {
@@ -2242,7 +2259,7 @@ fn dispatch(
                 (Kind::Verdict(Verdict::Allow), r.trim())
             } else if let Some(r) = body.strip_prefix("DENY ") {
                 (Kind::Verdict(Verdict::Deny), r.trim())
-            } else if let Some(r) = body.strip_prefix("MUTE ") {
+            } else if let (Held::Session, Some(r)) = (held, body.strip_prefix("MUTE ")) {
                 (Kind::Mute, r.trim())
             } else {
                 return "err bad-request\n".to_string();
@@ -2251,27 +2268,28 @@ fn dispatch(
                 return "err bad-request\n".to_string();
             };
             let loaded = match kind {
-                Kind::Verdict(v) => manual.remember_rule(v, rule),
-                Kind::Mute => manual.remember_mute(rule),
+                Kind::Verdict(v) => manual.remember_rule(v, rule, held),
+                Kind::Mute => manual.remember_mute(rule).map(|()| held),
             };
             match loaded {
-                Ok(()) => "ok\n".to_string(),
+                Ok(now) if now == held => "ok\n".to_string(),
+                Ok(_) => format!("{KEPT}\n"),
                 Err(_) => format!("{UNCONFIRMED}\n"),
             }
         }
         Some("RULES") => {
-            let (allow, deny) = manual.snapshot();
+            let rules = manual.snapshot();
             let mut out = String::new();
             // The rule text is emitted after the `manual allow `/`manual deny `/`manual mute ` prefix;
             // the reader takes the whole remainder, so a rule carrying whitespace (a `re:` regex)
             // round-trips.
-            for rule in allow {
-                out.push_str(&format!("manual allow {rule}\n"));
+            for (kind, given) in [("allow", &rules.allow), ("deny", &rules.deny)] {
+                for (rule, left) in given.listed() {
+                    out.push_str(&given::left_line(left));
+                    out.push_str(&format!("manual {kind} {rule}\n"));
+                }
             }
-            for rule in deny {
-                out.push_str(&format!("manual deny {rule}\n"));
-            }
-            for rule in manual.mute_snapshot() {
+            for rule in rules.mute {
                 out.push_str(&format!("manual mute {rule}\n"));
             }
             out.push_str("ok\n");
@@ -2885,32 +2903,38 @@ mod tests {
         assert!(m.is_empty());
 
         // An ask answer records the exact host:port on the right list.
-        m.remember(Verdict::Allow, "api.test", 8080).unwrap();
+        m.remember(Verdict::Allow, "api.test", 8080, Held::Session)
+            .unwrap();
         assert!(!m.is_empty());
         assert_eq!(
-            m.snapshot().0,
+            m.snapshot().allow.rules(),
             vec![crate::allowlist::host_port_rule("api.test", 8080)]
         );
 
         // A proactive `--session` load records an arbitrary (wildcard) rule.
         let wildcard = crate::allowlist::classify("*.internal.test").unwrap();
-        m.remember_rule(Verdict::Allow, wildcard.clone()).unwrap();
-        let (allow, deny) = m.snapshot();
+        m.remember_rule(Verdict::Allow, wildcard.clone(), Held::Session)
+            .unwrap();
+        let rules = m.snapshot();
+        let (allow, deny) = (rules.allow.rules(), rules.deny.rules());
         assert!(allow.contains(&wildcard) && deny.is_empty());
 
         // A deny goes on the deny list.
         m.remember_rule(
             Verdict::Deny,
             crate::allowlist::classify("bad.internal.test").unwrap(),
+            Held::Session,
         )
         .unwrap();
-        assert_eq!(m.snapshot().1.len(), 1);
+        assert_eq!(m.snapshot().deny.rules().len(), 1);
 
         // Dedup: re-loading the same rule does not stack.
-        m.remember(Verdict::Allow, "api.test", 8080).unwrap();
-        m.remember_rule(Verdict::Allow, wildcard).unwrap();
+        m.remember(Verdict::Allow, "api.test", 8080, Held::Session)
+            .unwrap();
+        m.remember_rule(Verdict::Allow, wildcard, Held::Session)
+            .unwrap();
         assert_eq!(
-            m.snapshot().0.len(),
+            m.snapshot().allow.rules().len(),
             2,
             "a re-loaded rule is not duplicated"
         );
@@ -2951,7 +2975,7 @@ mod tests {
             };
             let rule = crate::allowlist::host_port_rule("api.test", port);
             let deadline = Instant::now() + Duration::from_secs(30);
-            while !manual.snapshot().0.contains(&rule) && Instant::now() < deadline {
+            while !manual.snapshot().allow.rules().contains(&rule) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(1));
             }
             let still_parked = state.list().len();
@@ -2969,7 +2993,9 @@ mod tests {
             let (verdict, in_force) = parked.join().unwrap();
             assert_eq!(verdict, Verdict::Allow);
             assert!(
-                in_force.contains(&crate::allowlist::host_port_rule("api.test", port)),
+                in_force
+                    .rules()
+                    .contains(&crate::allowlist::host_port_rule("api.test", port)),
                 "the freed request found its rule already in force: {in_force:?}"
             );
         }
@@ -3016,7 +3042,7 @@ mod tests {
             // The answer is waiting for its confirmation once its rule is in the supervisor's copy.
             let rule = crate::allowlist::host_port_rule("api.test", port);
             let deadline = Instant::now() + Duration::from_secs(30);
-            while !manual.snapshot().0.contains(&rule) && Instant::now() < deadline {
+            while !manual.snapshot().allow.rules().contains(&rule) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(1));
             }
             let (same, elsewhere) = (park(port), park(other));
@@ -3077,7 +3103,7 @@ mod tests {
         };
         let rule = crate::allowlist::host_port_rule("api.test", 443);
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !manual.snapshot().0.contains(&rule) && Instant::now() < deadline {
+        while !manual.snapshot().allow.rules().contains(&rule) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
         let elsewhere = park("other.test");
@@ -3131,7 +3157,7 @@ mod tests {
         };
         let rule = crate::allowlist::host_port_rule("api.test", 8080);
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !manual.snapshot().0.contains(&rule) && Instant::now() < deadline {
+        while !manual.snapshot().allow.rules().contains(&rule) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
         let other = dispatch(&format!("DENY {seq}"), &state, &manual, &log, &flows, None);
@@ -3142,8 +3168,99 @@ mod tests {
         assert_eq!(other, "ok host=api.test count=1\n");
         assert_eq!(reply, "ok host=api.test count=0\n");
         assert!(
-            link.overlay().allow.contains(&rule),
+            link.overlay().allow.rules().contains(&rule),
             "the rule stays in force"
+        );
+    }
+
+    /// A `RULES` listing with each time left checked to be what remains of an hour just given, and
+    /// written `left`.
+    fn under_an_hour(listing: &str) -> String {
+        let line = |line: &str| match line.strip_prefix("left=") {
+            None => format!("{line}\n"),
+            Some(secs) => {
+                let secs: u64 = secs.parse().unwrap();
+                assert!((3500..=3600).contains(&secs), "{secs}");
+                "left\n".to_string()
+            }
+        };
+        listing.lines().map(line).collect()
+    }
+
+    /// `for=` on an answer remembers its destination for that time, and the reply says how it is held:
+    /// for the time asked, or until the session ends when it already was. The rule is the one the
+    /// destination has, whatever its port and with a bare IPv6 host. A time no rule is held for
+    /// answers nothing, and neither does a time on a drain.
+    #[test]
+    fn an_answer_for_a_time_remembers_its_destination_that_long() {
+        for (host, port) in [("api.test", 443), ("api.test", 8443), ("2001:db8::1", 8443)] {
+            let state = Arc::new(PendingState::new());
+            let manual = Arc::new(ManualRules::new());
+            let (log, flows) = (LogRing::new(LOG_RING_CAP), FlowRegistry::new());
+            let say = |cmd: &str| dispatch(cmd, &state, &manual, &log, &flows, None);
+            let rule = crate::allowlist::host_port_rule(host, port);
+
+            let parked = park_next(&state, host, port, 0);
+            let seq = wait_for_one(&state);
+            for refused in ["for=0", "for=", "for=x", "for=-1"] {
+                let cmd = format!("ALLOW {seq} {refused}");
+                assert_eq!(say(&cmd), "err bad-request\n", "{cmd}");
+            }
+            assert_eq!(say("ALLOW * for=3600"), "err bad-request\n");
+            assert_eq!(state.list().len(), 1, "nothing was answered");
+            assert!(manual.is_empty(), "and nothing remembered");
+
+            let reply = say(&format!("ALLOW {seq} for=3600"));
+            assert!(reply.ends_with(" count=1 for=3600\n"), "{reply}");
+            assert_eq!(parked.join().unwrap(), Verdict::Allow);
+            assert_eq!(manual.snapshot().allow.rules(), std::slice::from_ref(&rule));
+            let listed = under_an_hour(&say("RULES"));
+            assert_eq!(listed, format!("left\nmanual allow {rule}\nok\n"));
+
+            // Held until the session ends, it is not given an end.
+            manual
+                .remember(Verdict::Allow, host, port, Held::Session)
+                .unwrap();
+            let parked = park_next(&state, host, port, 0);
+            let reply = say(&format!("ALLOW {} for=3600", wait_for_one(&state)));
+            assert!(reply.ends_with(" count=1 session\n"), "{reply}");
+            assert_eq!(parked.join().unwrap(), Verdict::Allow);
+            assert_eq!(say("RULES"), format!("manual allow {rule}\nok\n"));
+        }
+    }
+
+    /// A rule loaded for a time is listed with what is left of it, and one already held until the
+    /// session ends says it stays so. A mute has no time, and neither has a load that names none.
+    #[test]
+    fn dispatch_remember_for_a_time_loads_a_rule_that_long() {
+        let state = Arc::new(PendingState::new());
+        let manual = Arc::new(ManualRules::new());
+        let (log, flows) = (LogRing::new(LOG_RING_CAP), FlowRegistry::new());
+        let say = |cmd: &str| dispatch(cmd, &state, &manual, &log, &flows, None);
+
+        for refused in [
+            "REMEMBER FOR 0 DENY a.test",
+            "REMEMBER FOR 60",
+            "REMEMBER FOR 60 a.test",
+            "REMEMBER FOR x DENY a.test",
+            "REMEMBER FOR 60 MUTE a.test",
+        ] {
+            assert_eq!(say(refused), "err bad-request\n", "{refused}");
+        }
+        assert!(manual.is_empty());
+
+        assert_eq!(say("REMEMBER FOR 60 DENY a.test"), "ok\n");
+        assert_eq!(say("REMEMBER FOR 3600 DENY a.test"), "ok\n");
+        assert_eq!(say("REMEMBER ALLOW b.test"), "ok\n");
+        assert_eq!(say("REMEMBER FOR 60 ALLOW b.test"), "ok kept\n");
+        assert_eq!(
+            under_an_hour(&say("RULES")),
+            "manual allow https://b.test\nleft\nmanual deny https://a.test\nok\n"
+        );
+        assert_eq!(say("REMEMBER DENY a.test"), "ok\n");
+        assert_eq!(
+            say("RULES"),
+            "manual allow https://b.test\nmanual deny https://a.test\nok\n"
         );
     }
 
@@ -3164,7 +3281,7 @@ mod tests {
         );
         assert_eq!(parked.join().unwrap(), Verdict::Allow);
         assert!(
-            manual.snapshot().0.is_empty(),
+            manual.snapshot().allow.rules().is_empty(),
             "a bare ALLOW must not remember"
         );
 
@@ -3181,7 +3298,11 @@ mod tests {
             None,
         );
         parked.join().unwrap();
-        assert_eq!(manual.snapshot().0.len(), 1, "`… session` must remember");
+        assert_eq!(
+            manual.snapshot().allow.rules().len(),
+            1,
+            "`… session` must remember"
+        );
         // And `RULES` reports the remembered rule with its exact port.
         assert!(
             dispatch("RULES", &state, &manual, &log, &flows, None)
@@ -3514,7 +3635,8 @@ mod tests {
             ),
             "ok\n"
         );
-        let (allow, deny) = manual.snapshot();
+        let rules = manual.snapshot();
+        let (allow, deny) = (rules.allow.rules(), rules.deny.rules());
         assert!(
             allow
                 .iter()
@@ -3523,7 +3645,7 @@ mod tests {
             "a MUTE must not enter the verdict lists"
         );
         assert_eq!(
-            manual.mute_snapshot().len(),
+            manual.snapshot().mute.len(),
             1,
             "a MUTE lands in the mute overlay"
         );
@@ -3656,9 +3778,11 @@ mod tests {
             let _held = write_locked(&poisoner.inner);
             panic!("an unrelated holder gives up mid-flight");
         });
-        manual.remember(Verdict::Allow, "api.test", 443).unwrap();
+        manual
+            .remember(Verdict::Allow, "api.test", 443, Held::Session)
+            .unwrap();
         assert!(!manual.is_empty());
-        assert_eq!(manual.snapshot().0.len(), 1);
+        assert_eq!(manual.snapshot().allow.rules().len(), 1);
 
         // The flow registry: a tunnel opened after the poisoning appears, and closing it removes it
         // — the half that skipped the removal instead of recovering, which would have left a closed
@@ -3750,7 +3874,8 @@ mod tests {
         (&stream).read_to_string(&mut reply).unwrap();
 
         assert_eq!(reply, "err bad-request\n");
-        let (allow, deny) = manual.snapshot();
+        let rules = manual.snapshot();
+        let (allow, deny) = (rules.allow.rules(), rules.deny.rules());
         assert!(
             allow.is_empty() && deny.is_empty(),
             "and the truncation never reached the overlay: {allow:?} {deny:?}"
@@ -3809,7 +3934,7 @@ mod tests {
             .remember_all(Verdict::Allow, &[("dl.test", 443), ("logs.test", 8443)])
             .unwrap();
         assert_eq!(read_locked(&manual.inner).version, 1);
-        assert_eq!(manual.snapshot().0.len(), 2);
+        assert_eq!(manual.snapshot().allow.rules().len(), 2);
     }
 
     /// A session that cannot read its own start time minted no tagged id, so one that reaches it
@@ -4003,13 +4128,38 @@ mod tests {
 
         // A loaded rule reports `Loaded` and lands in the overlay the proxy folds into its policy.
         assert!(matches!(
-            inject_rule(data.path(), pid, Verdict::Allow, "*.svc.test").unwrap(),
+            inject_rule(
+                data.path(),
+                pid,
+                Verdict::Allow,
+                "*.svc.test",
+                Held::Session
+            )
+            .unwrap(),
             InjectOutcome::Loaded
         ));
-        let (allow, _) = manual.snapshot();
+        let allow = manual.snapshot().allow.rules();
         assert_eq!(
             allow,
             vec![crate::allowlist::classify("*.svc.test").unwrap()]
+        );
+
+        // The same rule for a time stays as it is held; another one is listed with its time.
+        let hour = crate::sandbox::given::tests::HOUR;
+        let load = |rule| inject_rule(data.path(), pid, Verdict::Allow, rule, hour).unwrap();
+        assert!(matches!(load("*.svc.test"), InjectOutcome::Kept));
+        assert!(matches!(load("a.test"), InjectOutcome::Loaded));
+        let listed = query_manual(data.path(), pid).unwrap();
+        let listed: Vec<_> = listed
+            .into_iter()
+            .map(|row| (row.rule, row.left.is_some_and(|secs| secs > 3500)))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("https://*.svc.test".to_string(), false),
+                ("https://a.test".to_string(), true)
+            ]
         );
     }
 
@@ -4047,7 +4197,7 @@ mod tests {
             });
         }
         assert!(matches!(
-            inject_rule(data.path(), pid, Verdict::Deny, "evil.test").unwrap(),
+            inject_rule(data.path(), pid, Verdict::Deny, "evil.test", Held::Session).unwrap(),
             InjectOutcome::Unconfirmed
         ));
         assert!(matches!(
@@ -4059,7 +4209,15 @@ mod tests {
         let parked = thread::spawn(move || s.park("api.test", 443, "/x", None, 256, |_| {}));
         let seq = wait_for_one(&pending);
         assert!(matches!(
-            answer_request(data.path(), pid, seq, None, Verdict::Allow, true).unwrap(),
+            answer_request(
+                data.path(),
+                pid,
+                seq,
+                None,
+                Verdict::Allow,
+                Some(Held::Session)
+            )
+            .unwrap(),
             AnswerOutcome::Unconfirmed
         ));
         assert!(matches!(
@@ -4069,7 +4227,7 @@ mod tests {
         assert_eq!(pending.list().len(), 1, "nothing was answered");
         // Without `session` there is nothing to confirm, and the answer goes through.
         assert!(matches!(
-            answer_request(data.path(), pid, seq, None, Verdict::Allow, false).unwrap(),
+            answer_request(data.path(), pid, seq, None, Verdict::Allow, None).unwrap(),
             AnswerOutcome::Answered { .. }
         ));
         assert_eq!(parked.join().unwrap(), Verdict::Allow);
@@ -4084,12 +4242,20 @@ mod tests {
         drop(gone);
         manual.attach(supervisor).unwrap();
         let rule = crate::allowlist::classify("evil.test").unwrap();
-        assert!(manual.remember_rule(Verdict::Deny, rule.clone()).is_err());
-        assert_eq!(manual.snapshot().1, vec![rule.clone()], "kept all the same");
+        assert!(
+            manual
+                .remember_rule(Verdict::Deny, rule.clone(), Held::Session)
+                .is_err()
+        );
+        assert_eq!(
+            manual.snapshot().deny.rules(),
+            vec![rule.clone()],
+            "kept all the same"
+        );
 
         let (link, supervisor) = crate::sandbox::proxy::link::pair();
         manual.attach(supervisor).unwrap();
-        assert_eq!(link.overlay().deny, vec![rule]);
+        assert_eq!(link.overlay().deny.rules(), vec![rule]);
     }
 
     #[test]
@@ -4134,8 +4300,17 @@ mod tests {
         let seq = wait_for_one(&pending);
 
         // Answer it ALLOW with `--session` (remember) over the real socket.
-        match answer_request(data.path(), pid, seq, incarnation(), Verdict::Allow, true).unwrap() {
-            AnswerOutcome::Answered { host, count } => {
+        match answer_request(
+            data.path(),
+            pid,
+            seq,
+            incarnation(),
+            Verdict::Allow,
+            Some(Held::Session),
+        )
+        .unwrap()
+        {
+            AnswerOutcome::Answered { host, count, .. } => {
                 assert_eq!(host, "api.test");
                 assert_eq!(count, 1);
             }
@@ -4152,7 +4327,7 @@ mod tests {
         assert_eq!(rules[0].rule, "https://api.test:8080");
 
         // The consumed seq is now gone — a second answer is NotFound (not a phantom success).
-        match answer_request(data.path(), pid, seq, incarnation(), Verdict::Allow, false).unwrap() {
+        match answer_request(data.path(), pid, seq, incarnation(), Verdict::Allow, None).unwrap() {
             AnswerOutcome::NotFound => {}
             AnswerOutcome::Answered { .. } | AnswerOutcome::Unconfirmed => {
                 panic!("an already-answered seq must be NotFound")
@@ -4218,7 +4393,7 @@ mod tests {
             parsed_seq,
             parsed_inc,
             Verdict::Allow,
-            false,
+            None,
         )
         .unwrap()
         {
@@ -4235,7 +4410,7 @@ mod tests {
 
         // And this session's own id still answers it, so the guard refuses the stale tag rather
         // than the socket.
-        match answer_request(data.path(), pid, seq, incarnation(), Verdict::Allow, false).unwrap() {
+        match answer_request(data.path(), pid, seq, incarnation(), Verdict::Allow, None).unwrap() {
             AnswerOutcome::Answered { host, .. } => assert_eq!(host, "api.test"),
             AnswerOutcome::NotFound | AnswerOutcome::Unconfirmed => {
                 panic!("the live id must still be answered")
@@ -4504,7 +4679,7 @@ mod tests {
         let response = dispatch("DENY *", &state, &manual, &log, &flows, None);
         assert_eq!(response, "answered host=x.test\nanswered host=y.test\nok\n");
         assert!(
-            manual.snapshot().1.is_empty(),
+            manual.snapshot().deny.rules().is_empty(),
             "a bare `DENY *` must not remember"
         );
 
@@ -4512,7 +4687,7 @@ mod tests {
         let _ = park_next(&state, "p.test", 8080, 0);
         let _ = park_next(&state, "q.test", 8080, 1);
         let _ = dispatch("ALLOW * session", &state, &manual, &log, &flows, None);
-        let (allow, _) = manual.snapshot();
+        let allow = manual.snapshot().allow.rules();
         assert_eq!(allow.len(), 2, "`* session` remembers each answered host");
 
         // An empty queue replies a clean `ok` with no `answered` lines.

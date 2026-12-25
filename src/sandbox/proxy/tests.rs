@@ -3,6 +3,7 @@ use super::splice::{SpliceGuard, splice_copy, splice_copy_with};
 use super::*;
 use crate::allowlist::{DefaultAction, EgressPolicy, classify};
 use crate::sandbox::deadline::READ_DEADLINE_PASSED;
+use crate::sandbox::given::Held;
 use crate::testutil::TmpDir;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -2241,6 +2242,7 @@ fn a_session_http_overlay_opens_a_cleartext_host_for_an_allowlist_agent() {
             .remember_rule(
                 Verdict::Allow,
                 classify(&format!("http://target.test:{port}")).unwrap(),
+                Held::Session,
             )
             .unwrap();
         // An allowlist session (deny-by-default) that allows only an unrelated host — the target
@@ -2271,7 +2273,7 @@ fn a_session_deny_blocks_a_config_allowed_host() {
     use crate::sandbox::control::{ManualRules, Verdict};
     let manual = Arc::new(ManualRules::new());
     manual
-        .remember_rule(Verdict::Deny, classify("api.test").unwrap())
+        .remember_rule(Verdict::Deny, classify("api.test").unwrap(), Held::Session)
         .unwrap();
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let der = ca.ca_cert_der();
@@ -4765,7 +4767,7 @@ fn a_request_the_supervisors_copy_refuses_is_refused_under_its_own_reason() {
     ctx.link.judge().unwrap().sent(
         1,
         &super::link::Overlay {
-            deny: vec![classify("upstream.test:*").unwrap()],
+            deny: vec![classify("upstream.test:*").unwrap()].into(),
             ..super::link::Overlay::default()
         },
     );
@@ -5004,6 +5006,29 @@ fn through_one_tunnel_paused(
     pipelined: bool,
     pause: Duration,
 ) -> io::Result<Vec<String>> {
+    let requests: Vec<_> = requests.iter().map(|request| request.to_vec()).collect();
+    through_one_tunnel_doing(
+        ctx,
+        proxy_ca,
+        connect_host,
+        connect_port,
+        &requests,
+        pipelined,
+        || thread::sleep(pause),
+    )
+}
+
+/// [`through_one_tunnel`] with `between` run before each request after the first.
+#[allow(clippy::too_many_arguments)]
+fn through_one_tunnel_doing(
+    ctx: Arc<ProxyCtx>,
+    proxy_ca: CertificateDer<'static>,
+    connect_host: &str,
+    connect_port: u16,
+    requests: &[Vec<u8>],
+    pipelined: bool,
+    mut between: impl FnMut(),
+) -> io::Result<Vec<String>> {
     let _settle = super::events::Settle(ctx.events.clone());
     let dir = TmpDir::new();
     let path = dir.join("proxy.sock");
@@ -5043,8 +5068,8 @@ fn through_one_tunnel_paused(
     }
     let mut out = Vec::new();
     for (i, request) in requests.iter().enumerate() {
-        if i > 0 && !pause.is_zero() {
-            thread::sleep(pause);
+        if i > 0 {
+            between();
         }
         if !pipelined && (br.get_mut().write_all(request).is_err() || br.get_mut().flush().is_err())
         {
@@ -5188,6 +5213,47 @@ fn a_later_request_on_a_tunnel_is_judged_on_its_own_path() {
         1,
         "and never reached the upstream at all"
     );
+}
+
+/// A rule given for a time decides no request that comes once its time is over, on the connection it
+/// let in too: a client that keeps its connection open does not keep the permission. The time runs
+/// out by itself: nothing is sent to the proxy for it.
+#[test]
+fn a_later_request_on_a_tunnel_does_not_outlive_the_time_of_its_rule() {
+    use crate::sandbox::control::{ManualRules, Verdict};
+    let (addr, upstream_ca, upstream) =
+        spawn_keepalive_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+    let (ctx, proxy_ca_der) = reuse_ctx_allowing(upstream_ca, true, vec![], &["other.test"]);
+    let manual = Arc::new(ManualRules::new());
+    // Long enough that a loaded machine serves the first request within it.
+    let time = Held::For(Duration::from_secs(4));
+    manual
+        .remember(Verdict::Allow, "upstream.test", addr.port(), time)
+        .unwrap();
+    let ctx = Arc::into_inner(ctx).unwrap().with_manual(manual.clone());
+    let got = through_one_tunnel_doing(
+        Arc::new(ctx),
+        proxy_ca_der,
+        "upstream.test",
+        addr.port(),
+        &[
+            b"GET /one HTTP/1.1\r\nHost: upstream.test\r\n\r\n".to_vec(),
+            b"GET /two HTTP/1.1\r\nHost: upstream.test\r\n\r\n".to_vec(),
+        ],
+        false,
+        || {
+            while !manual.snapshot().allow.is_empty() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        },
+    )
+    .unwrap();
+    assert!(got[0].ends_with("hello"), "the first is served: {got:?}");
+    assert!(
+        got[1].contains("403") && got[1].contains("denied-default"),
+        "the second is refused as if the rule had never been: {got:?}"
+    );
+    assert_eq!(upstream.heads().len(), 1, "and never egressed");
 }
 
 /// The same, for the anti-fronting check rather than the verdict: a client may put a different
@@ -8573,7 +8639,7 @@ fn a_manual_rule_decides_an_ask_without_parking() {
     let upstream_cfg = Arc::new(client_tls(roots));
     let manual = Arc::new(ManualRules::new());
     manual
-        .remember(Verdict::Allow, "ask.test", addr.port())
+        .remember(Verdict::Allow, "ask.test", addr.port(), Held::Session)
         .unwrap();
     let ctx = Arc::new(
         ProxyCtx::new(
@@ -8604,7 +8670,9 @@ fn a_manual_rule_decides_an_ask_without_parking() {
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let manual = Arc::new(ManualRules::new());
-    manual.remember(Verdict::Deny, "blocked.test", 443).unwrap();
+    manual
+        .remember(Verdict::Deny, "blocked.test", 443, Held::Session)
+        .unwrap();
     let ctx = Arc::new(
         ProxyCtx::new(
             proxy_ca,
@@ -8645,7 +8713,11 @@ fn a_config_deny_is_not_overridable_by_a_session_overlay_allow() {
     let der = ca.ca_cert_der();
     let manual = Arc::new(ManualRules::new());
     manual
-        .remember_rule(Verdict::Allow, classify("blocked.test").unwrap())
+        .remember_rule(
+            Verdict::Allow,
+            classify("blocked.test").unwrap(),
+            Held::Session,
+        )
         .unwrap();
     let ctx = Arc::new(
         ProxyCtx::new(
@@ -8689,7 +8761,11 @@ fn a_broad_session_overlay_allow_does_not_unlock_a_private_ip() {
     let der = ca.ca_cert_der();
     let manual = Arc::new(ManualRules::new());
     manual
-        .remember_rule(Verdict::Allow, classify("*.internal.test:*").unwrap())
+        .remember_rule(
+            Verdict::Allow,
+            classify("*.internal.test:*").unwrap(),
+            Held::Session,
+        )
         .unwrap();
     let ctx = Arc::new(
         ProxyCtx::new(ca, EgressPolicy::default().with_default(DefaultAction::Ask))
@@ -8724,7 +8800,12 @@ fn a_broad_session_overlay_allow_does_not_unlock_a_private_ip() {
     let upstream_cfg = Arc::new(client_tls(roots));
     let manual = Arc::new(ManualRules::new());
     manual
-        .remember(Verdict::Allow, "exact.internal.test", addr.port())
+        .remember(
+            Verdict::Allow,
+            "exact.internal.test",
+            addr.port(),
+            Held::Session,
+        )
         .unwrap();
     let ctx = Arc::new(
         ProxyCtx::new(
@@ -8800,7 +8881,7 @@ fn a_session_injected_allow_makes_a_request_proceed_without_parking() {
     // Load an allow for the upstream's exact host:port over the socket, exactly as the CLI does.
     let rule = format!("ask.test:{}", addr.port());
     assert!(matches!(
-        control::inject_rule(data.path(), pid, Verdict::Allow, &rule).unwrap(),
+        control::inject_rule(data.path(), pid, Verdict::Allow, &rule, Held::Session).unwrap(),
         control::InjectOutcome::Loaded
     ));
 

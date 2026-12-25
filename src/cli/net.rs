@@ -56,7 +56,7 @@ pub(crate) fn net_cmd(args: &[OsString]) -> ExitCode {
         // Each rule list is added to and taken back out with one vocabulary, so undoing a rule never
         // means dropping to the schema key it was written under. The removal verbs are config-only:
         // an `--session` overlay rule cannot be un-loaded (the control plane injects, it does not
-        // retract), so it dies with the session instead.
+        // retract), so it ends with the session, or with the time it was given (`--for`).
         Some("allow") => net_add_rule(config::manage::EgressList::Allow, &args[1..]),
         Some("unallow") => net_remove_rule(config::manage::EgressList::Allow, &args[1..]),
         Some("deny") => net_add_rule(config::manage::EgressList::Deny, &args[1..]),

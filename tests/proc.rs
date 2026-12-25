@@ -1449,6 +1449,41 @@ fn proc_deny_session_with_a_config_scope_flag_is_refused() {
     );
 }
 
+/// `--for` says how long a running session holds a rule: without `--session`, or as no time at all,
+/// it is refused, and the rule is not written for good instead.
+#[test]
+fn proc_deny_for_a_time_needs_a_session_and_a_time() {
+    let (proj, state, config, data) = (
+        TmpDir::new("p"),
+        TmpDir::new("p"),
+        TmpDir::new("p"),
+        TmpDir::new("p"),
+    );
+    for (args, code, says) in [
+        (&["proc", "deny", "curl", "--for", "1h"][..], 2, "--session"),
+        (
+            &["proc", "deny", "curl", "--session", "--for", "0"],
+            2,
+            "--for",
+        ),
+        (&["proc", "undeny", "curl", "--for", "1h"], 2, "--for"),
+        (
+            &["proc", "deny", "curl", "--session", "--for", "1h"],
+            1,
+            "no enforcing session in scope",
+        ),
+    ] {
+        let out = sbx_config_write(args, proj.path(), state.path(), config.path(), data.path());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {err}");
+        assert!(err.contains(says), "{args:?}: {err}");
+        assert!(
+            !proj.path().join(".sbx.toml").exists(),
+            "{args:?} wrote the rule"
+        );
+    }
+}
+
 #[test]
 fn proc_deny_session_with_no_live_session_is_reported() {
     // With no enforcing session in scope, a `--session` load has nothing to reach — exit 1 with a

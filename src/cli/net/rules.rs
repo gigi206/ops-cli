@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::{
-    ALL_NEEDS_SESSION, SESSION_IGNORES_FILE_SCOPE, admit_egress_rule, config_cwd,
-    egress_dir_or_fail, fold_app_overlay, in_scope, net_mode_word, pending_session_context,
-    persist_egress_rule, removal_takes_no_session_flags, report_rule_write, session_scope_pids,
-    split_one_rule, split_session_flags,
+    ALL_NEEDS_SESSION, FOR_NEEDS_SESSION, SESSION_IGNORES_FILE_SCOPE, admit_egress_rule,
+    already_held, config_cwd, egress_dir_or_fail, fold_app_overlay, held_for, in_scope,
+    net_mode_word, pending_session_context, persist_egress_rule, removal_takes_no_session_flags,
+    report_rule_write, session_scope_pids, split_for_flag, split_one_rule, split_session_flags,
 };
 use crate::{config, diag, sandbox, style};
+use sandbox::given::Held;
 
 use super::write_session_header;
 
@@ -190,10 +191,10 @@ fn manual_rules_of(
 ) -> (Vec<config::view::NetRuleView>, bool) {
     use config::view::{NetRuleKind, NetRuleView, RuleSourceView};
     let mut rules: Vec<NetRuleView> = Vec::new();
-    // What is already listed, so a rule several sessions hold is listed once without a scan of the
+    // Where each rule is listed, so one several sessions hold is listed once without a scan of the
     // list per row.
-    let mut listed: std::collections::HashSet<(NetRuleKind, String)> =
-        std::collections::HashSet::new();
+    let mut listed: std::collections::HashMap<(NetRuleKind, String), usize> =
+        std::collections::HashMap::new();
     let mut unanswered = false;
     for pid in pids {
         let rows = match sandbox::control::query_manual(data_dir, pid) {
@@ -235,9 +236,18 @@ fn manual_rules_of(
                 rule: row.rule,
                 group: None,
                 catch_all,
+                left: row.left,
             };
-            if listed.insert((view.kind, view.rule.clone())) {
-                rules.push(view);
+            match listed.entry((view.kind, view.rule.clone())) {
+                std::collections::hash_map::Entry::Vacant(free) => {
+                    free.insert(rules.len());
+                    rules.push(view);
+                }
+                // Listed with the time of the session that holds it longest, which none outlives.
+                std::collections::hash_map::Entry::Occupied(at) => {
+                    let left = &mut rules[*at.get()].left;
+                    *left = left.zip(view.left).map(|(one, other)| one.max(other));
+                }
             }
         }
     }
@@ -408,6 +418,10 @@ fn render_net_rules(
             Some(g) if rule.rule != format!("@{g}") => format!("{source}, @{g}"),
             _ => source.to_string(),
         };
+        let tag = match rule.left {
+            Some(secs) => format!("{tag}, {} left", crate::format_age(secs)),
+            None => tag,
+        };
         // A catch-all regex is the one rule whose text does not show its reach — `re:.*`, a bare
         // `re:`, `re:^https://` all read as "a pattern" and mean "every host". The grammar refuses a
         // bare `*` so that a policy reads as what it does; saying so here keeps that promise for the
@@ -454,7 +468,18 @@ pub(super) fn net_add_rule(list: config::manage::EgressList, args: &[OsString]) 
     let slot = list.slot();
     let verb = slot.label();
 
-    let (session, all, rest) = split_session_flags(args);
+    let (time, rest) = match split_for_flag(args) {
+        Ok(split) => split,
+        Err(e) => {
+            diag::error(&format!("sbx: net {verb}: {e}"));
+            return ExitCode::from(2);
+        }
+    };
+    if time.is_some() && matches!(list, config::manage::EgressList::Mute) {
+        diag::error("sbx: net mute: --for does not apply (a session holds a mute until it ends)");
+        return ExitCode::from(2);
+    }
+    let (session, all, rest) = split_session_flags(&rest);
     let (parsed, rule) = match split_one_rule("net", verb, &rest) {
         Ok(v) => v,
         Err(code) => return code,
@@ -488,7 +513,13 @@ pub(super) fn net_add_rule(list: config::manage::EgressList, args: &[OsString]) 
             Ok(d) => d,
             Err(code) => return code,
         };
-        return net_inject_session(list, &rule, all, parsed.app.as_deref(), &cwd);
+        let held = time.unwrap_or(Held::Session);
+        return net_inject_session(list, &rule, held, all, parsed.app.as_deref(), &cwd);
+    }
+
+    if time.is_some() {
+        diag::error(FOR_NEEDS_SESSION);
+        return ExitCode::from(2);
     }
 
     // `--all` is a session-scope widener, meaningless for a config write (which targets one file).
@@ -512,8 +543,8 @@ pub(super) fn net_add_rule(list: config::manage::EgressList, args: &[OsString]) 
 /// vocabulary it was written in. Idempotent (removing a rule that is not there is a reported no-op,
 /// not an error); a project `.sbx.toml` write is trust-gated and re-trusted exactly like the add
 /// path. There is no `--session` form on any of the three: the live overlay only takes rules
-/// (`inject_rule` has no retraction), so an overlay rule dies with the session rather than being
-/// un-loaded, and a session-scope flag is refused rather than silently ignored.
+/// (`inject_rule` has no retraction), so an overlay rule ends with the session, or with the time it was
+/// given, rather than being un-loaded, and a session-scope flag is refused rather than silently ignored.
 ///
 /// The posture is deliberately left alone. `sbx net allow` sets one because a rule without it
 /// decides nothing; taking the rule back out cannot leave that inert state behind, so removing the
@@ -545,12 +576,12 @@ pub(super) fn net_remove_rule(list: config::manage::EgressList, args: &[OsString
     ))
 }
 
-/// `sbx net allow|deny <rule> --session [-a <app>] [--all]`: load a rule into the **live overlay** of
-/// the running session(s) instead of a config file — the proactive sibling of `sbx net pending
-/// allow|deny <id> --session`, which remembers a decision for a request that already parked. It writes
-/// no file (so it never re-trusts a project the way a config write does) and the rule dies with the
-/// session. Scope: by default the **current project's** sessions; `-a <app>` narrows to that app's;
-/// `--all` widens to every reachable session. The proxy folds the overlay into its effective policy
+/// `sbx net allow|deny <rule> --session [--for <time>] [-a <app>] [--all]`: load a rule into the
+/// **live overlay** of the running session(s) instead of a config file — the proactive sibling of
+/// `sbx net pending allow|deny <id> --session`, which remembers a decision for a request that already
+/// parked. It writes no file (so it never re-trusts a project the way a config write does) and the
+/// rule dies with the session, or before it when `held` is a time. Scope: by default the **current
+/// project's** sessions; `-a <app>` narrows to that app's; `--all` widens to every reachable session. The proxy folds the overlay into its effective policy
 /// in every filtering posture (allowlist, denylist, `ask`), so a loaded rule decides immediately
 /// wherever it lands; a session running an sbx whose control server predates `REMEMBER` refuses the
 /// load and is named in the report rather than silently skipped. The exit code is
@@ -558,6 +589,7 @@ pub(super) fn net_remove_rule(list: config::manage::EgressList, args: &[OsString
 fn net_inject_session(
     list: config::manage::EgressList,
     rule: &str,
+    held: Held,
     all: bool,
     app: Option<&str>,
     cwd: &Path,
@@ -594,13 +626,19 @@ fn net_inject_session(
                 pid,
                 sandbox::control::Verdict::Allow,
                 rule,
+                held,
             ),
-            EgressList::Deny => {
-                sandbox::control::inject_rule(&data_dir, pid, sandbox::control::Verdict::Deny, rule)
-            }
+            EgressList::Deny => sandbox::control::inject_rule(
+                &data_dir,
+                pid,
+                sandbox::control::Verdict::Deny,
+                rule,
+                held,
+            ),
         };
         match injected {
             Ok(sandbox::control::InjectOutcome::Loaded) => report.loaded.push(pid),
+            Ok(sandbox::control::InjectOutcome::Kept) => report.kept.push(pid),
             Ok(sandbox::control::InjectOutcome::Refused) => report.refused.push(pid),
             Ok(sandbox::control::InjectOutcome::Unconfirmed) => report.unconfirmed.push(pid),
             // The session ended between the directory read and the load.
@@ -615,8 +653,11 @@ fn net_inject_session(
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     out!(
         "{}",
-        render_inject(verb, rule, &report.loaded, &context, &pal)
+        render_inject(verb, rule, held, &report.loaded, &context, &pal)
     );
+    if !report.kept.is_empty() {
+        diag::warn(&already_held(verb, &report.kept));
+    }
     let (errors, hint) = inject_shortfall(verb, rule, all, app, &report);
     for error in &errors {
         diag::error(error);
@@ -628,7 +669,7 @@ fn net_inject_session(
     // a script may go on from. One that could not be asked is in the state an unconfirmed one is in:
     // whether the rule decides its requests is not known, and running the load again settles it.
     crate::session_load_code(
-        report.loaded.len(),
+        report.loaded.len() + report.kept.len(),
         report.refused.len(),
         report.unconfirmed.len() + report.unread.len(),
     )
@@ -639,6 +680,8 @@ fn net_inject_session(
 struct LoadReport {
     /// Took the rule: their proxy decides requests by it.
     loaded: Vec<u32>,
+    /// Already held it until they end, so the time asked for changed nothing.
+    kept: Vec<u32>,
     /// Refused it: an older server, or a rule it could not classify.
     refused: Vec<u32>,
     /// Kept it, and their proxy did not confirm it decides requests.
@@ -654,6 +697,7 @@ struct LoadReport {
 fn render_inject(
     verb: &str,
     rule: &str,
+    held: Held,
     loaded: &[u32],
     context: &[(u32, PathBuf, String)],
     pal: &style::Palette,
@@ -666,12 +710,13 @@ fn render_inject(
         // reorders a line (U+202E), which a `re:` pattern may carry; standard output writes text as
         // given, so the rule is rendered through the one sanitiser, as the listing renders it.
         let rule = crate::sandbox::sanitize(rule);
+        let time = held_for(held);
         let _ = writeln!(
             o,
             "{}",
             style::paint_spans(
                 &format!(
-                    "{h}loaded {verb} rule `{rule}` into {} live session(s):{r}",
+                    "{h}loaded {verb} rule `{rule}` into {} live session(s){time}:{r}",
                     loaded.len()
                 ),
                 pal.name,
@@ -710,6 +755,7 @@ fn inject_shortfall(
 ) -> (Vec<String>, Option<String>) {
     let LoadReport {
         loaded,
+        kept,
         refused,
         unconfirmed,
         unread,
@@ -723,7 +769,8 @@ fn inject_shortfall(
     let mut errors = Vec::new();
     if !refused.is_empty() {
         errors.push(format!(
-            "sbx: session(s) {} refused the rule (an older sbx without --session rule support).",
+            "sbx: session(s) {} refused the rule (an older sbx without --session rule support, or \
+             without --for).",
             pids(refused)
         ));
     }
@@ -737,7 +784,7 @@ fn inject_shortfall(
     for (pid, e) in unread {
         errors.push(crate::cli::unread_load(*pid, e));
     }
-    if !loaded.is_empty() {
+    if !loaded.is_empty() || !kept.is_empty() {
         return (errors, None);
     }
     // Nothing took the rule: no session with egress filtering is running in scope.
@@ -816,6 +863,7 @@ mod tests {
     ) -> LoadReport {
         LoadReport {
             loaded: loaded.to_vec(),
+            kept: Vec::new(),
             refused: refused.to_vec(),
             unconfirmed: unconfirmed.to_vec(),
             unread: unread.into(),
@@ -875,6 +923,73 @@ mod tests {
         );
     }
 
+    /// A rule given for a time is listed with what is left of it, the longest where several sessions
+    /// hold it, and with none where one holds it until it ends: it decides somewhere until then.
+    #[test]
+    fn a_rule_held_for_a_time_is_listed_with_the_longest_left() {
+        let data = crate::testutil::TmpDir::new();
+        let answers = [
+            "left=60\nmanual allow a.test\nleft=60\nmanual allow b.test\nok",
+            "left=5400\nmanual allow a.test\nmanual allow b.test\nok",
+            "left=5\nmanual allow a.test\nleft=5\nmanual allow b.test\nok",
+        ];
+        let sessions: Vec<_> = (424_280u32..)
+            .zip(answers)
+            .map(|(pid, answer)| (pid, stand_in_session(data.path(), pid, answer.to_string())))
+            .collect();
+        let pids: Vec<u32> = sessions.iter().map(|(pid, _)| *pid).collect();
+        let (rules, unanswered) = manual_rules_of(data.path(), pids);
+        for (_, (socket, session)) in sessions {
+            assert_eq!(received(&socket, session), "RULES");
+        }
+        assert!(!unanswered);
+        let listed: Vec<_> = rules.iter().map(|r| (r.rule.as_str(), r.left)).collect();
+        assert_eq!(listed, [("a.test", Some(5400)), ("b.test", None)]);
+
+        let refs: Vec<_> = rules.iter().collect();
+        let out = render_net_rules("deny", "", &refs, refs.len(), &style::Palette::plain());
+        assert!(out.contains("allow a.test  (session, 1h30m left)"), "{out}");
+        assert!(out.contains("allow b.test  (session)"), "{out}");
+        let row = |at: usize| serde_json::to_value(&rules[at]).unwrap();
+        assert_eq!(row(0)["left"], 5400);
+        assert_eq!(row(1).get("left"), None);
+    }
+
+    /// A load for a time asks each session for it. One that already holds the rule until it ends has
+    /// it in force, so the load succeeds, though the time changed nothing there; one whose sbx knows
+    /// no such time refuses the load rather than hold the rule for good.
+    #[test]
+    fn a_rule_loaded_for_a_time_reaches_the_session_with_it() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+
+        let _lock = env_lock();
+        for (reply, code) in [("ok", 0), ("ok kept", 0), ("err bad-request", 1)] {
+            let data = TmpDir::new();
+            let _data_var = EnvVar::set("SBX_DATA_DIR", data.path());
+            let (socket, session) = stand_in_session(data.path(), 424_290, reply.to_string());
+            let got = net_inject_session(
+                config::manage::EgressList::Allow,
+                "api.test",
+                crate::sandbox::given::tests::HOUR,
+                true,
+                None,
+                data.path(),
+            );
+            assert_eq!(
+                received(&socket, session),
+                "REMEMBER FOR 3600 ALLOW api.test"
+            );
+            let want = format!("{:?}", ExitCode::from(code));
+            assert_eq!(format!("{got:?}"), want, "{reply}");
+        }
+        let plain = style::Palette::plain();
+        let hour = crate::sandbox::given::tests::HOUR;
+        assert!(
+            render_inject("allow", "a.test", hour, &[7], &[], &plain)
+                .starts_with("loaded allow rule `a.test` into 1 live session(s) for 1h00m:")
+        );
+    }
+
     /// A stand-in for session `pid` under `data`: its egress control socket answers the one rule
     /// load it accepts with `reply`, and the thread hands back the command it received.
     fn stand_in_session(
@@ -931,6 +1046,7 @@ mod tests {
         let code = net_inject_session(
             config::manage::EgressList::Deny,
             "api.test",
+            Held::Session,
             true,
             None,
             data.path(),
@@ -991,9 +1107,12 @@ mod tests {
         assert!(hint.is_some());
         // Stdout carries the load alone, and nothing when none took the rule.
         let plain = style::Palette::plain();
-        assert_eq!(render_inject("allow", "a.test", &[], &[], &plain), "");
+        assert_eq!(
+            render_inject("allow", "a.test", Held::Session, &[], &[], &plain),
+            ""
+        );
         assert!(
-            render_inject("allow", "a.test", &[7], &[], &plain)
+            render_inject("allow", "a.test", Held::Session, &[7], &[], &plain)
                 .starts_with("loaded allow rule `a.test` into 1 live session(s):")
         );
     }
@@ -1017,6 +1136,7 @@ mod tests {
             let code = net_inject_session(
                 config::manage::EgressList::Deny,
                 "api.test",
+                Held::Session,
                 true,
                 None,
                 data.path(),
@@ -1067,6 +1187,7 @@ mod tests {
         let code = net_inject_session(
             config::manage::EgressList::Deny,
             "api.test",
+            Held::Session,
             true,
             None,
             data.path(),
@@ -1104,6 +1225,7 @@ mod tests {
             rule: rule.into(),
             group: None,
             catch_all: false,
+            left: None,
         };
         let rules = [
             mk(NetRuleKind::Allow, RuleSourceView::Config, "github.com"),
@@ -1171,6 +1293,7 @@ mod tests {
             rule: "ctl.test/a\nb\u{1b}[31m".into(),
             group: None,
             catch_all: false,
+            left: None,
         }];
         let refs: Vec<&NetRuleView> = rules.iter().collect();
         let out = render_net_rules("deny", "", &refs, refs.len(), &p);
@@ -1201,7 +1324,14 @@ mod tests {
             crate::allowlist::classify_in(rule, crate::allowlist::Slot::Allow).is_ok(),
             "the premise: the grammar admits the character"
         );
-        let out = render_inject("allow", rule, &[7], &[], &style::Palette::plain());
+        let out = render_inject(
+            "allow",
+            rule,
+            Held::Session,
+            &[7],
+            &[],
+            &style::Palette::plain(),
+        );
         assert!(!out.contains('\u{202e}'), "{out:?}");
         assert!(
             out.starts_with("loaded allow rule `re:^https://a b` into 1 live session(s):"),
@@ -1235,6 +1365,7 @@ mod tests {
             rule: "@mcp".into(),
             group: Some("mcp".into()),
             catch_all: false,
+            left: None,
         };
         let out = render_net_rules("deny", "", &[&collapsed], 1, &p);
         assert!(out.contains("allow @mcp  (config)"), "{out}");
@@ -1251,6 +1382,7 @@ mod tests {
             rule: "re:.*".into(),
             group: None,
             catch_all: true,
+            left: None,
         };
         let out = render_net_rules("deny", "", &[&wide], 1, &p);
         assert!(
@@ -1265,6 +1397,7 @@ mod tests {
             rule: "{*} https://a.example.com".into(),
             group: Some("mcp".into()),
             catch_all: false,
+            left: None,
         };
         let out = render_net_rules("deny", "", &[&expanded], 1, &p);
         assert!(

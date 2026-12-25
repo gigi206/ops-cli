@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::given::{self, Held, KEPT, LEFT};
 use super::lens::head_field;
 use super::proc_enforce::ProcOverlay;
 use crate::proc_policy::{self, ProcMode, Verdict};
@@ -230,9 +231,13 @@ fn dispatch_enforced(
     overlay: &ProcOverlay,
     mode: ProcMode,
 ) -> String {
-    // `REMEMBER ALLOW|DENY <rule>` loads a live `--session` rule into the overlay; the rule is taken
-    // verbatim (not whitespace-split) so a glob with a space survives. `RULES` lists the overlay.
+    // `REMEMBER [FOR <secs>] ALLOW|DENY <rule>` loads a live `--session` rule into the overlay; the
+    // rule is taken verbatim (not whitespace-split) so a glob with a space survives. `RULES` lists
+    // the overlay.
     if let Some(body) = cmd.strip_prefix("REMEMBER ") {
+        let Some((held, body)) = given::asked(body) else {
+            return "err bad-request\n".to_string();
+        };
         let (verdict, rule) = if let Some(r) = body.strip_prefix("ALLOW ") {
             (Verdict::Allow, r.trim())
         } else if let Some(r) = body.strip_prefix("DENY ") {
@@ -249,12 +254,17 @@ fn dispatch_enforced(
         if verdict == Verdict::Allow && mode != ProcMode::Ask {
             return "err inert\n".to_string();
         }
-        overlay.remember(verdict, rule);
-        return "ok\n".to_string();
+        let now = overlay.remember(verdict, rule, held);
+        return if now == held {
+            "ok\n".to_string()
+        } else {
+            format!("{KEPT}\n")
+        };
     }
     if cmd == "RULES" {
         let mut out = String::new();
-        for (kind, rule) in overlay.snapshot() {
+        for (kind, rule, left) in overlay.snapshot() {
+            out.push_str(&given::left_line(left));
             out.push_str(&format!("rule {kind} {rule}\n"));
         }
         out.push_str("ok\n");
@@ -395,29 +405,36 @@ pub(crate) enum InjectOutcome {
     /// The rule was refused as inert — an `allow` into a session not in `ask` mode (under `enforce`
     /// everything not denied already runs, so the allow would do nothing).
     Inert,
-    /// The server refused the rule (a malformed rule, or a server without this verb).
+    /// The session already holds the rule until it ends, so the time asked for changed nothing.
+    Kept,
+    /// The server refused the rule (a malformed rule, or a server without this verb, or without a
+    /// time to hold one for).
     Refused,
     /// The session observes and enforces nothing, so it holds no rule to load this one beside.
     NotEnforcing,
 }
 
-/// Load a live `--session` rule into one session's overlay (`REMEMBER ALLOW|DENY <rule>`). A session
-/// whose socket is absent (not enforcing, or a dead/stale launch) fails the connect, which the caller
-/// distinguishes from a refusal. So does an answer that did not arrive whole ([`answer_line`]): the
-/// rule may have been loaded before it was cut, and a refusal would say it is not in force.
+/// Load a live `--session` rule into one session's overlay, held as `held` says
+/// (`REMEMBER [FOR <secs>] ALLOW|DENY <rule>`). A session whose socket is absent (not enforcing, or a
+/// dead/stale launch) fails the connect, which the caller distinguishes from a refusal. So does an
+/// answer that did not arrive whole ([`answer_line`]): the rule may have been loaded before it was
+/// cut, and a refusal would say it is not in force.
 pub(crate) fn inject_proc_rule(
     socket: &Path,
     verdict: Verdict,
     rule: &str,
+    held: Held,
 ) -> io::Result<InjectOutcome> {
     let verb = if verdict == Verdict::Deny {
         "DENY"
     } else {
         "ALLOW"
     };
-    let first = answer_line(socket, &format!("REMEMBER {verb} {rule}"))?;
+    let first = answer_line(socket, &format!("{}{verb} {rule}", given::remember(held)))?;
     Ok(if first == "ok" {
         InjectOutcome::Loaded
+    } else if first == KEPT {
+        InjectOutcome::Kept
     } else if first == "err inert" {
         InjectOutcome::Inert
     } else if first == NOT_ENFORCING {
@@ -432,6 +449,8 @@ pub(crate) struct OverlayRule {
     /// The verdict list the rule is on (`"allow"` / `"deny"`).
     pub(crate) verdict: &'static str,
     pub(crate) rule: String,
+    /// The seconds it is still held for, or `None` for one held until the session ends.
+    pub(crate) left: Option<u64>,
 }
 
 /// List a session's live `--session` overlay rules (`RULES`). An absent socket (not enforcing / dead)
@@ -451,16 +470,20 @@ pub(crate) fn read_overlay_rules_within(
     timeout: Duration,
 ) -> io::Result<Vec<OverlayRule>> {
     let mut out = Vec::new();
+    let mut left = None;
     for line in read_within(socket, "RULES", timeout, u64::MAX)? {
-        if let Some(rest) = line.strip_prefix("rule allow ") {
+        if let Some(secs) = line.strip_prefix(LEFT) {
+            left = secs.parse().ok();
+            continue;
+        }
+        let row = [("allow", "rule allow "), ("deny", "rule deny ")]
+            .into_iter()
+            .find_map(|(verdict, head)| Some((verdict, line.strip_prefix(head)?)));
+        if let Some((verdict, rule)) = row {
             out.push(OverlayRule {
-                verdict: "allow",
-                rule: rest.to_string(),
-            });
-        } else if let Some(rest) = line.strip_prefix("rule deny ") {
-            out.push(OverlayRule {
-                verdict: "deny",
-                rule: rest.to_string(),
+                verdict,
+                rule: rule.to_string(),
+                left: left.take(),
             });
         }
     }
@@ -809,11 +832,12 @@ mod tests {
         let dir = crate::testutil::TmpDir::new();
         let socket = dir.join("absent.sock");
         for rule in ["curl\nsh", "curl\rsh", "curl\u{1b}sh"] {
-            let e = inject_proc_rule(&socket, Verdict::Deny, rule)
+            let e = inject_proc_rule(&socket, Verdict::Deny, rule, Held::Session)
                 .expect_err("a rule with a control character must not load");
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{rule:?}: {e}");
         }
-        let e = inject_proc_rule(&socket, Verdict::Deny, "curl").expect_err("no socket");
+        let e =
+            inject_proc_rule(&socket, Verdict::Deny, "curl", Held::Session).expect_err("no socket");
         assert_eq!(
             e.kind(),
             io::ErrorKind::NotFound,
@@ -982,7 +1006,8 @@ mod tests {
             let _ = serve(listener, ring);
         });
         for verdict in [Verdict::Allow, Verdict::Deny] {
-            let got = inject_proc_rule(&socket, verdict, "curl").expect("a whole answer");
+            let got =
+                inject_proc_rule(&socket, verdict, "curl", Held::Session).expect("a whole answer");
             assert!(
                 matches!(got, InjectOutcome::NotEnforcing),
                 "{verdict:?}: {got:?}"
@@ -1001,7 +1026,8 @@ mod tests {
         type Ask = fn(&Path) -> io::Result<String>;
         let by_id: Ask = |s| answer_pending(s, 7, true).map(|p| format!("{p:?}"));
         let all: Ask = |s| answer_all_pending(s, true).map(|p| format!("{p:?}"));
-        let load: Ask = |s| inject_proc_rule(s, Verdict::Deny, "curl").map(|o| format!("{o:?}"));
+        let load: Ask =
+            |s| inject_proc_rule(s, Verdict::Deny, "curl", Held::Session).map(|o| format!("{o:?}"));
         let dir = TmpDir::new();
         let socket = dir.join("answer.sock");
         for (wire, read, want) in [
@@ -1179,6 +1205,51 @@ mod tests {
             "ok\n"
         );
     }
+
+    /// A rule loaded for a time is listed with what is left of it, over the real socket; one already
+    /// held until the session ends says it stays so.
+    #[test]
+    fn a_program_rule_loaded_for_a_time_is_held_that_long() {
+        use crate::sandbox::given::tests::HOUR;
+        let ring = ExecRing::new(4);
+        let pending = crate::sandbox::proc_enforce::PendingExec::new();
+        let overlay = ProcOverlay::new();
+        let say = |cmd: &str| dispatch_enforced(cmd, &ring, &pending, &overlay, ProcMode::Ask);
+        for refused in [
+            "REMEMBER FOR 0 DENY curl",
+            "REMEMBER FOR 60",
+            "REMEMBER FOR 60 curl",
+            "REMEMBER FOR x DENY curl",
+        ] {
+            assert_eq!(say(refused), "err bad-request\n", "{refused}");
+        }
+        assert!(overlay.snapshot().is_empty());
+
+        let dir = crate::testutil::TmpDir::new();
+        let socket = dir.join("proc.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let served = Arc::new(ProcOverlay::new());
+        let overlay = Arc::clone(&served);
+        std::thread::spawn(move || {
+            let pending = Arc::new(crate::sandbox::proc_enforce::PendingExec::new());
+            let ring = Arc::new(ExecRing::new(4));
+            let _ = serve_enforced(listener, ring, pending, overlay, ProcMode::Ask);
+        });
+        let load = |rule, held| inject_proc_rule(&socket, Verdict::Deny, rule, held).unwrap();
+        assert!(matches!(load("wget", Held::Session), InjectOutcome::Loaded));
+        assert!(matches!(load("wget", HOUR), InjectOutcome::Kept));
+        assert!(matches!(load("curl", HOUR), InjectOutcome::Loaded));
+        let listed = read_overlay_rules(&socket).unwrap();
+        let listed: Vec<_> = listed
+            .into_iter()
+            .map(|row| (row.rule, row.left.is_some_and(|secs| secs > 3500)))
+            .collect();
+        assert_eq!(
+            listed,
+            [("wget".to_string(), false), ("curl".to_string(), true)]
+        );
+    }
+
     /// The record is written through [`super::redact::redact_cut_string`], so a credential that reached
     /// a lens becomes `${NAME}` on the way to disk. That substitution happens on the **whole**
     /// formatted line, fixed fields included, so the round trip has to survive it: a reader that

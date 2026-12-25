@@ -63,6 +63,7 @@ use super::ssrf::ConnectRefusal;
 use crate::allowlist::{EgressPolicy, Rule};
 use crate::sandbox::caller::Identify;
 use crate::sandbox::control::{PendingState, Verdict};
+use crate::sandbox::given::Given;
 use crate::sandbox::locks::{locked, read_locked, write_locked};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -92,16 +93,16 @@ const _: () = assert!(SEND_WAIT.as_millis() <= CONFIRM_WAIT.as_millis());
 /// The live `--session` rules, as the proxy folds them into the policy it decides with.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Overlay {
-    pub(crate) allow: Vec<Rule>,
-    pub(crate) deny: Vec<Rule>,
+    pub(crate) allow: Given<Rule>,
+    pub(crate) deny: Given<Rule>,
     /// `dontaudit` rules: a denied request matching one is still refused, only its log line is
     /// suppressed.
     pub(crate) mute: Vec<Rule>,
 }
 
 impl Overlay {
-    /// Whether no rule is loaded — the common case, in which the proxy decides with its policy as it
-    /// was handed and builds nothing per request.
+    /// Whether no rule is in force — the common case, in which the proxy decides with its policy as
+    /// it was handed and builds nothing per request.
     pub(crate) fn is_empty(&self) -> bool {
         self.allow.is_empty() && self.deny.is_empty() && self.mute.is_empty()
     }
@@ -1378,7 +1379,7 @@ mod tests {
 
     fn overlay(allow: &str) -> Overlay {
         Overlay {
-            allow: vec![crate::allowlist::classify(allow).unwrap()],
+            allow: vec![crate::allowlist::classify(allow).unwrap()].into(),
             ..Overlay::default()
         }
     }
@@ -1391,7 +1392,10 @@ mod tests {
         assert!(link.overlay().is_empty());
         supervisor.push(1, overlay("api.test")).unwrap();
         assert_eq!(supervisor.installed(), 1);
-        assert_eq!(link.overlay().allow, overlay("api.test").allow);
+        assert_eq!(
+            link.overlay().allow.rules(),
+            overlay("api.test").allow.rules()
+        );
     }
 
     /// An older overlay arriving after a newer one does not replace it.
@@ -1400,7 +1404,10 @@ mod tests {
         let (link, supervisor) = pair();
         supervisor.push(2, overlay("new.test")).unwrap();
         supervisor.push(1, overlay("old.test")).unwrap();
-        assert_eq!(link.overlay().allow, overlay("new.test").allow);
+        assert_eq!(
+            link.overlay().allow.rules(),
+            overlay("new.test").allow.rules()
+        );
         assert_eq!(supervisor.installed(), 2);
     }
 
@@ -2722,7 +2729,7 @@ mod tests {
             .push(
                 1,
                 Overlay {
-                    deny: vec![crate::allowlist::classify("api.test:*").unwrap()],
+                    deny: vec![crate::allowlist::classify("api.test:*").unwrap()].into(),
                     ..Overlay::default()
                 },
             )
@@ -2732,6 +2739,31 @@ mod tests {
             link.check(&asked).map(|_| ()),
             Err(ConnectRefusal::Supervisor)
         );
+    }
+
+    /// A rule given for a time stops deciding on both sides of the link when its time is over,
+    /// though nothing more is pushed: a proxy that takes no more overlays does not hold it on.
+    #[test]
+    fn a_rule_whose_time_is_over_stops_deciding_with_nothing_pushed() {
+        let (judge, _listener, port) = judge_reaching_a_listener();
+        let (link, supervisor) = joined(Arc::clone(&judge), None, None);
+        let asked = Asked::inspected("api.test", port, "GET", "/");
+        let mut deny = crate::sandbox::given::Given::default();
+        let short = crate::sandbox::given::Held::For(Duration::from_millis(300));
+        deny.hold(crate::allowlist::classify("api.test:*").unwrap(), short);
+        let overlay = Overlay {
+            deny,
+            ..Overlay::default()
+        };
+        supervisor.push(1, overlay).unwrap();
+        let _stall = link.stall_installs();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !judge.admits(&asked) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(judge.admits(&asked), "the supervisor's copy lets it go");
+        assert!(link.overlay().is_empty(), "and so does the proxy's");
+        assert_eq!(supervisor.installed(), 1, "with nothing pushed since");
     }
 
     /// The longest question a proxy asks crosses the link: a path as long as an HTTP/2 header list

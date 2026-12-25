@@ -108,6 +108,9 @@ pub(crate) mod sshagent_control;
 pub(crate) mod signer;
 pub(crate) mod signer_control;
 
+// The rules a running session is given, which the network's and the programs' planes both take.
+pub(crate) mod given;
+
 // In-cage enforcement: seccomp denylist, cgroup limits, exec policy.
 pub(crate) mod cgroup;
 pub(crate) mod proc_control;

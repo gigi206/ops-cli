@@ -648,6 +648,9 @@ pub(crate) struct NetRuleView {
     pub(crate) group: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) catch_all: bool,
+    /// The seconds a running session still holds the rule for, when it was given for a time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) left: Option<u64>,
 }
 
 /// Project one config list (allow or deny) into rows. Collapsed (`expand == false`): a maximal
@@ -668,6 +671,7 @@ fn project_config_rules(
                 rule: r.to_string(),
                 group: r.group.clone(),
                 catch_all: r.opens_every_host(),
+                left: None,
             });
         }
         return;
@@ -686,6 +690,7 @@ fn project_config_rules(
                     rule: format!("@{g}"),
                     group: Some(g.clone()),
                     catch_all: rules[i..j].iter().any(|r| r.opens_every_host()),
+                    left: None,
                 });
                 i = j;
             }
@@ -696,6 +701,7 @@ fn project_config_rules(
                     rule: rules[i].to_string(),
                     group: None,
                     catch_all: rules[i].opens_every_host(),
+                    left: None,
                 });
                 i += 1;
             }
@@ -728,6 +734,7 @@ pub(crate) fn net_rules_view(
             // The built-in self-equip set names its hosts; asked anyway, so the label follows the
             // rule rather than an assumption about which list it sits in.
             catch_all: r.opens_every_host(),
+            left: None,
         });
     }
     rules

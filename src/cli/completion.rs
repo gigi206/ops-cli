@@ -3256,7 +3256,7 @@ mod tests {
     /// another is settled in `kind_of_metavar`, which sees the page, and never reaches here.
     const NOT_ENUMERABLE: &[&str] = &[
         // A number: a count, a duration, a size, a port.
-        "N", "n", "secs", "port",
+        "N", "n", "secs", "duration", "port",
         // Free text the user is composing, not choosing: a value being set, a search
         // substring, a host pattern.
         "value", "substr", "h", "query",

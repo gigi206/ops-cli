@@ -5597,7 +5597,7 @@ fn render_hosts(group: &[String]) -> String {
 /// would abort the launcher rather than wait a long time. The ceiling is far beyond any duration
 /// a person writes, so refusing it costs nothing and the callers' existing "warn and fall back"
 /// path answers it.
-fn parse_duration(raw: &str) -> Result<Option<std::time::Duration>, String> {
+pub(crate) fn parse_duration(raw: &str) -> Result<Option<std::time::Duration>, String> {
     let s = raw.trim();
     let malformed = || format!("`{raw}` is not a duration (try \"90s\", \"5m\", \"2h\")");
     let (digits, unit) = if let Some(n) = s.strip_suffix('s') {
