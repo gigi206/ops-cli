@@ -3885,8 +3885,9 @@ fn entry_faults(place: &Place<'_>) -> Vec<String> {
         for pattern in &fs.scan {
             if let Err(reason) = crate::open_policy::validate_pattern(pattern) {
                 refused.push(format!(
-                    "cannot apply `[fs] scan` pattern `{pattern}` ({}), and a launch would stop \
-                     rather than let a file of that shape through",
+                    "cannot apply `[fs] scan` pattern `{}` ({}), and a launch would stop rather \
+                     than let a file of that shape through",
+                    crate::open_policy::quoted(pattern),
                     crate::diag::one_line(&reason)
                 ));
             } else {

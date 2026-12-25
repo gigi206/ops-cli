@@ -35,6 +35,8 @@
 
 use regex::bytes::{RegexSet, RegexSetBuilder};
 
+mod cost;
+
 /// The most content one open's scan examines, in bytes, when the policy does not name its own.
 ///
 /// A credential is short and sits near the top of the files that carry one — an `.env`, a config, a
@@ -54,8 +56,23 @@ pub(crate) const SET_SIZE_LIMIT: usize = 32 << 20;
 ///
 /// Several times the longest list of credential shapes in use, a few hundred. [`SET_SIZE_LIMIT`]
 /// stops the build of a list that is too large; this stops the reading of one, each of whose
-/// patterns is parsed first so that a refusal can name it.
+/// patterns is parsed first so that a refusal can name it. The three ceilings below stop it for the
+/// same reason, where a list is short and its patterns are not.
 const MAX_PATTERNS: usize = 1000;
+
+/// The most bytes one pattern is written in. A credential shape takes a line of them.
+const MAX_PATTERN_LEN: usize = 4096;
+
+/// The most bytes the patterns of one scanner are written in, all told: a few hundred long ones.
+const MAX_PATTERNS_LEN: usize = 64 << 10;
+
+/// The most reading the patterns of one scanner may cost, in the characters [`cost::of`] counts:
+/// under a second, and under 100 MB. It leaves room for a thousand `\w`, or for sixty classes that
+/// hold most of Unicode under `(?i)`.
+const MAX_COST: u64 = 1 << 26;
+
+/// The most characters of a pattern a message quotes.
+const QUOTED: usize = 200;
 
 /// How much of the content a verdict covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,15 +111,56 @@ pub(crate) struct OpenPolicy {
     max_scan: usize,
 }
 
-/// Whether a list of `count` patterns is one a scanner is built from, asked before any of them is
-/// read.
-pub(crate) fn check_count(count: usize) -> Result<(), String> {
+/// What reading the list `patterns` costs, in the characters [`cost::of`] counts, or why no scanner
+/// is built from a list so long. Asked before any of them is read; one that is no pattern, or is too
+/// long for one, counts for nothing here and is refused where it is read ([`validate_pattern`]).
+pub(crate) fn check_list(patterns: &[String]) -> Result<u64, String> {
+    let (count, bytes) = (
+        patterns.len(),
+        patterns.iter().map(String::len).sum::<usize>(),
+    );
     if count > MAX_PATTERNS {
         return Err(format!(
             "{count} patterns are more than one scanner takes, which is {MAX_PATTERNS}"
         ));
     }
-    Ok(())
+    let short = patterns.iter().filter(|p| p.len() <= MAX_PATTERN_LEN);
+    if short.clone().map(String::len).sum::<usize>() > MAX_PATTERNS_LEN {
+        return Err(format!(
+            "patterns of {bytes} bytes in all are more than one scanner takes, which is \
+             {MAX_PATTERNS_LEN}"
+        ));
+    }
+    let costs = short.filter_map(|p| Some(cost::of(&syntax(p).ok()?)));
+    let cost = costs.sum();
+    if cost > MAX_COST {
+        return Err(too_wide("these patterns name"));
+    }
+    Ok(cost)
+}
+
+/// The syntax of `pattern`, which its length bounds the parsing of.
+fn syntax(pattern: &str) -> Result<regex_syntax::ast::Ast, String> {
+    let parsed = regex_syntax::ast::parse::Parser::new().parse(pattern);
+    parsed.map_err(|e| e.to_string())
+}
+
+/// The refusal of what costs more than [`MAX_COST`], `who` being the one pattern or the list.
+fn too_wide(who: &str) -> String {
+    format!(
+        "{who} more characters than one scanner reads: each class that holds most of Unicode \
+         (`[\\s\\S]`, `\\p{{…}}`) is gone through whole where `(?i)` ignores case, and each `\\w` or \
+         `\\p{{…}}` is a table of its own. Name narrower classes, or leave `(?i)` out"
+    )
+}
+
+/// `pattern` as a message quotes it: what would change the line written out, and its start alone
+/// where it is long.
+pub(crate) fn quoted(pattern: &str) -> String {
+    match pattern.char_indices().nth(QUOTED) {
+        Some((cut, _)) => format!("{}…", crate::diag::visible(&pattern[..cut])),
+        None => crate::diag::visible(pattern),
+    }
 }
 
 /// Whether one configured pattern is a regex this scanner can carry.
@@ -113,8 +171,47 @@ pub(crate) fn check_count(count: usize) -> Result<(), String> {
 /// The pattern is parsed and not compiled. `[fs]` is honored from an untrusted project, a few
 /// characters of pattern (`\w{400}`) take a tenth of a second to compile, and every verb that reads
 /// the configuration comes through here once per pattern. What parses compiles, but for the size,
-/// which is the whole list's and is met once where the set is built ([`OpenPolicy::compile`]).
+/// which is the whole list's and is met once where the set is built ([`OpenPolicy::compile`]). For
+/// the same reason its syntax alone is looked at first, and one that costs too much to read
+/// ([`cost`]) is not read.
 pub(crate) fn validate_pattern(pattern: &str) -> Result<(), String> {
+    check_text(pattern)?;
+    let syntax = syntax(pattern)?;
+    if cost::of(&syntax) > MAX_COST {
+        return Err(too_wide("this pattern names"));
+    }
+    // Read as `regex::bytes` reads it: over bytes, so an escape may name one that is no UTF-8.
+    let parsed = regex_syntax::hir::translate::TranslatorBuilder::new()
+        .utf8(false)
+        .build()
+        .translate(pattern, &syntax)
+        .map_err(|e| e.to_string())?;
+    // A pattern that can match without consuming a byte — the empty pattern, `.*`, `a*`, `^`, and
+    // `\b` or `\bx*`, which ask for a word beside them and take none of it — matches where no byte of
+    // a shape is present: every content there is, or every one that holds a word. A list holding one
+    // answers "matched" on nearly every open, so the shapes beside it stop deciding anything: under
+    // `enforce` the scan closes files the list never named, under `observe` it reports one per open.
+    // Refused here rather than dropped, because a person who typed it is owed the line that did
+    // nothing. A credential shape is never empty, so no shape is lost.
+    if parsed.properties().minimum_len() == Some(0) {
+        return Err(
+            "this pattern can match an empty text: it matches where no byte of a shape is \
+             present, which for most such patterns is every file"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// The part of [`validate_pattern`] that takes no reading of the pattern: its length, and the
+/// characters a message cannot name it back with.
+pub(crate) fn check_text(pattern: &str) -> Result<(), String> {
+    if pattern.len() > MAX_PATTERN_LEN {
+        return Err(format!(
+            "a pattern of {} bytes is longer than sbx reads, which is {MAX_PATTERN_LEN}",
+            pattern.len()
+        ));
+    }
     // No control byte and no character that reorders a line, for the reason `[fs] deny` refuses
     // one in an entry: an accepted pattern is named back (`config show` lists it in the grants
     // block, a refusal names it), and a newline or an escape sequence there rewrites what a
@@ -135,26 +232,6 @@ pub(crate) fn validate_pattern(pattern: &str) -> Result<(), String> {
             bad.escape_debug()
         ));
     }
-    // Read as `regex::bytes` reads it: over bytes, so an escape may name one that is no UTF-8.
-    let parsed = regex_syntax::ParserBuilder::new()
-        .utf8(false)
-        .build()
-        .parse(pattern)
-        .map_err(|e| e.to_string())?;
-    // A pattern that can match without consuming a byte — the empty pattern, `.*`, `a*`, `^`, and
-    // `\b` or `\bx*`, which ask for a word beside them and take none of it — matches where no byte of
-    // a shape is present: every content there is, or every one that holds a word. A list holding one
-    // answers "matched" on nearly every open, so the shapes beside it stop deciding anything: under
-    // `enforce` the scan closes files the list never named, under `observe` it reports one per open.
-    // Refused here rather than dropped, because a person who typed it is owed the line that did
-    // nothing. A credential shape is never empty, so no shape is lost.
-    if parsed.properties().minimum_len() == Some(0) {
-        return Err(
-            "this pattern can match an empty text: it matches where no byte of a shape is \
-             present, which for most such patterns is every file"
-                .to_string(),
-        );
-    }
     Ok(())
 }
 
@@ -167,20 +244,10 @@ impl OpenPolicy {
     /// A pattern that does not compile fails the whole build, naming the offender. A launch that
     /// dropped it would run believing it scans for a shape it never looks at.
     pub(crate) fn compile(patterns: &[String], max_scan: usize) -> Result<Option<Self>, String> {
-        Self::compile_under(SET_SIZE_LIMIT, patterns, max_scan)
-    }
-
-    /// [`Self::compile`] under a program ceiling of `size` bytes in place of [`SET_SIZE_LIMIT`]. The
-    /// build stops where it passes the ceiling, so the ceiling bounds the time it takes too.
-    pub(crate) fn compile_under(
-        size: usize,
-        patterns: &[String],
-        max_scan: usize,
-    ) -> Result<Option<Self>, String> {
         if patterns.is_empty() {
             return Ok(None);
         }
-        check_count(patterns.len())?;
+        check_list(patterns)?;
         // Validated one at a time first: `RegexSet`'s own error names the set, not the entry, and a
         // person editing a list of hundreds needs the one that is wrong. Through
         // [`validate_pattern`], so that what a pattern may be has one definition: the config layer
@@ -189,28 +256,39 @@ impl OpenPolicy {
             validate_pattern(pattern).map_err(|e| {
                 format!(
                     "the pattern `{}` is not usable as a shape: {e}",
-                    crate::diag::visible(pattern)
+                    quoted(pattern)
                 )
             })?;
         }
+        Self::build_under(SET_SIZE_LIMIT, patterns, max_scan).map(Some)
+    }
+
+    /// The scanner of `patterns`, each one [`validate_pattern`] accepts, under a program ceiling of
+    /// `size` bytes. The build stops where it passes the ceiling, so the ceiling bounds the time it
+    /// takes too, beside the reading of the patterns, which [`check_list`] bounds.
+    pub(crate) fn build_under(
+        size: usize,
+        patterns: &[String],
+        max_scan: usize,
+    ) -> Result<Self, String> {
         let set = RegexSetBuilder::new(patterns)
             .size_limit(size)
             .build()
             .map_err(|e| match patterns {
                 [one] => format!(
                     "the pattern `{}` does not compile into a scanner: {e}",
-                    crate::diag::visible(one)
+                    quoted(one)
                 ),
                 many => format!(
                     "the {} patterns do not compile into one scanner: {e}",
                     many.len()
                 ),
             })?;
-        Ok(Some(OpenPolicy {
+        Ok(OpenPolicy {
             set,
             names: patterns.to_vec(),
             max_scan: max_scan.max(1),
-        }))
+        })
     }
 
     /// The most content one scan examines.
@@ -375,6 +453,64 @@ mod tests {
         let reason = |count| OpenPolicy::compile(&list(count), MAX_SCAN_DEFAULT).unwrap_err();
         assert!(reason(1001).contains("1001 patterns are more than one scanner takes"));
         assert!(reason(1000).contains("(unclosed"));
+    }
+
+    /// A pattern longer than a shape is refused on its length, and a list on the length of all its
+    /// patterns, before any is read. Each says how long, and a message quotes the start of a long
+    /// pattern alone.
+    #[test]
+    fn a_pattern_or_a_list_too_long_is_refused_on_its_length() {
+        let of = |bytes: usize| "a".repeat(bytes);
+        assert_eq!(validate_pattern(&of(MAX_PATTERN_LEN)), Ok(()));
+        for refused in [
+            validate_pattern(&of(MAX_PATTERN_LEN + 1)),
+            OpenPolicy::compile(&[of(MAX_PATTERN_LEN + 1)], MAX_SCAN_DEFAULT).map(drop),
+        ] {
+            let why = refused.expect_err("one byte past the ceiling");
+            assert!(why.contains("a pattern of 4097 bytes"), "{why}");
+            assert!(why.len() < 1000, "quoted whole: {} bytes", why.len());
+        }
+
+        let list = |bytes: usize| {
+            let whole = vec![of(1024); bytes / 1024];
+            [whole, vec![of(bytes % 1024)]].concat()
+        };
+        assert_eq!(check_list(&list(MAX_PATTERNS_LEN)), Ok(0));
+        let why = check_list(&list(MAX_PATTERNS_LEN + 1)).expect_err("one byte past the ceiling");
+        assert!(why.contains("65537 bytes in all"), "{why}");
+        // One that is refused by itself does not have the others refused with it.
+        assert_eq!(check_list(&[of(MAX_PATTERNS_LEN), of(5)]), Ok(0));
+    }
+
+    /// Classes that cover most of Unicode are bounded by what they cost to read, in one pattern as in
+    /// a list of patterns that each may be read: a kilobyte of them took seconds.
+    #[test]
+    fn patterns_too_wide_to_read_are_refused_before_they_are() {
+        let wide = |count: usize| format!("(?i)k{}", r"[\s\S]".repeat(count));
+        assert_eq!(validate_pattern(&wide(60)), Ok(()));
+        let why = validate_pattern(&wide(61)).expect_err("past the ceiling");
+        assert!(
+            why.starts_with("this pattern names more characters"),
+            "{why}"
+        );
+        assert_eq!(
+            validate_pattern(&wide(61).replace("(?i)", "")),
+            Ok(()),
+            "where case counts, the same classes are not gone through"
+        );
+
+        let list = |count: usize| vec![wide(1); count];
+        assert!(check_list(&list(60)).is_ok());
+        for refused in [
+            check_list(&list(61)).map(drop),
+            OpenPolicy::compile(&list(61), MAX_SCAN_DEFAULT).map(drop),
+        ] {
+            let why = refused.expect_err("past the ceiling");
+            assert!(
+                why.starts_with("these patterns name more characters"),
+                "{why}"
+            );
+        }
     }
 
     /// The empty pattern is one of a family: every pattern that can match without consuming a

@@ -9393,6 +9393,56 @@ fn the_scans_of_the_apps_of_a_project_are_built_up_to_an_amount() {
     assert_eq!(read(40, r"sk-[A-Za-z0-9]{20,}"), (0, false));
 }
 
+/// Reading a list is charged as building one is, by what its patterns cost and by their length, so
+/// that lists which are quick to build and long to read are bounded as well.
+#[test]
+fn the_scans_of_the_apps_of_a_project_are_read_up_to_an_amount() {
+    let times = |bytes: usize, cost: u64| {
+        let (mut scans, list) = (super::ScanChecks::of_apps(), ["a".repeat(bytes)]);
+        (0..100).take_while(|_| scans.reads(&list, cost)).count()
+    };
+    assert_eq!(times(64 << 10, 0), 32, "lists as long as may be");
+    assert_eq!(times(0, 1 << 26), 4, "lists that cost as much as may be");
+    assert_eq!(times(300, 1 << 18), 100, "ordinary lists");
+}
+
+/// A pattern left unread because the lists of the apps cost too much is still refused where a message
+/// could not name it, and the app's list is kept for its launch to judge.
+#[test]
+fn a_pattern_left_unread_is_still_one_a_message_can_name() {
+    let long_to_read = format!("(?i)k{}", r"[\s\S]".repeat(60));
+    let app = |scan: &[&str]| RawApp {
+        fs: raw_fs_scan(scan, None).fs,
+        ..RawApp::default()
+    };
+    // The second one is refused once read, since it matches where there is nothing.
+    let last = [long_to_read.as_str(), "a*", "tok\u{1b}c"];
+    let project = RawConfig {
+        app: (0..5)
+            .map(|i| (format!("a{i}"), app(&last[..1])))
+            .chain([("z".to_string(), app(&last))])
+            .collect(),
+        ..RawConfig::default()
+    };
+    let r = resolve_no_plugins(RawConfig::default(), Some((project, TrustState::Untrusted)));
+    let said = r.warnings.iter();
+    assert_eq!(
+        said.filter(|w| w.contains("not all of them were checked"))
+            .count(),
+        1,
+        "{:?}",
+        r.warnings
+    );
+    let z = &r.apps["z"];
+    assert_eq!(z.fs.scan, last[..2]);
+    assert_eq!(z.refusals.len(), 1, "{:?}", z.refusals);
+    assert!(
+        z.refusals[0].contains("control character"),
+        "{:?}",
+        z.refusals
+    );
+}
+
 #[test]
 fn a_scan_pattern_that_is_not_a_regex_is_dropped_and_says_what_is_lost() {
     let r = resolve_no_plugins(

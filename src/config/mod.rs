@@ -3783,18 +3783,18 @@ pub(super) fn written_scan_refusal(kept: Vec<String>) -> Option<String> {
     layer_scan_set(kept, &mut ScanChecks::every()).err()
 }
 
-/// The building of `[fs] scan` lists that reading a configuration does, to name the layer whose
-/// list builds no scanner.
+/// The reading and building of `[fs] scan` lists that reading a configuration does, to name the
+/// layer whose list builds no scanner.
 ///
 /// Every command reads every app, an untrusted project's file declares as many as it likes, and one
-/// list takes up to a second to build. So the lists of apps share an amount of building, and those
-/// past it are left to the launch of their app, which builds the scanner it runs with and is
-/// refused without one.
+/// list takes up to a second to read and another to build. So the lists of apps share an amount of
+/// both, and those past it are left to the launch of their app, which builds the scanner it runs
+/// with and is refused without one.
 pub(super) struct ScanChecks {
     /// The program ceilings still to build under, in bytes, or `None` for no bound: the layers of
-    /// the baseline are a fixed few.
+    /// the baseline are a fixed few. Reading takes from it what a build of the same length does.
     left: Option<usize>,
-    /// Whether a list was left unbuilt.
+    /// Whether a list was left unread or unbuilt.
     skipped: bool,
 }
 
@@ -3820,28 +3820,59 @@ impl ScanChecks {
         }
     }
 
-    /// Why the patterns `set` build no scanner, or `None` when they do or were left unbuilt.
+    /// Takes `amount` from what is left, and tells whether there was as much.
+    fn affords(&mut self, amount: usize) -> bool {
+        let Some(left) = &mut self.left else {
+            return true;
+        };
+        let rest = left.checked_sub(amount);
+        match rest {
+            Some(rest) => *left = rest,
+            None => self.skipped = true,
+        }
+        rest.is_some()
+    }
+
+    /// Whether the patterns of `list`, whose reading costs `cost`
+    /// ([`check_list`](crate::open_policy::check_list)), are to be read.
+    fn reads(&mut self, list: &[String], cost: u64) -> bool {
+        self.affords(Self::parsing(list) + Self::reading(cost))
+    }
+
+    /// What parsing the syntax of `list` takes.
+    fn parsing(list: &[String]) -> usize {
+        64 * list.iter().map(String::len).sum::<usize>()
+    }
+
+    /// What reading patterns that cost `cost` takes: a list that costs all one may takes as long as a
+    /// scanner that is full.
+    fn reading(cost: u64) -> usize {
+        usize::try_from(cost / 2).unwrap_or(usize::MAX)
+    }
+
+    /// Why the patterns `set`, each valid, build no scanner, or `None` when they do or were left
+    /// unbuilt.
     fn refusal(&mut self, set: &[String]) -> Option<String> {
-        use crate::open_policy::{MAX_SCAN_DEFAULT, OpenPolicy, SET_SIZE_LIMIT};
-        if set.is_empty() {
+        use crate::open_policy::{MAX_SCAN_DEFAULT, OpenPolicy, SET_SIZE_LIMIT, check_list};
+        if set.is_empty() || !self.affords(Self::parsing(set)) {
             return None;
         }
+        let reading = match check_list(set) {
+            Ok(cost) => Self::reading(cost),
+            Err(reason) => return Some(reason),
+        };
         let ceilings: &[usize] = match self.left {
             Some(_) => &[Self::ORDINARY, SET_SIZE_LIMIT],
             None => &[SET_SIZE_LIMIT],
         };
         let mut refused = None;
         for &size in ceilings {
-            if let Some(left) = &mut self.left {
-                let Some(rest) = left.checked_sub(size) else {
-                    self.skipped = true;
-                    return None;
-                };
-                *left = rest;
+            if !self.affords(size + reading) {
+                return None;
             }
             // The scan ceiling is the built-in one: it bounds how many bytes a scan *reads* and has
             // no bearing on whether the set compiles, which is the only question asked.
-            refused = OpenPolicy::compile_under(size, set, MAX_SCAN_DEFAULT).err();
+            refused = OpenPolicy::build_under(size, set, MAX_SCAN_DEFAULT).err();
             if refused.is_none() {
                 break;
             }
@@ -3946,26 +3977,34 @@ fn apply_fs(
         }
         fspolicy::union_entries(out, kept);
     }
-    let scan = match crate::open_policy::check_count(raw.scan.len()) {
-        Ok(()) => raw.scan,
+    let (scan, read) = match crate::open_policy::check_list(&raw.scan) {
+        Ok(cost) => {
+            let read = scans.reads(&raw.scan, cost);
+            (raw.scan, read)
+        }
         Err(reason) => {
             unapplied(format!(
                 "{source}: cannot apply `[fs] scan` ({reason}), and a launch stops rather than scan \
                  no file for those shapes"
             ));
-            Vec::new()
+            (Vec::new(), true)
         }
+    };
+    // Left unread, a pattern is still one the messages can name.
+    let judge = match read {
+        true => crate::open_policy::validate_pattern,
+        false => crate::open_policy::check_text,
     };
     let mut kept = Vec::new();
     for entry in scan {
-        match crate::open_policy::validate_pattern(&entry) {
+        match judge(&entry) {
             Ok(()) => kept.push(entry),
             // The reason may be the regex library's drawing, over several lines: folded, so the
             // refusal reads as the one line it is.
             Err(reason) => unapplied(format!(
                 "{source}: cannot apply `[fs] scan` pattern `{}` ({}), and a launch stops rather \
                  than let a file of that shape through",
-                crate::diag::visible(&entry),
+                crate::open_policy::quoted(&entry),
                 crate::diag::one_line(&reason)
             )),
         }

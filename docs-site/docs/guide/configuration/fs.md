@@ -750,8 +750,10 @@ trusted project sets the ceiling as before.
 
 **One scanner per layer.** Every pattern a layer lists is compiled into a single scanner, so the
 cost of a scan does not grow with the length of the list; that scanner has a size ceiling, though,
-and takes at most 1000 patterns, and a list too large to fit it compiles into nothing. Such a list
-stops the launch, named with the
+and a list too large to fit it compiles into nothing. It takes at most 1000 patterns, of 4096 bytes
+each and 64 KiB in all. Classes that hold most of Unicode, such as `[\s\S]` or `\p{L}`, take the
+longest to read under `(?i)`, and a list holds about sixty of those. A list past any of these
+ceilings stops the launch, named with the
 layer that wrote it, since a scan that compiled into nothing would let every file through. That
 holds for a project you have not trusted too: its `[fs]` applies without trust, so a project that
 piles on patterns is fixed in its own file. The config verbs build the list the same way before
