@@ -356,7 +356,7 @@ pub(crate) fn check_label(label: &str) -> Result<(), String> {
 
 /// Whether a label is safe to become both a filesystem label and a path component. Refuses
 /// anything that could traverse or confuse a mount point.
-pub(crate) fn is_valid_label(label: &str) -> bool {
+fn is_valid_label(label: &str) -> bool {
     !label.is_empty()
         && label.len() <= 32
         && label
@@ -2446,6 +2446,35 @@ fn is_remote_session(
     ssh_connection.is_some() || ssh_tty.is_some()
 }
 
+/// Whether the kernel offers loop devices, which a volume is attached to.
+fn has_loop_control() -> bool {
+    Path::new("/dev/loop-control").exists()
+}
+
+/// The lookup `tool` performs, so this cannot report a `udisksctl` the loop-attach would then
+/// refuse.
+fn has_udisks() -> bool {
+    crate::store::find_trusted_on_path("udisksctl").is_some()
+}
+
+/// What a host with or without `loop_control` and `udisks` lacks to mount a volume.
+fn blocker(loop_control: bool, udisks: bool) -> Option<String> {
+    let mut missing = Vec::new();
+    if !loop_control {
+        missing.push("loop devices are unavailable (/dev/loop-control)");
+    }
+    if !udisks {
+        missing.push("udisksctl is not installed (part of udisks2)");
+    }
+    (!missing.is_empty()).then(|| missing.join("; "))
+}
+
+/// [`Preflight::mount_blocker`] for this host, of which it looks at nothing else: a whole probe can
+/// write in the directory it is given.
+pub(crate) fn mount_blocker() -> Option<String> {
+    blocker(has_loop_control(), has_udisks())
+}
+
 impl Preflight {
     /// Probe the host. `data_base` is where the data directory sits, or would; its filesystem
     /// decides whether a volume relieves anything.
@@ -2456,10 +2485,8 @@ impl Preflight {
         let host_fs = base.and_then(fs_kind);
         Self {
             kernel_btrfs: kernel_supports_btrfs(),
-            loop_control: Path::new("/dev/loop-control").exists(),
-            // The lookup `tool` performs, so this cannot report a `udisksctl` the loop-attach
-            // would then refuse.
-            udisks: crate::store::find_trusted_on_path("udisksctl").is_some(),
+            loop_control: has_loop_control(),
+            udisks: has_udisks(),
             host_fs,
             // Measured only for a filesystem this does not recognize, where there is no table to
             // consult — so the ordinary case writes nothing. A probe that could not be carried out
@@ -2489,14 +2516,7 @@ impl Preflight {
     /// The reason a volume cannot be mounted here, naming everything missing — so a refusal is
     /// one clear message up front rather than the first obstacle hit deep inside `up`.
     pub(crate) fn mount_blocker(&self) -> Option<String> {
-        let mut missing = Vec::new();
-        if !self.loop_control {
-            missing.push("loop devices are unavailable (/dev/loop-control)");
-        }
-        if !self.udisks {
-            missing.push("udisksctl is not installed (part of udisks2)");
-        }
-        (!missing.is_empty()).then(|| missing.join("; "))
+        blocker(self.loop_control, self.udisks)
     }
 
     /// Whether an encapsulated volume is worth *recommending*: it can be mounted, the kernel

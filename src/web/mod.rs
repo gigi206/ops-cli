@@ -8,21 +8,33 @@
 mod always;
 mod api;
 mod auth;
+mod carry;
 mod checks;
 mod clean;
+mod counts;
+mod finished;
 mod http;
 mod journal;
 mod live;
 mod output;
+#[cfg(test)]
+mod page_tests;
 mod plugins;
 mod reconcile;
+mod refused;
 mod reports;
 mod roll;
 mod rules;
 mod runs;
 mod start;
 mod storage;
+mod tasks;
+mod terminal;
 mod told;
+mod traffic;
+mod trial;
+mod volume;
+mod written;
 
 use std::io::{BufRead as _, IsTerminal as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -119,7 +131,8 @@ pub(crate) fn serve(port: u16, open: bool, project: PathBuf) -> ExitCode {
         project,
         state: api::State::new(
             crate::store::Layout::from_env().map(|layout| layout.data_dir().to_path_buf()),
-        ),
+        )
+        .keeping(volume::Kept::here()),
         answering: AtomicUsize::new(0),
         stranger_told: AtomicBool::new(false),
     });

@@ -4,6 +4,7 @@
 //! launch or config state.
 
 use std::io;
+use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -835,6 +836,65 @@ fn open_pty_pair(size: Option<&libc::winsize>) -> io::Result<(libc::c_int, libc:
         unsafe { libc::ioctl(master, libc::TIOCSWINSZ, size as *const libc::winsize) };
     }
     Ok((master, slave))
+}
+
+/// A pty for a program whose terminal is not the one of this process: its two ends, the one that is
+/// read and written here first. Both are close-on-exec ([`open_pty_pair`]).
+pub(crate) fn pair(columns: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
+    let (master, slave) = open_pty_pair(Some(&winsize(columns, rows)))?;
+    // SAFETY: both were opened by the call above, which gives them to its caller, and nothing else
+    // names them.
+    Ok(unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) })
+}
+
+/// Give the terminal at `master` another size, which the kernel tells the program in it.
+pub(crate) fn resize(master: BorrowedFd<'_>, columns: u16, rows: u16) -> io::Result<()> {
+    let size = winsize(columns, rows);
+    // SAFETY: `TIOCSWINSZ` reads the `struct winsize` it is handed, on a descriptor that is open for
+    // as long as it is borrowed.
+    match unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// A size as the terminal calls take it, whose pixels are not known.
+fn winsize(columns: u16, rows: u16) -> libc::winsize {
+    libc::winsize {
+        ws_row: rows,
+        ws_col: columns,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+/// Have `command` lead a session of its own whose terminal is its standard input, as a shell opened
+/// in a window does. It obeys the signals of that terminal whatever this process ignores: a
+/// disposition set to ignore outlives an `exec`, and one started in the background by a script has
+/// the interrupt ignored.
+pub(crate) fn on_its_own_terminal(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: `signal`, `setsid` and `ioctl` are async-signal-safe and are all the closure calls: it
+    // neither allocates nor takes a lock between the fork and the exec.
+    unsafe {
+        command.pre_exec(|| {
+            for signal in [
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGTSTP,
+                libc::SIGTTIN,
+                libc::SIGTTOU,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Open a pty, fork, and relay the terminal until the child exits — the machinery `launch::supervise` and

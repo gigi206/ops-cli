@@ -57,6 +57,9 @@
 //!                                    invocation's state and declaration, a finished one's log
 //!                                    entry and the declaration it ran under, or an operation's
 //!                                    declaration alone
+//! → TAKES <name>                  ← param <json>…, env <name>… then `ok`, or `err <reason>` — what
+//!                                    a caller may give an operation: each parameter with its bound
+//!                                    and its default, and each variable `env_allow` lists
 //! ```
 //!
 //! `DETACH` and `RESULT` are on **this** socket rather than the crossing one, and that placement is
@@ -65,6 +68,9 @@
 //! would let a caller create invocations it cannot then see or end, and let it hold several at once,
 //! which having to wait is what prevents today. It is also why `RUN` is not merely given a flag: the
 //! crossing socket does not tell a host caller from an in-cage one.
+//!
+//! `TAKES` is there for what it says: `LIST` names the parameters to a cage and keeps their bounds to
+//! itself, and a caller that probes a bound learns no more than that a value was refused.
 //!
 //! Any refusal is a single `err <message>` line. A message never echoes a caller's value back: a
 //! value can carry the very secret a caller is probing for.
@@ -79,6 +85,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::task::{TaskEngine, TaskOutcome};
+use crate::config::TaskParam;
 use crate::sandbox::lens::head_field;
 use crate::sandbox::locks::locked;
 
@@ -268,6 +275,16 @@ pub(crate) struct LogEntry {
 }
 
 impl LogEntry {
+    /// How the invocation ended, in a word.
+    pub(crate) fn state(&self) -> &'static str {
+        match (&self.refused, self.stopped, self.timed_out) {
+            (Some(_), _, _) => "refused",
+            (_, true, _) => "stopped",
+            (_, _, true) => "timed out",
+            _ => "finished",
+        }
+    }
+
     /// One `event …` line, for the log socket. Fixed fields first; the optional refusal reason is
     /// **last** and taken verbatim by the reader, since it is the only free-text field of the two
     /// that end up on this line. The other is the task name, which the cage chooses and which sits
@@ -1351,15 +1368,7 @@ fn finished_fields(
         let mut out = vec![
             ("id".to_string(), id.to_string()),
             ("operation".to_string(), entry.task.clone()),
-            (
-                "state".to_string(),
-                match (&entry.refused, entry.stopped, entry.timed_out) {
-                    (Some(_), _, _) => "refused".to_string(),
-                    (_, true, _) => "stopped".to_string(),
-                    (_, _, true) => "timed out".to_string(),
-                    _ => "finished".to_string(),
-                },
-            ),
+            ("state".to_string(), entry.state().to_string()),
             ("finished_at".to_string(), entry.at_epoch_ms.to_string()),
             ("elapsed_ms".to_string(), entry.elapsed_ms.to_string()),
         ];
@@ -1460,9 +1469,10 @@ fn write_outcome(writer: &mut UnixStream, id: u64, outcome: &TaskOutcome) -> io:
 }
 
 /// Serve one connection on the session's host-only socket: `STATUS`, `DETACH <name>`,
-/// `RESULT <id>`, `INFO <id-or-name>`, `STOP <id>`, or `LOG` (optionally `after=<seq>`).
+/// `RESULT <id>`, `INFO <id-or-name>`, `TAKES <name>`, `STOP <id>`, or `LOG` (optionally
+/// `after=<seq>`).
 ///
-/// All six are here rather than on the crossing socket, and that placement *is* the access control:
+/// All seven are here rather than on the crossing socket, and that placement *is* the access control:
 /// this socket is never bound into a cage, so the in-cage client cannot express these verbs however
 /// it is called. The reasons differ by verb and each matters. `LOG`: the recorded party does not get
 /// to read the record. `STATUS`/`STOP`/`INFO`: ids are per session, so an in-cage caller reaching
@@ -1560,6 +1570,20 @@ fn serve_host(
         };
         for (key, value) in fields {
             writeln!(writer, "field {key}\t{}", sanitize(&value))?;
+        }
+        return writeln!(writer, "ok");
+    }
+
+    if let Some(name) = command.strip_prefix("TAKES ") {
+        let name = name.trim();
+        let Some(task) = engine.task(name) else {
+            return writeln!(writer, "err nothing here is called `{}`", sanitize(name));
+        };
+        for param in &task.params {
+            writeln!(writer, "param {}", serde_json::to_string(param)?)?;
+        }
+        for name in &task.env_allow {
+            writeln!(writer, "env {name}")?;
         }
         return writeln!(writer, "ok");
     }
@@ -1668,13 +1692,9 @@ fn ask_host(socket: &Path, command: &str) -> io::Result<Vec<String>> {
     Ok(text.lines().map(str::to_string).collect())
 }
 
-/// Ask a session's host-only socket a verb that only reads, and take its answer only once it is
-/// whole ([`super::reply`]): the lines before the closing `ok`, or a cut answer as an error.
-fn read_host(socket: &Path, command: &str) -> io::Result<Vec<String>> {
-    read_host_within(socket, command, PLANE_IO_TIMEOUT)
-}
-
-/// [`read_host`] with the session given `timeout` to answer.
+/// Ask a session's host-only socket a verb that only reads, `timeout` given to it to answer, and
+/// take its answer only once it is whole ([`super::reply`]): the lines before the closing `ok`, or a
+/// cut answer as an error.
 fn read_host_within(
     socket: &Path,
     command: &str,
@@ -1767,7 +1787,15 @@ pub(crate) struct StatusRow {
 
 /// What a session is running right now.
 pub(crate) fn read_status(socket: &Path) -> io::Result<Vec<StatusRow>> {
-    let lines = read_host(socket, "STATUS")?;
+    read_status_within(socket, PLANE_IO_TIMEOUT)
+}
+
+/// [`read_status`] with the session given `timeout` to answer.
+pub(crate) fn read_status_within(
+    socket: &Path,
+    timeout: std::time::Duration,
+) -> io::Result<Vec<StatusRow>> {
+    let lines = read_host_within(socket, "STATUS", timeout)?;
     // An `err` ends the answer before any row: read as a whole one, it would count a session that
     // refused as one running nothing.
     if let Some(err) = lines.iter().find(|l| l.starts_with("err ")) {
@@ -1796,8 +1824,20 @@ pub(crate) fn read_status(socket: &Path) -> io::Result<Vec<StatusRow>> {
 /// The two failures are kept apart from that answer, because a caller tells a name that names
 /// nothing from a session it could not ask: a session that could not be reached, and one whose
 /// answer ended before its `ok`, which said nothing rather than an empty record.
-pub(crate) fn read_info(socket: &Path, target: &str) -> io::Result<Option<Vec<(String, String)>>> {
-    let lines = read_host(socket, &format!("INFO {target}"))?;
+pub(crate) fn read_info(socket: &Path, target: &str) -> io::Result<Option<Fields>> {
+    read_info_within(socket, target, PLANE_IO_TIMEOUT)
+}
+
+/// What the plane says of one thing, each value under its key.
+pub(crate) type Fields = Vec<(String, String)>;
+
+/// [`read_info`] with the session given `timeout` to answer.
+pub(crate) fn read_info_within(
+    socket: &Path,
+    target: &str,
+    timeout: std::time::Duration,
+) -> io::Result<Option<Fields>> {
+    let lines = read_host_within(socket, &format!("INFO {target}"), timeout)?;
     if lines.iter().any(|l| l.starts_with("err ")) {
         return Ok(None);
     }
@@ -1809,6 +1849,37 @@ pub(crate) fn read_info(socket: &Path, target: &str) -> io::Result<Option<Vec<(S
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
     ))
+}
+
+/// What a caller may give one operation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Takes {
+    /// Its parameters, in the order the inventory names them.
+    pub(crate) params: Vec<TaskParam>,
+    /// The variables its `env_allow` lists.
+    pub(crate) env: Vec<String>,
+}
+
+/// What a caller may give the operation `name`, the session given `timeout` to answer. A session
+/// that knows no such operation, or whose plane does not serve the question, is an error.
+pub(crate) fn read_takes_within(
+    socket: &Path,
+    name: &str,
+    timeout: std::time::Duration,
+) -> io::Result<Takes> {
+    let mut takes = Takes::default();
+    for line in read_host_within(socket, &format!("TAKES {name}"), timeout)? {
+        match line.split_once(' ') {
+            Some(("param", param)) => {
+                let param = serde_json::from_str(param).map_err(|_| malformed("param"))?;
+                takes.params.push(param);
+            }
+            Some(("env", name)) => takes.env.push(name.to_string()),
+            Some(("err", _)) => return Err(super::reply::refused(&line)),
+            _ => {}
+        }
+    }
+    Ok(takes)
 }
 
 /// What a stop achieved, as the plane reports it. The plane is the authority on this: it is the side
@@ -1958,7 +2029,16 @@ pub(crate) mod client {
 
     /// Ask the plane for its task inventory.
     pub(crate) fn list(socket: &Path, reach: Reach) -> io::Result<Vec<TaskRow>> {
-        let lines = exchange(socket, reach, "LIST", &[])?;
+        list_within(socket, reach, PLANE_IO_TIMEOUT)
+    }
+
+    /// [`list`] with the session given `timeout` to answer.
+    pub(crate) fn list_within(
+        socket: &Path,
+        reach: Reach,
+        timeout: std::time::Duration,
+    ) -> io::Result<Vec<TaskRow>> {
+        let lines = exchange(socket, reach, "LIST", timeout)?;
         Ok(lines
             .iter()
             .filter_map(|l| l.strip_prefix("task "))
@@ -1974,7 +2054,16 @@ pub(crate) mod client {
 
     /// Ask the plane for the credential inventory — names and descriptions, never values.
     pub(crate) fn secrets(socket: &Path, reach: Reach) -> io::Result<Vec<String>> {
-        let lines = exchange(socket, reach, "SECRETS", &[])?;
+        secrets_within(socket, reach, PLANE_IO_TIMEOUT)
+    }
+
+    /// [`secrets`] with the session given `timeout` to answer.
+    pub(crate) fn secrets_within(
+        socket: &Path,
+        reach: Reach,
+        timeout: std::time::Duration,
+    ) -> io::Result<Vec<String>> {
+        let lines = exchange(socket, reach, "SECRETS", timeout)?;
         Ok(lines
             .iter()
             .filter_map(|l| l.strip_prefix("secret ").map(str::to_string))
@@ -2116,7 +2205,16 @@ pub(crate) mod client {
 
     /// Collect what a detached invocation produced, in the same shape [`run`] returns.
     pub(crate) fn result(socket: &Path, id: u64) -> io::Result<RunResult> {
-        let mut stream = connect_host(socket, PLANE_IO_TIMEOUT)?;
+        result_within(socket, id, PLANE_IO_TIMEOUT)
+    }
+
+    /// [`result`] with the session given `timeout` to answer.
+    pub(crate) fn result_within(
+        socket: &Path,
+        id: u64,
+        timeout: std::time::Duration,
+    ) -> io::Result<RunResult> {
+        let mut stream = connect_host(socket, timeout)?;
         writeln!(stream, "RESULT {id}")?;
         stream.flush()?;
         let mut raw = Vec::new();
@@ -2271,14 +2369,11 @@ pub(crate) mod client {
         socket: &Path,
         reach: Reach,
         command: &str,
-        payload: &[String],
+        timeout: std::time::Duration,
     ) -> io::Result<Vec<String>> {
-        let mut stream = connect_bounded(socket, PLANE_IO_TIMEOUT)?;
+        let mut stream = connect_bounded(socket, timeout)?;
         reach.check(&stream)?;
         writeln!(stream, "{command}")?;
-        for line in payload {
-            writeln!(stream, "{line}")?;
-        }
         stream.flush()?;
         let lines: Vec<String> =
             crate::sandbox::reply::answer(BufReader::new(stream)).collect::<io::Result<_>>()?;

@@ -100,16 +100,18 @@ terminal, for a pipe or a script, use the one-shot listing with `--json`.
 ## Remembering vs persisting an answer
 
 By default an answer decides just that one parked request (and its identical
-retries). Two flags make an answer stick further:
+retries). These flags make an answer stick further:
 
 | Flag | Effect | Scope |
 |---|---|---|
 | *(none)* | decides this request now | the parked request only |
 | `--session` | also remembers the `host:port` for the **live session**, so it is not re-asked | until this session exits |
+| `--session --for <duration>` | remembers it the same way, for that long (`90s`, `10m`, `1h`): the request is asked again after it | until the time is over, or this session exits |
 | `--save` | also **persists a rule** (an allow or deny) to config, so the same request is decided in later launches | permanent |
 
 ```bash
 sbx net pending allow 12345.7@9657137 --session  # don't ask again this session
+sbx net pending allow 12345.7@9657137 --session --for 1h   # …nor for an hour, then ask again
 sbx net pending allow 12345.7@9657137 --save     # write an allow rule (project config)
 sbx net pending allow 12345.7@9657137 --save -g  # write it to the global config
 sbx net pending deny 12345.7@9657137 --session   # remember as denied for the session
@@ -136,6 +138,11 @@ once. `sbx net allow "{WS} api.example.com" --session` opens it for the live ses
 A cleartext `http://` request never waits either, nor does one to a host you designated
 [`http2`](../configuration/network#http2-and-grpc) (`http2-ask-unsupported`): both are refused at
 once, and each needs an `allow` rule.
+
+`--for` ends what is remembered, not what it let through: a tunnel, a WebSocket or a long answer
+opened within the time runs on. It is for one request by its id, so it does not go with `--all`, nor
+with `--save`, which keeps a rule. A session on an older sbx remembers nothing for a time: it answers
+that one request, and the command says so.
 
 `--session` and `--save` combine. With `--session`, the destination is remembered
 **before** the request is freed, so a client that retries at once is decided by the
@@ -185,7 +192,7 @@ The proxy folds the overlay into its effective policy, so this works on **any** 
 posture, not just `ask`. On an **allowlist** agent (the common case for a running
 [`sbx app`](../cli/app)), `sbx net allow <host> --session` opens a host the allowlist
 omits, and `sbx net deny <host> --session` cuts one it permits (deny wins), all without
-relaunching. It writes no file and dies with the session. See
+relaunching. It writes no file and dies with the session, or sooner with `--for 1h`. See
 [`sbx net allow`/`deny`](../cli/net#sbx-net-allow-and-deny).
 
 ---

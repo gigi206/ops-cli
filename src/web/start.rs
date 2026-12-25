@@ -3,9 +3,11 @@
 //! The launch is a command of its own and not a call into it: the daemon is forked, which takes a
 //! process of a single thread.
 //!
-//! Nothing here ends a launch, as an interrupt at a terminal would not: its daemon left the
-//! terminal before it began to build.
+//! A launch in the background is cancelled as a run is stopped ([`Runs::stop`]): its daemon is among
+//! the processes the command has started, and ends with them before it has run anything. One in a
+//! terminal ends with its terminal.
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,9 +16,12 @@ use serde_json::{Value as Json, json};
 
 use super::api::{Answer, project_dir};
 use super::http::Response;
+use super::live::OnSession;
 use super::runs::{Asked, Ended, Kind, Runs, Seen};
+use super::terminal::{self, Size, Terminals};
+use super::volume::Kept;
 use super::{live, output};
-use crate::cli::app::detached_launch;
+use crate::cli::app::launch_args;
 use crate::cli::session::last_header_at;
 use crate::config::view::display_argv;
 use crate::{config, diag, sandbox, session};
@@ -31,10 +36,95 @@ pub(super) struct Start {
     words: Vec<String>,
     /// Whether the session records the programs it starts and the files of the project it writes.
     observe: bool,
+    /// The size of the terminal to run it in. Without one it runs in the background.
+    terminal: Option<Size>,
+    /// What this launch alone is given.
+    #[serde(default)]
+    once: Once,
+    /// What it learns of what its app needs.
+    learn: Option<Learn>,
+}
+
+/// The override flags of one launch, each with its value, in the order they were given.
+pub(super) type Once = Vec<(String, String)>;
+
+/// `once`, read as a launch reads its flags, or why it holds something that is not one of them.
+pub(super) fn overrides(once: &Once) -> Result<config::CliOverrides, Response> {
+    let mut cli = config::CliOverrides::default();
+    for (flag, value) in once {
+        let known = cli.values_of(flag).ok_or_else(|| {
+            let flag = diag::visible(flag);
+            Response::refusal(422, &format!("`{flag}` sets nothing for one launch"))
+        })?;
+        if value.contains('\0') {
+            let why = format!("the value of `{flag}` cannot hold a NUL character");
+            return Err(Response::refusal(422, &why));
+        }
+        known.push(value.clone());
+    }
+    Ok(cli)
+}
+
+/// What a launch learns from its run, and where the rules that come of it go.
+#[derive(Deserialize)]
+struct Learn {
+    /// How wide a rule is for an address it was refused, when it learns them.
+    net: Option<String>,
+    /// How wide a rule is for a program it ran, when it learns them.
+    proc: Option<String>,
+    keep: Keep,
+}
+
+/// Where what was learned is written.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Keep {
+    /// Nowhere: it is told alone.
+    Nowhere,
+    /// The settings of the project.
+    Project,
+    /// The settings of the app, for every project.
+    App,
+}
+
+impl Learn {
+    /// The flags that ask for it, or why nothing would be learned.
+    fn flags(&self) -> Result<Vec<String>, Response> {
+        let unfit = |why: String| Response::refusal(422, &why);
+        let mut flags = Vec::new();
+        if let Some(width) = &self.net {
+            sandbox::NetGranularity::parse(width).map_err(unfit)?;
+            flags.push(format!("--net-learn={width}"));
+        }
+        if let Some(width) = &self.proc {
+            sandbox::ProcGranularity::parse(width).map_err(unfit)?;
+            flags.push(format!("--proc-learn={width}"));
+        }
+        if flags.is_empty() {
+            return Err(unfit(
+                "there is nothing to learn: ask for one of the two".into(),
+            ));
+        }
+        let keep = match self.keep {
+            Keep::Nowhere => "--dry-run",
+            Keep::Project => "--local",
+            Keep::App => "--global",
+        };
+        flags.push(keep.into());
+        Ok(flags)
+    }
+}
+
+/// A running session to open a shell in, and the size of the terminal it is given.
+#[derive(Deserialize)]
+pub(super) struct Attach {
+    #[serde(flatten)]
+    session: OnSession,
+    terminal: Size,
 }
 
 /// Start a session, or say why nothing was run.
-pub(super) fn start(runs: &Runs, args: &Start) -> Answer {
+pub(super) fn start(runs: &Runs, terminals: &Terminals, kept: &Kept, args: &Start) -> Answer {
     let unfit = |why: &str| Err(Response::refusal(422, why));
     let project = project_dir(&args.project)?;
     let first = args.words.first();
@@ -44,22 +134,86 @@ pub(super) fn start(runs: &Runs, args: &Start) -> Answer {
         let name = diag::visible(name);
         return unfit(&format!("no app is named `{name}`: {}", config::NAME_RULE));
     }
-    if args.app.is_none() && first.is_none_or(|word| word.is_empty()) {
+    // With no command, `sbx run` opens a shell, which takes a terminal.
+    let no_program = first.map_or(args.terminal.is_none(), |word| word.is_empty());
+    if args.app.is_none() && no_program {
         return unfit("a command begins with the program to run");
     }
     if args.words.iter().any(|word| word.contains('\0')) {
         return unfit("a word of a command cannot hold a NUL character");
     }
     let named = args.app.iter().chain(&args.words).cloned();
+    let what = match args.app.is_none() && first.is_none() {
+        true => "A shell".into(),
+        false => diag::visible(&display_argv(&named.collect::<Vec<_>>())),
+    };
+    let of = json!({ "app": args.app });
+    let asked = [
+        (args.terminal.is_none(), "--detach"),
+        (args.observe, "--observe"),
+    ];
+    let asked = asked.into_iter().filter(|(on, _)| *on);
+    let mut flags: Vec<String> = asked.map(|(_, flag)| flag.into()).collect();
+    if let Some(learn) = &args.learn {
+        // It reads what it learned to the person, once the app has ended.
+        if args.app.is_none() || args.terminal.is_none() {
+            return unfit("only an app that is started in a terminal learns what it needs");
+        }
+        flags.extend(learn.flags()?);
+    }
+    overrides(&args.once)?;
+    let once = args.once.iter();
+    flags.extend(once.map(|(flag, value)| format!("{flag}={value}")));
+    let words = launch_args(args.app.as_deref(), &args.words, &flags);
+    if let Some(size) = args.terminal {
+        // It would run from a place the data is leaving.
+        if runs.under_way(Kind::Volume) {
+            let why = "the volume of sbx is being changed: start it once that has ended";
+            return Err(Response::refusal(409, why));
+        }
+        let id = terminals.open(terminal::Asked {
+            project,
+            what,
+            of,
+            args: words,
+            size,
+            // The first launch in a terminal adopts a volume, where this console would not find its
+            // session. A directory that is named is kept.
+            data_dir: kept.plain().map(Path::to_path_buf),
+        })?;
+        return Ok(json!({ "terminal": id }));
+    }
     let id = runs.run(Asked {
         kind: Kind::Launch,
         project,
-        of: json!({ "app": args.app }),
-        what: diag::visible(&display_argv(&named.collect::<Vec<_>>())),
-        args: detached_launch(args.app.as_deref(), &args.words, args.observe),
-        may_stop: false,
+        of,
+        what,
+        args: words,
+        may_stop: true,
     })?;
     Ok(json!({ "id": id }))
+}
+
+/// Open a shell in a running session, in a terminal of its own: the session goes on when it closes.
+pub(super) fn attach(data_dir: &Path, terminals: &Terminals, args: &Attach) -> Answer {
+    let session = args.session.found(data_dir)?;
+    let name = sandbox::cage_name(session.app(), &session.project);
+    // The shell is opened from the folder of the project when it is still there, and from any other
+    // when it is not: the session is named by its pid alone.
+    let project = match session.project.is_dir() {
+        true => session.project.clone(),
+        false => "/".into(),
+    };
+    let pid = session.pid.to_string();
+    let id = terminals.open(terminal::Asked {
+        project,
+        what: format!("A shell in {name}"),
+        of: json!({ "session": session.pid, "start": session.start_ticks.to_string() }),
+        args: ["session", "attach", &pid].map(OsString::from).into(),
+        size: args.terminal,
+        data_dir: None,
+    })?;
+    Ok(json!({ "terminal": id }))
 }
 
 /// How the last launch goes: what it said past what the page has, and what came of it.
@@ -69,6 +223,9 @@ pub(super) fn progress(data_dir: &Path, runs: &Runs, args: &Seen) -> Answer {
     };
     launch.progress(args, |ended| match ended {
         None => Ok(json!({ "state": "starting" })),
+        Some(Ended { session: None, .. }) if launch.is_stopped() => {
+            Ok(json!({ "state": "cancelled" }))
+        }
         Some(ended) => came_of(data_dir, &launch.project, ended),
     })
 }
@@ -79,6 +236,7 @@ pub(super) fn last(runs: &Runs) -> Json {
     runs.last(Kind::Launch).map_or(Json::Null, |launch| {
         let state = match launch.ended() {
             None => "starting",
+            Some(Ended { session: None, .. }) if launch.is_stopped() => "cancelled",
             Some(Ended { session: None, .. }) => "failed",
             Some(_) => "started",
         };
@@ -116,23 +274,22 @@ fn came_of(data_dir: &Path, project: &Path, ended: &Ended) -> Answer {
 /// the log of another, and is not read.
 fn printed(data_dir: &Path, pid: u32, launched: SystemTime) -> Json {
     let log = sandbox::detach_log_path(data_dir, pid);
-    let its_own = last_header_at(&log).is_ok_and(|(header, _)| {
-        header
-            .and_then(|h| UNIX_EPOCH.checked_add(Duration::from_secs(h.started)))
-            .is_some_and(|started| started <= launched)
+    let read = last_header_at(&log).ok().and_then(|(header, at)| {
+        let started = UNIX_EPOCH.checked_add(Duration::from_secs(header?.started))?;
+        (started <= launched).then(|| output::read_ended(&log, at).ok())?
     });
-    let read = its_own
-        .then(|| output::read(&log, None, true).ok())
-        .flatten();
-    let (text, cut) = read.map_or((None, false), |(text, _, cut)| (Some(text), cut));
+    let (text, cut) = read.map_or((None, false), |(text, cut)| (Some(text), cut));
     json!({ "state": "over", "pid": pid, "printed": text, "cut": cut })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::api::tests::Desk;
     use super::super::runs::WARNINGS_MAX;
     use super::super::runs::tests::Bench;
     use super::*;
+    use crate::cli::app::learning_of;
+    use crate::config::manage::Scope;
     use crate::session::{self, Registry, Session, SessionRuntime};
 
     impl Bench {
@@ -214,6 +371,30 @@ mod tests {
         assert_eq!(bench.call("starting", json!({})).1["run"]["id"], *id);
         bench.call("leave", json!({ "id": id }));
         assert_eq!(bench.call("starting", json!({})).1["run"], Json::Null);
+    }
+
+    /// The daemon of a launch is a session of its own, and is what sets the sandbox up.
+    #[test]
+    fn a_launch_is_cancelled_with_the_daemon_it_forked() {
+        let bench = Bench::new(&format!(
+            "echo one; setsid sh -c '{}; echo ran > ran' & {}; echo late",
+            wait_for("go"),
+            wait_for("never"),
+        ));
+        let (_, begun) = bench.start(Some("claude"), &[]);
+        let id = &begun["id"];
+        bench.goes(id, &json!(0), |now| now["text"] != "");
+        let (status, stopped) = bench.call("interrupt", json!({ "id": id }));
+        assert_eq!(status, 200, "{stopped}");
+        bench.came(id, "cancelled");
+        let listed = json!({ "what": "claude", "state": "cancelled" });
+        assert_eq!(bench.call("live", json!({})).1["starting"], listed);
+
+        bench.let_go("go");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!bench.project().join("ran").exists(), "its daemon went on");
+        bench.call("leave", json!({ "id": id }));
+        assert_eq!(bench.start(None, &["true"]).0, 200);
     }
 
     /// The command is over when it ends, and not when all it started has let go of its output.
@@ -333,6 +514,177 @@ mod tests {
         let (_, begun) = bench.start(None, &["true"]);
         let failed = bench.came(&begun["id"], "failed");
         assert_eq!(failed["text"], "two, longer\nthree\n");
+    }
+
+    /// The page offers what a launch takes, all of it, and nothing a launch would not read.
+    #[test]
+    fn the_page_offers_every_override_and_every_width_a_launch_takes() {
+        let desk = Desk::new();
+        let set_aside = |flag: &str, value: &str| {
+            let once = vec![(flag.to_string(), value.to_string())];
+            let cli = overrides(&once).ok().unwrap();
+            let told = config::one_shot(&desk.project(), None, &cli).unwrap();
+            [told.refused, told.notes].concat()
+        };
+        let page = include_str!("assets/app.js");
+        let catalogue: Json = serde_json::from_str(include_str!("assets/catalogue.json")).unwrap();
+        let offered: Vec<&str> = page
+            .lines()
+            .filter_map(|line| line.strip_prefix("  { flag: \"")?.split('"').next())
+            .collect();
+        let taken = crate::help::options_of(&["run"])
+            .iter()
+            .filter_map(|(option, _)| {
+                let name = option.split([' ', '[', '=', ',']).next()?;
+                let of_one_launch = config::CliOverrides::default().values_of(name).is_some();
+                assert!(
+                    of_one_launch
+                        || !name.starts_with("--")
+                        || ["--", "--detach", "--observe"].contains(&name),
+                    "`{name}` is neither an override nor a choice of the page"
+                );
+                of_one_launch.then_some(name)
+            });
+        let sorted = |mut names: Vec<&'static str>| {
+            names.sort_unstable();
+            names
+        };
+        assert_eq!(sorted(offered), sorted(taken.collect()));
+
+        // A choice of a setting is one of the values its option takes.
+        let mut choices = 0;
+        for line in page.lines().filter(|line| line.contains(", of: [\"")) {
+            let words: Vec<&str> = line.split('"').collect();
+            let (flag, table, key) = (words[1], words[5], words[7]);
+            let fields = catalogue["types"][table]["fields"].as_array().unwrap();
+            let field = fields.iter().find(|field| field["key"] == key).expect(line);
+            let options = match field["options"].as_array() {
+                Some(options) => options
+                    .iter()
+                    .map(|o| o["value"].as_str().unwrap())
+                    .collect(),
+                None => vec!["true", "false"],
+            };
+            for option in options {
+                assert_eq!(set_aside(flag, option), [""; 0], "{flag}={option}");
+                choices += 1;
+            }
+        }
+        assert!(choices > 18, "{choices}");
+
+        // So is what a field shows as an example, and what its help says it takes.
+        let mut shown: Vec<(&str, String)> = page
+            .lines()
+            .filter(|line| line.starts_with("  { flag: \""))
+            .filter_map(|line| {
+                let (_, example) = line.split_once("placeholder: ")?;
+                let quote = example.chars().next()?;
+                let example = example[1..].split(quote).next()?.replace("\\n", "\n");
+                Some((line.split('"').nth(1)?, example))
+            })
+            .collect();
+        assert_eq!(shown.len(), 10, "{shown:?}");
+        shown.push(("--bind", "~/data:rw".into()));
+        shown.push(("--fs", "readonly=prod.key".into()));
+        // The folder of the example is there on the machine of who types it.
+        let folder = desk.project().with_file_name("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.display().to_string();
+        for (flag, example) in shown {
+            let example = example.replace("~/data", &folder);
+            assert_eq!(set_aside(flag, &example), [""; 0], "{flag}={example}");
+        }
+
+        let widths = |of: &str| {
+            let line = page
+                .lines()
+                .find(|line| line.contains(&format!("flag: \"{of}\"")))
+                .unwrap();
+            let (_, widths) = line.split_once("widths: {").unwrap();
+            let named = widths
+                .split(", ")
+                .map(|width| width.split(':').next().unwrap().trim());
+            named.map(String::from).collect::<Vec<_>>()
+        };
+        let (net, proc) = (widths("--net-learn"), widths("--proc-learn"));
+        assert!(
+            net.iter()
+                .all(|width| sandbox::NetGranularity::parse(width).is_ok()),
+            "{net:?}"
+        );
+        assert!(
+            proc.iter()
+                .all(|width| sandbox::ProcGranularity::parse(width).is_ok()),
+            "{proc:?}"
+        );
+        assert_eq!((net.len(), proc.len()), (3, 2));
+    }
+
+    #[test]
+    fn what_is_asked_for_one_launch_reaches_it_as_it_was_typed() {
+        let bench = Bench::new("printf '%s|' \"$@\"; exit 1");
+        let start = |more: Json| {
+            let mut args = json!({
+                "project": bench.project(), "app": "claude", "words": ["-c"], "observe": false,
+            });
+            args.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            bench.call("start", args)
+        };
+        for (more, why) in [
+            (json!({ "once": [["--detach", "no"]] }), "sets nothing"),
+            (json!({ "once": [["--env", "A=\u{0}"]] }), "NUL"),
+            (
+                json!({ "learn": { "net": "path", "keep": "nowhere" } }),
+                "in a terminal",
+            ),
+        ] {
+            let (status, refused) = start(more);
+            assert!(
+                status == 422 && refused.to_string().contains(why),
+                "{refused}"
+            );
+        }
+        let (status, begun) =
+            start(json!({ "once": [["--env", "A=b c"], ["--config", "x = 1\ny = 2"]] }));
+        assert_eq!(status, 200, "{begun}");
+        let failed = bench.came(&begun["id"], "failed");
+        assert_eq!(
+            failed["text"],
+            "run|claude|--detach|--env=A=b c|--config=x = 1\ny = 2|--|-c|"
+        );
+    }
+
+    #[test]
+    fn what_a_launch_learns_is_asked_for_in_the_words_it_reads() {
+        let learn = |net: Option<&str>, proc: Option<&str>, keep| Learn {
+            net: net.map(String::from),
+            proc: proc.map(String::from),
+            keep,
+        };
+        for keep in [Keep::Nowhere, Keep::Project, Keep::App] {
+            let mut flags = learn(Some("path"), Some("name"), keep)
+                .flags()
+                .ok()
+                .unwrap();
+            flags.push("--observe".into());
+            let line = launch_args(Some("demo"), &[], &flags);
+            let (net, proc, scope, dry_run) = learning_of(&line[2..]).unwrap();
+            assert_eq!(net, Some(sandbox::NetGranularity::Path));
+            assert_eq!(proc, Some(sandbox::ProcGranularity::Name));
+            assert!(match keep {
+                Keep::Nowhere => dry_run,
+                Keep::Project => !dry_run && matches!(scope, Scope::Local),
+                Keep::App => !dry_run && matches!(scope, Scope::Global),
+            });
+        }
+        for (net, proc) in [(None, None), (Some("wide"), None), (None, Some("domain"))] {
+            assert!(
+                learn(net, proc, Keep::Nowhere).flags().is_err(),
+                "{net:?} {proc:?}"
+            );
+        }
     }
 
     #[test]

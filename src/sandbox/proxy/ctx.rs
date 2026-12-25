@@ -943,7 +943,8 @@ pub(super) fn effective_policy(ctx: &ProxyCtx) -> std::borrow::Cow<'_, EgressPol
 
 /// `policy` with the `--session` `overlay` folded in: what [`effective_policy`] decides with, and
 /// what the supervisor's judge decides with from its own copies of the two. One function, so the
-/// two cannot fold differently.
+/// two cannot fold differently. A rule given for a time that is over is left out here, by each of
+/// them on its own: no message has to reach the proxy for it to stop deciding.
 pub(super) fn folded<'a>(
     policy: &'a EgressPolicy,
     overlay: &super::link::Overlay,
@@ -952,9 +953,9 @@ pub(super) fn folded<'a>(
         return std::borrow::Cow::Borrowed(policy);
     }
     let mut allow = policy.allow_rules().to_vec();
-    allow.extend(overlay.allow.iter().cloned());
+    allow.extend(overlay.allow.in_force().cloned());
     let mut deny = policy.deny_rules().to_vec();
-    deny.extend(overlay.deny.iter().cloned());
+    deny.extend(overlay.deny.in_force().cloned());
     // The mute (`dontaudit`) overlay — a live `sbx net mute --session` — folds onto the config
     // mutes, so a suppressed refusal is honored identically whether it came from config or the
     // session. Carried through this rebuild (like default_action/ask), or it would be dropped.

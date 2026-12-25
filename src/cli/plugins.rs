@@ -109,7 +109,19 @@ pub(crate) enum Ask<'a> {
         store: &'a str,
         key: &'a str,
     },
+    /// Replace the key pinned for a store with one obtained elsewhere. The command asks a terminal
+    /// to confirm it, and is told here that the caller did.
+    ChangeKey {
+        store: &'a str,
+        key: &'a str,
+    },
     RemoveStore(&'a str),
+    /// Sign the plugins of a directory into a store, as revision `rev`, with the key kept in a file.
+    Publish {
+        dir: &'a str,
+        key_file: &'a str,
+        rev: u64,
+    },
 }
 
 /// What a store is to be trusted by when it is added.
@@ -126,8 +138,9 @@ pub(crate) enum Anchor<'a> {
 /// The arguments of `sbx` that do what is asked, or what is wrong with a name, a path or a key in
 /// it.
 ///
-/// A name is held to the rule of an install name and a key is written out, never read from a file:
-/// neither can be taken for an option or for a path. The verbs still judge what they are given.
+/// A name is held to the rule of an install name and a key is written out in lower case, never read
+/// from a file: neither can be taken for an option or for a path. The verbs still judge what they
+/// are given.
 pub(crate) fn plugin_args(ask: Ask<'_>) -> Result<Vec<OsString>, String> {
     let named = |name: &'_ str| plugins::validate_install_name(name).map(|()| name.to_string());
     let written = |key: &str| {
@@ -135,15 +148,16 @@ pub(crate) fn plugin_args(ask: Ask<'_>) -> Result<Vec<OsString>, String> {
         if key.starts_with('@') {
             return Err("a key is given as its 64 hexadecimal characters".to_string());
         }
-        stores::parse_pubkey_arg(key).map(|key| catalogue::to_hex(&key))
+        stores::parse_pubkey_arg(&key.to_ascii_lowercase()).map(|key| catalogue::to_hex(&key))
+    };
+    let full = |path: &str, what: &str| {
+        let whole = Path::new(path).is_absolute().then(|| path.to_string());
+        whole.ok_or_else(|| format!("{what} is named by its full path"))
     };
     let mut line: Vec<String> = Vec::new();
     match ask {
         Ask::Install(dir) => {
-            if !Path::new(dir).is_absolute() {
-                return Err("the directory of a plugin is named by its full path".to_string());
-            }
-            line.extend(["install".into(), dir.into()]);
+            line.extend(["install".into(), full(dir, "the directory of a plugin")?]);
         }
         Ask::Take { store, plugin } => {
             line.extend(["store".into(), "install".into()]);
@@ -175,7 +189,17 @@ pub(crate) fn plugin_args(ask: Ask<'_>) -> Result<Vec<OsString>, String> {
             line.extend(["store".into(), "verify".into(), named(store)?]);
             line.extend(["--key".into(), written(key)?]);
         }
+        Ask::ChangeKey { store, key } => {
+            line.extend(["store".into(), "rekey".into(), named(store)?]);
+            line.extend(["--key".into(), written(key)?, "--yes".into()]);
+        }
         Ask::RemoveStore(store) => line.extend(["store".into(), "rm".into(), named(store)?]),
+        Ask::Publish { dir, key_file, rev } => {
+            line.extend(["store".into(), "publish".into()]);
+            line.push(full(dir, "the directory of a store")?);
+            line.extend(["--key".into(), full(key_file, "the signing key")?]);
+            line.extend(["--rev".into(), rev.to_string()]);
+        }
     }
     let line = std::iter::once("plugins".into()).chain(line);
     Ok(line.map(OsString::from).collect())
@@ -4024,6 +4048,24 @@ mod tests {
             built(Ask::Install("/work/kp"), &["plugins", "install"]),
             ["/work/kp"]
         );
+        let shouted = KEY.to_uppercase();
+        let ask = Ask::ChangeKey {
+            store: "mine",
+            key: &shouted,
+        };
+        assert_eq!(
+            built(ask, &["plugins", "store", "rekey"]),
+            ["mine", "--key", KEY, "--yes"]
+        );
+        let ask = Ask::Publish {
+            dir: "/work/store",
+            key_file: "/keys/store.key",
+            rev: 7,
+        };
+        assert_eq!(
+            built(ask, &["plugins", "store", "publish"]),
+            ["/work/store", "--key", "/keys/store.key", "--rev", "7"]
+        );
     }
 
     #[test]
@@ -4066,6 +4108,28 @@ mod tests {
             plugin_args(Ask::ConfirmKey {
                 store: "mine",
                 key: &named,
+            }),
+            plugin_args(Ask::ChangeKey {
+                store: "mine",
+                key: &named,
+            }),
+            plugin_args(Ask::ChangeKey {
+                store: "mine",
+                key: "--trust",
+            }),
+            plugin_args(Ask::ChangeKey {
+                store: "--trust",
+                key: &"00".repeat(32),
+            }),
+            plugin_args(Ask::Publish {
+                dir: "store",
+                key_file: "/k",
+                rev: 1,
+            }),
+            plugin_args(Ask::Publish {
+                dir: "/store",
+                key_file: "--rev",
+                rev: 1,
             }),
         ];
         for (at, built) in refused.iter().enumerate() {

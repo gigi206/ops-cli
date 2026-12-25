@@ -464,17 +464,36 @@ fn tail_window(
 ///
 /// The fallback for a session whose output is longer than [`TAIL_WINDOW_MAX`]: an unlimited reading
 /// is streamed from here, and a line limit counted back on disk ([`tail_start`]) stops here, rather
-/// than either being truncated or buffered. A line longer than [`LOG_CHUNK`] cannot be a header, so
-/// the carry is dropped and the scan picks up at the next break — which keeps this pass bounded
-/// whatever the log holds.
+/// than either being truncated or buffered.
 pub(crate) fn last_header_at(
     path: &Path,
 ) -> std::io::Result<(Option<sandbox::SessionHeader>, u64)> {
-    use std::io::Read as _;
+    let mut found = (None, 0);
+    each_header(path, 0, |header, lines| {
+        found = (Some(header), lines.end);
+        true
+    })?;
+    Ok(found)
+}
+
+/// Hand `each` the session headers of the log at `path` in turn, from the offset `from` on, with
+/// where each stands: from the start of its line to the start of the next one. It goes on for as
+/// long as `each` answers `true`.
+///
+/// The file is read in chunks. A line longer than [`LOG_CHUNK`] cannot be a header, so the carry is
+/// dropped and the scan picks up at the next break — which keeps this pass bounded whatever the log
+/// holds.
+pub(crate) fn each_header(
+    path: &Path,
+    from: u64,
+    mut each: impl FnMut(sandbox::SessionHeader, std::ops::Range<u64>) -> bool,
+) -> std::io::Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
     let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
     let mut chunk = vec![0u8; LOG_CHUNK as usize];
-    let (mut at, mut carry, mut dropping) = (0u64, Vec::new(), false);
-    let mut found = (None, 0u64);
+    let (mut at, mut carry, mut dropping) = (from, Vec::new(), false);
+    let mut line_start = from;
     loop {
         let n = file.read(&mut chunk)?;
         if n == 0 {
@@ -485,10 +504,13 @@ pub(crate) fn last_header_at(
             let line_end = at + (n - rest.len()) as u64 + i as u64;
             if !dropping {
                 carry.extend_from_slice(&rest[..i]);
-                if let Some(h) = sandbox::parse_session_header(&carry) {
-                    found = (Some(h), line_end + 1);
+                if let Some(h) = sandbox::parse_session_header(&carry)
+                    && !each(h, line_start..line_end + 1)
+                {
+                    return Ok(());
                 }
             }
+            line_start = line_end + 1;
             carry.clear();
             dropping = false;
             rest = &rest[i + 1..];
@@ -502,7 +524,7 @@ pub(crate) fn last_header_at(
         }
         at += n as u64;
     }
-    Ok(found)
+    Ok(())
 }
 
 /// Split a log into its most recent session's header and body.

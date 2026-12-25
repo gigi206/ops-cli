@@ -441,6 +441,37 @@ pub fn sh_word(word: &str) -> String {
 // launchers below hold it, and so does the `git` a fixture builds its repository with.
 include!("../../src/testgit.rs");
 
+/// Whether a working `git` is on `PATH`: one that runs and answers `--version`. A git that is
+/// there but fails would otherwise fail a test at its first `git_run`, as though the test had.
+pub fn git_works() -> bool {
+    git()
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// Run `git <args>` in `dir`, asserted to have succeeded. A failure shows both streams: git says
+/// why on either, `nothing to commit` on stdout and most errors on stderr.
+#[track_caller]
+pub fn git_run(dir: &std::path::Path, args: &[&str]) {
+    let out = git()
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed ({}):\n{}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Hold an `sbx` a test runs to what the test names, rather than to what the environment of whoever
 /// runs the suite carries. Every shared launcher goes through it: [`sbx`], [`isolated_sbx`] and
 /// [`project::Project::cmd_in`].

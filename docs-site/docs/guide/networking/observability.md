@@ -62,7 +62,8 @@ The **sources**:
   posture (from
   [`--session` answers](ask#remembering-vs-persisting-an-answer); `manual` is accepted
   as an alias). With `-a <name>` it asks that app's sessions instead, whatever project they run
-  in.
+  in. A rule given a time with [`--for`](../cli/net#sbx-net-allow-and-deny) shows what is left of
+  it, the longest where several sessions hold it (`left`, in seconds, under `--json`).
 
 Under `shared`/`none` there are no rules (no proxy). `-a <name>` shows an app's
 effective policy, the same policy [`sbx test net --app`](#sbx-test-net) tests a URL
@@ -395,7 +396,8 @@ sent and `<` for what came back:
       < … truncated, more followed (8192 byte(s) shown)
 ```
 
-`--with-body` implies `--with-headers` (a body without its head names nothing).
+`--with-body` implies `--with-headers` (a body without its head names nothing). The console opens
+one request at a time, [from its line in the activity](../cli/web#activity).
 
 #### What a capture never contains
 

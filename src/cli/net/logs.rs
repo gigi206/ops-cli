@@ -1013,7 +1013,7 @@ fn render_capture(cap: &sandbox::control::Capture, view: &LogView, pal: &style::
 /// escapes, a carriage return dropped, a tab widened to four spaces), or a single summary line when
 /// the bytes are not text at all (a compressed or binary body, which would otherwise print as
 /// noise). Trailing blank lines are dropped: an HTTP head's terminator would render as one.
-fn render_bytes(bytes: &[u8]) -> Vec<String> {
+pub(crate) fn render_bytes(bytes: &[u8]) -> Vec<String> {
     if bytes.is_empty() {
         return Vec::new();
     }

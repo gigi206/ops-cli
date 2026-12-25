@@ -298,11 +298,14 @@ The carriers are ordinary files, and they are executed by ordinary commands:
 
 | What the agent can write | What runs it, outside the cage |
 |---|---|
-| a `package.json` script (`postinstall`, `prepare`) | your next `npm install` |
-| a `Makefile`, `justfile`, `Taskfile` recipe | the command you type next |
-| a hook in `.git/hooks/`, or `core.hooksPath` in `.git/config` | your next `commit`, `push`, `checkout` |
-| a CI workflow file | the runner, holding the repository's secrets |
-| an `.envrc`, an editor task or launch config | your shell entering the directory, your editor opening it |
+| a hook in `.git/hooks/`, or `core.hooksPath` in `.git/config` | your next `commit`, `push` or `checkout` |
+| a `package.json` script (`postinstall`, `prepare`), a `.pnpmfile.mjs`, the `yarnPath` of a `.yarnrc.yml` | your next install or run with `npm`, `pnpm` or `yarn` |
+| a recipe of a `Makefile`, a `justfile`, a `Taskfile.yml` | the next `make`, `just` or `task` you type |
+| the script a git hook runs, kept in the project (`.husky/`, `.pre-commit-config.yaml`) | your next `commit`, `push` or `checkout` |
+| a CI workflow (`.github/workflows/`, `.gitlab-ci.yml`) | the CI runner, which holds the secrets of the repository |
+| an `.envrc`, an editor's tasks or launch config (`.vscode/`) | your shell or your editor, as it opens the folder |
+| a script of the build or of the tests (`build.rs`, `setup.py`, `conftest.py`) | your next build or test |
+| the hooks or the servers an agent is given by the project (`.claude/settings.json`, `.mcp.json`) | an agent you start there without `sbx` |
 
 None of this is a hole in the cage. It is the cage doing its job, and the boundary being
 crossed later, by you. So the control that covers it is not an `sbx` setting: it is
@@ -316,8 +319,9 @@ Two things, and which does what matters.
 
 **[`sbx fs logs`](../cli/fs#logs) narrows what you have to read.** The file-write feed
 reports every file the agent created, wrote, deleted or moved in the project, so the
-review starts from a list rather than from the whole tree. Three limits decide how far to
-lean on it:
+review starts from a list rather than from the whole tree. [The console](../cli/web#files-written)
+lists each of them once, and puts first the ones whose names are of the table above. Three
+limits decide how far to lean on it:
 
 - it needs the session to have been launched with `--observe`; without it there is no
   feed, and the session is reported as unobserved rather than shown empty;

@@ -12,12 +12,13 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use crate::{
-    asked_sessions, config_cwd, egress_dir_or_fail, egress_write_target, in_scope,
+    already_held, asked_sessions, config_cwd, egress_dir_or_fail, egress_write_target, in_scope,
     interval_seconds, pending_session_context, persist_egress_rule, persist_egress_rules,
     precheck_local_save, rules_left, say_unread_registry, session, session_app_of,
-    session_pids_for_app, session_pids_for_project, split_scope_without_trust,
+    session_pids_for_app, session_pids_for_project, split_for_flag, split_scope_without_trust,
 };
 use crate::{config, diag, help, sandbox, style};
+use sandbox::given::Held;
 
 use super::{write_session_header, write_unanswered};
 
@@ -570,6 +571,13 @@ pub(super) fn net_pending_answer(
         sandbox::control::Verdict::Allow => "allow",
         sandbox::control::Verdict::Deny => "deny",
     };
+    let (time, args) = match split_for_flag(args) {
+        Ok(split) => split,
+        Err(e) => {
+            diag::error(&format!("sbx: net pending {verb}: {e}"));
+            return ExitCode::from(2);
+        }
+    };
     // `--all`, `--save` and `--session` are extracted before `split_scope`, which rejects any flag
     // it does not know. The id is the lone positional; the scope flags (--local/--global/--app) ride
     // `split_scope` and apply only with `--save`. `--session` remembers the decision for the live
@@ -599,6 +607,15 @@ pub(super) fn net_pending_answer(
         })
         .map(|(_, a)| a.clone())
         .collect();
+
+    if time.is_some() && (all || save || !session) {
+        diag::error(&format!(
+            "sbx: net pending {verb}: --for only applies to one <id> with --session (it is how long \
+             its session remembers the answer), and not with --save, which keeps a rule"
+        ));
+        return ExitCode::from(2);
+    }
+    let remember = session.then(|| time.unwrap_or(Held::Session));
 
     let parsed = match split_scope_without_trust(&rest) {
         Ok(p) => p,
@@ -709,15 +726,15 @@ pub(super) fn net_pending_answer(
     let parked = save.then(|| parked_request(&data_dir, pid, seq)).flatten();
     // The id's own incarnation tag travels with the verdict: it is what keeps this answer from
     // being applied by a later session that was given the same pid — see `control::format_id`.
-    let (host, count) = match sandbox::control::answer_request(
+    let (host, count, held) = match sandbox::control::answer_request(
         &data_dir,
         pid,
         seq,
         incarnation,
         verdict,
-        session,
+        remember,
     ) {
-        Ok(sandbox::control::AnswerOutcome::Answered { host, count }) => (host, count),
+        Ok(sandbox::control::AnswerOutcome::Answered { host, count, held }) => (host, count, held),
         Ok(sandbox::control::AnswerOutcome::NotFound) => {
             diag::error(&format!(
                 "sbx: no pending request '{id}' (it may have been answered already or timed out)"
@@ -749,7 +766,15 @@ pub(super) fn net_pending_answer(
             return ExitCode::from(2);
         }
     };
-    crate::cli::print_document(&render_answer(verdict, &host, count, id, session));
+    crate::cli::print_document(&render_answer(verdict, &host, count, id, held));
+    match (time, held) {
+        (Some(_), Some(Held::Session)) => diag::warn(&already_held(verb, &[pid])),
+        (Some(_), None) => diag::warn(&format!(
+            "session {pid} runs an older sbx that remembers nothing for a time, so only this request \
+             was answered"
+        )),
+        _ => {}
+    }
 
     // `--save` persists a matching rule (the host) so the same destination is pre-decided next
     // launch: an allow becomes an allow rule, a deny a deny rule. The live answer already stuck, so
@@ -887,15 +912,19 @@ fn past_tense(verdict: sandbox::control::Verdict) -> &'static str {
 }
 
 /// Render the answer to one request by id: the host it was for, how many parked requests it woke,
-/// and whether it was remembered for the session. A pure presenter.
+/// and how its session holds it, `None` when nothing was remembered. A pure presenter.
 fn render_answer(
     verdict: sandbox::control::Verdict,
     host: &str,
     count: usize,
     id: &str,
-    session: bool,
+    held: Option<Held>,
 ) -> String {
     let past = past_tense(verdict);
+    let remembered = held.map(|held| match held {
+        Held::Session => " for this session".to_string(),
+        Held::For(_) => crate::held_for(held),
+    });
     // `<id>` names one parked request, but identical retries of the same URL collapse to one decision
     // — so the answer may have woken several. `×N` mirrors the grouped listing.
     let times = if count > 1 {
@@ -906,12 +935,13 @@ fn render_answer(
     if count == 0 {
         // The request was gone while its `--session` rule was being confirmed: the rule is in
         // force, and only a retry is left for it to decide.
+        let remembered = remembered.unwrap_or_default();
         format!(
-            "{past} {host} for this session; {id} itself was no longer waiting (it timed out, or \
+            "{past} {host}{remembered}; {id} itself was no longer waiting (it timed out, or \
              another answer came first)\n"
         )
-    } else if session {
-        format!("{past} {host}{times} for {id} (remembered for this session)\n")
+    } else if let Some(remembered) = remembered {
+        format!("{past} {host}{times} for {id} (remembered{remembered})\n")
     } else {
         format!("{past} {host}{times} for {id}\n")
     }
@@ -1900,15 +1930,25 @@ mod tests {
     fn render_answer_says_what_the_answer_did() {
         use sandbox::control::Verdict;
         assert_eq!(
-            render_answer(Verdict::Deny, "api.test", 1, "7.3@9", false),
+            render_answer(Verdict::Deny, "api.test", 1, "7.3@9", None),
             "denied api.test for 7.3@9\n"
         );
         assert_eq!(
-            render_answer(Verdict::Allow, "api.test", 3, "7.3@9", true),
+            render_answer(Verdict::Allow, "api.test", 3, "7.3@9", Some(Held::Session)),
             "allowed api.test (×3) for 7.3@9 (remembered for this session)\n"
         );
+        let hour = crate::sandbox::given::tests::HOUR;
         assert_eq!(
-            render_answer(Verdict::Deny, "api.test", 0, "7.3@9", true),
+            render_answer(Verdict::Allow, "api.test", 1, "7.3@9", Some(hour)),
+            "allowed api.test for 7.3@9 (remembered for 1h00m)\n"
+        );
+        assert_eq!(
+            render_answer(Verdict::Deny, "api.test", 0, "7.3@9", Some(hour)),
+            "denied api.test for 1h00m; 7.3@9 itself was no longer waiting (it timed out, or \
+             another answer came first)\n"
+        );
+        assert_eq!(
+            render_answer(Verdict::Deny, "api.test", 0, "7.3@9", Some(Held::Session)),
             "denied api.test for this session; 7.3@9 itself was no longer waiting (it timed out, \
              or another answer came first)\n"
         );

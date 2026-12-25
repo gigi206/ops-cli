@@ -648,6 +648,9 @@ pub(crate) struct NetRuleView {
     pub(crate) group: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) catch_all: bool,
+    /// The seconds a running session still holds the rule for, when it was given for a time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) left: Option<u64>,
 }
 
 /// Project one config list (allow or deny) into rows. Collapsed (`expand == false`): a maximal
@@ -668,6 +671,7 @@ fn project_config_rules(
                 rule: r.to_string(),
                 group: r.group.clone(),
                 catch_all: r.opens_every_host(),
+                left: None,
             });
         }
         return;
@@ -686,6 +690,7 @@ fn project_config_rules(
                     rule: format!("@{g}"),
                     group: Some(g.clone()),
                     catch_all: rules[i..j].iter().any(|r| r.opens_every_host()),
+                    left: None,
                 });
                 i = j;
             }
@@ -696,6 +701,7 @@ fn project_config_rules(
                     rule: rules[i].to_string(),
                     group: None,
                     catch_all: rules[i].opens_every_host(),
+                    left: None,
                 });
                 i += 1;
             }
@@ -728,6 +734,7 @@ pub(crate) fn net_rules_view(
             // The built-in self-equip set names its hosts; asked anyway, so the label follows the
             // rule rather than an assumption about which list it sits in.
             catch_all: r.opens_every_host(),
+            left: None,
         });
     }
     rules
@@ -1182,12 +1189,18 @@ pub(crate) struct AppDetailView {
 /// the channel locks, which need a touch of I/O) into the serializable model. This is the data
 /// gathering only — no realisation, no nix, no network — exactly as `sbx config` has always been.
 pub(crate) fn build(cwd: &Path) -> ConfigView {
-    build_scoped(cwd, super::Source::All)
+    build_overridden(cwd, &super::CliOverrides::default())
 }
 
-/// Fold the ambient one-shot override (`SBX_CONFIG`/`SBX_ENV_*` and the `SBX_*` typed variables)
-/// into a resolved configuration, so a view of it does not lie about what a launch in this
-/// environment would do. Its values then carry the `override` provenance tag.
+/// [`build`], as a launch given the override flags `cli` resolves it.
+pub(crate) fn build_overridden(cwd: &Path, cli: &super::CliOverrides) -> ConfigView {
+    assemble(cwd, super::Source::All, cli)
+}
+
+/// Fold the one-shot override of a launch given the flags `cli` into a resolved configuration, so a
+/// view of it does not lie about what a launch in this environment would do. Without a flag, the
+/// override is the ambient one: `SBX_CONFIG`, `SBX_ENV_*` and the `SBX_*` typed variables. Its
+/// values then carry the `override` provenance tag.
 ///
 /// Every way this can go wrong leaves a note rather than silence, because a view that quietly drops
 /// the override shows a posture the launch would not have. There are three:
@@ -1199,11 +1212,8 @@ pub(crate) fn build(cwd: &Path) -> ConfigView {
 ///   - it parses but a **value** is not one this configuration accepts: the baseline stands and the
 ///     error is noted, since pretending a bad value took effect is the other half of the same lie;
 ///   - it is **empty**: nothing to fold and nothing to say.
-///
-/// Per-invocation CLI flags are not previewed (run the launch to see them); passing default (empty)
-/// CLI overrides reads only the ambient environment.
-fn apply_ambient_override(resolved: &mut Resolved, cwd: &Path) {
-    let ov = match super::overrides::collect(&super::CliOverrides::default()) {
+pub(super) fn apply_one_shot(resolved: &mut Resolved, cwd: &Path, cli: &super::CliOverrides) {
+    let ov = match super::overrides::collect(cli) {
         Ok(ov) => ov,
         Err(e) => {
             resolved.warnings.push(format!(
@@ -1229,18 +1239,23 @@ fn apply_ambient_override(resolved: &mut Resolved, cwd: &Path) {
 /// restricted form projects the same model from fewer layers, so each value's provenance tag reads
 /// as what that source contributes over the built-in defaults.
 pub(crate) fn build_scoped(cwd: &Path, source: super::Source) -> ConfigView {
+    assemble(cwd, source, &super::CliOverrides::default())
+}
+
+/// The view of what `source` resolves to in `cwd`, under the override flags `cli` where a launch
+/// is what it shows.
+fn assemble(cwd: &Path, source: super::Source, cli: &super::CliOverrides) -> ConfigView {
     let mut resolved = super::load_scoped(cwd, source);
 
     // Reflect an ambient one-shot override (`SBX_CONFIG`/`SBX_ENV_*` and the `SBX_*` typed
     // variables) in the full view, so `sbx config show` does not lie about what a launch in this
     // environment would do — its values then carry the `override` provenance tag. Only the full
     // (`All`) view: the single-source `--global/--local/--default` views show what one config *file*
-    // contributes, which an override is not. Per-invocation CLI flags are not previewed here (run the
-    // launch to see them); passing default (empty) CLI overrides reads only the ambient environment.
+    // contributes, which an override is not.
     let with_override = matches!(source, super::Source::All);
     let unoverridden = resolved.clone();
     if with_override {
-        apply_ambient_override(&mut resolved, cwd);
+        apply_one_shot(&mut resolved, cwd, cli);
     }
 
     let env = resolved
@@ -1319,7 +1334,7 @@ pub(crate) fn build_scoped(cwd: &Path, source: super::Source) -> ConfigView {
             // The app's effective network decides whether its credentials inject — the same posture
             // the launch enforces. Read off the launch so the compact roster agrees with it (and
             // with the `--app` detail view), never claiming an injection a narrowed network drops.
-            let launched = launched_config(&unoverridden, app, with_override.then_some(cwd));
+            let launched = launched_config(&unoverridden, app, with_override.then_some((cwd, cli)));
             app_view(name, app, &launched, &flake_pins)
         })
         .collect();
@@ -1847,13 +1862,22 @@ fn app_limits_view(limits: &sandbox::cgroup::Limits) -> Option<AppLimitsView> {
 /// <name>` would launch with, annotated with provenance. `None` when no such app is declared (the
 /// CLI then errors, listing the available names). Pure data gathering, like [`build`].
 pub(crate) fn build_app_detail(cwd: &Path, name: &str) -> Option<AppDetailView> {
+    build_app_overridden(cwd, name, &super::CliOverrides::default())
+}
+
+/// [`build_app_detail`], as a launch given the override flags `cli` resolves it.
+pub(crate) fn build_app_overridden(
+    cwd: &Path,
+    name: &str,
+    cli: &super::CliOverrides,
+) -> Option<AppDetailView> {
     let resolved = super::load(cwd);
     let app = resolved.apps.get(name)?;
     let merged = launched_config(&resolved, app, None);
     // The same ambient override the full view folds in, for the same reason: a launch applies it
     // last, so a `SBX_NET` in the reader's shell decides the posture this view is reporting, and a
     // `SBX_ENV_*` one of the app's own variables.
-    let launched = launched_config(&resolved, app, Some(cwd));
+    let launched = launched_config(&resolved, app, Some((cwd, cli)));
     // Pinned identities keyed by a package's locator: flake refs → revision, deb/appimage URLs →
     // short content hash. Keys almost never collide across backends (a `.deb` URL, an `.AppImage`
     // URL, and a flake ref look nothing alike); the one overlap is a `github:<owner>/<repo>` locator
@@ -1876,20 +1900,21 @@ pub(crate) fn build_app_detail(cwd: &Path, name: &str) -> Option<AppDetailView> 
 }
 
 /// The configuration `sbx app <name>` launches with, in the launch's order: the overlay of that
-/// app, `app`, folded onto the baseline, then the ambient one-shot override when `cwd` is given.
+/// app, `app`, folded onto the baseline, then the one-shot override of `over`, a directory and the
+/// flags given there.
 ///
 /// Built rather than inferred, because an override's postures are made from the ones they replace
 /// (a bare `--proc` mode keeps the lists below it, a `[notify]` mode keeps `repeat_after`, a
 /// mode-less `[network]` keeps the mode): at launch that is the app's, not the baseline's.
-fn launched_config(
+pub(super) fn launched_config(
     unoverridden: &Resolved,
     app: &super::ResolvedApp,
-    cwd: Option<&Path>,
+    over: Option<(&Path, &super::CliOverrides)>,
 ) -> Resolved {
     let mut launched = unoverridden.clone();
     launched.merge_app(app.clone());
-    if let Some(cwd) = cwd {
-        apply_ambient_override(&mut launched, cwd);
+    if let Some((cwd, cli)) = over {
+        apply_one_shot(&mut launched, cwd, cli);
     }
     launched
 }

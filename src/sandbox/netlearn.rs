@@ -302,9 +302,21 @@ fn build_exact(
 fn verdict_for<'a>(policy: &'a EgressPolicy, e: &LogEvent) -> Decision<'a> {
     let path = e.path.as_deref().unwrap_or("/");
     let method = e.method.as_deref().unwrap_or("GET");
-    match e.proto {
-        Proto::Http => policy.explain_clear(&e.host, e.port, path, method),
-        _ => policy.explain(&e.host, e.port, path, method),
+    decision(policy, e.proto, (&e.host, e.port), path, method)
+}
+
+/// What `policy` makes of a request on the inspected plane `proto`, asked of the rules that plane
+/// is decided by.
+pub(crate) fn decision<'a>(
+    policy: &'a EgressPolicy,
+    proto: Proto,
+    (host, port): (&str, u16),
+    path: &str,
+    method: &str,
+) -> Decision<'a> {
+    match proto {
+        Proto::Http => policy.explain_clear(host, port, path, method),
+        _ => policy.explain(host, port, path, method),
     }
 }
 

@@ -461,6 +461,77 @@ fn a_removal_reaches_an_app_scope_in_the_project_and_in_its_profile() {
     );
 }
 
+/// `--for` says how long a running session holds a rule, so every command it says nothing for
+/// refuses it, and none of them writes the rule for good instead.
+#[test]
+fn a_time_is_refused_where_no_session_holds_the_rule_for_it() {
+    let fx = Project::new("net");
+    for (args, says) in [
+        (&["net", "allow", "a.test", "--for", "1h"][..], "--session"),
+        (&["net", "deny", "a.test", "--for", "1h"], "--session"),
+        (
+            &["net", "allow", "a.test", "--session", "--for", "0"],
+            "--for",
+        ),
+        (
+            &["net", "allow", "a.test", "--session", "--for", "soon"],
+            "soon",
+        ),
+        (&["net", "allow", "a.test", "--session", "--for"], "--for"),
+        (
+            &["net", "mute", "a.test", "--session", "--for", "1h"],
+            "until it ends",
+        ),
+        (&["net", "mute", "a.test", "--for", "1h"], "until it ends"),
+        (&["net", "unallow", "a.test", "--for", "1h"], "--for"),
+        (
+            &["net", "pending", "allow", "1.1", "--for", "1h"],
+            "--session",
+        ),
+        (
+            &[
+                "net",
+                "pending",
+                "allow",
+                "--all",
+                "--session",
+                "--for",
+                "1h",
+            ],
+            "<id>",
+        ),
+        (
+            &["net", "pending", "deny", "1.1", "--session", "--for", "0"],
+            "--for",
+        ),
+        (
+            &[
+                "net",
+                "pending",
+                "allow",
+                "1.1",
+                "--session",
+                "--for",
+                "1h",
+                "--save",
+            ],
+            "--save",
+        ),
+    ] {
+        let out = fx.run(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains(says), "{args:?}: {err}");
+        assert!(
+            !fx.proj.path().join(".sbx.toml").exists(),
+            "{args:?} wrote the rule"
+        );
+    }
+    // The same load with a time reaches the sessions in scope, of which there are none here.
+    let out = fx.run(&["net", "allow", "a.test", "--session", "--for", "1h"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
 /// Each removal verb names ITSELF when it refuses a session flag. The message used to be a fixed
 /// `unmute` string, which was invisible while `unmute` was the only routed removal and would have
 /// told an `undeny` user about a command they had not run.

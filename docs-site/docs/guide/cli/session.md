@@ -164,7 +164,7 @@ Unchanged means unescaped. The colours, cursor moves and redraws an agent's inte
 replay as it drew them, and so does any other control sequence the agent printed: your terminal
 acts on it exactly as it would have in a foreground session, where the agent writes to it directly.
 `sbx session logs <id> | cat -v` shows those sequences as text, and the
-[web console](web#output) shows the output of a running session without them.
+[web console](web#output) shows the output without them, while the session runs and after.
 
 Logs are keyed by PID and appended to, so a PID the kernel later reuses writes into the same
 file. A header line separates the sessions and only the most recent one is shown; pass `--all`
@@ -176,13 +176,19 @@ Everything in the file is the agent's, except what sbx says about the run. Two k
 marked `=== … ===`, and both are written before the agent's first byte:
 
 ```
-=== sbx session 12345 started=1786539487 ===
+=== sbx session 12345 started=1786539487 ticks=39104872 app=claude project=/home/me/shop ===
 === sbx trust-drop: .sbx.toml: ignoring `gpu` posture (untrusted — run `sbx trust`) ===
 ```
 
-The first is the session header described above. The second appears once per security field
-[the trust gate](../concepts/trust) dropped from that launch, once for the packages it withheld,
-once for its withheld `nix:` tools and once for its withheld mise files. It is there because
+The first is the session header described above, which `sbx session logs` shows with `--all`. It
+names the session past the life of its process: `ticks` is when the kernel says that process
+started, which with the PID tells it from any other session given the same one, `app` is there for
+an app's session, and `project` comes last and runs to the closing mark. A project path that is not
+UTF-8, or that holds a control character or one that reorders text, leaves these three out.
+
+The second appears once per security field [the trust gate](../concepts/trust) dropped from that
+launch, once for the packages it withheld, once for its withheld `nix:` tools and once for its
+withheld mise files. It is there because
 otherwise nothing would keep it: sbx states its dropped fields on the terminal that started the
 session, before redirecting to this file, so a session detached overnight announces them to a
 terminal nobody is watching. This note is the only record that outlives it. A foreground

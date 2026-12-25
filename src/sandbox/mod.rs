@@ -108,6 +108,9 @@ pub(crate) mod sshagent_control;
 pub(crate) mod signer;
 pub(crate) mod signer_control;
 
+// The rules a running session is given, which the network's and the programs' planes both take.
+pub(crate) mod given;
+
 // In-cage enforcement: seccomp denylist, cgroup limits, exec policy.
 pub(crate) mod cgroup;
 pub(crate) mod proc_control;
@@ -181,10 +184,12 @@ pub(crate) use gc::{
 pub(crate) use launch::{
     Brokered, CredentialProbe, Learned, OBSERVE_FEED_ABSENT, RollMode, SessionHeader,
     announced_session, app, app_rolls_project_tools, attach, away_from_the_terminal,
-    detach_log_path, distro_lock_path, effective_lock_target, end_session, gc,
+    detach_log_path, distro_lock_path, effective_lock_target, end_session, gc, logged_sessions,
     parse_session_header, run, run_mise, shell_quote, stop, superseded_reclaimable_hint,
     upgrade_mise_packages, upgrade_project_tools, upgrade_provision_steps,
 };
+#[cfg(test)]
+pub(crate) use launch::{Launched, session_header};
 pub(crate) use learn::Synthesis;
 pub(crate) use naming::cage_name;
 pub(crate) use netlearn::Granularity as NetGranularity;
@@ -232,8 +237,11 @@ pub(crate) use projectstore::{ProjectStoreLock, hold_store_of_lock};
 pub(crate) use proxy::child::main as run_proxy;
 pub(crate) use proxy::{
     AddrRefusal, ServedRequest, builtin_allow_rules, header_name_eq, ip_refusal, names_exact_host,
-    one_writer_a_header, refused_target, rule_destination, served_request, union_with_builtin,
+    one_writer_a_header, reason_in_words, refused_target, rule_destination, served_request,
+    union_with_builtin,
 };
+/// A terminal held by sbx for a program it runs, for the web console, whose page is that terminal.
+pub(crate) use pty::{on_its_own_terminal, pair as terminal_pair, resize as resize_terminal};
 pub(crate) use search::run as search;
 /// The running build's path as the kernel resolves it for the process that asks. Re-exported so
 /// `sbx doctor` runs its capture probe through the same image a launch does, not through a path

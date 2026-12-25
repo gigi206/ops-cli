@@ -556,17 +556,19 @@ struct AppLaunch {
     learn: Option<Learning>,
 }
 
-/// The arguments that start `app`, or the command `words` without one, as a detached session, for a
-/// process that runs sbx to start it. [`parse_app_launch`] and [`crate::cli::parse_run_launch`] read
-/// them back: `words` stand after the `--`, where none of them is an option of sbx.
-pub(crate) fn detached_launch(app: Option<&str>, words: &[String], observe: bool) -> Vec<OsString> {
+/// The arguments that start `app`, or the command `words` without one, for a process that runs sbx
+/// to start it. The `flags` are the ones of the verb, each with its value after an `=`, and `words`
+/// stand after the `--`, where none of them is an option of sbx: [`parse_app_launch`] and
+/// [`crate::cli::parse_run_launch`] read them back.
+pub(crate) fn launch_args(app: Option<&str>, words: &[String], flags: &[String]) -> Vec<OsString> {
     let verb = match app {
         Some(name) => vec!["app", "run", name],
         None => vec!["run"],
     };
-    let observed = observe.then_some("--observe");
-    let head = verb.into_iter().chain(["--detach"]).chain(observed);
-    head.chain(["--"])
+    // With no word at all, the `--` would ask for a command that is not there.
+    let end = (!words.is_empty()).then_some("--");
+    (verb.into_iter().chain(flags.iter().map(String::as_str)))
+        .chain(end)
         .chain(words.iter().map(String::as_str))
         .map(OsString::from)
         .collect()
@@ -583,6 +585,22 @@ struct Learning {
     proc: Option<sandbox::ProcGranularity>,
     scope: config::manage::Scope,
     dry_run: bool,
+}
+
+/// What the arguments `line` of `sbx app run` have a launch learn, as [`parse_app_launch`] reads
+/// them: how wide for its network and for its programs, where the rules go, and whether they are
+/// only shown.
+#[cfg(test)]
+pub(crate) fn learning_of(
+    line: &[OsString],
+) -> Option<(
+    Option<sandbox::NetGranularity>,
+    Option<sandbox::ProcGranularity>,
+    config::manage::Scope,
+    bool,
+)> {
+    let learn = parse_app_launch(line).expect("a launch reads it").learn?;
+    Some((learn.net, learn.proc, learn.scope, learn.dry_run))
 }
 
 /// `sbx app import <file> [--as <name>] [-f|--force] [--with-deps]`: validate a portable app
@@ -2527,6 +2545,9 @@ pub(crate) enum Taken<'a> {
     /// The mise tools the configuration does not declare and the installed versions nothing asks
     /// for, of the one app named or of every one with a home.
     Unused(Option<&'a str>),
+    /// This entry of each home of one app, named relative to it, and the tools the configuration
+    /// does not declare, which every prune but a reset takes.
+    Entry(&'a str, &'a str),
     /// All that the homes of one app hold.
     Everything(&'a str),
 }
@@ -2535,23 +2556,41 @@ pub(crate) enum Taken<'a> {
 /// process that runs sbx to do it. `Err` when the app is no name an app can have, which the command
 /// could read as a flag of its own.
 pub(crate) fn prune_args(taken: Taken<'_>, apply: bool) -> Result<Vec<OsString>, String> {
-    let (app, flag) = match taken {
-        Taken::Unused(app) => (app, "--stale"),
-        Taken::Everything(app) => (Some(app), "--reset"),
+    let (app, what) = match taken {
+        Taken::Unused(app) => (app, vec!["--stale".to_string()]),
+        Taken::Entry(app, entry) => {
+            // The command refuses an entry it could take for a flag, and reads this as the same one.
+            let dash = if entry.starts_with('-') { "./" } else { "" };
+            (Some(app), vec!["--drop".into(), format!("{dash}{entry}")])
+        }
+        Taken::Everything(app) => (Some(app), vec!["--reset".to_string()]),
     };
-    if let Some(name) = app.filter(|name| !config::is_valid_app_name(name)) {
-        return Err(format!(
-            "no app is named `{}`: {}",
-            diag::visible(name),
-            config::NAME_RULE
-        ));
-    }
-    Ok(["app", "prune", app.unwrap_or("--all")]
-        .into_iter()
-        .chain([flag])
-        .chain(apply.then_some("--yes"))
+    app.map_or(Ok(()), an_app)?;
+    let mut args: Vec<OsString> = ["app", "prune", app.unwrap_or("--all")]
         .map(OsString::from)
-        .collect())
+        .to_vec();
+    args.extend(what.into_iter().map(OsString::from));
+    args.extend(apply.then(|| "--yes".into()));
+    Ok(args)
+}
+
+/// The arguments that remove the profile of the app `name` and its homes with all they hold, for a
+/// process that runs sbx to do it. `Err` as for [`prune_args`].
+pub(crate) fn purge_args(name: &str) -> Result<Vec<OsString>, String> {
+    an_app(name)?;
+    Ok(["app", "rm", name, "--purge"].map(OsString::from).to_vec())
+}
+
+/// Refuse a `name` no app can have.
+fn an_app(name: &str) -> Result<(), String> {
+    if config::is_valid_app_name(name) {
+        return Ok(());
+    }
+    Err(format!(
+        "no app is named `{}`: {}",
+        diag::visible(name),
+        config::NAME_RULE
+    ))
 }
 
 /// What `sbx app prune` was asked to do: which app(s), whether the caches go too, and whether this
@@ -2670,7 +2709,7 @@ fn parse_prune_args(args: &[OsString]) -> Result<PruneArgs, ExitCode> {
 
 #[cfg(test)]
 mod prune_args_tests {
-    use super::{Taken, parse_prune_args, prune_args};
+    use super::{AppRmArgs, Taken, parse_app_rm, parse_prune_args, prune_args, purge_args};
     use std::ffi::OsString;
 
     fn parse(args: &[&str]) -> Result<super::PruneArgs, std::process::ExitCode> {
@@ -2684,6 +2723,7 @@ mod prune_args_tests {
         for taken in [
             Taken::Unused(None),
             Taken::Unused(Some("demo")),
+            Taken::Entry("demo", ".local/share/pnpm"),
             Taken::Everything("demo"),
         ] {
             for apply in [false, true] {
@@ -2692,20 +2732,38 @@ mod prune_args_tests {
                 let Ok(read) = parse_prune_args(&args[2..]) else {
                     panic!("{args:?} is not a prune");
                 };
-                let told = match read.name.as_deref() {
-                    Some(app) if read.reset => Taken::Everything(app),
-                    app => Taken::Unused(app),
+                let told = match (read.name.as_deref(), read.drop.as_slice()) {
+                    (Some(app), []) if read.reset => Taken::Everything(app),
+                    (Some(app), [entry]) => Taken::Entry(app, entry),
+                    (app, _) => Taken::Unused(app),
                 };
                 assert_eq!(told, taken, "{args:?}");
                 assert_eq!(read.apply, apply, "{args:?}");
                 assert_eq!(read.all, read.name.is_none(), "{args:?}");
-                assert_eq!(read.stale, !read.reset, "{args:?}");
-                assert!(read.drop.is_empty(), "{args:?}");
+                assert_eq!(read.stale, matches!(taken, Taken::Unused(_)), "{args:?}");
             }
         }
+        // An entry the command could take for a flag is the same one, named another way.
+        let args = prune_args(Taken::Entry("demo", "--reset"), true).unwrap();
+        let Ok(read) = parse_prune_args(&args[2..]) else {
+            panic!("{args:?} is not a prune");
+        };
+        assert_eq!((read.drop, read.reset), (vec!["./--reset".into()], false));
+
+        let args = purge_args("demo").unwrap();
+        assert_eq!(args[..2], ["app", "rm"]);
+        assert!(matches!(
+            parse_app_rm(&args[2..]),
+            AppRmArgs::Ok { purge: true, gc: false, names } if names == ["demo"]
+        ));
         for name in ["--all", "-y", "", "..", "a b"] {
-            for taken in [Taken::Unused(Some(name)), Taken::Everything(name)] {
-                let refused = prune_args(taken, true).unwrap_err();
+            for refused in [
+                prune_args(Taken::Unused(Some(name)), true),
+                prune_args(Taken::Entry(name, ".cache"), true),
+                prune_args(Taken::Everything(name), true),
+                purge_args(name),
+            ] {
+                let refused = refused.unwrap_err();
                 assert!(
                     refused.starts_with(&format!("no app is named `{name}`")),
                     "{refused}"
@@ -4191,26 +4249,54 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("\"git\""));
     }
 
-    /// The words come from a person, and may read as options of sbx: they must reach the program.
+    /// The words come from a person, and may read as options of sbx: they must reach the program. So
+    /// must the value of a flag, whatever it holds.
     #[test]
     fn what_starts_a_session_for_a_person_is_read_back_as_they_asked() {
         let words = ["--detach=no", "--", "-c", "", "--net=allow", "a b"].map(String::from);
-        for observe in [true, false] {
-            let mut line = detached_launch(Some("demo-app"), &words, observe);
+        for (detached, observe) in [(true, true), (true, false), (false, false), (false, true)] {
+            let asked = [(detached, "--detach"), (observe, "--observe")];
+            let asked = asked.into_iter().filter(|(on, _)| *on);
+            let mut flags: Vec<String> = asked.map(|(_, flag)| flag.into()).collect();
+            let given = [
+                "--env=A=b=c",
+                "--env=B=-- --net=x",
+                "--gpu=false",
+                "--config=a = 1\nb = 2",
+            ];
+            flags.extend(given.map(String::from));
+            let holds = |cli: &config::CliOverrides| {
+                assert_eq!(cli.env, ["A=b=c", "B=-- --net=x"]);
+                assert_eq!(
+                    (&cli.gpu[..], &cli.config[..]),
+                    (&["false".into()][..], &["a = 1\nb = 2".into()][..])
+                );
+                assert!(cli.net.is_empty());
+            };
+
+            let mut line = launch_args(Some("demo-app"), &words, &flags);
             assert_eq!(line.drain(..2).collect::<Vec<_>>(), ["app", "run"]);
             let app = parse_app_launch(&line).unwrap();
             assert_eq!(app.name, "demo-app");
-            assert_eq!((app.detach, app.observe), (true, observe));
+            assert_eq!((app.detach, app.observe), (detached, observe));
             assert_eq!(app.tail, words.each_ref().map(OsString::from));
-            assert!(app.learn.is_none() && app.cli.config.is_empty());
+            assert!(app.learn.is_none());
+            holds(&app.cli);
 
-            let mut line = detached_launch(None, &words, observe);
+            let mut line = launch_args(None, &words, &flags);
             assert_eq!(line.remove(0), "run");
             let run = crate::cli::parse_run_launch(line).unwrap();
-            assert_eq!((run.detach, run.observe), (true, observe));
+            assert_eq!((run.detach, run.observe), (detached, observe));
             assert_eq!(run.cmd, words.each_ref().map(OsString::from));
-            assert!(run.cli.config.is_empty());
+            holds(&run.cli);
         }
+        // With no word it is the shell of the project, and an app as its profile starts it.
+        assert_eq!(launch_args(None, &[], &[]), ["run"]);
+        let app = launch_args(Some("demo-app"), &[], &["--detach".into()]);
+        assert_eq!(app, ["app", "run", "demo-app", "--detach"]);
+        let learns = ["--net-learn=path", "--proc-learn=name", "--dry-run"].map(String::from);
+        let line = launch_args(Some("demo-app"), &[], &learns);
+        assert!(parse_app_launch(&line[2..]).unwrap().learn.unwrap().dry_run);
     }
 
     #[test]

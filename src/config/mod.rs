@@ -21,6 +21,7 @@ mod gate;
 mod grants;
 mod load;
 pub(crate) mod manage;
+mod oneshot;
 pub(crate) mod overrides;
 pub(crate) mod safety;
 pub(crate) mod schema;
@@ -54,6 +55,7 @@ pub(crate) use load::{
     sbx_control_plane_roots, trust_by, undeclarable_app, undeclarable_apps, undeclared_use,
     unloaded_profiles, validate_bundle, validate_group_file, validate_profile,
 };
+pub(crate) use oneshot::one_shot;
 pub(crate) use overrides::{CliOverrides, Override};
 /// The command form a bundle's install step is written in. Named here only where a test
 /// constructs one; the renderer reaches it through [`schema::RawCmd::into_argv`].
@@ -5597,7 +5599,7 @@ fn render_hosts(group: &[String]) -> String {
 /// would abort the launcher rather than wait a long time. The ceiling is far beyond any duration
 /// a person writes, so refusing it costs nothing and the callers' existing "warn and fall back"
 /// path answers it.
-fn parse_duration(raw: &str) -> Result<Option<std::time::Duration>, String> {
+pub(crate) fn parse_duration(raw: &str) -> Result<Option<std::time::Duration>, String> {
     let s = raw.trim();
     let malformed = || format!("`{raw}` is not a duration (try \"90s\", \"5m\", \"2h\")");
     let (digits, unit) = if let Some(n) = s.strip_suffix('s') {

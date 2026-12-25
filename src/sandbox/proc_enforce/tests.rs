@@ -5,6 +5,7 @@ use super::open_serve::*;
 use super::report::*;
 use super::target::*;
 use super::*;
+use crate::sandbox::given::Held;
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -3349,7 +3350,7 @@ fn an_execve_named_in_bytes_that_are_no_text_is_refused_where_the_policy_decides
         ] {
             let parts = DecidingParts::new();
             if let Some(rule) = live {
-                assert!(parts.overlay.remember(Verdict::Deny, rule));
+                parts.overlay.remember(Verdict::Deny, rule, Held::Session);
             }
             let Decided {
                 verdict,
@@ -5736,7 +5737,7 @@ fn a_session_overlay_deny_returns_eperm_at_the_syscall() {
     need_host_programs!("/bin/true");
     let policy = ProcPolicy::new(ProcMode::Enforce, &[], &[]);
     let overlay = ProcOverlay::new();
-    assert!(overlay.remember(Verdict::Deny, "/bin/true"));
+    overlay.remember(Verdict::Deny, "/bin/true", Held::Session);
 
     let (code, ring) = run_under_supervisor(&["/bin/true"], &policy, &overlay);
 
@@ -5752,6 +5753,27 @@ fn a_session_overlay_deny_returns_eperm_at_the_syscall() {
             .any(|e| e.command.contains("/bin/true") && e.verdict == "deny"),
         "the ring must show the overlay-denied exec"
     );
+}
+
+/// A deny whose time is over refuses nothing, and leaves a policy that governs nothing governing
+/// nothing: the program is not even resolved for it, so one that could not be read still runs.
+#[test]
+fn a_session_deny_whose_time_is_over_refuses_nothing() {
+    use crate::sandbox::given::tests::{HOUR, OVER};
+    need_host_programs!("/bin/true");
+    let policy = ProcPolicy::new(ProcMode::Enforce, &[], &[]);
+    let overlay = ProcOverlay::new();
+    overlay.remember(Verdict::Deny, "/bin/true", HOUR);
+    assert!(overlay.has_rules());
+    assert_eq!(overlay.decide(&policy, &[], "/bin/true"), Verdict::Deny);
+
+    overlay.remember(Verdict::Deny, "/bin/true", OVER);
+    assert!(!overlay.has_rules());
+    assert!(overlay.snapshot().is_empty());
+    let (code, ring) = run_under_supervisor(&["/bin/true"], &policy, &overlay);
+    assert_eq!(code, Some(0));
+    let events = ring.snapshot(None).events;
+    assert!(events.iter().all(|e| e.verdict != "deny"), "{events:?}");
 }
 
 /// The shim refuses to run its payload when it cannot reach a supervisor. This is the property
@@ -5910,7 +5932,7 @@ const UNREADABLE: (u32, u64) = (1 << 22, 0);
 #[test]
 fn a_poisoned_overlay_still_decides_and_still_takes_a_rule() {
     let overlay = std::sync::Arc::new(ProcOverlay::new());
-    overlay.remember(Verdict::Deny, "curl");
+    overlay.remember(Verdict::Deny, "curl", Held::Session);
     let base = ProcPolicy::new(ProcMode::Enforce, &[], &[]);
 
     let poisoner = std::sync::Arc::clone(&overlay);
@@ -5933,7 +5955,7 @@ fn a_poisoned_overlay_still_decides_and_still_takes_a_rule() {
         Verdict::Deny,
         "the rule the session loaded before the panic still refuses"
     );
-    assert!(overlay.remember(Verdict::Deny, "wget"));
+    overlay.remember(Verdict::Deny, "wget", Held::Session);
     assert_eq!(
         overlay.decide(&base, &[], "/usr/bin/wget"),
         Verdict::Deny,
@@ -9585,7 +9607,7 @@ fn a_learning_run_keeps_a_session_deny_apart_from_what_the_config_refused() {
     // proposes an allow that undoes it. Relative targets, so `learnable` needs no `/proc` probe.
     let policy = ProcPolicy::new(ProcMode::Enforce, &[], &["wget".to_string()]);
     let overlay = ProcOverlay::new();
-    overlay.remember(Verdict::Deny, "curl");
+    overlay.remember(Verdict::Deny, "curl", Held::Session);
     let learned = crate::sandbox::proclearn::Learned::default();
     let cx = Deciding {
         policy: &policy,

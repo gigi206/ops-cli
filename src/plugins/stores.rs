@@ -316,6 +316,57 @@ pub(crate) struct Published {
     pub(crate) plugins: Vec<(String, String)>,
 }
 
+/// What a [`publish`] would stamp a tree with and sign it with, told before it is done.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Ahead {
+    /// The revision.
+    pub(crate) rev: u64,
+    /// The one the tree carries, when it is past that: who fetched it refuses the other.
+    pub(crate) past: Option<u64>,
+    /// Whether no signing key is there, so that one is generated.
+    pub(crate) new_key: bool,
+}
+
+/// What a [`publish`] of `dir` with the key at `key_path` is about to do. The key is looked for and
+/// not read: whether it is one is judged when it signs.
+pub(crate) fn ahead(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<Ahead, String> {
+    let there = key_path.try_exists().map_err(|e| {
+        let key = crate::diag::visible_path(key_path);
+        format!("cannot look for the signing key `{key}`: {e}")
+    })?;
+    let (rev, past) = stamp(&store_tree(dir)?, rev)?;
+    Ok(Ahead {
+        rev,
+        past,
+        new_key: !there,
+    })
+}
+
+/// The revision to stamp the tree `dir` with, `given` or one past its own, and its own when that is
+/// past the one given.
+fn stamp(dir: &Path, given: Option<u64>) -> Result<(u64, Option<u64>), String> {
+    let Some(given) = given else {
+        return Ok((next_rev(dir)?, None));
+    };
+    let past = present_rev(dir).ok().flatten();
+    Ok((given, past.filter(|present| given < *present)))
+}
+
+/// The directory `dir` names, refused unless it holds the `plugins/` of a store.
+fn store_tree(dir: &Path) -> Result<PathBuf, String> {
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| format!("cannot access `{}`: {e}", crate::diag::visible_path(dir)))?;
+    if !dir.join("plugins").is_dir() {
+        return Err(format!(
+            "`{}` has no `plugins/` directory — a store repository holds its plugins under \
+             `plugins/`",
+            crate::diag::visible_path(&dir)
+        ));
+    }
+    Ok(dir)
+}
+
 /// Sign a directory of resolver plugins into a store: produce the `catalogue.toml` (pinning each
 /// plugin by the digest of its own subdirectory), a detached `catalogue.toml.sig`, the store's
 /// `pubkey`, and a `.gitattributes` that keeps the signed bytes byte-exact across a clone. The
@@ -324,17 +375,8 @@ pub(crate) struct Published {
 /// the very digest function the verifier reproduces so the two can never drift.
 pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<Published, String> {
     use std::os::unix::fs::MetadataExt as _;
-    let dir = dir
-        .canonicalize()
-        .map_err(|e| format!("cannot access `{}`: {e}", crate::diag::visible_path(dir)))?;
+    let dir = store_tree(dir)?;
     let plugins_dir = dir.join("plugins");
-    if !plugins_dir.is_dir() {
-        return Err(format!(
-            "`{}` has no `plugins/` directory — a store repository holds its plugins under \
-             `plugins/`",
-            crate::diag::visible_path(&dir)
-        ));
-    }
 
     // Validate the tree exactly as a consumer's registry will, so a published store lists only
     // installable plugins. `load` reports a malformed manifest or an ambiguous scheme as a
@@ -499,21 +541,14 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
         refuse_unwritable(&dir.join(name))?;
     }
 
-    let rev = match rev {
-        Some(given) => {
-            // Asked for by number, so it is stamped, and what it costs is said.
-            if let Ok(Some(present)) = present_rev(&dir)
-                && given < present
-            {
-                crate::diag::warn(&format!(
-                    "revision {given} is below the {present} the tree's `{CATALOGUE}` carries: a \
-                     consumer that has fetched revision {present} refuses this one as a rollback"
-                ));
-            }
-            given
-        }
-        None => next_rev(&dir)?,
-    };
+    let (rev, past) = stamp(&dir, rev)?;
+    if let Some(present) = past {
+        // Asked for by number, so it is stamped, and what it costs is said.
+        crate::diag::warn(&format!(
+            "revision {rev} is below the {present} the tree's `{CATALOGUE}` carries: a consumer \
+             that has fetched revision {present} refuses this one as a rollback"
+        ));
+    }
     let catalogue = crate::plugins::catalogue::Catalogue {
         rev,
         plugins: entries,

@@ -38,11 +38,19 @@ are:
 
 [Bundles](../configuration/bundles) and [network groups](../networking/groups) have their own lists,
 where apps are also created and deleted. An app that this project alone declares is listed with the
-others, with a note that says so. `Ctrl+K` finds a setting by its name, its key or what it does.
+others, with a note that says so.
 
 What still uses a bundle or a group is named before you delete it: for a bundle the app profiles,
 and for a group the global settings, the profiles, the bundles and this project. A bundle used by a
 project's own `[app.<name>]` is not looked for, and neither is a group that another project names.
+
+The overview and the list of apps tell what each app starts and how many sessions of it run now. Each
+has a button to start it and one to upgrade it. The overview also names what waits for your answer in
+this project, and the addresses refused that [no rule is about](#connections).
+
+`Ctrl+K` finds a setting by its name, its key or what it does. It also finds a page, an app, a
+session that runs, and what can be done from anywhere, such as starting an app or opening another
+project. It leads to the page that does it, and starts nothing by itself.
 
 A switch, a choice or a number that the file does not set shows what applies instead, and where that
 comes from. A setting that a launch reads in some files alone is offered for those only.
@@ -117,6 +125,22 @@ One exact version is declared in the [`[tools]`](../configuration/tools) of the 
 
 The name is sent to [nixhub](https://www.nixhub.io/) when you press **Search**, and not as you type.
 
+### Import and export
+
+**Export**, on the page of an app, a bundle or a network group, downloads its file as it is saved,
+comments included. An app that this project alone declares is given out as the profile it would have.
+The file is one that `sbx app import`, [`sbx bundle import`](bundle#sbx-bundle-import) and
+`sbx net groups import` read.
+
+**Import…**, on the lists, brings such files in. Which of the three each one holds shows in what it
+declares, so choose an app together with the bundles and the network groups it names: the page says
+which of those are neither among the files nor here. It lists what each file brings, and the lines it
+changes in the one it would replace.
+
+Nothing is written before you press **Import**, and nothing at all while one of the files is refused.
+Each takes the name of its file, which you can change there. A file that changed here since the page
+showed it is not written over.
+
 ## What it writes
 
 The file stands beside the forms. As you change a setting, it shows the lines the change adds and
@@ -127,9 +151,27 @@ A change is judged as [`sbx config`](config) judges it: one that would be ignore
 refused, with the reason. What you typed in a list is part of the change, added or not, and a variable
 that has a name and no value has to be completed, or cleared, before you save.
 
+**Try it on past requests**, under a change of the network rules in the project's file, its own or
+the ones it gives an app, tells what the change makes of the requests its sessions already sent:
+which ones it would refuse, which it would ask you about, and which it would let through, with the
+rule that decides and how many times each was asked for. A project whose settings wait for your
+approval has nothing to compare with until you review them.
+
+- The requests are those of the sessions that run, the latest of each, and those of the ones that
+  ended with a [record](../configuration/observe), which is off by default and leaves out the
+  refusals a [`mute`](../configuration/network) rule silences. A request nobody made yet is not
+  among them, so a change that alters nothing here may still refuse something later.
+- The rules as saved are compared with the change. What a session answered at the time does not
+  count: it may have run under other rules, or you may have answered for them.
+- What a [guard](../networking/observability#sbx-net-stats) stopped is left out, since no rule
+  changes it, and so is what a [task](../tasks/network) asked for, which has rules of its own.
+
 The files are read again when you open a page of the console, and when you come back to its window. A
 file that changed on disk under a change of yours is not written over; the page offers to load it
 again.
+
+A session reads its settings when it starts. When one that read the file is running, saving says that
+it keeps those it has: stop it and start it again, or give it a [rule of its own](#sessions).
 
 A credential is written as the [reference](../secrets/) that finds it, such as
 `env://GITHUB_TOKEN`. Its value is read when you ask whether it is [found](#credentials), and never
@@ -162,16 +204,22 @@ Each one says which session asks and what for, and is allowed or denied for as l
 
 | Choice | What it decides |
 |---|---|
-| **Just this once** | what waits, and nothing after it |
-| **For this session** | the same thing asked again, until the session ends |
+| **Once** | what waits, and nothing after it |
+| **One hour** | the same thing asked again within the hour, then it asks again |
+| **This session** | the same thing asked again, until the session ends |
 | **Always** | the same, and then in later launches, once you save the [rule](#always) it shows |
 
-The last two decide a request by its host and port, whatever its method and path. A
+The last three decide a request by its host and port, whatever its method and path. A
 [WebSocket](../networking/ask#remembering-vs-persisting-an-answer) still needs a rule of its own.
 They decide a program by **This file**, the one at that path, or by **Any *name***, every program
 of that name wherever it is. A program that no rule names alone can only be answered this once. A
 script whose interpreter is what waits is one: add a rule for the interpreter on the **Programs**
 page.
+
+**One hour** ends what the session remembers, not what it let through: a tunnel, a WebSocket or a
+long answer opened within the hour is not cut. A session started by an older sbx holds no answer for
+a time. It answers a request this once, or leaves a program waiting, and the page says so. A session
+that already answers this way until it ends goes on doing so.
 
 A request that a tool retried is one line, answered at once with its retries. **Deny all** and
 **Allow all** answer what the page shows, one by one and this once: what arrives after the page was
@@ -207,8 +255,21 @@ why, and leads to the page where you can act when there is one:
 ## Sessions
 
 The **Sessions** page lists what [`sbx session ls`](session#ls) lists. A session opens on the
-processes it runs and the rules it was given while it runs, whether from this page or from a
-terminal. **Stop it** does what [`sbx session stop`](session#stop) does, after a confirmation.
+programs it runs and the rules it was given while it runs, whether from this page or from a
+terminal. What `sbx` itself runs around those programs is folded under them, with its number:
+[`sbx proc ls`](proc#ls) shows all of it. **Connections open now** lists what
+[`sbx net live`](net#sbx-net-live) lists for that session: where each goes, for how long, and what
+went each way. All of it follows the session while it is unfolded.
+
+**Stop it** does what [`sbx session stop`](session#stop) does, after a confirmation.
+
+**Give it this rule** adds one without waiting for the session to ask: an address or a program it
+allows or refuses from then on, or an address it leaves out of its log. It is what
+[`sbx net allow --session`](net#sbx-net-allow-and-deny) and [`sbx proc allow --session`](proc#--session-load-a-rule-into-a-running-session) do, for that
+session alone. It decides until the session ends, or for the time you choose, and cannot be taken back
+before: a rule given for a time shows how much of it is left. A session is offered only the rules it
+applies: none about addresses when nothing filters its network, none about programs when it does not
+control them.
 
 A session that was reached and did not say what it has waiting is named as such on both pages, and
 the top bar says that it does not answer. It may be stopped or stuck, and it may have something
@@ -217,14 +278,17 @@ waiting.
 ### Start a session
 
 **Start a session**, on the overview and on the **Sessions** page, runs a command or an app in the
-folder of the project of the top bar. An app also has **Start it** on its own page. The session runs
-in the background, as with [`sbx run --detach`](run) or [`sbx app run --detach`](app): it goes on
-when the page is closed and when the console stops.
+folder of the project of the top bar. An app also has **Start it** on its own page.
+
+| Where it runs | What for |
+|---|---|
+| **In a terminal here** | an agent, a shell, or anything that draws on a [terminal](#terminals) or asks questions in one. It goes on when you leave the page, and ends when the console stops. |
+| **In the background** | what needs nobody, as with [`sbx run --detach`](run) or [`sbx app run --detach`](app). It has no terminal, and goes on when the console stops. |
 
 The command is typed on one line, as in a terminal: quotes keep words together. No shell reads that
 line, so a `|`, a `>` or a `$HOME` reaches the program as it is written. The page points them out, and
-**Have a shell read it** turns the line into an `sh -c`. For an app, the line holds the arguments
-given after its own.
+**Have a shell read it** turns the line into an `sh -c`. In a terminal, an empty line opens a shell in
+the sandbox. For an app, the line holds the arguments given after its own.
 
 Before you start it, the page shows the `sbx` command it runs, what the session gets once every
 setting is put together, and whether the project's config is approved. One that changed since its
@@ -234,23 +298,76 @@ approval stops every launch, so it is [reviewed](#trust) first.
 [`--observe`](run#observing-a-run---observe), on unless you turn it off, since a session cannot be
 recorded once it runs. A program that lasts less than about 300 ms can be missed.
 
-The page then shows what the launch says, and opens the [output](#output) of the session once it
-runs. It waits for you first when the launch gave a warning. A first launch downloads what the
-sandbox is made of, which can take minutes. When nothing starts, the page keeps the message that
-says why, and **Change it** goes back to the line you typed. When the session is over by then, the
-page shows what it printed.
+A first launch downloads what the sandbox is made of, which can take minutes. In a terminal, it shows
+there. In the background, the page shows what the launch says, and opens the [output](#output) of the
+session once it runs. It waits for you first when the launch gave a warning. When nothing starts, the
+page keeps the message that says why, and **Change it** goes back to the line you typed. When the
+session is over by then, the page shows what it printed.
 
 You can leave the page meanwhile: the **Sessions** page says that a session is starting, or that it
-did not start.
+did not start. **Cancel it** ends a start that is under way, with what it was downloading or
+installing. What was installed by then is kept for the next one.
 
-- A session started here has no terminal. A program that needs one, such as an agent with a
-  full-screen interface, is started from a terminal, without `--detach`.
 - It gets the environment `sbx web` was run in, which is where a credential such as
   `env://GITHUB_TOKEN` is looked for.
-- The console starts one session at a time, and none while an [upgrade](#upgrades), a
-  [cleaning](#free-room) or a change to a [plugin](#plugins) or its store is under way. A start under
-  way cannot be cancelled. If one never ends, run `sbx web` again to start another.
-- One-shot [overrides](../configuration/overrides) and the learning options are used from the terminal.
+- The console starts one session at a time in the background, and none there while an
+  [upgrade](#upgrades), a [cleaning](#free-room) or a change to a [plugin](#plugins) or its store is
+  under way.
+
+#### For one launch only
+
+**Change something for this launch only** lays [overrides](../configuration/overrides) over the
+settings, and saves none of them. The posture of the network, of programs, of windows and of
+notifications, the graphics card, the sound, variables, folders, ports, packages, limits, system calls
+and devices each have a field, and **Any other setting** takes the lines a config file would hold.
+Under them, the page shows what they give the session that its settings do not, and what `sbx` would
+refuse: nothing can be started until that is changed.
+
+They are given to `sbx` on its command line, which the other programs of the machine can read for as
+long as the session runs. A credential goes in the settings instead, as a [reference](#credentials).
+
+#### Learn what an app needs
+
+For an app in a terminal, **Learn what this app needs** starts it with
+[`--net-learn`](app#learning-an-apps-egress---net-learn), with
+[`--proc-learn`](app#learning-what-an-app-runs---proc-learn), or with both. Nothing more is opened
+while it runs. When it ends, its terminal shows the rules that come of the addresses it was refused and
+of the programs it ran, one for each site, path or request, and one for each name or path.
+**The rules** says where they go: nowhere, the project's config, or the app's profile. An app whose
+network nothing filters has no refused address to learn from, and one that already asks before a new
+program runs teaches no program: the page says so in place of the choice. A session that learns is not
+[recorded](run#observing-a-run---observe).
+
+### Terminals
+
+A terminal of the console is one like any other: colours, full-screen interfaces, the mouse and the
+size of the window are the program's. The **Sessions** page leads back to each, and **Open a shell in
+it**, in any running session, opens a shell beside what runs there, as
+[`sbx session attach`](session#attach) does.
+
+The console holds the screen, so a page that is loaded again, or opened in another tab, finds it as
+it was, with the last 5000 lines that went by. **Close it** asks what runs there to end, and kills it
+if it is still there after 10 seconds. A shell opened in a session closes alone, and the session goes
+on.
+
+**Full screen** leaves the terminal and one row above it, which also says when a
+[request](#requests) waits for you. In a browser that can leave `Escape` to the program,
+such as Chrome or Edge, it takes the whole screen, and `Ctrl+W`, `Ctrl+T` and `Ctrl+N` reach the
+program too. In another it fills the window, and those three keys stay the browser's.
+
+| Keys | What they do |
+|---|---|
+| `Ctrl+Shift+F` | enter full screen, or leave it |
+| `Ctrl+Shift+↑` | leave the terminal for the buttons of the page |
+| `Ctrl+C` | copy the text you selected; with none, interrupt the program |
+| `Ctrl+V` | paste, in one piece for a program that asks for it |
+| `Shift+Enter` | a new line, in the agents that tell it from `Enter` |
+| `Shift` with the mouse | select text, or scroll, where the program uses the mouse |
+
+- The console holds 16 terminals. One whose program has ended gives its place to a new one.
+- What a program sets as its title shows above its terminal. It cannot read what you copied, nor
+  what you typed elsewhere.
+- Pictures are not drawn, and a link is opened by selecting its address.
 
 ### Activity
 
@@ -264,6 +381,42 @@ you are, with a button that counts what came since and goes back to the end. The
 lines keep one feed, **Refused or asked only** keeps what was refused or waited for an answer, and a
 secret seen crossing a WebSocket, and the search keeps the lines that hold a text.
 
+Above the lines, a strip shows when they happened, with a row for each feed. What was refused stands
+as tall as its row, what was asked about is hollow, and a hatched mark stands where events went by
+unread. It is a slider: click a time to bring its line into view, or use the arrow keys to go from
+one mark to the next, over the times where nothing happened. It follows the choices above, and shows
+the lines the page holds, the last 2000: a dashed edge says that earlier ones are not among them.
+
+**Why?**, on a line that says a request or a program was refused, tells the reason and what changes
+it:
+
+- When the [rules](../networking/rules) refuse a request, the page shows the rule that has the later
+  launches let it through, and what writing it does to the project's config. **Save the rule** writes
+  it and trusts the result, as the [answer **Always**](#always) does. **Allow in this session** gives
+  the rule to the session alone, while it runs.
+- When a `deny` rule names it, no rule beats that one: the page names it, and leads to the settings
+  that hold it.
+- When one of the [guards](../networking/observability#sbx-net-stats) stopped it, whatever the rules
+  say, or when it was allowed and then failed, the page says so and offers no rule.
+- What a [task](../tasks/) asked for is set with the task, so no rule of the project is offered for
+  it. Nor is one for a request of an image build, or for a line that does not say who asked, which
+  is what a session started by an earlier sbx records.
+
+**Open**, on a request that was let through, shows what it carried: the headers it sent, the ones it
+got back and, when they are kept, the start of the two contents. It is there in a session launched
+with [`[network] capture`](../networking/observability#seeing-the-traffic-network-capture), and shows
+what [`sbx net logs --with-body`](../networking/observability#sbx-net-logs) does, for one request:
+
+- The [secrets sbx knows](../networking/observability#what-a-capture-never-contains) are masked, and
+  the headers it adds are given by name. Anything else
+  [shows as it crossed](../networking/observability#what-a-capture-can-still-show).
+- An exchange is kept once it is over, so one still under way has nothing to show. **Read again**
+  asks for it anew, and for the messages of a WebSocket that is still open.
+- The session holds the latest exchanges, in memory, and they go with it. A line whose exchange it no
+  longer has says so, and the record of a session that has ended holds none.
+
+About the lines themselves:
+
 - A session records only what its launch set up. What it does not record is listed under the lines,
   each with [what it needs](logs#a-feed-that-is-not-recording-says-so).
 - The files are those written in the project, [by any session that shares it](fs#logs).
@@ -271,21 +424,92 @@ secret seen crossing a WebSocket, and the search keeps the lines that hold a tex
   the session no longer held when the page read it, on opening it or since, are counted where they
   are missing.
 - A session that does not answer is named, and asked again from where the page was.
-- When the session ends, the lines stay until you leave the page. A session that ran with
-  [`[observe] record`](../configuration/observe) is still read afterwards by [`sbx logs`](logs),
-  in the terminal.
+- When the session ends, the lines stay until you leave the page. When it kept a record, **Read all
+  it did** reads the whole of it in their place.
+
+The sessions of the project that have ended are listed under **Finished**, on the Sessions page,
+with what each left:
+
+- **What it did**, when it ran with [`[observe] record`](../configuration/observe). Its record is
+  read in the same lines, with what it did not record and why. The page keeps the latest 2000 lines
+  there too, and [`sbx logs`](logs) reads all of them.
+- **What it printed**, when it ran in the background. Its [log](session#logs) outlives it, and the
+  hundred most recent are kept. When the kernel gave one PID to two sessions, the log is the first
+  one's: the second is listed for its record alone.
+
+### Files written
+
+**Files written**, beside the activity of a session, lists each file it changed in the project once,
+with the last of its changes: what to read before you run any of it. The files something runs later,
+[outside the sandbox](../concepts/security-model#where-the-protection-stops), come first, each with
+what runs it: a `package.json`, a `Makefile`, a CI workflow, a git hook kept in the project.
+
+- They are told by their names alone. Any other file runs as well once a command you type uses it, so
+  the list says where to start, and never that the rest is safe.
+- The list is that of [`sbx fs logs`](fs#logs), and has [its limits](fs#scope): the session has to
+  record what it does, nothing is told of `.git`, `node_modules`, `target` and `.venv`, and what your
+  editor writes in the project is listed too.
+- At most 2000 files are listed, those that run later and then the latest ones. Changes the session no
+  longer held when the page read it are counted.
+- A session that has ended is read from its [record](../configuration/observe), when it kept one.
 
 ### Output
 
 **Read what it prints**, in a [detached session](session#logs), shows its output as it comes, with
 the same search and the same limit of lines. A long output opens on its end, and the page says that
-earlier output is not shown. A session started without `--detach` prints on its own terminal, and
-has no output here.
+earlier output is not shown. A session that has a terminal prints on it, and has no output here.
 
 The page shows text. Colours, cursor moves and window titles are left out, and a line the program
 writes again, such as a progress bar, is shown as it was written last. The screen of a full-screen
 program does not read well this way: [`sbx session logs`](session#logs) replays it in a terminal,
-with every byte as it was printed, and still reads the output of a session that has ended.
+with every byte as it was printed.
+
+### Tasks
+
+**Run its tasks**, in a session that declares [tasks](../tasks/), lists them on one side and their
+runs on the other. Opened, a task says what `sbx task show` and `sbx task secrets` do: the command
+it runs, its limits, what it reaches, and the names of the secrets it is given.
+
+Its form has a field for each [parameter](../tasks/parameters): the declared values to choose from,
+or a text and the pattern it has to match. A field left as it is takes the default of the task. The
+variables of `env_allow` have a field too. **Run it** does what
+[`sbx task run --detach`](task#--detach) does, and what the session refuses is said beside the form.
+
+A run is listed whoever asked for it, you or the program in the sandbox:
+
+- **Stop it** ends one that is running, as [`sbx task stop`](task#stop) does, after a confirmation.
+- What a run printed comes whole, once it is over, for one that was started detached. A session
+  keeps the results of the last 32.
+- What the program in the sandbox ran went to it, and is not read here. That it ran, how it ended
+  and how long it took are.
+- The latest 50 are listed. The [activity](#activity) of a session that keeps a record holds the
+  others, and outlives it.
+
+What you type for a task stays in its field. It may be a secret, and the console keeps it nowhere
+else.
+
+## Connections
+
+The **Connections** page counts what [`sbx net stats`](net#sbx-net-stats) counts: for each address
+the sessions of the project asked for, how many requests were allowed, refused by a rule or by you,
+or stopped by one of the [guards](../networking/observability#sbx-net-stats) that hold whatever the
+rules say. The most asked for comes first. The list is kept to one app, to what was refused or
+stopped, or to the addresses that hold a text.
+
+- **Check it**, beside an address that was refused, opens the [Checks](#checks) on it.
+- The overview names the three most refused addresses that no rule is about, those of the project's
+  apps included. One leaves that list once a rule allows it, denies it or
+  [mutes](../networking/observability#muting-noisy-refusals-network-mute-selinux-dontaudit) it.
+  Nothing is listed where the rules ask you, or refuse nothing by default.
+- The counts outlive the sessions. **Clear the counters** forgets them, for the project or for the
+  app the list is on, after a confirmation. A session that still runs keeps its own, which show
+  again at its next request.
+- A session is counted when rules decide where it connects. One with the network of the machine, or
+  with none, has nothing to count.
+- Past a [number of addresses](../networking/observability#sbx-net-stats), the others are counted
+  together in one line, so the total is still every request.
+- A file of counters that cannot be read, or cleared, is named: which project it counts for is in the
+  file.
 
 ## Checks
 
@@ -366,11 +590,13 @@ sizes add up to more than the disk gives, and removing something can give back
 | **Remove what is kept for it**, on a project | [`sbx projects rm`](projects#rm) |
 | **Remove the *N* whose project is gone**, under the projects | [`sbx projects rm`](projects#rm), for all of them |
 | **Check for unused tools**, on an app or on all of them | [`sbx app prune --stale`](app#dropping-stale-versions) |
+| **See what it holds**, on an app, then **Remove** on one part of its home | [`sbx app show`](app#inspecting-an-app), then [`sbx app prune --drop`](app#taking-a-named-entry) |
 | **Empty its home**, on an app | [`sbx app prune --reset`](app#resetting-an-app) |
+| **Delete the app and its home**, on an app | [`sbx app rm --purge`](app#removing-an-app) |
 
 A check reports what can go, and a button under that report then removes it, after a confirmation.
-What can go is worked out again at that moment. Merging files and removing what is kept for a project
-have no check: they start once you confirm.
+What can go is worked out again at that moment. Merging files, removing what is kept for a project
+and deleting an app have no check: they start once you confirm.
 
 The page shows what the command says, as it does for an upgrade. That report tells how much was freed
 and what was left alone, such as the store of a project a session is using. Closing it measures again
@@ -384,13 +610,45 @@ what you had measured. A check can be stopped, but a removal goes on to its end.
   kept for a project changed since it was measured, nothing is removed, and the page says so.
 - A tool is unused when neither the project of the top bar nor the global settings ask for it. One
   that another project alone asks for counts as unused, and is installed again there when needed.
+- Removing a part of the home of an app takes it from every home the app has, and takes the tools
+  that nothing asks for any more with it. The check names them all.
+- An app is deleted with its home from its own page too, where **Delete** asks whether the home goes
+  with the file. What the file of a project says of the app stays there.
+- Nothing is taken from the home of an app while a session runs it.
 - **Check what can go** gets the project ready first, as a launch does, which can download.
 - The console frees room for one thing at a time, and not while a session is being started, an
   upgrade is under way or a [plugin](#plugins) or its store is being changed.
 
-What stays in the terminal: [`sbx storage`](storage), which moves the data and its volume,
-[`sbx app prune --drop`](app#taking-a-named-entry), [`sbx app rm --purge`](app#removing-an-app), and
-the sizes each part [holds alone](store#what-each-subtree-holds-alone---shared).
+### The volume
+
+The data can be kept in a [volume](storage): one file, compressed, that grows with what is written in
+it. **A volume for the data** creates one and has `sbx` use it.
+
+| Button | What it runs |
+|---|---|
+| **Create it** | [`sbx storage init`](storage#adopting-a-volume), with the file, the size and the label you give |
+| **Move the data into it**, when the folder holds data | [`sbx storage migrate`](storage#adopting-a-volume) |
+| **Use it**, when it holds none | [`sbx storage use`](storage#adopting-a-volume) |
+| **Go back to a plain folder** | [`sbx storage unuse`](storage#releasing-it) |
+| **Detach the volume** | [`sbx storage down`](storage#releasing-it) |
+| **Mount the volume**, once it is detached | [`sbx storage up`](storage#mounting-is-automatic) |
+
+- The data stays where it is while a session runs or a terminal of the page is open: stop them first.
+- The page never passes `--force`. A volume that holds data already, or a folder whose data would be
+  left behind, is refused, and is settled from a terminal.
+- A session started in a terminal of the page never has a volume
+  [adopted for it](storage#adopted-on-first-launch), as the first one of a terminal can: this console
+  would not find it there. It is created here when you ask for it.
+- Going back to a plain folder moves nothing: the volume keeps what it holds.
+- Moving the data copies and checks all of it, which can take minutes. Until then the former folder
+  is the one in use, and it is set aside afterwards, not deleted.
+- With [`SBX_DATA_DIR`](../reference/environment-variables#sbx_data_dir) set, the console reads the
+  folder it names and offers no volume.
+
+A console reads the data from the place it finds when it starts. Once the data is somewhere else,
+whether you moved it from the page or from a terminal, every page says so and the console refuses
+what needs the data. Stop it with `Ctrl-C` where it runs, then run `sbx web` again. After a volume is
+detached, mounting it is enough, unless this console was started while it was detached.
 
 ## Plugins
 
@@ -414,7 +672,9 @@ asks for.
 | **Take the version the store lists for all *N***, under the plugins | [`sbx plugins upgrade`](plugins#keep-them-current), for all that differ |
 | **Remove** | [`sbx plugins rm`](plugins#plugins) |
 | **Look for new versions**, on a store | [`sbx plugins store update`](plugins#stores) |
+| **Change the key**, on a store | [`sbx plugins store rekey`](plugins#stores) |
 | **Remove the store** | [`sbx plugins store rm`](plugins#stores) |
+| **Sign it**, under **Sign a store of your own** | [`sbx plugins store publish`](plugins#publish-a-store-operator-side) |
 
 - A store is asked for its versions when you press the button, and not when the page opens.
 - A plugin becomes the version its store lists, which can be an earlier one than yours.
@@ -436,8 +696,40 @@ one its author gives elsewhere. **Trust the key it ships** adds the store withou
 card then says that the key is not confirmed, and has a field for the one you obtain later, which
 [`sbx plugins store verify`](plugins#stores) compares.
 
-What stays in the terminal: `sbx plugins store rekey`, for a store that changed its key, and
-`sbx plugins store publish`, which signs one of your own.
+A store that comes with another key than the one you trust is refused. When its author says that the
+key changed, open **Its author changed the key** on the card of the store and enter the new one. The
+page shows both keys before it changes anything, and the store keeps the key it had unless the new
+one signs what it lists now. The page never takes the new key from the store itself, as
+`sbx plugins store rekey --trust` does.
+
+### Signing a store
+
+**Sign a store of your own** lists the plugins of a folder and signs that list, so that others can
+add the folder as a store once you publish it as a git repository. You give the folder, which holds
+a `plugins` folder, and the file of the key.
+
+- Before anything is written, the page tells the revision the store becomes, and whether the key is
+  there already or a new one is made in that file. If either changed by the time you confirm, nothing
+  is signed.
+- The revision is the one after the last, unless you give another.
+- Keep the key file, and keep it out of the folder and of any project: the page says so when it is in
+  one of them.
+
+## What stays in the terminal
+
+| Command | What it does |
+|---|---|
+| [`sbx completion`](completion) | makes your shell complete the commands of `sbx` |
+| [`sbx mise`](mise) | runs, in a sandbox, the `mise` command you type |
+| [`sbx path`](path) | lists every directory `sbx` uses on this machine |
+| [`sbx projects show`](projects) | tells what is built for one project, and what is not yet |
+| [`sbx upgrade self`](upgrade#upgrading-sbx-itself) | replaces `sbx` itself |
+
+So do some options of the verbs the page runs:
+
+- the sizes each part [holds alone](store#what-each-subtree-holds-alone---shared), of `sbx store`;
+- `--force`, of [`sbx storage`](storage), and `--trust`, of
+  [`sbx plugins store rekey`](plugins#stores), which go past a check.
 
 ## Who can reach it
 
@@ -451,7 +743,7 @@ A loopback port is open to every program of the machine, so the console checks e
 
 Whoever has that session can change your configuration, approve a project, start a command in a
 sandbox, run an upgrade, install a plugin and remove what `sbx` keeps, logins included, as you can
-from a terminal. They can have your credentials read, and are told whether each is found, not its value.
+from a terminal. They can read what your sessions do, and the traffic of one that keeps it. They can have your credentials read, and are told whether each is found, not its value.
 
 The page loads nothing from the network. A program that already runs as you, outside a sandbox, can
 write your configuration or answer a request without the console, and the console does not protect
@@ -467,6 +759,7 @@ user, root included, is refused.
   same answers and the same sessions, from the terminal.
 - [Run an agent in the background](../how-to/background-agent): the same, from the terminal.
 - [`sbx logs`](logs): what a session does, live or after it ended, from the terminal.
+- [`sbx task`](task): the same tasks and the same runs, from the terminal.
 - [`sbx test`](test), [`sbx secret check`](secret#check), [`sbx doctor`](doctor) and
   [`sbx search`](search): the same questions, from the terminal.
 - [Upgrading toolchains](../housekeeping/upgrade): what each kind of package does on an upgrade.

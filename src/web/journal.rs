@@ -1,7 +1,8 @@
-//! What a running session does, as `sbx logs` tells it: its feeds in one column of time.
+//! What a session does, as `sbx logs` tells it: its feeds in one column of time.
 //!
 //! The page asks again every second for what is new, and holds the cursors itself: nothing is kept
-//! here between two calls, so a page that is closed leaves nothing behind.
+//! here between two calls, so a page that is closed leaves nothing behind. A session that has ended
+//! is told once, from the record it left when it kept one.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -9,11 +10,13 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::api::Answer;
+use super::api::{Answer, project_key};
+use super::finished;
 use super::http::Response;
 use super::live::{OnSession, SAYS_WITHIN, at_once, silence};
+use super::{refused, traffic};
 use crate::cli::json_epoch_ms;
-use crate::cli::logs::{Answered, FEED_NAMES, Feed, Row, Tone, feeds_for};
+use crate::cli::logs::{Answered, FEED_NAMES, Feed, Recorded, Row, Tone, feeds_for};
 use crate::diag;
 
 /// The most rows one answer carries, the latest ones. The page keeps no more than that on screen.
@@ -24,24 +27,65 @@ const ROWS_MAX: usize = 2000;
 pub(super) struct Since {
     #[serde(flatten)]
     session: OnSession,
+    /// The project of the session, which its record is filed under.
+    project: Option<String>,
     /// The cursor each feed was last read up to, by its name. A feed it does not name is read
     /// whole, and one named with none cannot say what is new, so it is not read again.
     #[serde(default)]
     after: BTreeMap<String, Option<u64>>,
+    /// Whether the page was told how much of its traffic the session keeps.
+    #[serde(default)]
+    traffic: bool,
+}
+
+/// What was read of a session.
+pub(super) struct Told {
+    pub(super) ended: bool,
+    /// What is known of one that has ended.
+    pub(super) session: Option<Json>,
+    /// Where each feed that was asked stands.
+    pub(super) feeds: Vec<Json>,
+    /// Their events, in the order of the feeds.
+    pub(super) rows: Vec<Row>,
+    /// How many events were gone before they could be read.
+    pub(super) missed: u64,
 }
 
 /// What a session recorded past what the page has, and where each of its feeds stands.
 pub(super) fn since(data_dir: &Path, args: &Since) -> Answer {
+    let told = read(data_dir, args, |_| true)?;
+    let (rows, left) = latest(told.rows);
+    // Settled when the session was launched, so it is asked for until the page has it.
+    let answers = |feed: &Json| feed["name"] == "net" && feed["state"] == "read";
+    let ask = !told.ended && !args.traffic && told.feeds.iter().any(answers);
+    let keeps = ask.then(|| traffic::level(data_dir, args.session.pid));
+    Ok(json!({
+        "ended": told.ended,
+        "session": told.session,
+        "feeds": told.feeds,
+        "rows": rows.iter().map(|row| row_json(row, !told.ended)).collect::<Vec<_>>(),
+        "traffic": keeps.flatten(),
+        "missed": told.missed,
+        "left": left,
+    }))
+}
+
+/// Read the feeds `wanted` of a session past what the page has of them.
+pub(super) fn read(
+    data_dir: &Path,
+    args: &Since,
+    wanted: fn(&Feed) -> bool,
+) -> Result<Told, Response> {
     let unknown = |name: &&String| !FEED_NAMES.contains(&name.as_str());
     if let Some(name) = args.after.keys().find(unknown) {
         let why = format!("no feed is named `{}`", diag::visible(name));
         return Err(Response::refusal(400, &why));
     }
     let Some(session) = args.session.find(data_dir)? else {
-        return Ok(json!({ "ended": true, "feeds": [], "rows": [], "missed": 0, "left": 0 }));
+        return ended(data_dir, args, wanted);
     };
     let mut feeds = feeds_for(data_dir, session.pid);
-    feeds.retain(|feed| args.after.get(feed.name) != Some(&None));
+    feeds.retain(|feed| wanted(feed) && args.after.get(feed.name) != Some(&None));
     let cursor = |feed: &Feed| args.after.get(feed.name).copied().flatten();
 
     let mut rows = Vec::new();
@@ -64,14 +108,54 @@ pub(super) fn since(data_dir: &Path, args: &Since) -> Answer {
             }
         });
     }
-    let (rows, left) = latest(rows);
-    Ok(json!({
-        "ended": false,
-        "feeds": stand,
-        "rows": rows.iter().map(row_json).collect::<Vec<_>>(),
-        "missed": missed,
-        "left": left,
-    }))
+    Ok(Told {
+        ended: false,
+        session: None,
+        feeds: stand,
+        rows,
+        missed,
+    })
+}
+
+/// What is left of a session that has ended: its record, whole, for a page that has read nothing of
+/// it. One that was reading it already shows lines the record holds too, and is only told that there
+/// is one.
+fn ended(data_dir: &Path, args: &Since, wanted: fn(&Feed) -> bool) -> Result<Told, Response> {
+    let (pid, ticks) = (args.session.pid, args.session.ticks()?);
+    // A project whose folder is gone has no key left to look under.
+    let key = args.project.as_deref().map(project_key);
+    let kept = key.and_then(Result::ok).and_then(|key| {
+        let session = finished::known(data_dir, &key, pid, ticks)?;
+        Some((key, session))
+    });
+    let mut rows = Vec::new();
+    let mut stand = Vec::new();
+    // One that left only what it printed recorded nothing of what it did.
+    let recorded = |(_, session): &&(String, Json)| session["did"] == true;
+    let recorded = kept.as_ref().filter(recorded);
+    if let Some((key, _)) = recorded.filter(|_| args.after.is_empty()) {
+        for feed in feeds_for(data_dir, pid).into_iter().filter(wanted) {
+            stand.push(match feed.recorded(data_dir, key, pid, ticks) {
+                Recorded::Rows(held, cut) => {
+                    rows.extend(held);
+                    json!({ "name": feed.name, "state": "read", "cursor": null, "cut": cut })
+                }
+                Recorded::Nothing => {
+                    json!({ "name": feed.name, "state": "absent", "why": feed.no_record })
+                }
+                Recorded::Unreadable(why) => {
+                    json!({ "name": feed.name, "state": "unreadable", "why": diag::visible(&why) })
+                }
+            });
+        }
+    }
+    Ok(Told {
+        ended: true,
+        session: kept.map(|(_, session)| session),
+        feeds: stand,
+        rows,
+        missed: 0,
+    })
 }
 
 /// The latest [`ROWS_MAX`] of `rows` in the order they happened, and how many earlier ones are left
@@ -84,8 +168,9 @@ fn latest(mut rows: Vec<Row>) -> (Vec<Row>, usize) {
     (rows, left)
 }
 
-/// A row as the page shows it. Its subject was chosen from inside the cage.
-fn row_json(row: &Row) -> Json {
+/// A row as the page shows it, of a session that is `live` or of its record. Its subject was chosen
+/// from inside the cage.
+fn row_json(row: &Row, live: bool) -> Json {
     json!({
         "at": json_epoch_ms(row.at_epoch_ms),
         "feed": row.feed,
@@ -97,15 +182,19 @@ fn row_json(row: &Row) -> Json {
             Tone::Asked => "asked",
             Tone::Seen => "seen",
         },
+        "about": refused::told(row),
+        // A record holds what was decided of a request, and nothing of what it carried.
+        "opens": if live { traffic::opens(row) } else { Json::Null },
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::finished::tests::Was;
     use super::super::live::tests::{Machine, bound, registered};
     use super::*;
     use crate::sandbox::control::{HttpVer, LogVerdict, Plane, Proto, RpcKind, control_socket};
-    use crate::sandbox::{fs_control, task_control};
+    use crate::sandbox::{control, fs_control, lens, task_control};
     use crate::testutil::TmpDir;
     use std::time::{Duration, Instant};
 
@@ -263,6 +352,65 @@ mod tests {
         }
     }
 
+    /// A session that has ended is asked for by the page that shows it alone, or by one that was
+    /// reading it, which has some of the lines already.
+    #[test]
+    fn a_session_that_ended_is_told_whole_from_what_it_left() {
+        let (data, project) = (TmpDir::new(), TmpDir::new());
+        let here = project.path().canonicalize().unwrap();
+        let was = Was {
+            project: &here,
+            app: Some("agent"),
+            pid: std::process::id(),
+            ticks: 1,
+        };
+        let execs = was.execs(data.path());
+        execs.push(1, "curl one.test");
+        // One that is full, and one that cannot be read.
+        let full = was.record(fs_control::fs_control_dir(data.path()));
+        for seq in 1..=5 {
+            let path = "x".repeat(1 << 20);
+            full.record(&format!("event seq={seq} at={seq} kind=write path={path}"));
+        }
+        let spoilt = lens::record_path(&control::control_dir(data.path()), was.pid, 1);
+        std::fs::create_dir_all(&spoilt).unwrap();
+
+        let ask = |start: &str, project: Option<&Path>, after: Json| {
+            let args =
+                json!({ "pid": was.pid, "start": start, "project": project, "after": after });
+            let state = super::super::api::State::new(Some(data.path().into()));
+            let body = args.to_string();
+            let answer = super::super::api::call("journal", body.as_bytes(), &state).unwrap();
+            let told: Json = serde_json::from_slice(answer.body()).unwrap();
+            (answer.status(), told)
+        };
+        let (_, told) = ask("1", Some(&here), json!({}));
+        assert_eq!(told["ended"], true);
+        assert_eq!(told["session"]["name"], "sbx-agent");
+        assert_eq!(subjects(&told).last(), Some(&"curl one.test"));
+        let stand = |name| {
+            let feed = feed(&told, name);
+            (feed["state"].as_str().unwrap(), feed["cut"].as_bool())
+        };
+        assert_eq!(stand("proc"), ("read", Some(false)));
+        assert_eq!(stand("fs"), ("read", Some(true)));
+        assert_eq!(stand("net"), ("unreadable", None));
+        assert_eq!(stand("ssh"), ("absent", None));
+        let why = feed(&told, "ssh")["why"].as_str().unwrap();
+        assert!(why.contains("[observe] record"), "{why}");
+
+        let (_, more) = ask("1", Some(&here), json!({ "proc": 1 }));
+        assert_eq!(more["session"], told["session"]);
+        assert_eq!((&more["rows"], &more["feeds"]), (&json!([]), &json!([])));
+        // Another session of that pid, and one read from another project, left nothing here.
+        for (start, project) in [("2", Some(&*here)), ("1", Some(data.path())), ("1", None)] {
+            let (_, none) = ask(start, project, json!({}));
+            assert_eq!(none["session"], Json::Null, "{start} {project:?}");
+            assert_eq!(none["feeds"], json!([]));
+        }
+        assert_eq!(ask("soon", Some(&here), json!({})).0, 400);
+    }
+
     /// What an event names was chosen from inside the cage, and is read by a person.
     #[test]
     fn a_character_that_would_change_its_line_is_written_out() {
@@ -271,8 +419,9 @@ mod tests {
             feed: "fs",
             token: "write\u{1b}[2J".into(),
             subject: "/tmp/\u{202e}tig".into(),
+            about: None,
         };
-        let told = row_json(&row);
+        let told = row_json(&row, true);
         assert_eq!(told["token"], "write\\x1b[2J");
         assert_eq!(told["subject"], "/tmp/\\u{202e}tig");
     }
@@ -284,6 +433,7 @@ mod tests {
             feed,
             token: "observe".into(),
             subject: String::new(),
+            about: None,
         };
         let most = ROWS_MAX as u128;
         let rows = (0..most).rev().map(|at| row(at, "proc"));

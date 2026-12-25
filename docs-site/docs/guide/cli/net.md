@@ -69,8 +69,8 @@ words are the subcommands. See [Egress groups](../networking/groups).
 ## sbx net allow and deny
 
 ```
-sbx net allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
-sbx net deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
+sbx net allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]
+sbx net deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]
 ```
 
 Validates the rule, then persists it to a config file. `allow` on a fresh config
@@ -134,7 +134,22 @@ add the group to the config without `--session`.
 sbx net allow api.example.com --session          # for this project's live ask session(s)
 sbx net allow api.example.com --session -a bot   # only app `bot`'s session(s)
 sbx net deny ads.example.com --session --all     # every reachable session, this run only
+sbx net allow api.example.com --session --for 1h # …and only for an hour
 ```
+
+`--for <duration>` (`90s`, `10m`, `1h`) ends a `--session` rule before the session does. Each request
+is judged as it comes, so the first one after that time is judged without the rule, on a connection
+the rule let in too, and nothing has to run for it to end: what the session was started with decides
+again, and a denied host the config allows is reached again. What the rule let through is not cut: a
+raw tunnel (`tcp://`), a WebSocket or a long answer opened within the time runs on until one side ends
+it. The time runs while the machine sleeps.
+
+Given again for the same rule, the time asked last counts, sooner or later than the one before; a rule
+already held until the session ends stays so, and the command says which sessions hold it that way.
+[`sbx net rules --source session`](#sbx-net-rules) lists what is left. A session on an sbx that knows no
+such time refuses the rule rather than hold it for good, and the command exits 1. Without `--session`,
+with `mute`, or for a time of zero, `--for` is refused with exit code 2: a rule in a config file stays
+until it is removed.
 
 ## sbx net unallow, undeny and unmute
 
@@ -180,8 +195,9 @@ said, which on a denylist posture is everything that host answers. Read the resu
 [`rules`](#sbx-net-rules) rather than assuming the host stayed closed.
 
 There is no `--session` form on any of the three. A rule loaded into a running session's live
-overlay cannot be un-loaded (the overlay takes rules and has no retraction), so it ends with
-the session; a session flag here is refused rather than silently ignored.
+overlay cannot be un-loaded (the overlay takes rules and has no retraction): it ends with the
+session, or with the time [`--for`](#sbx-net-allow-and-deny) gave it. A session flag here is refused
+rather than silently ignored.
 
 `sbx config rm network.allow <rule>` is the same removal through the generic
 [config surface](config). For `[proc]` rule lists, prefer the dedicated
@@ -229,7 +245,8 @@ sbx net mute play.googleapis.com --session -a agy   # quiet a running agy sessio
 
 ```
 sbx net pending [-a <app>] [--json]
-sbx net pending allow|deny <id>|--all [-a <app>] [--session] [--save [-l|-g]]
+sbx net pending allow|deny <id> [-a <app>] [--session [--for <duration>]] [--save [-l|-g]]
+sbx net pending allow|deny --all [-a <app>] [--session] [--save [-l|-g]]
 sbx net pending watch [-i|--interval <secs>] [-a|--app <name>]
 ```
 
@@ -238,8 +255,8 @@ verb, lists what is parked (method, target, and id `<pid>.<seq>@<ticks>`, the ta
 belongs to, so a later session given the same pid cannot apply the answer; an older session's
 untagged `<pid>.<seq>` is still accepted; identical retries collapse to `×N`).
 `allow <id>`/`deny <id>` answer a request and its identical retries; `--all` drains; `--session`
-remembers its host and port for the live session, whatever the method; `--save` persists a rule
-that decides the same request in later launches;
+remembers its host and port for the live session, whatever the method, or with `--for` for a time;
+`--save` persists a rule that decides the same request in later launches;
 `watch` redraws live. See
 [Ask mode](../networking/ask). `watch` needs a terminal: in a pipe, use the one-shot
 listing, with `--json` to script it. The listing names a session that does not answer in full and exits 1
@@ -413,6 +430,7 @@ sbx net pending                        # what is parked, by id <pid>.<seq>@<tick
 sbx net pending watch                  # …redrawn live, in a second terminal
 sbx net pending allow 1234.1           # let this one request through
 sbx net pending allow 1234.1 --session # …and its host and port, for this session
+sbx net pending allow 1234.1 --session --for 1h   # …or for an hour of it
 sbx net pending allow 1234.1 --save    # …or for later launches, as a rule in the project config
 sbx net pending deny --all             # drain everything with a refusal
 ```
@@ -422,10 +440,11 @@ sbx net pending deny --all             # drain everything with a refusal
 ```sh
 sbx net allow api.example.com --session         # this project's live session(s), immediately
 sbx net deny ads.example.com --session --all    # every reachable session, this run only
+sbx net allow api.example.com --session --for 1h   # …for an hour, whatever the session lasts
 ```
 
 A `--session` rule writes no file, so it never re-trusts the project, and it dies with
-the session. It works on an allowlist or denylist session too, not only `ask`.
+the session, or when its `--for` time is over. It works on an allowlist or denylist session too, not only `ask`.
 
 ### Quiet a noisy refusal
 

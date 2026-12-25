@@ -15,16 +15,19 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::always::{self, Asked};
+use super::always::{self, Asked, Launches};
 use super::api::{Answer, shown};
 use super::http::Response;
+use crate::allowlist::Slot;
 use crate::cli::net::group_pending;
 use crate::cli::session::{STOP_DEFAULT_DELAY, age_seconds};
+use crate::config::manage::admit_egress_rule;
 use crate::proc_policy;
+use crate::sandbox::given::Held;
 use crate::sandbox::proc_control::{self, proc_control_socket};
 use crate::sandbox::proc_enforce::ASK_TIMEOUT;
 use crate::sandbox::proclearn::rule_naming;
-use crate::sandbox::{self, ProcGranularity, control, lens};
+use crate::sandbox::{self, ProcGranularity, control, lens, task_control};
 use crate::session::{Registry, Session, StopOutcome};
 use crate::{diag, observe};
 
@@ -32,6 +35,10 @@ use crate::{diag, observe};
 /// session that is stopped or stuck must hold neither the answer of the others for long, nor what
 /// is known of it without asking it.
 pub(super) const SAYS_WITHIN: Duration = Duration::from_secs(1);
+
+/// The most open connections of a session that are listed. The page asks for them every second, and
+/// what a session opens is chosen from inside its cage.
+const OPEN_MAX: usize = 200;
 
 /// Why a session did not answer, for a person: the system reports a wait that ran out as a resource
 /// that is unavailable.
@@ -56,6 +63,12 @@ impl OnSession {
         Ok(self.among(&live_sessions(data_dir)?).cloned())
     }
 
+    /// The start time, which is also what the files a session leaves behind are named for.
+    pub(super) fn ticks(&self) -> Result<u64, Response> {
+        let unread = |_| Response::refusal(400, "a session is named by its pid and start time");
+        self.start.parse().map_err(unread)
+    }
+
     /// The one of `live` this names.
     fn among<'a>(&self, live: &'a [Session]) -> Option<&'a Session> {
         live.iter()
@@ -63,7 +76,7 @@ impl OnSession {
     }
 
     /// [`Self::find`], for a call that has nothing to say about a session that has ended.
-    fn found(&self, data_dir: &Path) -> Result<Session, Response> {
+    pub(super) fn found(&self, data_dir: &Path) -> Result<Session, Response> {
         self.find(data_dir)?
             .ok_or_else(|| Response::refusal(409, "this session has ended"))
     }
@@ -104,9 +117,13 @@ enum Said {
     Programs(Vec<proc_control::ParkedView>),
 }
 
-/// What runs now, and what waits. A session that was reached and did not say what it has parked is
-/// named in `unread`, so that the page never takes it for one with nothing parked.
-pub(super) fn now(data_dir: &Path) -> Answer {
+/// What runs now, and what waits, under `data_dir` or, with none, nowhere. A session that was reached
+/// and did not say what it has parked is named in `unread`, so that the page never takes it for one
+/// with nothing parked.
+pub(super) fn now(data_dir: Option<&Path>) -> Answer {
+    let Some(data_dir) = data_dir else {
+        return Ok(json!({ "sessions": [], "requests": [], "programs": [], "unread": [] }));
+    };
     let sessions = live_sessions(data_dir)?;
     // A session can hold requests with no record of it, and is then found by its socket alone.
     let holding = control::session_pids(data_dir);
@@ -166,7 +183,7 @@ pub(super) fn now(data_dir: &Path) -> Answer {
         }
     }
     Ok(json!({
-        "sessions": sessions.iter().map(session_json).collect::<Vec<_>>(),
+        "sessions": sessions.iter().map(|s| session_json(data_dir, s)).collect::<Vec<_>>(),
         "requests": requests,
         "programs": programs,
         "unread": unread
@@ -177,7 +194,7 @@ pub(super) fn now(data_dir: &Path) -> Answer {
 }
 
 /// A session as the page lists it, under the name `sbx session ls` gives it.
-fn session_json(s: &Session) -> Json {
+fn session_json(data_dir: &Path, s: &Session) -> Json {
     json!({
         "pid": s.pid,
         "start": s.start_ticks.to_string(),
@@ -185,6 +202,8 @@ fn session_json(s: &Session) -> Json {
         "app": s.app(),
         "kind": s.kind.as_str(),
         "detached": s.detached,
+        // A launch stands that socket up for the tasks it declares, and for nothing else.
+        "tasks": task_control::log_socket(data_dir, s.pid).exists(),
         "age": age_seconds(s),
         "project": shown(&s.project),
     })
@@ -194,7 +213,7 @@ fn session_json(s: &Session) -> Json {
 /// does. A script or a loader whose own program is what waits is listed with that program behind
 /// it, and a name cut or cleaned on its way here is not the file's: the first holds a space, and so
 /// does whatever a character was taken out of.
-fn rule_for(listed: &str, width: ProcGranularity) -> Result<&str, String> {
+pub(super) fn rule_for(listed: &str, width: ProcGranularity) -> Result<&str, String> {
     let whole = listed.chars().count() < sandbox::SANITIZED_CHARS;
     if !listed.starts_with('/') || listed.contains(char::is_whitespace) || !whole {
         return Err("it is not listed as one program".into());
@@ -205,17 +224,31 @@ fn rule_for(listed: &str, width: ProcGranularity) -> Result<&str, String> {
 /// What a session is running, and the rules it was given since it started.
 pub(super) fn inside(data_dir: &Path, args: &OnSession) -> Answer {
     let session = args.found(data_dir)?;
-    let tree = observe::tree(session.pid);
+    let table = observe::read_proc_table();
+    let tree = observe::build_tree(&table, session.pid);
+    // The launch around the command is told apart, never left out: part of what tells it is chosen
+    // by the processes themselves.
+    let own = observe::own(&table, session.pid, |pid| {
+        observe::runs_the_file_of(pid, session.pid)
+    });
     let processes: Vec<Json> = tree
         .iter()
         .flat_map(observe::lines)
         .map(|line| {
             json!({
                 "depth": line.depth, "pid": line.pid, "command": diag::visible(&line.command),
+                "own": own.contains(&line.pid),
             })
         })
         .collect();
-    let rule = |about: &str, verdict: &str, rule: &str| json!({ "about": about, "verdict": verdict, "rule": diag::visible(rule) });
+    // `left`, in seconds, comes with a rule given for a time alone.
+    let rule = |about: &str, verdict: &str, rule: &str, left: Option<u64>| {
+        let mut row = json!({ "about": about, "verdict": verdict, "rule": diag::visible(rule) });
+        if let Some(left) = left {
+            row["left"] = left.into();
+        }
+        row
+    };
     let mut rules = Vec::new();
     let mut unread = Vec::new();
     let mut missing = |e: io::Error| {
@@ -223,33 +256,204 @@ pub(super) fn inside(data_dir: &Path, args: &OnSession) -> Answer {
             unread.push(silence(&e));
         }
     };
-    match control::query_manual_within(data_dir, session.pid, SAYS_WITHIN) {
+    let network = control::query_manual_within(data_dir, session.pid, SAYS_WITHIN);
+    let programs = proc_control::read_overlay_rules_within(
+        &proc_control_socket(data_dir, session.pid),
+        SAYS_WITHIN,
+    );
+    // One that filters no network, or decides of no program, has nothing to be given a rule in.
+    let takes = json!({ "network": network.is_ok(), "programs": programs.is_ok() });
+    // One that did not say its rules in time is not waited for a second time.
+    let mut open = None;
+    if network.is_ok() {
+        let socket = control::control_socket(data_dir, session.pid);
+        match control::read_flows_within(&socket, SAYS_WITHIN) {
+            Ok(flows) => open = Some(flows),
+            Err(e) => missing(e),
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis());
+    let connection = |flow: &control::FlowSnapshot| {
+        json!({
+            "host": diag::visible(&flow.host),
+            "port": flow.port,
+            "proto": flow.proto.as_str(),
+            "seconds": (now.saturating_sub(flow.start_epoch_ms) / 1000) as u64,
+            "up": flow.up,
+            "down": flow.down,
+        })
+    };
+    // None at all is not the same as none that is known.
+    let connections: Option<Vec<Json>> = open
+        .as_ref()
+        .map(|flows| flows.iter().take(OPEN_MAX).map(connection).collect());
+    match network {
         Ok(held) => rules.extend(held.iter().map(|row| {
             let verdict = match row.kind {
                 control::ManualKind::Allow => "allow",
                 control::ManualKind::Deny => "deny",
                 control::ManualKind::Mute => "mute",
             };
-            rule("network", verdict, &row.rule)
+            rule("network", verdict, &row.rule, row.left)
         })),
         Err(e) => missing(e),
     }
-    match proc_control::read_overlay_rules_within(
-        &proc_control_socket(data_dir, session.pid),
-        SAYS_WITHIN,
-    ) {
+    match programs {
         Ok(held) => rules.extend(
             held.iter()
-                .map(|row| rule("programs", row.verdict, &row.rule)),
+                .map(|row| rule("programs", row.verdict, &row.rule, row.left)),
         ),
         Err(e) => missing(e),
     }
     Ok(json!({
         "processes": processes,
         "deeper": tree.map_or(0, |tree| tree.deeper),
+        "open": connections,
+        "unlisted": open.map_or(0, |flows| flows.len().saturating_sub(OPEN_MAX)),
         "rules": rules,
+        "takes": takes,
         "unread": unread,
     }))
+}
+
+/// A rule for a running session, which decides from then on and goes when the session does, or when
+/// its time is over.
+#[derive(Deserialize)]
+pub(super) struct Given {
+    #[serde(flatten)]
+    session: OnSession,
+    about: About,
+    verdict: Does,
+    rule: String,
+    /// How long the session holds it, or until it ends.
+    #[serde(default)]
+    seconds: Option<u64>,
+}
+
+/// How long a session holds what it is asked to for `seconds`, or until it ends for none.
+fn held_for(seconds: Option<u64>) -> Result<Held, Response> {
+    let held = seconds.map_or(Some(Held::Session), Held::for_secs);
+    held.ok_or_else(|| {
+        let why = "a session holds a rule for a second at least, and for a year at most";
+        Response::refusal(422, why)
+    })
+}
+
+/// What a rule decides of.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum About {
+    Network,
+    Programs,
+}
+
+/// What a rule does to what it names.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Does {
+    Allow,
+    Deny,
+    /// Leaves a refused address out of the log.
+    Mute,
+}
+
+/// Give a running session a rule, as `sbx net` and `sbx proc` do it with `--session`.
+pub(super) fn give(data_dir: &Path, args: &Given) -> Answer {
+    let unfit = |why: String| Response::refusal(422, &why);
+    let rule = args.rule.trim();
+    let held = held_for(args.seconds)?;
+    let refused = || {
+        let why = "its session refused this rule, which is not in force there";
+        unfit(match held {
+            Held::Session => why.into(),
+            Held::For(_) => format!("{why}: it may run an older sbx, which holds none for a time"),
+        })
+    };
+    let not_known = |e: io::Error| {
+        let why = silence(&e);
+        let why =
+            format!("its session did not answer ({why}), so whether it holds it is not known");
+        Response::refusal(500, &why)
+    };
+    let mut note = None;
+    let already = "The session already holds it until it ends, so the time changes nothing.";
+    match args.about {
+        About::Network => {
+            let slot = match args.verdict {
+                Does::Allow => Slot::Allow,
+                Does::Deny => Slot::Deny,
+                Does::Mute => Slot::Mute,
+            };
+            admit_egress_rule(rule, slot).map_err(unfit)?;
+            if matches!((args.verdict, held), (Does::Mute, Held::For(_))) {
+                let why = "a session leaves an address out of its log until it ends";
+                return Err(unfit(why.into()));
+            }
+            if rule.starts_with('@') {
+                let why = "a group is read from the settings when a session starts: give the rules \
+                           it holds one by one";
+                return Err(unfit(why.into()));
+            }
+            let pid = args.session.found(data_dir)?.pid;
+            let load = |verdict| control::inject_rule(data_dir, pid, verdict, rule, held);
+            let given = match args.verdict {
+                Does::Allow => load(control::Verdict::Allow),
+                Does::Deny => load(control::Verdict::Deny),
+                Does::Mute => control::inject_mute(data_dir, pid, rule),
+            };
+            match given {
+                Ok(control::InjectOutcome::Loaded) => {}
+                Ok(control::InjectOutcome::Kept) => note = Some(already),
+                Ok(control::InjectOutcome::Unconfirmed) => {
+                    note = Some(
+                        "The session kept it, and what filters its network did not confirm that it \
+                         applies it.",
+                    );
+                }
+                Ok(control::InjectOutcome::Refused) => return Err(refused()),
+                Err(e) if control::session_gone(&e) => {
+                    let why =
+                        "nothing filters the network of this session, so no rule decides there";
+                    return Err(Response::refusal(409, why));
+                }
+                Err(e) => return Err(not_known(e)),
+            }
+        }
+        About::Programs => {
+            let verdict = match args.verdict {
+                Does::Allow => proc_policy::Verdict::Allow,
+                Does::Deny => proc_policy::Verdict::Deny,
+                Does::Mute => {
+                    return Err(unfit(
+                        "a program is allowed or refused, and always logged".into(),
+                    ));
+                }
+            };
+            proc_policy::validate_rule(rule).map_err(unfit)?;
+            let pid = args.session.found(data_dir)?.pid;
+            let socket = proc_control_socket(data_dir, pid);
+            let nothing = || {
+                let why = "this session decides of no program, so no rule applies there";
+                Response::refusal(409, why)
+            };
+            match proc_control::inject_proc_rule(&socket, verdict, rule, held) {
+                Ok(proc_control::InjectOutcome::Loaded) => {}
+                Ok(proc_control::InjectOutcome::Kept) => note = Some(already),
+                Ok(proc_control::InjectOutcome::Inert) => {
+                    let why = "this session runs every program it does not refuse, so there is \
+                               nothing to allow: a refusal alone changes what it does";
+                    return Err(Response::refusal(409, why));
+                }
+                Ok(proc_control::InjectOutcome::Refused) => return Err(refused()),
+                Ok(proc_control::InjectOutcome::NotEnforcing) => return Err(nothing()),
+                Err(e) if control::session_gone(&e) => return Err(nothing()),
+                Err(e) => return Err(not_known(e)),
+            }
+        }
+    }
+    Ok(json!({ "note": note }))
 }
 
 /// Stop a session as `sbx session stop` does, and say how it ended.
@@ -289,6 +493,9 @@ enum Parked {
         /// Whether the session decides its destination the same way from now on.
         #[serde(default)]
         remember: bool,
+        /// How long it does, or until it ends.
+        #[serde(default)]
+        seconds: Option<u64>,
     },
     /// A program, by its session and the id the kernel gave its start.
     Program {
@@ -298,6 +505,9 @@ enum Parked {
         /// Whether the session decides its file (`path`), or every program of its name (`name`),
         /// the same way from now on.
         remember: Option<String>,
+        /// How long it does, or until it ends.
+        #[serde(default)]
+        seconds: Option<u64>,
     },
 }
 
@@ -318,15 +528,30 @@ pub(super) struct Decision {
 struct Outcome {
     answered: usize,
     held: bool,
+    /// Why nothing was answered.
     why: Option<String>,
+    /// How its session holds the answer, when that is not as it was asked to.
+    note: Option<&'static str>,
     /// Whether its session was given the time to answer and did not.
     silent: bool,
 }
 
 impl Outcome {
-    fn answered(answered: usize) -> Self {
+    /// Answered by a session `asked` to hold the answer, which it holds as `now` says.
+    fn answered(answered: usize, asked: Option<Held>, now: Option<Held>) -> Self {
+        let note = match (asked, now) {
+            (Some(Held::For(_)), Some(Held::Session)) => Some(
+                "its session already answers this way until it ends, so the time changes nothing",
+            ),
+            (Some(Held::For(_)), None) => Some(
+                "its session runs an older sbx, which holds no answer for a time, so this was \
+                 answered once: the next one asks again",
+            ),
+            _ => None,
+        };
         Outcome {
             answered,
+            note,
             ..Outcome::default()
         }
     }
@@ -350,11 +575,14 @@ impl Outcome {
     }
 
     /// Nothing was waiting any more, and the session decides `what` by itself all the same.
-    fn late(what: &str) -> Self {
+    fn late(what: &str, held: Held) -> Self {
+        let time = held.secs().map_or("from now on".to_string(), |secs| {
+            format!("for {}", crate::format_age(secs))
+        });
         Outcome {
             held: true,
             ..Outcome::not(format!(
-                "it was no longer waiting; its session decides that {what} this way from now on"
+                "it was no longer waiting; its session decides that {what} this way {time}"
             ))
         }
     }
@@ -379,40 +607,48 @@ enum Named<'a> {
         pid: u32,
         seq: u64,
         incarnation: Option<u64>,
-        remember: bool,
+        remember: Option<Held>,
     },
     Program {
         session: &'a OnSession,
         id: u64,
-        width: Option<ProcGranularity>,
+        remember: Option<(ProcGranularity, Held)>,
     },
 }
 
 impl<'a> Named<'a> {
     fn read(parked: &'a Parked) -> Result<Self, Response> {
         match parked {
-            Parked::Request { id, remember } => {
+            Parked::Request {
+                id,
+                remember,
+                seconds,
+            } => {
                 let (pid, seq, incarnation) = control::parse_id(id).ok_or_else(|| not_an_id(id))?;
                 Ok(Named::Request {
                     pid,
                     seq,
                     incarnation,
-                    remember: *remember,
+                    remember: remember.then(|| held_for(*seconds)).transpose()?,
                 })
             }
             Parked::Program {
                 session,
                 id,
                 remember,
-            } => Ok(Named::Program {
-                session,
-                id: id.parse().map_err(|_| not_an_id(id))?,
-                width: remember
-                    .as_deref()
-                    .map(ProcGranularity::parse)
-                    .transpose()
-                    .map_err(|why| Response::refusal(400, &why))?,
-            }),
+                seconds,
+            } => {
+                let read = |width: &str| {
+                    let width = ProcGranularity::parse(width);
+                    let width = width.map_err(|why| Response::refusal(400, &why))?;
+                    Ok((width, held_for(*seconds)?))
+                };
+                Ok(Named::Program {
+                    session,
+                    id: id.parse().map_err(|_| not_an_id(id))?,
+                    remember: remember.as_deref().map(read).transpose()?,
+                })
+            }
         }
     }
 
@@ -441,12 +677,17 @@ pub(super) fn answer(data_dir: &Path, args: &Decision) -> Answer {
     let rule = asked
         .filter(|_| outcomes.iter().any(|of| of.answered > 0 || of.held))
         .map(|asked| match asked {
-            Ok((session, asked)) => always::plan(&session, args.allow, &asked),
+            Ok((session, asked)) => {
+                always::plan(&Launches::asking_like(&session), args.allow, &asked)
+            }
             Err(why) => always::none(&why),
         });
     let outcomes: Vec<Json> = outcomes
         .iter()
-        .map(|of| json!({ "answered": of.answered, "why": of.why.as_deref().map(diag::visible) }))
+        .map(|of| {
+            let why = of.why.as_deref().map(diag::visible);
+            json!({ "answered": of.answered, "why": why, "note": of.note })
+        })
         .collect();
     Ok(json!({ "outcomes": outcomes, "rule": rule }))
 }
@@ -476,9 +717,11 @@ fn answer_each(data_dir: &Path, live: &[Session], parked: &[Named], allow: bool)
                     Named::Program { session, .. } if session.among(live).is_none() => {
                         Outcome::not(ENDED)
                     }
-                    Named::Program { session, id, width } => {
-                        answer_program(data_dir, session.pid, *id, allow, *width)
-                    }
+                    Named::Program {
+                        session,
+                        id,
+                        remember,
+                    } => answer_program(data_dir, session.pid, *id, allow, *remember),
                 };
                 silent = outcome.silent;
                 outcome
@@ -503,6 +746,7 @@ fn asked(data_dir: &Path, parked: &[Parked]) -> Result<(Session, Asked), String>
                 session,
                 id,
                 remember: Some(width),
+                ..
             },
         ] => {
             let found = session.found(data_dir).map_err(|_| ENDED)?;
@@ -542,6 +786,8 @@ fn asked(data_dir: &Path, parked: &[Parked]) -> Result<(Session, Asked), String>
                 return Err(SEVERAL.into());
             }
             let asked = Asked::Requests {
+                // What is asked about on any port is a request inside TLS.
+                proto: control::Proto::Https,
                 host: first.host.clone(),
                 port: first.port,
                 each: rows
@@ -560,15 +806,20 @@ fn answer_request(
     data_dir: &Path,
     (pid, seq, incarnation): (u32, u64, Option<u64>),
     allow: bool,
-    remember: bool,
+    remember: Option<Held>,
 ) -> Outcome {
     let verdict = match allow {
         true => control::Verdict::Allow,
         false => control::Verdict::Deny,
     };
     match control::answer_request(data_dir, pid, seq, incarnation, verdict, remember) {
-        Ok(control::AnswerOutcome::Answered { count: 0, .. }) => Outcome::late("destination"),
-        Ok(control::AnswerOutcome::Answered { count, .. }) => Outcome::answered(count),
+        Ok(control::AnswerOutcome::Answered { count: 0, held, .. }) => held.map_or_else(
+            || Outcome::not(GONE),
+            |held| Outcome::late("destination", held),
+        ),
+        Ok(control::AnswerOutcome::Answered { count, held, .. }) => {
+            Outcome::answered(count, remember, held)
+        }
         Ok(control::AnswerOutcome::NotFound) => Outcome::not(GONE),
         Ok(control::AnswerOutcome::Unconfirmed) => Outcome::not(
             "its session did not confirm that it remembers the answer, so nothing was \
@@ -586,31 +837,34 @@ fn answer_program(
     pid: u32,
     id: u64,
     allow: bool,
-    width: Option<ProcGranularity>,
+    remember: Option<(ProcGranularity, Held)>,
 ) -> Outcome {
     let socket = proc_control_socket(data_dir, pid);
-    if let Some(width) = width
-        && let Err(outcome) = remember_program(&socket, id, allow, width)
-    {
-        return outcome;
+    let mut now = None;
+    if let Some((width, held)) = remember {
+        match remember_program(&socket, id, allow, width, held) {
+            Ok(held) => now = Some(held),
+            Err(outcome) => return outcome,
+        }
     }
     match proc_control::answer_pending(&socket, id, allow) {
-        Ok(Some(_)) => Outcome::answered(1),
-        Ok(None) if width.is_some() => Outcome::late("program"),
-        Ok(None) => Outcome::not(GONE),
+        Ok(Some(_)) => Outcome::answered(1, remember.map(|(_, held)| held), now),
+        Ok(None) => now.map_or_else(|| Outcome::not(GONE), |held| Outcome::late("program", held)),
         Err(e) if control::session_gone(&e) => Outcome::not(ENDED),
         Err(e) => unsure(&e),
     }
 }
 
-/// Have the session behind `socket` decide the program parked as `id` by itself from now on, or say
-/// why nothing was remembered, in which case nothing is answered either.
+/// Have the session behind `socket` decide the program parked as `id` by itself from now on, held as
+/// asked, and give how it holds that; or say why nothing was remembered, in which case nothing is
+/// answered either.
 fn remember_program(
     socket: &Path,
     id: u64,
     allow: bool,
     width: ProcGranularity,
-) -> Result<(), Outcome> {
+    held: Held,
+) -> Result<Held, Outcome> {
     let not_asked = |e: io::Error| match control::session_gone(&e) {
         true => Outcome::not(ENDED),
         false => {
@@ -633,11 +887,16 @@ fn remember_program(
         true => proc_policy::Verdict::Allow,
         false => proc_policy::Verdict::Deny,
     };
-    match proc_control::inject_proc_rule(socket, verdict, rule).map_err(not_asked)? {
-        proc_control::InjectOutcome::Loaded => Ok(()),
-        _ => Err(Outcome::not(
-            "its session refused to remember it, so nothing was answered",
-        )),
+    match proc_control::inject_proc_rule(socket, verdict, rule, held).map_err(not_asked)? {
+        proc_control::InjectOutcome::Loaded => Ok(held),
+        proc_control::InjectOutcome::Kept => Ok(Held::Session),
+        _ => Err(Outcome::not(match held {
+            Held::Session => "its session refused to remember it, so nothing was answered",
+            Held::For(_) => {
+                "its session refused to remember it for a time, which an older sbx does, so nothing \
+                 was answered"
+            }
+        })),
     }
 }
 
@@ -663,6 +922,7 @@ pub(super) mod tests {
     use crate::testutil::TmpDir;
     use std::os::fd::AsRawFd as _;
     use std::os::unix::net::UnixListener;
+    use std::os::unix::process::CommandExt as _;
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::Arc;
@@ -672,13 +932,15 @@ pub(super) mod tests {
     /// A data directory with one session in it, which is this process: its control sockets are
     /// served by the servers a launch serves them with.
     pub(in crate::web) struct Machine {
-        data: TmpDir,
-        requests: Arc<control::PendingState>,
+        pub(in crate::web) data: TmpDir,
+        pub(in crate::web) requests: Arc<control::PendingState>,
         programs: Arc<PendingExec>,
-        overlay: Arc<ProcOverlay>,
+        pub(in crate::web) overlay: Arc<ProcOverlay>,
         /// What the session records of its connections, and of the programs it starts.
         pub(in crate::web) log: Arc<control::LogRing>,
         pub(in crate::web) execs: Arc<proc_control::ExecRing>,
+        /// What the session is connected to.
+        pub(in crate::web) flows: Arc<control::FlowRegistry>,
     }
 
     impl Machine {
@@ -687,7 +949,15 @@ pub(super) mod tests {
         }
 
         /// [`Self::new`], with the session in `project`.
-        fn on(project: &Path) -> Self {
+        pub(in crate::web) fn on(project: &Path) -> Self {
+            Self::keeping(project, None)
+        }
+
+        /// [`Self::on`], with a session that keeps its traffic in `capture` where there is one.
+        pub(in crate::web) fn keeping(
+            project: &Path,
+            capture: Option<Arc<control::CaptureRing>>,
+        ) -> Self {
             let machine = Machine {
                 data: TmpDir::new(),
                 requests: Arc::new(control::PendingState::new()),
@@ -695,14 +965,15 @@ pub(super) mod tests {
                 overlay: Arc::new(ProcOverlay::new()),
                 log: Arc::new(control::LogRing::new(4)),
                 execs: Arc::new(proc_control::ExecRing::new(4)),
+                flows: Arc::new(control::FlowRegistry::new()),
             };
             let me = registered(machine.data.path(), project);
             let planes = control::Planes {
                 state: machine.requests.clone(),
                 manual: Arc::new(control::ManualRules::new()),
                 log: machine.log.clone(),
-                flows: Arc::new(control::FlowRegistry::new()),
-                capture: None,
+                flows: machine.flows.clone(),
+                capture,
             };
             let listener = bound(&control::control_socket(machine.data.path(), me.pid));
             std::thread::spawn(move || {
@@ -719,14 +990,14 @@ pub(super) mod tests {
         }
 
         /// Park a request, and give what its answer arrives on.
-        fn request(&self, method: &str, path: &str) -> control::Parked {
+        pub(in crate::web) fn request(&self, method: &str, path: &str) -> control::Parked {
             self.requests
                 .enqueue("api.test", 443, method, path, 16)
                 .expect("the queue has room")
         }
 
         /// Park a program under `id`. Its answer goes nowhere: no process waits for it.
-        fn program(&self, id: u64, path: &str) {
+        pub(in crate::web) fn program(&self, id: u64, path: &str) {
             let nobody = std::fs::File::open("/dev/null").unwrap();
             self.programs.park(nobody.as_raw_fd(), id, 1, path);
         }
@@ -757,7 +1028,7 @@ pub(super) mod tests {
         }
 
         /// The ids of the programs still parked.
-        fn waiting(&self) -> Vec<u64> {
+        pub(in crate::web) fn waiting(&self) -> Vec<u64> {
             self.programs.list().iter().map(|(id, ..)| *id).collect()
         }
     }
@@ -768,6 +1039,40 @@ pub(super) mod tests {
         let me = Session::current(project.to_path_buf(), Kind::Run, runtime).unwrap();
         Registry::at(data_dir).register(&me).unwrap();
         me
+    }
+
+    /// A session of the shell registered under `data_dir`, which stands for a launch: it runs its own
+    /// file again as a helper would, and `sleep` as a command. All of it goes with this.
+    pub(in crate::web) struct Launched(pub(in crate::web) std::process::Child);
+
+    impl Launched {
+        pub(in crate::web) fn under(data_dir: &Path, project: &Path) -> Self {
+            let helper = "i=0; while [ $i -lt 600 ]; do sleep 0.2; i=$((i+1)); done";
+            std::fs::write(data_dir.join("__net-tap"), helper).unwrap();
+            let child = Command::new("sh")
+                .current_dir(data_dir)
+                .args(["-c", "sh __net-tap & sleep 121 & wait"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let runtime = SessionRuntime::Project;
+            let mut session = Session::current(project.to_path_buf(), Kind::Run, runtime).unwrap();
+            session.pid = child.id();
+            session.start_ticks = read_start_ticks(child.id()).unwrap();
+            let launched = Launched(child);
+            Registry::at(data_dir).register(&session).unwrap();
+            launched
+        }
+    }
+
+    impl Drop for Launched {
+        fn drop(&mut self) {
+            // SAFETY: a signal to the group this process gave the child it holds, not reaped yet.
+            unsafe { libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL) };
+            let _ = self.0.wait();
+        }
     }
 
     pub(in crate::web) fn bound(socket: &Path) -> UnixListener {
@@ -888,6 +1193,165 @@ pub(super) mod tests {
             ])
         );
         assert_eq!(detail["processes"][0]["pid"], session["pid"]);
+    }
+
+    /// An answer for a time is held for it, and is listed with what is left. One the session holds
+    /// until it ends stays so, and the page is told; a time no rule is held for answers nothing.
+    #[test]
+    fn an_answer_for_a_time_is_held_that_long() {
+        let machine = Machine::new();
+        let _parked = machine.request("GET", "/v1");
+        machine.program(1, "/usr/bin/git");
+        let now = machine.get("live", json!({}));
+        let request = |seconds: u64| json!({ "kind": "request", "id": now["requests"][0]["id"], "remember": true, "seconds": seconds });
+        let git = |seconds: u64| {
+            let mut git = named(&now["programs"][0], Some("name"));
+            git["seconds"] = seconds.into();
+            git
+        };
+        for parked in [request(0), git(0), request(u64::MAX), git(u64::MAX)] {
+            let args = json!({ "allow": true, "parked": [parked] });
+            assert_eq!(machine.call("answer", args.clone()).0, 422, "{args}");
+        }
+        assert_eq!(machine.requests.list().len(), 1);
+        assert_eq!(machine.waiting(), [1]);
+
+        let taken = json!({ "answered": 1, "why": null, "note": null });
+        assert_eq!(machine.answer(true, request(3600)), taken);
+        assert_eq!(machine.answer(false, git(3600)), taken);
+        let about =
+            json!({ "pid": now["sessions"][0]["pid"], "start": now["sessions"][0]["start"] });
+        let rules = machine.get("inside", about.clone())["rules"].clone();
+        let row = |at: usize| {
+            let left = rules[at]["left"].as_u64().unwrap();
+            assert!((3500..=3600).contains(&left), "{rules}");
+            (&rules[at]["verdict"], &rules[at]["rule"])
+        };
+        assert_eq!(row(0), (&json!("allow"), &json!("https://api.test")));
+        assert_eq!(row(1), (&json!("deny"), &json!("git")));
+
+        // Held until the session ends, they are given no end.
+        let give = |about: &str, verdict: &str, rule: &str, seconds: Option<u64>| {
+            let args = json!({
+                "pid": now["sessions"][0]["pid"], "start": now["sessions"][0]["start"],
+                "about": about, "verdict": verdict, "rule": rule, "seconds": seconds,
+            });
+            machine.call("give", args)
+        };
+        for (about, verdict, rule) in [
+            ("network", "allow", "api.test"),
+            ("programs", "deny", "git"),
+        ] {
+            assert_eq!(
+                give(about, verdict, rule, None),
+                (200, json!({ "note": null }))
+            );
+            let (status, kept) = give(about, verdict, rule, Some(60));
+            let note = kept["note"].as_str().unwrap_or_default();
+            assert!(status == 200 && note.contains("already"), "{status} {kept}");
+            assert_eq!(give(about, verdict, rule, Some(0)).0, 422);
+        }
+        assert_eq!(give("network", "mute", "a.test", Some(60)).0, 422);
+        let _parked = machine.request("GET", "/v1");
+        machine.program(2, "/usr/bin/git");
+        let listed = machine.get("live", json!({}));
+        let mut again = request(3600);
+        again["id"] = listed["requests"][0]["id"].clone();
+        let mut git = git(3600);
+        git["id"] = listed["programs"][0]["id"].clone();
+        for (allow, parked) in [(true, again), (false, git)] {
+            let of = machine.answer(allow, parked);
+            let note = of["note"].as_str().unwrap_or_default();
+            assert!(of["answered"] == 1 && note.contains("already"), "{of}");
+        }
+        let rules = machine.get("inside", about)["rules"].clone();
+        assert!(
+            rules
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|rule| rule.get("left").is_none()),
+            "{rules}"
+        );
+    }
+
+    /// A session of an older sbx reads no time: it answers a request alone, which is told as such,
+    /// and refuses the rule of a program, which is then left waiting.
+    #[test]
+    fn an_older_session_holds_nothing_for_a_time_and_the_page_is_told() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let data = TmpDir::new();
+        let says = |socket: PathBuf, replies: &'static [&'static str]| {
+            let listener = bound(&socket);
+            std::thread::spawn(move || {
+                for reply in replies {
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut cmd = String::new();
+                    BufReader::new(&stream).read_line(&mut cmd).unwrap();
+                    (&stream).write_all(reply.as_bytes()).unwrap();
+                }
+            })
+        };
+        let hour = crate::sandbox::given::tests::HOUR;
+        let session = says(
+            control::control_socket(data.path(), 7),
+            &["ok host=api.test count=1\n"],
+        );
+        let of = answer_request(data.path(), (7, 1, None), true, Some(hour));
+        assert_eq!((of.answered, of.why), (1, None));
+        assert!(of.note.unwrap().contains("the next one asks again"));
+        session.join().unwrap();
+
+        let socket = proc_control_socket(data.path(), 7);
+        let session = says(
+            socket,
+            &[
+                "pending id=3 pid=9 waiting=1 path=/usr/bin/git\nok\n",
+                "err bad-request\n",
+            ],
+        );
+        let of = answer_program(data.path(), 7, 3, true, Some((ProcGranularity::Name, hour)));
+        assert_eq!(of.answered, 0);
+        assert!(of.why.unwrap().contains("nothing was answered"));
+        session.join().unwrap();
+    }
+
+    /// What a session is connected to is what is open now, and no more of it than a page can hold.
+    #[test]
+    fn a_session_tells_what_it_is_connected_to_now() {
+        let machine = Machine::new();
+        let session = machine.get("live", json!({}))["sessions"][0].clone();
+        let inside = || {
+            let about = json!({ "pid": session["pid"], "start": session["start"] });
+            machine.get("inside", about)
+        };
+        assert_eq!(inside()["open"], json!([]));
+
+        machine
+            .flows
+            .open(0, "db.internal", 5432, control::Proto::Tcp);
+        machine.flows.count(0, 2048, 5);
+        let mut told = inside();
+        assert!(told["open"][0]["seconds"].take().as_u64().unwrap() < 60);
+        assert_eq!(
+            told["open"],
+            json!([{ "host": "db.internal", "port": 5432, "proto": "tcp", "seconds": null, "up": 2048, "down": 5 }])
+        );
+        assert_eq!(told["unlisted"], 0);
+
+        for id in 1..=OPEN_MAX as u64 {
+            machine
+                .flows
+                .open(id, "api.test", 443, control::Proto::Https);
+        }
+        let told = inside();
+        assert_eq!(told["open"].as_array().unwrap().len(), OPEN_MAX);
+        assert_eq!(told["unlisted"], 1);
+
+        for id in 0..=OPEN_MAX as u64 {
+            machine.flows.close(id);
+        }
+        assert_eq!(inside()["open"], json!([]));
     }
 
     /// What waits is let go before anything is shown, and the rule shown is for what that was.
@@ -1020,6 +1484,118 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_running_session_is_given_a_rule_it_did_not_ask_for() {
+        let machine = Machine::new();
+        let now = machine.get("live", json!({}));
+        let session = &now["sessions"][0];
+        let give = |about: &str, verdict: &str, rule: &str| {
+            let args = json!({
+                "pid": session["pid"], "start": session["start"],
+                "about": about, "verdict": verdict, "rule": rule,
+            });
+            machine.call("give", args)
+        };
+        let taken = (200, json!({ "note": null }));
+        for (about, verdict, rule) in [
+            ("network", "allow", " api.example.com "),
+            ("network", "deny", "{GET} https://cdn.example.com/v1/*"),
+            ("network", "mute", "*.example.org"),
+            ("programs", "allow", "git"),
+            ("programs", "deny", "/usr/bin/curl"),
+        ] {
+            assert_eq!(
+                give(about, verdict, rule),
+                taken,
+                "{about} {verdict} {rule}"
+            );
+        }
+        for (about, verdict, rule) in [
+            ("network", "allow", ""),
+            ("network", "deny", "*"),
+            ("network", "allow", "@hosts"),
+            ("network", "allow", "a.test\nb.test"),
+            ("programs", "mute", "git"),
+            ("programs", "allow", "  "),
+            ("programs", "allow", "git\nREMEMBER ALLOW *"),
+        ] {
+            let (status, why) = give(about, verdict, rule);
+            assert_eq!(status, 422, "{about} {verdict} {rule}: {why}");
+        }
+        let detail = machine.get(
+            "inside",
+            json!({ "pid": session["pid"], "start": session["start"] }),
+        );
+        assert_eq!(
+            detail["takes"],
+            json!({ "network": true, "programs": true })
+        );
+        assert_eq!(
+            detail["rules"],
+            json!([
+                { "about": "network", "verdict": "allow", "rule": "https://api.example.com" },
+                { "about": "network", "verdict": "deny", "rule": "{GET} https://cdn.example.com/v1/*" },
+                { "about": "network", "verdict": "mute", "rule": "https://*.example.org" },
+                { "about": "programs", "verdict": "allow", "rule": "git" },
+                { "about": "programs", "verdict": "deny", "rule": "/usr/bin/curl" },
+            ])
+        );
+        let gone = json!({
+            "pid": session["pid"], "start": "1", "about": "programs", "verdict": "deny", "rule": "x",
+        });
+        assert_eq!(machine.call("give", gone).0, 409);
+    }
+
+    /// A rule that would decide nothing is refused with why, and never told as one that decides.
+    #[test]
+    fn a_session_with_nothing_to_apply_a_rule_says_so() {
+        let data = TmpDir::new();
+        let me = registered(data.path(), Path::new("/work/shop"));
+        let session = || OnSession {
+            pid: me.pid,
+            start: me.start_ticks.to_string(),
+        };
+        let give = |about, verdict| {
+            let given = Given {
+                session: session(),
+                about,
+                verdict,
+                rule: "git".into(),
+                seconds: None,
+            };
+            match give(data.path(), &given) {
+                Ok(_) => panic!("the rule was taken"),
+                Err(why) => (
+                    why.status(),
+                    String::from_utf8_lossy(why.body()).into_owned(),
+                ),
+            }
+        };
+        let takes = || inside(data.path(), &session()).ok().unwrap()["takes"].clone();
+        assert_eq!(takes(), json!({ "network": false, "programs": false }));
+        for about in [About::Network, About::Programs] {
+            let (status, why) = give(about, Does::Deny);
+            assert!(status == 409 && why.contains("no rule"), "{status} {why}");
+        }
+
+        let listener = bound(&proc_control_socket(data.path(), me.pid));
+        std::thread::spawn(move || {
+            let _ = proc_control::serve_enforced(
+                listener,
+                Arc::new(proc_control::ExecRing::new(4)),
+                Arc::new(PendingExec::new()),
+                Arc::new(ProcOverlay::new()),
+                ProcMode::Enforce,
+            );
+        });
+        assert_eq!(takes(), json!({ "network": false, "programs": true }));
+        let (status, why) = give(About::Programs, Does::Allow);
+        assert!(
+            status == 409 && why.contains("nothing to allow"),
+            "{status} {why}"
+        );
+    }
+
+    #[test]
     fn a_session_that_does_not_say_what_it_parked_is_named() {
         let machine = Machine::new();
         // It takes the question and never answers it, as a stopped process does.
@@ -1057,6 +1633,39 @@ pub(super) mod tests {
         );
     }
 
+    #[test]
+    fn what_a_session_runs_is_told_from_the_launch_around_it() {
+        let data = TmpDir::new();
+        let launched = Launched::under(data.path(), Path::new("/work/shop"));
+        let pid = launched.0.id();
+        let start = read_start_ticks(pid).unwrap().to_string();
+        let asked = Instant::now();
+        // The helper is a shell until it has started, and starts another `sleep` at each turn.
+        loop {
+            let session = OnSession {
+                pid,
+                start: start.clone(),
+            };
+            let Ok(found) = inside(data.path(), &session) else {
+                panic!("a live session is looked into");
+            };
+            let told: Vec<(&str, &Json)> = found["processes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|of| of["command"] != "sleep 0.2")
+                .map(|of| (of["command"].as_str().unwrap(), &of["own"]))
+                .collect();
+            let root = "sh -c sh __net-tap & sleep 121 & wait";
+            let (yes, no) = (json!(true), json!(false));
+            if told == [(root, &yes), ("sh __net-tap", &yes), ("sleep 121", &no)] {
+                break;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(10), "{told:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Each would otherwise be waited for in turn, and the page asks again every few seconds.
     #[test]
     fn sessions_that_do_not_answer_are_waited_for_once() {
@@ -1064,7 +1673,7 @@ pub(super) mod tests {
         let silent = [1 << 30, (1 << 30) + 1, (1 << 30) + 2, (1 << 30) + 3];
         let _held = silent.map(|pid| bound(&control::control_socket(data.path(), pid)));
         let asked = Instant::now();
-        let Ok(now) = now(data.path()) else {
+        let Ok(now) = now(Some(data.path())) else {
             panic!("the sessions are listed");
         };
         assert!(asked.elapsed() < SAYS_WITHIN * 3, "{:?}", asked.elapsed());

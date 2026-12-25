@@ -15,7 +15,8 @@ use serde_json::{Value as Json, json};
 use super::api::{Answer, OnProject, project_dir, shown};
 use super::reports::{Question, Reports};
 use super::told::Form;
-use crate::{cli, diag, storage, store};
+use super::volume::Kept;
+use crate::{cli, diag, storage};
 
 /// The measures, each with the command that makes it. The quickest comes first, and each is told as
 /// soon as it is made.
@@ -39,17 +40,15 @@ pub(super) fn measure(reports: &Reports, args: &OnProject) -> Answer {
     )
 }
 
-/// Where the data is kept, and what the disk that holds it has left.
-pub(super) fn place(data_dir: &Path) -> Answer {
-    // An override names the directory itself, and the volume sbx would follow without it is not
-    // where the data is.
-    let (volume, unread) = if store::data_dir_overridden() {
-        (None, None)
-    } else {
-        match cli::storage::status_view(None) {
-            Ok(volume) => (Some(volume).filter(|volume| volume.is_in_use()), None),
-            Err(e) => (None, Some(diag::visible(&e))),
-        }
+/// Where the data is kept, what the disk that holds it has left, and what can change that.
+pub(super) fn place(data_dir: &Path, kept: &Kept) -> Answer {
+    let volume = kept
+        .image()
+        .map(|image| cli::storage::status_view(Some(image.into())));
+    let (volume, unread) = match volume {
+        None => (None, None),
+        Some(Ok(volume)) => (Some(volume).filter(|volume| volume.is_in_use()), None),
+        Some(Err(e)) => (None, Some(diag::visible(&e))),
     };
     let on_disk = volume.as_ref().map_or(data_dir, |volume| volume.image());
     Ok(json!({
@@ -59,6 +58,7 @@ pub(super) fn place(data_dir: &Path) -> Answer {
         "image": volume.as_ref().map(|volume| shown(volume.image())),
         "trim": volume.as_ref().and_then(|volume| volume.trim_command()),
         "unread": unread,
+        "volumes": kept.offered(),
     }))
 }
 

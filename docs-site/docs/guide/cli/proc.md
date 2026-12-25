@@ -11,8 +11,8 @@ sbx proc logs [<id>] [-f|--follow] [--json]
 sbx proc pending [--json]
 sbx proc pending allow <id>
 sbx proc pending deny <id>
-sbx proc allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
-sbx proc deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
+sbx proc allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]
+sbx proc deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]
 sbx proc unallow <rule> [-l|--local|-g|--global] [-a|--app <name>]
 sbx proc undeny <rule> [-l|--local|-g|--global] [-a|--app <name>]
 sbx proc rules [-a <app>] [--all] [--json]
@@ -162,12 +162,12 @@ then reports nothing rather than stalling the prompt).
 
 Under `--observe` or `mode = "observe"` the feed is populated by a short-interval `/proc` poll, so a
 process that starts and exits within one tick can be missed, and each line's verdict reads
-`observe` (it records what ran, not a decision). Under
-[`[proc] mode = enforce`/`ask`](../configuration/proc) or an `[fs] scan` the feed comes from the
-seccomp user-notification supervisor instead: **every** `execve` is captured exactly, and each
-carries its real verdict: `allow`, `deny`, `ask`, or `absent`. `ask` records that the `execve` was
-parked; the answer it got, or its timeout, is not added to the feed. What a
-[declared operation](../configuration/task) runs in its own cage is not in this feed either:
+`observe` (it records what ran, not a decision). What `sbx` itself runs around the command is left
+out: `ls` and `live` show it. Under [`[proc] mode = enforce`/`ask`](../configuration/proc) or an
+`[fs] scan` the feed comes from the seccomp user-notification supervisor instead: **every** `execve`
+is captured exactly, and each carries its real verdict: `allow`, `deny`, `ask`, or `absent`. `ask`
+records that the `execve` was parked; the answer it got, or its timeout, is not added to the feed.
+What a [declared operation](../configuration/task) runs in its own cage is not in this feed either:
 [`sbx task logs`](task#logs) records the invocation.
 
 ```
@@ -233,8 +233,8 @@ constantly, `ask` is meant to run against a populated `allow` list: see
 ## `allow` / `deny`
 
 ```
-sbx proc allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
-sbx proc deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
+sbx proc allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]
+sbx proc deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]
 ```
 
 Persist an exec rule to a config file's [`[proc]`](../configuration/proc) `allow`/`deny` list, the sibling of [`sbx net allow`/`deny`](net). The `<rule>` is an exec-target glob (`*`/`?`):
@@ -248,6 +248,7 @@ the **full exec path** (`/usr/bin/*`, `/nix/store/*/bin/git`). `deny` always win
 | `-g`, `--global` | write the global `sbx.toml` |
 | `-a`, `--app <name>` | write the rule under that app's `[app.<name>.proc]`; with `--session`, scope the live load to that app |
 | `--session` | load the rule into the running session(s) live, writing no config (see below) |
+| `--for <duration>` | with `--session`, hold the rule for this long (`90s`, `10m`, `1h`) instead of until the session ends |
 | `--all` | with `--session`, widen the live load to every reachable session (all projects) |
 
 The posture guard matches `[proc]`'s denylist-by-default. On a fresh project a `deny` **bootstraps**
@@ -290,7 +291,14 @@ config file, the proactive sibling of [`pending`](#pending), and the analogue of
 ```sh
 sbx proc deny curl --session         # cut `curl` in this project's live enforcing session(s) now
 sbx proc allow git --session -a claude-code   # un-park `git` in that app's ask session(s)
+sbx proc allow git --session --for 1h         # …in this project's, for an hour
 ```
+
+`--for` ends the rule before the session does: each exec is judged as it comes, so after that time a
+program it allowed parks again, and one it denied runs again if the config lets it. A program started
+within the time runs on. The rest is as for [`sbx net allow --for`](net#sbx-net-allow-and-deny): the
+time asked last counts, a rule held until the session ends stays so, [`rules`](#rules) lists what is
+left, and a session on an sbx that knows no such time refuses the rule.
 
 It writes **no config** (so, unlike a config write, it never re-trusts the project) and scopes to the
 current project by default; `-a <app>` narrows it to one app's sessions, `--all` widens it to every
@@ -343,8 +351,8 @@ that the layer closes nothing.
 
 Read the result back with [`sbx config show`](config), **not** with [`rules`](#rules): that
 lists the live `--session` overlay and never the config layer these verbs edit. There is no
-`--session` form either, because the overlay takes rules and has no retraction, so a live
-rule ends with its session.
+`--session` form either, because the overlay takes rules and has no retraction: a live rule ends
+with its session, or with the time `--for` gave it.
 
 ```sh
 sbx proc unallow git                 # `git` parks again under an `ask` posture
@@ -361,8 +369,9 @@ sbx proc rules [-a|--app <name>] [--all] [--json]
 List the live `--session` rule overlay of the running enforcing session(s): the rules loaded with
 `sbx proc allow`/`deny --session`, which nothing else surfaces (the config-file `[proc]` rules are
 shown by [`sbx config show`](config)). Scopes to the current project by default; `-a <app>` narrows
-it to one app's sessions, `--all` widens it to every session. A session in scope that does not answer in full is named, and the listing exits 1, as it
-does when the session registry it takes its sessions from cannot be read
+it to one app's sessions, `--all` widens it to every session. A rule given a time with `--for` is
+listed with what is left of it (`left`, in seconds, under `--json`). A session in scope that does not
+answer in full is named, and the listing exits 1, as it does when the session registry it takes its sessions from cannot be read
 ([exit codes](../reference/exit-codes#a-listing-that-could-not-read-a-session-exits-1)).
 
 ```sh

@@ -20,11 +20,15 @@ use super::checks::Checks;
 use super::http::Response;
 use super::reports::Reports;
 use super::runs::{Kind, Runs};
-use super::{clean, plugins, roll, start, storage};
-use super::{journal, live, output, reconcile, rules};
+use super::terminal::Terminals;
+use super::volume::{self, Kept};
+use super::{carry, clean, counts, finished, plugins, refused, roll, start, storage};
+use super::{journal, live, output, reconcile, rules, tasks, traffic, trial, written};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, UNENDED, line_diff};
 use crate::config::manage::{self, ManageError};
+use crate::sandbox::egress_stats;
+use crate::sandbox::inspect::app_home_dirs;
 use crate::trust::{self, ConfigRead, TrustState};
 use crate::{config, diag, sandbox};
 
@@ -117,6 +121,12 @@ pub(super) struct Found {
 }
 
 impl Found {
+    /// Whether this is a project's config that waits for an approval before a launch applies it.
+    pub(super) fn waits(&self) -> bool {
+        let approved = |(state, _): &(TrustState, _)| *state == TrustState::Trusted;
+        self.read.exists() && !self.trust.as_ref().is_none_or(approved)
+    }
+
     /// Why `text`, written here, cannot be trusted as it is written, or `None` when it can. A trust
     /// covers the mise and sops files a config names besides the config: an edit that names one, or
     /// no longer does, changes what is approved to files this page did not show.
@@ -223,7 +233,7 @@ pub(super) fn shown(path: &Path) -> String {
 }
 
 /// `lines` as a person is to read them ([`diag::visible`]).
-fn visible(lines: &[String]) -> Vec<String> {
+pub(super) fn visible(lines: &[String]) -> Vec<String> {
     lines.iter().map(|line| diag::visible(line)).collect()
 }
 
@@ -262,6 +272,22 @@ fn grants_json(grants: &[config::Grant]) -> Json {
             })
         })
         .collect()
+}
+
+/// The key what sbx keeps of the sessions of a project is filed under, for the project a call names.
+pub(super) fn project_key(given: &str) -> Result<String, Response> {
+    let unnamed = |why: &str| Response::refusal(422, why);
+    let (_, canonical) = crate::sandbox::project_identity(&project_dir(given)?)
+        .map_err(|e| unnamed(&format!("the project directory cannot be resolved: {e}")))?;
+    egress_stats::project_key(&canonical)
+        .filter(|key| egress_stats::identity_is_recordable(key, None))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            unnamed(
+                "the path of this project is not one sbx can file a session under, so nothing is \
+                 kept of its sessions",
+            )
+        })
 }
 
 /// A project directory a call names: an absolute path to a directory that is there.
@@ -304,16 +330,16 @@ pub(super) struct OnProject {
 
 /// A call on a config file.
 #[derive(Deserialize)]
-struct OnTarget {
-    project: String,
-    target: Target,
+pub(super) struct OnTarget {
+    pub(super) project: String,
+    pub(super) target: Target,
 }
 
-/// An edit to preview.
+/// An edit to preview, or to try.
 #[derive(Deserialize)]
-struct Edit {
-    project: String,
-    target: Target,
+pub(super) struct Edit {
+    pub(super) project: String,
+    pub(super) target: Target,
     /// The contents the edit was made from, as [`base_of`] names them.
     base: String,
     /// The whole document as text, when it was edited as such.
@@ -324,14 +350,14 @@ struct Edit {
 
 /// A text to write, over the contents it was made from.
 #[derive(Deserialize)]
-struct Write {
-    project: String,
-    target: Target,
-    base: String,
-    text: String,
+pub(super) struct Write {
+    pub(super) project: String,
+    pub(super) target: Target,
+    pub(super) base: String,
+    pub(super) text: String,
     /// Whether the person asked for what they saw to be trusted as it is written.
     #[serde(default)]
-    trust: bool,
+    pub(super) trust: bool,
 }
 
 /// A file to remove, while it holds the contents read.
@@ -354,17 +380,23 @@ struct Approve {
 struct Effective {
     project: String,
     app: Option<String>,
+    /// The override flags of the launch it is told for.
+    #[serde(default)]
+    once: start::Once,
 }
 
 /// What the calls are answered from, for as long as the console runs.
 pub(super) struct State {
     /// The data directory, for the projects sbx has launched and the sessions that run.
     data_dir: Option<PathBuf>,
+    /// Whether that is still where the data is.
+    kept: Kept,
     /// The `sbx` that is asked and run.
     exe: PathBuf,
     runs: Runs,
     reports: Reports,
     checks: Checks,
+    terminals: Terminals,
 }
 
 impl State {
@@ -377,48 +409,149 @@ impl State {
     pub(super) fn starting_with(data_dir: Option<PathBuf>, exe: PathBuf) -> Self {
         State {
             data_dir,
+            kept: Kept::named(),
             runs: Runs::with(exe.clone()),
             reports: Reports::with(exe.clone()),
             checks: Checks::with(&exe),
+            terminals: Terminals::with(exe.clone()),
             exe,
         }
     }
+
+    /// The same, with its data where `kept` says.
+    pub(super) fn keeping(self, kept: Kept) -> Self {
+        State { kept, ..self }
+    }
+
+    /// The same, which found its data in `data_dir`.
+    #[cfg(test)]
+    pub(super) fn reading(self, data_dir: Option<PathBuf>) -> Self {
+        State { data_dir, ..self }
+    }
 }
+
+/// The calls that are answered wherever the data is: those about the settings, which are kept apart
+/// from it, those that follow or end what was started here, and those that tell where the data is or
+/// bring it back. `overview` and `effective` add the projects and the plugins found where the data
+/// was. The progress of a launch is not among them: it ends in a session, which is listed with the
+/// data.
+const ANYWHERE: &[&str] = &[
+    "overview",
+    "document",
+    "preview",
+    "apply",
+    "remove",
+    "import",
+    "export",
+    "review",
+    "approve",
+    "revoke",
+    "effective",
+    "rules",
+    "refused",
+    "live",
+    "stop",
+    "screen",
+    "type",
+    "fit",
+    "close",
+    "rolling",
+    "storage",
+    "measured",
+    "unmeasure",
+    "asked",
+    "unask",
+    "cleaning",
+    "acting",
+    "volume",
+    "moving",
+    "interrupt",
+    "leave",
+];
 
 /// Answer the call `name`, or `None` when there is none by that name.
 pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
     let data_dir = state.data_dir.as_deref();
     let (runs, reports, checks) = (&state.runs, &state.reports, &state.checks);
+    let terminals = &state.terminals;
+    let moved = || state.kept.moved(data_dir);
+    if !ANYWHERE.contains(&name)
+        && let Some(moved) = moved()
+    {
+        return Some(moved.refusal());
+    }
     let answer = match name {
         "overview" => read(body).and_then(|args| overview(&args, data_dir)),
         "document" => read(body).and_then(|args| document(&args)),
         "preview" => read(body).and_then(|args| preview(&args)),
         "apply" => read(body).and_then(|args| apply(&args)),
         "remove" => read(body).and_then(|args| remove(&args)),
-        "leaves" => read(body).and_then(|args| leaves(&args)),
+        "import" => read(body).and_then(|args| carry::bring(&args)),
+        "export" => read(body).and_then(|args| carry::export(&args)),
+        "leaves" => read(body).and_then(|args| leaves(data_dir, &args)),
         "review" => read(body).and_then(|args| review(&args)),
         "approve" => read(body).and_then(|args| approve(&args)),
         "revoke" => read(body).and_then(|args| revoke(&args)),
         "effective" => read(body).and_then(|args| effective(&args)),
         "rules" => read(body).and_then(|args| rules::describe(&args)),
-        "live" => held_dir(data_dir).and_then(live::now).map(|mut now| {
-            now["starting"] = start::last(runs);
-            now["rolling"] = runs.in_a_word(Kind::Roll);
-            now["cleaning"] = runs.in_a_word(Kind::Clean);
-            now["acting"] = runs.in_a_word(Kind::Plugins);
-            now
-        }),
+        "live" => {
+            let moved = moved();
+            // A volume that could not be mounted leaves this console with no directory, and is told.
+            let at = match moved {
+                None => held_dir(data_dir).map(Some),
+                Some(_) => Ok(data_dir),
+            };
+            at.and_then(live::now).map(|mut now| {
+                now["starting"] = start::last(runs);
+                now["rolling"] = runs.in_a_word(Kind::Roll);
+                now["cleaning"] = runs.in_a_word(Kind::Clean);
+                now["acting"] = runs.in_a_word(Kind::Plugins);
+                now["moving"] = runs.in_a_word(Kind::Volume);
+                now["moved"] = json!(moved.map(|moved| moved.told()));
+                now["terminals"] = terminals.listed();
+                now
+            })
+        }
+        "refused" => read(body).and_then(|args| refused::about(&args)),
         "inside" => on_data(body, data_dir, live::inside),
         "journal" => on_data(body, data_dir, journal::since),
+        "written" => on_data(body, data_dir, written::written),
+        "traffic" => on_data(body, data_dir, traffic::traffic),
+        "trial" => on_data(body, data_dir, trial::trial),
+        "finished" => on_data(body, data_dir, finished::finished),
         "output" => on_data(body, data_dir, output::past),
         "stop" => on_data(body, data_dir, live::stop),
+        "give" => on_data(body, data_dir, live::give),
+        "tasks" => on_data(body, data_dir, tasks::offered),
+        "task" => on_data(body, data_dir, tasks::one),
+        "invocations" => on_data(body, data_dir, tasks::invocations),
+        "invoke" => on_data(body, data_dir, tasks::invoke),
+        "result" => on_data(body, data_dir, tasks::result),
+        "halt" => on_data(body, data_dir, tasks::halt),
         "answer" => on_data(body, data_dir, live::answer),
-        "start" => read(body).and_then(|args| start::start(runs, &args)),
+        "counts" => on_data(body, data_dir, counts::counts),
+        "clear" => on_data(body, data_dir, counts::clear),
+        "unruled" => on_data(body, data_dir, counts::unruled),
+        "start" => read(body).and_then(|args| start::start(runs, terminals, &state.kept, &args)),
         "starting" => on_data(body, data_dir, |at, seen| start::progress(at, runs, seen)),
+        "attach" => on_data(body, data_dir, |at, args| {
+            start::attach(at, terminals, args)
+        }),
+        "screen" => read(body).and_then(|args| terminals.told(&args)),
+        "type" => read(body).and_then(|args| terminals.typed(&args)),
+        "fit" => read(body).and_then(|args| terminals.fit(&args)),
+        "close" => read(body).and_then(|args| terminals.close(&args)),
         "upgrades" => read(body).and_then(|args| roll::choices(&args)),
         "roll" => read(body).and_then(|args| roll::roll(runs, &args)),
         "rolling" => read(body).and_then(|args| runs.follow(Kind::Roll, &args)),
-        "storage" => held_dir(data_dir).and_then(storage::place),
+        "storage" => match moved() {
+            Some(moved) => Ok(json!({ "moved": moved.told() })),
+            None => held_dir(data_dir).and_then(|at| storage::place(at, &state.kept)),
+        },
+        "volume" => {
+            read(body).and_then(|args| volume::act(data_dir, &state.kept, runs, terminals, &args))
+        }
+        "moving" => read(body).and_then(|args| runs.follow(Kind::Volume, &args)),
         "measure" => read(body).and_then(|args| storage::measure(reports, &args)),
         "measured" => Ok(reports.told()),
         "unmeasure" => Ok(reports.stop()),
@@ -431,6 +564,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
             plugins::known(at, &state.exe, args)
         }),
         "plugin" => read(body).and_then(|args| plugins::detail(&state.exe, &args)),
+        "ahead" => read(body).and_then(|args| plugins::ahead(&args)),
         "act" => read(body).and_then(|args| plugins::act(runs, &args)),
         "acting" => read(body).and_then(|args| runs.follow(Kind::Plugins, &args)),
         "interrupt" => read(body).and_then(|args| runs.stop(&args)),
@@ -516,6 +650,12 @@ fn document(args: &OnTarget) -> Answer {
 
 /// What writing an edit would do, and the text it would write.
 fn preview(args: &Edit) -> Answer {
+    let (project, found, text) = drafted(args)?;
+    Ok(outcome(&project, &found, &text))
+}
+
+/// The project of an edit, the file it changes as it was found, and the text it would write there.
+pub(super) fn drafted(args: &Edit) -> Result<(PathBuf, Found, String), Response> {
     let project = project_dir(&args.project)?;
     let found = find(&args.target, &project)?;
     if found.base != args.base {
@@ -528,21 +668,41 @@ fn preview(args: &Edit) -> Answer {
         }
         None => laid_on.clone(),
     };
-    Ok(outcome(&project, &found, &text))
+    Ok((project, found, text))
+}
+
+/// What a launch reads today of the config `found` of `project`, and what it reads once `text` is
+/// written there and approved. A file that does not read gives nothing today. `None` for a config no
+/// verdict is recorded for, which is not a project's.
+pub(super) fn before_and_after(
+    project: &Path,
+    found: &Found,
+    text: &str,
+) -> Option<[Result<config::Resolved, String>; 2]> {
+    let (state, _) = found.trust.as_ref()?;
+    let before = config::load_as(project, found.text.as_bytes(), *state)
+        .or_else(|_| config::load_as(project, b"", *state));
+    let after = config::load_as(project, text.as_bytes(), TrustState::Trusted);
+    Some([before, after])
 }
 
 /// What writing `text` over what was `found` would do, for the page to show before it is written.
 pub(super) fn outcome(project: &Path, found: &Found, text: &str) -> Json {
     let verdict = manage::judge_document(&found.place.file, &found.text, text);
+    outcome_of(project, found, text, verdict)
+}
+
+/// [`outcome`], for a text already judged.
+pub(super) fn outcome_of(
+    project: &Path,
+    found: &Found,
+    text: &str,
+    verdict: manage::DocumentVerdict,
+) -> Json {
     let mut grants = Json::Null;
     let mut stops = Vec::new();
     let mut why_untrusted = found.untrusted_with(text);
-    if let Some((state, _)) = &found.trust {
-        // What a launch reads today, against what it reads once the edit is approved. A file that
-        // does not read gives nothing today, so all that the edit gives is told.
-        let before = config::load_as(project, found.text.as_bytes(), *state)
-            .or_else(|_| config::load_as(project, b"", *state));
-        let after = config::load_as(project, text.as_bytes(), TrustState::Trusted);
+    if let Some([before, after]) = before_and_after(project, found, text) {
         if after.is_err() {
             why_untrusted.get_or_insert_with(|| UNTOLD.into());
         }
@@ -572,7 +732,7 @@ pub(super) fn outcome(project: &Path, found: &Found, text: &str) -> Json {
 
 /// Write an edit, and trust it where the person asked for it and the contents it was made from
 /// were approved.
-fn apply(args: &Write) -> Answer {
+pub(super) fn apply(args: &Write) -> Answer {
     let project = project_dir(&args.project)?;
     let found = find(&args.target, &project)?;
     if found.base != args.base {
@@ -640,10 +800,20 @@ fn remove(args: &Removal) -> Answer {
 }
 
 /// What a removal of the target would leave without what it names, for a person to read before.
-fn leaves(args: &OnTarget) -> Answer {
-    let (stays, unread) = left_naming(&args.target, &project_dir(&args.project)?);
+fn leaves(data_dir: Option<&Path>, args: &OnTarget) -> Answer {
+    let (stays, mut unread) = left_naming(&args.target, &project_dir(&args.project)?);
+    let home = match (&args.target, data_dir) {
+        (Target::App { name }, Some(dir)) if config::is_valid_app_name(name) => {
+            app_home_dirs(dir, name).map(|homes| !homes.is_empty())
+        }
+        _ => Ok(false),
+    };
+    let home = home.unwrap_or_else(|e| {
+        unread.push(e.to_string());
+        false
+    });
     let notes: Vec<String> = stays.into_iter().chain(unread).collect();
-    Ok(json!({ "notes": visible(&notes) }))
+    Ok(json!({ "notes": visible(&notes), "home": home }))
 }
 
 /// What still names the bundle or the network group `target`, and what comes of it once its file is
@@ -762,26 +932,49 @@ fn revoke(args: &OnProject) -> Answer {
     Ok(json!({ "had": had }))
 }
 
-/// The configuration a launch resolves, for the project or for one app from it.
+/// The configuration a launch resolves, for the project or for one app from it. Told for a launch
+/// with override flags, it also says what they grant, or why the launch would stop on them: what is
+/// told besides is then the configuration without them.
 fn effective(args: &Effective) -> Answer {
     let project = project_dir(&args.project)?;
-    let view = match &args.app {
-        None => serde_json::to_value(config::view::build(&project)),
-        Some(name) => match config::view::build_app_detail(&project, name) {
-            Some(app) => serde_json::to_value(app),
-            None => {
-                return Err(Response::refusal(
-                    404,
-                    &format!("no app is named `{}`", diag::visible(name)),
-                ));
-            }
-        },
+    let app = args.app.as_deref();
+    let unknown = || {
+        let name = diag::visible(app.unwrap_or_default());
+        Response::refusal(404, &format!("no app is named `{name}`"))
     };
-    view.map_err(|e| Response::refusal(500, &e.to_string()))
+    let mut cli = start::overrides(&args.once)?;
+    let mut once = Json::Null;
+    if !args.once.is_empty() {
+        let told = config::one_shot(&project, app, &cli).ok_or_else(unknown)?;
+        let lines = |said: &[String]| {
+            said.iter()
+                .map(|line| diag::visible(line))
+                .collect::<Vec<_>>()
+        };
+        once = json!({
+            "refused": lines(&told.refused),
+            "notes": lines(&told.notes),
+            "grants": grants_json(&told.grants),
+        });
+        if !told.refused.is_empty() {
+            cli = config::CliOverrides::default();
+        }
+    }
+    let view = match app {
+        None => serde_json::to_value(config::view::build_overridden(&project, &cli)),
+        Some(name) => serde_json::to_value(
+            config::view::build_app_overridden(&project, name, &cli).ok_or_else(unknown)?,
+        ),
+    };
+    let mut view = view.map_err(|e| Response::refusal(500, &e.to_string()))?;
+    view["once"] = once;
+    Ok(view)
 }
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::testutil::{EnvLock, EnvVar, TmpDir, env_lock};
 
@@ -820,6 +1013,10 @@ pub(super) mod tests {
             self.tmp.path().join("config/sbx")
         }
 
+        pub(in crate::web) fn data_dir(&self) -> PathBuf {
+            self.tmp.path().join("data/sbx")
+        }
+
         pub(in crate::web) fn config(&self) -> PathBuf {
             self.project().join(config::PROJECT_CONFIG)
         }
@@ -827,8 +1024,12 @@ pub(super) mod tests {
         /// The status and the answer of a call on the project.
         pub(in crate::web) fn call(&self, name: &str, mut args: Json) -> (u16, Json) {
             args["project"] = json!(self.project());
-            let answer = call(name, args.to_string().as_bytes(), &State::new(None))
-                .expect("the call exists");
+            let answer = call(
+                name,
+                args.to_string().as_bytes(),
+                &State::new(Some(self.data_dir())),
+            )
+            .expect("the call exists");
             let body = serde_json::from_slice(answer.body()).expect("an answer is JSON");
             (answer.status(), body)
         }
@@ -893,6 +1094,46 @@ pub(super) mod tests {
             "{}",
             view["network"]
         );
+    }
+
+    /// What a launch with override flags is told to get is what it would, or why it would stop.
+    #[test]
+    fn the_configuration_of_one_launch_is_told_with_what_its_flags_give() {
+        let desk = Desk::new();
+        desk.write_global(
+            "apps/demo.toml",
+            "cmd = [\"demo\"]\n[network]\nmode = \"deny\"\n",
+        );
+        let told =
+            |app: Json, once: Json| desk.get("effective", json!({ "app": app, "once": once }));
+        let plain = told(json!("demo"), json!([]));
+        assert_eq!(plain["once"], Json::Null);
+        for app in [Json::Null, json!("demo")] {
+            let seen = told(app.clone(), json!([["--net", "shared"], ["--env", "A=b"]]));
+            assert_eq!(seen["once"]["refused"], json!([]), "{app}");
+            let grants = seen["once"]["grants"].as_array().unwrap();
+            assert!(grants.iter().any(|g| g["field"] == "network"), "{grants:?}");
+            let network = seen["network"].to_string();
+            assert!(network.contains("Shared"), "{app}: {network}");
+
+            let seen = told(
+                app.clone(),
+                json!([["--gui", "sideways"], ["--net", "shared"]]),
+            );
+            let refused = seen["once"]["refused"].as_array().unwrap();
+            assert!(!refused.is_empty(), "{app}");
+            assert_eq!(seen["once"]["grants"], json!([]));
+            let network = seen["network"].to_string();
+            assert!(!network.contains("Shared"), "{app}: {network}");
+        }
+        for (once, status) in [
+            (json!([["--detach", "true"]]), 422),
+            (json!([["--env", "A=\u{0}"]]), 422),
+        ] {
+            assert_eq!(desk.call("effective", json!({ "once": once })).0, status);
+        }
+        let nobody = json!({ "app": "nobody", "once": [["--net", "ask"]] });
+        assert_eq!(desk.call("effective", nobody).0, 404);
     }
 
     #[test]
@@ -998,6 +1239,129 @@ pub(super) mod tests {
             }
         }
         assert!(ignored.is_empty(), "{ignored:#?}");
+    }
+
+    /// The values a refusal names: `… unknown mode `x` (expected "a" or "b")`, and the forms of it
+    /// that quote them another way or not at all.
+    fn named_in(refusal: &str) -> BTreeSet<&str> {
+        let (_, after) = refusal.split_once(NONSENSE).unwrap();
+        let list = ["expected ", "use ", "("]
+            .iter()
+            .find_map(|before| after.split_once(before))
+            .unwrap_or_else(|| panic!("it names no value: {refusal}"))
+            .1;
+        list.split(['(', ')'])
+            .next()
+            .unwrap()
+            .split(|c: char| !(c.is_ascii_alphanumeric() || "_-".contains(c)))
+            .filter(|word| !["", "one", "of", "or"].contains(word))
+            .collect()
+    }
+
+    /// No setting takes it.
+    const NONSENSE: &str = "zzz";
+
+    /// A choice offers what sbx takes there, no more and no less: each of its values is accepted, and
+    /// the refusal of any other names the same ones.
+    #[test]
+    fn every_choice_offers_what_sbx_takes_and_nothing_else() {
+        let secret = |more: Json| {
+            let mut held = json!({ "from": "env://TOKEN", "header": "X-Token", "type": "raw" });
+            held.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            json!({ "secret": { "api.example.com": held } })
+        };
+        let task = |more: Json| {
+            let mut held = json!({ "cmd": ["make"] });
+            held.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            json!({ "task": { "build": held } })
+        };
+        // A default is judged by the credential that takes it.
+        let by_default = |defaults: Json, secret: Json| json!({ "secret": { "defaults": defaults, "api.example.com": secret } });
+        let laid = |table: &str, key: &str, value: Json| match (table, key) {
+            ("RawConfig" | "RawApp", _) => json!({ key: value }),
+            ("NetworkTable", _) => json!({ "network": { key: value } }),
+            ("ProcTable", _) => json!({ "proc": { key: value } }),
+            ("NotifyTable", "events") => json!({ "notify": { "events": [value] } }),
+            ("NotifyTable", _) => json!({ "notify": { key: value } }),
+            ("RawBindTable", _) => json!({ "binds": [{ "path": "/srv", key: value }] }),
+            ("RawOpenTable", _) => json!({ "open": { "https": { "cmd": ["see"], key: value } } }),
+            ("RawHostSecret", "by_other") => secret(json!({ "by": ["/usr/bin/git"], key: value })),
+            ("RawHostSecret", _) => secret(json!({ key: value })),
+            ("RawSecretDefaults", "type") => by_default(
+                json!({ key: value }),
+                json!({ "from": "env://TOKEN", "header": "X-Token" }),
+            ),
+            ("RawEnvDefaults", _) => by_default(
+                json!({ "order": ["env"], "env": { key: value } }),
+                json!({ "key": "token", "header": "X-Token", "type": "raw" }),
+            ),
+            ("RawTask", _) => task(json!({ key: value })),
+            ("RawTaskSecretTable", _) => {
+                task(json!({ "secret": { "TOKEN": { "from": "env://TOKEN", key: value } } }))
+            }
+            _ => panic!("say where `{key}` of `{table}` stands, for its values to be tried there"),
+        };
+
+        let desk = Desk::new();
+        let catalogue: Json = serde_json::from_str(include_str!("assets/catalogue.json")).unwrap();
+        let mut wrong = Vec::new();
+        let mut tried = 0;
+        for (table, held) in catalogue["types"].as_object().unwrap() {
+            for field in held["fields"].as_array().unwrap() {
+                let Some(options) = field["options"].as_array() else {
+                    continue;
+                };
+                tried += 1;
+                let key = field["key"].as_str().unwrap();
+                let (target, file) = if table == "RawApp" {
+                    (json!({ "kind": "app", "name": "tool" }), "apps/tool.toml")
+                } else {
+                    (json!({ "kind": "global" }), "sbx.toml")
+                };
+                // What a launch says of it: some values are judged with the setting that takes them.
+                let told = |value: Json| {
+                    let base = desk.get("document", json!({ "target": target }))["base"].clone();
+                    let value = laid(table, key, value);
+                    let edit = json!({ "target": target, "base": base, "value": value });
+                    let text = desk.get("preview", edit)["text"].clone();
+                    desk.write_global(file, text.as_str().unwrap());
+                    let launch = config::load(&desk.project());
+                    std::fs::remove_file(desk.config_dir().join(file)).unwrap();
+                    let of_apps = launch.apps.into_values().flat_map(|app| app.warnings);
+                    launch
+                        .warnings
+                        .into_iter()
+                        .chain(of_apps)
+                        .collect::<Vec<_>>()
+                };
+                let offered: BTreeSet<&str> = options
+                    .iter()
+                    .map(|option| option["value"].as_str().unwrap())
+                    .collect();
+                for value in &offered {
+                    let told = told(json!(value));
+                    if told.iter().any(|line| line.contains(&format!("`{value}`"))) {
+                        wrong.push(format!("`{key}` of `{table}` offers `{value}`: {told:?}"));
+                    }
+                }
+                let told = told(json!(NONSENSE));
+                let refusal = told.iter().find(|line| line.contains(NONSENSE));
+                let takes = refusal
+                    .map(|line| named_in(line))
+                    .unwrap_or_else(|| panic!("`{key}` of `{table}` takes anything: {told:?}"));
+                if takes != offered {
+                    wrong.push(format!(
+                        "`{key}` of `{table}` offers {offered:?}, and sbx takes {takes:?}"
+                    ));
+                }
+            }
+        }
+        assert!(tried > 15, "{tried} choices");
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
@@ -1292,12 +1656,30 @@ pub(super) mod tests {
         };
         told(&desk.get("leaves", json!({ "target": group("hosts") })));
         let unnamed = desk.get("leaves", json!({ "target": group("other") }));
-        assert_eq!(unnamed["notes"], json!([]));
+        assert_eq!(unnamed, json!({ "notes": [], "home": false }));
         let base =
             |name: &str| desk.get("document", json!({ "target": group(name) }))["base"].clone();
         let removal = |name: &str| json!({ "target": group(name), "base": base(name) });
         told(&desk.get("remove", removal("hosts")));
         assert_eq!(desk.get("remove", removal("other"))["notes"], json!([]));
+    }
+
+    /// What an app leaves once its file is gone is its homes, by project or not.
+    #[test]
+    fn an_app_that_leaves_a_home_says_so() {
+        let desk = Desk::new();
+        let leaves = |name: &str| {
+            let app = json!({ "kind": "app", "name": name });
+            desk.get("leaves", json!({ "target": app }))["home"].clone()
+        };
+        for home in [
+            "apps/agent/home",
+            "projects/0123456789abcdef/apps/shop/home",
+        ] {
+            std::fs::create_dir_all(desk.data_dir().join(home)).unwrap();
+        }
+        let told = ["agent", "shop", "none", "../apps/agent"].map(leaves);
+        assert_eq!(told, [true, true, false, false]);
     }
 
     #[test]

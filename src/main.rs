@@ -103,6 +103,8 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use sandbox::given::Held;
+
 /// The process entry: [`run`] the command, then let what happened to its output have the last word
 /// on the exit code ([`cli::output_verdict`]).
 fn main() -> ExitCode {
@@ -433,6 +435,32 @@ fn split_session_flags(args: &[OsString]) -> (bool, bool, Vec<OsString>) {
         .map(|(_, a)| a.clone())
         .collect();
     (session, all, rest)
+}
+
+/// The time a rule given to a running session is held for (`--for <duration>`), lifted out with its
+/// value before [`split_session_flags`] and [`split_scope`], which know no flag of that name. Given
+/// twice, the last one counts, as it does for `--app`. A bare `--` ends the options here too.
+fn split_for_flag(args: &[OsString]) -> Result<(Option<Held>, Vec<OsString>), String> {
+    const WHAT: &str = "a time (90s, 10m, 1h)";
+    let mut held = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.to_str() {
+            Some("--for") => {
+                let text = cli::option_text(it.next(), "--for", WHAT)?;
+                let time = config::parse_duration(text)?
+                    .ok_or_else(|| format!("`--for` needs {WHAT}, and `{text}` is none"))?;
+                held = Some(Held::For(time));
+            }
+            Some("--") => {
+                rest.push(arg.clone());
+                rest.extend(it.by_ref().cloned());
+            }
+            _ => rest.push(arg.clone()),
+        }
+    }
+    Ok((held, rest))
 }
 
 /// Split `--json` off a listing verb's arguments, returning whether it was asked for and the rest.
@@ -836,36 +864,11 @@ fn take_override_flag(
     // The boolean flags are optional-value (`--gpu`, `--gpu=true`, `--gpu=false`) and must never
     // consume the following argument — else `sbx app --gpu <name>` would swallow the app name — so
     // they take a dedicated path rather than the value-required `take_flag_value`.
-    match name.as_str() {
-        "--gpu" => {
-            return Some(take_flag_bool(head, &mut cli.gpu, verb, &name));
-        }
-        "--audio" => {
-            return Some(take_flag_bool(head, &mut cli.audio, verb, &name));
-        }
-        "--dbus" => {
-            return Some(take_flag_bool(head, &mut cli.dbus, verb, &name));
-        }
-        _ => {}
-    }
-    let sink = match name.as_str() {
-        "--config" => &mut cli.config,
-        "--env" => &mut cli.env,
-        "--net" => &mut cli.net,
-        "--fs" => &mut cli.fs,
-        "--gui" => &mut cli.gui,
-        "--proc" => &mut cli.proc,
-        "--notify" => &mut cli.notify,
-        "--nixpkgs" => &mut cli.nixpkgs,
-        "--bind" => &mut cli.binds,
-        "--forward" => &mut cli.forward,
-        "--limit" => &mut cli.limits,
-        "--package" => &mut cli.packages,
-        "--seccomp" => &mut cli.seccomp,
-        "--device" => &mut cli.devices,
-        _ => return None,
-    };
-    Some(take_flag_value(head, sink, verb, &name))
+    let sink = cli.values_of(&name)?;
+    Some(match name.as_str() {
+        "--gpu" | "--audio" | "--dbus" => take_flag_bool(head, sink, verb, &name),
+        _ => take_flag_value(head, sink, verb, &name),
+    })
 }
 
 /// Build the one-shot override from the collected CLI flag values and the ambient `SBX_*`
@@ -1554,8 +1557,30 @@ const SESSION_IGNORES_FILE_SCOPE: &str = "sbx: --session loads a live rule and w
 const ALL_NEEDS_SESSION: &str = "sbx: --all only applies with --session (it widens a live rule to every session); a config \
      write targets one file — drop --all";
 
+/// Why `--for` without `--session` is refused: a time is how long a running session holds a rule,
+/// and a rule in a config file stays until it is taken out.
+const FOR_NEEDS_SESSION: &str = "sbx: --for only applies with --session (it is how long a running session holds the rule); a \
+     rule in a config file stays until it is removed";
+
+/// How a report says a rule is held for a time, to follow what it says was loaded or answered, or
+/// nothing for one held until the session ends.
+fn held_for(held: Held) -> String {
+    held.secs()
+        .map(|secs| format!(" for {}", format_age(secs)))
+        .unwrap_or_default()
+}
+
+/// What a report says of the sessions that hold a rule until they end, when it was given for a time.
+fn already_held(verb: &str, sessions: &[u32]) -> String {
+    let sessions: Vec<_> = sessions.iter().map(u32::to_string).collect();
+    format!(
+        "session(s) {} already hold this {verb} rule until they end, so --for changed nothing there",
+        sessions.join(", ")
+    )
+}
+
 /// Why a removal verb refuses `--session`/`--all`: it removes a rule from a config file, and the
-/// live overlay has no retraction for those flags to aim at (a loaded rule dies with its session).
+/// live overlay has no retraction for those flags to aim at (a loaded rule ends with its session or its time).
 /// `family` is the command namespace — `net` or `proc` — and `verb` the removal verb as typed.
 fn removal_takes_no_session_flags(family: &str, verb: &str) -> String {
     format!(
@@ -3287,6 +3312,34 @@ mod tests {
         let (session, all, rest) = split_session_flags(&v(&["--session", "--", "--all"]));
         assert!(session && !all);
         assert_eq!(rest, v(&["--", "--all"]));
+    }
+
+    /// `--for` is lifted out with its value wherever it stands before a bare `--`, the last one
+    /// counting, and a time that is none is refused rather than read as "for good".
+    #[test]
+    fn the_time_a_rule_is_held_for_is_lifted_out_with_its_value() {
+        let v = |a: &[&str]| -> Vec<OsString> { a.iter().map(OsString::from).collect() };
+        let hours = |n: u64| Some(Held::for_secs(n * 3600).unwrap());
+
+        assert_eq!(split_for_flag(&v(&["a.test"])), Ok((None, v(&["a.test"]))));
+        let args = v(&["a.test", "--for", "1h", "--session"]);
+        assert_eq!(
+            split_for_flag(&args),
+            Ok((hours(1), v(&["a.test", "--session"])))
+        );
+        let args = v(&["--for", "1h", "--for", "2h", "--", "--for", "3h"]);
+        assert_eq!(
+            split_for_flag(&args),
+            Ok((hours(2), v(&["--", "--for", "3h"])))
+        );
+        for bad in [
+            &["--for"][..],
+            &["--for", "0"],
+            &["--for", "soon"],
+            &["--for", "--session"],
+        ] {
+            assert!(split_for_flag(&v(bad)).is_err(), "{bad:?}");
+        }
     }
 
     /// A boolean flag is read up to a bare `--` and no further, so a positional spelled like it after

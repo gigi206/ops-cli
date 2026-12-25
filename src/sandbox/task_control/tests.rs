@@ -761,24 +761,9 @@ fn plane_and_client_inner(
     tasks: Vec<TaskSpec>,
     launcher: Option<&str>,
 ) -> Option<(TmpDir, TaskPlane, PathBuf)> {
-    let bash = crate::pathfind::find_on_path("bash")?;
-    let socat = crate::pathfind::find_on_path("socat")?;
-    let head = crate::pathfind::find_on_path("head")?;
     let data = TmpDir::new();
-    let engine = match launcher {
-        None => super::super::task::TaskEngine::inventory_only(tasks),
-        Some(body) => {
-            let path = data.path().join("launcher");
-            crate::testutil::write_executable(&path, &format!("#!{}\n{body}\n", bash.display()));
-            super::super::task::TaskEngine::inventory_with_launcher(tasks, path)
-        }
-    };
-    let programs = ClientPrograms {
-        bash: &bash,
-        socat: &socat,
-        head: &head,
-    };
-    let plane = start(data.path(), std::process::id(), engine, &programs, None).expect("start");
+    let plane = plane_at(data.path(), std::process::id(), tasks, launcher)?;
+    let [bash, socat, head] = client_programs()?;
     let script = data.path().join("client");
     super::super::task_shim::write(
         &script,
@@ -790,6 +775,43 @@ fn plane_and_client_inner(
     )
     .expect("write the client");
     Some((data, plane, script))
+}
+
+/// The plane of the session `pid` in the data directory `data`, offering `tasks`. Its cage is
+/// `launcher`, a script standing in for bubblewrap that is given the arguments of a cage, or is
+/// never started. `None` where a program the in-cage client needs is missing.
+pub(crate) fn plane_at(
+    data: &Path,
+    pid: u32,
+    tasks: Vec<TaskSpec>,
+    launcher: Option<&str>,
+) -> Option<TaskPlane> {
+    let [bash, socat, head] = client_programs()?;
+    let engine = super::super::task::TaskEngine::inventory_only(tasks);
+    let engine = match launcher {
+        None => engine,
+        Some(body) => engine.with_launcher(stand_in(data, &bash, body)),
+    };
+    let programs = ClientPrograms {
+        bash: &bash,
+        socat: &socat,
+        head: &head,
+    };
+    Some(start(data, pid, engine, &programs, None).expect("start"))
+}
+
+/// `bash`, `socat` and `head`, which the in-cage client is made of.
+fn client_programs() -> Option<[PathBuf; 3]> {
+    let [bash, socat, head] = ["bash", "socat", "head"].map(crate::pathfind::find_on_path);
+    Some([bash?, socat?, head?])
+}
+
+/// The script `body` in `dir`, standing in for bubblewrap.
+fn stand_in(dir: &Path, bash: &Path, body: &str) -> PathBuf {
+    let launcher = dir.join("launcher");
+    let script = format!("#!{}\n{body}\n", bash.display());
+    crate::testutil::write_executable(&launcher, &script);
+    launcher
 }
 
 /// A directory left by a session that is gone is neither listed nor left behind.
@@ -1018,50 +1040,7 @@ fn slow_plane_and_client(seconds: &str) -> Option<(TmpDir, TaskPlane, PathBuf)> 
 
 /// A plane whose cage is `body` — a script standing in for bubblewrap — plus the client script.
 fn plane_with_launcher(body: &str) -> Option<(TmpDir, TaskPlane, PathBuf)> {
-    use std::os::unix::fs::PermissionsExt;
-    let bash = crate::pathfind::find_on_path("bash")?;
-    let socat = crate::pathfind::find_on_path("socat")?;
-    let head = crate::pathfind::find_on_path("head")?;
-    let data = TmpDir::new();
-
-    let launcher = data.path().join("slow-launcher");
-    // `--etxtbsy-probe` ends the stand-in at once, so it can be run before the plane runs it: a
-    // neighbouring test's fork may still hold the descriptor the write used, and the plane would
-    // take the exec the kernel refuses for a launch that failed. One run that starts means no copy
-    // is left, and none can be made after.
-    std::fs::write(
-        &launcher,
-        format!(
-            "#!{}\n[ \"$1\" = --etxtbsy-probe ] && exit 0\n{body}",
-            bash.display()
-        ),
-    )
-    .expect("write the launcher");
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
-        .expect("make the launcher executable");
-    crate::testutil::output_past_etxtbsy(
-        std::process::Command::new(&launcher).arg("--etxtbsy-probe"),
-    );
-
-    let engine =
-        super::super::task::TaskEngine::inventory_only(vec![probe_task()]).with_launcher(launcher);
-    let programs = ClientPrograms {
-        bash: &bash,
-        socat: &socat,
-        head: &head,
-    };
-    let plane = start(data.path(), std::process::id(), engine, &programs, None).expect("start");
-    let script = data.path().join("client");
-    super::super::task_shim::write(
-        &script,
-        &bash,
-        &socat,
-        &head,
-        plane.cage_socket.to_str().expect("a utf-8 socket path"),
-        Duration::from_secs(30),
-    )
-    .expect("write the client");
-    Some((data, plane, script))
+    plane_and_client_with_launcher(vec![probe_task()], body)
 }
 
 /// A plane whose single operation declares an output directory, over a real project tree.
@@ -1069,14 +1048,10 @@ fn plane_with_launcher(body: &str) -> Option<(TmpDir, TaskPlane, PathBuf)> {
 /// The tree has to be real: the directory's path is derived from the project's canonical
 /// location, so an engine pointed at a path that does not exist cannot claim one at all.
 fn plane_with_output(body: &str) -> Option<(TmpDir, TmpDir, TaskPlane)> {
-    let bash = crate::pathfind::find_on_path("bash")?;
-    let socat = crate::pathfind::find_on_path("socat")?;
-    let head = crate::pathfind::find_on_path("head")?;
+    let [bash, socat, head] = client_programs()?;
     let data = TmpDir::new();
     let project = TmpDir::new();
-
-    let launcher = data.path().join("launcher");
-    crate::testutil::write_executable(&launcher, &format!("#!{}\n{body}", bash.display()));
+    let launcher = stand_in(data.path(), &bash, body);
 
     let mut task = probe_task();
     task.output = true;
@@ -1592,6 +1567,49 @@ fn the_crossing_socket_does_not_know_how_to_detach() {
         "the crossing socket must not serve DETACH"
     );
     assert_eq!(refused.id, 0, "and must not have admitted anything");
+}
+
+/// What an operation takes crosses the host-only socket whole, whatever its declaration holds, and
+/// the crossing one does not tell it.
+#[test]
+fn what_an_operation_takes_is_told_to_the_host_alone() {
+    let param = |name: &str, bound, default: Option<&str>| TaskParam {
+        name: name.into(),
+        bound,
+        default: default.map(str::to_string),
+    };
+    let mut task = probe_task();
+    task.params = vec![
+        param(
+            "sql",
+            ParamBound::Choices(vec![AWKWARD.into(), String::new()]),
+            Some(AWKWARD),
+        ),
+        param(
+            "table",
+            ParamBound::Pattern("[a-z]+\t\u{2028}|env x".into()),
+            None,
+        ),
+    ];
+    task.env_allow = vec!["PAGER".into(), "LANG".into()];
+    let declared = Takes {
+        params: task.params.clone(),
+        env: task.env_allow.clone(),
+    };
+    let Some((data, plane, _script)) = plane_and_client(vec![task]) else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
+    let host = log_socket(data.path(), std::process::id());
+    let ask = |socket: &Path, name: &str| read_takes_within(socket, name, PLANE_IO_TIMEOUT);
+    assert_eq!(ask(&host, "probe").expect("an answer"), declared);
+    for (socket, name, says) in [
+        (&host, "prob", "nothing here is called `prob`"),
+        (&plane.cage_socket, "probe", "unknown command"),
+    ] {
+        let refused = ask(socket, name).expect_err("a refusal").to_string();
+        assert!(refused.contains(says), "{refused}");
+    }
 }
 
 /// A plane that refuses a request on its first line answers and closes without reading the rest,
@@ -2337,7 +2355,7 @@ fn the_client_names_an_empty_inventory() {
 fn an_awkward_parameter_crosses_the_wire_byte_identical() {
     // A launcher that exists and writes a marker of its own, because the subject below is what
     // the command wrote and not how a failed exec is worded. See
-    // [`super::super::task::TaskEngine::inventory_with_launcher`]: with `/nonexistent/bwrap` the
+    // [`super::super::task::TaskEngine::with_launcher`]: with `/nonexistent/bwrap` the
     // wording is the host's -- `systemd-run` names the program under a scope, a bare
     // `Command::spawn` names nothing without one -- so the assertion measured the user manager.
     let Some((_data, _plane, script)) =

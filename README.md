@@ -154,11 +154,12 @@ fails late rather than at the door:
 | `gzip`, coreutils (`/bin/sh`, `/bin/cat`, `/bin/wc`, `/bin/dd`, `/bin/true`, `mkdir`) | the unit tests that stage a payload or check an inflater against its oracle | those tests skip and say so |
 | user namespaces, `bwrap`, `nix` | every cage the sandbox suites open | those tests skip and say so |
 | a reachable binary cache | the suites that provision a package | those tests skip and say so |
+| Chrome or Chromium on `PATH` | the tests of the page `sbx web` serves (`src/web/page_tests.rs`, `tests/web.rs`) | those tests skip and say so |
 
 Only the compiler stops the build. The rest are skips, which is why `mise run test`
 ends by counting them: a green run that did nothing is the failure mode this guards
 against. `SBX_REQUIRE_CAPABLE=1` turns a host-capability skip into a failure, for a
-machine that is supposed to manage.
+machine that is supposed to manage, and `SBX_REQUIRE_BROWSER=1` does so for a missing Chrome.
 
 `proc-shim/` is named separately in `fmt` and `lint` because it is its own workspace
 root: the in-cage shim must inherit none of sbx's dependency graph, and the cost of

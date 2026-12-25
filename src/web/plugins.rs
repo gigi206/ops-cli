@@ -5,8 +5,9 @@
 //! entry of a store can be installed, whether it lists another build than the one in place, and
 //! whether a plugin changed since it was installed are judged by them.
 //!
-//! Two verbs are left to the terminal: `store publish`, which signs with a private key, and
-//! `store rekey`, which replaces the one thing a store is known by.
+//! Two verbs decide what a store is known by, and are run as the page showed them and no other way:
+//! `store rekey` with the key that was written out, never with the one the store ships, and
+//! `store publish` as the revision and with the key file that were looked at ([`ahead`]).
 
 use std::path::Path;
 use std::process::Command;
@@ -21,6 +22,7 @@ use super::runs::{Asked, Kind, Runs, as_typed};
 use super::told::{Form, told_by};
 use crate::cli::plugins::{Anchor, Ask, plugin_args};
 use crate::diag;
+use crate::plugins::stores;
 
 /// What to do, and the project it is done from: its settings name the programs a plugin is given.
 #[derive(Deserialize)]
@@ -63,8 +65,22 @@ enum What {
         store: String,
         key: String,
     },
+    /// Replace the key a store is known by with `key`.
+    ChangeKey {
+        store: String,
+        key: String,
+    },
     RemoveStore {
         store: String,
+    },
+    /// Sign the plugins of a directory into a store: the revision `asked` for, or the next, which was
+    /// told to be `rev`, with a key that was told to be made or not.
+    Publish {
+        dir: String,
+        key_file: String,
+        asked: Option<u64>,
+        rev: u64,
+        new_key: bool,
     },
 }
 
@@ -97,9 +113,54 @@ impl What {
             },
             What::UpdateStore { store } => Ask::UpdateStore(store.as_deref()),
             What::ConfirmKey { store, key } => Ask::ConfirmKey { store, key },
+            What::ChangeKey { store, key } => Ask::ChangeKey { store, key },
             What::RemoveStore { store } => Ask::RemoveStore(store),
+            What::Publish {
+                dir, key_file, rev, ..
+            } => Ask::Publish {
+                dir,
+                key_file,
+                rev: *rev,
+            },
         })
     }
+}
+
+/// A directory to sign, and the file its key is in.
+#[derive(Deserialize)]
+pub(super) struct Signing {
+    project: String,
+    dir: String,
+    key_file: String,
+    rev: Option<u64>,
+}
+
+/// What signing a directory is about to do, and who could read the key where it is.
+pub(super) fn ahead(args: &Signing) -> Answer {
+    let project = project_dir(&args.project)?;
+    let unfit = |why: String| Response::refusal(422, &diag::visible_lines(&why));
+    let (dir, key_file) = (Path::new(&args.dir), Path::new(&args.key_file));
+    // Refused here as it would be when it is run.
+    let ask = Ask::Publish {
+        dir: &args.dir,
+        key_file: &args.key_file,
+        rev: 0,
+    };
+    plugin_args(ask).map_err(unfit)?;
+    let ahead = stores::ahead(dir, key_file, args.rev).map_err(unfit)?;
+    // Where it leads when it is a link, and the directory it is made in when there is none yet.
+    let kept = key_file.canonicalize();
+    let kept = kept.or_else(|_| key_file.parent().unwrap_or(key_file).canonicalize());
+    let kept =
+        kept.map_err(|e| unfit(format!("cannot keep the key at `{}`: {e}", args.key_file)))?;
+    let within = |dir: &Path| dir.canonicalize().is_ok_and(|dir| kept.starts_with(dir));
+    Ok(json!({
+        "rev": ahead.rev,
+        "past": ahead.past,
+        "new_key": ahead.new_key,
+        "in_dir": within(dir),
+        "in_project": within(&project),
+    }))
 }
 
 /// Do what is asked, or say why nothing was run.
@@ -107,6 +168,20 @@ pub(super) fn act(runs: &Runs, args: &Act) -> Answer {
     let unfit = |why: String| Response::refusal(422, &diag::visible(&why));
     let project = project_dir(&args.project)?;
     let line = args.of.ask().and_then(plugin_args).map_err(unfit)?;
+    if let What::Publish {
+        dir,
+        key_file,
+        asked,
+        rev,
+        new_key,
+    } = &args.of
+    {
+        let now = stores::ahead(Path::new(dir), Path::new(key_file), *asked).map_err(unfit)?;
+        if (now.rev, now.new_key) != (*rev, *new_key) {
+            let why = "the folder or its key is not as it was when this page looked: look again";
+            return Err(Response::refusal(409, why));
+        }
+    }
     let id = runs.run(Asked {
         kind: Kind::Plugins,
         project,
@@ -225,6 +300,10 @@ mod tests {
                 format!("plugins store verify mine --key {KEY}"),
             ),
             (
+                json!({ "what": "change-key", "store": "mine", "key": KEY.to_uppercase() }),
+                format!("plugins store rekey mine --key {KEY} --yes"),
+            ),
+            (
                 json!({ "what": "remove-store", "store": "mine" }),
                 "plugins store rm mine".into(),
             ),
@@ -261,6 +340,18 @@ mod tests {
                 "64 hexadecimal characters",
             ),
             (store(json!(KEY), true), "trusted by one key"),
+            (
+                json!({ "what": "change-key", "store": "mine", "key": "@/etc/hostname" }),
+                "64 hexadecimal characters",
+            ),
+            (
+                json!({ "what": "publish", "dir": "x", "key_file": "/k", "asked": null, "rev": 1, "new_key": true }),
+                "the directory of a store is named by its full path",
+            ),
+            (
+                json!({ "what": "publish", "dir": "/x", "key_file": "--rev", "asked": null, "rev": 1, "new_key": true }),
+                "the signing key is named by its full path",
+            ),
         ] {
             let (status, refused) = bench.act(of.clone());
             assert_eq!(status, 422, "{of}: {refused}");
@@ -268,6 +359,75 @@ mod tests {
             assert!(told.contains(why), "{of}: {told}");
         }
         assert_eq!(bench.call("acting", json!({})).1["run"], Json::Null);
+    }
+
+    /// The key is what a store is known by: whether one is made, and the revision it signs, are the
+    /// ones that were shown.
+    #[test]
+    fn a_folder_is_signed_as_it_was_looked_at() {
+        let bench = Bench::new("echo \"$0\" \"$@\"");
+        let (dir, keys) = (bench.project().join("mine"), bench.data().join("keys"));
+        let ahead_at = |key: &Path, rev: Json| {
+            let args =
+                json!({ "project": bench.project(), "dir": dir, "key_file": key, "rev": rev });
+            bench.call("ahead", args)
+        };
+        let ahead = |key: &Path| ahead_at(key, Json::Null);
+        let key = keys.join("store.key");
+        let (status, refused) = ahead(&key);
+        assert_eq!(status, 422, "{refused}");
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        let (status, refused) = ahead(&key);
+        assert!(
+            status == 422
+                && refused["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cannot keep the key"),
+            "{refused}"
+        );
+        std::fs::create_dir_all(&keys).unwrap();
+        let told = |rev: u64, new: bool, dir: bool, project: bool| {
+            let told = json!({ "rev": rev, "past": null, "new_key": new, "in_dir": dir,
+                "in_project": project });
+            (200, told)
+        };
+        assert_eq!(ahead(&key), told(1, true, false, false));
+        assert_eq!(ahead(&dir.join("k")), told(1, true, true, true));
+        let beside = bench.project().join("k");
+        assert_eq!(ahead(&beside), told(1, true, false, true));
+        std::os::unix::fs::symlink(dir.join("plugins"), &beside).unwrap();
+        assert_eq!(ahead(&beside), told(1, false, true, true));
+
+        let sign_as = |asked: Json, rev: u64, new_key: bool| {
+            json!({ "what": "publish", "dir": dir, "key_file": key, "asked": asked, "rev": rev,
+                "new_key": new_key })
+        };
+        let sign = |rev: u64, new_key: bool| sign_as(Json::Null, rev, new_key);
+        std::fs::write(&key, "").unwrap();
+        std::fs::write(dir.join("catalogue.toml"), "rev = 4\n").unwrap();
+        assert_eq!(ahead(&key), told(5, false, false, false));
+        for (rev, new_key) in [(1, true), (5, true), (4, false)] {
+            let (status, refused) = bench.act(sign(rev, new_key));
+            assert_eq!(status, 409, "{rev} {new_key}: {refused}");
+        }
+        assert_eq!(bench.call("acting", json!({})).1["run"], Json::Null);
+        let line = |rev: u64| {
+            let (dir, key) = (dir.display(), key.display());
+            format!("plugins store publish {dir} --key {key} --rev {rev}\n")
+        };
+        assert_eq!(bench.act(sign(5, false)).0, 200);
+        assert_eq!(bench.acted()["text"], line(5));
+
+        // One asked for is told what it goes back from, and needs no list that can be read.
+        let back = ahead_at(&key, json!(3)).1;
+        assert_eq!((&back["rev"], &back["past"]), (&json!(3), &json!(4)));
+        assert_eq!(ahead_at(&key, json!(4)).1["past"], Json::Null);
+        std::fs::write(dir.join("catalogue.toml"), "rev = ").unwrap();
+        assert_eq!(ahead(&key).0, 422);
+        assert_eq!(ahead_at(&key, json!(9)).1["rev"], 9);
+        assert_eq!(bench.act(sign_as(json!(9), 9, false)).0, 200);
+        assert_eq!(bench.acted()["text"], line(9));
     }
 
     /// An install cut short is neither there nor gone.

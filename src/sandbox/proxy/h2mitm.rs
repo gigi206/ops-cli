@@ -5968,7 +5968,7 @@ mod tests {
         ctx.link.judge().unwrap().sent(
             1,
             &super::super::link::Overlay {
-                deny: vec![classify("grpc.test:*").unwrap()],
+                deny: vec![classify("grpc.test:*").unwrap()].into(),
                 ..super::super::link::Overlay::default()
             },
         );

@@ -540,6 +540,195 @@ fn every_bundle_field_is_named_in_the_bundles_field_table() {
     );
 }
 
+/// Every verb of sbx has its counterpart in the web console, or the guide says that it is left to the
+/// terminal.
+///
+/// A verb is written under the call of the page that answers for it, so a new one fails here until
+/// it is given one or named in the guide, and so does a call the page no longer makes.
+#[test]
+fn the_console_answers_for_every_verb_or_the_guide_leaves_it_to_the_terminal() {
+    const ANSWERED: &[(&str, &[&str])] = &[
+        ("start", &["run", "app run"]),
+        ("overview", &["version", "bundle", "net groups"]),
+        ("document", &["config get", "config path"]),
+        ("effective", &["config show"]),
+        ("preview", &["config check"]),
+        (
+            "apply",
+            &[
+                "config set",
+                "config add",
+                "config rm",
+                "config unset",
+                "config edit",
+                "net allow",
+                "net unallow",
+                "net deny",
+                "net undeny",
+                "net mute",
+                "net unmute",
+                "proc allow",
+                "proc unallow",
+                "proc deny",
+                "proc undeny",
+                "fs deny",
+                "fs undeny",
+                "fs readonly",
+                "fs unreadonly",
+            ],
+        ),
+        ("rules", &["net rules", "proc rules"]),
+        ("remove", &["bundle rm"]),
+        (
+            "import",
+            &["app import", "bundle import", "net groups import"],
+        ),
+        (
+            "export",
+            &["app export", "bundle export", "net groups export"],
+        ),
+        ("approve", &["trust"]),
+        ("revoke", &["untrust"]),
+        (
+            "live",
+            &[
+                "session ls",
+                "net pending",
+                "net pending watch",
+                "proc pending",
+            ],
+        ),
+        ("inside", &["proc ls", "proc live", "net live"]),
+        (
+            "answer",
+            &[
+                "net pending allow",
+                "net pending deny",
+                "proc pending allow",
+                "proc pending deny",
+            ],
+        ),
+        ("stop", &["session stop"]),
+        ("attach", &["session attach"]),
+        (
+            "journal",
+            &[
+                "logs",
+                "net logs",
+                "proc logs",
+                "ssh-agent logs",
+                "task logs",
+            ],
+        ),
+        ("written", &["fs logs"]),
+        ("output", &["session logs"]),
+        ("counts", &["net stats"]),
+        ("tasks", &["task list", "task secrets", "task show"]),
+        ("invoke", &["task run"]),
+        ("invocations", &["task status"]),
+        ("result", &["task result"]),
+        ("halt", &["task stop"]),
+        (
+            "ask",
+            &[
+                "test net",
+                "test fs",
+                "test proc",
+                "secret list",
+                "secret check",
+                "doctor",
+                "search",
+                "app show",
+            ],
+        ),
+        ("roll", &["upgrade", "app upgrade"]),
+        ("storage", &["storage status"]),
+        ("measure", &["store", "projects list", "app list"]),
+        ("clean", &["gc", "projects rm", "app rm", "app prune"]),
+        (
+            "volume",
+            &[
+                "storage init",
+                "storage migrate",
+                "storage use",
+                "storage up",
+                "storage down",
+                "storage unuse",
+            ],
+        ),
+        (
+            "plugins",
+            &[
+                "plugins list",
+                "plugins verify",
+                "plugins store list",
+                "plugins store info",
+            ],
+        ),
+        ("plugin", &["plugins info"]),
+        (
+            "act",
+            &[
+                "plugins install",
+                "plugins rm",
+                "plugins upgrade",
+                "plugins store add",
+                "plugins store update",
+                "plugins store install",
+                "plugins store verify",
+                "plugins store rekey",
+                "plugins store rm",
+                "plugins store publish",
+            ],
+        ),
+    ];
+    // A family is answered for by its verbs, and the verb that starts the console needs no
+    // counterpart in it.
+    let mut left: BTreeSet<String> = crate::help::all_paths()
+        .into_iter()
+        .filter(|path| !crate::help::synopsis_of(path).contains("<subcommand>"))
+        .map(|path| path.join(" "))
+        .filter(|verb| verb != "web")
+        .collect();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |file: &str| std::fs::read_to_string(root.join(file)).expect("it is readable");
+    let page = read("src/web/assets/app.js");
+    let mut wrong = Vec::new();
+    for (call, verbs) in ANSWERED {
+        if !["call", "keepAsking"]
+            .iter()
+            .any(|by| page.contains(&format!("{by}(\"{call}\"")))
+        {
+            wrong.push(format!("the page never calls `{call}`"));
+        }
+        for verb in *verbs {
+            if !left.remove(*verb) {
+                wrong.push(format!("`sbx {verb}` is no verb, or is written twice"));
+            }
+        }
+    }
+    let guide = read("docs-site/docs/guide/cli/web.md");
+    let (_, rest) = guide
+        .split_once("\n## What stays in the terminal\n")
+        .expect("the guide says what stays in the terminal");
+    let told: BTreeSet<String> = rest
+        .split("\n## ")
+        .next()
+        .into_iter()
+        .flat_map(str::lines)
+        .filter_map(|line| line.strip_prefix("| [`sbx ")?.split_once('`'))
+        .map(|(verb, _)| verb.to_string())
+        // It is an argument of a verb the page does run.
+        .filter(|verb| verb != "upgrade self")
+        .collect();
+    if told != left {
+        wrong.push(format!(
+            "the guide leaves {told:?} to the terminal, and the page has no counterpart for {left:?}"
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The web console's forms offer every setting the schema has, and none it does not.
 ///
 /// The catalogue its page draws them from is written by hand, for the wording. A field missing from

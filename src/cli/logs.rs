@@ -612,6 +612,17 @@ pub(crate) struct Row {
     pub(crate) token: String,
     /// The feed's verbatim field: a host, a command, a path, a key comment, an operation name.
     pub(crate) subject: String,
+    /// The event itself, where a view can act on what was decided about it.
+    pub(crate) about: Option<About>,
+}
+
+/// The event a [`Row`] was made from, whole: the text of a row is for a person to read, and holds
+/// neither what a rule is made of nor whose refusal it was.
+pub(crate) enum About {
+    /// A request, and what the network rules decided of it.
+    Request(Box<crate::sandbox::control::LogEvent>),
+    /// A program that started, or was kept from it.
+    Program(crate::sandbox::proc_control::ExecEvent),
 }
 
 /// What the token of a [`Row`] says of the event, whichever feed wrote it: a refusal has to read as
@@ -679,7 +690,7 @@ pub(crate) struct Feed {
     /// Why this feed has nothing for a session that has **ended** — a different sentence from
     /// [`absent`](Feed::absent), which explains a live session with no such lens. A feed that keeps
     /// no record says so here, so its silence is never read as a quiet session.
-    no_record: &'static str,
+    pub(crate) no_record: &'static str,
     /// Where this feed's directory is, and how to read a record out of it. Every feed has one; the
     /// `Option` is what a feed added later, before it records anything, would use.
     record: Option<RecordRead>,
@@ -698,7 +709,52 @@ pub(crate) enum Answered {
     Cut(std::io::Error),
 }
 
+/// What one feed left on disk of a session that has ended.
+pub(crate) enum Recorded {
+    /// Its rows, and whether the record was cut short by the size cap.
+    Rows(Vec<Row>, bool),
+    /// It left none, for the reason [`Feed::no_record`] gives.
+    Nothing,
+    /// Its record is there and cannot be read, which is not the same as one the lens never wrote:
+    /// the file and what failed, for a person.
+    Unreadable(String),
+}
+
 impl Feed {
+    /// Read what this feed recorded of the session `pid` was at `ticks`, in the project filed under
+    /// `project`. The incarnation is the caller's to resolve, once for every feed, so that a pid the
+    /// kernel has reused cannot hand one lens's file from one session and another lens's from the
+    /// next.
+    pub(crate) fn recorded(
+        &self,
+        data_dir: &Path,
+        project: &str,
+        pid: u32,
+        ticks: u64,
+    ) -> Recorded {
+        let Some((dir, read)) = self.record else {
+            return Recorded::Nothing;
+        };
+        let dir = dir(data_dir);
+        // The file this lens holds for that session, read; failing that, the file and what failed,
+        // when the lookup answered none because the file is there and its header cannot be read.
+        let opened = match crate::sandbox::lens::record_of_session(&dir, project, pid, ticks) {
+            Some(path) => read(&path).map_err(|e| Some((path, e))),
+            None => Err(crate::sandbox::lens::unreadable_record(&dir, pid, ticks)),
+        };
+        match opened {
+            Ok((rows, cut)) => Recorded::Rows(rows, cut),
+            // One gone since it was found is absent like any other.
+            Err(Some((path, e))) if e.kind() != std::io::ErrorKind::NotFound => {
+                Recorded::Unreadable(format!(
+                    "cannot read the session record {}: {e}",
+                    diag::visible_path(&path)
+                ))
+            }
+            Err(_) => Recorded::Nothing,
+        }
+    }
+
     /// Ask this feed for what is past `after`, or for its whole window, giving its session `within`
     /// to answer.
     pub(crate) fn ask(&self, after: Option<u64>, within: Duration) -> Answered {
@@ -747,6 +803,7 @@ fn fs_row(e: crate::sandbox::fs_control::FsEvent) -> Row {
         feed: "fs",
         token: e.kind.token().to_string(),
         subject: e.path,
+        about: None,
     }
 }
 
@@ -762,8 +819,9 @@ fn proc_row(e: crate::sandbox::proc_control::ExecEvent) -> Row {
     Row {
         at_epoch_ms: e.at_epoch_ms,
         feed: "proc",
-        token: e.verdict,
-        subject: e.command,
+        token: e.verdict.clone(),
+        subject: e.command.clone(),
+        about: Some(About::Program(e)),
     }
 }
 
@@ -781,6 +839,7 @@ fn ssh_row(e: crate::sandbox::sshagent_control::AgentEvent) -> Row {
         feed: "ssh",
         token: e.kind.token().to_string(),
         subject: e.detail,
+        about: None,
     }
 }
 
@@ -798,6 +857,7 @@ fn broker_row(e: crate::sandbox::broker_control::BrokerEvent) -> Row {
         feed: "broker",
         token: e.kind.token().to_string(),
         subject: e.detail,
+        about: None,
     }
 }
 
@@ -815,6 +875,7 @@ fn signer_row(e: crate::sandbox::signer_control::SignerEvent) -> Row {
         feed: "signer",
         token: e.kind.token().to_string(),
         subject: e.detail,
+        about: None,
     }
 }
 
@@ -859,6 +920,7 @@ fn net_rows(e: crate::sandbox::control::LogEvent) -> Vec<Row> {
         feed: "net",
         token: token.to_string(),
         subject,
+        about: None,
     };
     let mut rows = vec![row(e.verdict.as_str(), subject)];
     rows.extend(
@@ -866,6 +928,7 @@ fn net_rows(e: crate::sandbox::control::LogEvent) -> Vec<Row> {
             .iter()
             .map(|seen| row(SECRET, format!("{destination}  {}", secret_crossing(seen)))),
     );
+    rows[0].about = Some(About::Request(Box::new(e)));
     rows
 }
 
@@ -894,9 +957,10 @@ fn record_net_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
 }
 
 fn read_net_rows(socket: &Path, after: Option<u64>, within: Duration) -> std::io::Result<FeedRows> {
-    // Muted refusals and captured traffic stay out: this view is the shape of a session's activity,
-    // and `sbx net logs --all --with-body` is where one request is opened up. Asking for neither
-    // keeps the read cheap and the column honest about what the default egress view shows.
+    // Muted refusals and captured traffic stay out: this view is the shape of a session's activity.
+    // One request is opened up with `sbx net logs --all --with-body`, or from its line in the
+    // console. Asking for neither keeps the read cheap and the column honest about what the default
+    // egress view shows.
     let snap =
         crate::sandbox::control::read_log_within(socket, after, None, false, false, None, within)?;
     let rows = snap.events.into_iter().flat_map(net_rows).collect();
@@ -916,6 +980,7 @@ fn task_row(e: crate::sandbox::task_control::LogEntry) -> Row {
             Some(reason) => format!("{}  ({reason})", e.task),
             None => e.task,
         },
+        about: None,
     }
 }
 
@@ -1045,7 +1110,7 @@ pub(crate) fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
 }
 
 /// Where every lens keeps its records, under `data_dir`.
-fn record_dirs(data_dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn record_dirs(data_dir: &Path) -> Vec<PathBuf> {
     feeds_for(data_dir, 0)
         .iter()
         .filter_map(|feed| feed.record.map(|(dir, _)| dir(data_dir)))
@@ -1253,52 +1318,25 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                 }
             }
         } else {
-            match &feed.record {
-                // Every feed opens the *same* session: the incarnation was resolved once over all
-                // the directories, so a pid the kernel has reused cannot hand one lens's file from
-                // one session and another lens's from the next.
-                Some((dir, read_record)) => {
-                    let dir = dir(data_dir);
-                    // The file this lens holds for the session resolved above, read; failing that,
-                    // the file and what failed, when the lookup answered none because the file is
-                    // there and its header cannot be read.
-                    let opened = match ticks {
-                        None => Err(None),
-                        Some(t) => {
-                            match crate::sandbox::egress_stats::project_key(&project).and_then(
-                                |key| crate::sandbox::lens::record_of_session(&dir, key, pid, t),
-                            ) {
-                                Some(path) => read_record(&path).map_err(|e| Some((path, e))),
-                                None => Err(crate::sandbox::lens::unreadable_record(&dir, pid, t)),
-                            }
-                        }
-                    };
-                    match opened {
-                        Ok((batch, cut)) => {
-                            if cut {
-                                truncated.push(feed.name);
-                            }
-                            // No cursor: a record nobody is writing has nothing to poll for.
-                            Some((batch, None))
-                        }
-                        // A record that is there and cannot be read is not one the lens never
-                        // wrote: it is named, with what failed, as the single-feed view names it.
-                        // One gone since it was found is absent like any other.
-                        Err(Some((path, e))) if e.kind() != std::io::ErrorKind::NotFound => {
-                            unreadable.push((
-                                feed.name,
-                                format!(
-                                    "cannot read the session record {}: {e}",
-                                    diag::visible_path(&path)
-                                ),
-                            ));
-                            feed.cursor = None;
-                            continue;
-                        }
-                        Err(_) => None,
+            let key = crate::sandbox::egress_stats::project_key(&project);
+            let recorded = match key.zip(ticks) {
+                Some((key, ticks)) => feed.recorded(data_dir, key, pid, ticks),
+                None => Recorded::Nothing,
+            };
+            match recorded {
+                Recorded::Rows(batch, cut) => {
+                    if cut {
+                        truncated.push(feed.name);
                     }
+                    // No cursor: a record nobody is writing has nothing to poll for.
+                    Some((batch, None))
                 }
-                None => None,
+                Recorded::Unreadable(why) => {
+                    unreadable.push((feed.name, why));
+                    feed.cursor = None;
+                    continue;
+                }
+                Recorded::Nothing => None,
             }
         };
         match read {
@@ -1847,6 +1885,7 @@ mod tests {
                     feed: "task",
                     token: "exit=0".to_string(),
                     subject: "sync".to_string(),
+                    about: None,
                 }],
                 None,
                 0,

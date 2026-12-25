@@ -792,16 +792,22 @@ pub(crate) fn read_record_with<T>(
 /// the sessions spent. The scan stops at the first line that is not a header, which the writer
 /// guarantees is the first event.
 pub(crate) fn record_project(path: &Path) -> Option<String> {
-    read_record_project(path).ok().flatten()
+    read_record_header(path, "project=").ok().flatten()
 }
 
-/// [`record_project`], keeping why the header could not be read: the file does not open, or a line
-/// above the first event is not text, or cannot be read at all, as a directory cannot.
-fn read_record_project(path: &Path) -> io::Result<Option<String>> {
+/// The `app=` header alone, read as [`record_project`] reads the one above it.
+pub(crate) fn record_app(path: &Path) -> Option<String> {
+    read_record_header(path, "app=").ok().flatten()
+}
+
+/// The header of the record at `path` that opens on `name`, keeping why it could not be read: the
+/// file does not open, or a line above the first event is not text, or cannot be read at all, as a
+/// directory cannot.
+fn read_record_header(path: &Path, name: &str) -> io::Result<Option<String>> {
     let file = std::fs::File::open(path)?;
     for line in BufReader::new(file).lines() {
         let line = line?;
-        if let Some(rest) = line.strip_prefix("project=") {
+        if let Some(rest) = line.strip_prefix(name) {
             return Ok(Some(rest.to_string()));
         }
         if !RECORD_RESERVED.iter().any(|p| line.starts_with(p)) {
@@ -866,12 +872,21 @@ pub(crate) fn records_for_project(dir: &Path, project: &str) -> Vec<RecordEntry>
 /// The merged view needs this because no single lens is the one every session records: a launch with
 /// a broker and no `--observe` writes a broker record and no exec record, and resolving on either
 /// directory alone would make such a session unnameable. A pid is listed once, at the time of its
-/// newest record among the directories.
+/// newest record among the directories, because the pid is all a reader there can name.
 pub(crate) fn records_across(dirs: &[PathBuf], project: &str) -> Vec<RecordEntry> {
-    let mut best: BTreeMap<u32, RecordEntry> = BTreeMap::new();
+    let mut named = std::collections::BTreeSet::new();
+    let mut out = sessions_recorded(dirs, project);
+    out.retain(|entry| named.insert(entry.pid));
+    out
+}
+
+/// [`records_across`] for a reader that names a session by its pid and incarnation both: two
+/// sessions of one pid are two entries.
+pub(crate) fn sessions_recorded(dirs: &[PathBuf], project: &str) -> Vec<RecordEntry> {
+    let mut best: BTreeMap<(u32, u64), RecordEntry> = BTreeMap::new();
     for dir in dirs {
         for entry in records_for_project(dir, project) {
-            best.entry(entry.pid)
+            best.entry((entry.pid, entry.ticks))
                 .and_modify(|kept| {
                     if entry.at > kept.at {
                         *kept = entry.clone();
@@ -881,7 +896,10 @@ pub(crate) fn records_across(dirs: &[PathBuf], project: &str) -> Vec<RecordEntry
         }
     }
     let mut out: Vec<RecordEntry> = best.into_values().collect();
-    out.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.pid.cmp(&b.pid)));
+    out.sort_by(|a, b| {
+        let newest = b.at.cmp(&a.at).then_with(|| a.pid.cmp(&b.pid));
+        newest.then_with(|| b.ticks.cmp(&a.ticks))
+    });
     out
 }
 
@@ -936,7 +954,7 @@ pub(crate) fn record_of_session(
 /// session's whatever its header would have said.
 pub(crate) fn unreadable_record(dir: &Path, pid: u32, ticks: u64) -> Option<(PathBuf, io::Error)> {
     let path = record_path(dir, pid, ticks);
-    match read_record_project(&path) {
+    match read_record_header(&path, "project=") {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Some((path, e)),
         _ => None,
     }
@@ -2307,6 +2325,11 @@ mod tests {
         let alien = dir.path().join("record-2-2.log");
         std::fs::write(&alien, "something else\nproject=/p\n").unwrap();
         assert_eq!(record_project(&alien), None);
+
+        // The app is read the same way, and a record that names none has none.
+        assert_eq!(record_app(&path).as_deref(), Some("demo"));
+        std::fs::write(&alien, "project=/p\nevent seq=1 at=1 tail=x\napp=forged\n").unwrap();
+        assert_eq!(record_app(&alien), None);
     }
 
     /// No single lens is the one every session records: a launch with a broker and no `--observe`
@@ -2375,7 +2398,13 @@ mod tests {
             );
         }
 
-        let (ticks, reused) = session_of_pid(&[proc.clone(), broker.clone()], "/p", 7).unwrap();
+        // Listed by its pid it is one entry, the newest, and by its incarnation it is two.
+        let dirs = [proc.clone(), broker.clone()];
+        let listed = |of: Vec<RecordEntry>| of.iter().map(|e| (e.pid, e.ticks)).collect::<Vec<_>>();
+        assert_eq!(listed(records_across(&dirs, "/p")), [(7, 200)]);
+        assert_eq!(listed(sessions_recorded(&dirs, "/p")), [(7, 200), (7, 100)]);
+
+        let (ticks, reused) = session_of_pid(&dirs, "/p", 7).unwrap();
         assert_eq!(
             ticks, 200,
             "the newest session is the one being asked about"

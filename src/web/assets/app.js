@@ -643,6 +643,8 @@ function wordList(field, id, get, set) {
   if (get() !== undefined && !(Array.isArray(get()) && get().every(isPlain))) return elsewhere();
   const names = field.suggest === "bundles" ? overview.bundles : null;
   const options = names && freshId();
+  // Taking the last word out may open what the list held to a few, which it then says.
+  const none = h("p", { class: "hint", role: "status", hidden: true }, field.none);
   // A line stands where its word does in the list, so each finds its word by where it is.
   const lines = h("ul", {});
   const at = (li) => [...lines.children].indexOf(li);
@@ -679,6 +681,7 @@ function wordList(field, id, get, set) {
       for (const button of buttons) button.setAttribute("aria-label", visible(button.matches(".up") ? `Move ${word.value} up` : `Remove ${word.value}`));
     });
     add.placeholder = lines.children.length ? "Add another" : field.placeholder ? `Add, for example ${field.placeholder}` : "Add";
+    none.hidden = lines.children.length > 0;
   };
   const put = (words) => {
     set([...list(), ...words]);
@@ -703,7 +706,7 @@ function wordList(field, id, get, set) {
   });
   lines.append(...list().map(line));
   number();
-  return h("div", { class: "list" }, lines, h("div", { class: "add" }, add), names && h("datalist", { id: options }, names.map((name) => h("option", { value: name }))));
+  return h("div", { class: "list" }, lines, h("div", { class: "add" }, add), field.none && none, names && h("datalist", { id: options }, names.map((name) => h("option", { value: name }))));
 }
 
 // ---------------------------------------------------------------- rules, to read
@@ -1032,7 +1035,62 @@ function drawVerdict(draft) {
       !outcome.refused.length && outcome.grants?.length > 0 && (outcome.may_trust
         ? h("div", {}, h("h3", {}, "What this change grants"), drawGrants(outcome.grants))
         : h("details", { class: "more" }, h("summary", {}, `What the file grants once approved: ${count(outcome.grants.length, "item")}`), drawGrants(outcome.grants))),
+      changesReach(draft) && h("div", {}, h("button", { class: "button", type: "button", onclick: () => showTrial(draft) }, "Try it on past requests")),
     ]);
+}
+
+/** Whether what `draft` changes may have a request answered another way: the rules of a project or
+ * of its apps, or the bundles that bring them some. */
+function changesReach({ target, outcome, touched, file }) {
+  if (target.kind !== "project" || !touched || !outcome?.value || outcome.refused.length) return false;
+  const rules = ({ network = null, use = null } = {}) => ({ network, use });
+  const reach = (value) => ({ own: rules(value ?? {}), apps: Object.fromEntries(Object.entries(value?.app ?? {}).map(([name, app]) => [name, rules(app)])) });
+  return !same(reach(file.value), reach(outcome.value));
+}
+
+/** What the rules make of a request, as saved, then with a change. */
+const FATES = { refused: "refused", asked: "asked about", read: "read as HTTPS", allowed: "let through" };
+const FATED = { refused: "Refused with this change", asked: "Asks you with this change", read: "Raw connections no longer let through as they are", allowed: "Let through with this change" };
+
+/** What `draft` would have made of the requests the sessions of the project already sent. */
+async function showTrial(draft) {
+  const id = freshId();
+  const { fill, close, open } = laterDialog(id, [h("h2", { id }, "This change, on past requests")]);
+  const end = () => h("div", { class: "row" }, close());
+  fill(h("p", { class: "help" }, "Reading what the sessions of this project asked for…"), end());
+  open();
+  let said;
+  try {
+    await draft.settle();
+    said = await call("trial", { project, target: draft.target, base: draft.file.base, text: draft.outcome?.text ?? draft.file.text });
+  } catch (e) {
+    fill(unread(e.message), end());
+    return;
+  }
+  const { sessions, requests, changed, changes, more, unknown, gone, silent, cut } = said;
+  const all = `${count(requests, "request")} of ${count(sessions, "session")}`;
+  const line = ({ app, to, method, was, by, times }) => h("li", {},
+    h("code", {}, `${method === "WS" ? "WebSocket" : method} ${to}`.trim()),
+    h("span", {}, [`${count(times, "time")}, ${FATES[was]} as saved`, app && `in ${app}`].filter(Boolean).join(", "), by && [", by ", h("code", {}, by)]));
+  fill(
+    h("p", {}, !requests ? "There is nothing to try it on yet."
+      : changed ? `${changed} of the ${all} ${changed === 1 ? "is" : "are"} answered another way.`
+      : `Nothing changes for the ${all}.`),
+    !requests && h("p", { class: "help" }, "A session that runs has its latest requests. One that ended left them when ", h("a", { href: RECORDS }, "the setting for it"), " is on."),
+    Object.entries(FATED).map(([will, title]) => {
+      const these = changes.filter((change) => change.will === will);
+      return these.length > 0 && h("section", {}, h("h3", {}, title), h("ul", { class: "tried" }, these.map(line)));
+    }),
+    more > 0 && h("p", { class: "help" }, `${more} more not listed.`),
+    [
+      cut && "Some sessions no longer have their first requests, or the last ones.",
+      unknown > 0 && `${count(unknown, "request")} left out: the session does not say whether the sandbox asked, or a task.`,
+      gone.length > 0 && `The sessions of ${gone.join(", ")} are left out: the settings have no such app.`,
+      silent.length > 0 && `Not read: ${silent.join("; ")}.`,
+      requests > 0 && "The rules as saved are compared with this change, whatever each session answered at the time. What a task asked for is left out, since a task has rules of its own.",
+    ].filter(Boolean).map((note) => h("p", { class: "help" }, note)),
+    end(),
+  );
 }
 
 function drawActions(draft) {
@@ -1120,9 +1178,11 @@ async function write(draft, trust, button) {
     if (text) await drawRoute();
     else await drawSaved();
     const said = [...done.stops.map((stop) => `A launch now stops: ${stop}`), ...done.notes.filter((note) => !outcome.notes.includes(note))];
-    if (said.length) inform(done.trusted ? "Saved and trusted" : "Saved", said);
-    else if (done.trusted || !draft.file.gated) toast(done.trusted ? "Saved and trusted" : "Saved");
-    else toast(overview.trust === "changed" ? "Saved. A launch stops until you approve it." : "Saved. Review it to trust it.", true);
+    const keeps = keepsFormer(draft.target);
+    const saved = done.trusted ? "Saved and trusted" : "Saved";
+    if (said.length) inform(saved, [...said, keeps].filter(Boolean));
+    else if (done.trusted || !draft.file.gated) toast(keeps ? `${saved}. ${keeps}` : saved, Boolean(keeps));
+    else toast([saved, overview.trust === "changed" ? "A launch stops until you approve it" : "Review it to trust it", keeps].filter(Boolean).join(". ").replace(/\.?$/, "."), true);
   } catch (e) {
     draft.problem = e;
     drawFile();
@@ -1131,6 +1191,15 @@ async function write(draft, trust, button) {
   }
   // The button is drawn anew: the keyboard goes on from the page.
   if (document.activeElement === document.body) $(".page")?.focus({ preventScroll: true });
+}
+
+/** What the sessions that run now make of a change in the file of `target`: a session reads its
+ * settings once, when it starts. Nothing where none of them read that file. */
+function keepsFormer({ kind, name }) {
+  const reads = { app: (session) => session.app === name, project: (session) => session.project === project }[kind];
+  const running = (live?.sessions ?? []).filter(reads ?? (() => true));
+  if (!running.length) return undefined;
+  return running.length === 1 ? `${running[0].name} runs now, and keeps the settings it started with.` : `The ${running.length} sessions that run now keep the settings they started with.`;
 }
 
 /** Draw what a save changes of the page on screen, and leave the rest where it is. */
@@ -1142,6 +1211,8 @@ async function drawSaved() {
     mark.stood = stands;
   }
   $(".page .waiting-trust")?.replaceWith(drawWaits(currentDraft()));
+  // An app that was only a name has a file from its first save.
+  for (const button of document.querySelectorAll(".page .deletes, .page .exports")) button.hidden = !isSaved(route.scope);
   drawMarks();
   drawFile();
 }
@@ -1155,7 +1226,8 @@ function readRoute() {
   const [, page, kind, name, section, field] = location.hash.split("/").map(decodeURIComponent);
   if (page === "activity") return { page, pid: Number(kind), start: name, view: section };
   if (page === "start" || page === "upgrade") return { page, app: kind };
-  if (page === "checks") return { page, about: kind, app: name };
+  if (page === "terminal") return { page, id: kind };
+  if (page === "checks") return { page, about: kind, app: name === "-" ? undefined : name, what: section };
   if (page !== "edit") return { page: page || "home" };
   const scope = name === "-" ? { kind } : { kind, name };
   return { page, scope, section: section || sectionsOf(scope)[0].id, field };
@@ -1199,8 +1271,9 @@ function drawFrame() {
       h("a", { class: "trust waits asks", href: "#/requests", hidden: true }),
       h("span", { class: "chip" }),
       h("div", { class: "spacer" }),
-      h("button", { class: "button finder", type: "button", onclick: find, "aria-label": "Find a setting" }, h("b", { "aria-hidden": "true" }, "Find"), h("span", {}, "Find a setting"), h("kbd", {}, "Ctrl K")),
+      h("button", { class: "button finder", type: "button", onclick: find, "aria-label": "Find a page or a setting" }, h("b", { "aria-hidden": "true" }, "Find"), h("span", {}, "Find a page or a setting"), h("kbd", {}, "Ctrl K")),
       themeButton()),
+    h("div", { class: "moved", role: "status", hidden: true }),
     h("nav", { class: "map", id: "map", "aria-label": "Settings" }),
     h("main", { class: "page", tabindex: "-1" }),
     pane),
@@ -1212,29 +1285,50 @@ function drawFrame() {
 
 const themeButton = () => h("button", { class: "quiet theme", type: "button", onclick: switchTheme, "aria-label": "Switch between light and dark" }, "Theme");
 
+/** The pages the map leads to beside the settings, by the heading they stand under there: the page a
+ * route has, its name, what else a person may look it up by, and the routes that are part of it. */
+const PAGES = {
+  "": [
+    { page: "home", title: "Overview", words: "home summary project" },
+    { page: "trust", title: "Trust", words: "approve review" },
+    { page: "checks", title: "Checks", words: "test doctor allowed credentials machine" },
+    { page: "upgrade", title: "Upgrades", words: "update versions roll" },
+    { page: "storage", title: "Storage", words: "disk space clean volume gc" },
+  ],
+  Running: [
+    { page: "sessions", title: "Sessions", words: "running finished stop activity output logs", holds: ["activity", "start", "terminal"] },
+    { page: "requests", title: "Requests", words: "pending waiting allow deny answer" },
+    { page: "connections", title: "Connections", words: "network statistics addresses counters" },
+  ],
+  Library: [
+    { page: "apps", title: "Apps", words: "agents" },
+    { page: "bundles", title: "Bundles", words: "" },
+    { page: "groups", title: "Network groups", words: "" },
+    { page: "plugins", title: "Plugins", words: "stores install sign" },
+  ],
+};
+const pageLink = (page) => `#/${page === "home" ? "" : page}`;
+
 function drawMap() {
   const scope = route.scope ?? { kind: "project" };
   const link = (href, label, here, extra) => h("a", { href, "aria-current": here ? "page" : null }, label, extra);
   const groups = Map.groupBy(sectionsOf(scope), (section) => section.group);
   const number = (n) => h("span", { class: "count" }, n);
+  const now = (...runs) => runs.map((run) => h("span", { class: "count", "data-live": run }));
+  const beside = {
+    trust: overview.trust && overview.trust !== "trusted" && h("span", { class: "dot", title: "Waits for you" }),
+    upgrade: now("rolling"), storage: now("cleaning", "moving"), sessions: now("sessions"), requests: now("requests"),
+    apps: number(allApps().length), bundles: number(overview.bundles.length), groups: number(overview.groups.length), plugins: now("acting"),
+  };
+  const pages = (heading) => h("section", {}, heading && h("h2", {}, heading),
+    PAGES[heading].map(({ page, title, holds }) => link(pageLink(page), title, route.page === page || holds?.includes(route.page), beside[page])));
   $(".map").replaceChildren(
-    h("section", {},
-      link("#/", "Overview", route.page === "home"),
-      link("#/trust", "Trust", route.page === "trust", overview.trust && overview.trust !== "trusted" && h("span", { class: "dot", title: "Waits for you" })),
-      link("#/checks", "Checks", route.page === "checks"),
-      link("#/upgrade", "Upgrades", route.page === "upgrade", h("span", { class: "count", "data-live": "rolling" })),
-      link("#/storage", "Storage", route.page === "storage", h("span", { class: "count", "data-live": "cleaning" }))),
-    h("section", {}, h("h2", {}, "Running"),
-      link("#/sessions", "Sessions", ["sessions", "activity", "start"].includes(route.page), h("span", { class: "count", "data-live": "sessions" })),
-      link("#/requests", "Requests", route.page === "requests", h("span", { class: "count", "data-live": "requests" }))),
+    pages(""), pages("Running"),
     ...[...groups].map(([group, sections]) => h("section", {}, h("h2", {}, group),
       sections.map((section) => link(linkTo(scope, section.id), section.title, route.page === "edit" && route.section === section.id)))),
-    h("section", {}, h("h2", {}, "Library"),
-      link("#/apps", "Apps", route.page === "apps", number(allApps().length)),
-      link("#/bundles", "Bundles", route.page === "bundles", number(overview.bundles.length)),
-      link("#/groups", "Network groups", route.page === "groups", number(overview.groups.length)),
-      link("#/plugins", "Plugins", route.page === "plugins", h("span", { class: "count", "data-live": "acting" }))),
-    h("section", { class: "in-map" }, themeButton()));
+    pages("Library"),
+    h("section", { class: "in-map" }, themeButton()),
+    h("p", { class: "version" }, overview.version));
   drawWaiting();
 }
 
@@ -1255,6 +1349,7 @@ async function drawRoute() {
   const turn = ++drawing;
   // A launch is waited for by the page it was asked on.
   if (route.page !== "start") begun = undefined;
+  if (route.page !== "terminal") fill(false);
   showMap(false);
   showFile(false);
   $(".toasts")?.replaceChildren();
@@ -1270,7 +1365,7 @@ async function drawRoute() {
     await drawPage();
   } catch (e) {
     if (turn !== drawing || !token) return;
-    $(".page")?.replaceChildren(h("div", { class: "notice bad" }, h("h2", {}, "This page could not be read"), h("p", {}, e.message)));
+    $(".page")?.replaceChildren(h("div", { class: "notice bad" }, h("h2", {}, "This page could not be read"), h("p", {}, coded(e.message))));
   }
   if (turn === drawing) drawFile();
 }
@@ -1300,7 +1395,7 @@ async function drawPage(stays = false) {
   marks = [];
   const page = $(".page");
   if (!page) return;
-  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => ({ files: drawFiles, output: drawOutput, tasks: drawTasks }[route.view] ?? drawActivity)(), terminal: drawTerminal, requests: drawRequests, connections: drawConnections, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group"), import: drawImport }[route.page] ?? drawHome;
   const turn = drawing;
   const content = await draw();
   // The person has gone to another page since, which this one must not take the place of.
@@ -1326,7 +1421,7 @@ function drawScope() {
   const kept = (to) => linkTo(to, sectionsOf(to).some(({ id }) => id === section) ? section : null);
   const option = (to, label) => h("a", { href: kept(to), "aria-current": scope.kind === to.kind ? "true" : null }, label);
   if (scope.kind === "bundle" || scope.kind === "group") {
-    return h("div", { class: "scope" }, h("a", { href: `#/${scope.kind}s` }, scope.kind === "bundle" ? "Bundles" : "Network groups"), h("strong", { class: "mono" }, scope.name), h("button", { class: "quiet", type: "button", onclick: () => removeEntry(scope) }, "Delete"));
+    return h("div", { class: "scope" }, h("a", { href: `#/${scope.kind}s` }, scope.kind === "bundle" ? "Bundles" : "Network groups"), h("strong", { class: "mono" }, scope.name), exportButton(scope), h("button", { class: "quiet", type: "button", onclick: () => removeEntry(scope) }, "Delete"));
   }
   const isApp = scope.kind === "app" || scope.kind === "here";
   return h("div", { class: "scope" },
@@ -1339,7 +1434,8 @@ function drawScope() {
       h("div", { class: "segments", role: "group", "aria-label": "Where" }, option({ kind: "app", name: scope.name }, "Everywhere"), option({ kind: "here", name: scope.name }, "In this project")),
       h("a", { class: "button", href: `#/start/${enc(scope.name)}` }, "Start it"),
       h("a", { class: "button", href: `#/upgrade/${enc(scope.name)}` }, "Upgrade it"),
-      scope.kind === "app" && drafts.get(keyOf(scope))?.file.exists && h("button", { class: "quiet", type: "button", onclick: () => removeEntry(scope) }, "Delete"),
+      exportButton(scope),
+      scope.kind === "app" && h("button", { class: "quiet deletes", type: "button", hidden: !isSaved(scope), onclick: () => removeEntry(scope) }, "Delete"),
     ]);
 }
 
@@ -1399,8 +1495,43 @@ function drawSums(view, scope) {
   return h("div", { class: "sums" }, sums.map(([label, section, text]) => h("a", { href: linkTo(scope, section) }, h("b", {}, label), h("span", {}, text))));
 }
 
+/** What the sandboxes of the project were refused that no rule is about, for the person to decide. */
+function drawUnruled({ hosts, more }) {
+  if (!hosts.length) return null;
+  const id = freshId();
+  const line = ({ host, app, times }) => {
+    const to = `https://${host.includes(":") ? `[${host}]` : host}`;
+    return h("li", {},
+      h("span", {}, h("code", {}, host), h("small", {}, `Refused ${count(times, "time")}${app ? ` in ${app}` : ""}`)),
+      h("a", { class: "button", "aria-label": `Check it: ${host}${app ? ` in ${app}` : ""}`, href: `#/checks/site/${enc(app || "-")}/${enc(to)}` }, "Check it"),
+      h("a", { class: "button", "aria-label": `Set a rule: ${host}${app ? ` in ${app}` : ""}`, href: linkTo(app ? scopeOfApp(app) : { kind: "project" }, "network") }, "Set a rule"));
+  };
+  return h("section", { class: "notice named", "aria-labelledby": id },
+    h("h2", { id }, "Refused by default"),
+    h("p", {}, "No rule is about these addresses. Allow, deny or mute one, and it leaves this list."),
+    h("ul", {}, hosts.map(line)),
+    more > 0 && h("p", {}, h("a", { href: "#/connections" }, `See ${more} more among the connections`)));
+}
+
+/** Tell on the overview what waits for an answer in this project. What waits in another is in the
+ * top bar alone, with what a session whose project is not known asks. */
+function drawAsked() {
+  const box = $(".page .awaits");
+  if (!box || !live) return;
+  const waiting = [...parkedCards().values()].filter(({ session }) => sessionOf(session)?.project === project);
+  const rows = waiting.slice(0, 3).map(({ session, to, program }) => [to, nameOf(session), Boolean(program)]);
+  redraw(box, [rows, waiting.length], () => waiting.length > 0 && h("section", { class: "notice waits named", "aria-label": "Waiting for your answer" },
+    h("h2", {}, "Waiting for your answer"),
+    h("ul", {}, rows.map(([to, name, program]) => h("li", {}, h("span", {}, h("code", {}, to), h("small", {}, `${name} ${program ? "stopped before it starts it" : "asks to reach it"}`))))),
+    h("a", { class: "button", href: "#/requests" }, waiting.length > rows.length ? `Answer all ${waiting.length}` : "Answer")));
+}
+
 async function drawHome() {
-  const view = await call("effective", { project });
+  const [view, unruled] = await Promise.all([
+    call("effective", { project }),
+    // The page is of what a sandbox gets, and is shown without what an earlier one was refused.
+    call("unruled", { project }).catch(() => ({ hosts: [] })),
+  ]);
   const warnings = [...new Set([...overview.warnings, ...view.warnings])];
   return [
     h("div", { class: "titled" }, h("h1", {}, project.split("/").pop() || "/"), h("a", { class: "button", href: "#/start" }, "Start a session")),
@@ -1409,12 +1540,18 @@ async function drawHome() {
       h("h2", {}, overview.trust === "changed" ? "This project's settings changed since you approved them" : "This project's settings wait for your approval"),
       h("p", {}, overview.trust === "changed" ? "A launch stops until you approve them again. Below is what applies without them." : "Until then sbx sets aside what they ask for. Below is what applies without them."),
       h("a", { class: "button", href: "#/trust" }, "Review them")),
-    drawSums(view, { kind: "project" }),
-    warnings.length > 0 && h("details", { class: "more section-title" }, h("summary", {}, count(warnings.length, "warning")), h("ul", { class: "notice" }, warnings.map((line) => h("li", {}, line)))),
-    h("h2", { class: "section-title" }, "Apps"),
-    allApps().length
-      ? h("div", { class: "names" }, allApps().map((name) => nameLink(scopeOfApp(name))))
-      : h("p", { class: "lead" }, "No app is installed yet. ", h("a", { href: "#/apps" }, "Add the first one")),
+    h("div", { class: "awaits" }),
+    drawUnruled(unruled),
+    h("div", { class: "two" },
+      h("div", {},
+        drawSums(view, { kind: "project" }),
+        warnings.length > 0 && h("details", { class: "more section-title" }, h("summary", {}, count(warnings.length, "warning")), h("ul", { class: "notice" }, warnings.map((line) => h("li", {}, line))))),
+      h("section", { "aria-label": "Apps" },
+        h("h2", { class: "section-title" }, "Apps"),
+        // What runs comes first, for the others may be behind a button.
+        allApps().length
+          ? firstOf(allApps().sort((a, b) => Boolean(runningOf(b)) - Boolean(runningOf(a))).map((name) => appRow(name, view.apps)), "app")
+          : h("p", { class: "lead" }, "No app is installed yet. ", h("a", { href: "#/apps" }, "Add the first one")))),
   ];
 }
 
@@ -1425,26 +1562,57 @@ const allApps = () => [...new Set([...overview.apps, ...appsHere()])].sort();
 const scopeOfApp = (name) => ({ kind: !overview.apps.includes(name) && appsHere().includes(name) ? "here" : "app", name });
 const nameLink = (scope) => h("a", { href: linkTo(scope, null) }, scope.name, scope.kind === "here" && h("small", {}, " in this project alone"));
 
+/** How many sessions of the app `name` run now, in words, the ones of this project first. */
+function runningOf(name) {
+  const its = (live?.sessions ?? []).filter((session) => session.app === name);
+  const here = its.filter((session) => session.project === project).length;
+  return [here && `${here} running`, its.length > here && `${its.length - here} running elsewhere`].filter(Boolean).join(", ");
+}
+
+/** An app: what it starts, whether it runs now, and what can be done with it. `apps` holds the command
+ * of each app a launch knows: one that is not saved yet is not there. */
+function appRow(name, apps) {
+  const scope = scopeOfApp(name);
+  const known = apps.find((app) => app.name === name);
+  return h("div", { class: "app", "data-app": name },
+    h("div", {}, nameLink(scope), h("a", { class: "runs", href: "#/sessions", hidden: true }),
+      h("small", {}, known?.cmd ? h("span", { class: "starts" }, "Starts ", h("code", {}, known.cmd)) : known ? ["It has no command to start. ", h("a", { href: linkTo(scope, "command") }, "Give it one")] : "Not saved yet")),
+    known?.cmd && h("a", { class: "button", href: `#/start/${enc(name)}`, "aria-label": `Start ${name}` }, "Start"),
+    known && h("a", { class: "button", href: `#/upgrade/${enc(name)}`, "aria-label": `Upgrade ${name}` }, "Upgrade"));
+}
+
+/** Tell on the rows of the apps which of them run now. */
+function drawRunning() {
+  for (const row of document.querySelectorAll(".page [data-app]")) {
+    const words = runningOf(row.dataset.app);
+    const link = $(".runs", row);
+    link.hidden = !words;
+    if (link.textContent !== words) link.textContent = words;
+  }
+}
+
 const LIBRARY = {
   app: { title: "Apps", lead: "A program sbx starts by its name, in a sandbox of its own: sbx app run name.", names: allApps, one: "app", placeholder: "my-app" },
   bundle: { title: "Bundles", lead: "Packages, network rules and settings that several apps share. An app names the ones it uses.", names: () => overview.bundles, one: "bundle", placeholder: "my-tool" },
   group: { title: "Network groups", lead: "Destinations under one name. A rule reaches them all as @name.", names: () => overview.groups, one: "network group", placeholder: "my-hosts" },
 };
-function drawLibrary(kind) {
+async function drawLibrary(kind) {
   const { title, lead, names, one, placeholder } = LIBRARY[kind];
-  const list = h("div", { class: "names" });
+  const apps = kind === "app" && (await call("effective", { project })).apps;
+  const list = h("div", { class: apps ? "apps" : "names" });
   const at = (name) => (kind === "app" ? scopeOfApp(name) : { kind, name });
   const input = h("input", { class: "mono", "aria-label": `Filter, or name a new ${one}`, placeholder: names().length ? `Filter, or name a new ${one}` : placeholder, spellcheck: "false", oninput: () => draw() });
   const create = h("button", { class: "button" }, "Create");
   const draw = () => {
     const wanted = input.value.trim().toLowerCase();
-    list.replaceChildren(...names().filter((name) => name.toLowerCase().includes(wanted)).map((name) => nameLink(at(name))));
+    list.replaceChildren(...names().filter((name) => name.toLowerCase().includes(wanted)).map((name) => (apps ? appRow(name, apps) : nameLink(at(name)))));
+    drawRunning();
     create.disabled = !wanted || names().includes(input.value.trim());
   };
   draw();
   return [
     h("h1", {}, title), h("p", { class: "lead" }, lead),
-    h("form", { class: "row section-title", onsubmit: (e) => { e.preventDefault(); const name = input.value.trim(); if (name) location.hash = linkTo(at(name), null); } }, input, create),
+    h("form", { class: "row section-title", onsubmit: (e) => { e.preventDefault(); const name = input.value.trim(); if (name) location.hash = linkTo(at(name), null); } }, input, create, h("a", { class: "button", href: "#/import" }, "Import…")),
     list,
   ];
 }
@@ -1452,11 +1620,20 @@ function drawLibrary(kind) {
 async function removeEntry(scope) {
   const draft = drafts.get(keyOf(placeOf(scope).target));
   const { one } = LIBRARY[scope.kind];
+  let whole = false;
   if (draft.file.exists) {
-    const { notes } = await call("leaves", { project, target: draft.target }).catch((e) => ({ notes: [`What still uses it could not be told: ${e.message}`] }));
-    if (!(await ask(`Delete the ${one} ${scope.name}?`, [`This deletes ${draft.file.path}. It cannot be undone.`, ...notes.map((note) => coded(note[0].toUpperCase() + note.slice(1)))], "Delete"))) return;
+    const { notes, home } = await call("leaves", { project, target: draft.target }).catch((e) => ({ notes: [`What still uses it could not be told: ${e.message}`] }));
+    const sure = await ask(`Delete the ${one} ${scope.name}?`, [`This deletes ${draft.file.path}. It cannot be undone.`, ...notes.map((note) => coded(note[0].toUpperCase() + note.slice(1)))], "Delete",
+      home && "Delete its home too: its tools, its settings, its history and its logins, in every project");
+    if (!sure) return;
+    whole = sure.also;
   }
   try {
+    if (whole) {
+      await clean(project, false, { what: "app", app: scope.name });
+      drafts.delete(keyOf(draft.target));
+      return;
+    }
     draft.file.exists && (await call("remove", { project, target: draft.target, base: draft.file.base }));
     drafts.delete(keyOf(draft.target));
     location.hash = `#/${scope.kind}s`;
@@ -1465,6 +1642,148 @@ async function removeEntry(scope) {
   } catch (e) {
     inform("Nothing was deleted", [e.message]);
   }
+}
+
+// ---------------------------------------------------------------- bringing files in, and giving them out
+
+/** The files chosen to be brought in, kept while the page shows another one. */
+let brought = [];
+const SHAPES = { app: "App", bundle: "Bundle", group: "Network group" };
+
+/** Whether there is an app, a bundle or a network group to give out or to delete. The settings a
+ * project adds to an app that has its own file are no app by themselves. */
+const isSaved = (scope) => (scope.kind === "here" ? overview.here.includes(scope.name) && !overview.apps.includes(scope.name) : Boolean(drafts.get(keyOf(scope))?.file.exists));
+const exportButton = (scope) => h("button", { class: "quiet exports", type: "button", hidden: !isSaved(scope), onclick: (e) => exportEntry(scope, e.target) }, "Export");
+
+/** Give one out as a file, which the browser puts where it puts what it downloads. */
+async function exportEntry(scope, button) {
+  button.disabled = true;
+  try {
+    // An app of the project alone is a table of its file, and is given out as the file it would have.
+    const target = { kind: scope.kind === "here" ? "app" : scope.kind, name: scope.name };
+    const { file, text, notes } = await call("export", { project, target });
+    const address = URL.createObjectURL(new Blob([text], { type: "application/toml" }));
+    h("a", { href: address, download: file }).click();
+    setTimeout(() => URL.revokeObjectURL(address), 60000);
+    if (notes.length) inform(`${file} lacks a part of it`, notes);
+    else toast(currentDraft()?.touched ? `${file} is exported as it is saved, without your last changes.` : `${file} is exported.`);
+  } catch (error) {
+    inform("Nothing was exported", [error.message]);
+  }
+  button.disabled = false;
+}
+
+/** The text of a file, which has to be UTF-8: read otherwise, it would be written changed. */
+async function readFile(file) {
+  const name = file.name.replace(/\.toml$/i, "");
+  try {
+    return { name, text: new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer()) };
+  } catch {
+    return { name, unreadable: "It is not UTF-8 text, so it is none of these." };
+  }
+}
+
+function drawImport() {
+  const list = h("div", { class: "entries" });
+  const said = h("div", { role: "status" });
+  const go = h("button", { class: "button primary", type: "button", onclick: () => bringIn() });
+  const all = h("div", { class: "row import" }, go, said);
+  let turn = 0;
+
+  const input = h("input", { class: "unseen", type: "file", multiple: true, accept: ".toml", onchange: async () => { await take([...input.files]); input.value = ""; } });
+  const drop = h("div", { class: "drop",
+    ondragover: (e) => { e.preventDefault(); drop.classList.add("over"); },
+    ondragleave: () => drop.classList.remove("over"),
+    ondrop: (e) => { e.preventDefault(); drop.classList.remove("over"); take([...e.dataTransfer.files]); } },
+  h("label", { class: "button" }, "Choose files…", input), h("p", { class: "hint" }, "or drop them here"));
+
+  const take = async (files) => {
+    const read = await Promise.all(files.map(readFile));
+    // A file chosen again takes the place of the one read before.
+    brought = [...brought.filter(({ from }) => !files.some((file) => file.name === from)), ...read.map((file, i) => ({ from: files[i].name, ...file }))];
+    await look();
+  };
+  /** Ask what each file is and what it would change, and draw it. */
+  const look = async () => {
+    const mine = ++turn;
+    const sound = brought.filter(({ unreadable }) => !unreadable);
+    try {
+      const { files } = sound.length ? await call("import", { project, files: sound.map(({ name, text }) => ({ name, text })), write: false }) : { files: [] };
+      if (mine !== turn) return;
+      sound.forEach((file, i) => (file.told = files[i]));
+      draw();
+    } catch (error) {
+      if (mine !== turn) return;
+      draw();
+      say(said, unread(error.message));
+    }
+  };
+  const fits = ({ unreadable, told: about }) => !unreadable && about && !about.unfit && !about.outcome.refused.length;
+  const draw = () => {
+    // What had the focus has it again, on what is drawn in its place.
+    const held = brought.find(({ el }) => el?.contains(document.activeElement));
+    const on = held && ["input", "summary", "button"].find((tag) => document.activeElement.matches(tag));
+    for (const file of brought) file.el = drawBrought(file);
+    list.replaceChildren(...brought.map(({ el }) => el));
+    if (on) $(on, held.el)?.focus({ preventScroll: true });
+    const bad = brought.filter((file) => !fits(file)).length;
+    go.hidden = !brought.length;
+    go.disabled = bad > 0;
+    go.textContent = brought.length === 1 ? "Import it" : `Import the ${brought.length} files`;
+    say(said, bad > 0 && brought.length > 1 && h("span", {}, `${count(bad, "file")} cannot be imported. Leave ${bad === 1 ? "it" : "them"} out to import the others.`));
+  };
+  const drawBrought = (file) => {
+    const { name, unreadable, told: about } = file;
+    const id = freshId();
+    const wrong = unreadable ?? about?.unfit;
+    const { outcome } = about ?? {};
+    const same = about?.replaces && !outcome?.changed;
+    const what = wrong ? "Cannot be imported" : about && [SHAPES[about.kind], same ? "the same as the one here" : about.replaces ? "takes the place of the one here" : "new"].join(", ");
+    // The load says of a group that is not here what is told of all of them at once.
+    const apart = (note) => !about.missing.some(({ kind, name }) => kind === "group" && note.includes(`undefined group \`@${name}\``));
+    const notes = outcome ? [...outcome.faults, ...outcome.notes.filter(apart)] : [];
+    return h("details", { class: "entry", open: file.el?.open ?? true },
+      h("summary", {}, h("b", {}, name), h("span", { class: `about${wrong || outcome?.refused.length ? " bad" : ""}` }, what)),
+      h("div", { class: "inside" },
+        wrong && h("div", { class: "notice bad" }, h("p", { class: "as-said" }, coded(wrong[0].toUpperCase() + wrong.slice(1)))),
+        !unreadable && h("div", { class: "field" }, h("div", { class: "field-head" }, h("label", { for: id }, "Its name here")),
+          h("input", { id, class: "mono", type: "text", value: name, autocomplete: "off", autocapitalize: "off", spellcheck: "false", onchange: (e) => { file.name = e.target.value.trim(); look(); } })),
+        about?.missing?.length > 0 && h("div", { class: "notice waits" },
+          h("p", {}, "It names what is not here: ", about.missing.map(({ kind, name }, i) => [i > 0 && ", ", `the ${kind === "group" ? "network group" : kind} `, h("code", {}, name)]), "."),
+          h("p", {}, about.missing.some(({ kind }) => kind === "bundle") && "An app does not start without its bundles. ", about.missing.some(({ kind }) => kind === "group") && "A rule that names a group allows nothing without it. ", outcome.refused.length ? "Choose the files that hold them too." : "Choose the files that hold them too, or import them later.")),
+        outcome?.refused.length > 0 && h("div", { class: "notice bad" }, told("This cannot be saved", outcome.refused)),
+        notes.length > 0 && h("div", { class: "notice" }, told("Note", notes)),
+        about?.brings?.length > 0 && [h("h3", {}, about.kind === "group" ? "Its destinations" : "What it brings"), h("ul", { class: "brings" }, about.brings.map((line) => h("li", {}, line)))],
+        about?.replaces && outcome?.changed && [h("h3", {}, "What changes in the one here"), h("pre", { class: "toml diff" }, drawDiff(outcome.diff))],
+        h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: async () => { brought = brought.filter((other) => other !== file); await look(); ($("summary", list) ?? input).focus(); } }, "Leave it out"))));
+  };
+  const bringIn = async () => {
+    go.disabled = true;
+    try {
+      const files = brought.map(({ name, text, told: { base } }) => ({ name, text, base }));
+      const { written, stops, notes, failed } = await call("import", { project, files, write: true });
+      brought = brought.filter((file) => !written.some(({ kind, name }) => kind === file.told.kind && name === file.name));
+      await Promise.all(written.map((target) => drafts.get(keyOf(target))?.look()));
+      const apps = written.filter(({ kind }) => kind === "app");
+      const [first] = apps.length ? apps : written;
+      const lines = [failed && `${failed.name} was not imported: ${failed.why}`, ...stops.map((stop) => `A launch now stops: ${stop}`), ...notes].filter(Boolean);
+      if (!failed) location.hash = written.length === 1 || apps.length === 1 ? linkTo(first, null) : `#/${first.kind}s`;
+      else await look();
+      await readOverview();
+      if (lines.length) inform(failed ? `Imported ${written.length} of ${files.length}` : "Imported", lines);
+      else toast(written.length === 1 ? `${first.name} is imported.` : `${written.length} files are imported.`);
+    } catch (error) {
+      await look();
+      say(said, unread(error.message));
+    }
+  };
+  draw();
+  if (brought.length) setTimeout(look);
+  return [
+    h("h1", {}, "Import"),
+    h("p", { class: "lead" }, "Brings in apps, bundles and network groups from the files an export makes. Choose an app together with the bundles and the groups it names."),
+    drop, all, list,
+  ];
 }
 
 async function drawTrust() {
@@ -1526,6 +1845,10 @@ let lost;
 let listening;
 let turnOfLive = 0;
 
+/** The project of each session seen running, which what it leaves behind is filed under. */
+const projects = new Map();
+const projectOf = (pid, start) => projects.get(`${pid}/${start}`) ?? project;
+
 /** Ask the sessions what they run and hold, now and again after a while. */
 async function listen() {
   clearTimeout(listening);
@@ -1534,6 +1857,7 @@ async function listen() {
     const now = await call("live", {});
     if (turn !== turnOfLive) return;
     live = now;
+    for (const { pid, start, project: of } of live.sessions) projects.set(`${pid}/${start}`, of);
     lost = undefined;
   } catch (e) {
     if (turn !== turnOfLive || !token) return;
@@ -1554,7 +1878,7 @@ function drawWaiting() {
   const silent = live?.unread.length ?? 0;
   const number = (name, n) => { const at = $(`[data-live="${name}"]`); if (at) at.replaceChildren(n ? String(n) : ""); };
   number("sessions", live?.sessions.length);
-  for (const run of ["rolling", "cleaning", "acting"]) number(run, live?.[run] && (live[run].ended ? "ended" : "under way"));
+  for (const run of ["rolling", "cleaning", "moving", "acting"]) number(run, live?.[run] && (live[run].ended ? "ended" : "under way"));
   number("requests", waiting || (silent && "?"));
   $('[data-live="requests"]')?.classList.toggle("waits", waiting + silent > 0);
   const chip = $(".asks");
@@ -1568,7 +1892,9 @@ function drawWaiting() {
     chip.replaceChildren(h("span", {}, words), h("b", { "aria-hidden": "true" }, waiting ? `${waiting} waiting` : `${silent} silent`));
   }
   // Said by the page once it is drawn, for the tabs and the history to be told apart.
-  const whose = { global: "every project", here: `${route.scope?.name} in this project` }[route.scope?.kind] ?? route.scope?.name;
+  // An app and a bundle may have one name.
+  const { kind, name } = route.scope ?? {};
+  const whose = { global: "every project", app: `${name} app`, here: `${name} app in this project`, bundle: `${name} bundle`, group: `${name} network group` }[kind];
   const page = [...new Set([$(".page h1")?.textContent, whose, project.split("/").pop()])].filter(Boolean).join(", ");
   document.title = `${waiting || silent ? `(${waiting || "?"}) ` : ""}${page ? `${page} (sbx)` : "sbx"}`;
 }
@@ -1579,8 +1905,23 @@ const drawn = new Map();
 /** When what is on screen has stood still long enough to be what a click was meant for. */
 let steadyFrom = 0;
 
+/** Say on every page that the data is not where this console reads it, for as long as that lasts. */
+function drawMoved() {
+  const strip = $(".moved");
+  if (!strip) return;
+  const { how, why } = live?.moved ?? {};
+  strip.hidden = !how;
+  // Storage is where the link leads.
+  const leads = how && how !== "elsewhere" && route.page !== "storage";
+  say(strip, how && coded(why), leads && h("a", { href: "#/storage" }, "See what can be done"));
+}
+
 function drawLive() {
   drawWaiting();
+  drawMoved();
+  drawRunning();
+  drawAsked();
+  terminalHead?.();
   const box = $(".live");
   if (!box) return;
   if (!live) {
@@ -1600,6 +1941,7 @@ function drawLive() {
     card.el.remove();
     drawn.delete(key);
     moved = true;
+    if (ofSessions) readFinished();
   }
   for (const [key, of] of now) {
     let card = drawn.get(key);
@@ -1613,7 +1955,7 @@ function drawLive() {
   }
   if (moved) steadyFrom = performance.now() + 500;
   const above = $(".above", box);
-  const whole = JSON.stringify([!live.unread.length, live.starting]);
+  const whole = JSON.stringify([!live.unread.length, live.starting, live.terminals.map(({ id, over }) => [id, over])]);
   if (moved || above.dataset.whole !== whole) {
     above.dataset.whole = whole;
     above.replaceChildren(...[ofSessions ? aboveSessions(now) : aboveRequests(now)].flat().filter(Boolean));
@@ -1624,8 +1966,10 @@ function drawLive() {
   ].filter(Boolean));
 }
 
-const sessionOf = (pid) => live?.sessions.find((s) => s.pid === pid);
-const nameOf = (pid) => sessionOf(pid)?.name ?? `Session ${pid}`;
+/** The session that runs as `pid`. One that is named with its `start` is that one or none: the pid
+ * may have been given to another since. */
+const sessionOf = (pid, start) => live?.sessions.find((s) => s.pid === pid && (start === undefined || s.start === start));
+const nameOf = (pid, start) => sessionOf(pid, start)?.name ?? `Session ${pid}`;
 
 function drawRequests() {
   drawn.clear();
@@ -1646,11 +1990,12 @@ function parkedCards() {
 }
 const idsOf = (parked) => (parked.program ? [parked.program.id] : parked.requests.map(({ id }) => id));
 
-/** What answering `parked` sends: the ids on screen, and what the session is to remember. */
+/** What answering `parked` sends: the ids on screen, what the session is to remember, and for how long. */
 function answersTo(parked, hold, width) {
   const { program } = parked;
-  if (program) return [{ kind: "program", pid: program.session, start: program.start, id: program.id, remember: hold === "once" ? null : width }];
-  return parked.requests.map(({ id }) => ({ kind: "request", id, remember: hold !== "once" }));
+  const seconds = hold === "hour" ? 3600 : null;
+  if (program) return [{ kind: "program", pid: program.session, start: program.start, id: program.id, remember: hold === "once" ? null : width, seconds }];
+  return parked.requests.map(({ id }) => ({ kind: "request", id, remember: hold !== "once", seconds }));
 }
 
 async function decide(parked, allow, hold, buttons, width) {
@@ -1660,9 +2005,11 @@ async function decide(parked, allow, hold, buttons, width) {
   const session = sessionOf(parked[0].session);
   try {
     const { outcomes, rule } = await call("answer", { allow, always: hold === "always", parked: sent.map(({ item }) => item) });
-    const missed = [...new Set(outcomes.map(({ why }, i) => why && `${sent[i].about}: ${why}.`).filter(Boolean))];
+    const told = (what) => [...new Set(outcomes.map((of, i) => of[what] && `${sent[i].about}: ${of[what]}.`).filter(Boolean))];
+    const [missed, notes] = [told("why"), told("note")];
     if (rule && !rule.already) offerRule(rule, { to: parked[0].program?.rules[width] ?? parked[0].to, allow, session, missed });
-    else if (missed.length) inform(outcomes.some(({ answered }) => answered) ? "Not everything was answered" : "Nothing was answered", missed);
+    else if (missed.length) inform(outcomes.some(({ answered }) => answered) ? "Not everything was answered" : "Nothing was answered", [...missed, ...notes]);
+    else if (notes.length) inform(allow ? "Allowed" : "Denied", notes);
     else toast(`${allow ? "Allowed" : "Denied"} ${parked.length === 1 ? parked[0].to : `all ${parked.length}`}${rule ? ". Later launches already answer this way." : ""}`);
   } catch (e) {
     inform("The answer did not go through", [e.message]);
@@ -1671,35 +2018,52 @@ async function decide(parked, allow, hold, buttons, width) {
   await listen();
 }
 
+/** Write a rule that was shown, for `to`. `still` says how things are when it could not be. */
+async function saveRule(rule, { to, allow, still }) {
+  try {
+    const written = await call("apply", { project: rule.project, target: { kind: "project" }, base: rule.base, text: rule.text, trust: true });
+    const said = [...written.stops.map((stop) => `A launch now stops: ${stop}`), ...written.notes.filter((note) => !rule.notes.includes(note))];
+    if (!written.trusted) said.unshift("A launch stops until you approve the project's config.");
+    if (rule.project === project) {
+      if (drafts.get("project/")?.touched) said.push("What you changed on this project's pages and did not save was made from the file as it was. Load the file again there before you save.");
+      await refreshTrust();
+    }
+    if (said.length) inform(written.trusted ? "The rule is saved" : "The rule is saved, and not trusted", said);
+    else toast(`Saved. Later launches ${allow ? "allow" : "deny"} ${to}.`);
+  } catch (e) {
+    inform("The rule was not saved", [e.message, still].filter(Boolean));
+  }
+}
+
+/** What writing a rule does to the file it goes in. */
+const ruleShown = (rule) => [
+  h("p", { class: "mono" }, rule.path),
+  h("pre", { class: "toml diff" }, drawDiff(rule.diff)),
+  told("A launch would stop", rule.stops, true),
+  told("Note", rule.notes),
+  rule.grants?.length > 0 && h("div", {}, h("h3", {}, "What this change grants"), drawGrants(rule.grants)),
+];
+
+/** Whether what `at` leads to is of one project, and not of the machine. */
+const ofProject = ({ trust, scope }) => Boolean(trust) || ["project", "here"].includes(scope.kind);
+/** Go where the person can act on what leaves no rule to offer, in the project at `path`. */
+async function goAbout(at, path) {
+  const { trust, scope, section, field } = at;
+  try {
+    if (path !== project && ofProject(at) && !(await openProject(path))) return;
+    location.hash = trust ? "#/trust" : `${linkTo(scope, section)}${field ? `/${field}` : ""}`;
+  } catch (e) {
+    inform("This project could not be opened", [e.message]);
+  }
+}
+const goLabel = ({ trust }) => (trust ? "Review the project" : "Open those settings");
+
 /** The rule that has later launches answer as was just done, shown before it is written, or why there is none. */
 function offerRule(rule, { to, allow, session, missed }) {
   const until = `${allow ? "allowed" : "denied"} until this session ends.`;
   const close = (label) => h("button", { class: "button", type: "button", onclick: () => box.close() }, label);
   const act = (label, does) => h("button", { class: "button primary", type: "button", onclick: async (e) => { e.target.disabled = true; await does(); box.close(); } }, label);
-  const save = async () => {
-    try {
-      const written = await call("apply", { project: rule.project, target: { kind: "project" }, base: rule.base, text: rule.text, trust: true });
-      const said = [...written.stops.map((stop) => `A launch now stops: ${stop}`), ...written.notes.filter((note) => !rule.notes.includes(note))];
-      if (!written.trusted) said.unshift("A launch stops until you approve the project's config.");
-      if (rule.project === project) {
-        if (drafts.get("project/")?.touched) said.push("What you changed on this project's pages and did not save was made from the file as it was. Load the file again there before you save.");
-        await refreshTrust();
-      }
-      if (said.length) inform(written.trusted ? "The rule is saved" : "The rule is saved, and not trusted", said);
-      else toast(`Saved. Later launches ${allow ? "allow" : "deny"} ${to}.`);
-    } catch (e) {
-      inform("The rule was not saved", [e.message, `${to} is ${until}`]);
-    }
-  };
-  const go = async () => {
-    const { trust, scope, section } = rule.at;
-    try {
-      if (trust && !(await openProject(session.project))) return;
-      location.hash = trust ? "#/trust" : linkTo(scope, section);
-    } catch (e) {
-      inform("This project could not be opened", [e.message]);
-    }
-  };
+  const save = () => saveRule(rule, { to, allow, still: `${to} is ${until}` });
   const id = freshId();
   const box = h("dialog", { class: "rule", "aria-labelledby": id, onclose: () => box.remove() }, h("div", { class: "ask" }, rule.why
     ? [
@@ -1707,21 +2071,149 @@ function offerRule(rule, { to, allow, session, missed }) {
       h("p", {}, `${to} is ${until}`),
       h("p", {}, `No rule was offered: ${rule.why}.`),
       missed.length > 0 && h("ul", {}, missed.map((line) => h("li", {}, line))),
-      h("div", { class: "row" }, close("Close"), rule.at && (!rule.at.trust || session) && act(rule.at.trust ? "Review the project" : "Open those settings", go)),
+      h("div", { class: "row" }, close("Close"), rule.at && (session || !ofProject(rule.at)) && act(goLabel(rule.at), () => goAbout(rule.at, session?.project))),
     ]
     : [
       h("h2", { id }, `Always ${allow ? "allow" : "deny"} ${to}?`),
       h("p", {}, `It is ${until} Save this rule for later launches${session ? ` of ${session.name}` : ""} to answer the same way.`),
       missed.length > 0 && h("ul", {}, missed.map((line) => h("li", {}, line))),
-      h("p", { class: "mono" }, rule.path),
-      h("pre", { class: "toml diff" }, drawDiff(rule.diff)),
-      told("A launch would stop", rule.stops, true),
-      told("Note", rule.notes),
-      rule.grants?.length > 0 && h("div", {}, h("h3", {}, "What this change grants"), drawGrants(rule.grants)),
+      ruleShown(rule),
       h("div", { class: "row" }, close("Not now"), act("Save the rule", save)),
     ]));
   document.body.append(box);
   box.showModal();
+}
+
+/** A dialog opened before what it tells is known. `top` stays, and `fill` changes what is under it.
+ * A button does what it is for and closes the dialog, or leaves it open when that gives false. */
+function laterDialog(id, top) {
+  const body = h("div", { class: "ask" });
+  const box = h("dialog", { class: "rule", "aria-labelledby": id, onclose: () => box.remove() }, body);
+  const button = (label, does, main) => h("button", { class: main ? "button primary" : "button", type: "button", onclick: async (e) => {
+    e.target.disabled = true;
+    if (await does() !== false) box.close();
+    else e.target.disabled = false;
+  } }, label);
+  const fill = (...parts) => {
+    body.replaceChildren(...[top, parts].flat(Infinity).filter(Boolean));
+    // What it tells is read from its top, wherever its buttons are.
+    if (box.open) $(".row button", body).focus({ preventScroll: true });
+  };
+  return {
+    body, button, fill,
+    close: () => button("Close", () => {}),
+    open() { document.body.append(box); box.showModal(); },
+  };
+}
+
+/** What each part of an exchange is, by the word its session has for it. */
+const PARTS = {
+  "req-head": "Request", injected: "Added by sbx", "req-body": "Body of the request", "res-head": "Answer", "res-body": "Body of the answer",
+  "ws-up": "Sent over the WebSocket", "ws-down": "Received over the WebSocket",
+};
+/** Why there is nothing to read of an exchange. */
+const NOTHING = {
+  awaited: "Nothing yet. What a request carries is kept once it is over.",
+  dropped: "Its session has nothing of it left. The latest exchanges push the oldest out, and this one may have gone with them.",
+  nothing: "Its session kept nothing of it.",
+  forgotten: "Its session no longer has this request in its log.",
+};
+/** Leads to the setting that has the sessions `of` a project, and of the app they run, keep their
+ * traffic. */
+const goCapture = ({ app, project: path }) => {
+  const scope = app ? { kind: overview.apps.includes(app) ? "app" : "here", name: app } : { kind: "project" };
+  return goAbout({ scope, section: "network", field: "network.capture" }, path);
+};
+
+/** What the request of `row` carried, as the session `about` kept it. `of` is the project and the
+ * app it ran. */
+async function showTraffic(row, about, of) {
+  const id = freshId();
+  const { button, fill, close, open } = laterDialog(id, [h("h2", { id }, "What this request carried"), h("p", { class: "mono" }, row.subject)]);
+  const read = async () => {
+    let said;
+    try {
+      said = await call("traffic", { ...about, seq: row.opens });
+    } catch (e) {
+      fill(unread(e.message), h("div", { class: "row" }, close()));
+      return false;
+    }
+    const { level, kept, parts } = said;
+    const more = kept === "awaited" || parts.some(({ part }) => part.startsWith("ws-")) || row.subject.includes(" WS ");
+    fill(
+      NOTHING[kept] && h("p", {}, NOTHING[kept]),
+      parts.map(({ part, text, bytes, cut, short }) => {
+        const label = PARTS[part] ?? part;
+        if (part === "injected") return h("p", {}, `${label}, without the value: `, text.split("\n").map((name, i) => [i > 0 && ", ", h("code", {}, name)]));
+        return h("section", {},
+          h("h3", {}, label),
+          h("div", { class: "diff journal printed carried", role: "group", "aria-label": label, tabindex: 0 }, text),
+          short ? h("p", { class: "hint" }, "The rest is read with ", h("code", {}, "sbx net logs --with-body"), ".")
+            : cut && h("p", { class: "hint" }, `Only the first ${size(bytes)} were kept.`));
+      }),
+      level === "headers" && parts.length > 0 && h("p", { class: "help" }, "Its session keeps the headers alone. A setting has the later ones keep the contents too."),
+      parts.length > 0 && h("p", { class: "help" }, "The secrets sbx knows are masked. Anything else shows as it crossed, a password or a cookie included."),
+      h("div", { class: "row" }, close(), level === "headers" && parts.length > 0 && button("Go to the setting", () => goCapture(of)), more && button("Read again", read)),
+    );
+    return false;
+  };
+  fill(h("p", { class: "help" }, "Asking its session…"), h("div", { class: "row" }, close()));
+  open();
+  await read();
+}
+
+/** What became of what a line of the activity tells of, by its word. */
+const ENDINGS = { deny: "was refused", blocked: "was stopped", error: "failed" };
+
+/** Why `row` of the activity was refused, and what lets the same thing through: in its session
+ * `about`, while it runs, and in the launches to come. `of` is the project and the app it ran. */
+async function showRefused(row, about, of) {
+  const { host, port, method, path } = row.about;
+  const to = host === undefined ? path : host ? `${host.includes(":") ? `[${host}]` : host}:${port}` : "A connection";
+  const id = freshId();
+  const { body, button, fill, close, open } = laterDialog(id, [
+    h("h2", { id }, `${to} ${ENDINGS[row.token] ?? "was refused"}`),
+    host !== undefined && method && h("p", { class: "mono" }, `${method === "WS" ? "WebSocket" : method} ${path ?? ""}`),
+  ]);
+  fill(h("p", { class: "help" }, "Looking at the rules…"), h("div", { class: "row" }, close()));
+  open();
+
+  let said;
+  try {
+    said = await call("refused", { ...row.about, project: of.project, app: of.app ?? null });
+  } catch (e) {
+    fill(unread(e.message), h("div", { class: "row" }, close()));
+    return;
+  }
+  const { why, rule, session } = said;
+  const running = sessionOf(about.pid, about.start);
+  const give = async () => {
+    $(".notice", body)?.remove();
+    try {
+      const { note } = await call("give", { ...about, about: "network", verdict: "allow", rule: session });
+      toast(note ?? `This session allows ${to} from now on.`, Boolean(note));
+    } catch (e) {
+      $(".row", body).before(unread(e.message));
+      return false;
+    }
+  };
+  const says = () => {
+    if (!rule) {
+      return { blocked: "A guard of sbx stopped it, whatever the rules allow. No rule lets it through.", error: "The rules let it through: it failed on its way." }[row.token] ?? "No rule of the network settings changes that.";
+    }
+    if (rule.already) return "The settings let it through as they are. Its session was started with others, or was given a rule of its own.";
+    if (rule.why) return coded(`No rule is offered: ${rule.why}.`);
+    return `This rule has the later launches of ${of.name} let it through.`;
+  };
+  fill(
+    h("p", {}, coded(`${why[0].toUpperCase()}${why.slice(1).replace(/\.$/, "")}.`)),
+    h("p", {}, says()),
+    rule?.text !== undefined && ruleShown(rule),
+    h("div", { class: "row" }, close(),
+      session && running && button("Allow in this session", give),
+      rule?.at && button(goLabel(rule.at), () => goAbout(rule.at, of.project), true),
+      rule?.text !== undefined && button("Save the rule", () => saveRule(rule, { to, allow: true }), true)),
+  );
 }
 
 function parkedCard(first) {
@@ -1730,13 +2222,17 @@ function parkedCard(first) {
   const { rules } = first.program ?? {};
   const widths = [rules?.path && ["path", "This file"], rules?.name && ["name", `Any ${rules.name}`]].filter(Boolean);
   let width = widths[0]?.[0];
-  const holds = [["once", "Just this once"], ...(!first.program || width ? [["session", "For this session"], ["always", "Always"]] : [])];
+  const holds = [["once", "Once"], ...(!first.program || width ? [["hour", "One hour"], ["session", "This session"], ["always", "Always"]] : [])];
   const meaning = () => {
     if (hold === "once") {
       if (!parked.program) return `Answers ${parked.requests.length === 1 ? "this request" : `these ${parked.requests.length} requests`} alone. The next one asks again.`;
       return width ? "Answers this start alone. The next one asks again." : "No rule names it alone, so it can only be answered this once.";
     }
-    const until = hold === "session" ? "until the session ends." : "until the session ends, then shows you the rule to save for later launches.";
+    const until = {
+      hour: `for an hour, then asks again.${first.program ? "" : " What was let through by then is not cut."}`,
+      session: "until the session ends.",
+      always: "until the session ends, then shows you the rule to save for later launches.",
+    }[hold];
     if (!parked.program) return `Answers every request to ${parked.to} the same way, whatever its method or path, ${until} A WebSocket still needs a rule of its own.`;
     return width === "path" ? `Answers every start of ${rules.path} the same way ${until}` : `Answers every program named ${rules.name} the same way, wherever its file is, ${until}`;
   };
@@ -1792,42 +2288,236 @@ function aboveRequests(now) {
   return h("div", { class: "row" }, all(`Deny all ${now.size}`, false), all(`Allow all ${now.size}, this once`, true));
 }
 
+/** The terminal of this console that `session` runs in. */
+const terminalOf = (session) => live?.terminals.find(({ pid, start }) => pid === session.pid && start === session.start);
+
+/** Open a shell in a running session, in a terminal of this page. */
+async function openShell(about) {
+  const { terminal } = await call("attach", { ...about, terminal: SIZE });
+  location.hash = `#/terminal/${terminal}`;
+  listen();
+}
+
 function drawSessions() {
   drawn.clear();
-  return [h("div", { class: "titled" }, h("h1", {}, "Sessions"), h("a", { class: "button", href: "#/start" }, "Start a session")), h("p", { class: "lead" }, "The sandboxes running on this machine, of every project."), h("div", { class: "live", "data-of": "sessions" })];
+  return [
+    h("div", { class: "titled" }, h("h1", {}, "Sessions"), h("a", { class: "button", href: "#/start" }, "Start a session")),
+    h("p", { class: "lead" }, "The sandboxes running on this machine, of every project."),
+    h("div", { class: "two" }, h("div", { class: "live", "data-of": "sessions" }), drawFinished()),
+  ];
 }
+
+/** Have the list of the sessions that ended read again. */
+let readFinished = () => {};
+
+/** The sessions of the project that ended and left something to read. */
+function drawFinished() {
+  const box = h("section", { "aria-label": "Finished sessions" });
+  const row = ({ pid, start, name, age, did, printed }) => h("div", { class: "ended" },
+    h("b", {}, name), h("span", { class: "about" }, `process ${pid}, ${ago(age)}`),
+    h("span", { class: "reads" },
+      did && h("a", { href: `#/activity/${pid}/${enc(start)}` }, "What it did"),
+      printed && h("a", { href: `#/activity/${pid}/${enc(start)}/output` }, "What it printed")));
+  const read = async () => {
+    let list;
+    try {
+      const { sessions } = await call("finished", { project });
+      list = sessions.length
+        ? [h("p", { class: "help" }, "The ones of this project, with when each last did or printed something."), ...firstOf(sessions.map(row), "session")]
+        : [h("p", { class: "help" }, "None of this project left anything to read. What a session prints is kept when it runs in the background, and what it does when ", h("a", { href: RECORDS }, "the setting for it"), " is on.")];
+    } catch (error) {
+      list = [unread(error.message)];
+    }
+    box.replaceChildren(h("h2", { class: "section-title" }, "Finished"), ...list.filter(Boolean));
+  };
+  readFinished = read;
+  read();
+  return box;
+}
+/** Where the setting that has sessions keep a record is. */
+const RECORDS = `${linkTo({ kind: "project" }, "alerts")}/observe.record`;
+
 function aboveSessions(now) {
   const { what, state } = live.starting ?? {};
   return [
     state === "starting" && h("div", { class: "notice" }, h("p", {}, "Starting ", h("code", {}, what), ". It shows here once it runs."), h("a", { class: "button", href: "#/start" }, "See how it goes")),
     state === "failed" && h("div", { class: "notice bad" }, h("p", {}, h("code", {}, what), " did not start."), h("a", { class: "button", href: "#/start" }, "See why")),
-    !now.size && state !== "starting" && h("div", { class: "notice" }, h("p", {}, "No sandbox is running."), h("p", { class: "help" }, "Start one here, or with ", h("code", {}, "sbx run"), " in the folder of a project.")),
+    // The terminals no session below is in: a shell in one of them, one that is being set up or is over.
+    ...live.terminals.filter((one) => !live.sessions.some((session) => terminalOf(session) === one)).map(({ id, what: of, over, project: at }) =>
+      h("div", { class: "notice" }, h("p", {}, h("code", {}, of), ` in ${at.split("/").pop() || "/"} ${over ? "has ended." : "is in a terminal of this page."}`), h("a", { class: "button", href: `#/terminal/${id}` }, over ? "See what it left" : "Go to it"))),
+    !now.size && !live.terminals.length && state !== "starting" && h("div", { class: "notice" }, h("p", {}, "No sandbox is running."), h("p", { class: "help" }, "Start one here, or with ", h("code", {}, "sbx run"), " in the folder of a project.")),
   ];
 }
 
 const VERDICTS = { allow: "Allows", deny: "Refuses", mute: "Leaves out of the log" };
+/** What a rule given to a running session decides of, what it can do there, and how one reads. */
+const GIVEN = {
+  network: { label: "An address", verdicts: { allow: "Allow", deny: "Refuse", mute: "Leave out of the log" }, placeholder: "api.example.com" },
+  programs: { label: "A program", verdicts: { allow: "Allow", deny: "Refuse" }, placeholder: "git" },
+};
+/** How long a session holds a rule it is given, in seconds. */
+const HELD = [["", "Until the session ends"], ["600", "For 10 minutes"], ["3600", "For an hour"], ["28800", "For 8 hours"]];
+/** A form that gives the session `about` a rule of what it `takes`, then has it read again. */
+function drawGive(about, takes, silent, then) {
+  const kinds = Object.keys(GIVEN).filter((kind) => takes[kind]);
+  // One that did not answer is not known to have nothing that takes a rule.
+  if (!kinds.length) return silent ? null : h("p", { class: "help" }, "It filters neither its network nor its programs, so there is no rule to give it.");
+  const rule = { about: kinds[0], verdict: "allow", rule: "", seconds: "" };
+  const failed = h("div", { role: "status" });
+  const form = h("form", { class: "row", onsubmit: async (e) => {
+    e.preventDefault();
+    const go = $(".button", form);
+    go.disabled = true;
+    failed.replaceChildren();
+    try {
+      const { note } = await call("give", { ...about, ...rule, seconds: Number(rule.seconds) || null });
+      await then();
+      rule.rule = "";
+      draw();
+      $("input", form).focus();
+      const time = HELD.find(([seconds]) => seconds && seconds === rule.seconds)?.[1].toLowerCase() ?? "from now on";
+      toast(note ?? `It decides ${time}`, Boolean(note));
+    } catch (error) {
+      go.disabled = false;
+      failed.replaceChildren(unread(error.message));
+    }
+  } });
+  const pick = (name, label, choices) => h("select", { "aria-label": label, onchange: (e) => { rule[name] = e.target.value; draw(); $(`[aria-label="${label}"]`, form).focus(); } },
+    choices.map(([value, says]) => h("option", { value, selected: value === rule[name] }, says)));
+  const draw = () => {
+    const { verdicts, placeholder } = GIVEN[rule.about];
+    if (!verdicts[rule.verdict]) rule.verdict = "allow";
+    // What is left out of the log is until the session ends.
+    if (rule.verdict === "mute") rule.seconds = "";
+    form.replaceChildren(
+      pick("verdict", "What the rule does", Object.entries(verdicts)),
+      pick("about", "What it is about", kinds.map((kind) => [kind, GIVEN[kind].label])),
+      h("input", { class: "mono", "aria-label": "Rule", autocomplete: "off", autocapitalize: "off", spellcheck: "false", placeholder, value: rule.rule, oninput: (e) => { rule.rule = e.target.value; } }),
+      rule.verdict !== "mute" && pick("seconds", "How long it decides", HELD),
+      h("button", { class: "button" }, "Give it this rule"));
+  };
+  draw();
+  return h("div", {}, form, h("p", { class: "hint" }, "It goes when the session ends or its time is over, and cannot be taken back before. What it let through by then is not cut."), failed);
+}
+
+/** What a session runs: the programs of its command, then on request what sbx runs around them. Part
+ * of what tells the two apart is chosen by the processes themselves, so what is set aside is counted. */
+function processList() {
+  const tree = () => h("pre", { class: "toml diff tree" });
+  const fill = (into, rows) => into.replaceChildren(...rows.map(({ at, pid, command, own }) => h("div", { class: own ? "own" : null }, `${"  ".repeat(at)}${pid}  ${command}`)));
+  const [mine, all] = [tree(), tree()];
+  const none = h("p", { class: "help" }, "Nothing of its own runs in it now.");
+  const told = h("summary", {});
+  const around = h("details", { class: "more" }, told, all);
+  const deeper = h("p", { class: "hint" });
+  let drawn;
+  return {
+    els: [mine, none, around, deeper],
+    update(detail) {
+      const { processes } = detail;
+      const now = JSON.stringify([processes, detail.deeper]);
+      if (now === drawn) return;
+      drawn = now;
+      // A program starts a tree of its own where the process above it is of sbx.
+      let from = 0;
+      const programs = [];
+      for (const process of processes) {
+        if (process.own) { from = process.depth + 1; continue; }
+        from = Math.min(from, process.depth);
+        programs.push({ ...process, at: process.depth - from });
+      }
+      const others = processes.length - programs.length;
+      fill(mine, programs);
+      mine.hidden = !programs.length;
+      none.hidden = programs.length > 0;
+      told.textContent = `With the ${count(others, "process", "processes")} of sbx around ${programs.length === 1 ? "it" : "them"}`;
+      fill(all, processes.map((process) => ({ ...process, at: process.depth })));
+      around.hidden = !others;
+      deeper.textContent = `${count(detail.deeper, "process", "processes")} deeper than these.`;
+      deeper.hidden = !detail.deeper;
+    },
+  };
+}
+
+/** What each part was last drawn from. */
+const drawnFrom = new WeakMap();
+/** Fill `into` with what `draw` gives when what it stands on moved, and leave it as the person has it
+ * otherwise. */
+function redraw(into, key, draw) {
+  const now = JSON.stringify(key);
+  if (drawnFrom.get(into) === now) return;
+  drawnFrom.set(into, now);
+  into.replaceChildren(...[draw()].flat().filter(Boolean));
+}
+
+/** What a session is connected to now, whose activity is read at `activity`. */
+function openConnections(activity) {
+  const list = h("ul", { class: "given flows" });
+  const note = h("p", { class: "help" });
+  /** A row for each, whose words alone change while it stays open. */
+  const rows = [];
+  const say = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  return {
+    els: [list, note],
+    update({ open, unlisted, takes }, silent) {
+      const now = open ?? [];
+      now.forEach(({ host, port, proto, seconds, up, down }, i) => {
+        if (!rows[i]) {
+          const [to, how] = [h("code", {}), h("span", {})];
+          rows[i] = { to, how, el: h("li", {}, to, how) };
+          list.append(rows[i].el);
+        }
+        say(rows[i].to, visible(`${host}:${port}`));
+        say(rows[i].how, `${proto.toUpperCase()}, for ${span(seconds)}: ${size(up)} sent, ${size(down)} received`);
+      });
+      for (const { el } of rows.splice(now.length)) el.remove();
+      list.hidden = !now.length;
+      redraw(note, [unlisted, now.length > 0, Boolean(open), takes.network, silent], () =>
+        unlisted > 0 ? `${unlisted} more not listed.`
+          : now.length ? null
+          : open ? ["None. A short request is over before it shows here: ", h("a", { href: activity }, "its activity"), " lists them."]
+          : silent || takes.network ? `The session did not say them${silent && ` (${silent})`}.`
+          : "sbx does not filter its network, so it does not see its connections.");
+      note.hidden = !note.childNodes.length;
+    },
+  };
+}
+
 function sessionCard(session) {
   const about = { pid: session.pid, start: session.start };
   const age = h("span", { class: "about" });
   const asks = h("a", { href: "#/requests", hidden: true });
-  const found = h("div", {}, h("p", { class: "help" }, "Reading what it runs…"));
-  const show = async () => {
-    try {
-      const detail = await call("inside", about);
-      const unread = [...new Set(detail.unread)].join(", ");
-      found.replaceChildren(...[
-        h("h3", {}, "What it runs"),
-        h("pre", { class: "toml diff tree" }, detail.processes.map(({ depth, pid, command }) => h("div", {}, `${"  ".repeat(depth)}${pid}  ${command}`))),
-        detail.deeper > 0 && h("p", { class: "hint" }, `${count(detail.deeper, "process", "processes")} deeper than these.`),
-        h("h3", {}, "Rules given while it runs"),
-        detail.rules.length
-          ? h("ul", { class: "given" }, detail.rules.map(({ about: on, verdict, rule }) => h("li", {}, h("span", {}, `${VERDICTS[verdict]}${on === "programs" ? " the program" : ""}`), h("code", {}, rule))))
-          : !unread && h("p", { class: "help" }, "None. An answer given for the session shows here."),
-        unread && h("p", { class: "help" }, `The session did not say all of them (${unread}).`),
-      ].filter(Boolean));
-    } catch (e) {
-      found.replaceChildren(h("p", {}, e.message));
-    }
+  const activity = `#/activity/${session.pid}/${enc(session.start)}`;
+  const reading = h("div", {}, h("p", { class: "help" }, "Reading what it runs…"));
+  const [runs, open] = [processList(), openConnections(activity)];
+  const rules = h("div", {});
+  const give = h("div", {});
+  const found = h("div", { hidden: true },
+    h("h3", {}, "What it runs"), runs.els,
+    h("h3", {}, "Connections open now"), open.els,
+    h("h3", {}, "Rules given while it runs"), rules, give);
+  const take = (detail) => {
+    const silent = [...new Set(detail.unread)].join(", ");
+    reading.replaceChildren();
+    found.hidden = false;
+    runs.update(detail);
+    open.update(detail, silent);
+    // As it is told and no closer, so that the list is not drawn again each second.
+    const held = detail.rules.map((rule) => ({ ...rule, left: rule.left && `${span(rule.left)} left` }));
+    redraw(rules, [held, silent], () => [
+      held.length
+        ? h("ul", { class: "given" }, held.map(({ about: on, verdict, rule, left }) => h("li", {}, h("span", {}, `${VERDICTS[verdict]}${on === "programs" ? " the program" : ""}`), h("code", {}, rule), left && h("span", {}, left))))
+        : !silent && h("p", { class: "help" }, "None. An answer given for the session shows here."),
+      silent && h("p", { class: "help" }, `The session did not say all of them (${silent}).`),
+    ]);
+    // One that stops answering for a while still takes what it took.
+    if (!silent || !drawnFrom.has(give)) redraw(give, detail.takes, () => drawGive(about, detail.takes, silent, async () => take(await call("inside", about))));
+  };
+  let turn = 0;
+  const follow = () => {
+    const mine = ++turn;
+    const over = () => mine !== turn || !el.open;
+    keepAsking("inside", found, () => about, (detail) => over() || take(detail), (why) => { if (!over()) reading.replaceChildren(unread(why)); });
   };
   const stop = async (e) => {
     const button = e.target;
@@ -1842,18 +2532,31 @@ function sessionCard(session) {
     button.disabled = false;
     await listen();
   };
-  const el = h("details", { class: "entry", ontoggle: (e) => { if (e.target === el && el.open) show(); } },
+  const its = h("a", { class: "button", hidden: true }, "Go to its terminal");
+  const shell = async (e) => {
+    const button = e.target;
+    button.disabled = true;
+    try {
+      await openShell(about);
+    } catch (error) {
+      button.disabled = false;
+      inform("No shell was opened", [error.message]);
+    }
+  };
+  const el = h("details", { class: "entry", ontoggle: (e) => { if (e.target === el && el.open) follow(); } },
     h("summary", {}, h("b", {}, session.name), asks, age),
     h("div", { class: "inside" },
       h("dl", { class: "facts" },
         h("dt", {}, "Project"), h("dd", { class: "mono" }, session.project),
         h("dt", {}, "Runs"), h("dd", {}, session.app ? `The app ${session.app}` : session.kind === "shell" ? "A shell" : "A command", session.detached ? ", in the background" : ", in a terminal"),
         h("dt", {}, "Process"), h("dd", { class: "mono" }, session.pid)),
-      found,
+      reading, found,
       h("div", { class: "row end" },
-        h("a", { class: "button", href: `#/activity/${session.pid}/${enc(session.start)}` }, "Follow what it does"),
-        session.detached && h("a", { class: "button", href: `#/activity/${session.pid}/${enc(session.start)}/output` }, "Read what it prints"),
-        h("button", { class: "button", type: "button", onclick: show }, "Read again"), h("button", { class: "button danger", type: "button", onclick: stop }, "Stop it"))));
+        h("a", { class: "button", href: activity }, "Follow what it does"),
+        session.detached && h("a", { class: "button", href: `${activity}/output` }, "Read what it prints"),
+        session.tasks && h("a", { class: "button", href: `${activity}/tasks` }, "Run its tasks"),
+        its, h("button", { class: "button", type: "button", onclick: shell }, "Open a shell in it"),
+        h("button", { class: "button danger", type: "button", onclick: stop }, "Stop it"))));
   return {
     el,
     update(next) {
@@ -1861,6 +2564,9 @@ function sessionCard(session) {
       asks.hidden = !waiting;
       asks.textContent = `${waiting} waiting`;
       age.textContent = next.age === null ? "" : `for ${span(next.age)}`;
+      const terminal = terminalOf(next);
+      its.hidden = !terminal;
+      if (terminal) its.href = `#/terminal/${terminal.id}`;
       return false;
     },
   };
@@ -1876,20 +2582,25 @@ const LINES_MAX = 2000;
 /** Words sbx wrote for a terminal, with what it puts between backticks as code. */
 const coded = (text) => text.split("`").map((part, i) => (i % 2 ? h("code", {}, part) : part));
 
-/** The top of the pages about one session, which name each other when there are two. */
-function sessionHead(here, lead) {
+/** The top of the pages about one session, which name each other when there are several. `lead` says
+ * what is read there while the session runs, and `past` once it has ended. */
+function sessionHead(here, lead, past) {
   const { pid, start } = route;
-  const title = h("h1", {}, nameOf(pid));
-  const views = h("div", { class: "segments", role: "group", "aria-label": "What to read of it" },
-    [["", "Activity"], ["/output", "Output"]].map(([view, label]) => h("a", { href: `#/activity/${pid}/${enc(start)}${view}`, "aria-current": here === label ? "page" : null }, label)));
-  const update = () => {
-    const session = sessionOf(pid);
-    if (session) title.textContent = visible(session.name);
+  const title = h("h1", {}, nameOf(pid, start));
+  const about = h("span", {}, lead);
+  const view = (path, label) => h("a", { href: `#/activity/${pid}/${enc(start)}${path}`, "aria-current": here === label ? "page" : null }, label);
+  const [output, tasks] = [view("/output", "Output"), view("/tasks", "Tasks")];
+  const views = h("div", { class: "segments", role: "group", "aria-label": "What to read of it" }, view("", "Activity"), view("/files", "Files written"), output, tasks);
+  const update = (was) => {
+    const session = sessionOf(pid, start);
+    if (session ?? was) title.textContent = visible((session ?? was).name);
+    if (was) about.textContent = past;
     // What a session prints is read here only when it has no terminal of its own.
-    views.hidden = here === "Activity" && !session?.detached;
+    output.hidden = here !== "Output" && !(session?.detached || was?.printed);
+    tasks.hidden = here !== "Tasks" && !session?.tasks;
   };
   update();
-  return { update, el: [h("div", { class: "titled" }, title, views), h("p", { class: "lead" }, lead, " ", h("a", { href: "#/sessions" }, "All sessions"))] };
+  return { update, el: [h("div", { class: "titled" }, title, views), h("p", { class: "lead" }, about, " ", h("a", { href: "#/sessions" }, "All sessions"))] };
 }
 
 /** A column of lines, of which `fits` chooses the ones shown. The last one is kept in view until a
@@ -1909,12 +2620,16 @@ function lineBox(label, fits, empty) {
     seen();
   };
   new ResizeObserver(() => away() || toEnd()).observe(log);
+  /** How far down the lines `line` begins. */
+  const topOf = (line) => line.getBoundingClientRect().top - log.getBoundingClientRect().top + log.scrollTop;
   const show = (line) => {
-    line.hidden = !fits(line) || !line.textContent.toLowerCase().includes(words);
+    line.hidden = !fits(line) || !(line.says ?? line.textContent).toLowerCase().includes(words);
     return !line.hidden;
   };
   const box = {
     log,
+    /** What is said where there is no line. */
+    empty,
     el: h("div", { class: "lines" }, log, latest),
     find: h("input", { type: "search", placeholder: "Find in these lines", "aria-label": "Find in these lines", oninput: (e) => { words = e.target.value.trim().toLowerCase(); box.filter(); } }),
     /** Choose the lines shown again. */
@@ -1940,11 +2655,36 @@ function lineBox(label, fits, empty) {
       if (!held) toEnd();
       else if (unseen) { latest.hidden = false; latest.textContent = count(unseen, "new line"); }
     },
+    /** The one looked at of `lines`, which are shown in this order: the first when they are at their
+     * top, the last at their end, and in between at the same part of what is in view. */
+    looked(lines) {
+      if (!away()) return lines.at(-1);
+      const down = log.scrollTop * log.scrollHeight / (log.scrollHeight - log.clientHeight);
+      let [low, high] = [0, lines.length - 1];
+      while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        if (topOf(lines[middle]) <= down) low = middle;
+        else high = middle - 1;
+      }
+      return lines[low];
+    },
+    /** Bring `line` to where [`looked`] finds it. */
+    turnTo(line) {
+      for (const other of log.querySelectorAll("[data-here]")) delete other.dataset.here;
+      line.dataset.here = "";
+      let after = line.nextElementSibling;
+      while (after?.hidden) after = after.nextElementSibling;
+      // The last one is at the end, where the lines to come are followed.
+      if (after) log.scrollTop = (topOf(line) + line.offsetHeight / 2) * (log.scrollHeight - log.clientHeight) / log.scrollHeight;
+      else toEnd();
+    },
+    /** Whether lines came before the first of these. */
+    lacks: () => earlier > 0,
     /** How many lines are shown, and why there are not more. */
     count() {
       const all = log.children.length;
       const visibleLines = [...log.children].filter((line) => !line.hidden).length;
-      log.dataset.empty = visibleLines ? "" : all ? "No line matches." : empty;
+      log.dataset.empty = visibleLines ? "" : all ? "No line matches." : box.empty;
       return h("p", { class: "hint" }, [
         all > 0 && (visibleLines === all ? count(all, "line") : `${visibleLines} of ${count(all, "line")}`),
         earlier > 0 && `${earlier === Infinity ? "earlier lines" : count(earlier, "earlier line")} not shown`,
@@ -1955,9 +2695,92 @@ function lineBox(label, fits, empty) {
   return box;
 }
 
+/** How many parts a time line is cut in. */
+const PARTS_OF_TIME = 120;
+
+/** When the lines shown in `box` happened: a lane for each feed, marked where it has some, and a
+ * slider over them that goes to a time. Its arrow keys go from one mark to the next. */
+function timeLine(box) {
+  const { log } = box;
+  let lines = [];
+  let first = 0;
+  let span = 0;
+  /** The part the slider is on, and the line it was put on with how far that scrolled the lines. */
+  let part = 0;
+  let here;
+  let aimed;
+  const names = h("div", { class: "whose", "aria-hidden": "true" });
+  const lanes = h("div", { class: "lanes", "aria-hidden": "true" });
+  const ends = h("div", { class: "ends", "aria-hidden": "true" });
+  const slider = h("input", { type: "range", min: 0, max: PARTS_OF_TIME - 1, "aria-label": "Go to a time", oninput: () => go(Number(slider.value)) });
+  const el = h("div", { class: "timeline", hidden: true }, names, h("div", { class: "marks" }, lanes, slider), ends);
+  const partOf = (line) => Math.min(PARTS_OF_TIME - 1, Math.floor(((line.at - first) / span) * PARTS_OF_TIME));
+  const clock = (at) => new Date(at).toLocaleString([], { ...(log.classList.contains("days") ? { day: "numeric", month: "short" } : {}), hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+  const put = (line) => {
+    part = partOf(line);
+    slider.value = part;
+    slider.setAttribute("aria-valuetext", clock(line.at));
+  };
+  const go = (to) => {
+    const line = to < part ? lines.findLast((line) => partOf(line) <= to) ?? lines[0] : lines.find((line) => partOf(line) >= to) ?? lines.at(-1);
+    here = line;
+    box.turnTo(line);
+    aimed = log.scrollTop;
+    put(line);
+  };
+  log.addEventListener("scroll", () => {
+    if (el.hidden || (here && Math.abs(log.scrollTop - aimed) < 1)) return;
+    here = undefined;
+    put(box.looked(lines));
+  });
+  const mark = (at, tone, share) => {
+    const el = h("i", { "data-tone": tone });
+    el.style.setProperty("--at", at / (PARTS_OF_TIME - 1));
+    el.style.setProperty("--share", share);
+    return el;
+  };
+  /** What a lane has in each of the parts: how many lines, and the tone that matters most. */
+  const lane = (of) => {
+    const parts = new Map();
+    for (const line of of) {
+      const held = parts.get(partOf(line)) ?? { many: 0, tone: "" };
+      held.many += 1;
+      const { tone } = line.dataset;
+      if (tone === "refused" || (tone === "asked" && held.tone !== "refused")) held.tone = tone;
+      parts.set(partOf(line), held);
+    }
+    return [...parts];
+  };
+  return {
+    el,
+    /** Tell the lines shown now. */
+    draw() {
+      const shown = [...log.children].filter((line) => !line.hidden && line.at);
+      lines = shown.filter((line) => line.dataset.feed);
+      first = lines[0]?.at ?? 0;
+      span = (lines.at(-1)?.at ?? 0) - first;
+      el.hidden = span < 1000;
+      if (el.hidden) return;
+      const feeds = Object.keys(FEEDS).filter((feed) => lines.some((line) => line.dataset.feed === feed)).map((feed) => [feed, lane(lines.filter((line) => line.dataset.feed === feed))]);
+      const missing = [...new Set(shown.filter((line) => !line.dataset.feed && line.at >= first).map(partOf))];
+      redraw(names, feeds.map(([feed]) => feed), () => feeds.map(([feed]) => h("span", {}, FEEDS[feed])));
+      redraw(lanes, [feeds, missing], () => {
+        const most = Math.max(...feeds.flatMap(([, parts]) => parts.map(([, { many }]) => many)));
+        return feeds.map(([feed, parts]) => h("div", { "data-lane": feed },
+          parts.map(([at, { many, tone }]) => mark(at, tone, Math.sqrt(many / most))),
+          missing.map((at) => mark(at, "missing", 1))));
+      });
+      lanes.classList.toggle("lacks", box.lacks());
+      redraw(ends, [first, span], () => [h("span", {}, clock(first)), h("span", {}, clock(first + span))]);
+      if (!lines.includes(here)) here = undefined;
+      put(here ?? box.looked(lines));
+    },
+  };
+}
+
 /** A line that says some are missing where it is: `holds` of them. */
 const gap = (words, holds) => Object.assign(h("div", { class: "gap" }, words), { holds });
-const unread = (why) => why && h("div", { class: "notice bad" }, h("p", {}, why));
+const unread = (why) => why && h("div", { class: "notice bad" }, h("p", {}, coded(why)));
 
 /** Wait for `ms`, or until the person looks at the page again. */
 function pause(ms) {
@@ -1982,7 +2805,7 @@ function keepAsking(name, log, args, take, lost, soon = 0) {
     } catch (e) {
       if (!log.isConnected || !token) return;
       const refused = e.status === 400 || e.status === 409;
-      lost(refused ? `There is nothing to read here: ${e.message}.` : `This may be out of date. ${e.message}`, refused);
+      lost(refused ? `There is nothing to read here: ${e.message.replace(/\.$/, "")}.` : `This may be out of date. ${e.message}`, refused);
       if (refused) return;
       wait = 5000;
     }
@@ -1992,20 +2815,40 @@ function keepAsking(name, log, args, take, lost, soon = 0) {
   next();
 }
 
+const noRecord = () => h("p", { class: "help" }, "This project has no record of what it did. One is kept of each session when ", h("a", { href: RECORDS }, "the setting for it"), " is on.");
+
 /** What a session does: its feeds in one column of time. */
 function drawActivity() {
   const { pid, start } = route;
-  const head = sessionHead("Activity", "What it does, as it happens.");
+  const head = sessionHead("Activity", "What it does, as it happens.", "What it did.");
   /** What was read of each feed, as the server is to be told it. */
   const after = {};
   const absent = {};
   const silent = {};
+  /** What the record of a session that ended has no whole answer for: why it cannot be read, or that
+   * it stops too soon. */
+  const spoilt = {};
+  const short = [];
   let only = "all";
   let refused = false;
   let ended = false;
+  /** Whether the session left a record, and whether that is what the lines are read from. */
+  let kept = false;
+  let whole = false;
+  let left = 0;
   let lost;
+  /** Whether the session keeps what its requests carry, once it said so, and what gives their
+   * button to the lines read before. */
+  let keeps;
+  let unopened = [];
+  /** What it ran and where, as its session or the record it left says. */
+  let past;
+  const whose = () => {
+    const { app, name } = sessionOf(pid, start) ?? past ?? {};
+    return { project: projectOf(pid, start), app, name: name ?? "this project" };
+  };
 
-  const box = lineBox(`What ${nameOf(pid)} does`,
+  const box = lineBox(`What ${nameOf(pid, start)} does`,
     (line) => (only === "all" || line.dataset.feed === only) && (!refused || ["refused", "asked"].includes(line.dataset.tone)),
     "Nothing yet. What it does shows here as it happens.");
   const { log } = box;
@@ -2013,6 +2856,7 @@ function drawActivity() {
   const tools = h("div", { class: "tools", hidden: true }, which,
     h("label", { class: "switch" }, h("input", { type: "checkbox", onchange: (e) => { refused = e.target.checked; box.filter(); } }), "Refused or asked only"),
     box.find);
+  const times = timeLine(box);
   const tally = h("div", { class: "tally" });
   const state = h("div", { class: "state", role: "status" });
   const others = h("div", {});
@@ -2024,7 +2868,14 @@ function drawActivity() {
     const line = h("div", { "data-feed": row.feed, "data-tone": row.tone },
       h("time", { datetime: at.toISOString() }, h("i", {}, at.toLocaleDateString([], { day: "numeric", month: "short" }), " "), at.toLocaleTimeString([], { hourCycle: "h23" })),
       h("span", {}, FEEDS[row.feed] ?? row.feed), h("b", {}, row.token), h("span", { class: "what" }, row.subject));
-    return Object.assign(line, { at: row.at });
+    // The button is no part of what the line says.
+    const says = line.textContent;
+    const button = (label, does) => $(".what", line).append(" ", h("button", { class: "why", type: "button", "aria-label": `${label} ${row.subject}`, onclick: does }, label));
+    if (row.about) button("Why?", () => showRefused(row, { pid, start }, whose()));
+    const open = () => button("Open", () => showTraffic(row, { pid, start }, whose()));
+    if (row.opens && keeps) open();
+    else if (row.opens && keeps === undefined) unopened.push(open);
+    return Object.assign(line, { at: row.at, says });
   };
   /** Put a line where it happened: an operation is told once it ends, at the time it began. */
   const place = (line) => {
@@ -2034,22 +2885,36 @@ function drawActivity() {
     return line;
   };
 
+  const theEnd = (lines) => {
+    if (whole) {
+      return [
+        h("div", { class: "notice" }, h("p", {}, "This session has ended. This is what it left on disk."),
+          short.length > 0 && h("p", { class: "help" }, `The record is full before the end for: ${short.map((feed) => FEEDS[feed]).join(", ")}.`),
+          left > 0 && h("p", { class: "help" }, "All of it is read with ", h("code", {}, `sbx logs ${pid}`), ", from the folder of its project.")),
+        ...Object.entries(spoilt).map(([feed, reason]) => unread(`${FEEDS[feed]}: ${reason}`)),
+      ];
+    }
+    return h("div", { class: "notice" }, h("p", {}, "This session has ended.", lines > 0 && " What it did just before may be missing here."),
+      kept ? h("button", { class: "button", type: "button", onclick: () => drawPage() }, "Read all it did")
+        : noRecord());
+  };
+
   box.tell = () => {
     const read = Object.keys(after).length;
     const lines = log.children.length;
     box.el.hidden = tools.hidden = !lines && !read;
+    times.draw();
     const mute = Object.entries(silent).map(([feed, reason]) => `${FEEDS[feed]} (${reason})`);
     tally.replaceChildren(box.count());
     say(state,
       mute.length > 0 && !ended && h("div", { class: "notice bad" }, h("p", {}, `It did not answer for: ${mute.join(", ")}. It may be stopped or stuck, and is asked again.`)),
       unread(lost),
-      ended && h("div", { class: "notice" }, h("p", {}, "This session has ended.", lines > 0 && " What it did just before may be missing here."),
-        h("p", { class: "help" }, "If it ran with ", h("code", {}, "[observe] record"), ", ", h("code", {}, `sbx logs ${pid}`), " still reads what it did, from the folder of its project.")));
+      ended && theEnd(lines));
     const reasons = Object.entries(absent);
-    others.replaceChildren(...(reasons.length && !ended ? [
+    others.replaceChildren(...(reasons.length && (!ended || whole) ? [
       h("details", { class: "more", open: others.querySelector("details")?.open ?? !read },
-        h("summary", {}, read ? `${count(reasons.length, "other thing")} this session does not record` : "This session records nothing of what it does"),
-        h("dl", { class: "facts" }, reasons.map(([feed, reason]) => [h("dt", {}, FEEDS[feed]), h("dd", {}, coded(reason))]))),
+        h("summary", {}, read || whole ? `${count(reasons.length, "other thing")} this session ${ended ? "did" : "does"} not record` : "This session records nothing of what it does"),
+        h("dl", { class: "facts" }, reasons.map(([feed, reason]) => [h("dt", {}, FEEDS[feed] ?? "Traffic"), h("dd", {}, coded(reason), feed === "traffic" && h("div", {}, h("button", { class: "button", type: "button", onclick: () => goCapture(whose()) }, "Go to the setting")))]))),
     ] : []));
   };
 
@@ -2061,29 +2926,172 @@ function drawActivity() {
     which.replaceChildren(...["all", ...read].map((feed) => h("button", { type: "button", "aria-pressed": String(only === feed), onclick: () => { only = feed; drawWhich(); box.filter(); $(`[aria-pressed="true"]`, which).focus(); } }, FEEDS[feed] ?? "All")));
   };
 
-  keepAsking("journal", log, () => ({ pid, start, after }), (answer) => {
+  keepAsking("journal", log, () => ({ pid, start, project: projectOf(pid, start), after, traffic: keeps !== undefined }), (answer) => {
+    ({ ended, left } = answer);
+    kept = Boolean(answer.session?.did);
+    whole = kept && answer.feeds.length > 0;
+    if (whole) box.empty = "Nothing it did is in it.";
     for (const feed of answer.feeds) {
       delete absent[feed.name];
       delete silent[feed.name];
       if (feed.state === "read") after[feed.name] = feed.cursor;
       else if (feed.state === "absent") absent[feed.name] = feed.why;
       else if (feed.state === "silent") silent[feed.name] = feed.why;
+      else if (feed.state === "unreadable") spoilt[feed.name] = feed.why;
+      if (feed.cut) short.push(feed.name);
+    }
+    if (answer.traffic) {
+      if (answer.traffic === "off") absent.traffic = "not kept — `[network] capture` says how much of each request a session keeps";
+      keeps = ["headers", "bodies"].includes(answer.traffic);
+      if (keeps) for (const open of unopened) open();
+      unopened = [];
     }
     box.add(() => {
       const missed = answer.missed > 0 && gap(`${count(answer.missed, "event")} went by before this page could read ${answer.missed === 1 ? "it" : "them"}`, answer.missed);
       if (missed) place(Object.assign(missed, { at: answer.rows[0]?.at ?? log.lastElementChild?.at ?? 0 }));
       const lines = answer.rows.map((row) => place(lineOf(row)));
       return missed ? [missed, ...lines] : lines;
-    }, answer.left);
-    ({ ended } = answer);
+    }, left);
     lost = undefined;
-    head.update();
+    past = answer.session ?? past;
+    head.update(answer.session);
     drawWhich();
     box.tell();
     return ended;
   }, (why) => { lost = why; box.tell(); });
 
-  return h("section", { class: "activity" }, head.el, tools, box.el, tally, state, others);
+  return h("section", { class: "activity" }, head.el, tools, times.el, box.el, tally, state, others);
+}
+
+/** What is said of the last change of a file. */
+const CHANGES = { write: "Written", create: "Created or moved in", remove: "Deleted", rename: "Moved out" };
+
+/** A table of files. A row stays the same element from one reading to the next, and only what is new
+ * is put in: what a person selected in it, and what the keyboard is on, stay as they are. */
+function fileTable(label) {
+  const rows = new Map();
+  const body = h("tbody", {});
+  const when = (at) => {
+    const on = new Date(at);
+    const sameDay = on.toDateString() === new Date().toDateString();
+    return h("time", { datetime: on.toISOString() }, on.toLocaleString([], { ...(sameDay ? {} : { day: "numeric", month: "short" }), hour: "2-digit", minute: "2-digit", hourCycle: "h23" }));
+  };
+  return {
+    el: h("table", { class: "files", "aria-label": label },
+      h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "File"), h("th", { scope: "col" }, "Last change"))), body),
+    show(files) {
+      const shown = new Set(files.map(({ path }) => path));
+      for (const [path, { el }] of rows) if (!shown.has(path)) { el.remove(); rows.delete(path); }
+      files.forEach((file, i) => {
+        let row = rows.get(file.path);
+        if (!row) {
+          const change = h("td", {});
+          row = { el: h("tr", {}, h("th", { scope: "row" }, h("code", {}, file.path), file.later && h("small", {}, `Run by ${file.later}`)), change), change };
+          rows.set(file.path, row);
+        }
+        redraw(row.change, [file.change, file.at], () => [CHANGES[file.change] ?? file.change, " ", when(file.at)]);
+        if (body.children[i] !== row.el) body.insertBefore(row.el, body.children[i] ?? null);
+      });
+    },
+  };
+}
+
+/** The files a session wrote in its project, those that run later outside the sandbox first. */
+function drawFiles() {
+  const { pid, start } = route;
+  const head = sessionHead("Files written", "What it writes in the project, to read before you run any of it.", "What it wrote in the project, to read before you run any of it.");
+  /** The last change of each file, by its path. */
+  const files = new Map();
+  const after = {};
+  const words = h("input", { type: "search", placeholder: "Find a file", "aria-label": "Find a file", oninput: () => draw() });
+  const tally = h("p", { class: "hint", role: "status" });
+  const tools = h("div", { class: "tools", hidden: true }, tally, words);
+  const state = h("div", { class: "state", role: "status" });
+  const notes = h("div", {});
+  const [later, others, gone] = ["Read these first", "The files", "No longer there"].map(fileTable);
+  const first = h("section", { class: "wrote" }, h("h2", {}, "Read these first"), h("p", { class: "help" }, "By their names, something runs them later on your machine or with your secrets, with no sandbox around it."), later.el);
+  const othersTitle = h("h2", {});
+  const rest = h("section", { class: "wrote" }, othersTitle, others.el);
+  const leftTitle = h("summary", {});
+  const left = h("details", { class: "more" }, leftTitle, gone.el);
+  const unwatched = h("li", {});
+  /** What the list cannot hold, whatever is in it. */
+  const limits = h("details", { class: "more" },
+    h("summary", {}, "What this list does not tell"),
+    h("ul", {},
+      h("li", {}, "Any file runs when a command you type uses it: the ones named first are where to start, and not all there is to read."),
+      unwatched,
+      h("li", {}, "The project is watched, and not the session: what your editor or another session writes there is listed too."),
+      h("li", {}, "Every change is listed one by one with ", h("code", {}, `sbx fs logs ${pid}`), ", from the folder of the project.")));
+  const shown = h("div", {}, notes, first, rest, left, limits);
+  let feed;
+  let ended = false;
+  let kept = false;
+  /** Whether the list is of all its record holds, and not of what a page saw go by. */
+  let whole = false;
+  let most;
+  let more = false;
+  let missed = 0;
+  let lost;
+
+  const write = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  const draw = () => {
+    const text = words.value.trim().toLowerCase();
+    // A folder is told by the files in it.
+    const folders = new Set();
+    for (const path of files.keys()) for (let cut = path.lastIndexOf("/"); cut > 0 && !folders.has(path.slice(0, cut)); cut = path.lastIndexOf("/", cut - 1)) folders.add(path.slice(0, cut));
+    const all = [...files.values()].filter(({ path }) => !folders.has(path));
+    const fits = all.filter(({ path }) => path.toLowerCase().includes(text)).sort((a, b) => (a.path < b.path ? -1 : 1));
+    const parts = [fits.filter((file) => file.later), fits.filter((file) => !file.later && !file.gone), fits.filter((file) => file.gone)];
+    [later, others, gone].forEach((table, i) => table.show(parts[i]));
+    [first, rest, left].forEach((el, i) => { el.hidden = !parts[i].length; });
+    write(othersTitle, parts[0].length ? "The other files" : "The files");
+    write(leftTitle, `${count(parts[2].length, "file is", "files are")} no longer there`);
+    write(tally, `${fits.length === all.length ? "" : `${fits.length} of `}${count(all.length, "file")}`);
+    const read = "fs" in after || feed?.state === "read";
+    tools.hidden = !all.length;
+    limits.hidden = !read;
+    redraw(notes, [missed, feed?.cut, feed?.state, more, all.length > 0, fits.length > 0, ended, whole], () => [
+      missed > 0 && h("div", { class: "notice" }, h("p", {}, `${count(missed, "change")} went by before this page could read ${missed === 1 ? "it" : "them"}: a file may be missing here.`)),
+      feed?.cut && h("div", { class: "notice" }, h("p", {}, "The record is full before the end: what was written after that is not listed.")),
+      more && h("div", { class: "notice" }, h("p", {}, `Only ${count(most, "file")} are listed: those something runs later, then the latest ones.`)),
+      all.length > 0 && !fits.length && h("p", { class: "help" }, "No file matches."),
+      !all.length && read && h("div", { class: "notice" }, h("p", {}, ended ? "No file it wrote is recorded." : "Nothing yet. A file shows here once it is written.")),
+      feed?.state === "absent" && (!ended || whole) && h("div", { class: "notice" }, h("p", {}, `This session ${ended ? "did not record the files it wrote" : "does not record the files it writes"}.`), h("p", { class: "help" }, coded(feed.why))),
+    ]);
+    redraw(state, [feed, lost, ended, whole, kept, files.size > 0], () => [
+      feed?.state === "silent" && !ended && h("div", { class: "notice bad" }, h("p", {}, `It did not answer (${feed.why}). It may be stopped or stuck, and is asked again.`)),
+      feed?.state === "gone" && !ended && h("div", { class: "notice bad" }, h("p", {}, "The session does not tell what it writes any more: what comes next is not listed.")),
+      feed?.state === "unreadable" && unread(feed.why),
+      unread(lost),
+      ended && h("div", { class: "notice" }, h("p", {}, "This session has ended.", whole ? " This is what it left on disk." : files.size > 0 && " What it wrote just before may be missing here."),
+        !whole && (kept ? h("button", { class: "button", type: "button", onclick: () => drawPage() }, "Read all it wrote") : noRecord())),
+    ]);
+  };
+
+  keepAsking("written", shown, () => ({ pid, start, project: projectOf(pid, start), after }), (answer) => {
+    ({ ended, most } = answer);
+    kept = Boolean(answer.session?.did);
+    whole = kept && Boolean(answer.feed);
+    if (answer.feed?.state === "read" && !ended) after.fs = answer.feed.cursor;
+    // The cursor is not for the person.
+    feed = answer.feed && { ...answer.feed, cursor: undefined };
+    missed += answer.missed;
+    more ||= answer.more;
+    redraw(unwatched, answer.unwatched, () => ["Nothing is told of what is written under ", ...answer.unwatched.flatMap((name, i, all) => [i > 0 && (i === all.length - 1 ? " and " : ", "), h("code", {}, name)]), "."]);
+    for (const file of answer.files) files.set(file.path, file);
+    if (files.size > most) {
+      more = true;
+      const oldest = [...files.values()].filter((file) => !file.later).sort((a, b) => a.at - b.at);
+      for (const { path } of oldest.slice(0, files.size - most)) files.delete(path);
+    }
+    lost = undefined;
+    head.update(answer.session);
+    draw();
+    return ended;
+  }, (why) => { lost = why; draw(); });
+
+  return [head.el, state, tools, shown];
 }
 
 /** Writes text at the end of `log`, line by line. A carriage return has the line written again, as a
@@ -2120,8 +3128,8 @@ function lineWriter(log) {
 /** What a detached session prints, as text: a page has no terminal to act on the rest. */
 function drawOutput() {
   const { pid, start } = route;
-  const head = sessionHead("Output", "What it prints, as it comes.");
-  const box = lineBox(`What ${nameOf(pid)} prints`, () => true, "Nothing yet. What it prints shows here as it comes.");
+  const head = sessionHead("Output", "What it prints, as it comes.", "What it printed.");
+  const box = lineBox(`What ${nameOf(pid, start)} prints`, () => true, "Nothing yet. What it prints shows here as it comes.");
   const { log } = box;
   const tools = h("div", { class: "tools" }, box.find);
   const tally = h("div", { class: "tally" });
@@ -2129,32 +3137,385 @@ function drawOutput() {
   let from = null;
   let ended = false;
   let refused = false;
+  /** Whether what it printed is on disk, and whether some of it is not on this page. */
+  let kept = true;
+  let cut = false;
   let lost;
   const lines = lineWriter(log);
 
   box.tell = () => {
-    box.el.hidden = tools.hidden = (ended || refused) && !log.children.length;
+    box.el.hidden = tools.hidden = (!kept || refused) && !log.children.length;
     tally.replaceChildren(box.count());
     say(state,
       unread(lost),
       ended && h("div", { class: "notice" }, h("p", {}, "This session has ended."),
-        h("p", { class: "help" }, h("code", {}, `sbx session logs ${pid}`), " still reads what it printed.")));
+        !kept && h("p", { class: "help" }, "What it printed is not on this machine any more. Only a session that runs in the background leaves it there, and the latest hundred of them are kept."),
+        cut && h("p", { class: "help" }, "All of it is read with ", h("code", {}, `sbx session logs ${pid} --all`), ".")));
   };
 
-  keepAsking("output", log, () => ({ pid, start, from }), (answer) => {
+  keepAsking("output", log, () => ({ pid, start, project: projectOf(pid, start), from }), (answer) => {
+    ({ ended } = answer);
+    kept = answer.text !== null;
+    cut ||= answer.cut;
+    if (ended) box.empty = "It printed nothing.";
     box.add(() => {
       if (answer.cut) lines.skip();
-      return lines.write(answer.text);
+      return lines.write(answer.text ?? "");
     });
     from = answer.next;
-    ({ ended } = answer);
     lost = undefined;
-    head.update();
+    head.update(answer.session);
     box.tell();
     return ended;
   }, (why, no) => { lost = why; refused = no; box.tell(); });
 
   return h("section", { class: "activity" }, head.el, tools, box.el, tally, state);
+}
+
+// ---------------------------------------------------------------- the tasks of a session
+
+/** What a session says of a task, by the label it gives each, in the order they are drawn. */
+const TASK_FACTS = {
+  declared: "Runs", spawn: "May start", network: "Reaches", packages: "Tools", output: "Leaves files in",
+  timeout: "Time limit", max_output: "Output kept", stdout: "Its output", stderr: "Its errors", "declared in": "Declared in",
+};
+/** What is drawn in another way than as one of them. */
+const TASK_TOLD = ["operation", "description", "parameters", "credentials", "env_allow"];
+
+function drawTaskFacts({ facts, secrets }) {
+  const rows = facts.filter(([label]) => !TASK_TOLD.includes(label)).map(([label, value, from]) => {
+    const started = label.endsWith(" spawns") && `${label.slice(0, -" spawns".length)} may start`;
+    const hides = label === "stdout" || label === "stderr";
+    return { label, name: TASK_FACTS[label] ?? (started || label), code: ["declared", "output"].includes(label), from,
+      // A stream that is shown needs no word.
+      value: hides ? value === "hide" && "Hidden from whoever runs it" : label === "max_output" ? `${size(Number(value))} of each stream` : value };
+  }).filter(({ value }) => value);
+  const order = Object.keys(TASK_FACTS);
+  const place = ({ label }) => (order.includes(label) ? order.indexOf(label) : order.indexOf("spawn") + 0.5);
+  rows.sort((a, b) => place(a) - place(b));
+  return h("dl", { class: "facts reach" },
+    rows.map(({ name, value, code, from }) => [h("dt", {}, name), h("dd", {}, code ? h("code", {}, value) : value, from && h("span", { class: "from" }, ` (${from})`))]),
+    secrets.length > 0 && [h("dt", {}, "Secrets"), h("dd", {}, secrets.map(({ name, to, description }) => h("div", {}, h("code", {}, name), to ? `, added to its requests to ${to}` : ", in its environment", description && `. ${description}`)))]);
+}
+
+/** A form that runs the task `name` of the session `about` with what is typed in it, then has `ran`
+ * shown its number. Any value may be a secret: it is held by its field alone. */
+function drawTaskForm(about, name, { params, env }, ran) {
+  const failed = h("div", { role: "status" });
+  const submits = (e) => {
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    form.requestSubmit();
+  };
+  const draw = (params, kind) => params.map(({ name: param, choices, pattern, default: held }) => {
+    const id = freshId();
+    const needed = kind === "params" && held === null;
+    const input = choices
+      ? h("select", { id, required: needed }, needed && h("option", { value: "" }, "Choose one"), choices.map((choice, i) => h("option", { value: i, selected: choice === held }, choice || "Nothing")))
+      : h("textarea", { id, class: "mono grows", rows: 1, required: needed, autocomplete: "off", autocapitalize: "off", spellcheck: "false", value: held ?? "", "aria-describedby": pattern ? `${id}-help` : null, onkeydown: submits });
+    // A field left as it was is not sent, and the task then takes its default.
+    const given = () => {
+      const value = choices ? choices[input.value] : input.value;
+      return value === (held ?? "") && !needed ? [] : [[param, value]];
+    };
+    return { kind, given, typed: !choices, el: h("div", { class: "field" },
+      h("div", { class: "field-head" }, h("label", { for: id }, param), needed && h("span", { class: "needed" }, "has to be filled")), input,
+      pattern && h("p", { class: "hint", id: `${id}-help` }, "It has to match ", h("code", {}, pattern), ".")) };
+  });
+  const fields = [...draw(params, "params"), ...draw(env.map((name) => ({ name, default: "" })), "env")];
+  const of = (kind) => fields.filter((field) => field.kind === kind);
+  const form = h("form", { onsubmit: async (e) => {
+    e.preventDefault();
+    const go = $("button", form);
+    go.disabled = true;
+    failed.replaceChildren();
+    try {
+      const [params, env] = ["params", "env"].map((kind) => Object.fromEntries(of(kind).flatMap(({ given }) => given())));
+      const { id } = await call("invoke", { ...about, task: name, params, env });
+      await ran(id);
+    } catch (error) {
+      failed.replaceChildren(unread(error.message));
+    }
+    go.disabled = false;
+  } },
+  params.length > 0 && h("div", { class: "fields" }, of("params").map(({ el }) => el)),
+  env.length > 0 && [h("h3", {}, "Variables it accepts"), h("p", { class: "help" }, "One left empty is not set."), h("div", { class: "fields" }, of("env").map(({ el }) => el))],
+  h("div", { class: "row end" }, fields.some(({ typed }) => typed) && h("p", { class: "hint" }, "Shift+Enter starts a new line."), h("button", { class: "button primary" }, "Run it")),
+  failed);
+  return form;
+}
+
+/** What a run left of one of its streams, of which only the end is drawn when it is long. */
+function drawLeft(label, stream, all) {
+  if (!stream) return h("p", { class: "help" }, `${label}: hidden by what declares the task.`);
+  if (!stream.text) return null;
+  const lines = stream.text.split("\n");
+  const cut = stream.cut || lines.length > LINES_MAX;
+  const log = h("div", { class: "diff journal printed", role: "group", "aria-label": label, tabindex: 0 });
+  lineWriter(log).write(lines.slice(-LINES_MAX).join("\n"));
+  return [h("h3", {}, label), cut && h("p", { class: "help" }, "Only its end is here. All of it is read with ", h("code", {}, all), "."), log];
+}
+
+/** The tasks a running session offers, and their runs. */
+function drawTasks() {
+  const { pid, start } = route;
+  const about = { pid, start };
+  const head = sessionHead("Tasks", "What it may have run by name, each time in a sandbox of its own. You can run one as well.", "What it could have run by name.");
+  const offers = h("div", { class: "entries" }, h("p", { class: "help" }, "Reading its tasks…"));
+  const runs = h("div", { class: "entries" });
+  const none = h("p", { class: "help" }, "None yet. Each run shows here, whoever asks for it.");
+  const earlier = h("p", { class: "hint", hidden: true });
+  const state = h("div", { class: "state", role: "status" });
+  const rows = new Map();
+  /** The runs asked for here, whose end is told. */
+  const mine = new Set();
+
+  const offer = ({ name, description, missing }) => {
+    const inside = h("div", { class: "inside" });
+    const read = async () => {
+      inside.replaceChildren(h("p", { class: "help" }, "Reading what it takes…"));
+      try {
+        const task = await call("task", { ...about, task: name });
+        inside.replaceChildren(...[
+          missing && h("div", { class: "notice" }, h("p", {}, "It fails until the tools it needs are installed: ", h("code", {}, missing), ".")),
+          drawTaskFacts(task),
+          drawTaskForm(about, name, task, ran),
+        ].filter(Boolean));
+      } catch (e) {
+        inside.replaceChildren(unread(e.message), h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: read }, "Read again")));
+      }
+    };
+    // Once: what is typed in it stays when it is folded.
+    const el = h("details", { class: "entry", ontoggle: (e) => { if (e.target === el && el.open && !inside.children.length) read(); } },
+      h("summary", {}, h("b", {}, name), h("span", { class: "about" }, description)), inside);
+    return el;
+  };
+
+  const readOffers = async () => {
+    try {
+      const { tasks } = await call("tasks", about);
+      offers.replaceChildren(...tasks.map(offer));
+      if (tasks.length === 1) offers.firstElementChild.open = true;
+    } catch (e) {
+      // What asks for the runs says that there is nothing to read here.
+      offers.replaceChildren(...(e.status === 409 ? [] : [unread(e.message), h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: readOffers }, "Read again"))]));
+    }
+  };
+
+  /** How a run goes, or went. */
+  const how = (run) => {
+    if (!run.state) return run.stopping ? "Stopping" : `Running for ${run.for}`;
+    if (run.state === "refused") return "Refused";
+    return `${{ finished: run.exit === 0 ? "Done in" : `Failed with ${run.exit} in`, stopped: "Stopped after", "timed out": "Out of time after" }[run.state]} ${run.for}`;
+  };
+  const result = async (row, inside) => {
+    const { run } = row;
+    inside.replaceChildren(h("p", { class: "help" }, "Reading what it left…"));
+    try {
+      const left = await call("result", { ...about, id: run.id });
+      const all = `sbx task result ${run.id} --session ${pid}`;
+      const printed = [drawLeft("What it printed", left.stdout, all), drawLeft("Its errors", left.stderr, all)];
+      inside.replaceChildren(...[
+        left.error && h("p", { class: "help" }, coded(left.error)),
+        !left.error && !printed.some(Boolean) && h("p", { class: "help" }, "It printed nothing."),
+        !left.error && printed,
+        left.truncated && h("p", { class: "help" }, "It printed more than its task keeps, and the rest is lost."),
+        left.redacted > 0 && h("p", { class: "help" }, `${count(left.redacted, "secret value was", "secret values were")} taken out of it.`),
+        left.output && h("p", { class: "help" }, `It left ${size(left.output.bytes)} in `, h("code", {}, left.output.path), ", as its session sees it."),
+        left.refused.length > 0 && h("div", { class: "notice" }, h("p", {}, "It was kept from starting:"), h("ul", {}, left.refused.map(({ caller, target }) => h("li", {}, h("code", {}, target), caller && [", asked for by ", h("code", {}, caller)])))),
+      ].flat(Infinity).filter(Boolean));
+    } catch (e) {
+      inside.replaceChildren(unread(e.message), h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: () => row.draw() }, "Read again")));
+    }
+  };
+  const halt = async (button, { id, task }) => {
+    if (!(await ask(`Stop this run of ${task}?`, "It ends where it is. What it printed so far is kept.", "Stop it"))) return;
+    button.disabled = true;
+    try {
+      const { now } = await call("halt", { ...about, id });
+      toast({ stopped: `Stopped ${task}`, stopping: `${task} is asked to stop`, finished: `${task} had already ended` }[now]);
+    } catch (error) {
+      button.disabled = false;
+      inform("It was not stopped", [error.message]);
+    }
+    await read();
+  };
+  const runRow = () => {
+    const says = h("span", { class: "about" });
+    const inside = h("div", { class: "inside" });
+    const [task, id] = [h("b", {}), h("span", { class: "no" })];
+    const row = {
+      el: h("details", { class: "entry", ontoggle: (e) => { if (e.target === row.el && row.el.open) row.draw(); } }, h("summary", {}, task, id, says), inside),
+      draw() {
+        const { run } = row;
+        if (run.state === "refused") inside.replaceChildren(h("p", {}, "It did not run: ", coded(run.refused), "."));
+        else if (!run.detached) inside.replaceChildren(h("p", { class: "help" }, "It was asked for in the sandbox, which is given what it prints."));
+        else if (!run.state) inside.replaceChildren(h("p", { class: "help" }, "What it prints is read here once it is over."));
+        else return result(row, inside);
+        if (!run.state) inside.append(h("div", { class: "row end" }, h("button", { class: "button danger", type: "button", onclick: (e) => halt(e.target, run) }, "Stop it")));
+      },
+      take(run) {
+        const was = row.run;
+        row.run = run;
+        const told = [how(run), run.state && ago((Date.now() - run.at) / 1000)].filter(Boolean).join(", ");
+        if (says.textContent !== told) says.textContent = told;
+        says.classList.toggle("bad", Boolean(run.state) && (run.state !== "finished" || run.exit !== 0));
+        if (!was) { task.textContent = visible(run.task); id.textContent = run.id === null ? "" : `#${run.id}`; }
+        if (was?.state === run.state) return;
+        if (was && row.el.open) row.draw();
+        if (was && mine.has(run.id)) toast(`${run.task}: ${how(run).toLowerCase()}`);
+      },
+    };
+    return row;
+  };
+
+  const take = (answer) => {
+    head.update();
+    if (answer.ended) {
+      offers.replaceChildren(h("p", { class: "help" }, "They went with it."));
+      say(state, h("div", { class: "notice" }, h("p", {}, "This session has ended.")));
+      return true;
+    }
+    // By its number, which it was given as it started, a run keeps its place when it is over. A
+    // request that was given none comes after the ones it was refused after.
+    let last = 0;
+    const placed = [...answer.over].reverse().map((run) => {
+      last = Math.max(last, run.id ?? 0);
+      return { run, key: run.id ?? `refused-${run.entry}`, place: run.id ?? last + 0.5 };
+    });
+    placed.push(...answer.running.map((run) => ({ run, key: run.id, place: run.id })));
+    placed.sort((a, b) => b.place - a.place || b.run.entry - a.run.entry);
+    const kept = new Set(placed.map(({ key }) => key));
+    for (const [key, { el }] of rows) if (!kept.has(key)) { el.remove(); rows.delete(key); }
+    placed.forEach(({ run, key }, i) => {
+      if (!rows.has(key)) rows.set(key, runRow());
+      const row = rows.get(key);
+      row.take(run);
+      if (runs.children[i] !== row.el) runs.insertBefore(row.el, runs.children[i] ?? null);
+    });
+    none.hidden = placed.length > 0;
+    earlier.hidden = !answer.earlier;
+    earlier.textContent = `${count(answer.earlier, "earlier run")} not shown.`;
+    say(state);
+    return false;
+  };
+  const read = async () => take(await call("invocations", about));
+  /** Show the run that was just asked for. */
+  const ran = async (id) => {
+    mine.add(id);
+    await read();
+    const row = rows.get(id);
+    if (!row) return;
+    row.el.open = true;
+    $("summary", row.el).focus({ preventScroll: true });
+    row.el.scrollIntoView({ block: "nearest" });
+  };
+
+  readOffers();
+  keepAsking("invocations", runs, () => about, take, (why) => {
+    none.hidden = true;
+    say(state, unread(why));
+  });
+  return h("section", { class: "tasks" }, head.el, state,
+    h("div", { class: "two" },
+      h("div", {}, h("h2", {}, "What it offers"), offers),
+      h("div", {}, h("h2", {}, "Runs"), none, runs, earlier)));
+}
+
+// ---------------------------------------------------------------- where the project connected
+
+/** What became of a request, by the name its count has, in the order they are drawn. */
+const DECIDED = { allow: "Allowed", deny: "Refused", blocked: "Stopped" };
+const requestsOf = (row) => Object.keys(DECIDED).reduce((sum, what) => sum + row[what], 0);
+
+/** Every address the sandboxes of the project asked for, with how often each was let through. */
+function drawConnections() {
+  const shown = h("div", {});
+  const status = h("div", { role: "status" });
+  const apps = h("select", { "aria-label": "Whose connections", onchange: () => { app = apps.value; read(); } });
+  const words = h("input", { type: "search", placeholder: "Find an address", "aria-label": "Find an address", oninput: () => draw() });
+  const refused = h("input", { type: "checkbox", onchange: () => draw() });
+  const tools = h("div", { class: "tools", hidden: true }, apps, h("label", { class: "switch" }, refused, "Refused or stopped only"), words);
+  const again = h("button", { class: "button", type: "button", onclick: () => read() }, "Read again");
+  const clear = h("button", { class: "button danger", type: "button", hidden: true, onclick: () => forget() }, "Clear the counters");
+  let app = "";
+  let told;
+  let turn = 0;
+
+  // The project a file counts for is told in the file, so one that cannot be read may be of this one.
+  const missed = () => told.unread.length > 0 && h("div", { class: "notice bad missed" },
+    h("p", {}, "These files could not be read. What they count may be of this project, and is not shown."),
+    h("ul", {}, told.unread.map((file) => h("li", {}, file))));
+
+  const line = (name, row, most) => {
+    const bar = h("span", { class: "parts", "aria-hidden": "true" }, Object.keys(DECIDED).filter((what) => row[what]).map((what) => h("i", { class: what })));
+    bar.style.setProperty("--part", `${(100 * requestsOf(row)) / most}%`);
+    [...bar.children].forEach((part) => part.style.setProperty("--of", row[part.className]));
+    const to = `https://${name.includes(":") ? `[${name}]` : name}`;
+    const check = row !== told.others && row.deny > 0 && h("a", { class: "check", "aria-label": `Check it: ${name}`, href: `#/checks/site/${enc(app || "-")}/${enc(to)}` }, "Check it");
+    return h("tr", {}, h("th", { scope: "row" }, name, check && " ", check), h("td", {}, bar), Object.keys(DECIDED).map((what) => h("td", { "data-of": what, "data-none": row[what] === 0 }, row[what].toLocaleString())));
+  };
+  const draw = () => {
+    const text = words.value.trim().toLowerCase();
+    const rows = told.hosts.filter((row) => row.host.toLowerCase().includes(text) && (!refused.checked || row.deny + row.blocked > 0));
+    const most = Math.max(1, ...told.hosts.map(requestsOf), told.others ? requestsOf(told.others) : 0);
+    const others = told.others && !text && (!refused.checked || told.others.deny + told.others.blocked > 0);
+    say(status, h("p", { class: "hint" }, rows.length === told.hosts.length ? count(told.hosts.length, "address", "addresses") : `${rows.length} of ${count(told.hosts.length, "address", "addresses")}`,
+      `, ${count([...told.hosts, told.others].filter(Boolean).reduce((sum, row) => sum + requestsOf(row), 0), "request")} in all.`));
+    shown.replaceChildren(...[
+      missed(),
+      rows.length + Boolean(others) > 0 && h("table", { class: "counts" },
+        h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Address"), h("td", {}), Object.values(DECIDED).map((label) => h("th", { scope: "col" }, label)))),
+        h("tbody", {}, rows.map((row) => line(row.host, row, most)), others && line("Other addresses", told.others, most))),
+      others && h("p", { class: "hint" }, "Past a number of addresses, the ones that follow are counted together."),
+      h("p", { class: "hint" }, "Refused is by a rule, or by you. Stopped is by a guard of sbx, whatever the rules allow: an address of a private network, a secret on its way out, a request made for another host than the one it was sent to."),
+      told.resolutions > 0 && h("p", { class: "hint" }, `${count(told.resolutions, "name was", "names were")} looked up beside them, which is no connection.`),
+    ].filter(Boolean));
+  };
+  const read = async () => {
+    const mine = ++turn;
+    try {
+      const answer = await call("counts", { project, app: app || undefined });
+      if (mine !== turn) return;
+      told = answer;
+    } catch (error) {
+      if (mine !== turn) return;
+      tools.hidden = clear.hidden = true;
+      shown.replaceChildren(unread(error.message));
+      return;
+    }
+    // The app the list is on stays the one chosen when nothing is counted for it any more.
+    const names = new Set(["", ...told.apps, app]);
+    apps.replaceChildren(...[...names].map((name) => h("option", { value: name, selected: name === app }, name || "Every session")));
+    apps.hidden = names.size === 1;
+    const none = !told.hosts.length && !told.others && !told.resolutions;
+    tools.hidden = none && !app;
+    clear.hidden = none;
+    if (!none) return draw();
+    status.replaceChildren();
+    shown.replaceChildren(missed() || "", h("div", { class: "notice" },
+      h("p", {}, app ? `Nothing is counted for ${app}.` : "Nothing is counted for this project yet."),
+      h("p", { class: "help" }, "A session is counted when rules decide where it connects, unless ", h("a", { href: `${linkTo({ kind: "project" }, "network")}/network.stats` }, "the count is turned off"), ".")));
+  };
+  const forget = async () => {
+    const sure = await ask(app ? `Clear what is counted for ${app}?` : "Clear what is counted for this project?",
+      ["The counts of the sessions that ended go for good. A session that runs keeps its own, and they show here again at its next request."], "Clear them");
+    if (!sure) return;
+    try {
+      const { done, kept } = await call("clear", { project, app: app || undefined });
+      await read();
+      if (kept.length) return inform("These files could not be cleared", kept);
+      toast(done ? "The counters are cleared" : "They are being written by a launch, and are cleared once it is done", !done);
+    } catch (error) {
+      inform("The counters were not cleared", [error.message]);
+    }
+  };
+  read();
+  return [
+    h("div", { class: "titled" }, h("h1", {}, "Connections"), h("div", { class: "row" }, again, clear)),
+    h("p", { class: "lead" }, "Every address the sandboxes of this project asked for, and how often each was let through."),
+    tools, status, shown,
+  ];
 }
 
 // ---------------------------------------------------------------- a command run here
@@ -2176,19 +3537,417 @@ function followRun(name, id, box, take, fail) {
   }, fail);
 }
 
-/** Be done with the run `id`: `href` is then the page for another. */
-async function leaveRun(id, href) {
-  await call("leave", { id });
-  history.replaceState(null, "", href);
-  route = readRoute();
-  await drawPage();
+/** Turn the page to `href` once `answer` has come, unless the person went to another meanwhile. */
+async function turnTo(href, answer) {
+  const from = location.hash;
+  await answer;
+  // What was run may have added or removed what the menu counts.
+  await readOverview().catch(() => {});
+  if (location.hash === from) {
+    history.replaceState(null, "", href);
+    route = readRoute();
+    await drawPage();
+  }
   listen();
 }
+
+/** Be done with the run `id`, after what there is to do `first`: `href` is then the page for another. */
+const leaveRun = (id, href, first) => turnTo(href, Promise.resolve(first?.()).then(() => call("leave", { id })));
+
+// ---------------------------------------------------------------- a terminal
+
+/** The keys that move, by the letter a terminal sends for each. */
+const MOVES = { ArrowUp: "A", ArrowDown: "B", ArrowRight: "C", ArrowLeft: "D", End: "F", Home: "H", F1: "P", F2: "Q", F3: "R", F4: "S" };
+/** The other keys with no character, by the number a terminal sends for each. */
+const NUMBERED = { Insert: 2, Delete: 3, PageUp: 5, PageDown: 6, F5: 15, F6: 17, F7: 18, F8: 19, F9: 20, F10: 21, F12: 24 };
+/** The characters that Ctrl makes a control of, and that are no letter. */
+const CONTROL_KEYS = { " ": 0, "@": 0, "2": 0, "[": 27, "3": 27, "\\": 28, "4": 28, "]": 29, "5": 29, "^": 30, "6": 30, "_": 31, "/": 31, "7": 31, "?": 127, "8": 127 };
+
+/** What a terminal sends for the key `e`, whose arrows are the ones of an `application` when it asked
+ * for them. Nothing for a key whose character the field receives, or that the browser is to have. */
+function keySent(e, application) {
+  if (e.isComposing || e.metaKey || e.getModifierState?.("AltGraph")) return undefined;
+  const { key, shiftKey: shift, altKey: alt, ctrlKey: ctrl } = e;
+  const held = 1 + shift + 2 * alt + 4 * ctrl;
+  if (key in MOVES) {
+    if (held > 1) return `\x1b[1;${held}${MOVES[key]}`;
+    return `\x1b${application || key.startsWith("F") ? "O" : "["}${MOVES[key]}`;
+  }
+  if (key in NUMBERED) return `\x1b[${NUMBERED[key]}${held > 1 ? `;${held}` : ""}~`;
+  const escape = alt ? "\x1b" : "";
+  switch (key) {
+    // A new line that is not the end of what is typed is the same key with Alt, which is what the
+    // programs that tell the two apart read.
+    case "Enter": return shift || alt ? "\x1b\r" : "\r";
+    case "Tab": return shift ? "\x1b[Z" : ctrl ? undefined : `${escape}\t`;
+    case "Backspace": return escape + (ctrl ? "\b" : "\x7f");
+    case "Escape": return `${escape}\x1b`;
+  }
+  if (key.length !== 1 || (ctrl && shift && key !== "_" && key !== "?" && key !== "@" && key !== "^")) return undefined;
+  if (ctrl) {
+    const letter = key.toLowerCase();
+    // The browser pastes, and what it pastes is sent.
+    if (letter === "v") return undefined;
+    const code = letter >= "a" && letter <= "z" ? letter.charCodeAt(0) - 96 : CONTROL_KEYS[key];
+    return code === undefined ? undefined : escape + String.fromCharCode(code);
+  }
+  // A keyboard that writes another character with Alt means that character.
+  return alt && key >= " " && key <= "~" ? escape + key : undefined;
+}
+
+/** What a terminal sends for a move of the mouse on the cell at `row` and `column`. */
+function mouseSent(e, button, row, column, released) {
+  const held = 4 * e.shiftKey + 8 * e.altKey + 16 * e.ctrlKey;
+  return `\x1b[<${button + held};${column + 1};${row + 1}${released ? "m" : "M"}`;
+}
+
+/** What a terminal sends for `text` that is pasted, which a program that asked for it is told from
+ * what is typed. The end of that mark in the text itself would have the rest taken for keys. */
+function pasted(text, marked) {
+  const lines = text.replace(/\r?\n/g, "\r");
+  return marked ? `\x1b[200~${lines.replaceAll("\x1b[201~", "")}\x1b[201~` : lines;
+}
+
+/** The colour `of` a character: the sixteen of the page, the cube and the greys, or one given whole. */
+function colourOf(of) {
+  if (typeof of !== "number") return of;
+  if (of < 16) return `var(--t${of})`;
+  if (of >= 232) { const grey = 8 + 10 * (of - 232); return `rgb(${grey} ${grey} ${grey})`; }
+  const part = (n) => (n ? 55 + 40 * n : 0);
+  const at = of - 16;
+  return `rgb(${part(Math.floor(at / 36))} ${part(Math.floor(at / 6) % 6)} ${part(at % 6)})`;
+}
+const MARKS = [[1, "bold"], [2, "faint"], [4, "italic"], [8, "underlined"], [32, "hidden"], [64, "struck"]];
+
+/** A part of a line of a terminal: its text, its colours and marks, and the columns it is held to. */
+function runOf([text, style, columns]) {
+  if (!style && !columns) return document.createTextNode(visible(text));
+  const run = h("span", {}, text);
+  if (style) {
+    const [ink, ground, marks] = style;
+    const reversed = marks & 16;
+    let [front, back] = reversed ? [ground ?? "var(--stone)", ink ?? "var(--stone-ink)"] : [ink, ground];
+    // The sixteen are light enough to be read on stone, so what is written on one of them in the
+    // light of the text, or in none, is written in stone.
+    const light = (of) => of === null || of === 7 || of === 15 || of === "var(--stone-ink)";
+    if (typeof back === "number" && back < 16 && back % 8 && light(front)) front = "var(--stone)";
+    if (front !== null) run.style.color = colourOf(front);
+    if (back !== null) run.style.background = colourOf(back);
+    for (const [mark, name] of MARKS) if (marks & mark) run.classList.add(name);
+  }
+  if (columns) {
+    run.classList.add("held");
+    run.style.width = `${columns}ch`;
+  }
+  return run;
+}
+
+/** Whether the terminal has the window to itself. */
+const isFull = () => "full" in document.documentElement.dataset;
+/** Give the terminal the whole window, or the page its place back. It is given the whole screen too
+ * where the browser can leave Escape to the program: anywhere else that key would end it. */
+async function fill(on) {
+  if (on === isFull()) return;
+  document.documentElement.toggleAttribute("data-full", on);
+  terminalHead?.();
+  if (!on) {
+    navigator.keyboard?.unlock?.();
+    if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+    return;
+  }
+  if (!navigator.keyboard?.lock) return;
+  // Refused, it is the window alone that is filled.
+  await navigator.keyboard.lock(["Escape"]).then(() => document.documentElement.requestFullscreen()).catch(() => {});
+}
+document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement) fill(false); });
+
+/** The terminal `id`, for as long as it is on the page. */
+function drawTerminal() {
+  const id = Number(route.id);
+  const title = h("h1", {}, "Terminal");
+  const lead = h("p", { class: "lead" }, "Opening it.");
+  const buttons = h("div", { class: "row" });
+  const state = h("div", { class: "state", role: "status" });
+  const past = h("div", { class: "past" });
+  const sheet = h("div", { class: "sheet" });
+  const cursor = h("i", { class: "cursor", "aria-hidden": "true", hidden: true });
+  const hint = h("p", { class: "hint", id: freshId() }, h("kbd", {}, "Ctrl Shift ↑"), " leaves the terminal for the page, ", h("kbd", {}, "Ctrl Shift F"), " gives it the whole screen.");
+  const field = h("textarea", { class: "keys", "aria-label": "Type in the terminal", "aria-describedby": hint.id, autocomplete: "off", autocapitalize: "off", autocorrect: "off", spellcheck: "false", rows: 1 });
+  // The keys a touch keyboard has not.
+  const press = (label, name, sent) => h("button", { class: "button", type: "button", "aria-label": name, onclick: () => { toEnd(); type(sent()); field.focus({ preventScroll: true }); } }, label);
+  const arrow = (letter) => () => `\x1b${now.arrows ? "O" : "["}${letter}`;
+  const touch = h("div", { class: "row touch", role: "group", "aria-label": "Keys" },
+    press("Esc", "Escape", () => "\x1b"), press("Tab", "Tab", () => "\t"), press("Ctrl C", "Control C", () => "\x03"),
+    press("↑", "Up", arrow("A")), press("↓", "Down", arrow("B")), press("←", "Left", arrow("D")), press("→", "Right", arrow("C")));
+  const probe = h("span", { class: "probe", "aria-hidden": "true" }, "0".repeat(100));
+  const box = h("div", { class: "terminal", role: "group", "aria-label": "Terminal" }, past, h("div", { class: "screen" }, sheet, cursor, field), probe);
+
+  let now = { seen: 0, past: { next: 0 }, mouse: 0 };
+  let over = false;
+  let lost;
+  let bells;
+
+  // ---- what is typed goes one call after another, in the order it was typed
+  let typing = "";
+  let sending = false;
+  const type = async (text) => {
+    if (over || !text) return;
+    typing += text;
+    if (sending) return;
+    sending = true;
+    while (typing) {
+      const part = typing;
+      typing = "";
+      try {
+        await call("type", { id, text: part });
+      } catch (e) {
+        typing = "";
+        if (!over) tell(e.message);
+      }
+    }
+    sending = false;
+  };
+  const chosen = () => { const of = getSelection(); return !of.isCollapsed && box.contains(of.anchorNode) ? of.toString() : ""; };
+  const copy = () => { navigator.clipboard.writeText(chosen()).then(() => getSelection().removeAllRanges(), () => toast("The browser did not let it be copied.")); };
+
+  field.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && e.shiftKey && e.key === "ArrowUp") { e.preventDefault(); e.stopPropagation(); $("a, button", buttons)?.focus(); return; }
+    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "f") { e.preventDefault(); e.stopPropagation(); fill(!isFull()); return; }
+    if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "c" && chosen()) { e.preventDefault(); copy(); return; }
+    const sent = over ? undefined : keySent(e, now.arrows);
+    // What the program reads is not for the page: Ctrl+K and Escape have a meaning in both.
+    if (!over) e.stopPropagation();
+    if (sent === undefined) return;
+    e.preventDefault();
+    toEnd();
+    type(sent);
+  });
+  // A character comes by the field, which composes the ones made of several keys.
+  const written = () => { const text = field.value; field.value = ""; type(text.replace(/\n/g, "\r")); };
+  field.addEventListener("input", (e) => { if (!e.isComposing) { toEnd(); written(); } });
+  field.addEventListener("compositionend", written);
+  field.addEventListener("paste", (e) => { e.preventDefault(); toEnd(); type(pasted(e.clipboardData.getData("text"), now.paste)); });
+  for (const [event, sent] of [["focus", "\x1b[I"], ["blur", "\x1b[O"]]) field.addEventListener(event, () => { box.classList.toggle("on", event === "focus"); if (now.focus) type(sent); });
+
+  // ---- the mouse is the program's when it asks for it, and the person's with Shift
+  const cellAt = (e) => {
+    const { left, top, width, height } = sheet.getBoundingClientRect();
+    const at = (from, size, count) => Math.max(0, Math.min(count - 1, Math.floor((from / size) * count)));
+    return [at(e.clientY - top, height, now.height), at(e.clientX - left, width, now.columns)];
+  };
+  let button;
+  let last = "";
+  box.addEventListener("mousedown", (e) => {
+    if (e.target === box && e.offsetX > box.clientWidth) return;
+    if (!now.mouse || e.shiftKey || over) return;
+    e.preventDefault();
+    field.focus({ preventScroll: true });
+    button = e.button;
+    type(mouseSent(e, button, ...cellAt(e)));
+  });
+  box.addEventListener("mousemove", (e) => {
+    if (!now.mouse || now.mouse === 1000 || over || (e.shiftKey && button === undefined)) return;
+    if (button === undefined && now.mouse !== 1003) return;
+    const sent = mouseSent(e, 32 + (button ?? 3), ...cellAt(e));
+    if (sent !== last) type(sent);
+    last = sent;
+  });
+  const released = (e) => {
+    if (!box.isConnected) return removeEventListener("mouseup", released);
+    if (button !== undefined && now.mouse) type(mouseSent(e, button, ...cellAt(e), true));
+    button = undefined;
+  };
+  addEventListener("mouseup", released);
+  box.addEventListener("contextmenu", (e) => { if (now.mouse && !e.shiftKey && !over) e.preventDefault(); });
+  // A click that chose no text is for typing.
+  box.addEventListener("click", () => { if (!chosen()) field.focus({ preventScroll: true }); });
+  let turned = 0;
+  box.addEventListener("wheel", (e) => {
+    if (over || e.shiftKey || !(now.mouse || now.whole)) return;
+    e.preventDefault();
+    turned += e.deltaMode === 1 ? e.deltaY : e.deltaY / (sheet.offsetHeight / now.height);
+    const lines = Math.trunc(turned);
+    if (!lines) return;
+    turned -= lines;
+    const up = lines < 0;
+    const once = now.mouse ? mouseSent(e, up ? 64 : 65, ...cellAt(e)) : `\x1b${now.arrows ? "O" : "["}${up ? "A" : "B"}`;
+    type(once.repeat(Math.min(Math.abs(lines), now.height)));
+  }, { passive: false });
+
+  // ---- its size is the one of its place on the page
+  let fitted = "";
+  const fit = async () => {
+    const wide = probe.getBoundingClientRect().width / 100;
+    const high = probe.getBoundingClientRect().height;
+    const style = getComputedStyle(box);
+    const room = (of, ...sides) => of - sides.reduce((sum, side) => sum + parseFloat(style[side]), 0);
+    const columns = Math.floor(room(box.clientWidth, "paddingLeft", "paddingRight") / wide);
+    const rows = Math.floor(room(box.clientHeight, "paddingTop", "paddingBottom") / high);
+    if (!(columns > 1 && rows > 0) || over || fitted === `${columns} ${rows}`) return;
+    fitted = `${columns} ${rows}`;
+    await call("fit", { id, columns, rows }).catch(() => { fitted = ""; });
+  };
+  let resizing;
+  const resized = new ResizeObserver(() => { clearTimeout(resizing); resizing = setTimeout(() => { if (box.isConnected) { fit(); if (!away) toEnd(); } }, 60); });
+  resized.observe(box);
+  // The width of a character changes without the box, when its font comes or is made larger.
+  resized.observe(probe);
+
+  // ---- the last line stays in view until the person scrolls up from it
+  let away = false;
+  const latest = h("button", { class: "button latest", type: "button", hidden: true, onclick: () => { toEnd(); field.focus({ preventScroll: true }); } }, "Back to the end");
+  const toEnd = () => { box.scrollTop = box.scrollHeight; away = false; latest.hidden = true; };
+  box.addEventListener("scroll", () => { away = box.scrollHeight - box.scrollTop - box.clientHeight > 4; latest.hidden = !away; });
+
+  const tell = (why) => { lost = why; say(state, unread(lost), over && ended()); };
+  const line = (runs) => h("div", {}, runs.map(runOf));
+  const drawPast = ({ first, from, next, lines }) => {
+    const had = now.past.next;
+    // Lines went by that this page was not given, or it is a page loaded anew.
+    if (from > had) past.replaceChildren();
+    past.append(...lines.map(line));
+    while (past.children.length > next - first) past.firstElementChild.remove();
+  };
+  const draw = (next) => {
+    drawPast(next.past);
+    while (sheet.children.length > next.height) sheet.lastElementChild.remove();
+    while (sheet.children.length < next.height) sheet.append(h("div", {}));
+    for (const [at, runs] of next.rows) sheet.children[at].replaceChildren(...runs.map(runOf));
+    // The rows a program that has ended left blank would hide what is above them.
+    while (next.over && sheet.lastElementChild && !sheet.lastElementChild.textContent.trim()) sheet.lastElementChild.remove();
+    past.hidden = next.whole;
+    box.style.setProperty("--columns", next.columns);
+    cursor.hidden = !next.cursor || Boolean(next.over);
+    if (next.cursor) {
+      const [row, column] = next.cursor;
+      box.style.setProperty("--row", row);
+      box.style.setProperty("--column", column);
+    }
+    if (bells !== undefined && next.bells > bells) { box.classList.remove("rung"); requestAnimationFrame(() => box.classList.add("rung")); }
+    bells = next.bells;
+    now = next;
+    if (!away) toEnd();
+  };
+
+  /** What can be done with it, which changes when its session is listed and when it ends. */
+  let about;
+  const drawAbout = () => {
+    const { project: at, of, what, title: named } = now;
+    if (!of) return;
+    const session = sessionOf(of.session ?? now.pid);
+    const waits = isFull() ? $(".asks")?.dataset.words : "";
+    const is = JSON.stringify([over, session?.pid, named, what, isFull(), waits]);
+    if (is === about) return;
+    about = is;
+    const start = session && enc(session.start);
+    const held = buttons.contains(document.activeElement);
+    title.textContent = visible(what);
+    lead.replaceChildren(...[
+      named && named !== what && [h("b", {}, visible(named)), ". "], "In ", h("code", {}, at.split("/").pop() || "/"), ". ",
+      over ? "" : of.session ? "The session goes on when this closes." : "It goes on when you leave this page, and ends with the console.",
+    ].flat().filter(Boolean).map((part) => (part instanceof Node ? part : document.createTextNode(part))));
+    buttons.replaceChildren(...[
+      // The page tells of it at its top, which is out of sight by then.
+      waits && h("a", { class: "button waits", href: "#/requests" }, waits),
+      h("button", { class: "button", type: "button", title: "Ctrl Shift F", onclick: () => { fill(!isFull()); field.focus({ preventScroll: true }); } }, isFull() ? "Leave full screen" : "Full screen"),
+      session && h("a", { class: "button", href: `#/activity/${session.pid}/${start}` }, "Follow what it does"),
+      h("button", { class: `button${over ? "" : " danger"}`, type: "button", onclick: close }, over ? "Done" : "Close it"),
+    ].filter(Boolean));
+    if (held) $("a, button", buttons).focus();
+  };
+  const ended = () => h("div", { class: "notice" }, h("p", {}, now.over.code === 0 ? "It has ended." : `It has ended (${now.over.why}).`));
+  const close = async (e) => {
+    const { target } = e;
+    if (!over && !now.of.session && !(await ask("Close this terminal?", "What runs in it is asked to end, and killed if it is still there after 10 seconds.", "Close it"))) return;
+    target.disabled = true;
+    try {
+      await call("close", { id });
+      location.hash = "#/sessions";
+      listen();
+    } catch (error) {
+      target.disabled = false;
+      tell(error.message);
+    }
+  };
+
+  const follow = async () => {
+    // What it holds is asked for whole at first, and then as it changes.
+    let waits = false;
+    while (box.isConnected || !waits) {
+      try {
+        const next = await call("screen", { id, seen: now.seen, past: now.past.next, waits: waits && !document.hidden });
+        if (waits && !box.isConnected) return;
+        waits = true;
+        over = Boolean(next.over);
+        draw(next);
+        drawAbout();
+        if (lost || over) tell(undefined);
+        if (over) { field.disabled = hint.hidden = touch.hidden = true; return listen(); }
+        if (document.hidden) await pause(5000);
+      } catch (e) {
+        if (!token || (waits && !box.isConnected)) return;
+        if (e.status === 404) { over = true; box.hidden = hint.hidden = touch.hidden = true; lead.replaceChildren(h("a", { href: "#/sessions" }, "All sessions")); return say(state, h("div", { class: "notice" }, h("p", {}, "This terminal is closed."))); }
+        tell(e.message);
+        waits = true;
+        await pause(3000);
+      }
+    }
+  };
+  follow();
+  // The keyboard goes to it, as to a window that opens.
+  setTimeout(() => { if (box.isConnected) { fit(); field.focus({ preventScroll: true }); } });
+  terminalHead = () => box.isConnected && drawAbout();
+
+  return h("section", { class: "activity" }, h("div", { class: "titled" }, title, buttons), lead, h("div", { class: "lines" }, box, latest), touch, hint, state);
+}
+/** Draws the top of the terminal on the page again, once the sessions were read. */
+let terminalHead;
 
 // ---------------------------------------------------------------- starting a session
 
 /** What was last asked for, kept so that a start that failed is corrected and not typed again. */
-const wanted = { app: undefined, command: "", args: "", observe: true };
+const wanted = { app: undefined, command: "", args: "", observe: true, terminal: true, once: {}, learn: { net: "", proc: "", keep: "nowhere" } };
+/** What one launch can be given that its settings do not say, by the option of `sbx run` that gives
+ * it: one of the choices of a setting (`of`), a text, or several (`many`). */
+const ONCE = [
+  { flag: "--net", label: "Network", of: ["NetworkTable", "mode"] },
+  { flag: "--proc", label: "Programs that may run", of: ["ProcTable", "mode"] },
+  { flag: "--gui", label: "Windows", of: ["RawConfig", "gui"] },
+  { flag: "--gpu", label: "Graphics card", of: ["RawConfig", "gpu"] },
+  { flag: "--audio", label: "Sound and microphone", of: ["RawConfig", "audio"] },
+  { flag: "--dbus", label: "Desktop services", of: ["RawConfig", "dbus"] },
+  { flag: "--notify", label: "Notify me of what is refused", of: ["NotifyTable", "mode"] },
+  { flag: "--env", many: true, label: "Environment variables", placeholder: "DEBUG=1", help: "The other programs of this machine can read them for as long as it runs: keep a credential out of them." },
+  { flag: "--bind", many: true, label: "Folders and files shared from this machine", placeholder: "~/data:ro", help: "Read only, unless the path ends with :rw." },
+  { flag: "--forward", many: true, label: "Ports opened to this machine", placeholder: "3000" },
+  { flag: "--package", many: true, label: "Packages", placeholder: "hello=nix:hello" },
+  { flag: "--limit", many: true, label: "Limits", placeholder: "memory_max=4G" },
+  { flag: "--fs", many: true, label: "Closed project files", placeholder: "deny=prod.key", help: "With readonly= in place of deny=, a file can still be read." },
+  { flag: "--seccomp", many: true, label: "System calls let through", placeholder: "ptrace" },
+  { flag: "--device", many: true, label: "Devices", placeholder: "/dev/kvm" },
+  { flag: "--nixpkgs", label: "Nixpkgs source", placeholder: "nixos-unstable" },
+  { flag: "--config", text: true, label: "Any other setting", placeholder: '[network]\nallow = ["api.example.com"]', help: "Written as in a settings file." },
+];
+/** The options of the next launch, each with its value. */
+const onceFlags = () => ONCE.flatMap(({ flag }) => [wanted.once[flag] ?? []].flat().filter((value) => value !== "").map((value) => [flag, value]));
+/** What an app can be watched for as it runs, by how wide the rules that come of it are. */
+const LEARNT = {
+  net: { label: "The addresses it is refused", flag: "--net-learn", widths: { domain: "One rule for each site", path: "One for the first part of each path", exact: "One for each request" } },
+  proc: { label: "The programs it runs", flag: "--proc-learn", widths: { name: "One rule for each name", path: "One for each full path" } },
+};
+const KEPT = { nowhere: ["Only show them to me", "--dry-run"], project: ["Add them to this project", "--local"], app: ["Add them to the app, for every project", "--global"] };
+/** Whether the next launch records what it does. One that learns keeps its rules in place of it. */
+const records = () => wanted.observe && !learns();
+/** Why the app that is picked teaches nothing of one of them, under the settings it starts with. */
+let unlearnt = {};
+/** What the next launch learns, or nothing: an app alone does, in a terminal that shows it. */
+const learns = () => {
+  const { keep } = wanted.learn;
+  const [net, proc] = ["net", "proc"].map((what) => !unlearnt[what] && wanted.learn[what]);
+  return wanted.app !== undefined && wanted.terminal && (net || proc) ? { net: net || null, proc: proc || null, keep } : null;
+};
+/** The size a terminal has until it is on the page, which gives it its own. */
+const SIZE = { columns: 100, rows: 30 };
 /** The launch this page asked for: its session opens once it runs. */
 let begun;
 
@@ -2236,11 +3995,7 @@ async function drawStart() {
 }
 
 /** Turn the page to what the session of `launch` prints. */
-async function openLaunched({ id, came }) {
-  await call("leave", { id });
-  location.replace(`#/activity/${came.pid}/${enc(came.start)}/output`);
-  listen();
-}
+const openLaunched = ({ id, came }) => leaveRun(id, `#/activity/${came.pid}/${enc(came.start)}/output`);
 
 async function drawStartForm() {
   const view = await call("effective", { project });
@@ -2255,8 +4010,9 @@ async function drawStartForm() {
   const stops = overview.trust === "changed";
 
   const what = h("div", { class: "field" });
+  const where = h("div", { class: "field" });
   const line = h("div", { class: "field" });
-  const gets = h("div", {});
+  const gets = h("div", { class: "beside" });
   const runs = h("div", {});
   const go = h("button", { class: "button primary" }, "Start it");
   const failed = h("div", { role: "status" });
@@ -2267,14 +4023,21 @@ async function drawStartForm() {
     const command = wanted.app === undefined;
     const typed = command ? wanted.command : wanted.args;
     const verb = command ? ["sbx", "run"] : ["sbx", "app", "run", wanted.app];
+    const learn = learns();
+    const flags = [
+      !wanted.terminal && "--detach", records() && "--observe",
+      ...Object.entries(LEARNT).map(([what, { flag }]) => learn?.[what] && `${flag}=${learn[what]}`), learn && KEPT[learn.keep][1],
+      ...onceFlags().map(([flag, value]) => `${flag}=${value}`),
+    ].filter(Boolean);
+    const shell = command && wanted.terminal && !words.length;
     const sets = command && /^\w+=/.test(words[0] ?? "");
-    go.disabled = stops || Boolean(open) || !(command ? words[0] : apps.find(({ name }) => name === wanted.app).cmd);
+    go.disabled = stops || refused || Boolean(open) || !(command ? shell || words[0] : apps.find(({ name }) => name === wanted.app).cmd);
     runs.replaceChildren(...[
       open && h("p", { class: "hint" }, "A quote is open: close it with ", h("code", {}, open), "."),
       !open && acts.length > 0 && h("p", { class: "hint" }, "No shell reads this line: the program is given ", acts.map((c, i) => [i > 0 && " ", h("code", {}, c)]), " as written. ",
         command && h("button", { class: "quiet", type: "button", onclick: () => { wanted.command = `sh -c ${quoted(typed.trim())}`; drawLine(true); } }, "Have a shell read it")),
       !open && sets && h("p", { class: "hint" }, h("code", {}, words[0]), " is taken for the program here. To set a variable, begin with ", h("code", {}, "env"), "."),
-      (!command || words[0]) && h("p", { class: "hint" }, "Runs ", h("code", {}, [...verb, "--detach", ...(wanted.observe ? ["--observe"] : []), ...(words.length ? ["--"] : []), ...words].map((word) => quoted(word)).join(" "))),
+      (!command || words[0] || shell) && h("p", { class: "hint" }, "Runs ", h("code", {}, [...verb, ...flags, ...(words.length ? ["--"] : []), ...words].map((word) => quoted(word)).join(" "))),
     ].filter(Boolean));
   };
   const drawLine = (focus) => {
@@ -2286,24 +4049,98 @@ async function drawStartForm() {
     });
     line.replaceChildren(
       h("div", { class: "field-head" }, h("label", { for: id }, command ? "Command" : "Arguments")),
-      h("p", { class: "help" }, command ? "The program and its arguments, as in a terminal. Quotes keep the words of one together." : "Given to the app after its own. Most need none."),
+      h("p", { class: "help" }, command ? `The program and its arguments, as in a terminal. Quotes keep the words of one together.${wanted.terminal ? " Leave it empty for a shell." : ""}` : "Given to the app after its own. Most need none."),
       input, runs);
     drawRuns();
     if (focus) input.focus();
   };
   let turn = 0;
+  let refused = false;
+  const comes = h("div", { role: "status" });
   const drawGets = async () => {
     const mine = ++turn;
     const name = wanted.app;
     const scope = name === undefined ? { kind: "project" } : scopeOfApp(name);
+    const given = onceFlags();
     try {
-      const seen = name === undefined ? view : await call("effective", { project, app: name });
-      if (mine === turn) gets.replaceChildren(h("h2", { class: "section-title" }, "What it gets"), drawSums(seen, scope));
+      const seen = name === undefined && !given.length ? view : await call("effective", { project, app: name, once: given });
+      if (mine !== turn) return;
+      gets.replaceChildren(h("h2", { class: "section-title" }, "What it gets"), drawSums(seen, scope));
+      const { refused: stopped = [], notes = [], grants = [] } = seen.once ?? {};
+      refused = stopped.length > 0;
+      const why = {
+        net: { none: "It has no network, so there is no address to learn.", shared: "Nothing filters its network, so no address is refused and there is none to learn." }[networkMode(seen.network)],
+        proc: { ask: "It asks you before a new program runs, so what it runs is learned from your answers." }[seen.proc.mode],
+      };
+      if (!same(why, unlearnt)) { unlearnt = why; drawLearn(); }
+      say(comes, ...[
+        refused && h("div", { class: "notice bad" }, h("p", {}, "It would not start with this:"), h("ul", {}, stopped.map((line) => h("li", {}, coded(line))))),
+        notes.length > 0 && h("div", { class: "notice waits" }, h("ul", {}, notes.map((line) => h("li", {}, coded(line))))),
+        grants.length > 0 && h("div", { class: "notice" }, h("h3", {}, "What this gives it, for this launch"), drawGrants(grants)),
+      ].filter(Boolean));
+      drawRuns();
     } catch (e) {
-      if (mine === turn) gets.replaceChildren(unread(e.message));
+      if (mine !== turn) return;
+      refused = false;
+      comes.replaceChildren();
+      gets.replaceChildren(unread(e.message));
+      drawRuns();
     }
   };
-  const pick = (name) => { choose(name); drawWhat(); drawLine(); drawGets(); };
+  const pick = (name) => { choose(name); drawWhat(); drawLine(); drawLearn(); drawGets(); };
+  let typing;
+  const clears = h("div", { class: "row whole" }, h("button", { class: "button", type: "button", onclick: () => { wanted.once = {}; drawAllOnce(); drawRuns(); drawGets(); $("input, select", once).focus(); } }, "Clear all of it"));
+  const change = (flag, value) => {
+    wanted.once[flag] = value;
+    clears.hidden = !onceFlags().length;
+    drawRuns();
+    clearTimeout(typing);
+    typing = setTimeout(drawGets, 300);
+  };
+  const drawOnce = ({ flag, label, help, placeholder, of, many, text }) => {
+    const id = freshId();
+    const held = wanted.once[flag];
+    const field = of && catalogue.types[of[0]].fields.find(({ key }) => key === of[1]);
+    const input = many
+      ? wordList({ label, help, placeholder, ordered: false }, id, () => wanted.once[flag], (list) => change(flag, list))
+      : field
+        ? h("select", { id, onchange: (e) => change(flag, e.target.value) },
+          [["", "As the settings say"], ...(field.options?.map((option) => [option.value, option.label]) ?? [["true", "On"], ["false", "Off"]])]
+            .map(([value, says]) => h("option", { value, selected: value === (held ?? "") }, says)))
+        : h(text ? "textarea" : "input", { id, class: "mono", spellcheck: "false", rows: text ? 4 : null, placeholder, value: held ?? "", "aria-describedby": help ? `${id}-help` : null, oninput: (e) => change(flag, e.target.value.trim()) });
+    return h("div", { class: `field${text ? " whole" : ""}` }, h("div", { class: "field-head" }, h("label", { for: id }, label)), input, help && h("p", { class: "hint", id: `${id}-help` }, help));
+  };
+  const once = h("div", { class: "fields duo" });
+  const record = h("div", { class: "field" });
+  const drawRecord = () => {
+    record.replaceChildren(
+      h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: records(), disabled: Boolean(learns()), onchange: (e) => { wanted.observe = e.target.checked; drawRuns(); } }), "Record the programs it starts and the project files it writes"),
+      h("p", { class: "hint" }, learns() ? "Not while it learns what the app needs: it keeps the rules that come of it instead." : "They show under its activity, but for a program too short to be seen. It cannot be turned on once the session runs."));
+  };
+  const drawAllOnce = () => {
+    clears.hidden = !onceFlags().length;
+    once.replaceChildren(...ONCE.map(drawOnce), clears);
+  };
+  const learn = h("div", {});
+  const drawLearn = () => {
+    const pickOf = (name, label, choices) => {
+      const id = freshId();
+      return h("div", { class: "field" }, h("div", { class: "field-head" }, h("label", { for: id }, label)),
+        h("select", { id, onchange: (e) => { wanted.learn[name] = e.target.value; drawLearn(); drawRuns(); $(`[data-learns="${name}"]`, learn)?.focus(); }, "data-learns": name },
+          choices.map(([value, says]) => h("option", { value, selected: value === wanted.learn[name] }, says))));
+    };
+    drawRecord();
+    const open = $("details", learn)?.open || Boolean(learns());
+    learn.replaceChildren(wanted.app === undefined || !wanted.terminal ? "" : h("details", { class: "more", open },
+      h("summary", {}, "Learn what this app needs"),
+      h("p", { class: "help" }, "It runs with the settings it has, and nothing more is opened. Once it ends, its terminal shows the rules that come of what it did."),
+      h("div", { class: "fields duo" },
+        Object.entries(LEARNT).map(([what, { label, widths }]) => unlearnt[what]
+          ? h("div", { class: "field" }, h("div", { class: "field-head" }, h("span", { class: "name" }, label)), h("p", { class: "help" }, unlearnt[what]))
+          : pickOf(what, label, [["", "Not learned"], ...Object.entries(widths)])),
+        learns() && pickOf("keep", "The rules", Object.entries(KEPT).map(([value, [says]]) => [value, says])),
+        learns()?.proc && wanted.learn.keep !== "nowhere" && h("p", { class: "hint whole" }, "Rules for programs decide only when the app asks before a new one runs: they are added with that setting."))));
+  };
   const drawWhat = () => {
     const held = apps.find(({ name }) => name === wanted.app);
     const kind = (label, on, name) => h("button", { type: "button", "aria-pressed": String(on), onclick: () => { pick(name); $(`[aria-pressed="true"]`, what).focus(); } }, label);
@@ -2319,31 +4156,49 @@ async function drawStartForm() {
     go.disabled = true;
     failed.replaceChildren();
     try {
-      ({ id: begun } = await call("start", { project, app: wanted.app ?? null, words, observe: wanted.observe }));
+      const { id, terminal } = await call("start", { project, app: wanted.app ?? null, words, observe: records(), terminal: wanted.terminal ? SIZE : null, once: onceFlags(), learn: learns() });
+      if (terminal) { location.hash = `#/terminal/${terminal}`; return listen(); }
+      begun = id;
       await drawPage();
     } catch (error) {
       go.disabled = false;
       failed.replaceChildren(unread(error.message));
     }
   };
+  const drawWhere = () => {
+    const place = (label, on) => h("button", { type: "button", "aria-pressed": String(wanted.terminal === on), onclick: () => { wanted.terminal = on; drawWhere(); drawLine(); drawLearn(); $(`[aria-pressed="true"]`, where).focus(); } }, label);
+    where.replaceChildren(
+      h("div", { class: "segments", role: "group", "aria-label": "Where to run it" }, place("In a terminal here", true), place("In the background", false)),
+      h("p", { class: "hint" }, wanted.terminal
+        ? "For an agent, a shell, or anything that draws or asks questions. It goes on when you leave the page, and ends when the console stops."
+        : "For what needs nobody. It has no terminal, and goes on when the console stops."));
+  };
   if (apps.length) drawWhat();
+  drawWhere();
   drawLine();
+  drawLearn();
+  drawAllOnce();
   drawGets();
   return [
     h("h1", {}, "Start a session"),
-    h("p", { class: "lead" }, "In the background, in the folder of this project. It goes on when this page is closed, and when the console stops."),
+    h("p", { class: "lead" }, "In the folder of this project, with what its settings give it."),
     overview.trust && overview.trust !== "trusted" && h("div", { class: "notice waits" },
       h("p", {}, stops ? "This project's settings changed since you approved them: nothing starts until you approve them again." : "This project's settings wait for your approval: until then a session starts without most of what they ask for."),
       h("a", { class: "button", href: "#/trust" }, "Review them")),
-    h("form", { onsubmit: submit },
-      h("div", { class: "fields" },
-        apps.length > 0 && what, line,
-        h("div", { class: "field" },
-          h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: wanted.observe, onchange: (e) => { wanted.observe = e.target.checked; drawRuns(); } }), "Record the programs it starts and the project files it writes"),
-          h("p", { class: "hint" }, "They show under its activity, but for a program too short to be seen. It cannot be turned on once the session runs."))),
-      h("div", { class: "row section-title" }, go, h("p", { class: "hint" }, "It has no terminal. A program that needs one, to draw on or to ask questions in, is started with ", h("code", {}, "sbx"), " in a terminal.")),
-      failed),
-    gets,
+    h("div", { class: "two" },
+      h("form", { onsubmit: submit },
+        h("div", { class: "fields" },
+          apps.length > 0 && what, where, line,
+          record,
+          h("div", {},
+            h("details", { class: "more", open: onceFlags().length > 0 },
+              h("summary", {}, "Change something for this launch only"),
+              h("p", { class: "help" }, "It is laid over the settings, and nothing is saved."),
+              once),
+            learn, comes)),
+        h("div", { class: "row section-title" }, go),
+        failed),
+      gets),
   ];
 }
 
@@ -2366,9 +4221,21 @@ function drawLaunch(launch) {
       box.tell();
     }
   };
+  const cancel = async (e) => {
+    const button = e.target;
+    button.disabled = true;
+    try {
+      await call("interrupt", { id });
+    } catch (error) {
+      button.disabled = false;
+      lost = error.message;
+      box.tell();
+    }
+  };
   const over = (kind, words, label, ...rest) => h("div", { class: `notice ${kind}` }, words.map((line) => h("p", {}, line)), rest, h("button", { class: "button", type: "button", onclick: leave }, label));
   const NEXT = {
-    starting: () => h("p", { class: "hint" }, "It goes on without this page, and shows under ", h("a", { href: "#/sessions" }, "Sessions"), " once it runs."),
+    starting: () => h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: cancel }, "Cancel it"), h("p", { class: "hint" }, "It goes on without this page, and shows under ", h("a", { href: "#/sessions" }, "Sessions"), " once it runs.")),
+    cancelled: () => over("", ["Nothing runs. What was installed for it before that is kept for the next start."], "Change it"),
     running: () => h("div", { class: "notice waits" }, h("p", {}, "It runs, with a warning to read first."), launch.warned.map((warning) => h("p", { class: "help" }, coded(warning))), h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => openLaunched(launch) }, "Read what it prints"), h("button", { class: "button", type: "button", onclick: leave }, "Start another"))),
     failed: ({ why }) => over("bad", [`What it said tells why (${why}).`], "Change it"),
     unlisted: ({ pid }) => over("bad", [["It runs, and could not be recorded, so it is not listed under Sessions. Its process is ", h("code", {}, String(pid)), "."]], "Start another"),
@@ -2384,7 +4251,7 @@ function drawLaunch(launch) {
   };
   box.tell = () => {
     const { came, age } = launch;
-    title.textContent = { starting: "Starting the session", failed: "The session did not start", running: "The session runs", over: "The session started, and is over" }[came.state] ?? "The session is not listed";
+    title.textContent = { starting: "Starting the session", failed: "The session did not start", cancelled: "The start was cancelled", running: "The session runs", over: "The session started, and is over" }[came.state] ?? "The session is not listed";
     tally.replaceChildren(box.count(), came.state === "starting" ? h("p", { class: "hint" }, `For ${span(age)}. A first start fetches what the sandbox is made of, which can take minutes.`) : "");
     say(state, unread(lost));
     if (drew === came.state) return;
@@ -2559,6 +4426,9 @@ async function drawChecks() {
   if (route.about) {
     asked.app = route.app;
     if (["site", "file", "program"].includes(route.about)) asked.about = route.about;
+    // Once: what the person types there since is theirs.
+    if (route.what) asked[asked.about] = route.what;
+    route.what = undefined;
   }
   if (!apps.some(({ name }) => name === asked.app)) asked.app = undefined;
 
@@ -2608,18 +4478,20 @@ async function drawChecks() {
       h("select", { "aria-label": "With the settings of", onchange: (e) => { asked.app = e.target.value || undefined; access.show(); credentials.show(); } },
         h("option", { value: "", selected: asked.app === undefined }, "This project"),
         apps.map(({ name }) => h("option", { value: name, selected: name === asked.app }, `The app ${name}`)))),
-    h("h2", { class: "section-title" }, "Would it be allowed?"), form, access.box,
-    h("h2", { class: "section-title", id: "check-credentials" }, "Credentials"),
-    h("p", { class: "help" }, "Whether each one is found where the settings say it is. It is read on this machine, as at the start of a session: a vault can ask to be unlocked. Its value is neither shown nor kept."),
-    h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => lookFor(null) }, "Look for all of them")),
-    h("form", { class: "fields", onsubmit: (e) => { e.preventDefault(); lookFor(asked.reference.trim()); } },
-      typed(asked, "reference", "Or try one reference", "Before you write it in the settings. Enter where the credential is, never the credential.", { placeholder: "env://GITHUB_TOKEN" }),
-      h("div", { class: "row" }, h("button", { class: "button" }, "Try it"))),
-    credentials.box,
-    h("h2", { class: "section-title" }, "This machine"),
-    h("p", { class: "help" }, "Whether it has what sbx needs to run a sandbox."),
-    h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => machine.ask({ what: "machine" }) }, "Check this machine")),
-    machine.box,
+    h("div", { class: "two" },
+      h("div", {}, h("h2", { class: "section-title" }, "Would it be allowed?"), form, access.box),
+      h("div", {},
+        h("h2", { class: "section-title", id: "check-credentials" }, "Credentials"),
+        h("p", { class: "help" }, "Whether each one is found where the settings say it is. It is read on this machine, as at the start of a session: a vault can ask to be unlocked. Its value is neither shown nor kept."),
+        h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => lookFor(null) }, "Look for all of them")),
+        h("form", { class: "fields", onsubmit: (e) => { e.preventDefault(); lookFor(asked.reference.trim()); } },
+          typed(asked, "reference", "Or try one reference", "Before you write it in the settings. Enter where the credential is, never the credential.", { placeholder: "env://GITHUB_TOKEN" }),
+          h("div", { class: "row" }, h("button", { class: "button" }, "Try it"))),
+        credentials.box,
+        h("h2", { class: "section-title" }, "This machine"),
+        h("p", { class: "help" }, "Whether it has what sbx needs to run a sandbox."),
+        h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => machine.ask({ what: "machine" }) }, "Check this machine")),
+        machine.box)),
   ];
 }
 
@@ -2686,13 +4558,7 @@ async function drawUpgrade() {
 }
 
 /** Run the upgrade `of` in the project `at`, and turn the page to how it goes. */
-async function upgrade(at, of) {
-  await call("roll", { project: at, ...of });
-  history.replaceState(null, "", "#/upgrade");
-  route = readRoute();
-  await drawPage();
-  listen();
-}
+const upgrade = (at, of) => turnTo("#/upgrade", call("roll", { project: at, ...of }));
 
 async function drawUpgradeForm() {
   const { targets, apps } = await call("upgrades", { project });
@@ -2864,9 +4730,11 @@ const TREES = { live: "in use", dead: "project gone", markerless: "project unkno
 const FIRST = 8;
 
 async function drawStorage() {
-  const { run } = await call("cleaning", {});
+  const [{ run: moving }, { run }] = await Promise.all([call("moving", {}), call("cleaning", {})]);
+  if (moving) return drawMoving(moving);
   if (run) return drawCleaning(run);
   const [place, measured] = await Promise.all([call("storage", {}), call("measured", {})]);
+  if (place.moved) return [h("h1", {}, "Storage"), drawAway(place.moved)];
   const { dir, free, volume, image, trim } = place;
   const parts = { whole: h("div", {}), trees: h("div", {}), apps: h("div", {}) };
   const draws = { whole: drawPlaces, trees: drawTrees, apps: drawHomes };
@@ -2915,20 +4783,116 @@ async function drawStorage() {
   return [
     h("h1", {}, "Storage"),
     h("p", { class: "lead" }, "What sbx keeps on this machine for all your projects, and what of it can go."),
-    h("dl", { class: "facts wide" },
-      h("dt", {}, "Kept in"), h("dd", { class: "mono" }, dir),
-      volume && [h("dt", {}, "On the disk"), h("dd", {}, `${size(volume.host_bytes)}, in a volume that can grow to ${size(volume.capacity_bytes)}${volume.compression ? ` (compressed, ${volume.compression})` : ""}`),
-        h("dt", {}, "Volume"), h("dd", { class: "mono" }, image)],
-      free !== null && [h("dt", {}, "Free"), h("dd", {}, `${size(free)} on that disk`)]),
-    unread(place.unread),
-    trim && h("p", { class: "hint" }, `The volume holds ${size(volume.reclaimable_bytes)} on the disk that nothing in it uses any more. `, h("code", {}, trim), " in a terminal gives it back."),
-    h("div", { class: "row section-title" }, again), status,
-    parts.whole,
-    drawSweeps(),
-    parts.trees,
-    parts.apps,
-    h("p", { class: "hint section-title" }, "Where sbx keeps its data is changed from a terminal, with ", h("code", {}, "sbx storage"), "."),
+    h("div", { class: "two" },
+      h("div", {},
+        h("dl", { class: "facts wide" },
+          h("dt", {}, "Kept in"), h("dd", { class: "mono" }, dir),
+          volume && [h("dt", {}, "On the disk"), h("dd", {}, `${size(volume.host_bytes)}, in a volume that can grow to ${size(volume.capacity_bytes)}${volume.compression ? ` (compressed, ${volume.compression})` : ""}`),
+            h("dt", {}, "Volume"), h("dd", { class: "mono" }, image)],
+          free !== null && [h("dt", {}, "Free"), h("dd", {}, `${size(free)} on that disk`)]),
+        unread(place.unread),
+        trim && h("p", { class: "hint" }, `The volume holds ${size(volume.reclaimable_bytes)} on the disk that nothing in it uses any more. `, h("code", {}, trim), " in a terminal gives it back."),
+        h("div", { class: "row section-title" }, again), status,
+        parts.whole,
+        parts.trees,
+        parts.apps),
+      h("div", {}, drawSweeps(), drawVolume(place))),
   ];
+}
+
+/** Run the verb of `sbx storage` in `of`, and turn the page to how it goes. */
+const move = (of) => turnTo("#/storage", call("volume", { project, of }));
+/** A button that has the data kept another way, once the person agrees. */
+const moves = (label, of, lose, kind) => acts(label, of, lose, kind, move);
+const AGAIN = "This console then reads the place the data has left: stop it with Ctrl-C where it runs, and run `sbx web` again.";
+const GIVE_UP = { title: "Go back to a plain folder?", yes: "Go back" };
+
+/** What can be done about data that is not where this console reads it, which every page tells. */
+function drawAway({ how }) {
+  const say = {
+    elsewhere: "Nothing is lost, and nothing can be done from here: this console answers from the place it found when it started.",
+    detached: "Mount it to go on from where you were. If its file or its disk is gone, sbx can go back to a plain folder, which holds only what was there before.",
+    unknown: "Repair what is named above. Going back to a plain folder drops the record of the volume, and leaves what the volume holds.",
+  }[how];
+  return [
+    h("p", { class: "lead" }, say),
+    how !== "elsewhere" && h("div", { class: "row end" },
+      how === "detached" && moves("Mount the volume", { what: "up" }, undefined, "primary"),
+      moves("Go back to a plain folder…", { what: "unuse" }, { ...GIVE_UP, text: ["What the volume holds stays in it, and nothing reads it until sbx is told to use it again.", coded(AGAIN)] })),
+  ];
+}
+
+/** Have the data kept in the volume of the file `image`: moved into it when the plain folder `holds`
+ * some, which would be left behind otherwise. */
+async function adopt(image, { dir, holds }) {
+  const sure = holds
+    ? await ask("Move the data into the volume?", [
+      ["Everything in ", h("code", {}, dir), " is copied into the volume and checked, and only then used from there. The folder is set aside beside it and not deleted, so the disk needs room for both."],
+      "It can take minutes, during which this page starts nothing.", coded(AGAIN)], "Move it")
+    : await ask("Keep the data in the volume?", ["sbx holds nothing yet, so nothing is moved: what your sessions download goes in the volume from now on.", coded(AGAIN)], "Use it");
+  if (sure) await move({ what: holds ? "migrate" : "use", image });
+}
+
+/** Whether the data is in a volume, and what changes that. */
+function drawVolume({ volumes }) {
+  const title = h("h2", { class: "section-title" }, "A volume for the data");
+  const what = "A volume is one file that holds everything sbx keeps. It is compressed, it grows with what is written in it, and what your projects have in common is stored once.";
+  if (!volumes) return [title, h("p", { class: "help" }, "This console reads the folder ", h("code", {}, "SBX_DATA_DIR"), " names, whatever a volume holds.")];
+  const { followed, dir, holds, image, exists, blocker } = volumes;
+  if (followed) {
+    return [title, h("p", { class: "help" }, what),
+      h("div", { class: "row" },
+        moves("Go back to a plain folder…", { what: "unuse" }, { ...GIVE_UP, text: [
+          ["sbx keeps its data in ", h("code", {}, dir), holds ? " again, with what that folder holds already." : " again. It holds nothing: what your sessions need is downloaded again."],
+          "The volume stays as it is, with your logins and your projects in it, and nothing reads it until sbx is told to use it again.", coded(AGAIN)] }),
+        moves("Detach the volume…", { what: "down" }, { title: "Detach the volume?", yes: "Detach it", text: "Its file can then be copied or moved, or its disk unplugged. Nothing here reads the data until the volume is mounted again, which this page or the next command does." }))];
+  }
+  const box = h("div", {});
+  holding.image ??= image ?? "";
+  holding.from ??= exists ? "exists" : "new";
+  const segment = (label, from) => h("button", { type: "button", "aria-pressed": String(holding.from === from), onclick: () => { holding.from = from; draw(); $(`[aria-pressed="true"]`, box).focus(); } }, label);
+  const file = (help) => typed(holding, "image", "File", help, { placeholder: "/path/to/the/volume.btrfs" });
+  const draw = () => box.replaceChildren(
+    h("div", { class: "segments choice", role: "group", "aria-label": "Which volume" }, segment("A new one", "new"), segment("One that exists", "exists")),
+    holding.from === "new"
+      ? actForm([
+        file("Its full path. It has to be on a disk that stays plugged in."),
+        typed(holding, "size", "It can grow to", "The file takes only what is written in it: 200G, 1T."),
+        h("details", { class: "more" }, h("summary", {}, "Less common"), h("div", { class: "fields" },
+          typed(holding, "label", "Label", "Names the folder it is mounted on. sbx-storage when it is empty.", { placeholder: "sbx-storage" }),
+          h("label", { class: "switch" }, h("input", { type: "checkbox", checked: holding.twice, onchange: (e) => { holding.twice = e.target.checked; } }), "Write its metadata twice: more room, and a damaged block is repaired from its copy"))),
+      ], h("button", { class: "button" }, "Create it"), () => ({ what: "create", image: holding.image.trim(), size: holding.size.trim(), label: holding.label.trim() || null, twice: holding.twice }), move)
+      : actForm([file("Its full path.")], h("button", { class: "button" }, holds ? "Move the data into it…" : "Use it…"), () => adopt(holding.image.trim(), volumes), () => {}));
+  draw();
+  return [title, h("p", { class: "help" }, what), blocker && h("div", { class: "notice waits" }, h("p", {}, `This machine cannot mount one: ${blocker}.`)), box];
+}
+
+/** What is said of each verb of `sbx storage`: while it runs, once it is done, and when it did not end
+ * well. */
+const VOLUME = {
+  create: { goes: "Creating the volume", done: "The volume is created", then: "It is empty, and sbx does not use it yet.", failed: "The volume was not created" },
+  migrate: { goes: "Moving the data into the volume", done: "The data is in the volume", then: "What it said tells where the former folder was set aside. Delete it once you are satisfied.", failed: "The data was not moved", why: "What it said tells why. The former folder is still the one in use." },
+  use: { goes: "Taking the volume into use", done: "sbx keeps its data in the volume", failed: "The volume is not used" },
+  unuse: { goes: "Going back to the plain folder", done: "sbx keeps its data in the plain folder", failed: "The volume is still used" },
+  up: { goes: "Mounting the volume", done: "The volume is mounted", failed: "The volume was not mounted" },
+  down: { goes: "Detaching the volume", done: "The volume is detached", failed: "The volume was not detached" },
+};
+
+/** How a verb of `sbx storage` goes. */
+function drawMoving(moving) {
+  const { id, of } = moving;
+  const say = VOLUME[of.what];
+  const goes = ({ state: how, code, why }, run, { button, over, going }) => {
+    const done = button(code === 0 ? "Done" : "Back", async () => {
+      if (code === 0 && of.what === "create") holding.from = "exists";
+      await leaveRun(id, "#/storage");
+    });
+    if (how === "under way") return [say.goes, () => going(false)];
+    if (code !== 0) return [say.failed, () => over("bad", [`${say.why ?? "What it said tells why."} (${why})`], done)];
+    const next = of.what === "create" && button("Have sbx use it…", async () => adopt(of.image, (await call("storage", {})).volumes), "primary");
+    return [say.done, () => over(run.warned.length ? "waits" : "", say.then ? [say.then] : [], ...[next, done].filter(Boolean))];
+  };
+  return drawRun("moving", moving, goes);
 }
 
 const ago = (seconds) => (seconds < 60 ? "just now" : `${span(seconds)} ago`);
@@ -2960,7 +4924,7 @@ function drawPlaces({ bytes, subtrees, unreadable, shares_storage: shares }, { v
 function firstOf(cards, one, many) {
   const box = h("div", { class: "entries" }, cards.slice(0, FIRST));
   const others = cards.slice(FIRST);
-  return [box, others.length > 0 && h("div", { class: "row more-of" }, h("button", { class: "button", type: "button", onclick: (e) => { e.currentTarget.parentElement.remove(); box.append(...others); others[0].querySelector("summary").focus(); } }, `Show ${count(others.length, `other ${one}`, `other ${many ?? `${one}s`}`)}`))];
+  return [box, others.length > 0 && h("div", { class: "row more-of" }, h("button", { class: "button", type: "button", onclick: (e) => { e.currentTarget.parentElement.remove(); box.append(...others); others[0].querySelector("summary, a").focus(); } }, `Show ${count(others.length, `other ${one}`, `other ${many ?? `${one}s`}`)}`))];
 }
 
 function drawTrees(trees) {
@@ -3004,14 +4968,25 @@ function drawTrees(trees) {
 function drawHomes({ apps, total_bytes: total }) {
   const homes = apps.filter((app) => app.home_bytes !== null).toSorted((a, b) => b.home_bytes - a.home_bytes);
   if (!homes.length) return [h("h2", { class: "section-title" }, "Apps"), h("p", { class: "lead" }, "No app has a home yet.")];
-  const card = (app) => h("details", { class: "entry" },
-    h("summary", {}, h("b", {}, app.name), h("span", { class: "about" }, !app.profile && "not in your apps"), h("span", { class: "size" }, sizeRead(app.home_bytes, app.unreadable))),
-    h("div", { class: "inside" },
-      h("p", { class: "help" }, `Kept in: ${app.home_locations}.`),
-      h("p", { class: "help" }, "What each part of it takes is told by ", h("code", {}, `sbx app show ${quoted(app.name)}`), "."),
-      h("div", { class: "row end" },
-        check("Check for unused tools", { what: "tools", app: app.name }),
-        check("Empty its home…", { what: "home", app: app.name }))));
+  const card = (app) => {
+    const { name } = app;
+    const held = asker("homes", "Reading every file it holds…", (told) => drawHeld(name, told), (of) => of.project === project && of.asked.app === name);
+    const whole = app.profile ? `Delete ${name} and its home?` : `Delete the home of ${name}?`;
+    return h("details", { class: "entry" },
+      h("summary", {}, h("b", {}, name), h("span", { class: "about" }, !app.profile && "not in your apps"), h("span", { class: "size" }, sizeRead(app.home_bytes, app.unreadable))),
+      h("div", { class: "inside" },
+        h("p", { class: "help" }, `Kept in: ${app.home_locations}.`),
+        h("div", { class: "row" },
+          h("button", { class: "button", type: "button", onclick: () => held.ask({ what: "home", app: name }) }, "See what it holds"),
+          check("Check for unused tools", { what: "tools", app: name })),
+        held.box,
+        h("div", { class: "row end" },
+          check("Empty its home…", { what: "home", app: name }),
+          h("button", { class: "button danger", type: "button", onclick: (e) => cleanAsked(e.currentTarget, whole, [
+            `${app.profile ? "The file that describes it goes, and every home it has with" : "Every home it has goes, with"} its tools, its settings, its history and its logins, in every project. It cannot be undone.`,
+            "What the file of a project says of the app stays there.",
+          ], "Delete", { what: "app", app: name }) }, app.profile ? "Delete the app and its home…" : "Delete its home…"))));
+  };
   return [
     h("h2", { class: "section-title" }, "Apps"),
     h("p", { class: "help" }, `The home of each app holds its tools, its settings and its logins: ${size(total)} in all.`),
@@ -3040,17 +5015,26 @@ function drawSweeps() {
 }
 
 /** Run the cleaning `of` in the project `at`, and turn the page to how it goes. */
-async function clean(at, check, of) {
-  await call("clean", { project: at, check, of });
-  history.replaceState(null, "", "#/storage");
-  route = readRoute();
-  await drawPage();
-  listen();
+const clean = (at, check, of) => turnTo("#/storage", call("clean", { project: at, check, of }));
+
+/** What each home of an app holds, with a button that looks at what goes with a part of it. */
+function drawHeld(app, { homes, pools }) {
+  const row = ({ rel, bytes, unreadable }) => h("li", {}, h("code", {}, rel), h("span", { class: "size" }, sizeRead(bytes, unreadable)),
+    check("Remove…", { what: "entry", app, entry: rel }, { class: "quiet", "aria-label": `Remove ${rel}…` }));
+  const equipped = pools.filter(({ tools }) => tools.length);
+  return h("div", {},
+    homes.map(({ location, entries }) => [
+      homes.length > 1 && h("h3", {}, location[0].toUpperCase() + location.slice(1)),
+      entries.length ? h("ul", { class: "holds" }, entries.map(row)) : h("p", { class: "help" }, "It is empty."),
+    ]),
+    equipped.length > 0 && [h("h3", {}, "Tools it installed for one project"),
+      h("ul", { class: "holds" }, equipped.map(({ project_id: tree, tools, bytes, unreadable }) => h("li", {},
+        h("span", {}, tools.map(({ token }) => token).join(", "), h("small", {}, `Tree ${tree}`)), h("span", { class: "size" }, sizeRead(bytes, unreadable)))))]);
 }
 
 /** A button that looks at what a cleaning would take. */
-function check(label, of) {
-  return h("button", { class: "button", type: "button", onclick: async (e) => {
+function check(label, of, how = { class: "button" }) {
+  return h("button", { ...how, type: "button", onclick: async (e) => {
     const button = e.currentTarget;
     button.disabled = true;
     try {
@@ -3077,11 +5061,13 @@ async function cleanAsked(button, title, text, yes, of) {
 /** What is said of each cleaning: while it is looked for, what a check found, what it takes when it
  * is not a check, and what is asked before that. */
 const CLEANINGS = {
-  unused: { looks: "Looking for what nothing uses", found: "What nothing uses any more", goes: "Freeing room", yes: "Remove it", title: "Remove what nothing uses?", loses: "It cannot be taken back. What turns out to be needed is downloaded or built again." },
+  unused: { looks: "Looking for what nothing uses", found: "What nothing uses any more", goes: "Freeing room", yes: "Remove it", title: () => "Remove what nothing uses?", loses: "It cannot be taken back. What turns out to be needed is downloaded or built again." },
   copies: { goes: "Merging identical files" },
   trees: { goes: "Removing what is kept for projects" },
-  tools: { looks: "Looking for unused tools", found: "Tools nothing asks for", goes: "Removing unused tools", yes: "Remove them", title: "Remove the tools nothing asks for?", loses: "It cannot be taken back. A tool that turns out to be needed is installed again." },
-  home: { looks: "Looking at what its home holds", found: "What its home holds", goes: "Emptying its home", yes: "Empty it", title: "Empty its home?", loses: "Its settings, its history and its logins go for good, in every project. The file that describes the app is not touched." },
+  tools: { looks: "Looking for unused tools", found: "Tools nothing asks for", goes: "Removing unused tools", yes: "Remove them", title: ({ app }) => `Remove the tools nothing asks for${app ? ` from ${app}` : ""}?`, loses: "It cannot be taken back. A tool that turns out to be needed is installed again." },
+  home: { looks: "Looking at what its home holds", found: "What its home holds", goes: "Emptying its home", yes: "Empty it", title: ({ app }) => `Empty the home of ${app}?`, loses: "Its settings, its history and its logins go for good, in every project. The file that describes the app is not touched." },
+  entry: { looks: "Looking at what would go", found: "What would go", goes: "Removing it", yes: "Remove it", title: ({ app, entry }) => `Remove ${entry} from the home of ${app}?`, loses: "It goes from every home the app has, for good, and so does each tool that is listed with it because nothing asks for it any more." },
+  app: { goes: "Deleting the app" },
 };
 
 /** How a cleaning goes, or what a check of one finds. */
@@ -3089,15 +5075,14 @@ function drawCleaning(cleaning) {
   const { id, project: at, of: { check: checks, of } } = cleaning;
   const say = CLEANINGS[of.what];
   const goes = ({ state: how, code, why }, run, { button, over, going }) => {
-    const done = button(checks ? "Back" : "Done", async () => {
+    const done = button(checks ? "Back" : "Done", () => leaveRun(id, "#/storage", async () => {
       // What it freed is known once it is measured again, which is left to the person when nothing was.
       const measured = !checks && (await call("measured", {}).catch(() => undefined));
       if (measured && Object.keys(measured.made).length) await call("measure", { project }).catch(() => {});
-      await leaveRun(id, "#/storage");
-    });
+    }));
     const again = button("Check again", () => clean(at, true, of));
     const apply = button(`${say.yes}…`, async () => {
-      if (await ask(of.app ? `${of.app}: ${say.title.toLowerCase()}` : say.title, say.loses, say.yes)) await clean(at, false, of);
+      if (await ask(say.title(of), say.loses, say.yes)) await clean(at, false, of);
     }, "danger");
     if (how === "under way") return [checks ? say.looks : say.goes, () => going(checks)];
     if (how === "stopped") return ["Stopped before its end", () => over("", ["None of what it found is gone."], again, done)];
@@ -3119,24 +5104,23 @@ const PLUGIN_KINDS = { resolver: ({ scheme }) => `reads ${scheme}:// credentials
 const PLUGIN_CHANGED = { modified: "changed since it was installed", unreadable: "its files cannot be read" };
 /** What was last typed to add a store or a plugin, kept so that what failed is corrected and not typed again. */
 const adding = { from: "store", name: "", url: "", key: "", dir: "" };
+/** What was last typed of a volume. */
+const holding = { from: undefined, image: undefined, size: "200G", label: "", twice: false };
+/** What was last typed to sign a store. */
+const signing = { dir: "", keyFile: "", rev: "" };
 
 /** Run the plugin verb `of` from the project `at`, and turn the page to how it goes. */
-async function act(at, of) {
-  await call("act", { project: at, of });
-  history.replaceState(null, "", "#/plugins");
-  route = readRoute();
-  await drawPage();
-  listen();
-}
+const act = (at, of) => turnTo("#/plugins", call("act", { project: at, of }));
 
-/** A button that runs the plugin verb `of`, once the person agrees when there is something to `lose`. */
-function acts(label, of, lose, kind = "") {
+/** A button that has `run` do `of`, a plugin verb unless told otherwise, once the person agrees when
+ * there is something to `lose`. */
+function acts(label, of, lose, kind = "", run = (what) => act(project, what)) {
   return h("button", { class: `button ${kind}`, type: "button", onclick: async (e) => {
     const button = e.currentTarget;
     if (lose && !(await ask(lose.title, lose.text, lose.yes))) return;
     button.disabled = true;
     try {
-      await act(project, of);
+      await run(of);
     } catch (error) {
       button.disabled = false;
       inform("Nothing was done", [coded(error.message)]);
@@ -3158,13 +5142,15 @@ async function drawPlugins() {
     h("dl", { class: "facts wide" }, h("dt", {}, "Kept in"), h("dd", { class: "mono" }, dir)),
     said.length > 0 && h("div", { class: "notice waits" }, said.map((line) => h("p", {}, coded(line)))),
     unread(installed.unread),
-    installed.told && drawInstalled(installed.told, stores.told?.stores ?? []),
-    h("p", { class: "hint" }, "A plugin runs only once a setting names it. What each is given is in ", settings, "."),
-    h("h2", { class: "section-title" }, "Stores"),
-    h("p", { class: "help" }, "A store lists plugins and signs what it lists. sbx installs from it only what that signature covers."),
-    unread(stores.unread),
-    stores.told && drawStores(stores.told.stores),
-    drawAdding(),
+    h("div", { class: "two" },
+      h("div", {},
+        installed.told && drawInstalled(installed.told, stores.told?.stores ?? []),
+        h("p", { class: "hint" }, "A plugin runs only once a setting names it. What each is given is in ", settings, "."),
+        h("h2", { class: "section-title" }, "Stores"),
+        h("p", { class: "help" }, "A store lists plugins and signs what it lists. sbx installs from it only what that signature covers."),
+        unread(stores.unread),
+        stores.told && drawStores(stores.told.stores)),
+      h("div", {}, drawAdding(), drawSigning())),
   ];
 }
 
@@ -3205,7 +5191,7 @@ function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts:
     h("h2", { class: "section-title" }, "Installed"),
     ...conflicts.map(({ scheme, plugins }) => contested(`${scheme}://`, plugins)),
     ...names.map(({ name, plugins }) => contested(name, plugins)),
-    all.length ? h("div", { class: "entries" }, all.map(card)) : h("p", { class: "lead" }, `No plugin is installed yet. ${stores.length ? "Install one a store below lists." : "Add a store below, then install one it lists."}`),
+    all.length ? h("div", { class: "entries" }, all.map(card)) : h("p", { class: "lead" }, `No plugin is installed yet. ${stores.length ? "Install one that a store lists." : "Add a store, then install one it lists."}`),
     moved.length > 1 && h("div", { class: "row more-of" }, acts(`Take the version the store lists for all ${moved.length}`, { what: "upgrade", plugin: null }, { title: `Change ${moved.length} plugins?`, text: "Each becomes the version its store lists, which can be an earlier one. What it kept stays.", yes: "Change them" })),
   ];
 }
@@ -3260,6 +5246,7 @@ function drawStores(stores) {
       h("dl", { class: "facts" }, h("dt", {}, "Address"), h("dd", { class: "mono" }, store.url), store.locked_rev !== null && [h("dt", {}, "Revision"), h("dd", {}, store.locked_rev)], h("dt", {}, "Key"), h("dd", { class: "mono" }, store.key)),
       store.key_unconfirmed && drawConfirm(store),
       store.catalogue_readable ? h("ul", { class: "offers" }, store.plugins.map(offer(store))) : unread("What it lists could not be read. Look for new versions to fetch it again."),
+      drawNewKey(store),
       h("div", { class: "row end" }, acts("Look for new versions", { what: "update-store", store: store.name }),
         acts("Remove the store…", { what: "remove-store", store: store.name }, { title: `Remove the store ${store.name}?`, text: "What was installed from it stays, and has no new versions until the store is added again.", yes: "Remove it" }, "danger"))));
   return h("div", { class: "entries" }, stores.map(card));
@@ -3272,19 +5259,22 @@ function typed(at, name, label, help, props) {
     h("input", { id, class: "mono", type: "text", autocomplete: "off", autocapitalize: "off", spellcheck: "false", value: at[name], ...props, oninput: (e) => { at[name] = e.target.value; props?.oninput?.(); } }));
 }
 
-/** A form that runs the plugin verb `of()` gives, and says beside itself why it could not. */
-function actForm(fields, go, of) {
+/** A form that has `run` do what `of()` gives, if anything, which is a plugin verb unless told
+ * otherwise. It says beside itself why it could not. */
+function actForm(fields, go, of, run = (what) => act(project, what)) {
   const failed = h("div", { role: "status" });
   return h("form", { class: "fields", onsubmit: async (e) => {
     e.preventDefault();
     go.disabled = true;
+    failed.replaceChildren();
     try {
-      await act(project, of());
+      const what = await of();
+      if (what) await run(what);
     } catch (error) {
-      go.disabled = false;
       failed.replaceChildren(unread(error.message));
     }
-  } }, fields, failed, h("div", { class: "row" }, go));
+    go.disabled = false;
+  } }, fields, h("div", { class: "go" }, failed, h("div", { class: "row" }, go)));
 }
 
 /** Where the key of a store trusted by the one it ships is confirmed: that key is not offered as the answer. */
@@ -3292,6 +5282,48 @@ function drawConfirm(store) {
   const given = { key: "" };
   return h("div", { class: "notice waits" }, h("p", {}, "Nothing outside this store confirms its key. Get it from its author, or from a page the store does not control, and enter it here to compare the two."),
     actForm([typed(given, "key", "The key you obtained", "64 characters, from anywhere but this page.")], h("button", { class: "button" }, "Compare"), () => ({ what: "confirm-key", store: store.name, key: given.key })));
+}
+
+/** Where a store that its author signs with another key is given that key. */
+function drawNewKey(store) {
+  const given = { key: "" };
+  return h("details", { class: "more" }, h("summary", {}, "Its author changed the key"),
+    h("p", { class: "help" }, "A store signed with another key is refused, since one that was taken over is signed with another key too. When its author says that the key changed, somewhere the store does not control, enter the new one."),
+    actForm([typed(given, "key", "The new key", "64 characters, from anywhere but the store.")], h("button", { class: "button" }, "Change the key…"), async () => {
+      const key = given.key.trim();
+      // One that is no key is refused with the reason, and there is nothing to agree to.
+      const sure = !/^[0-9a-f]{64}$/i.test(key) || await ask(`Change the key of ${store.name}?`, [
+        ["It has: ", h("code", {}, store.key)], ["It would have: ", h("code", {}, key.toLowerCase())],
+        "Whoever holds the new key can have you install their plugins. The change is made only if that key signs what the store lists now.",
+      ], "Change the key");
+      return sure && { what: "change-key", store: store.name, key };
+    }));
+}
+
+/** Where the plugins of a folder are signed, for others to add as a store. */
+function drawSigning() {
+  return h("details", { class: "more section-title" }, h("summary", {}, "Sign a store of your own"),
+    h("p", { class: "help" }, "Lists the plugins of a folder and signs the list, so that others can add the folder as a store. Nothing is sent: you then publish the folder as a git repository."),
+    actForm([
+      typed(signing, "dir", "Folder of the store", "Its full path. It holds a folder named plugins, with a folder for each plugin.", { placeholder: "/path/to/the/store" }),
+      typed(signing, "keyFile", "Key file", "Its full path. The same key signs every version of the store, and one is made there when there is none.", { placeholder: "/path/to/store.key" }),
+      typed(signing, "rev", "Revision", "Leave it empty for the one after the last.", { inputmode: "numeric" }),
+    ], h("button", { class: "button" }, "Sign it…"), async () => {
+      const [dir, keyFile] = [signing.dir.trim(), signing.keyFile.trim()];
+      const asked = signing.rev.trim() ? Number(signing.rev) : null;
+      if (asked !== null && !(Number.isSafeInteger(asked) && asked >= 0)) throw new Error("A revision is a whole number.");
+      const now = await call("ahead", { project, dir, key_file: keyFile, rev: asked });
+      const sure = await ask(`Sign ${dir}?`, [
+        `It becomes revision ${now.rev}. A list that is already there is replaced.`,
+        now.past !== null && `The folder is at revision ${now.past} already: those who fetched it refuse an older one.`,
+        now.new_key
+          ? ["There is no key yet, so one is made in ", h("code", {}, keyFile), ". Keep it: without it, no later version of the store is accepted by those who added it. Whoever reads it can sign in your name."]
+          : ["It is signed with the key in ", h("code", {}, keyFile), "."],
+        now.in_dir ? "That file is in the folder itself: whoever gets the store gets the key with it. Keep it elsewhere."
+          : now.in_project && "That file is in the folder of this project, which its sandboxes can read. Keep it elsewhere.",
+      ].filter(Boolean), "Sign it");
+      return sure && { what: "publish", dir, key_file: keyFile, asked, rev: now.rev, new_key: now.new_key };
+    }));
 }
 
 function drawAdding() {
@@ -3324,9 +5356,11 @@ const ACTS = {
   remove: { goes: "Removing it", done: "It is removed", failed: "It was not removed" },
   upgrade: { goes: "Taking the version its store lists", done: "It is done", then: "The next session you start uses what changed.", failed: "A part was left as it was" },
   "add-store": { goes: "Fetching the store", done: "The store is added", then: "Install what it lists from its card.", failed: "The store was not added" },
-  "update-store": { goes: "Looking for new versions", done: "The store is up to date", then: "What it lists now is on its card, beside what is installed.", failed: "The store was not updated", why: "What it said tells why. What was known of it is kept." },
+  "update-store": { goes: "Looking for new versions", done: "The store is up to date", then: "What it lists now is on its card, beside what is installed.", failed: "The store was not updated", why: "What it said tells why. What was known of it is kept. If the key changed, the one the store ships now is only what the store claims: ask its author, elsewhere, and enter the key you are given on the card of the store." },
   "confirm-key": { goes: "Comparing the keys", done: "The key is confirmed", failed: "The key is not confirmed", why: "What it said tells why. When the two keys differ, one of them is not the author's: find out which before you install anything more." },
+  "change-key": { goes: "Changing the key of the store", done: "The key is changed", failed: "The key is not changed", why: "What it said tells why. The store keeps the key it had." },
   "remove-store": { goes: "Removing the store", done: "The store is removed", failed: "The store was not removed" },
+  publish: { goes: "Signing the store", done: "The store is signed", then: "Publish the folder as a git repository. What it said tells the key to give to those who add the store: give it somewhere other than in the store.", failed: "The store was not signed" },
 };
 ACTS.take = ACTS.install;
 
@@ -3352,7 +5386,7 @@ function drawAct(acting) {
     if (code === 0) return [say.done, () => over(run.warned.length ? "waits" : "", say.then ? [say.then] : [], done)];
     return [say.failed, () => over("bad", [`${say.why ?? "What it said tells why."} (${why})`], done)];
   };
-  return drawRun("acting", acting, goes, ["add-store", "update-store"].includes(of.what) && "A store that does not answer is given up after five minutes.");
+  return drawRun("acting", acting, goes, ["add-store", "update-store", "change-key"].includes(of.what) && "A store that does not answer is given up after five minutes.");
 }
 
 // ---------------------------------------------------------------- finding, choosing, telling
@@ -3380,29 +5414,50 @@ function settingsIndex() {
   return index;
 }
 
+/** The pages, and what can be done from anywhere, as the search box lists them. What starts or changes
+ * something leads to the page that does it, once the person says so there. What concerns one app or one
+ * session is `asked` for: it stays out of a list nothing was typed for. */
+function placesToGo(scope) {
+  const page = (href, label, words) => ({ label, about: "page", words, href });
+  const action = (label, to, words, asked) => ({ label, about: "action", words, asked, ...(typeof to === "string" ? { href: to } : { act: to }) });
+  return [
+    ...Object.values(PAGES).flat().map(({ page: id, title, words }) => page(pageLink(id), title, words)),
+    ...sectionsOf(scope).map((section) => page(linkTo(scope, section.id), section.title, `settings ${section.group}`)),
+    action("Start a session", "#/start", "run command launch"),
+    action("Import apps, bundles or network groups", "#/import", "file"),
+    action("Open another project", chooseProject, "folder change switch"),
+    action("Switch between light and dark", switchTheme, "theme"),
+    ...[...new Set([...overview.apps, ...overview.here])].flatMap((name) => [
+      action(`Start ${name}`, `#/start/${enc(name)}`, "app run launch", true),
+      action(`Upgrade ${name}`, `#/upgrade/${enc(name)}`, "app update", true),
+    ]),
+    ...(live?.sessions ?? []).map(({ pid, start, name, project: at }) => ({ label: name, about: `session, process ${pid}`, words: `running ${at}`, asked: true, href: `#/activity/${pid}/${enc(start)}` })),
+  ];
+}
+
 function find() {
   const scope = route.scope ?? { kind: "project" };
   const type = placeOf(scope).type;
   const home = type === "RawGroupFile" ? "RawConfig" : type;
-  const input = h("input", { type: "search", "aria-label": "Find a setting, an app or a bundle", placeholder: "Find a setting, an app or a bundle", role: "combobox", "aria-expanded": "true", "aria-autocomplete": "list", "aria-controls": "found" });
+  const input = h("input", { type: "search", "aria-label": "Find a page, an action, a setting or an app", placeholder: "Find a page, an action, a setting or an app", role: "combobox", "aria-expanded": "true", "aria-autocomplete": "list", "aria-controls": "found" });
   const results = h("div", { class: "results", id: "found", role: "listbox", "aria-label": "What is found" });
   const none = h("p", { class: "ask", role: "status" });
-  const box = h("dialog", { class: "finder-box", "aria-label": "Find a setting", onclose: () => box.remove(), onclick: (e) => { if (e.target === box) box.close(); } }, input, results, none);
-  const go = (href) => { box.close(); if (location.hash === href) drawPage(); else location.hash = href; };
+  const box = h("dialog", { class: "finder-box", "aria-label": "Find a page or a setting", onclose: () => box.remove(), onclick: (e) => { if (e.target === box) box.close(); } }, input, results, none);
+  const go = ({ href, act }) => { box.close(); if (act) act(); else if (location.hash === href) drawPage(); else location.hash = href; };
   const target = type === "RawGroupFile" ? { kind: "project" } : scope;
   let at = 0;
   const draw = () => {
     const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
     const fits = (text) => words.every((word) => text.includes(word));
     const settings = settingsIndex().filter((entry) => entry.home === home && fits(entry.words) && (!entry.only || entry.only === target.kind));
-    const near = (entry) => entry.label.toLowerCase().startsWith(words[0]) || entry.path.split(".").pop().split("_").includes(words[0]);
-    const first = (entry) => (words.length && near(entry) ? 0 : 1);
-    settings.sort((a, b) => first(a) - first(b));
+    const near = (entry) => entry.label.toLowerCase().startsWith(words[0]) || entry.path?.split(".").pop().split("_").includes(words[0]);
+    const nearest = (entries) => (words.length ? entries.sort((a, b) => Boolean(near(b)) - Boolean(near(a))) : entries);
+    const places = placesToGo(target).filter((entry) => fits(`${entry.label} ${entry.words ?? ""} ${entry.about}`.toLowerCase()) && (words.length || !entry.asked));
     const named = words.length ? Object.entries(LIBRARY).flatMap(([kind, library]) => library.names().filter((name) => fits(`${name} ${library.one}`)).map((name) => ({ label: name, about: library.one, href: linkTo(kind === "app" ? scopeOfApp(name) : { kind, name }, null) }))) : [];
-    const all = [...named.slice(0, 6), ...settings.map((entry) => ({ label: entry.label, about: entry.section.title, href: `${linkTo(target, entry.section.id)}/${enc(entry.path)}` })), ...named.slice(6)].slice(0, 40);
+    const all = [...nearest([...named.slice(0, 6), ...places]), ...nearest(settings).map((entry) => ({ label: entry.label, about: entry.section.title, href: `${linkTo(target, entry.section.id)}/${enc(entry.path)}` })), ...named.slice(6)].slice(0, 40);
     at = Math.min(at, Math.max(all.length - 1, 0));
     // The keyboard stays in the field, which says what it is on.
-    results.replaceChildren(...all.map((entry, i) => h("button", { type: "button", role: "option", id: `found-${i}`, tabindex: -1, "aria-selected": String(i === at), onclick: () => go(entry.href) }, h("span", {}, entry.label), h("small", {}, entry.about))));
+    results.replaceChildren(...all.map((entry, i) => h("button", { type: "button", role: "option", id: `found-${i}`, tabindex: -1, "aria-selected": String(i === at), onclick: () => go(entry) }, h("span", {}, entry.label), h("small", {}, entry.about))));
     results.hidden = !all.length;
     none.textContent = all.length ? "" : "Nothing by that name.";
     if (all.length) input.setAttribute("aria-activedescendant", `found-${at}`);
@@ -3460,11 +5515,13 @@ function chooseProject() {
   box.showModal();
 }
 
-function ask(title, text, yes) {
+function ask(title, text, yes, also) {
   return new Promise((answer) => {
     const id = freshId();
-    const box = h("dialog", { "aria-labelledby": id, onclose: () => { box.remove(); answer(box.returnValue === "yes"); } },
+    const more = h("input", { type: "checkbox" });
+    const box = h("dialog", { "aria-labelledby": id, onclose: () => { box.remove(); answer(box.returnValue === "yes" && { also: more.checked }); } },
       h("form", { class: "ask", method: "dialog" }, h("h2", { id }, title), [text].flat().map((line) => h("p", {}, line)),
+        also && h("label", { class: "switch" }, more, also),
         h("div", { class: "row" }, h("button", { class: "button", value: "no", autofocus: true }, "Cancel"), h("button", { class: "button danger", value: "yes" }, yes))));
     document.body.append(box);
     box.showModal();

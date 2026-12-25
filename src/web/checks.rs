@@ -1,10 +1,10 @@
-//! What a person asks `sbx` before they start anything: whether a launch would let an access
-//! through, whether the credentials are found, whether this machine can run a sandbox, and which
-//! package holds a tool.
+//! What a person asks `sbx`: whether a launch would let an access through, whether the credentials
+//! are found, whether this machine can run a sandbox, which package holds a tool, and what the home
+//! of an app holds.
 //!
-//! Each is the command a person types (`sbx test`, `sbx secret check`, `sbx doctor`, `sbx search`),
-//! so the answer is the one a terminal gives: it reads the files as they are saved, under the
-//! variables the console was started with, which are the ones its sessions start with.
+//! Each is the command a person types (`sbx test`, `sbx secret check`, `sbx doctor`, `sbx search`,
+//! `sbx app show`), so the answer is the one a terminal gives: it reads the files as they are saved,
+//! under the variables the console was started with, which are the ones its sessions start with.
 //!
 //! Nothing is asked until the person does: a search is sent to nixhub, and a credential is read where
 //! it is kept, which can ask to unlock a vault.
@@ -27,6 +27,7 @@ pub(super) struct Checks {
     access: Reports,
     credentials: Reports,
     machine: Reports,
+    homes: Reports,
 }
 
 /// A kind of question. One of a kind is asked at a time, and another takes its place.
@@ -37,6 +38,7 @@ enum Kind {
     Access,
     Credentials,
     Machine,
+    Homes,
 }
 
 /// The kind a call is about.
@@ -79,6 +81,8 @@ enum What {
     },
     /// Whether this machine can run a sandbox.
     Machine,
+    /// What the homes of an app hold, and what each part of it takes.
+    Home { app: String },
 }
 
 impl What {
@@ -88,6 +92,7 @@ impl What {
             What::Site { .. } | What::File { .. } | What::Program { .. } => Kind::Access,
             What::Credentials { .. } => Kind::Credentials,
             What::Machine => Kind::Machine,
+            What::Home { .. } => Kind::Homes,
         }
     }
 
@@ -147,6 +152,14 @@ impl What {
                 (line, Form::Verdict)
             }
             What::Machine => (words(&["doctor", "--json"]), Form::Verdict),
+            What::Home { app } => (
+                [
+                    words(&["app", "show"]),
+                    vec![named(app, "an app")?, "--json".into()],
+                ]
+                .concat(),
+                Form::Document,
+            ),
         };
         Ok((line.into_iter().map(OsString::from).collect(), form))
     }
@@ -175,6 +188,7 @@ impl Checks {
             access: reports(),
             credentials: reports(),
             machine: reports(),
+            homes: reports(),
         }
     }
 
@@ -184,6 +198,7 @@ impl Checks {
             Kind::Access => &self.access,
             Kind::Credentials => &self.credentials,
             Kind::Machine => &self.machine,
+            Kind::Homes => &self.homes,
         }
     }
 
@@ -223,6 +238,7 @@ const ANSWER: &str = "answer";
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::time::{Duration, Instant};
 
     use serde_json::Value as Json;
@@ -245,6 +261,43 @@ mod tests {
             });
             told["answer"].clone()
         }
+    }
+
+    /// The page draws a verdict from the word its line begins with, so it knows every one `sbx test`
+    /// writes, and none it does not.
+    #[test]
+    fn the_page_knows_every_verdict() {
+        let (verdicts, _) = include_str!("../cli/test.rs")
+            .split_once("\nmod tests {")
+            .expect("its tests come last");
+        let word = |text: &str| {
+            let end = text
+                .find(|c: char| !(c.is_ascii_uppercase() || " -".contains(c)))
+                .unwrap_or(text.len());
+            (end > 2).then(|| (text[..end].to_string(), text[end..].to_string()))
+        };
+        // Written in its colour, or chosen with it.
+        let coloured = ["{ok}", "{err}", "{dim}", "{warn}"]
+            .iter()
+            .flat_map(|hue| verdicts.split(hue).skip(1))
+            .filter_map(word)
+            .filter(|(_, after)| after.starts_with("{r}"));
+        let chosen = verdicts
+            .split("(\"")
+            .skip(1)
+            .filter_map(word)
+            .filter(|(_, after)| after.starts_with("\", pal."));
+        let written: BTreeSet<String> = coloured.chain(chosen).map(|(word, _)| word).collect();
+        let (_, answers) = include_str!("assets/app.js")
+            .split_once("\nconst ANSWERS = {\n")
+            .expect("the page has its verdicts");
+        let (answers, _) = answers.split_once("\n};").unwrap();
+        let known: BTreeSet<String> = answers
+            .lines()
+            .map(|line| line.split('"').nth(1).unwrap().to_string())
+            .collect();
+        assert!(written.len() > 5, "{written:?}");
+        assert_eq!(known, written);
     }
 
     #[test]
@@ -288,6 +341,11 @@ mod tests {
                 "secret check --json env://A",
             ),
             ("machine", json!({ "what": "machine" }), "doctor --json"),
+            (
+                "homes",
+                json!({ "what": "home", "app": "claude" }),
+                "app show claude --json",
+            ),
         ] {
             let (status, answer) = bench.ask(of.clone());
             assert_eq!(status, 200, "{answer}");

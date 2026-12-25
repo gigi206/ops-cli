@@ -10,10 +10,11 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::api::Answer;
+use super::api::{Answer, project_key};
+use super::finished;
 use super::http::Response;
 use super::live::OnSession;
-use crate::cli::session::{last_header_at, last_session, tail_bytes};
+use crate::cli::session::{each_header, last_session, tail_bytes};
 use crate::{diag, sandbox};
 
 /// The most of a log one answer reads, its end: a session prints as much as it likes.
@@ -30,40 +31,70 @@ const ESC: u8 = 0x1b;
 pub(super) struct Past {
     #[serde(flatten)]
     session: OnSession,
+    /// The project of the session, which what it left is filed under.
+    project: Option<String>,
     from: Option<u64>,
 }
 
 /// What a detached session printed past what the page has, or the end of it for a page that has
 /// none.
 ///
-/// The log is named by the pid alone, and one the kernel gives again is appended to. A page that
-/// has read nothing is therefore answered for a live session only, from its own header on; one that
-/// has is also given what the session wrote last, once it has ended.
+/// The log is named by the pid alone, and one the kernel gives again is appended to. The last
+/// session of the log is the one that runs; one that has ended is found by its own header.
 pub(super) fn past(data_dir: &Path, args: &Past) -> Answer {
     // Looked at before the log is read, so that nothing written before the end is left out.
     let session = args.session.find(data_dir)?;
-    let ended = session.is_none();
-    if session.is_some_and(|s| !s.detached) {
-        let why = "what this session prints is on the terminal that started it";
-        return Err(Response::refusal(409, why));
-    }
-    if ended && args.from.is_none() {
-        return Ok(json!({ "ended": true, "text": "", "next": null, "cut": false }));
-    }
     let path = sandbox::detach_log_path(data_dir, args.session.pid);
-    let (text, next, cut) = read(&path, args.from, ended).map_err(|e| {
-        let why = format!("what this session prints could not be read: {e}");
-        Response::refusal(500, &diag::visible(&why))
-    })?;
-    Ok(json!({ "ended": ended, "text": text, "next": next, "cut": cut }))
+    match session {
+        Some(session) if !session.detached => {
+            let why = "what this session prints is on the terminal that started it";
+            Err(Response::refusal(409, why))
+        }
+        Some(_) => {
+            let (text, next, cut) = read(&path, args.from).map_err(unread)?;
+            Ok(json!({ "ended": false, "text": text, "next": next, "cut": cut }))
+        }
+        None => ended(data_dir, args, &path),
+    }
+}
+
+/// The answer to a page whose session's log is there and cannot be read.
+fn unread(e: io::Error) -> Response {
+    let why = format!("what this session prints could not be read: {e}");
+    Response::refusal(500, &diag::visible(&why))
+}
+
+/// What a session that has ended printed, and what is left of it.
+fn ended(data_dir: &Path, args: &Past, path: &Path) -> Answer {
+    let (pid, ticks) = (args.session.pid, args.session.ticks()?);
+    let mut project = args.project.as_deref().and_then(|p| project_key(p).ok());
+    let mut from = args.from;
+    if from.is_none() {
+        let found = each_header(path, 0, |header, lines| match header.launched {
+            Some(launched) if launched.ticks == ticks => {
+                from = Some(lines.end);
+                project = Some(launched.project);
+                false
+            }
+            _ => true,
+        });
+        // The session of a terminal has no log.
+        if let Err(e) = found
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(unread(e));
+        }
+    }
+    let read = from.map(|from| read_ended(path, from));
+    let read = read.transpose().map_err(unread)?;
+    let (text, cut) = read.map_or((None, false), |(text, cut)| (Some(text), cut));
+    let session = project.and_then(|project| finished::known(data_dir, &project, pid, ticks));
+    Ok(json!({ "ended": true, "session": session, "text": text, "next": null, "cut": cut }))
 }
 
 /// The text of the log at `path` from the offset `from`, or of its last session; where the next
 /// read starts; and whether some of it is left out before that text.
-///
-/// Once the session has `ended`, nothing is left for a next read, and another session may already
-/// print to the same log: the text stops at its header.
-pub(super) fn read(path: &Path, from: Option<u64>, ended: bool) -> io::Result<(String, u64, bool)> {
+pub(super) fn read(path: &Path, from: Option<u64>) -> io::Result<(String, u64, bool)> {
     let (window, whole, len) = tail_bytes(path, READ_MAX)?;
     let start = len - window.len() as u64;
     let (body, cut) = match from {
@@ -77,39 +108,57 @@ pub(super) fn read(path: &Path, from: Option<u64>, ended: bool) -> io::Result<(S
             (None, body) => (body, !whole),
         },
     };
-    // What is cut starts at a line, so that it opens on neither half a line nor half a sequence.
-    let body = match body.iter().position(|b| *b == b'\n') {
-        Some(line) if cut => &body[line + 1..],
-        _ => body,
-    };
-    if !ended {
-        let (text, read) = plain(body);
-        return Ok((text, len - (body.len() - read) as u64, cut));
-    }
-    // That header may be in what is cut, and all that follows it is then the other session's.
-    let another = match from {
-        Some(from) if cut => last_header_at(path)?.1 > from,
-        _ => false,
-    };
-    let body = match another {
-        true => &[],
-        false => before_a_header(body),
-    };
-    let (mut text, read) = plain(body);
-    text.push_str(&readable(&body[read..]));
-    Ok((text, len, cut))
+    let body = if cut { from_a_line(body) } else { body };
+    let (text, read) = plain(body);
+    Ok((text, len - (body.len() - read) as u64, cut))
 }
 
-/// The part of `log` that comes before the header of a session.
-fn before_a_header(log: &[u8]) -> &[u8] {
-    let mut at = 0;
-    for line in log.split_inclusive(|b| *b == b'\n') {
-        if sandbox::parse_session_header(line.strip_suffix(b"\n").unwrap_or(line)).is_some() {
-            return &log[..at];
-        }
-        at += line.len();
+/// The text a session that has ended printed to the log at `path` from the offset `from` on, and
+/// whether some of it is left out before that text.
+///
+/// Another session may print to the same log by then: the text stops at its header. Nothing is left
+/// for a next read, so what ends inside a character or a sequence is read as it is.
+pub(super) fn read_ended(path: &Path, from: u64) -> io::Result<(String, bool)> {
+    use std::os::unix::fs::FileExt as _;
+    let log = std::fs::File::open(path)?;
+    let mut until = log.metadata()?.len();
+    each_header(path, from, |_, lines| {
+        until = until.min(lines.start);
+        false
+    })?;
+    let start = from.max(until.saturating_sub(READ_MAX));
+    let mut body = vec![0; usize::try_from(until.saturating_sub(start)).unwrap_or(0)];
+    log.read_exact_at(&mut body, start)?;
+    let cut = start > from;
+    let body = if cut { from_a_line(&body) } else { &body };
+    Ok((whole(body), cut))
+}
+
+/// The text of what a program printed, all of which is in `bytes`, and whether some of it is left
+/// out before that text.
+pub(super) fn printed(bytes: &[u8]) -> (String, bool) {
+    let cut = bytes.len() as u64 > READ_MAX;
+    let body = match cut {
+        true => from_a_line(&bytes[bytes.len() - READ_MAX as usize..]),
+        false => bytes,
+    };
+    (whole(body), cut)
+}
+
+/// `bytes` as text ([`plain`]), what ends inside a character or a sequence read as it is.
+fn whole(bytes: &[u8]) -> String {
+    let (mut text, read) = plain(bytes);
+    text.push_str(&readable(&bytes[read..]));
+    text
+}
+
+/// What is left of `log` from its first whole line on, for one that is cut before it: it then opens
+/// on neither half a line nor half a sequence.
+fn from_a_line(log: &[u8]) -> &[u8] {
+    match log.iter().position(|b| *b == b'\n') {
+        Some(line) => &log[line + 1..],
+        None => log,
     }
-    log
 }
 
 /// `bytes` as text, without what only a terminal acts on, and how many of them that text answers
@@ -322,12 +371,69 @@ mod tests {
         // The other one printed more than one answer reads, and its header is in what is left out.
         print(&log, &"of the next\n".repeat(READ_MAX as usize / 12 + 9));
         let (_, last) = ask(data.path(), me.pid, "1", &next["next"]);
-        assert_eq!((&last["text"], &last["cut"]), (&json!(""), &json!(true)));
+        assert_eq!(
+            (&last["text"], &last["cut"]),
+            (&json!("three\n"), &json!(false))
+        );
+        // A header that names no session says of none that this is what it printed.
         let (_, other) = ask(data.path(), me.pid, "1", &Json::Null);
         assert_eq!(
-            (&other["text"], &other["ended"]),
-            (&json!(""), &json!(true))
+            (&other["text"], &other["ended"], &other["session"]),
+            (&Json::Null, &json!(true), &Json::Null)
         );
+    }
+
+    /// The log outlives the session, and so does the page's way to it: the header says which of the
+    /// sessions of that pid printed what.
+    #[test]
+    fn the_output_of_a_session_that_ended_is_read_between_its_header_and_the_next_one() {
+        let data = TmpDir::new();
+        let (me, log) = detached(data.path(), true);
+        let header = |ticks: u64, app: Option<&str>| {
+            let launched = sandbox::Launched {
+                ticks,
+                app: app.map(str::to_string),
+                project: "/work/shop".to_string(),
+            };
+            sandbox::session_header(me.pid, 2, Some(&launched)) + "\n"
+        };
+        let long = format!("{}\n", "y".repeat(99)).repeat(READ_MAX as usize / 100 + 50);
+        print(
+            &log,
+            &(header(1, Some("agent")) + "\u{1b}[32mfirst\u{1b}[0m\n"),
+        );
+        print(&log, &(header(2, None) + &long));
+        print(
+            &log,
+            &(header(me.start_ticks, None) + "of the one that runs\n"),
+        );
+
+        let (status, first) = ask(data.path(), me.pid, "1", &Json::Null);
+        assert_eq!(status, 200, "{first}");
+        assert_eq!(first["text"], "first\n");
+        assert_eq!(first["cut"], false);
+        assert_eq!(first["session"]["name"], "sbx-agent");
+        assert_eq!(first["session"]["printed"], true);
+        assert_eq!(first["session"]["did"], false);
+        // Its end alone, when it is longer than one answer.
+        let (_, second) = ask(data.path(), me.pid, "2", &Json::Null);
+        let text = second["text"].as_str().unwrap();
+        assert!(second["cut"] == true && text.len() > READ_MAX as usize / 2);
+        assert!(text.starts_with("yyy") && long.ends_with(text), "{second}");
+        // The one that runs is the last of them.
+        let (_, live) = ask(
+            data.path(),
+            me.pid,
+            &me.start_ticks.to_string(),
+            &Json::Null,
+        );
+        assert_eq!(live["text"], "of the one that runs\n");
+
+        // One that no header names, and one that has no log.
+        for (pid, start) in [(me.pid, "3"), (1, "1")] {
+            let (_, none) = ask(data.path(), pid, start, &Json::Null);
+            assert_eq!((&none["text"], &none["ended"]), (&Json::Null, &json!(true)));
+        }
     }
 
     /// Nothing comes after what a session wrote last, so nothing of it is held back.

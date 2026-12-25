@@ -5,22 +5,25 @@
 //! explicitly declines to supply.
 
 use std::sync::RwLock;
+use std::time::Duration;
 
 use crate::proc_policy::{ProcPolicy, ProcRule, Verdict};
+use crate::sandbox::given::{Given, Held};
 use crate::sandbox::locks::{read_locked, write_locked};
 
 /// Extra allow/deny rules loaded into a **running** enforcing session by `sbx proc allow|deny
 /// --session`, folded onto the resolved config policy at every decision (deny wins across both). It
 /// is shared (`Arc`) between the supervisor's decide path and the control server that writes it,
 /// starts empty, is never persisted, and dies with the session — the proc analogue of the egress
-/// `ManualRules` overlay.
+/// `ManualRules` overlay. A rule given for a time is left out of every decision once its time is over
+/// ([`Given`]).
 ///
 /// Its lock recovers from a poisoning panic (`sandbox::locks`), and it is the one site there whose
 /// argument is not the module's: this is **live policy**, not a record kept for a reader, and a
 /// verdict rendered against a rule list a panic left incomplete would be a `deny` the user believes
 /// is in force and is not. Two things settle it. The list cannot be left incomplete: every mutation
-/// is a `push` reached through operations that cannot unwind ([`ProcRule::new`] is total by its own
-/// contract, and the read that precedes it only compares strings), so a poisoned overlay holds
+/// compares strings, then adds, moves or drops one rule, none of which can unwind ([`ProcRule::new`]
+/// is total by its own contract, and run before the lock is taken), so a poisoned overlay holds
 /// exactly what a completed [`remember`](ProcOverlay::remember) put there. And the alternative is
 /// worse in the direction that matters: [`decide`](ProcOverlay::decide) is taken on **every**
 /// notified `execve`, so propagating the panic ends the supervisor thread, and a cage whose
@@ -31,8 +34,15 @@ pub(crate) struct ProcOverlay {
 
 #[derive(Default)]
 pub(super) struct OverlayInner {
-    allow: Vec<ProcRule>,
-    deny: Vec<ProcRule>,
+    allow: Given<ProcRule>,
+    deny: Given<ProcRule>,
+}
+
+impl OverlayInner {
+    /// Whether a rule is in force.
+    fn has_rules(&self) -> bool {
+        !self.allow.is_empty() || !self.deny.is_empty()
+    }
 }
 
 impl ProcOverlay {
@@ -42,27 +52,23 @@ impl ProcOverlay {
         }
     }
 
-    /// Whether a session has added any rule, which is what makes a policy that governs nothing on
-    /// its own start governing something.
+    /// Whether a rule a session was given is in force, which is what makes a policy that governs
+    /// nothing on its own start governing something.
     pub(crate) fn has_rules(&self) -> bool {
-        let g = read_locked(&self.inner);
-        !g.allow.is_empty() || !g.deny.is_empty()
+        read_locked(&self.inner).has_rules()
     }
 
     /// Add a rule to the overlay (a `Deny` verdict to the deny list, else the allow list), deduped on
-    /// the exact raw string. Returns whether it was newly added.
-    pub(crate) fn remember(&self, verdict: Verdict, rule: &str) -> bool {
+    /// the exact raw string, and say how it is held then ([`Given::hold`]).
+    pub(crate) fn remember(&self, verdict: Verdict, rule: &str, held: Held) -> Held {
+        let rule = ProcRule::new(rule);
         let mut g = write_locked(&self.inner);
-        let list = if verdict == Verdict::Deny {
+        let given = if verdict == Verdict::Deny {
             &mut g.deny
         } else {
             &mut g.allow
         };
-        if list.iter().any(|r| r.as_str() == rule) {
-            return false;
-        }
-        list.push(ProcRule::new(rule));
-        true
+        given.hold(rule, held).0
     }
 
     /// Decide an exec target with the current overlay folded onto `base` (a short read-lock held for
@@ -70,20 +76,22 @@ impl ProcOverlay {
     /// mirroring the egress proxy's borrow-when-empty effective policy.
     pub(crate) fn decide(&self, base: &ProcPolicy, caller: &[String], exec_path: &str) -> Verdict {
         let g = read_locked(&self.inner);
-        if g.allow.is_empty() && g.deny.is_empty() {
-            base.decide(caller, exec_path)
+        if g.has_rules() {
+            base.decide_chain(caller, exec_path, g.allow.in_force(), g.deny.in_force())
         } else {
-            base.decide_chain(caller, exec_path, &g.allow, &g.deny)
+            base.decide(caller, exec_path)
         }
     }
 
-    /// Snapshot the overlay as `(verdict-label, raw rule)` pairs (allow first, then deny), for
-    /// `sbx proc rules`.
-    pub(crate) fn snapshot(&self) -> Vec<(&'static str, String)> {
+    /// Snapshot the overlay as its verdict labels and raw rules (allow first, then deny), each with
+    /// the time a rule given for one is still held, for `sbx proc rules`.
+    pub(crate) fn snapshot(&self) -> Vec<(&'static str, String, Option<Duration>)> {
         let g = read_locked(&self.inner);
-        let mut out = Vec::with_capacity(g.allow.len() + g.deny.len());
-        out.extend(g.allow.iter().map(|r| ("allow", r.as_str().to_string())));
-        out.extend(g.deny.iter().map(|r| ("deny", r.as_str().to_string())));
-        out
+        let lists = [("allow", &g.allow), ("deny", &g.deny)];
+        let rows = |(verdict, given): (&'static str, &Given<ProcRule>)| {
+            let row = |(rule, left): (&ProcRule, _)| (verdict, rule.as_str().to_string(), left);
+            given.listed().map(row).collect::<Vec<_>>()
+        };
+        lists.into_iter().flat_map(rows).collect()
     }
 }

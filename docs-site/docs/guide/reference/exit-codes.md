@@ -106,7 +106,8 @@ A `--session` rule load is not a name either. `sbx net allow|deny|mute --session
 allow|deny --session` load a rule into the live sessions in scope, and exit 1 when that reached
 none or a session refused the rule, since the rule is then not in force where it was meant to
 be, and when the session registry could not be read, since which sessions are in scope is then
-not known and nothing is loaded. A session whose proxy kept an egress rule without confirming
+not known and nothing is loaded. With [`--for`](../cli/net#sbx-net-allow-and-deny), a session on an
+older `sbx` refuses the rule, and one that already holds it until it ends counts as holding it. A session whose proxy kept an egress rule without confirming
 it exits 2, as the [`sbx net pending`](../cli/net#sbx-net-pending) answers do, and so does one
 that could not be asked whether it took the rule. A `sbx net pending allow|deny` answer, by id or
 `--all`, that reached a session and did not get its whole answer names it and exits 2 as well:

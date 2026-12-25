@@ -2942,27 +2942,6 @@ fn substitute(cmd: &[String], values: &BTreeMap<String, String>) -> Result<Vec<O
 
 #[cfg(test)]
 impl TaskEngine {
-    /// [`Self::inventory_only`] with a launcher that exists, for the one test whose subject is the
-    /// **return path** rather than the refusal.
-    ///
-    /// `inventory_only` points `bwrap` at `/nonexistent/bwrap`, which is right for every test that
-    /// only needs a launch to fail. It is wrong for a test asserting on what the command wrote,
-    /// because an exec failure is reported by *whoever spawned it*: under a scope wrapper
-    /// `systemd-run` names the program it could not run, and with no delegation root
-    /// ([`crate::sandbox::cgroup::limiter`] returning `None`) the launch is a bare
-    /// `Command::spawn`, whose `ENOENT` names nothing at all. A test reading that wording measures
-    /// the host's user manager instead of the stream it means to pin, and passes or fails by where
-    /// it runs.
-    pub(crate) fn inventory_with_launcher(
-        tasks: Vec<crate::config::TaskSpec>,
-        bwrap: PathBuf,
-    ) -> Self {
-        Self {
-            bwrap,
-            ..Self::inventory_only(tasks)
-        }
-    }
-
     /// An engine that knows an inventory but can launch nothing.
     ///
     /// It is enough to serve the listing verbs and to validate an invocation's parameters — so the
@@ -3002,6 +2981,11 @@ impl TaskEngine {
     /// cage. What that buys is timing: the real answer to an invocation is only as fast as the
     /// command behind it, and a plane that always answers instantly cannot show whether the wire
     /// survives an operation that takes a while.
+    ///
+    /// It buys the return path too. An exec that fails is worded by *whoever spawned it*:
+    /// `systemd-run` names the program it could not run, and with no delegation root
+    /// ([`crate::sandbox::cgroup::limiter`] returning `None`) a bare `Command::spawn` names nothing.
+    /// A test that reads what the command wrote needs one that starts.
     #[cfg(test)]
     pub(crate) fn with_launcher(mut self, bwrap: PathBuf) -> Self {
         self.bwrap = bwrap;

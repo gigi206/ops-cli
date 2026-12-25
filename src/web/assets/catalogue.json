@@ -244,7 +244,7 @@
       {"key": "prefix", "kind": "text", "label": "Text before the value", "help": "Replaces the one its form gives.", "advanced": true},
       {"key": "sign", "kind": "text", "label": "Signer plugin", "help": "Signs each request in place of a fixed value.", "advanced": true},
       {"key": "optional", "kind": "switch", "label": "Start without it when it cannot be read", "help": "Its destination is then refused.", "default": false},
-      {"key": "by", "kind": "words", "label": "Only for these programs", "help": "A program name, its full path in the sandbox, or sha256:<hex>.", "placeholder": "gh"},
+      {"key": "by", "kind": "words", "label": "Only for these programs", "help": "A program name, its full path in the sandbox, or sha256:<hex>.", "placeholder": "gh", "none": "None is named: every program of the sandbox is given it."},
       {"key": "by_other", "kind": "choice", "label": "A request from another program", "options": [{"value": "bare", "label": "Goes without the credential"}, {"value": "deny", "label": "Is refused"}], "default": "bare"},
       {"key": "name", "kind": "text", "label": "Name", "help": "Shown in the list of credentials.", "placeholder": "github"},
       {"key": "description", "kind": "text", "label": "Description"},
