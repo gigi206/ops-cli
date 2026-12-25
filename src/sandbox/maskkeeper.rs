@@ -38,11 +38,13 @@
 //! It asks for `open_tree`, `move_mount` and `mount_setattr`, which came with Linux 5.12. On an
 //! older kernel, or where the cage's namespaces are not this user's to join (a setuid bubblewrap),
 //! the masks are laid at launch as ever and none is put back, which the end of the session says.
+//! Where the kernel has no watch left to give, the keeper looks at the masks at an interval
+//! ([`LOOK_UNWATCHED`]) in place of being woken, which the end of the session says too.
 
 use super::spec::SandboxSpec;
 use crate::config::PROJECT_CONFIG;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufRead as _, Read as _, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -115,6 +117,8 @@ struct Running {
     child: Child,
     /// What the keeper is told the cage through, and ends with.
     order: Option<ChildStdin>,
+    /// When it was handed the cage to follow.
+    followed: Option<Instant>,
     told: Option<JoinHandle<Told>>,
 }
 
@@ -124,6 +128,10 @@ struct Told {
     /// Why it stopped, or never kept anything. A cage that ended before the keeper reached it is
     /// no reason: nothing was left to keep.
     stopped: Option<String>,
+    /// Whether it found the cage and joined it.
+    joined: bool,
+    /// Why it could not be woken by a name that appears, and looked at an interval in its place.
+    unwatched: Option<String>,
     /// How many times it laid each mask again, by the mask's place in the order.
     back: BTreeMap<usize, u64>,
     /// Why it could not lay a mask again, the last time it could not.
@@ -137,6 +145,11 @@ impl Told {
         let place = |text: &str| text.parse::<usize>().ok();
         match word {
             "stopped" => self.stopped = Some(rest.to_string()),
+            "joined" => self.joined = true,
+            "unwatched" => self.unwatched = Some(rest.to_string()),
+            "there" => {
+                place(rest).and_then(|at| self.left.remove(&at));
+            }
             "back" => {
                 if let Some(at) = place(rest) {
                     *self.back.entry(at).or_default() += 1;
@@ -189,6 +202,7 @@ impl MaskKeeper {
         {
             // A keeper that has ended said why on its own output, which is read at the end.
             let _ = to.write_all(&order).and_then(|()| to.flush());
+            running.followed = Some(Instant::now());
         }
     }
 
@@ -234,6 +248,7 @@ impl Running {
         let mut running = Running {
             child,
             order,
+            followed: None,
             told: None,
         };
         // Started by the builder, whose failure to start a thread is an error here and a panic from
@@ -262,6 +277,11 @@ impl Running {
             .unwrap_or_default();
         if early && told.stopped.is_none() {
             told.stopped = Some("the process that does it ended before the cage".to_string());
+        }
+        // A cage that ran for less than this may have ended before the keeper got to it.
+        let looked = self.followed.map(|since| since.elapsed());
+        if !told.joined && told.stopped.is_none() && looked > Some(LOOK_CLOSELY) {
+            told.stopped = Some(NOT_FOUND.to_string());
         }
         told
     }
@@ -351,6 +371,15 @@ fn findings(
             crate::diag::visible(why)
         ));
     }
+    if let Some(why) = &told.unwatched {
+        out.push(format!(
+            "sbx could not be told of the files that change around the masks of `[fs]` during the \
+             session ({}), and looked at them every {} ms in its place: a protected file that was \
+             removed on the host and made again was open to the cage for up to that long",
+            crate::diag::visible(why),
+            LOOK_UNWATCHED.as_millis()
+        ));
+    }
     out
 }
 
@@ -390,6 +419,7 @@ impl Added {
     fn between(before: &[u8], now: &[u8]) -> Self {
         let had: BTreeSet<_> = placed(before).into_iter().collect();
         let mut added = Added::default();
+        let mut seen = BTreeSet::new();
         for (section, line) in placed(now) {
             if had.contains(&(section, line)) {
                 continue;
@@ -404,7 +434,7 @@ impl Added {
                 .take(KEY_SHOWN)
                 .collect();
             let key = crate::diag::visible(&text);
-            if !added.keys.contains(&key) {
+            if seen.insert(key.clone()) {
                 added.keys.push(key);
             }
         }
@@ -579,11 +609,14 @@ fn keep() -> io::Result<()> {
         return Ok(());
     };
     super::netns::join_owned(&mounts, libc::CLONE_NEWNS)?;
-    let mut kept = Kept::new(order.masks)?;
+    let mut kept = Kept::new(order.masks, mounts, order.project)?;
+    say("joined")?;
     loop {
         // The watches first, so that a name appearing while the paths are looked at wakes the wait
         // that follows.
-        kept.watch();
+        if let Some(why) = kept.watch() {
+            say(&format!("unwatched {why}"))?;
+        }
         kept.put_back()?;
         if !kept.wait(&input, &changes)? {
             return Ok(());
@@ -621,6 +654,13 @@ const LOOK_CLOSELY: Duration = Duration::from_secs(2);
 /// see (a setuid bubblewrap).
 const LOOK_FOR: Duration = Duration::from_secs(30);
 
+/// Why nothing was kept when the keeper never found the cage.
+const NOT_FOUND: &str = "the cage's processes could not be found";
+
+/// How often the keeper looks at the masks when it cannot be woken by a name that appears: a look
+/// is a few microseconds for each mask.
+const LOOK_UNWATCHED: Duration = Duration::from_millis(200);
+
 /// The mount namespace of the cage and the file that tells when it changes, once the cage runs its
 /// command: its mounts are all laid by then. `None` when the supervisor closed its end first.
 fn wait_for_cage(order: &Order, input: &impl AsRawFd) -> io::Result<Option<(File, File)>> {
@@ -631,7 +671,7 @@ fn wait_for_cage(order: &Order, input: &impl AsRawFd) -> io::Result<Option<(File
         }
         let looked = since.elapsed();
         if looked > LOOK_FOR {
-            return Err(io::Error::other("the cage's processes could not be found"));
+            return Err(io::Error::other(NOT_FOUND));
         }
         if closed(input, LOOK_EVERY[usize::from(looked > LOOK_CLOSELY)])? {
             return Ok(None);
@@ -670,12 +710,8 @@ fn poll(files: &mut [libc::pollfd], timeout: libc::c_int) -> io::Result<()> {
 }
 
 /// How many spare decoys of a kind the keeper holds. One is spent each time a denied path is masked
-/// again, and is made anew from a mask in place, which a host replacing the only one again at once
-/// has taken off by then.
+/// again, and making more takes longer than laying one.
 const SPARES: usize = 4;
-
-/// The device and inode of a file.
-type Identity = (u32, u32, u64);
 
 /// The masks of a cage, from inside its mount namespace.
 struct Kept {
@@ -683,27 +719,113 @@ struct Kept {
     /// The masks that were there when the keeper arrived, by their place. A held directory is laid
     /// only where the launch had one ([`super::spec::SandboxSpec::with_parents_held`]).
     laid: BTreeSet<usize>,
-    /// The decoys of a file and of a directory.
-    decoys: [Decoy; 2],
+    /// The cage's mount namespace, and the project in it.
+    mounts: File,
+    project: PathBuf,
+    decoys: Decoys,
     /// Why each mask that could not be put back could not, so that it is said once.
     left: BTreeMap<usize, String>,
     inotify: Option<OwnedFd>,
+    /// Why a name that appears above a mask may not wake the wait, once it could not.
+    unwatched: Option<String>,
     /// The directories above the masks, and the names in them that lead to one.
     above: BTreeSet<PathBuf>,
     names: BTreeSet<OsString>,
 }
 
-/// The decoy of one kind: which file it is, and mounts of it that are nowhere yet.
+/// The decoys a denied path is covered with, as mounts that are nowhere yet.
 #[derive(Default)]
-struct Decoy {
-    is: Option<Identity>,
-    spares: Vec<OwnedFd>,
+struct Decoys {
+    files: Vec<OwnedFd>,
+    dirs: Vec<OwnedFd>,
+    /// Why no more could be made, the last time none could.
+    short: Option<String>,
+}
+
+impl Decoys {
+    /// Make the spares anew, of both kinds whatever the policy closes: a denied file may come back
+    /// as a directory.
+    ///
+    /// The kernel clones a mount of the namespace the caller is in and of no other, and one the
+    /// keeper added to the cage's own would be the cage's to see. So the decoys are made in a copy of
+    /// that namespace, `cage`, where a file system of the keeper's is mounted on the project; the
+    /// copy goes when the keeper leaves it. An error is the cage's namespace not entered again.
+    fn restock(&mut self, cage: &File, project: &Path) -> io::Result<()> {
+        if self.files.len().min(self.dirs.len()) >= SPARES {
+            return Ok(());
+        }
+        // SAFETY: the call changes only this process's own mount namespace.
+        self.short = if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+            Some(reason(&io::Error::last_os_error()))
+        } else {
+            let made = self.make(project);
+            // SAFETY: a live namespace descriptor of the kind named.
+            if unsafe { libc::setns(cage.as_raw_fd(), libc::CLONE_NEWNS) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            made.err().map(|e| reason(&e))
+        };
+        Ok(())
+    }
+
+    /// Mount a file system on `project`, in a namespace of the keeper's own, and clone both kinds
+    /// from an empty file nobody can open and an empty directory in it, as the launch stages them
+    /// ([`super::fsmask::stage_decoys`]).
+    fn make(&mut self, project: &Path) -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Nothing mounted here may reach the cage.
+        mount(None, Path::new("/"), libc::MS_REC | libc::MS_PRIVATE)?;
+        mount(Some(c"tmpfs"), project, libc::MS_NOSUID | libc::MS_NODEV)?;
+        let (file, dir) = (project.join("file"), project.join("dir"));
+        std::fs::create_dir(&dir)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o000)
+            .open(&file)?;
+        for (path, spares) in [(file, &mut self.files), (dir, &mut self.dirs)] {
+            let made = named(&path)?.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+            while spares.len() < SPARES {
+                let spare = clone_of(&made.at)?;
+                set_read_only(&spare, true)?;
+                spares.push(spare);
+            }
+        }
+        Ok(())
+    }
+
+    /// A decoy to cover a file or a directory with.
+    fn take(&mut self, is_dir: bool) -> io::Result<OwnedFd> {
+        let spares = if is_dir {
+            &mut self.dirs
+        } else {
+            &mut self.files
+        };
+        spares.pop().ok_or_else(|| {
+            let why = self
+                .short
+                .as_deref()
+                .unwrap_or("the last one was just used");
+            io::Error::other(format!("nothing was left to cover it with: {why}"))
+        })
+    }
+}
+
+/// `mount` of a file system of the kind `of`, or of the flags alone when it names none, on `at`.
+fn mount(of: Option<&CStr>, at: &Path, flags: libc::c_ulong) -> io::Result<()> {
+    let at = CString::new(at.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let of = of.map_or(std::ptr::null(), CStr::as_ptr);
+    // SAFETY: each pointer is null or to a NUL-terminated string that outlives the call.
+    let rc = unsafe { libc::mount(of, at.as_ptr(), of, flags, std::ptr::null()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// What a path names now.
 struct Named {
     at: OwnedFd,
-    is: Identity,
     is_dir: bool,
     is_link: bool,
     /// Whether a mount is on it.
@@ -711,7 +833,9 @@ struct Named {
 }
 
 impl Kept {
-    fn new(masks: Vec<KeptMask>) -> io::Result<Self> {
+    /// `mounts` is the cage's mount namespace, which this process is in, and `project` the
+    /// project's directory there.
+    fn new(masks: Vec<KeptMask>, mounts: File, project: PathBuf) -> io::Result<Self> {
         let mut above = BTreeSet::new();
         let mut names = BTreeSet::new();
         for mask in &masks {
@@ -722,64 +846,39 @@ impl Kept {
                 }
             }
         }
-        // SAFETY: `inotify_init1` takes flags and returns a new descriptor or -1.
-        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        // SAFETY: a fresh descriptor the call returned, owned here.
-        let inotify = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
         let mut kept = Kept {
             masks,
             laid: BTreeSet::new(),
-            decoys: Default::default(),
+            mounts,
+            project,
+            decoys: Decoys::default(),
             left: BTreeMap::new(),
-            inotify,
+            inotify: None,
+            unwatched: None,
             above,
             names,
         };
         for (at, mask) in kept.masks.iter().enumerate() {
-            let named = match named(&mask.path) {
-                Ok(Some(named)) if named.mounted => named,
-                Ok(_) => continue,
+            match named(&mask.path) {
+                Ok(Some(named)) if named.mounted => {
+                    kept.laid.insert(at);
+                }
+                Ok(_) => {}
                 // Put there since the launch, which the first look tells.
-                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => continue,
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {}
                 Err(e) => return Err(e),
-            };
-            kept.laid.insert(at);
-            if mask.keeps == Keeps::Denied {
-                kept.decoys[usize::from(named.is_dir)]
-                    .is
-                    .get_or_insert(named.is);
             }
         }
-        kept.restock();
+        kept.restock()?;
         Ok(kept)
     }
 
-    /// Make the spare decoys anew, each from a denied path that has one on it.
-    fn restock(&mut self) {
-        for (is_dir, decoy) in [false, true].into_iter().zip(&mut self.decoys) {
-            let Some(is) = decoy.is else {
-                continue;
-            };
-            for mask in &self.masks {
-                if decoy.spares.len() >= SPARES {
-                    break;
-                }
-                if mask.keeps != Keeps::Denied {
-                    continue;
-                }
-                // The file it is made from is checked to be the decoy, through the descriptor it is
-                // made from: the path may name the host's file by now.
-                let Ok(Some(there)) = named(&mask.path) else {
-                    continue;
-                };
-                while there.is == is && there.is_dir == is_dir && decoy.spares.len() < SPARES {
-                    match clone_of(&there.at) {
-                        Ok(spare) => decoy.spares.push(spare),
-                        Err(_) => break,
-                    }
-                }
-            }
+    /// Make the spare decoys anew, for a policy that closes a path.
+    fn restock(&mut self) -> io::Result<()> {
+        if self.masks.iter().all(|mask| mask.keeps != Keeps::Denied) {
+            return Ok(());
         }
+        self.decoys.restock(&self.mounts, &self.project)
     }
 
     /// Lay again every mask that is off. In their order, shallow to deep, since one laid on a
@@ -793,7 +892,13 @@ impl Kept {
             let outcome = match named(&mask.path) {
                 // Nothing there to protect. What appears there wakes the wait.
                 Ok(None) => continue,
-                Ok(Some(there)) if there.mounted => continue,
+                Ok(Some(there)) if there.mounted => {
+                    // It could not be looked at for a while, and was never off.
+                    if self.left.remove(&at).is_some() {
+                        say(&format!("there {at}"))?;
+                    }
+                    continue;
+                }
                 Ok(Some(there)) => lay(mask.keeps, &there, &mut self.decoys),
                 Err(e) => Err(e),
             };
@@ -813,41 +918,79 @@ impl Kept {
                 }
             }
         }
-        self.restock();
-        Ok(())
+        self.restock()
     }
 
-    /// Watch each directory above a mask for a name that appears in it. Asked again before every
-    /// look, since a directory that was replaced is another one: the kernel answers a directory
-    /// already watched with the watch it has.
-    fn watch(&self) {
-        let Some(inotify) = &self.inotify else {
-            return;
-        };
+    /// Watch each directory above a mask for a name that appears in it. The answer is why that
+    /// cannot be done, the first time it cannot.
+    ///
+    /// Asked again before every look, since a directory that was replaced is another one: the kernel
+    /// answers a directory already watched with the watch it has. A limit the user's other programs
+    /// had reached may have room by then too.
+    fn watch(&mut self) -> Option<String> {
+        let why = self.watch_all().err().map(|e| match e.raw_os_error() {
+            Some(libc::EMFILE | libc::ENOSPC) => {
+                "the inotify watches this system allows are all in use".to_string()
+            }
+            _ => reason(&e),
+        });
+        let known = std::mem::replace(&mut self.unwatched, why.clone());
+        why.filter(|_| known.is_none())
+    }
+
+    /// Watch every directory above a mask that is there. An error is the first one that could not
+    /// be, the others being watched all the same.
+    fn watch_all(&mut self) -> io::Result<()> {
         const APPEARS: u32 = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_ONLYDIR;
+        let inotify = match &self.inotify {
+            Some(inotify) => inotify,
+            None => {
+                // SAFETY: `inotify_init1` takes flags and returns a new descriptor or -1.
+                let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+                self.inotify.insert(owned(fd.into())?)
+            }
+        };
+        let mut watched = Ok(());
         for dir in &self.above {
-            if let Ok(dir) = CString::new(dir.as_os_str().as_bytes()) {
-                // SAFETY: `dir` is NUL-terminated and `inotify` a live descriptor. One that is not
-                // there cannot be watched, and the one above it is.
-                unsafe { libc::inotify_add_watch(inotify.as_raw_fd(), dir.as_ptr(), APPEARS) };
+            let dir = CString::new(dir.as_os_str().as_bytes()).map_err(io::Error::other)?;
+            // SAFETY: `dir` is NUL-terminated and `inotify` a live descriptor.
+            let rc = unsafe { libc::inotify_add_watch(inotify.as_raw_fd(), dir.as_ptr(), APPEARS) };
+            if rc >= 0 {
+                continue;
+            }
+            let e = io::Error::last_os_error();
+            // One that is not there cannot be watched, and the one above it is.
+            if !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) {
+                watched = watched.and(Err(e));
             }
         }
+        watched
     }
 
     /// Wait until a mask may be off: a mount of the cage's changed, or a name that leads to a mask
-    /// appeared. `false` when the supervisor closed its end.
-    fn wait(&self, input: &impl AsRawFd, changes: &File) -> io::Result<bool> {
+    /// appeared, or [`LOOK_UNWATCHED`] has passed when such a name may not be told. `false` when the
+    /// supervisor closed its end.
+    fn wait(&self, input: &impl AsRawFd, changes: &impl AsRawFd) -> io::Result<bool> {
+        let since = Instant::now();
         loop {
+            // Rounded up, so that a wait that ends at the interval has reached it. What the cage does
+            // in the directories that are watched makes no look come sooner.
+            let left = self
+                .unwatched
+                .as_ref()
+                .map(|_| LOOK_UNWATCHED.saturating_sub(since.elapsed()));
+            let within = left.map_or(-1, |left| left.as_millis() as libc::c_int + 1);
             // The kernel says `POLLPRI` once for each change since the last wait asked.
             let mut files = vec![watched(input, 0), watched(changes, libc::POLLPRI)];
             files.extend(self.inotify.iter().map(|fd| watched(fd, libc::POLLIN)));
-            poll(&mut files, -1)?;
+            poll(&mut files, within)?;
             if files[0].revents != 0 {
                 return Ok(false);
             }
             let appeared = files.get(2).is_some_and(|file| file.revents != 0)
                 && self.inotify.as_ref().is_some_and(|fd| self.appeared(fd));
-            if files[1].revents != 0 || appeared {
+            let due = self.unwatched.is_some() && since.elapsed() >= LOOK_UNWATCHED;
+            if files[1].revents != 0 || appeared || due {
                 return Ok(true);
             }
         }
@@ -930,7 +1073,7 @@ fn named(path: &Path) -> io::Result<Option<Named>> {
             at.as_raw_fd(),
             c"".as_ptr(),
             libc::AT_EMPTY_PATH,
-            libc::STATX_TYPE | libc::STATX_INO,
+            libc::STATX_TYPE,
             stat.as_mut_ptr(),
         )
     };
@@ -948,7 +1091,6 @@ fn named(path: &Path) -> io::Result<Option<Named>> {
     }
     Ok(Some(Named {
         at,
-        is: (stat.stx_dev_major, stat.stx_dev_minor, stat.stx_ino),
         is_dir: kind == libc::S_IFDIR,
         is_link: kind == libc::S_IFLNK,
         mounted: stat.stx_attributes & root != 0,
@@ -960,27 +1102,25 @@ fn named(path: &Path) -> io::Result<Option<Named>> {
 ///
 /// A decoy covers a symbolic link as it does a file. A link is not made read-only: what is written
 /// through it is what it leads to, which a mount on the link does not cover.
-fn lay(keeps: Keeps, there: &Named, decoys: &mut [Decoy; 2]) -> io::Result<()> {
+fn lay(keeps: Keeps, there: &Named, decoys: &mut Decoys) -> io::Result<()> {
     let mask = match keeps {
         Keeps::Held | Keeps::ReadOnly if there.is_link => {
             return Err(io::Error::from_raw_os_error(libc::ELOOP));
         }
-        Keeps::Held => clone_of(&there.at)?,
-        Keeps::ReadOnly => {
+        Keeps::Held => {
             let mask = clone_of(&there.at)?;
-            read_only(&mask)?;
+            // A clone takes after the mount it is made in, and one below a read-only directory was
+            // laid writable all the same. A file system the host mounted read-only stays so, as it
+            // was at launch.
+            let _ = set_read_only(&mask, false);
             mask
         }
-        Keeps::Denied => decoys[usize::from(there.is_dir)]
-            .spares
-            .pop()
-            .ok_or_else(|| {
-                io::Error::other(if there.is_dir {
-                    "it is a directory now, and no denied directory was there to copy the mask of"
-                } else {
-                    "no denied file was left to copy the mask of"
-                })
-            })?,
+        Keeps::ReadOnly => {
+            let mask = clone_of(&there.at)?;
+            set_read_only(&mask, true)?;
+            mask
+        }
+        Keeps::Denied => decoys.take(there.is_dir)?,
     };
     // SAFETY: two live descriptors, each with an empty NUL-terminated path the flags say to take
     // them by.
@@ -1014,11 +1154,16 @@ fn clone_of(at: &OwnedFd) -> io::Result<OwnedFd> {
     })
 }
 
-/// Make the mount `mask` refuse writes, before it is anywhere.
-fn read_only(mask: &OwnedFd) -> io::Result<()> {
+/// Make the mount `mask` refuse writes, or take them, before it is anywhere.
+fn set_read_only(mask: &OwnedFd, read_only: bool) -> io::Result<()> {
+    let (set, clear) = if read_only {
+        (libc::MOUNT_ATTR_RDONLY, 0)
+    } else {
+        (0, libc::MOUNT_ATTR_RDONLY)
+    };
     // `struct mount_attr`: the attributes to set, those to clear, the propagation, the user
     // namespace.
-    let attr: [u64; 4] = [libc::MOUNT_ATTR_RDONLY, 0, 0, 0];
+    let attr: [u64; 4] = [set, clear, 0, 0];
     // SAFETY: a live descriptor, an empty NUL-terminated path, and a structure of the size passed.
     let rc = unsafe {
         libc::syscall(

@@ -108,7 +108,13 @@ reason. A [task](../tasks)'s own cage keeps the masks it started with: a denied 
 replace while a task runs is open to that task until it ends.
 
 This takes Linux 5.12 or later, and a bubblewrap that is not setuid. Without them a file you replace
-is open to the cage from then on, and the end of every session with a mask says so.
+is open to the cage from then on, and the end of every session with a mask says so, unless it ended
+within a couple of seconds.
+
+It also takes inotify watches, which the kernel counts for all your programs together
+(`fs.inotify.max_user_watches`, `fs.inotify.max_user_instances`). When none is left, `sbx` looks at
+the masked paths five times a second in place of being told, and the end of the session says so: a
+file you removed and made again can stay open to the cage for that long.
 
 ### Links
 

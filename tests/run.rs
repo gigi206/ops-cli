@@ -11958,6 +11958,120 @@ fn a_masked_path_stays_closed_when_the_host_replaces_it() {
     );
 }
 
+/// A denied file the host replaces with a directory is closed again, in a project that denies no
+/// directory, and so is a denied directory replaced with a file, where no file is denied. A
+/// submodule's repository the host replaces with a copy, below a directory the cage reads and does
+/// not write, is written by the cage as before.
+#[test]
+fn a_masked_path_is_closed_again_as_what_it_has_become() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut wrong = Vec::new();
+    for (deny, closed) in [("file", "-r file/held"), ("dir/", "-r dir")] {
+        let project = TmpDir::prefixed("r", "rekind-proj");
+        let data = TmpDir::prefixed("r", "rekind-data");
+        let at = |name: &str| project.path().join(name);
+        let write = |name: &str, text: &str| std::fs::write(at(name), text).unwrap();
+        write("file", "at launch\n");
+        std::fs::create_dir(at("dir")).unwrap();
+        write(".sbx.toml", &format!("[fs]\ndeny = [\"{deny}\"]\n"));
+        probe_or_skip!("rekind e2e", run_in(project.path(), data.path(), &["true"]));
+        let submodule = common::git_works();
+        if submodule {
+            let source = TmpDir::prefixed("r", "rekind-sub");
+            common::git_run(source.path(), &["init", "-q"]);
+            common::git_run(source.path(), &["commit", "-q", "--allow-empty", "-m", "s"]);
+            common::git_run(project.path(), &["init", "-q"]);
+            let from = source.path().to_str().unwrap();
+            let add = ["submodule", "add", "-q", from, "sub"];
+            let local = ["-c", "protocol.file.allow=always"];
+            common::git_run(project.path(), &[&local[..], &add[..]].concat());
+        }
+
+        let script = format!(
+            "echo up > ready
+             until [ -e go ]; do sleep 0.05; done
+             n=0
+             while [ {closed} ] && [ $n -lt 100 ]; do n=$((n+1)); sleep 0.05; done
+             [ {closed} ] && echo open || echo closed
+             n=0
+             until (: > .git/modules/sub/mine) 2>why || [ $n -ge 100 ]; do n=$((n+1)); sleep 0.05; done
+             [ -e .git/modules/sub/mine ] && echo written || cat why"
+        );
+        let session = sbx()
+            .args(["run", "--", "sh", "-c", &script])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the background sbx run");
+        let mut session = KillOnDrop(session);
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !at("ready").exists() {
+            assert!(
+                Instant::now() < deadline && matches!(session.0.try_wait(), Ok(None)),
+                "the cage did not come up, though one did before it"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if deny == "file" {
+            std::fs::remove_file(at("file")).unwrap();
+            std::fs::create_dir(at("new")).unwrap();
+            write("new/held", "from the host\n");
+            std::fs::rename(at("new"), at("file")).unwrap();
+        } else {
+            std::fs::remove_dir(at("dir")).unwrap();
+            write("new", "from the host\n");
+            std::fs::rename(at("new"), at("dir")).unwrap();
+        }
+        if submodule {
+            std::fs::rename(at(".git/modules/sub"), at(".git/aside")).unwrap();
+            // A copy: the mount goes with the directory it was on, and comes back with it.
+            let copied = std::process::Command::new("cp")
+                .arg("-R")
+                .args([at(".git/aside"), at(".git/modules/sub")])
+                .status()
+                .unwrap();
+            assert!(copied.success());
+        }
+        // Long enough for the masks to be back, so the cage's first look is not in between.
+        std::thread::sleep(Duration::from_millis(500));
+        write("go", "");
+        let mut said = [String::new(), String::new()];
+        for (pipe, text) in [
+            session
+                .0
+                .stdout
+                .as_mut()
+                .map(|p| p as &mut dyn std::io::Read),
+            session
+                .0
+                .stderr
+                .as_mut()
+                .map(|p| p as &mut dyn std::io::Read),
+        ]
+        .into_iter()
+        .zip(&mut said)
+        {
+            pipe.expect("piped").read_to_string(text).unwrap();
+        }
+        let [said, told] = said;
+        assert!(session.0.wait().unwrap().success(), "{said}{told}");
+        let wants = if submodule {
+            "closed\nwritten\n"
+        } else {
+            "closed\n"
+        };
+        if !said.starts_with(wants) || told.contains("could not") {
+            wrong.push(format!("`{deny}`: {said}\n{told}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Ending a session tears down every shell attached to it. `sbx session attach` runs the shell **inside**
 /// the cage's pid namespace, so when the cage's init (bubblewrap, pid 1 of that namespace) dies —
 /// here via `sbx session stop` — the kernel SIGKILLs every process in the namespace, the attached shell

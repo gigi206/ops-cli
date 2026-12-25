@@ -48,13 +48,15 @@ fn an_order_that_never_came_is_told_from_one_that_cannot_be_read() {
 #[test]
 fn what_the_keeper_says_is_added_up() {
     let told = listen(
-        &b"back 1\nback 1\nleft 2 it is a directory now\nleft 3 Permission denied\nback 3\n\
-           something else\nstopped it takes Linux 5.12 or later\n"[..],
+        &b"joined\nback 1\nback 1\nleft 2 it is a directory now\nleft 3 Permission denied\nback 3\n\
+           left 4 Permission denied\nthere 4\nunwatched no watch left\nsomething else\nstopped it takes Linux 5.12 or later\n"[..],
     );
     assert_eq!(
         told,
         Told {
             stopped: Some("it takes Linux 5.12 or later".into()),
+            joined: true,
+            unwatched: Some("no watch left".into()),
             back: BTreeMap::from([(1, 2), (3, 1)]),
             left: BTreeMap::from([(2, "it is a directory now".into())]),
         }
@@ -175,9 +177,9 @@ fn the_end_of_a_session_names_the_files_whose_mask_came_off() {
     let approved = [dir.path().join("approved"), dir.path().join("key")];
     let before = BTreeMap::from([(1, b"[core]\n".to_vec()), (2, b"as before\n".to_vec())]);
     let told = Told {
-        stopped: None,
         back: BTreeMap::from([(0, 1), (1, 1), (2, 5), (3, 3), (4, 1), (6, 1)]),
         left: BTreeMap::from([(4, "a symbolic link leads to it now".into())]),
+        ..Told::default()
     };
     let said = findings(&masks, &before, &approved, &told);
     let [config, key, gone] = said.as_slice() else {
@@ -222,6 +224,116 @@ fn a_session_without_its_keeper_says_so() {
     let said = findings(&masks, &none, &[], &told);
     assert!(
         said.len() == 1 && said[0].contains("Linux 5.12") && said[0].contains("open to the cage"),
+        "{said:?}"
+    );
+}
+
+/// A keeper still looking for the cage when the session ends kept nothing, and the end says so. One
+/// that joined it, one whose cage ran for less time than finding it may take, and one that was
+/// never given a cage say nothing.
+#[test]
+fn a_keeper_that_never_found_the_cage_says_so() {
+    let ended = |followed: Option<Duration>, says: &'static str| {
+        // A process that is still there at the end, as a keeper that is looking is.
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let running = Running {
+            order: child.stdin.take(),
+            child,
+            followed: followed.map(|ago| Instant::now().checked_sub(ago).unwrap()),
+            told: Some(std::thread::spawn(move || listen(says.as_bytes()))),
+        };
+        let keeper = MaskKeeper {
+            masks: vec![mask("/p/a", Keeps::Denied)],
+            project: "/p".into(),
+            before: BTreeMap::new(),
+            running: Ok(running),
+        };
+        keeper.findings()
+    };
+    let long = Some(LOOK_CLOSELY + Duration::from_secs(1));
+    let said = ended(long, "");
+    assert!(
+        said.len() == 1 && said[0].contains(NOT_FOUND) && said[0].contains("open to the cage"),
+        "{said:?}"
+    );
+    for (followed, says) in [(long, "joined\n"), (Some(Duration::ZERO), ""), (None, "")] {
+        let said = ended(followed, says);
+        assert!(said.is_empty(), "{followed:?} {says:?}: {said:?}");
+    }
+}
+
+/// A directory above a mask that cannot be watched has the keeper look at an interval, and say why
+/// once: no mount changes when a file that was removed is made again, so nothing else would wake
+/// it. A directory that is not there is no such case, and one that can be watched again ends it.
+#[test]
+fn a_directory_that_cannot_be_watched_is_looked_at_all_the_same() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TmpDir::new();
+    let root = dir.path().canonicalize().unwrap();
+    let closed = root.join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    let mode = |bits| {
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(bits)).unwrap();
+    };
+    // Entered and not read: its names are looked at, and the kernel refuses to watch it.
+    mode(0o300);
+    if std::fs::read_dir(&closed).is_ok() {
+        mode(0o700);
+        skip_incapable!("skipping an unwatched directory: this user reads any directory");
+        return;
+    }
+    let kept = |of: &Path| {
+        let mounts = File::open("/proc/self/ns/mnt").unwrap();
+        let masks = vec![mask(of, Keeps::ReadOnly)];
+        let mut kept = Kept::new(masks, mounts, root.clone()).unwrap();
+        // Only what is below the fixture: a directory of the host's above it may be closed too.
+        kept.above.retain(|above| above.starts_with(&root));
+        kept
+    };
+    let mut absent = kept(&root.join("absent/a"));
+    assert_eq!(absent.watch(), None, "nothing there to watch");
+
+    let mut kept = kept(&closed.join("a"));
+    let why = kept.watch();
+    assert!(
+        why.as_deref()
+            .is_some_and(|why| why.contains("Permission denied")),
+        "{why:?}"
+    );
+    assert_eq!(kept.watch(), None, "said once");
+
+    let (input, supervisor) = io::pipe().unwrap();
+    let changes = io::pipe().unwrap();
+    let (done, woken) = std::sync::mpsc::channel();
+    let since = Instant::now();
+    let waiting = std::thread::spawn(move || {
+        let _ = done.send(kept.wait(&input, &changes.0).unwrap());
+        kept
+    });
+    // Another name in a directory that is watched brings the look no closer.
+    std::fs::write(root.join("other"), "").unwrap();
+    let woke = woken.recv_timeout(Duration::from_secs(10));
+    drop(supervisor);
+    let mut kept = waiting.join().unwrap();
+    assert_eq!(woke, Ok(true), "the wait ends by itself");
+    assert!(since.elapsed() >= LOOK_UNWATCHED, "at the interval");
+
+    mode(0o700);
+    assert_eq!(kept.watch(), None);
+    assert_eq!(kept.unwatched, None, "watched again");
+
+    let told = Told {
+        joined: true,
+        unwatched: why,
+        ..Told::default()
+    };
+    let said = findings(&kept.masks, &BTreeMap::new(), &[], &told);
+    assert!(
+        said.len() == 1 && said[0].contains("Permission denied") && said[0].contains("200 ms"),
         "{said:?}"
     );
 }
