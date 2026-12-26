@@ -1102,13 +1102,21 @@ fn failure_table(pattern: &[u8]) -> Vec<u32> {
 
 /// The request headers whose value is a credential worth remembering when the cage sends one of its
 /// own. Deliberately a short, explicit list rather than a heuristic: a guess that swept in a
-/// correlation id or a trace token would tripwire ordinary traffic and mask ordinary responses.
+/// correlation id or a trace token would tripwire ordinary traffic and mask ordinary responses. A
+/// header whose value a program sends to several hosts by design (`x-amz-security-token`, one
+/// session token for every AWS service; `ocp-apim-subscription-key`, one Azure key for every speech
+/// endpoint) is left out too: the tripwire would refuse the second host.
 const OBSERVED_AUTH_HEADERS: &[&str] = &[
     "authorization",
     "x-api-key",
     "api-key",
     "x-auth-token",
     "x-goog-api-key",
+    "private-token",
+    "job-token",
+    "deploy-token",
+    "x-vault-token",
+    "x-functions-key",
 ];
 
 /// The shortest observed value kept. Higher than the built-in floor for a *declared* secret, because
@@ -2285,6 +2293,39 @@ mod tests {
         let set = creds.snapshot();
         assert_eq!(set.needles.len(), 1);
         assert_eq!(set.needles[0].as_bytes(), b"tok-0123456789abcdef");
+    }
+
+    /// The headers whole services authenticate by are watched as `Authorization` is, and the one
+    /// whose value goes to several hosts by design is not.
+    #[test]
+    fn a_token_in_the_header_of_its_service_is_observed() {
+        for (header, watched) in [
+            ("PRIVATE-TOKEN", true),
+            ("JOB-TOKEN", true),
+            ("Deploy-Token", true),
+            ("X-Vault-Token", true),
+            ("x-functions-key", true),
+            ("X-Amz-Security-Token", false),
+        ] {
+            let creds = default_creds(Vec::new(), Vec::new());
+            let sent = vec![(header.to_string(), "tok-0123456789abcdef".to_string())];
+            let kept = creds.observe_head(&sent, &[], "host.test");
+            assert_eq!(kept, usize::from(watched), "{header}");
+        }
+    }
+
+    /// The guide names the headers that are watched, each of them and no other number of them.
+    #[test]
+    fn the_guide_names_every_header_that_is_watched() {
+        let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs-site/docs/guide/secrets/redaction.md");
+        let page = std::fs::read_to_string(page).unwrap();
+        let (_, told) = page
+            .split_once("- only these headers are watched (")
+            .unwrap();
+        let (told, _) = told.split_once(')').unwrap();
+        let told: Vec<&str> = told.split('`').skip(1).step_by(2).collect();
+        assert_eq!(told, OBSERVED_AUTH_HEADERS);
     }
 
     /// A request that carries the same credential header twice is observed twice. A client library
