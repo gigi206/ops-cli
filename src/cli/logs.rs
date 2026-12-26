@@ -639,7 +639,8 @@ pub(crate) enum Tone {
     Seen,
 }
 
-/// The token of a configured secret seen crossing a WebSocket: a report, not a decision.
+/// The token of a credential seen where it is not covered, in a WebSocket or in a cleartext request:
+/// a report, not a decision.
 const SECRET: &str = "secret";
 
 impl Row {
@@ -928,8 +929,17 @@ fn net_rows(e: crate::sandbox::control::LogEvent) -> Vec<Row> {
             .iter()
             .map(|seen| row(SECRET, format!("{destination}  {}", secret_crossing(seen)))),
     );
+    rows.extend(credential_in_clear(&e).map(|said| row(SECRET, format!("{destination}  {said}"))));
     rows[0].about = Some(About::Request(Box::new(e)));
     rows
+}
+
+/// What every view says of an allowed `http://` request that carried a credential, `None` for any
+/// other event. The request went out, so this is a report as [`secret_crossing`] is.
+pub(crate) fn credential_in_clear(e: &crate::sandbox::control::LogEvent) -> Option<&'static str> {
+    (e.reason == crate::sandbox::control::CREDENTIAL_IN_CLEAR).then_some(
+        "a credential went out unencrypted: `http://` lets anyone on the way to this host read it",
+    )
 }
 
 /// What every view says of a configured secret seen crossing a WebSocket. It names the credential,

@@ -196,7 +196,14 @@ pub(super) fn handle_cleartext(
         }
     };
 
-    // The request is permitted and the upstream is up — record the one `allow` outcome here.
+    // The request is permitted and the upstream is up — record the one `allow` outcome here. A
+    // credential in it is told by the reason, on every request that carries one: the rule opened the
+    // host, and says nothing of what the cage sends there for anyone on the way to read.
+    let reason = if super::inject::carries_a_credential(&head.headers) {
+        crate::sandbox::control::CREDENTIAL_IN_CLEAR
+    } else {
+        "allowed"
+    };
     let allow_seq = ctx.outcome_l7(
         crate::sandbox::control::Proto::Http,
         crate::sandbox::control::HttpVer::H1,
@@ -210,7 +217,7 @@ pub(super) fn handle_cleartext(
         Some(method),
         Some(&path),
         StatKind::Allow,
-        "allowed",
+        reason,
     );
 
     // Register the open cleartext tunnel for `sbx net live` until this function returns (the tunnel

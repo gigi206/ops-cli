@@ -918,14 +918,14 @@ fn render_log_line(
     )
 }
 
-/// Render the configured secrets seen crossing an exchange's WebSocket tunnel, one line each, or
-/// nothing when none were.
+/// Render the configured secrets seen crossing an exchange's WebSocket tunnel, one line each, and
+/// the credential a cleartext request carried, or nothing when there was none.
 ///
 /// Shown on every view, not behind `--with-headers`/`--with-body`: a capture is a debugging
 /// convenience the reader opts into, while a credential crossing a tunnel is a fact about the
 /// session that has to reach a plain `sbx net logs`. It reads as a warning rather than as traffic,
 /// because unlike the two HTTP tripwires nothing was refused or masked — the bytes crossed, and this
-/// says so. Only the credential's NAME is printed; its value never leaves the host.
+/// says so. Only a configured credential's NAME is printed, never a value.
 fn render_sightings(e: &sandbox::control::LogEvent, pal: &style::Palette) -> String {
     let (warn, r) = (pal.warn, pal.reset);
     let mut out = String::new();
@@ -934,6 +934,9 @@ fn render_sightings(e: &sandbox::control::LogEvent, pal: &style::Palette) -> Str
             "      {warn}! {}{r}\n",
             crate::cli::logs::secret_crossing(seen)
         ));
+    }
+    if let Some(said) = crate::cli::logs::credential_in_clear(e) {
+        out.push_str(&format!("      {warn}! {said}{r}\n"));
     }
     out
 }

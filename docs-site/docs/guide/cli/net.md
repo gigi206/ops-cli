@@ -337,6 +337,10 @@ verdict: an open tunnel is relayed byte-exact, so nothing was blocked or masked.
 `--follow`, a secret that crosses after the tunnel's line was printed shows that line again,
 tagged `update`, with the report under it. See
 [Redaction](../secrets/redaction#the-third-tripwire-a-websocket-is-watched-not-filtered).
+The same line reports an allowed [`http://`](../networking/rules#cleartext-http-http) request that
+carried a credential of the cage's own, which anyone on the way to the host can read; under
+`--json`, the `reason` of that event is `credential-in-clear`.
+
 ## `sbx net live`
 
 ```

@@ -762,6 +762,63 @@ fn spawn_plain_upstream(
     (addr, rx)
 }
 
+/// A credential the cage sends over `http://` is told on every request that carries it, by the
+/// reason of its event, and a request with none keeps the plain one. The second request matters: its
+/// value is one the proxy holds already, which a count of what it newly learned would pass over.
+#[test]
+fn a_credential_sent_in_the_clear_is_told_each_time() {
+    let log = Arc::new(crate::sandbox::control::LogRing::new(
+        crate::sandbox::control::LOG_RING_CAP,
+    ));
+    let ca = Arc::new(Ca::ephemeral().unwrap());
+    let mut ports = Vec::new();
+    let sent = [
+        "",
+        "Authorization: Bearer tok-0123456789abcdef\r\n",
+        "Authorization: Bearer tok-0123456789abcdef\r\n",
+        "PRIVATE-TOKEN: short\r\n",
+    ];
+    for _ in &sent {
+        ports.push(spawn_plain_upstream(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ));
+    }
+    let rules: Vec<String> = ports
+        .iter()
+        .map(|(addr, _)| format!("http://upstream.test:{}", addr.port()))
+        .collect();
+    let rules: Vec<&str> = rules.iter().map(String::as_str).collect();
+    let ctx = Arc::new(
+        ProxyCtx::new(ca, policy(&rules))
+            .unwrap()
+            .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+            .unwrap()
+            .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
+    );
+    for (header, (addr, _)) in sent.iter().zip(&ports) {
+        let port = addr.port();
+        let request = format!(
+            "GET http://upstream.test:{port}/ HTTP/1.1\r\nHost: upstream.test:{port}\r\n{header}\
+             Connection: close\r\n\r\n"
+        );
+        let resp = through_cleartext(ctx.clone(), request.as_bytes()).unwrap();
+        assert!(
+            resp.contains("200 OK"),
+            "the request is let through: {resp:?}"
+        );
+    }
+    let events = log.snapshot(None, None, false).events;
+    let told: Vec<(&str, bool)> = events
+        .iter()
+        .map(|e| {
+            let said = crate::cli::logs::credential_in_clear(e).is_some();
+            (e.reason.as_str(), said)
+        })
+        .collect();
+    let clear = (crate::sandbox::control::CREDENTIAL_IN_CLEAR, true);
+    assert_eq!(told, [("allowed", false), clear, clear, clear]);
+}
+
 /// Drive one **cleartext** (`http://`) absolute-form request through the proxy over a freshly
 /// bound UDS — no CONNECT, no TLS, exactly what a tool with `http_proxy` set sends. Returns the
 /// plaintext response the proxy relayed (or its refusal).

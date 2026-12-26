@@ -672,6 +672,9 @@ pub(crate) enum LogVerdict {
     Resolved,
 }
 
+/// The reason of an allowed `http://` request that carried a credential of the cage's own.
+pub(crate) const CREDENTIAL_IN_CLEAR: &str = "credential-in-clear";
+
 impl LogVerdict {
     /// The stable wire/display token for this verdict.
     pub(crate) const fn as_str(self) -> &'static str {
@@ -685,9 +688,9 @@ impl LogVerdict {
     }
 
     /// Whether this verdict's reason merely restates the verdict, and so is dropped from a rendered
-    /// line: `allow` has nothing to explain, and `resolved`'s reason is its own token spelled twice.
-    /// Every other verdict's reason is the value of the line, because `deny` alone does not say what
-    /// to change.
+    /// line: `allow` has nothing to explain (what [`CREDENTIAL_IN_CLEAR`] adds has a line of its
+    /// own), and `resolved`'s reason is its own token spelled twice. Every other verdict's reason is
+    /// the value of the line, because `deny` alone does not say what to change.
     ///
     /// Shared because two views render the same event: `sbx net logs` and the unified `sbx logs`
     /// feed. They disagreed once, and the disagreement showed as `resolved  example.com:53
