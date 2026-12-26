@@ -1642,6 +1642,176 @@ fn a_terminal_draws_what_a_program_wrote_and_finds_it_again() {
     stage.browser.until("location.hash === '#/sessions'");
 }
 
+/// The address of a console that has ended is free for any program. One that listens there is asked
+/// who it is, and given nothing else: not the token, nor what is typed or edited.
+#[test]
+fn nothing_is_given_to_what_took_the_place_of_the_console() {
+    // What the other program answers may have the right form.
+    let stands_in = |answer: &str, then: &str| {
+        format!(
+            "(() => {{ globalThis.sent = []; globalThis.fetch = async (address, {{ headers, body }}) => {{ \
+             if (globalThis.ended) throw new TypeError('no connection'); \
+             sent.push([address, headers.Authorization ?? null, body]); \
+             return new Response(JSON.stringify({answer}), {{ status: 200 }}); }}; {then} }})()"
+        )
+    };
+    let guess = "{ proof: '0'.repeat(64) }";
+    for (how, stands_in) in [
+        ("seen to end", stands_in("{}", "globalThis.ended = true;")),
+        (
+            "the window is back",
+            stands_in("{}", "dispatchEvent(new Event('focus'));"),
+        ),
+        (
+            "the tab is back",
+            stands_in(
+                guess,
+                "document.dispatchEvent(new Event('visibilitychange'));",
+            ),
+        ),
+        (
+            "nobody looks",
+            stands_in(
+                "{}",
+                "Object.defineProperty(document, 'hidden', { configurable: true, value: true });",
+            ),
+        ),
+    ] {
+        let Some(mut stage) = Stage::open(with_programs) else {
+            return;
+        };
+        stage.starts("keys");
+        stage.browser.tells(&stands_in);
+        match how {
+            // It was seen to end, before another took its place.
+            "seen to end" => {
+                stage.browser.types("x");
+                stage.browser.reads("may not have reached the program");
+                stage.browser.tells("globalThis.ended = false");
+                stage.browser.presses("Type again");
+                stage.browser.types("secret");
+            }
+            "nobody looks" => stage.browser.types("secret"),
+            _ => {}
+        }
+        stage.browser.reads("something else answers at its address");
+        assert_eq!(
+            stage.browser.tells("sessionStorage.getItem('sbx-session')"),
+            Json::Null
+        );
+        let sent = stage.browser.tells("sent");
+        let sent = sent.as_array().unwrap();
+        assert_eq!(sent.len(), 1, "{how}: {sent:?}");
+        assert_eq!(
+            (&sent[0][0], &sent[0][1]),
+            (&"/api/proof".into(), &Json::Null)
+        );
+        let body: Json = serde_json::from_str(sent[0][2].as_str().unwrap()).unwrap();
+        let named: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            (named, body["nonce"].as_str().unwrap().len()),
+            (vec!["nonce"], 64)
+        );
+    }
+}
+
+/// A browser that cannot check a proof is told as what it is, and not as another program.
+#[test]
+fn a_browser_that_cannot_check_a_proof_is_told_so() {
+    let Some(mut stage) = Stage::open(|_| ()) else {
+        return;
+    };
+    stage.browser.tells(
+        "(() => { Object.defineProperty(crypto, 'subtle', { value: undefined }); \
+         dispatchEvent(new Event('focus')); })()",
+    );
+    stage.browser.reads("This browser cannot check");
+}
+
+/// A session that ends takes nothing that was not saved with it: the page shows it, as the text it
+/// would write or as the settings that were changed, and asks before it is left.
+#[test]
+fn what_was_not_saved_is_shown_once_the_session_has_ended() {
+    let text = |ttl: u32| format!("[network]\nmode = \"deny\"\ndns_cache_ttl = {ttl}\n");
+    let name = "Remember an address for, in seconds";
+    let ends = "(() => { const real = fetch; globalThis.fetch = async (address, ...rest) => \
+                address.endsWith('/proof') ? real(address, ...rest) \
+                : new Response(JSON.stringify({ error: 'this session has ended: run `sbx web` again' }), \
+                { status: 401 }); })()";
+    let looks = "dispatchEvent(new Event('focus'))";
+    let asks = "!dispatchEvent(new Event('beforeunload', { cancelable: true }))";
+    let shown = "document.querySelector('.signin textarea')?.value";
+    for how in ["told", "untold", "text", "since", "nothing"] {
+        let Some(mut stage) = Stage::open(|desk| desk.approved(&text(15))) else {
+            return;
+        };
+        stage.browser.goes("#/edit/project/-/network");
+        let held = match how {
+            "told" => {
+                stage.browser.fills(name, "20");
+                stage
+                    .browser
+                    .until("sbx.text('.ink-pane').includes('dns_cache_ttl = 20')");
+                stage.browser.settles();
+                stage.browser.tells(ends);
+                stage.browser.tells(looks);
+                Some(text(20))
+            }
+            // What it would write is never known: the session ends as that is asked for.
+            "untold" => {
+                stage.browser.settles();
+                stage.browser.tells(ends);
+                stage.browser.fills(name, "2");
+                Some("# Changed and not saved\nnetwork.dns_cache_ttl = 2".into())
+            }
+            "text" => {
+                stage.browser.presses("Edit as text");
+                stage.browser.fills("Text of the file", "[network\n");
+                stage.browser.settles();
+                stage.browser.tells(ends);
+                stage.browser.tells(looks);
+                Some("[network\n".into())
+            }
+            // It was saved, and could not be read again before it was changed once more.
+            "since" => {
+                answers_no_more_once_saved(&mut stage.browser);
+                stage.browser.fills(name, "20");
+                stage.browser.presses("Save and trust");
+                stage.browser.reads("This page could not be read again");
+                stage.browser.presses("Close");
+                // What the file held before, which the page still has.
+                stage.browser.fills(name, "15");
+                stage
+                    .browser
+                    .until("sbx.text('.ink-pane [aria-pressed=true]') === 'Changes'");
+                stage.browser.tells(ends);
+                stage.browser.tells(looks);
+                Some("# Changed and not saved\nnetwork.dns_cache_ttl = 15".into())
+            }
+            _ => {
+                stage.browser.settles();
+                stage.browser.tells(ends);
+                stage.browser.tells(looks);
+                None
+            }
+        };
+        stage
+            .browser
+            .reads("this session has ended: run sbx web again");
+        assert_eq!(
+            stage.browser.tells(shown).as_str(),
+            held.as_deref(),
+            "{how}"
+        );
+        assert_eq!(stage.browser.tells(asks), held.is_some(), "{how}");
+    }
+}
+
 /// What is typed reaches the program whole and in its order, or stops where some of it was lost: the
 /// rest alone would be another command than the one typed.
 #[test]

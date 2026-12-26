@@ -63,7 +63,12 @@ const ANSWER_STACK: usize = 8 * 1024 * 1024;
 /// The call that exchanges a link's ticket for a session, made by a page that has none yet.
 const SIGN_IN: &str = "session";
 
-/// The most bytes its body holds, which anybody may send: a ticket, and its name.
+/// The call that has the console prove which one it is, made without the token: a page asks it where
+/// another program may have taken the console's place.
+const PROOF: &str = "proof";
+
+/// The most bytes the body of either holds, which anybody may send: a ticket or a nonce, and its
+/// name.
 const SIGN_IN_MAX: u64 = 1024;
 
 /// The files the page is made of, by the path each is asked for at.
@@ -286,6 +291,8 @@ enum Asked {
     Page(Response),
     /// A session, for the ticket in its body.
     Session,
+    /// A proof, for the nonce in its body.
+    Proof,
     /// The call of this name, which a session makes.
     Call(String),
 }
@@ -312,7 +319,7 @@ fn answer(console: &Console, stream: &TcpStream, turn: &mut Option<waiting::Turn
     };
     let (most, _place) = match asked {
         Asked::Page(_) => (0, None),
-        Asked::Session => (SIGN_IN_MAX, None),
+        Asked::Session | Asked::Proof => (SIGN_IN_MAX, None),
         Asked::Call(_) => {
             let Some(place) = Place::take(&console.answering) else {
                 let refusal = Response::refusal(503, "the console is busy; try again");
@@ -358,8 +365,10 @@ fn asked(console: &Console, head: &ServedRequest) -> Result<Asked, Response> {
             "a call is made from the console's own page",
         ));
     }
-    if call == SIGN_IN {
-        return Ok(Asked::Session);
+    match call {
+        SIGN_IN => return Ok(Asked::Session),
+        PROOF => return Ok(Asked::Proof),
+        _ => {}
     }
     if !console.gate.is_signed_in(head) {
         return Err(Response::refusal(
@@ -375,6 +384,7 @@ fn answered(console: &Console, asked: Asked, body: &[u8]) -> Response {
     match asked {
         Asked::Page(page) => page,
         Asked::Session => open_session(console, body),
+        Asked::Proof => prove(console, body),
         Asked::Call(call) => api::call(&call, body, &console.state)
             .unwrap_or_else(|| Response::refusal(404, "there is no such call")),
     }
@@ -382,14 +392,15 @@ fn answered(console: &Console, asked: Asked, body: &[u8]) -> Response {
 
 /// Exchange the ticket of a link for a session, and name the project the page opens on.
 fn open_session(console: &Console, body: &[u8]) -> Response {
-    let ticket = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|sent| Some(sent.get("ticket")?.as_str()?.to_string()));
-    let token = ticket.and_then(|ticket| console.gate.exchange(&ticket));
+    let token = sent_as("ticket", body).and_then(|ticket| console.gate.exchange(&ticket));
     match token {
         Some(token) => Response::json(
             200,
-            &serde_json::json!({ "token": token, "project": console.project }),
+            &serde_json::json!({
+                "token": token,
+                "proof": console.gate.proof_key(),
+                "project": console.project,
+            }),
         ),
         None => Response::refusal(
             401,
@@ -399,6 +410,20 @@ fn open_session(console: &Console, body: &[u8]) -> Response {
             ),
         ),
     }
+}
+
+/// Prove to a page that this is the console it was opened by.
+fn prove(console: &Console, body: &[u8]) -> Response {
+    match sent_as("nonce", body).and_then(|nonce| console.gate.proves(&nonce)) {
+        Some(proof) => Response::json(200, &serde_json::json!({ "proof": proof })),
+        None => Response::refusal(422, "a proof is asked for with a nonce of 64 digits"),
+    }
+}
+
+/// The text `body` gives as `name`.
+fn sent_as(name: &str, body: &[u8]) -> Option<String> {
+    let sent: serde_json::Value = serde_json::from_slice(body).ok()?;
+    Some(sent.get(name)?.as_str()?.to_string())
 }
 
 #[cfg(test)]
@@ -611,6 +636,9 @@ mod tests {
         let signed = format!("Authorization: Bearer {token}\r\n");
         let busy = told(at, "POST /api/nope", &signed);
         assert!(busy.starts_with("HTTP/1.1 503 "), "{busy}");
+        // It proves itself all the same: the page would take one that does not for another program.
+        let proof = told(at, "POST /api/proof", "");
+        assert!(proof.starts_with("HTTP/1.1 422 "), "{proof}");
         assert!(told(at, "GET /", "").starts_with("HTTP/1.1 200 "));
         // Who shows no session is told so before a byte of its body has come.
         let refused = told(at, "POST /api/nope", "Content-Length: 9999999\r\n");
@@ -639,12 +667,49 @@ mod tests {
         assert!(told(at, "POST /api/nope", &signed).starts_with("HTTP/1.1 404 "));
     }
 
-    /// The sign-in is answered first, so another call by its name would never be reached: the page
-    /// making it would be told that its session has ended.
+    /// A page that has lost sight of the console asks for a proof without its token, which it would
+    /// give to whoever took its place. Another page has no use of it.
+    #[test]
+    fn a_console_proves_which_one_it_is_to_its_own_page() {
+        let console = console("/".into());
+        let ticket = console.gate.ticket().unwrap();
+        let sign_in = serde_json::json!({ "ticket": ticket }).to_string();
+        let opened = answer_of(&route(
+            &console,
+            &sent("POST", "/api/session", &sign_in, &[]),
+        ));
+        assert_eq!(opened["proof"].as_str(), console.gate.proof_key());
+        assert_ne!(opened["proof"], opened["token"]);
+
+        let nonce = "5".repeat(64);
+        let asks = |nonce: &str, changed: &[(&str, &str)]| {
+            let body = serde_json::json!({ "nonce": nonce }).to_string();
+            route(&console, &sent("POST", "/api/proof", &body, changed))
+        };
+        let given = asks(&nonce, &[]);
+        assert_eq!(given.status(), 200);
+        assert_eq!(
+            answer_of(&given)["proof"].as_str(),
+            console.gate.proves(&nonce).as_deref()
+        );
+        assert_eq!(asks("short", &[]).status(), 422);
+        for other in [
+            ("Origin", "http://127.1.2.3:3000"),
+            ("Origin", ""),
+            ("Sec-Fetch-Site", "same-site"),
+            ("Host", "127.0.0.1:4711"),
+        ] {
+            assert_eq!(asks(&nonce, &[other]).status(), 403, "{other:?}");
+        }
+    }
+
+    /// The sign-in and the proof are answered first, so another call by their name would never be
+    /// reached: the page making it would be told that its session has ended.
     #[test]
     fn no_other_call_takes_the_name_of_the_sign_in() {
         let state = api::State::new(None);
         assert!(api::call(SIGN_IN, b"{}", &state).is_none());
+        assert!(api::call(PROOF, b"{}", &state).is_none());
         assert!(api::call("overview", b"{}", &state).is_some());
     }
 

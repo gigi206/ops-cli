@@ -703,9 +703,10 @@ A store is trusted by a key, and what counts is that you got it from somewhere t
 control. Give it with the address, and the store is added if it is signed by that key.
 
 With no key, nothing is added: the page shows the key the store ships, for you to compare with the
-one its author gives elsewhere. **Trust the key it ships** adds the store without that comparison. Its
-card then says that the key is not confirmed, and has a field for the one you obtain later, which
-[`sbx plugins store verify`](plugins#stores) compares.
+one its author gives elsewhere. **Trust the key it ships** adds the store without that comparison. The
+store is read again then, and may ship another key by that time: enter the one you compared to have no
+other accepted. Its card shows the key that was kept, says that it is not confirmed, and has a field
+for the one you obtain later, which [`sbx plugins store verify`](plugins#stores) compares.
 
 A store that comes with another key than the one you trust is refused. When its author says that the
 key changed, open **Its author changed the key** on the card of the store and enter the new one. The
@@ -760,6 +761,12 @@ A loopback port is open to every program of the machine, so the console checks e
 Whoever has that session can change your configuration, approve a project, start a command in a
 sandbox, run an upgrade, install a plugin and remove what `sbx` keeps, logins included, as you can
 from a terminal. They can read what your sessions do, and the traffic of one that keeps it. They can have your credentials read, and are told whether each is found, not its value.
+
+The page checks the console too. Once `sbx web` ends, another program can listen at the address the
+page was opened at. So when a connection fails, and each time you come back to the tab, the page sends
+neither what you type nor its session before the console has proved that it is the one that opened it.
+Where something else answers, the session ends there. A session that ends shows what you had not
+saved, for you to copy.
 
 The page loads nothing from the network. A program that already runs as you, outside a sandbox, can
 write your configuration or answer a request without the console, and the console does not protect

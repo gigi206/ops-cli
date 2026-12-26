@@ -52,38 +52,101 @@ let token = sessionStorage.getItem("sbx-session");
 /** Aborted when the page is replaced by another, for what it waits for then. */
 let left = new AbortController();
 
-/** Ask the console `name`, until `signal` is aborted. */
-async function call(name, body, signal) {
-  let answer;
+/** How many times this page had to wonder whether the console is still what answers, and how many it
+ * had when that was last proved. The address of a console that has ended is free for any program: one
+ * that listens there is given nothing, the token no more than what is typed. */
+let doubts = 0;
+let proved = 0;
+const doubt = () => { doubts += 1; };
+// A page nobody looks at asks for little, and may not have seen the console end. This comes before
+// what else these two have done, which asks the console.
+document.addEventListener("visibilitychange", doubt);
+addEventListener("focus", doubt);
+
+/** Send `body` to `name`, with `headers`, and give what came back. */
+async function post(name, body, headers, signal) {
   try {
-    answer = await fetch(`/api/${name}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify(body),
-      signal,
-    });
+    const answer = await fetch(`/api/${name}`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal });
+    return { status: answer.status, ok: answer.ok, data: await answer.json() };
   } catch (e) {
     if (signal?.aborted) throw e;
-    throw new Error("The console has stopped. Run `sbx web` again and open its link.");
+    doubt();
+    throw Object.assign(new Error("The console has stopped. Run `sbx web` again and open its link."), { lost: true });
   }
-  const data = await answer.json();
-  if (answer.status === 401) showSignIn(data.error);
-  if (!answer.ok) throw Object.assign(new Error(data.error), { status: answer.status });
+}
+
+/** Have what answers prove that it is the console this page was opened by, or end the session. */
+async function prove() {
+  const asked = doubts;
+  if (!sessionStorage.getItem("sbx-proof") || !crypto.subtle) return endSession("This browser cannot check that the console is still what answers here, so the page keeps no session once you leave it. Open a new link, in another browser if you can.");
+  const nonce = [...crypto.getRandomValues(new Uint8Array(32))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  const { data } = await post("proof", { nonce });
+  if (await isProof(data?.proof, nonce)) proved = asked;
+  else endSession("The console this page was opened by has ended, and something else answers at its address. Run `sbx web` again and open its link.");
+}
+/** Whether `proof` is the one the console gives for `nonce`. */
+async function isProof(proof, nonce) {
+  if (!/^[0-9a-f]{64}$/.test(proof)) return false;
+  const bytes = (text) => new TextEncoder().encode(text);
+  const key = await crypto.subtle.importKey("raw", bytes(sessionStorage.getItem("sbx-proof")), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  return crypto.subtle.verify("HMAC", key, Uint8Array.from(proof.match(/../g), (byte) => parseInt(byte, 16)), bytes(`sbx web proof\0${nonce}`));
+}
+let proving;
+
+/** Ask the console `name`, until `signal` is aborted. */
+async function call(name, body, signal) {
+  // Nobody comes back to a page that is hidden, and what answers it may change between two calls.
+  if (document.hidden) doubt();
+  while (token && proved !== doubts) await (proving ??= prove().finally(() => { proving = undefined; }));
+  if (!token) throw new Error("This page is not connected to the console any more.");
+  const { status, ok, data } = await post(name, body, { Authorization: `Bearer ${token}` }, signal);
+  if (status === 401) endSession(data.error);
+  if (!ok) throw Object.assign(new Error(data.error), { status });
   return data;
 }
 
-function showSignIn(why) {
-  sessionStorage.removeItem("sbx-session");
+/** Ask the console nothing more, and say why. What was changed and is in no file is kept to be read:
+ * a new link opens a page that knows nothing of it. */
+function endSession(why) {
+  if (!token) return;
+  const unsaved = [...drafts.values()].filter((draft) => draft.touched);
+  if (!unsaved.length) drafts.clear();
+  delete document.documentElement.dataset.full;
+  showSignIn(why, unsaved);
+}
+
+function showSignIn(why, unsaved = []) {
   token = null;
-  drafts.clear();
+  for (const kept of ["sbx-session", "sbx-proof"]) sessionStorage.removeItem(kept);
   document.body.replaceChildren(
     h("main", { class: "signin" },
       h("img", { src: "/mark.svg", alt: "" }),
       h("h1", {}, "Open the console from your terminal"),
-      h("p", {}, why ?? "The console is opened by the link `sbx web` prints."),
+      h("p", {}, coded(why ?? "The console is opened by the link `sbx web` prints.")),
       h("p", { class: "help" }, "In the terminal where ", h("code", {}, "sbx web"), " runs, press Enter to print a new link, or run it again, then open the link."),
-    ),
+      unsaved.length > 0 && h("section", {}, h("h2", {}, "What you had not saved"),
+        h("p", {}, "It is in this tab alone. Copy it before you close the tab, or open the link in it."),
+        unsaved.map((draft) => { const id = freshId(); return [h("label", { for: id }, h("code", {}, draft.file.path)), h("textarea", { id, class: "mono", readonly: true, spellcheck: "false", rows: 12, value: unsavedText(draft) })]; }))),
   );
+}
+
+/** What `draft` holds that its file does not: the whole text where this page has it, or else each
+ * setting that was changed. */
+function unsavedText({ asText, told: isTold, outcome, laidOn, value, file, saved }) {
+  if (asText !== undefined) return asText;
+  // What was told of a change that is saved says nothing of the ones made since.
+  if (!saved && isTold && outcome?.text) return outcome.text;
+  const was = (saved ? saved.value : file.value) ?? {};
+  return [!saved && laidOn, "# Changed and not saved", ...changesOf(was, value)].filter(Boolean).join("\n");
+}
+/** Each setting that is not the same in two tables, as a line of its own. */
+function changesOf(was, now, path = []) {
+  return [...new Set([...Object.keys(was), ...Object.keys(now)])].flatMap((key) => {
+    if (same(was[key], now[key])) return [];
+    const at = [...path, /^[\w-]+$/.test(key) ? key : JSON.stringify(key)];
+    if (isTable(now[key]) && (was[key] === undefined || isTable(was[key]))) return changesOf(was[key] ?? {}, now[key], at);
+    return [now[key] === undefined ? `# removed: ${at.join(".")}` : `${at.join(".")} = ${JSON.stringify(now[key])}`];
+  });
 }
 
 // ---------------------------------------------------------------- what is being edited
@@ -1045,7 +1108,7 @@ function drawVerdict(draft) {
   if (problem) {
     // What the server did not refuse, it may take at the next try: a save that failed has its button.
     const again = problem.status === 409 ? ["Load the file again", () => reload(draft)] : !outcome && !(problem.status < 500) && ["Try again", () => draft.preview()];
-    return h("div", { class: "verdict" }, told("This cannot be written", [problem.message], true),
+    return h("div", { class: "verdict" }, told(problem.lost ? "The console did not answer" : "This cannot be written", [problem.message], true),
       again && h("div", {}, h("button", { class: "button", type: "button", onclick: again[1] }, again[0])));
   }
   return h("div", { class: "verdict" },
@@ -5475,7 +5538,7 @@ function drawAct(acting) {
     if (looks) {
       // The command shows the key and configures nothing, which is a refusal, as is a store it cannot reach.
       const trust = button("Trust the key it ships…", async () => {
-        if (await ask("Trust the key this store ships?", "Nothing outside the store confirms it: whoever holds that address could have you install their plugins. Once it is trusted, a store that comes with another key is refused, and you can still confirm it later.", "Trust it")) await act(at, { ...of, shipped: true });
+        if (await ask("Trust the key this store ships?", "Nothing outside the store confirms it: whoever holds that address could have you install their plugins. Once it is trusted, a store that comes with another key is refused, and you can still confirm it later. The store is read again for this, and may ship another key by then: its card shows the one that was kept. Enter the key you compared to have no other accepted.", "Trust it")) await act(at, { ...of, shipped: true });
       }, "danger");
       return ["The store is not added yet", () => over("", ["What it said tells the key the store ships, or why it could not be read. Compare that key with the one its author gives elsewhere, then go back and enter the one you obtained."], done, trust)];
     }
@@ -5660,6 +5723,7 @@ async function start() {
     token = data.token;
     project = data.project;
     sessionStorage.setItem("sbx-session", token);
+    sessionStorage.setItem("sbx-proof", data.proof ?? "");
     sessionStorage.setItem("sbx-project", project);
     sessionStorage.setItem("sbx-started-in", project);
   }

@@ -14,11 +14,16 @@
 //! The token is handed out once, for a ticket printed in the terminal ([`Gate::ticket`]), and the
 //! page keeps it in its own storage. It is never a cookie: a browser sends a cookie to every port
 //! of a host, and `forward` puts a cage's own server on another port of this one.
+//!
+//! The page checks who answers in its turn. Its address is free once the console has ended, and
+//! another program may listen there while the page is still open: before it sends anything to one it
+//! lost sight of, it asks for a proof that only this run can give ([`Gate::proves`]).
 
 use std::net::{SocketAddrV4, TcpStream};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::hmac;
 use aws_lc_rs::rand::SecureRandom as _;
 
 use crate::sandbox::ServedRequest;
@@ -28,6 +33,13 @@ use crate::trust::hash_bytes;
 /// How long a ticket may be exchanged for. A person clicks the link as it is printed; the terminal
 /// prints another on demand.
 const TICKET_LIVES: Duration = Duration::from_secs(120);
+
+/// What comes before the words of a page in what is signed for it, so that the answer is good for
+/// nothing else.
+const PROVES: &str = "sbx web proof\0";
+
+/// How many hexadecimal digits a page asks for a proof with.
+const NONCE_LEN: usize = 64;
 
 /// A secret as the console keeps it: its hash, so that comparing one takes the same time whatever
 /// it is given, and nothing in memory answers for it.
@@ -43,13 +55,21 @@ pub(super) struct Gate {
     at: SocketAddrV4,
     tickets: Mutex<Vec<(Hashed, Instant)>>,
     sessions: Mutex<Vec<Hashed>>,
+    /// What this run proves itself with. A page is given it with its session, and shows it to nobody.
+    /// There is none when the system had no randomness to give.
+    proof_key: Option<String>,
 }
 
 /// A secret nobody can guess, in hexadecimal, or `None` when the system has no randomness to give.
 fn secret() -> Option<String> {
     let mut bytes = [0u8; 32];
     aws_lc_rs::rand::SystemRandom::new().fill(&mut bytes).ok()?;
-    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Some(in_hexadecimal(&bytes))
+}
+
+/// `bytes` as lowercase hexadecimal digits.
+fn in_hexadecimal(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Gate {
@@ -58,6 +78,7 @@ impl Gate {
             at,
             tickets: Mutex::default(),
             sessions: Mutex::default(),
+            proof_key: secret(),
         }
     }
 
@@ -98,6 +119,23 @@ impl Gate {
         let token = secret()?;
         locked(&self.sessions).push(hash_bytes(token.as_bytes()));
         Some(token)
+    }
+
+    /// The key a page checks the proofs of this run with.
+    pub(super) fn proof_key(&self) -> Option<&str> {
+        self.proof_key.as_deref()
+    }
+
+    /// The proof, in hexadecimal, that this run answers the page that drew `nonce`, or `None` for one
+    /// that is not [`NONCE_LEN`] hexadecimal digits: nothing else is signed.
+    pub(super) fn proves(&self, nonce: &str) -> Option<String> {
+        let digit = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        if nonce.len() != NONCE_LEN || !nonce.bytes().all(digit) {
+            return None;
+        }
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.proof_key()?.as_bytes());
+        let proof = hmac::sign(&key, format!("{PROVES}{nonce}").as_bytes());
+        Some(in_hexadecimal(proof.as_ref()))
     }
 
     /// Whether `request` carries the token of a session this run opened.
@@ -198,6 +236,31 @@ mod tests {
         let ticket_as_token = format!("Bearer {ticket}");
         assert!(!gate.is_signed_in(&request(&[("Authorization", &ticket_as_token)])));
         assert!(!gate.is_signed_in(&request(&[])));
+    }
+
+    #[test]
+    fn a_proof_is_of_one_run_and_one_nonce() {
+        let (this, other) = (gate("127.1.2.3:4000"), gate("127.1.2.3:4000"));
+        let nonce = "0123456789abcdef".repeat(4);
+        let proof = this.proves(&nonce).expect("a proof");
+        // As a page checks it, from the key it was given.
+        let key = hmac::Key::new(
+            hmac::HMAC_SHA256,
+            this.proof_key().expect("a key").as_bytes(),
+        );
+        let signed = |words: &str| in_hexadecimal(hmac::sign(&key, words.as_bytes()).as_ref());
+        assert_eq!(proof, signed(&format!("sbx web proof\0{nonce}")));
+        assert_ne!(proof, signed(&nonce));
+        assert_ne!(Some(proof), other.proves(&nonce));
+        for odd in [
+            "",
+            &nonce[1..],
+            &format!("{nonce}0"),
+            &"g".repeat(64),
+            &"A".repeat(64),
+        ] {
+            assert_eq!(this.proves(odd), None, "{odd}");
+        }
     }
 
     #[test]
