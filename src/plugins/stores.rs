@@ -640,11 +640,11 @@ fn next_rev(dir: &Path) -> Result<u64, String> {
 /// emptied by a write cut short does not: a silent default could roll the store backwards, and a
 /// consumer's anti-rollback would then refuse the update.
 ///
-/// Read through [`read_store_file_if_present`], so a `catalogue.toml` that is a link is refused
+/// Read through [`read_plain_file_if_present`], so a `catalogue.toml` that is a link is refused
 /// here as [`refuse_unwritable`] refuses it: followed, it would answer the revision of whatever
 /// file it names, and a link to `/dev/zero` would be read until the host ran out of memory.
 fn present_rev(dir: &Path) -> Result<Option<u64>, String> {
-    let Some(bytes) = read_store_file_if_present(&dir.join(CATALOGUE), CATALOGUE)? else {
+    let Some(bytes) = read_plain_file_if_present(&dir.join(CATALOGUE), CATALOGUE)? else {
         return Ok(None);
     };
     let unknown = |why: &str| {
@@ -1580,9 +1580,10 @@ fn decode_key(hex: &str) -> Result<[u8; 32], String> {
     })
 }
 
-/// The most a store-root artifact (catalogue or signature) may be — a generous bound over any real
-/// catalogue, so a fetched store cannot make sbx read an unbounded file (a symlink to `/dev/zero`)
-/// into memory before its signature is even checked.
+/// The most a store-root artifact (catalogue or signature) or a plugin's manifest may be — a
+/// generous bound over any real one, so a fetched store cannot make sbx read an unbounded file (a
+/// symlink to `/dev/zero`) into memory before its signature is even checked, nor a plugin source
+/// before it is refused.
 const STORE_FILE_MAX: u64 = 8 * 1024 * 1024;
 
 /// Read a store-root file into memory, refusing a symlink or a non-regular file and bounding the
@@ -1592,12 +1593,16 @@ const STORE_FILE_MAX: u64 = 8 * 1024 * 1024;
 /// FIFO from holding the open until a writer comes, so it reaches the regular-file check; the size
 /// is checked on the open fd. `missing` is the precise message when the file is simply absent.
 fn read_store_file(path: &Path, what: &str, missing: &str) -> Result<Vec<u8>, String> {
-    read_store_file_if_present(path, what)?.ok_or_else(|| missing.to_string())
+    read_plain_file_if_present(path, what)?.ok_or_else(|| missing.to_string())
 }
 
 /// [`read_store_file`], with an absent file answered `None` rather than refused: the form for a
-/// reader to which absence is a state, such as a publish that finds no catalogue yet.
-fn read_store_file_if_present(path: &Path, what: &str) -> Result<Option<Vec<u8>>, String> {
+/// reader to which absence is a state, such as a publish that finds no catalogue yet, or a plugin
+/// directory that holds no manifest.
+pub(super) fn read_plain_file_if_present(
+    path: &Path,
+    what: &str,
+) -> Result<Option<Vec<u8>>, String> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let f = match std::fs::OpenOptions::new()
@@ -4284,7 +4289,7 @@ mod tests {
         let fifo = dir.path().join("fifo-read");
         mkfifo(&fifo);
         let path = fifo.clone();
-        match within_or_released(&fifo, move || read_store_file_if_present(&path, CATALOGUE)) {
+        match within_or_released(&fifo, move || read_plain_file_if_present(&path, CATALOGUE)) {
             None => failed.push("the reader waited on a FIFO for a writer".to_string()),
             Some(Ok(read)) => failed.push(format!("the reader read a FIFO: {read:?}")),
             Some(Err(_)) => {}

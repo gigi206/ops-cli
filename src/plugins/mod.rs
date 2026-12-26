@@ -1255,12 +1255,14 @@ impl Plugin {
 /// `plugin.toml` (skip it); `Ok(Some)` for a valid plugin; `Err` (with a reason) for a
 /// present-but-invalid manifest, which the registry turns into a warning and an install into a
 /// refusal.
+///
+/// The manifest is read as a plain file of a bounded size: an install reads it from the source
+/// before anything else judges that tree, which may be a project a cage writes, and a FIFO or a
+/// link to a file without end would hold the command or fill its memory.
 fn load_one(dir: &Path, exp: &Expansion) -> Result<Option<Plugin>, String> {
-    let manifest_path = dir.join("plugin.toml");
-    let bytes = match std::fs::read(&manifest_path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read plugin.toml: {e}")),
+    let read = stores::read_plain_file_if_present(&dir.join("plugin.toml"), "plugin.toml")?;
+    let Some(bytes) = read else {
+        return Ok(None);
     };
     let text = std::str::from_utf8(&bytes).map_err(|_| "plugin.toml is not valid UTF-8")?;
     // A refusal quotes the value it refuses, and a manifest is text sbx did not write: a store's
@@ -4034,6 +4036,52 @@ mod tests {
                 "the refusal names the field for `{bad}`: {warnings:?}"
             );
         }
+    }
+
+    /// A manifest that is no plain file, or is past any real one's size, is refused by what it is
+    /// rather than read, at an install from a source a cage may write as in an installed tree. A
+    /// FIFO nobody writes to holds neither.
+    #[test]
+    fn a_manifest_that_is_no_plain_file_is_refused_rather_than_read() {
+        let root = crate::testutil::TmpDir::new();
+        let (sources, data) = (root.path().join("sources"), root.path().join("data"));
+        let sound = "type = \"resolver\"\nscheme = \"p\"\nexec = \"resolve\"\n";
+        write_plugin(&sources, "sound", sound);
+        for name in ["fifo", "link", "directory", "long"] {
+            fs::create_dir_all(sources.join(name)).unwrap();
+        }
+        let manifest = |name: &str| sources.join(name).join("plugin.toml");
+        crate::testutil::make_fifo(&manifest("fifo"));
+        std::os::unix::fs::symlink(manifest("sound"), manifest("link")).unwrap();
+        fs::create_dir(manifest("directory")).unwrap();
+        fs::write(manifest("long"), sound).unwrap();
+        let long = fs::OpenOptions::new().write(true).open(manifest("long"));
+        long.unwrap().set_len(9 << 20).unwrap();
+
+        let limit = std::time::Duration::from_secs(20);
+        let mut wrong = Vec::new();
+        for (name, reason) in [
+            ("fifo", "not a regular file"),
+            ("link", "a symlink is refused"),
+            ("directory", "not a regular file"),
+            ("long", "too large"),
+        ] {
+            let (layout, source) = (crate::store::Layout::under(&data), sources.join(name));
+            let said = crate::testutil::returns_within(limit, name, move || {
+                install(&layout, &source).map(|placed| placed.name)
+            });
+            if !said.as_ref().is_err_and(|why| why.contains(reason)) {
+                wrong.push(format!("{name}: {said:?}"));
+            }
+        }
+        let placed = sources.clone();
+        let (reg, warnings) =
+            crate::testutil::returns_within(limit, "the registry", move || load(&placed));
+        assert!(reg.resolver("p").is_some(), "the sound one: {warnings:?}");
+        if warnings.len() != 4 {
+            wrong.push(format!("installed: {warnings:#?}"));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
