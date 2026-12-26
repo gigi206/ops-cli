@@ -170,10 +170,17 @@ pub(super) fn serve_tunneled_request(
     // a WebSocket is a distinct unredactable bidirectional capability, not just another HTTP method,
     // and must be granted deliberately. Refused, a WS reads `denied-method` for `WS`; the log names it.
     let ws_upgrade = is_websocket_upgrade(&inner);
+    let refused = super::refused_request(&imethod, &itarget);
     let imethod = if ws_upgrade {
         "WS".to_string()
     } else {
         imethod
+    };
+    // For the two refusals that come before any verdict.
+    let logged = if ws_upgrade {
+        Some(imethod.as_str())
+    } else {
+        super::logged_method(&imethod)
     };
     // The tunneled request must be origin-form (`/path`); an absolute-form target or `*` is
     // refused. The check is on the start, not a substring, so a URL inside the query
@@ -183,7 +190,7 @@ pub(super) fn serve_tunneled_request(
             crate::sandbox::control::Proto::Https,
             connect_host,
             port,
-            Some(&imethod),
+            logged,
             Some(&itarget),
             crate::sandbox::control::LogVerdict::Blocked,
             "bad-request",
@@ -195,13 +202,13 @@ pub(super) fn serve_tunneled_request(
             "the tunneled request target must be origin-form (a path)",
         );
     }
-    // A target the upstream may read otherwise than the policy does is not decided.
-    if let Some(why) = super::refused_target(&itarget) {
+    // A request the policy or the upstream would read as another is not decided.
+    if let Some(why) = refused {
         ctx.push_log(
             crate::sandbox::control::Proto::Https,
             connect_host,
             port,
-            Some(&imethod),
+            logged,
             Some(&itarget),
             crate::sandbox::control::LogVerdict::Blocked,
             "bad-request",

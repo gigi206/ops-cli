@@ -608,6 +608,10 @@ it as one too (see [Rules](rules)).
 HTTP/2 drops a fragment when it reads `:path`, so a request there is decided and sent without
 one.
 
+So is a request whose method is written `WS`, in any case and on every inspected plane. That is the
+word the [rules](rules#method-scoping) and the logs give a WebSocket, which is opened by a `GET`: an
+ordinary request under that name would be decided as the WebSocket it does not open.
+
 Two more are refused the same way on every inspected plane, HTTP/2 included, since the target is
 relayed as the client wrote it and servers do not agree on the resource it names:
 

@@ -333,14 +333,14 @@ async fn stream(
         );
         return;
     }
-    // A target the upstream may read otherwise than the policy does is not decided, as on the
-    // HTTP/1.1 planes.
-    if let Some(why) = super::refused_target(&path) {
+    // A request the policy or the upstream would read as another is not decided, as on the HTTP/1.1
+    // planes.
+    if let Some(why) = super::refused_request(method.as_str(), &path) {
         ctx.push_log(
             Proto::Https,
             connect_host,
             port,
-            Some(method.as_str()),
+            super::logged_method(method.as_str()),
             Some(&path),
             LogVerdict::Blocked,
             "bad-request",
@@ -5340,24 +5340,34 @@ mod tests {
     /// address guard always refuses, so a stream that passes every check before it comes back
     /// `403 ssrf-blocked`.
     fn answered(uri: &str) -> (StatusCode, String) {
+        let (status, reason, _) = answered_under("grpc.test:*", Method::POST, uri);
+        (status, reason)
+    }
+
+    /// [`answered`], for a stream of `method` under the one allow rule `rule`, and what the log
+    /// holds of it.
+    fn answered_under(
+        rule: &str,
+        method: Method,
+        uri: &str,
+    ) -> (StatusCode, String, Vec<crate::sandbox::control::LogEvent>) {
         use crate::allowlist::classify;
         use crate::sandbox::control::{LOG_RING_CAP, LogRing};
         use std::time::Duration;
 
+        let log = Arc::new(LogRing::new(LOG_RING_CAP));
+
         let ctx = ProxyCtx::new(
             Arc::new(super::super::Ca::ephemeral().unwrap()),
-            EgressPolicy::new(vec![classify("grpc.test:*").unwrap()], vec![]),
+            EgressPolicy::new(vec![classify(rule).unwrap()], vec![]),
         )
         .unwrap()
-        .with_events(crate::sandbox::proxy::events::for_log(
-            Arc::new(LogRing::new(LOG_RING_CAP)),
-            None,
-        ))
+        .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
         .unwrap()
         // the cloud-metadata address: refused by the address guard whatever the rule says
         .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])])));
 
-        tokio::runtime::Builder::new_current_thread()
+        let (status, reason) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
@@ -5369,7 +5379,7 @@ mod tests {
                         let _ = conn.await;
                     });
                     let req = Request::builder()
-                        .method(Method::POST)
+                        .method(method)
                         .uri(uri)
                         .header("content-type", "application/grpc")
                         .body(())
@@ -5401,7 +5411,11 @@ mod tests {
                 })
                 .await
                 .expect("the in-memory h2 exchange must not stall")
-            })
+            });
+        if let Some(events) = &ctx.events {
+            events.flush();
+        }
+        (status, reason, log.snapshot(None, None, false).events)
     }
 
     /// A stream whose `:path` a server may read otherwise than the policy does is refused as a request
@@ -5426,6 +5440,26 @@ mod tests {
                 answered(uri),
                 (StatusCode::FORBIDDEN, "ssrf-blocked".to_string()),
                 "{uri}"
+            );
+        }
+    }
+
+    /// A stream whose method is the word the rules give a WebSocket is refused as it is on the
+    /// HTTP/1.1 planes ([`super::super::refused_request`]), not decided as the WebSocket it does not
+    /// open.
+    #[test]
+    fn a_stream_whose_method_is_ws_is_refused_before_any_verdict() {
+        for method in ["WS", "ws"] {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let (status, reason, logged) =
+                answered_under("{WS} grpc.test:*", method, "https://grpc.test/x");
+            assert_eq!(
+                (status, reason.as_str()),
+                (StatusCode::BAD_REQUEST, "bad-request")
+            );
+            assert!(
+                matches!(&logged[..], [line] if !line.is_ws()),
+                "the log shows no WebSocket: {logged:?}"
             );
         }
     }

@@ -116,7 +116,7 @@
 //! | `503` | `connection-cap`         | the proxy is already serving as many client connections as it will serve at once (`[network] max_connections`). Answered on the accept loop, before anything is read, so the caller's own request is still unread when the connection closes and the refusal arrives followed by a reset |
 //! | `503` | `body-buffer-cap`        | the proxy is already holding as much request-body data as it will hold at one time (retry when one in flight completes). Nothing is wrong with the request: it is a shared ceiling on host memory, since the proxy buffers host-side and the cage's own `MemoryMax` does not reach it |
 //! | `421` | `host-mismatch`          | the TLS SNI or `Host` header disagreed with the CONNECT target (or, on an absolute-form request, with the request-line host): another host, a port other than the one connected to, or a value that is not an authority at all ([`authority_bound_to`]) |
-//! | `400` | `bad-request`            | the request was malformed (a request target an upstream may read otherwise than the policy does among others, see [`refused_target`]) or used ambiguous framing. Every inspected plane reads the framing through one shared check ([`inspect_framing`]), so the same request is refused under the same reason whichever plane it arrived on. The reason is sub-categorized: `bad-request:transfer-encoding` (a coding other than `chunked`), `bad-request:dup-content-length`, `bad-request:dup-host`, `bad-request:dup-transfer-encoding`, `bad-request:invalid-content-length`, `bad-request:control-char` (a byte in the request line or a header that another parser could read as a line break — see [`head_carries_control_byte`] — or a tab in the request line, which another could split it at), `bad-request:chunked` (a `Transfer-Encoding: chunked` body that was malformed, over the proxy cap, or stopped arriving before its end), or `bad-request:head` (a head that never arrived whole: truncated, over [`HEAD_MAX`], past [`head_deadline`], or not UTF-8; or one that did and will not read as a head: a fold with nothing above it, a line with no colon, a field with no name, or whitespace before a field's colon — read before there is a request line, so it names no method, and no host but the one a CONNECT already fixed; inside a tunnel it is also a client that never completed the interception handshake, whether it sent an alert, closed, or fell silent past the socket timeout, and such a client is answered with nothing since no TLS session exists to carry the answer). A well-formed `chunked` request is de-chunked and re-framed with a synthesized `Content-Length` (not refused) |
+//! | `400` | `bad-request`            | the request was malformed (a request target an upstream may read otherwise than the policy does among others, see [`refused_request`]) or used ambiguous framing. Every inspected plane reads the framing through one shared check ([`inspect_framing`]), so the same request is refused under the same reason whichever plane it arrived on. The reason is sub-categorized: `bad-request:transfer-encoding` (a coding other than `chunked`), `bad-request:dup-content-length`, `bad-request:dup-host`, `bad-request:dup-transfer-encoding`, `bad-request:invalid-content-length`, `bad-request:control-char` (a byte in the request line or a header that another parser could read as a line break — see [`head_carries_control_byte`] — or a tab in the request line, which another could split it at), `bad-request:chunked` (a `Transfer-Encoding: chunked` body that was malformed, over the proxy cap, or stopped arriving before its end), or `bad-request:head` (a head that never arrived whole: truncated, over [`HEAD_MAX`], past [`head_deadline`], or not UTF-8; or one that did and will not read as a head: a fold with nothing above it, a line with no colon, a field with no name, or whitespace before a field's colon — read before there is a request line, so it names no method, and no host but the one a CONNECT already fixed; inside a tunnel it is also a client that never completed the interception handshake, whether it sent an alert, closed, or fell silent past the socket timeout, and such a client is answered with nothing since no TLS session exists to carry the answer). A well-formed `chunked` request is de-chunked and re-framed with a synthesized `Content-Length` (not refused) |
 //! | `405` | `method-not-allowed`     | a non-CONNECT request that is neither a routable `http://` nor `https://` absolute-form (a bare origin-form has no destination) |
 //! | `502` | `dns-failure`            | DNS resolution failed for an allowed host, or was refused because the proxy was already looking up as many names as it looks up at once (twice the policy's `[network] max_connections`) |
 //! | `502` | `upstream-unreachable`   | the host is allowed but the TCP connection failed |
@@ -561,7 +561,7 @@ fn handle_client(mut client: UnixStream, ctx: &ProxyCtx) -> io::Result<()> {
             super::control::Proto::Other,
             "",
             0,
-            Some(method.as_str()),
+            logged_method(&method),
             Some(target.as_str()),
             super::control::LogVerdict::Blocked,
             "method-not-allowed",
@@ -2787,6 +2787,35 @@ pub(crate) fn refused_target(target: &str) -> Option<&'static str> {
     )
 }
 
+/// Why a request is answered `400 bad-request` before it is decided, on every inspected plane: its
+/// target ([`refused_target`]), or a method that is `WS`.
+///
+/// That word is how the rules, the verdict and the log name a WebSocket handshake, which arrives as
+/// a `GET`. A client that writes it as its method opens no WebSocket, and would have an ordinary
+/// request decided, and logged, as one. The case is no part of it, a verdict reading none. It is
+/// asked of the method as the client wrote it, before a handshake is given that name.
+fn refused_request(method: &str, target: &str) -> Option<&'static str> {
+    if names_a_websocket(method) {
+        return Some(
+            "`WS` is not a method: it is the name a rule gives a WebSocket, which is opened by a \
+             `GET` that asks for the upgrade",
+        );
+    }
+    refused_target(target)
+}
+
+/// The method a request is logged under when it is refused before it is decided: its own, or none
+/// where it is written `WS`. That word in the log is a WebSocket handshake, so a line that carried it
+/// would show the request as what [`refused_request`] says it is not.
+fn logged_method(method: &str) -> Option<&str> {
+    Some(method).filter(|method| !names_a_websocket(method))
+}
+
+/// Whether a method is the word the rules and the log give a WebSocket, in any case.
+fn names_a_websocket(method: &str) -> bool {
+    method.eq_ignore_ascii_case("WS")
+}
+
 /// The four checks every absolute-form request passes before any policy verdict is reached: parse
 /// the target, reject request smuggling, reject request fronting, and refuse an outbound credential
 /// leak. `Ok(None)` means the request was refused and the refusal already written.
@@ -2822,7 +2851,7 @@ fn admit_absolute_form(
                 plane.proto(),
                 "",
                 0,
-                Some(method),
+                logged_method(method),
                 Some(target),
                 crate::sandbox::control::LogVerdict::Blocked,
                 "bad-request",
@@ -2840,13 +2869,13 @@ fn admit_absolute_form(
         }
     };
 
-    // A target the upstream may read otherwise than the policy does is not decided.
-    if let Some(why) = refused_target(&path) {
+    // A request the policy or the upstream would read as another is not decided.
+    if let Some(why) = refused_request(method, &path) {
         ctx.push_log(
             plane.proto(),
             &host,
             port,
-            Some(method),
+            logged_method(method),
             Some(&path),
             crate::sandbox::control::LogVerdict::Blocked,
             "bad-request",
