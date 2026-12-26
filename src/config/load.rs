@@ -130,7 +130,7 @@ pub(crate) fn load_approved(cwd: &Path) -> (Resolved, Option<TrustState>) {
 /// so a review must still name it. A content that does not parse is an error, named.
 pub(crate) fn load_as(cwd: &Path, bytes: &[u8], state: TrustState) -> Result<Resolved, String> {
     let mut dropped = Vec::new();
-    let raw = schema::parse_layer(bytes, &mut dropped)?;
+    let raw = schema::parse_project_layer(bytes, &mut dropped)?;
     Ok(load_layers(
         cwd,
         Source::All,
@@ -1458,7 +1458,8 @@ fn read_project(
     }
     for name in trust::declared_out_of_project(&path, &declared) {
         warnings.push(format!(
-            "{}: `{}` entry `{}` ignored: it leads out of the project through a link",
+            "{}: `{}` entry `{}` ignored: it leads out of the project through a link, or \
+             through too many",
             path.display(),
             trust::MISE_FILES_KEY,
             crate::diag::visible(name)
@@ -1496,7 +1497,7 @@ fn read_project(
     };
 
     let mut dropped = Vec::new();
-    let parsed = schema::parse_layer(&bytes, &mut dropped);
+    let parsed = schema::parse_project_layer(&bytes, &mut dropped);
     for d in dropped {
         warnings.push(format!("{}: {d}", path.display()));
     }
@@ -2236,6 +2237,21 @@ fn describe_app_posture(app: &RawApp) -> Vec<String> {
                 lines.push(format!("secret: {host} <- {}", describe_secret_source(s)));
                 any = true;
             }
+        }
+        // Said on its own, whatever credential the profile declares: it decides where a `key` is
+        // read, a bundle's included, and a profile may hold nothing else about secrets.
+        let defaults = section.defaults.as_ref().map(|d| d.known());
+        let set: Vec<String> = defaults
+            .iter()
+            .flatten()
+            .map(|(key, value)| format!("{key} = {value}"))
+            .collect();
+        if !set.is_empty() {
+            lines.push(format!(
+                "secret defaults: {} — how this app's credentials are read and sent where they do \
+                 not say",
+                set.join(", ")
+            ));
         }
         // A credential is injected only under a filtering posture (`deny`/`allow`/`ask` — the proxy
         // performs the injection). If the profile declares secrets but not its own filtering
@@ -3899,7 +3915,7 @@ mod tests {
                 ),
                 at(
                     "mise/conf.d/x.toml",
-                    "it leads out of the project through a link"
+                    "it leads out of the project through a link, or through too many"
                 ),
             ]
         );
@@ -5261,6 +5277,48 @@ mod tests {
                 "{name}: {:?}",
                 app.refusals
             );
+        }
+    }
+
+    /// A project's config that holds more than sbx reads of one is one that cannot be read, whichever
+    /// way it is asked for: a launch stops, a review has nothing to describe, and what would write it
+    /// is refused. The user's own config, trusted by where it is, holds what they put in it.
+    #[test]
+    fn a_project_config_that_holds_too_much_is_not_read() {
+        let _lock = crate::testutil::env_lock();
+        let (home, state, project) = (TmpDir::new(), TmpDir::new(), TmpDir::new());
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let _state = crate::testutil::EnvVar::set("XDG_STATE_HOME", state.path());
+        let _data_home = crate::testutil::EnvVar::set("XDG_DATA_HOME", state.path());
+        let of = |count: usize| {
+            let rules: String = (0..count).map(|i| format!("\"re:a{i}\",")).collect();
+            format!("[network]\nmode = \"deny\"\nallow = [{rules}]\n")
+        };
+        let path = project.join(PROJECT_CONFIG);
+        for (count, read) in [(100, true), (101, false)] {
+            let text = of(count);
+            std::fs::write(&path, &text).unwrap();
+            let refused = |cfg: &Resolved| {
+                cfg.refusals
+                    .iter()
+                    .any(|why| why.starts_with(UNREAD_PROJECT) && why.contains("100 patterns"))
+            };
+            assert_eq!(refused(&load(project.path())), !read, "{count}");
+            assert_eq!(refused(&load_approved(project.path()).0), !read, "{count}");
+            let reviewed = load_as(project.path(), text.as_bytes(), TrustState::Trusted);
+            assert_eq!(reviewed.is_ok(), read, "{count}");
+            let brought = |path: &Path| {
+                let verdict = crate::config::manage::judge_document(path, &of(1), &text);
+                verdict.brought.concat()
+            };
+            assert_eq!(brought(&path).contains("100 patterns"), !read, "{count}");
+            let global = home.join("sbx").join(GLOBAL_CONFIG);
+            assert_eq!(brought(&global), "", "{count}");
+            std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+            std::fs::write(&global, &text).unwrap();
+            let elsewhere = load(home.path());
+            assert_eq!(elsewhere.refusals, Vec::<String>::new(), "{count}");
+            std::fs::remove_file(&global).unwrap();
         }
     }
 

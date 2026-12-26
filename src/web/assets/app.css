@@ -589,7 +589,7 @@ textarea.grows { min-height: 0; field-sizing: content; max-height: 16rem; }
 .journal [data-tone="let"] b { color: var(--stone-add); }
 .journal [data-tone="refused"] b { color: var(--stone-del); }
 .journal [data-tone="asked"] b { color: var(--stone-string); }
-.journal > .gap { color: var(--stone-string); }
+.journal > .gap, .journal .rest { color: var(--stone-string); }
 .journal .why { border: 0; margin: 0 0 0 0.3rem; padding: 0 0.2rem; background: none; color: var(--stone-ink); font: inherit; text-decoration: underline; text-underline-offset: 0.2em; cursor: pointer; }
 .journal .why:hover { text-decoration-thickness: 2px; }
 .journal:not([data-empty=""])::after { content: attr(data-empty); display: block; padding: 0 1.1rem; color: var(--stone-muted); }
@@ -622,6 +622,7 @@ textarea.grows { min-height: 0; field-sizing: content; max-height: 16rem; }
 .activity .facts { padding-bottom: 0.9rem; }
 .signin { max-width: 32rem; margin: 18vh auto 0; padding: 0 1.5rem; display: grid; gap: 1rem; }
 .signin img { width: 44px; }
+.signin section { display: grid; gap: 0.6rem; margin-bottom: 2rem; }
 
 dialog { border: 1px solid var(--line-strong); border-radius: 10px; background: var(--surface); color: var(--body); padding: 0; width: min(38rem, calc(100vw - 2rem)); }
 dialog::backdrop { background: rgba(28, 26, 23, 0.45); }

@@ -160,6 +160,8 @@ pub(crate) use binary::{
     BinaryUpgrade, pinned_hashes as binary_pinned_hashes, upgrade_project as upgrade_binary,
     withheld as withheld_binary_packages,
 };
+pub(crate) use cagedir::is_dir_beneath;
+
 pub(crate) use binds::{
     DEFAULT_ZONE, dir_as_entered, project_id, project_identity, structural_nesting_warning,
     unestablishable_bind_warning,
@@ -180,7 +182,7 @@ pub(crate) use gc::{
     app_trees, classify_tree, directory_at, drop_home_entries, human_bytes, human_bytes_read,
     installed_app_homes, lock_app_projects, mise_tool_specs, project_mise_tool_specs,
     prune_app_tools, prune_stale_versions, purge_app_homes, read_marker, reset_home, tree_usage,
-    tree_usage_parts,
+    tree_usage_parts, unreadable,
 };
 pub(crate) use launch::{
     Brokered, CredentialProbe, Learned, OBSERVE_FEED_ABSENT, RollMode, SessionHeader,
@@ -224,7 +226,6 @@ pub(crate) use proclearn::Granularity as ProcGranularity;
 pub(crate) use projects::{
     projects_list, projects_rm, projects_show, rm_apply as projects_rm_apply,
 };
-#[cfg(test)]
 pub(crate) use projectstore::PROJECT_MARKER;
 /// The `flock` a lock file's guard is taken with, owner-only and closed on exec, saying what it
 /// waits for. Re-exported for the channel locks' writer guard
@@ -232,6 +233,9 @@ pub(crate) use projectstore::PROJECT_MARKER;
 pub(crate) use projectstore::flock_at;
 #[cfg(test)]
 pub(crate) use projectstore::hold_project_store;
+/// The lock a launch still setting up, an `sbx upgrade` step or a collection holds under a data
+/// directory, for `sbx storage`, which moves the whole of it.
+pub(crate) use projectstore::lock_in_use;
 pub(crate) use projectstore::reflink_verdict;
 /// The store lock a writer of a lock in a project's tree holds, shared, and its type
 /// ([`crate::store::hold_lock_for_write`]).

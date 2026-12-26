@@ -803,6 +803,11 @@ the app with no network, and a warning names what has no effect. Say a profile s
 sbx: warning: .sbx.toml [app.demo]: ignoring `allow` under `[network]` — this table names no `mode` and the layer below is `none`, which gives the cage no network at all, so there is no egress proxy for these to address. Write `mode = "deny"` or `"ask"` in it to open a filtered network.
 ```
 
+The write says it first. `sbx net allow|deny|mute --app demo --local` refuses to add a rule to such
+a table and names the command that sets its `mode`, and `sbx config set` of any other key in it
+answers with this warning as a note. Where the project has no table for the app yet, `sbx net allow`
+writes one with `mode = "deny"`, which opens the filtered network the rule needs.
+
 Over `network = "shared"`, which reads no rule, the overlay falls back to `deny`: the app reaches
 the hosts it lists and the [built-in set](../networking/modes#the-built-in-self-equip-set), and no
 longer the whole host network.

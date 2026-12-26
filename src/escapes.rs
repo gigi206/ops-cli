@@ -40,7 +40,7 @@ pub(crate) struct Sequence {
 }
 
 impl Sequence {
-    /// The number at `at`, or `least` where it is missing or zero, which most take for one.
+    /// The number at `at`, or one where it is missing or zero, as most sequences take it.
     pub(crate) fn count(&self, at: usize) -> usize {
         match self.numbers.get(at) {
             Some(&(n, _)) if n > 0 => n.into(),

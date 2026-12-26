@@ -76,7 +76,9 @@ chain: a depth in the thousands is a way to make the walk that reads it run out 
 would turn a command you run into something the session you are watching can end. No real tree
 comes near the ceiling: a shell running `make` running `cc` running `ld` is under ten.
 
-A command longer than 120 characters is cut, and ends in `…`. `--json` keeps it whole.
+A command longer than 120 characters is cut, and ends in `…`. `--json` keeps it whole, unless the
+long ones of the machine take more than 16 MiB together: `cut` is then `true` beside the `args` of
+a process that has more of them than it lists.
 
 Reading `/proc` needs **no privilege**: unlike kernel-tracing observability it requires no
 `CAP_BPF` or root. `ls` is a **snapshot**; for a continuously updating view use
@@ -343,7 +345,9 @@ Under `mode = "enforce"` the deny list is the whole blocklist: anything unmatche
 runs, so removing the last deny leaves enforcement switched on and blocking nothing. There
 is no allowlist behind it to keep constraining, the way an egress policy still has one. The
 mode is left as it was, so this does not turn enforcement off; it empties what enforcement
-acts on.
+acts on. A `deny` of the layer below does not stand in for the one you take out: the table
+[replaces it](../configuration/proc#layering), and the command says so in a note where the two
+denied the same program.
 
 An emptied list is **dropped** rather than left as `deny = []`, which is the one visible
 difference from `sbx config rm proc.deny <rule>`, whose empty list is a deliberate statement

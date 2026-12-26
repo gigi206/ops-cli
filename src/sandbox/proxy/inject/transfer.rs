@@ -431,6 +431,8 @@ impl NeedleWire {
             name,
             bytes,
             finder: _,
+            digest: _,
+            leaving: _,
             fail: _,
             observed,
             dest,
@@ -628,6 +630,8 @@ mod tests {
             name,
             bytes,
             finder,
+            digest,
+            leaving,
             fail,
             observed,
             dest,
@@ -638,6 +642,7 @@ mod tests {
         );
         assert_eq!(fail, &b.fail, "the failure table is rebuilt from the value");
         assert_eq!(finder.needle(), b.finder.needle(), "and so is the searcher");
+        assert_eq!((digest, leaving), (&b.digest, &b.leaving), "and the digest");
     }
 
     fn same_set(a: &CredentialSet, b: &CredentialSet) {

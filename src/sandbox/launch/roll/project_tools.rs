@@ -90,11 +90,9 @@ pub(super) fn project_tools_plan(
     plan
 }
 
-/// Whether `tool` is an install of the tool a project's `token` names. mise files a `core:` tool
-/// under its bare name.
+/// Whether `tool` is an install of the tool a project's `token` names.
 fn is_a_copy_of(tool: &InstalledTool, token: &str) -> bool {
-    let key = mise_tool_key(token);
-    !tool.versions.is_empty() && tool.is(key.strip_prefix("core:").unwrap_or(&key))
+    !tool.versions.is_empty() && tool.is(&mise_tool_key(token))
 }
 
 /// The tools the pool of the global app `name` holds for the project at `cwd`.

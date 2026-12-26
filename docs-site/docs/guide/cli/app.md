@@ -146,7 +146,8 @@ into an allow: the rule would be inert beside it, and writing one would read as 
 a refusal that was meant. In a file that has no `[proc]` yet, the table written
 [replaces](../configuration/proc#layering) the posture of the layer below, so it takes
 over the `deny` rules that layer enforces: a program it refuses is still refused. The
-summary names them, and so does `--dry-run`.
+summary names them, and so does `--dry-run`. When the write is refused after the run, the
+commands the refusal names include an `sbx proc deny` for each of them.
 
 A program whose name a rule cannot spell literally is reported rather than learned. The
 rule grammar has no escape, so a name carrying `*` or `?` would be written as a wildcard
@@ -322,7 +323,8 @@ named again for the launch it stops.
 
 It names as well what the profile's `network` leaves behind of the global config: the settings and
 the `deny` rules it replaces, and the posture a table with no `mode` does not take up
-([what a table does not inherit](../configuration/network#what-a-table-does-not-inherit)).
+([what a table does not inherit](../configuration/network#what-a-table-does-not-inherit)). So for
+the `deny` rules its `proc` replaces ([layering](../configuration/proc#layering)).
 
 And it names each credential of the profile, and each task that uses one, that the load leaves out
 for what another file or a plugin does not answer: a `header` or a `type` no `[secret.defaults]`
@@ -369,11 +371,12 @@ What it will and will not do:
 Importing over a profile that already exists needs `--force`; without it the existing file
 is refused, not replaced. A forced import is the one import that can lose work, since the
 profile on disk may carry a rule, a credential or a package added by hand on this machine.
-So it names the settings the incoming file no longer sets, and keeps the bytes it replaced
-beside the profile as `<name>.toml.replaced`, to read a per-machine setting back from, or to
-put the previous profile back by importing that file with `--force`. That
-copy is not itself a profile (only `*.toml` files are read as profiles) and goes away with
-`sbx app rm <name>`. A re-import of an identical file keeps no copy and reports no loss.
+So it names the settings the incoming file no longer declares and those it declares on top,
+an entry of a list with its list, and keeps the bytes it replaced beside the profile as
+`<name>.toml.replaced`, to read a per-machine setting back from, or to put the previous
+profile back by importing that file with `--force`. That copy is not itself a profile (only
+`*.toml` files are read as profiles) and goes away with `sbx app rm <name>`. A re-import of
+an identical file keeps no copy and reports no loss.
 
 A profile that is a link, into a dotfiles checkout say, is not replaced, `--force` or not:
 the file it leads to would stay as it was. The import is refused, naming the link to remove
@@ -547,11 +550,17 @@ given it; `--reset` still takes it.
 A package a launch would not provision because an untrusted layer declared it reads
 `withheld` (distinct from `not installed`, so it is not mistaken for a failed provision).
 
-If the home holds mise tools that **no declared package accounts for**: a leftover from a
+If the home holds mise tools that **no declared package accounts for**, neither the app's nor one
+of the baseline it runs over, here or in the projects that home serves: a leftover from a
 removed profile, or a dependency a `mise:` backend pulled in: they are listed under
 `installed (undeclared)`, named as `[packages]` would declare them (e.g. `mise:pipx:hermes-agent`,
 the provider recovered from mise's metadata rather than from the directory name mise gave it), so
 the report shows everything that is actually installed, not only what the profile names.
+
+The tools of a home that [`prune`](#pruning-undeclared-tools) leaves alone, its project gone or a
+configuration it is launched under unreadable, are listed apart with the reason, under
+`installed (<home>, may be declared)`: what the app declares here does not name them, and what
+would say the rest cannot be read.
 
 For a `"global"`-scope app, the report also surfaces its **per-project mise pools**: where
 the agent's `nix:`-via-mise self-equips and the project's own `mise.toml` tools install,
@@ -602,6 +611,14 @@ as an empty one. Under `--all` that refuses the whole sweep, since naming the ap
 needs the answer the registry could not give. The preview never asks the registry, so it
 keeps working.
 
+A home is swept against what the cages that use it are given: the packages of the app and those
+of the baseline it runs over, in the working directory and in the projects the home serves. The
+home an app has in one project is read against that project's configuration, wherever the command
+runs; its global home against those of all the projects it was launched in, approved or not. A home
+whose project is gone, or not named by its tree, is left alone and named in a note, and
+[`sbx projects rm`](projects#rm) removes it with the tree. A project that is gone does not hold
+back the global home.
+
 Which tools are undeclared is read from the configuration, so the sweep is **left alone
 while the configuration cannot be read whole**: a config file that exists and cannot be
 read declares no tool at all, a bundle the app uses and that cannot be found leaves out the
@@ -610,7 +627,8 @@ app whose profile is there but could not be loaded, or whose profiles directory 
 read, is missing from the configuration, or holds only what the project adds to it. Every declared
 tool would otherwise read as undeclared. The preview and `--yes` both name the
 reason and the apps left alone, and exit non-zero; under `--all` the apps whose own
-configuration reads whole are still swept. `--stale`, `--drop` and `--reset` read the home
+configuration reads whole are still swept, and so are the homes other than those of a project
+whose configuration is the one that cannot be read. `--stale`, `--drop` and `--reset` read the home
 rather than the configuration, and go on.
 
 ### Taking a named entry
@@ -723,7 +741,11 @@ activation record must be a regular file, not a link, and the project's mise fil
 way [the trust gate](../concepts/trust) reads them; each is bounded in size, and a `.tool-versions`
 is read in its own format. A file that is there but is something else, too large, or does not
 parse is named in a note, the pool's stale versions stay, and the sweep exits non-zero. Reading it
-as empty instead would narrow what is kept and delete a version that file asks for.
+as empty instead would narrow what is kept and delete a version that file asks for. The project's
+`.sbx.toml` is held to the same, since the files it adds with
+[`mise_files`](../concepts/trust#other-mise-files-mise_files) are among them. So is the record of
+which project a tree belongs to: one that is there and names no project leaves the tree's pool and
+the app's global home alone, until `sbx projects rm <id>` removes that tree by its id.
 
 Under `--all`, an app whose session is running is **skipped and named** rather than refusing
 the whole sweep, so one live agent does not hold up the rest; the sweep then exits non-zero

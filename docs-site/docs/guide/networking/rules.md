@@ -239,7 +239,7 @@ pinning a host, prefer the exact `Host`/`Subdomain` kinds, which cannot be fumbl
 reach for `re:` when you genuinely need a query- or path-shaped match a structured
 rule cannot express.
 
-Four `re:` caveats:
+Five `re:` caveats:
 
 - **It is matched twice: against the request as sent, and against its canonical form.**
   A match on either is a match. The request as sent is decoded, with its query attached
@@ -266,6 +266,9 @@ Four `re:` caveats:
   [allow-everything rule](#the-catch-all-spellings). So are `re:.` and
   `re:^https://`, since the matcher only ever sees URLs of that shape. `sbx net rules`
   labels such a rule (see below), so a slip is visible rather than silent.
+- **A project's `.sbx.toml` holds at most 100 patterns**, its `re:` rules and its tasks' parameters
+  together, and they have a size they may not pass: `\w{100}` three times does. A file past either bound is
+  [not read](../concepts/trust#the-safety-gate). Your own config, profiles and bundles are not bound.
 
 A `re:` rule is never scheme-split (its pattern may itself contain `://`) and is
 always inspected L7. A leading `{` in a `re:` body is part of the regex (a `{n,m}`

@@ -506,8 +506,9 @@ closes the tunnel instead: see below.)
   directions of sixteen names, so the log's memory stays bounded whatever the proxy reports.
 - **However long the tunnel has been open.** A tunnel can outlive its line in the log, which keeps
   the last 1000 events. A secret seen crossing it then puts the exchange back at the end of the log
-  as a new line, sighting included. That holds for the 512 tunnels that left the log last. For an
-  older one the session says it on its standard error instead, once.
+  as a new line, sighting included, with what a capture still holds of it. That holds for the 512
+  tunnels that left the log last. For an older one the session says it on its standard error
+  instead, once.
 - **Independent of `capture`.** It runs whenever a secret is configured, whether or not the
   launch captures. A check that followed a debugging setting would be missing exactly when it
   mattered. It sees the same decoded payloads a capture would, so a masked frame and a

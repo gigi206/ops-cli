@@ -19,8 +19,10 @@ on:
     tags:
       - "v*.*.*"
 
+# Building runs what the crates and the engines' own builds bring, so it is given a token that
+# reads; only `publish` writes.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -55,6 +57,8 @@ jobs:
             asset: sbx-linux-aarch64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Build the self-contained static musl binary
         uses: ./.github/actions/build-static-sbx
@@ -81,6 +85,8 @@ jobs:
     needs: build
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Collect every architecture's asset
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

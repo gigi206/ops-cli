@@ -44,7 +44,7 @@ fn in_terminal(program: &str, home: &Path, pty: &Pty) -> Command {
 fn links(out: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(out)
         .split_whitespace()
-        .filter(|word| word.starts_with("http://127.0.0.1:") && word.contains("#ticket="))
+        .filter(|word| word.starts_with("http://127.") && word.contains("#ticket="))
         .map(str::to_string)
         .collect()
 }
@@ -115,6 +115,37 @@ fn a_console_in_the_background_answers_and_reads_the_terminal_once_it_is_back() 
         assert!(Instant::now() < by, "the console outlived Ctrl-C");
     }
     assert!(page_of(&link).is_err(), "the console outlived Ctrl-C");
+}
+
+/// Ctrl-D ends a read of the terminal, and not the terminal: Enter gives a link after it too.
+#[test]
+fn enter_gives_a_link_after_ctrl_d_was_typed() {
+    let home = TmpDir::new("w");
+    let mut pty = Pty::open(None);
+    let mut command = in_terminal(env!("CARGO_BIN_EXE_sbx"), home.path(), &pty);
+    command.args(["web", "--no-open"]);
+    let _console = Reaped(command.spawn().expect("spawn sbx"));
+    drop(command);
+    pty.release_slave();
+    let mut out = Vec::new();
+    let by = Instant::now() + Duration::from_secs(60);
+    let ready = |out: &[u8]| String::from_utf8_lossy(out).contains("Press Enter");
+    assert!(
+        pty.read_until(&mut out, by, ready),
+        "no console: {}",
+        String::from_utf8_lossy(&out)
+    );
+    pty.send(b"\x04");
+    // Until that read has ended, which leaves no trace.
+    std::thread::sleep(Duration::from_millis(500));
+    pty.send(b"\n");
+    let printed = |out: &[u8]| links(out).len() > 1;
+    let by = Instant::now() + Duration::from_secs(20);
+    assert!(
+        pty.read_until(&mut out, by, printed),
+        "no other link: {}",
+        String::from_utf8_lossy(&out)
+    );
 }
 
 /// The browser that opens the page may be started by this very command, and stays when Ctrl-C stops
@@ -235,7 +266,7 @@ fn page(home: &Path) -> Option<(Browser, Reaped)> {
     std::io::BufReader::new(out)
         .read_line(&mut link)
         .expect("a link");
-    let mut browser = Browser::start(&exe, &home.join("browser"));
+    let mut browser = Browser::start(&exe, &home.join("browser"), &link);
     browser.opens(link.trim());
     browser.settles();
     Some((browser, console))

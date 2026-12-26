@@ -276,7 +276,7 @@ impl<'a> Request<'a> {
         let (bare, options) = super::packages::split_options(token);
         let (key, version) = split_version(&bare);
         Request {
-            key: key.to_string(),
+            key: super::packages::filed_as(key).to_string(),
             version: version.map(str::to_string),
             // mise reads `[exe=tool,matching=musl]` as two options, each a `name=value` pair.
             options: options
@@ -1620,6 +1620,9 @@ mod tests {
             );
         }
 
+        // A tool mise builds in is recorded under its bare name, whichever name declares it.
+        assert_eq!(Request::of("core:demo-runtime@2").key, "demo-runtime");
+
         // Two spellings of one tool that set different options are one entry: the second is
         // reported rather than filled over the first on every launch.
         let (kept, conflicting) =
@@ -1628,6 +1631,19 @@ mod tests {
         assert_eq!(
             conflicting,
             vec![("x[exe=b]".to_string(), "x[exe=a]".to_string())]
+        );
+        // So are the two names of a tool mise builds in, at two versions; at one, they are one
+        // request.
+        let both =
+            |bare: &str| one_spec_per_tool(&["core:demo-runtime@2".to_string(), bare.to_string()]);
+        let first = "core:demo-runtime@2".to_string();
+        assert_eq!(both("demo-runtime@2"), (vec![first.clone()], vec![]));
+        assert_eq!(
+            both("demo-runtime@3"),
+            (
+                vec![first.clone()],
+                vec![("demo-runtime@3".to_string(), first)]
+            )
         );
     }
 

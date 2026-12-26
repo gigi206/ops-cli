@@ -113,14 +113,15 @@ file is named rather than filed as a toolless bundle.
 A forced overwrite is the one import that can lose work, since a declared bundle may carry
 an entry added by hand on this machine. So it keeps the file it replaced beside it as
 `<name>.toml.replaced`, and names both sides of the change: what the incoming bundle no
-longer declares, and what it declares on top (a widening is as worth reading as a loss).
+longer declares, and what it declares on top (a widening is as worth reading as a loss). An entry of
+a list is named with its list, so a host that goes from `deny` to `allow` shows on both sides, and a
+list whose entries are in another order is named too.
 
 ```
-sbx: warning: replaced bundle `demo`, which declared 1 line the new one does not:
-     `allow = ["{GET} https://example.com", "{GET} https://local.example.org"]`, and
-     declares 1 line the previous one did not: `allow = ["{GET} https://example.com"]`
-     — the previous fragment is kept at ~/.config/sbx/bundles/demo.toml.replaced, so a
-     per-machine entry can be read back and re-imported
+sbx: warning: replaced bundle `demo`: the new one no longer declares 1 setting
+     (`allow: "{GET} https://local.example.org"`) — the previous one is kept at
+     ~/.config/sbx/bundles/demo.toml.replaced, so a per-machine entry can be read back
+     from there
 ```
 
 Putting the entry back is `sbx bundle import --force ~/.config/sbx/bundles/demo.toml.replaced`:

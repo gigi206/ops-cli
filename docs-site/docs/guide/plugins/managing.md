@@ -65,7 +65,8 @@ inside the plugin's own tree through no symbolic link (stricter than the config-
 safety gate, because this is code about to run in the TCB). An install refuses an
 executable with no executable bit for the same reason, before it is placed. It also refuses a
 source that is a symlink, any symlink or special file in the tree, and an executable that anyone
-may write.
+may write. A `plugin.toml` that is a link, a special file or larger than 8 MiB is refused wherever
+the plugin sits, without being read.
 
 Loading is **infallible and fail-closed**. A malformed manifest, an unsupported
 type or a reserved or ill-formed scheme produces a warning and skips that plugin, never a failed launch, and never a silently-honored bad plugin. So does

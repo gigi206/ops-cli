@@ -114,6 +114,9 @@ store (`--all`) holds it for the whole collection: a launch waits for a collecti
 started, the collection waits for the launches still copying, and the side that waits names
 that file too.
 
+[`sbx storage use`](storage) and `sbx storage migrate`, which switch the whole data directory, wait
+for none of these locks and keep none: they refuse while one is held.
+
 A session counts as live for as long as the process its record names runs: the sbx that
 supervises the cage, or bubblewrap itself when sbx handed the launch over to it. A cage that
 outlives that process, its launcher killed while the cage runs on, holds no session and no
@@ -157,13 +160,19 @@ collection reads none of the host's nix configuration (`/etc/nix/nix.conf`, `NIX
 so a setting there such as `keep-outputs` applies to the shared store and not to a
 project's.
 
+The shared store's collection runs on the host. What it keeps is what the links under
+`<data>/gcroots/` point to, wherever the data directory was when they were made: one moved into a
+[volume](storage), or on a volume mounted under another name, keeps its builds. A directory there that
+cannot be read stops the collection, with its path.
+
 ## Runtime files
 
 A launch stands up per-launch plumbing under the data directory: the egress MITM CA and
 its proxy/control sockets, the inbound forwarder's and the in-cage portal's runtime
 directories, the process-observation sockets, the declared-operations plane's socket
-directory, and the two decoys an [`[fs]`](../configuration/fs) policy mounts over the
-project paths it closes. Each is unlinked when the launch exits
+directory, the two decoys an [`[fs]`](../configuration/fs) policy mounts over the
+project paths it closes, and the files of the cage's synthetic `/etc`. All but the decoys and
+the `/etc` files are removed when the launch exits
 cleanly, but a cage normally ends on a **signal** (Ctrl-C, `sbx session stop`, a
 detached session killed later), and the cleanup does not run then.
 

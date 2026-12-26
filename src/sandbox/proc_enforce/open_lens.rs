@@ -209,6 +209,12 @@ pub(super) fn handle_open(
                         respond_continue(notif_fd, req.id);
                         return;
                     }
+                    // The kernel would not have made it either, and its reason is the answer: a
+                    // name that cannot be written reads as absent otherwise.
+                    Creation::Refused(errno) => {
+                        respond_errno(notif_fd, req.id, errno);
+                        return;
+                    }
                     Creation::Declined => {}
                 }
             }

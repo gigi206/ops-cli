@@ -139,7 +139,7 @@ pub(crate) fn stage(data_dir: &Path, contents: &str) -> io::Result<PathBuf> {
     let file = data_dir
         .join("fontconfig")
         .join(format!("{}.conf", content_hash(contents)));
-    super::atomicfile::write_atomic_if_changed(&file, contents.as_bytes(), None)?;
+    super::atomicfile::write_atomic_if_changed(&file, contents.as_bytes())?;
     Ok(file)
 }
 

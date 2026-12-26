@@ -895,7 +895,7 @@ fn a_group_reference_expands_in_an_allow_list() {
         &mut w,
         &mut Vec::new(),
         GLOBAL_CONFIG,
-        net_field("deny", &["@mcp", "c.example.com:443"], &[]),
+        net_field("deny", &["@mcp", "c.example.com:443", " @mcp"], &[]),
         &g,
         &NetworkPolicy::default(),
     )
@@ -903,7 +903,8 @@ fn a_group_reference_expands_in_an_allow_list() {
     let NetworkPolicy::Allowlist(p) = policy else {
         panic!("expected an allowlist policy");
     };
-    // The two group entries plus the one literal → three allow rules.
+    // The two group entries plus the one literal → three allow rules, a group named again adding
+    // none.
     assert_eq!(p.allow_rules().len(), 3);
     assert!(w.is_empty(), "no warnings for a resolved reference: {w:?}");
 }
@@ -4900,6 +4901,36 @@ fn validating_a_profile_requires_a_command_and_summarizes_its_posture() {
     );
 }
 
+/// A profile that sets nothing about secrets but where they are read is said to, one setting after
+/// the other. A key sbx does not know sets nothing, and a table left with none has no line.
+#[test]
+fn the_import_report_names_the_secret_defaults_of_a_profile() {
+    let line = |table: &str| {
+        let text = format!("cmd = \"demo-app\"\n[secret.defaults]\n{table}\n");
+        let summary = validate_profile(text.as_bytes()).unwrap().summary;
+        summary
+            .into_iter()
+            .find(|line| line.starts_with("secret defaults"))
+    };
+    let said = |set: &str| {
+        Some(format!(
+            "secret defaults: {set} — how this app's credentials are read and sent where they do \
+             not say"
+        ))
+    };
+    for (table, set) in [
+        ("order = [\"file\"]", "order = [\"file\"]"),
+        (
+            "order = [\"sops\"]\nheader = \"X-Key\"\nsops = { file = \"s.yaml\", ordre = 1 }",
+            "header = \"X-Key\", order = [\"sops\"], sops = { file = \"s.yaml\" }",
+        ),
+        ("type = \"raw\"\nordre = [\"env\"]", "type = \"raw\""),
+    ] {
+        assert_eq!(line(table), said(set), "{table}");
+    }
+    assert_eq!(line("ordre = [\"env\"]"), None);
+}
+
 /// Every name `undescribed_sections` treats as explained is a **serialized** key, so a profile
 /// declaring all of them appends nothing.
 ///
@@ -4933,6 +4964,8 @@ fn a_profile_declaring_every_explained_section_appends_no_catch_all() {
             allow = ["userfaultfd"]
             [ssh_agent]
             allow = ["deploy@example"]
+            [secret.defaults]
+            order = ["env"]
             [secret."api.example.com"]
             from = "env:API_KEY"
             [task.deploy]
@@ -8013,7 +8046,7 @@ fn an_untrusted_project_cannot_take_a_trusted_tool_away() {
 /// pins for `[app.*]`.
 ///
 /// Every *other* contribution an untrusted layer makes is neutralised by being stamped:
-/// `apply_packages`/`apply_resolvers` hand `upsert_package` the layer's `TrustState`, and
+/// `apply_packages`/`apply_resolvers` hand `Folding::upsert` the layer's `TrustState`, and
 /// `Kind::packages`/`Kind::resolve_packages` withhold anything not `Trusted`. `libs` declares
 /// nothing, so it is stamped nowhere, and what it decorates stays trusted: without the guard the
 /// package is provisioned with the project's library set as the `buildInputs` its ELFs are
@@ -9393,6 +9426,56 @@ fn the_scans_of_the_apps_of_a_project_are_built_up_to_an_amount() {
     assert_eq!(read(40, r"sk-[A-Za-z0-9]{20,}"), (0, false));
 }
 
+/// Reading a list is charged as building one is, by what its patterns cost and by their length, so
+/// that lists which are quick to build and long to read are bounded as well.
+#[test]
+fn the_scans_of_the_apps_of_a_project_are_read_up_to_an_amount() {
+    let times = |bytes: usize, cost: u64| {
+        let (mut scans, list) = (super::ScanChecks::of_apps(), ["a".repeat(bytes)]);
+        (0..100).take_while(|_| scans.reads(&list, cost)).count()
+    };
+    assert_eq!(times(64 << 10, 0), 32, "lists as long as may be");
+    assert_eq!(times(0, 1 << 26), 4, "lists that cost as much as may be");
+    assert_eq!(times(300, 1 << 18), 100, "ordinary lists");
+}
+
+/// A pattern left unread because the lists of the apps cost too much is still refused where a message
+/// could not name it, and the app's list is kept for its launch to judge.
+#[test]
+fn a_pattern_left_unread_is_still_one_a_message_can_name() {
+    let long_to_read = format!("(?i)k{}", r"[\s\S]".repeat(60));
+    let app = |scan: &[&str]| RawApp {
+        fs: raw_fs_scan(scan, None).fs,
+        ..RawApp::default()
+    };
+    // The second one is refused once read, since it matches where there is nothing.
+    let last = [long_to_read.as_str(), "a*", "tok\u{1b}c"];
+    let project = RawConfig {
+        app: (0..5)
+            .map(|i| (format!("a{i}"), app(&last[..1])))
+            .chain([("z".to_string(), app(&last))])
+            .collect(),
+        ..RawConfig::default()
+    };
+    let r = resolve_no_plugins(RawConfig::default(), Some((project, TrustState::Untrusted)));
+    let said = r.warnings.iter();
+    assert_eq!(
+        said.filter(|w| w.contains("not all of them were checked"))
+            .count(),
+        1,
+        "{:?}",
+        r.warnings
+    );
+    let z = &r.apps["z"];
+    assert_eq!(z.fs.scan, last[..2]);
+    assert_eq!(z.refusals.len(), 1, "{:?}", z.refusals);
+    assert!(
+        z.refusals[0].contains("control character"),
+        "{:?}",
+        z.refusals
+    );
+}
+
 #[test]
 fn a_scan_pattern_that_is_not_a_regex_is_dropped_and_says_what_is_lost() {
     let r = resolve_no_plugins(
@@ -9613,6 +9696,56 @@ fn fs_lists_filled_to_the_config_ceiling_are_folded_without_a_search_per_entry()
     assert!(r.fs.deny == names, "{} kept", r.fs.deny.len());
     assert!(r.fs.readonly == names, "{} kept", r.fs.readonly.len());
     assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+}
+
+/// The layer `text` declares, whatever its size.
+fn layer_of(text: &str) -> RawConfig {
+    toml::from_str(text).expect("a valid layer")
+}
+
+/// `count` lines, each `of` a number.
+fn lines(count: usize, of: impl Fn(usize) -> String) -> String {
+    (0..count).map(|i| of(i) + "\n").collect()
+}
+
+/// What a project names by the tens of thousands is folded onto the layer below in a time its count
+/// bounds, and not the square of it: by the load, and by the merge of an app.
+#[test]
+fn names_filled_to_the_config_ceiling_are_folded_without_a_search_per_entry() {
+    const COUNT: usize = 60_000;
+    let packages = || {
+        lines(COUNT, |i| {
+            format!("p{i} = \"tarball:https://a.test/{i}.tgz\"")
+        })
+    };
+    let fresh: Vec<String> = (0..COUNT).map(|i| format!("p{i}")).collect();
+    let fields = |under: &str| {
+        format!(
+            "[{under}packages]\n{}[{under}env]\n{}{}",
+            packages(),
+            lines(COUNT, |i| format!("V{i} = \"a\"")),
+            lines(COUNT, |i| format!(
+                "[{under}tarball.p{i}]\nlibs = [\"zlib\"]"
+            )),
+        )
+    };
+    let fresh_line = format!("accepts_fresh_releases = {fresh:?}\n");
+    let baseline = layer_of(&format!("{fresh_line}{}", fields("")));
+    let project = layer_of(&format!(
+        "{fresh_line}{}[app.my]\n{fresh_line}{}",
+        fields(""),
+        fields("app.my.")
+    ));
+    let started = std::time::Instant::now();
+    let mut r = resolve_no_plugins(baseline, Some((project, TrustState::Trusted)));
+    let app = r.apps.remove("my").expect("the app");
+    r.merge_app(app);
+    let took = started.elapsed();
+    assert_eq!(r.packages.len(), COUNT);
+    assert!(r.packages.iter().all(|p| p.libs == ["zlib"]));
+    assert_eq!(r.env.len(), COUNT);
+    assert!(r.accepts_fresh_releases == fresh);
+    assert!(took < std::time::Duration::from_secs(15), "{took:?}");
 }
 
 #[test]

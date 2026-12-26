@@ -441,13 +441,14 @@ pub(crate) fn tail_bytes(path: &Path, want: u64) -> std::io::Result<(Vec<u8>, bo
 /// ([`tail_start`]).
 fn tail_window(
     path: &Path,
+    pid: u32,
     want_lines: Option<usize>,
     stop_at_header: bool,
 ) -> std::io::Result<(Vec<u8>, bool, u64)> {
     let mut want = LOG_CHUNK;
     loop {
         let (buf, whole, len) = tail_bytes(path, want)?;
-        let has_header = stop_at_header && last_session(&buf).0.is_some();
+        let has_header = stop_at_header && last_session(&buf, pid).0.is_some();
         // More breaks than the limit means the window already holds every byte `tail_lines` will
         // count back over, so growing it further would read what is not going to be printed.
         let enough_lines =
@@ -467,24 +468,30 @@ fn tail_window(
 /// than either being truncated or buffered.
 pub(crate) fn last_header_at(
     path: &Path,
+    pid: u32,
 ) -> std::io::Result<(Option<sandbox::SessionHeader>, u64)> {
     let mut found = (None, 0);
-    each_header(path, 0, |header, lines| {
+    each_header(path, pid, 0, |header, lines| {
         found = (Some(header), lines.end);
         true
     })?;
     Ok(found)
 }
 
-/// Hand `each` the session headers of the log at `path` in turn, from the offset `from` on, with
+/// Hand `each` the headers of the sessions of `pid` in the log at `path` in turn, from the offset
+/// `from` on, with
 /// where each stands: from the start of its line to the start of the next one. It goes on for as
 /// long as `each` answers `true`.
+///
+/// A header that names another pid is a line some session printed, the log it read for one: sbx
+/// writes a session's header in the log of its own pid.
 ///
 /// The file is read in chunks. A line longer than [`LOG_CHUNK`] cannot be a header, so the carry is
 /// dropped and the scan picks up at the next break — which keeps this pass bounded whatever the log
 /// holds.
 pub(crate) fn each_header(
     path: &Path,
+    pid: u32,
     from: u64,
     mut each: impl FnMut(sandbox::SessionHeader, std::ops::Range<u64>) -> bool,
 ) -> std::io::Result<()> {
@@ -505,6 +512,7 @@ pub(crate) fn each_header(
             if !dropping {
                 carry.extend_from_slice(&rest[..i]);
                 if let Some(h) = sandbox::parse_session_header(&carry)
+                    && h.pid == pid
                     && !each(h, line_start..line_end + 1)
                 {
                     return Ok(());
@@ -527,13 +535,14 @@ pub(crate) fn each_header(
     Ok(())
 }
 
-/// Split a log into its most recent session's header and body.
+/// Split the log of `pid` into its most recent session's header and body.
 ///
 /// The log is append-only and keyed by pid, so a pid the kernel reuses writes into the file its
 /// predecessor left. Taking everything after the *last* header is what keeps a listing honest:
 /// without it, a reused pid's log would present a dead session's output as this one's. A log with
-/// no header at all (written before headers existed) is returned whole — degraded, never wrong.
-pub(crate) fn last_session(log: &[u8]) -> (Option<sandbox::SessionHeader>, &[u8]) {
+/// no header at all (written before headers existed) is returned whole — degraded, never wrong. A
+/// header that names another pid splits nothing ([`each_header`]).
+pub(crate) fn last_session(log: &[u8], pid: u32) -> (Option<sandbox::SessionHeader>, &[u8]) {
     let mut found: Option<(sandbox::SessionHeader, usize)> = None;
     let mut pos = 0usize;
     while pos < log.len() {
@@ -542,7 +551,7 @@ pub(crate) fn last_session(log: &[u8]) -> (Option<sandbox::SessionHeader>, &[u8]
             .position(|&b| b == b'\n')
             .map(|i| pos + i)
             .unwrap_or(log.len());
-        if let Some(h) = sandbox::parse_session_header(&log[pos..end]) {
+        if let Some(h) = sandbox::parse_session_header(&log[pos..end]).filter(|h| h.pid == pid) {
             found = Some((h, (end + 1).min(log.len())));
         }
         pos = end + 1;
@@ -723,7 +732,7 @@ fn logs_cmd(args: &[OsString]) -> ExitCode {
     // would grow it to `TAIL_WINDOW_MAX` hunting a header these bytes are not used for.
     let windowed = parsed.limit.is_some() || !parsed.all;
     let read = if windowed {
-        tail_window(&path, parsed.limit, !parsed.all)
+        tail_window(&path, parsed.id, parsed.limit, !parsed.all)
     } else {
         // Still touch the file, so a log that is not there is explained rather than printed empty.
         std::fs::metadata(&path).map(|m| (Vec::new(), false, m.len()))
@@ -738,12 +747,12 @@ fn logs_cmd(args: &[OsString]) -> ExitCode {
 
     // Sample liveness before printing, so the note describes the state the output belongs to.
     let live = session_is_live(data_dir, parsed.id);
-    let (in_window, session_body) = last_session(&window);
+    let (in_window, session_body) = last_session(&window, parsed.id);
     // At most one forward pass, and only when the window did not bring the header back: the note
     // needs the header and the streaming arm below needs the offset, and they are the same look.
     let fallback = match in_window {
         Some(_) => None,
-        None => match last_header_at(&path) {
+        None => match last_header_at(&path, parsed.id) {
             Ok(found) => Some(found),
             // Propagated rather than dropped. This pass yields the offset the streaming arm below
             // starts from, and a swallowed error left that offset at 0 — which streams the whole
@@ -1014,7 +1023,7 @@ mod tests {
     /// the readers under test are about where they stop reading, which a slice cannot show.
     fn big_log(dir: &crate::testutil::TmpDir) -> (std::path::PathBuf, Vec<u8>) {
         let mut log = String::new();
-        log.push_str(&header_line(111, 1_000));
+        log.push_str(&header_line(222, 1_000));
         for i in 0..40_000 {
             log.push_str(&format!("old line {i}\n"));
         }
@@ -1041,19 +1050,19 @@ mod tests {
         let size = full.len();
 
         // The ordinary reading: the last session, whole.
-        let (window, complete, len) = tail_window(&path, None, true).unwrap();
+        let (window, complete, len) = tail_window(&path, 222, None, true).unwrap();
         assert_eq!(
             len, size as u64,
             "the length reported is the one the read saw"
         );
         assert!(complete, "the last session's header is inside the window");
         assert_eq!(
-            last_session(&window).1,
-            last_session(&full).1,
+            last_session(&window, 222).1,
+            last_session(&full, 222).1,
             "the body must be the one the full read gave"
         );
         assert_eq!(
-            last_session(&window).0.map(|h| h.started),
+            last_session(&window, 222).0.map(|h| h.started),
             Some(2_000),
             "and the window itself holds the header, no fallback needed"
         );
@@ -1065,10 +1074,10 @@ mod tests {
 
         // `-n`: the same answer, from a window that stops as soon as it holds the lines.
         for n in [1usize, 5, 50] {
-            let (window, _, _) = tail_window(&path, Some(n), true).unwrap();
+            let (window, _, _) = tail_window(&path, 222, Some(n), true).unwrap();
             assert_eq!(
-                tail_lines(last_session(&window).1, n),
-                tail_lines(last_session(&full).1, n),
+                tail_lines(last_session(&window, 222).1, n),
+                tail_lines(last_session(&full, 222).1, n),
                 "-n {n} must give what the full read gave"
             );
             assert!(
@@ -1082,7 +1091,7 @@ mod tests {
         // The count is far larger than the last session is long, which is what makes this test
         // separate the two: a window that stopped at the header would hold neither the lines nor
         // the answer, while one that stops on the header *and* the count would look identical.
-        let (window, _, _) = tail_window(&path, Some(5_000), false).unwrap();
+        let (window, _, _) = tail_window(&path, 222, Some(5_000), false).unwrap();
         assert_eq!(
             tail_lines(&window, 5_000),
             tail_lines(&full, 5_000),
@@ -1100,7 +1109,7 @@ mod tests {
     fn the_started_date_survives_a_session_larger_than_the_window() {
         let dir = crate::testutil::TmpDir::new();
         let mut log = String::new();
-        log.push_str(&header_line(111, 1_000));
+        log.push_str(&header_line(222, 1_000));
         log.push_str(&header_line(222, 2_000));
         // A last session comfortably past one read chunk, so a window that stops on the line count
         // stops well short of the header above it.
@@ -1110,15 +1119,19 @@ mod tests {
         let path = dir.join("222.log");
         std::fs::write(&path, &log).unwrap();
 
-        let (window, complete, _) = tail_window(&path, Some(5), true).unwrap();
+        let (window, complete, _) = tail_window(&path, 222, Some(5), true).unwrap();
         assert!(
             !complete,
             "this fixture only says something while the header is out of reach"
         );
         // What the command composes: the window first, then the forward pass for what it lost.
-        assert_eq!(last_session(&window).0, None, "the window lost the header");
         assert_eq!(
-            last_header_at(&path).unwrap().0.map(|h| h.started),
+            last_session(&window, 222).0,
+            None,
+            "the window lost the header"
+        );
+        assert_eq!(
+            last_header_at(&path, 222).unwrap().0.map(|h| h.started),
             Some(2_000),
             "and the forward pass is what puts the date back in the note"
         );
@@ -1130,11 +1143,11 @@ mod tests {
     fn the_last_headers_offset_is_found_without_holding_the_file() {
         let dir = crate::testutil::TmpDir::new();
         let (path, full) = big_log(&dir);
-        let (header, at) = last_header_at(&path).unwrap();
+        let (header, at) = last_header_at(&path, 222).unwrap();
         assert_eq!(header.map(|h| h.started), Some(2_000));
         assert_eq!(
             &full[at as usize..],
-            last_session(&full).1,
+            last_session(&full, 222).1,
             "the offset must name the same body the full read splits out"
         );
 
@@ -1142,7 +1155,7 @@ mod tests {
         // back to the start, which is what `last_session` does with the same file.
         let plain = dir.join("plain.log");
         std::fs::write(&plain, b"just output\nno header\n").unwrap();
-        assert_eq!(last_header_at(&plain).unwrap(), (None, 0));
+        assert_eq!(last_header_at(&plain, 222).unwrap(), (None, 0));
     }
 
     /// A header line for `pid`, built through the same writer/parser format the launch uses.
@@ -1160,7 +1173,7 @@ mod tests {
             header_line(7, 1_000),
             header_line(7, 2_000)
         );
-        let (header, body) = last_session(log.as_bytes());
+        let (header, body) = last_session(log.as_bytes(), 7);
         assert_eq!(header.unwrap().started, 2_000);
         assert_eq!(body, b"new output\n");
         assert!(
@@ -1169,11 +1182,29 @@ mod tests {
         );
     }
 
+    /// A program may print the log of another session. That line parts nothing: only this pid's
+    /// sessions write to this pid's log.
+    #[test]
+    fn the_header_of_another_pid_is_a_line_that_was_printed() {
+        let body = format!("one\n{}two\n", header_line(8, 3_000));
+        let log = format!("{}{body}", header_line(7, 1_000));
+        let (header, read) = last_session(log.as_bytes(), 7);
+        assert_eq!(header.unwrap().started, 1_000);
+        assert_eq!(read, body.as_bytes());
+
+        let dir = crate::testutil::TmpDir::new();
+        let path = dir.join("7.log");
+        std::fs::write(&path, &log).unwrap();
+        let (header, at) = last_header_at(&path, 7).unwrap();
+        assert_eq!(header.map(|h| h.started), Some(1_000));
+        assert_eq!(&log[at as usize..], body);
+    }
+
     #[test]
     fn last_session_returns_a_headerless_log_whole() {
         // A log written before headers existed has no boundary to find. Degraded (the split is
         // lost) but never wrong: returning nothing would hide output that does exist.
-        let (header, body) = last_session(b"raw output\n");
+        let (header, body) = last_session(b"raw output\n", 7);
         assert!(header.is_none());
         assert_eq!(body, b"raw output\n");
     }
@@ -1182,7 +1213,7 @@ mod tests {
     fn last_session_yields_an_empty_body_for_a_session_that_has_written_nothing() {
         // A just-started session: the header is on disk, the agent has printed nothing yet.
         let log = header_line(7, 1_000);
-        let (header, body) = last_session(log.as_bytes());
+        let (header, body) = last_session(log.as_bytes(), 7);
         assert_eq!(header.unwrap().pid, 7);
         assert!(body.is_empty(), "no output yet, not the header line itself");
     }

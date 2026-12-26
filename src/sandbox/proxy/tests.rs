@@ -10009,6 +10009,80 @@ fn a_target_an_upstream_may_read_otherwise_is_refused_on_every_plane() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// `WS` is the word the rules give a WebSocket, not a method: a client that writes it as one opens no
+/// WebSocket, and a rule that admits WebSockets alone does not admit its request. The handshake
+/// itself still passes under that rule inside a tunnel, the one plane that opens one, and any other
+/// method is still refused by it.
+///
+/// Nor does the log show such a request as a WebSocket, whichever of the checks before a verdict
+/// refuses it: the handshake alone is one there.
+///
+/// Teeth: as above, a request that passes comes back `403 ssrf-blocked`.
+#[test]
+fn a_method_named_ws_is_refused_on_every_plane() {
+    use crate::sandbox::control::{LOG_RING_CAP, LogRing};
+    let asks = |rule: &str, tunneled: bool, line: &str, more: &str| {
+        let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+        let der = proxy_ca.ca_cert_der();
+        let log = Arc::new(LogRing::new(LOG_RING_CAP));
+        let ctx = ProxyCtx::new(proxy_ca, policy(&[rule]))
+            .unwrap()
+            .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+            .unwrap()
+            .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])])));
+        let asked = format!("{line} HTTP/1.1\r\nHost: allowed.test\r\n{more}\r\n");
+        let (ctx, asked, host) = (Arc::new(ctx), asked.as_bytes(), "allowed.test");
+        let resp = match tunneled {
+            true => through_proxy(ctx, der, host, host, 443, asked),
+            false => through_cleartext(ctx, asked),
+        };
+        let logged = log.snapshot(None, None, false).events;
+        let [line] = &logged[..] else {
+            panic!("one line expected: {logged:?}");
+        };
+        (resp.unwrap(), line.is_ws())
+    };
+    let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\n\
+                   Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let closes = "Connection: close\r\n";
+    let mut wrong = Vec::new();
+    let mut holds = |plane: &str, line: &str, more: &str, answer: &str| {
+        let (rule, tunneled) = match plane {
+            "tunnel" => ("{WS} allowed.test:*", true),
+            "absolute https" => ("{WS} allowed.test:*", false),
+            _ => ("{WS} http://allowed.test:80", false),
+        };
+        let (resp, shown) = asks(rule, tunneled, line, more);
+        let handshake = tunneled && more == upgrade && line.starts_with("GET ");
+        if !resp.contains(answer) || shown != handshake {
+            wrong.push(format!(
+                "{plane} `{line}`: {answer} expected, {resp:?}, shown as a WebSocket: {shown}"
+            ));
+        }
+    };
+    for (method, more, in_tunnel, absolute_form) in [
+        ("WS", closes, "bad-request", "bad-request"),
+        ("ws", closes, "bad-request", "bad-request"),
+        ("WS", upgrade, "bad-request", "bad-request"),
+        ("GET", upgrade, "ssrf-blocked", "denied-method"),
+        ("GET", closes, "denied-method", "denied-method"),
+        ("WSX", closes, "denied-method", "denied-method"),
+    ] {
+        holds("tunnel", &format!("{method} /x"), more, in_tunnel);
+        for scheme in ["https", "http"] {
+            let line = format!("{method} {scheme}://allowed.test/x");
+            holds(&format!("absolute {scheme}"), &line, more, absolute_form);
+        }
+    }
+    // Refused for their target, before their method is looked at. A handshake refused so is still
+    // shown as one.
+    holds("tunnel", "WS https://allowed.test/x", closes, "bad-request");
+    holds("tunnel", "GET /x#t", upgrade, "bad-request");
+    holds("absolute https", "WS https://:0/x", closes, "bad-request");
+    holds("absolute http", "WS /x", closes, "method-not-allowed");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A header injection scoped to `to` (in allowlist-entry syntax), setting `header` to `value`.
 fn injection(to: &str, header: &str, value: &str) -> HeaderInjection {
     HeaderInjection::fixed(classify(to).unwrap(), header.to_string(), value.to_string())
@@ -12138,6 +12212,35 @@ fn only_a_tail_that_begins_a_needle_is_what_a_cut_left_of_it() {
         0,
         "with no needles there is nothing a tail could begin"
     );
+}
+
+/// A response cut by a failing connection gives the client all that was read of it, masked, whether
+/// or not a secret is scanned for.
+#[test]
+fn a_response_cut_by_an_error_is_delivered_up_to_it_masked() {
+    struct Reset(ChunkReader);
+    impl Read for Reset {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => Err(io::ErrorKind::ConnectionReset.into()),
+                n => Ok(n),
+            }
+        }
+    }
+    let cut = || {
+        Reset(ChunkReader {
+            data: b"one line\nand SECRET, unended".to_vec(),
+            pos: 0,
+            chunk: 5,
+        })
+    };
+    let needles = [SecretNeedle::named("test-secret", b"SECRET".to_vec())];
+    let (mut masked, mut plain) = (Vec::new(), Vec::new());
+    let ended = pump_redacting(&mut cut(), &mut masked, &needles).map_err(|e| e.kind());
+    assert_eq!(ended, Err(io::ErrorKind::ConnectionReset));
+    assert_eq!(masked, b"one line\nand ******, unended");
+    pump_to_eof(&mut cut(), &mut plain).expect_err("the same error");
+    assert_eq!(plain.len(), masked.len());
 }
 
 #[test]

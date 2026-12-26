@@ -257,17 +257,22 @@ pub(crate) fn provision(
     })
 }
 
-/// The key mise files a declared token under: the token without its `[options]` and without an
-/// explicit `@version`. `github:example/tool[version_prefix=v]` is `github:example/tool`; an npm
-/// scope is not a version (see [`crate::sandbox::taskpool::split_version`]).
+/// The name mise files the tool `name` under in its reports, its config files and its `installs/`
+/// directory: `name` itself, or without its `core:` for one of the tools mise builds in, which it
+/// knows by either.
+pub(crate) fn filed_as(name: &str) -> &str {
+    name.strip_prefix("core:").unwrap_or(name)
+}
+
+/// The key mise files a declared token under ([`filed_as`]): the token without its `[options]` and
+/// without an explicit `@version`. `github:example/tool[version_prefix=v]` is `github:example/tool`;
+/// an npm scope is not a version (see [`crate::sandbox::taskpool::split_version`]).
 ///
 /// It is the form mise's own lists match a tool by. Its JSON reports file a tool under it, and mise
 /// matches a `minimum_release_age_excludes` entry against this key alone: an entry that carries the
 /// options or a version matches nothing.
 pub(crate) fn mise_tool_key(token: &str) -> String {
-    crate::sandbox::taskpool::split_version(&split_options(token).0)
-        .0
-        .to_string()
+    filed_as(crate::sandbox::taskpool::split_version(&split_options(token).0).0).to_string()
 }
 
 /// A declared token split from its `[options]`: the token without them, and what its brackets hold.

@@ -583,26 +583,10 @@ struct SecretDefault {
     reaches_the_app: bool,
 }
 
-/// The bundle's `[secret.defaults]`, with the keys sbx knows: any other is ignored where the table is
-/// read, so it is shown nowhere as set.
+/// The bundle's `[secret.defaults]`, with the keys sbx knows.
 fn secret_defaults_table(b: &config::RawBundle) -> toml::Table {
-    let Some(mut known) = b.secret.as_ref().and_then(|s| s.defaults.clone()) else {
-        return toml::Table::new();
-    };
-    known.rest.clear();
-    if let Some(sops) = &mut known.sops {
-        sops.rest.clear();
-    }
-    if let Some(env) = &mut known.env {
-        env.rest.clear();
-    }
-    if let Some(file) = &mut known.file {
-        file.rest.clear();
-    }
-    for binding in known.resolver.values_mut() {
-        binding.rest.clear();
-    }
-    toml::Table::try_from(known).unwrap_or_default()
+    let defaults = b.secret.as_ref().and_then(|s| s.defaults.as_ref());
+    defaults.map(|d| d.known()).unwrap_or_default()
 }
 
 /// What the bundle's `[secret.defaults]` sets, one entry per key.
@@ -931,20 +915,7 @@ fn bundle_import(args: &[OsString]) -> ExitCode {
         "imported bundle `{name}` into {}",
         diag::visible_path(&installed.dest)
     );
-    // An overwrite is the one import that can LOSE something — a rule or a package added by hand on
-    // this machine. Both sides are named: a fragment that only ADDS widens what an app that uses it
-    // reaches, which is exactly as worth saying as a drop.
-    if let Some(replaced) = &installed.replaced {
-        let before = String::from_utf8_lossy(&replaced.previous).to_string();
-        let after = String::from_utf8_lossy(&bytes).to_string();
-        diag::warn(&crate::cli::render_replaced_fragment(
-            "bundle",
-            &name,
-            &crate::cli::settings_dropped_by(&before, &after),
-            &crate::cli::settings_dropped_by(&after, &before),
-            &replaced.kept,
-        ));
-    }
+    installed.warn_of_what_it_replaced("bundle", &name, &bytes);
     let said = installed.warn_of_faults(&bytes, &mut Vec::new());
     let imported = std::collections::BTreeMap::from([(name, bundle)]);
     if let Some(note) = granting_note(&imported) {
@@ -1073,54 +1044,6 @@ mod tests {
             allow: allow.iter().map(|s| s.to_string()).collect(),
             ..config::RawBundle::default()
         }
-    }
-
-    /// The overwrite warning: a few dropped lines named in full, the rest counted, and always the
-    /// path the previous fragment went to — a bundle lives in a shared file, so that path is the
-    /// only way back.
-    #[test]
-    fn the_bundle_overwrite_warning_names_a_few_losses_and_counts_the_rest() {
-        let kept = Path::new("/config/sbx/demo.bundle.replaced");
-        let one = crate::cli::render_replaced_fragment(
-            "bundle",
-            "demo",
-            &["allow = [\"x\"]".to_string()],
-            &[],
-            kept,
-        );
-        assert!(one.contains("`demo`") && one.contains("1 line"), "{one}");
-        assert!(one.contains("demo.bundle.replaced"), "{one}");
-        let many: Vec<String> = (0..5).map(|i| format!("k{i} = {i}")).collect();
-        let lots = crate::cli::render_replaced_fragment("bundle", "demo", &many, &[], kept);
-        assert!(
-            lots.contains("5 lines") && lots.contains("(and 2 more)"),
-            "{lots}"
-        );
-        assert!(
-            lots.contains("`k0 = 0`") && !lots.contains("`k4 = 4`"),
-            "{lots}"
-        );
-        // A bundle that differs only in layout still names where the previous fragment went.
-        let none = crate::cli::render_replaced_fragment("bundle", "demo", &[], &[], kept);
-        assert!(
-            none.contains("only in layout") && none.contains(".replaced"),
-            "{none}"
-        );
-        // A fragment that loses nothing but declares MORE is not a layout difference, and the
-        // added line is the one worth naming: it is the side that widens what a bundle grants.
-        let gained = crate::cli::render_replaced_fragment(
-            "bundle",
-            "demo",
-            &[],
-            &["shared_credential = [[\"a.example\", \"b.example\"]]".to_string()],
-            kept,
-        );
-        assert!(
-            !gained.contains("only in layout")
-                && gained.contains("1 line")
-                && gained.contains("shared_credential"),
-            "{gained}"
-        );
     }
 
     #[test]

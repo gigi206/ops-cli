@@ -15,7 +15,7 @@
 //! and places nothing. Authenticity rests entirely on the signature: git moves bytes and
 //! checks their integrity, never their origin, so the transport is not a trust boundary.
 
-use super::{ensure_owner_only, unique, write_owner_only};
+use super::{ensure_owner_only, write_owner_only};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use std::path::{Path, PathBuf};
@@ -34,8 +34,8 @@ const CHECKOUT: &str = "checkout";
 /// The staging-tree name prefixes, one per fetching verb. They differ on purpose: a tree left
 /// behind under the data directory names the verb that leaked it, so an aborted fetch and an
 /// aborted probe are told apart rather than pooled under one name.
-const STAGE_PREFIX: &str = ".store-stage";
-const PROBE_PREFIX: &str = ".store-probe";
+pub(super) const STAGE_PREFIX: &str = ".store-stage";
+pub(super) const PROBE_PREFIX: &str = ".store-probe";
 
 /// The public-key file a store repository carries at its root.
 ///
@@ -72,6 +72,8 @@ const ROOT_FILES: [&str; 4] = [CATALOGUE, CATALOGUE_SIG, REPO_PUBKEY, GITATTRIBU
 #[derive(Debug)]
 pub(crate) struct Added {
     pub(crate) name: String,
+    /// Where it was fetched from, as recorded ([`recorded_url`]).
+    pub(crate) url: String,
     pub(crate) catalogue: crate::plugins::catalogue::Catalogue,
     pub(crate) pubkey: [u8; 32],
     pub(crate) tofu: bool,
@@ -162,12 +164,13 @@ fn add_inner(
     seal_stage(&stage, url, &pubkey, tofu, catalogue.rev)?;
 
     ensure_owner_only(&layout.stores_dir())?;
-    let _held = super::hold(&layout.stores_dir())?;
+    let _held = super::hold(layout, super::Tree::Stores)?;
     match std::fs::rename(&stage.0, &dest) {
         Ok(()) => {
             crate::sandbox::atomicfile::sync_dir(&layout.stores_dir());
             Ok(Added {
                 name: name.to_string(),
+                url: url.clone(),
                 catalogue,
                 pubkey,
                 tofu,
@@ -251,7 +254,7 @@ pub(crate) fn verify_key(
 ) -> Result<Verified, String> {
     // Asked before the lock as well as under it, so a name no store has creates no lock file.
     read_configured(layout, name)?;
-    let _held = super::hold(&layout.stores_dir())?;
+    let _held = super::hold(layout, super::Tree::Stores)?;
     let cfg = read_configured(layout, name)?;
     if cfg.pubkey != supplied {
         return Err(format!(
@@ -637,11 +640,11 @@ fn next_rev(dir: &Path) -> Result<u64, String> {
 /// emptied by a write cut short does not: a silent default could roll the store backwards, and a
 /// consumer's anti-rollback would then refuse the update.
 ///
-/// Read through [`read_store_file_if_present`], so a `catalogue.toml` that is a link is refused
+/// Read through [`read_plain_file_if_present`], so a `catalogue.toml` that is a link is refused
 /// here as [`refuse_unwritable`] refuses it: followed, it would answer the revision of whatever
 /// file it names, and a link to `/dev/zero` would be read until the host ran out of memory.
 fn present_rev(dir: &Path) -> Result<Option<u64>, String> {
-    let Some(bytes) = read_store_file_if_present(&dir.join(CATALOGUE), CATALOGUE)? else {
+    let Some(bytes) = read_plain_file_if_present(&dir.join(CATALOGUE), CATALOGUE)? else {
         return Ok(None);
     };
     let unknown = |why: &str| {
@@ -1307,7 +1310,7 @@ fn replace_store(
     rev: u64,
 ) -> Result<(), String> {
     let name = &judged.name;
-    let _held = super::hold(&layout.stores_dir())?;
+    let _held = super::hold(layout, super::Tree::Stores)?;
     let now = read_configured(layout, name)?;
     if (&now.url, now.pubkey, now.tofu) != (&judged.url, judged.pubkey, judged.tofu) {
         return Err(format!(
@@ -1346,7 +1349,7 @@ pub(crate) fn remove(layout: &crate::store::Layout, name: &str) -> Result<(), St
     if !dir.exists() {
         return Err(format!("no store named `{name}` is configured"));
     }
-    let held = super::hold(&layout.stores_dir())?;
+    let held = super::hold(layout, super::Tree::Stores)?;
     let mut set_aside = None;
     for attempt in 0..TOMB_ATTEMPTS {
         let candidate = tomb_for(&dir, name, attempt);
@@ -1371,8 +1374,8 @@ pub(crate) fn remove(layout: &crate::store::Layout, name: &str) -> Result<(), St
         ));
     };
     // The store is already gone from its real path; a failure to delete the renamed tree leaves a
-    // directory nothing collects — no sweep reads this name — rather than a torn store. The walk
-    // that adds write on the way down is used so a read-only directory is not what stops it.
+    // directory for the next command that changes the stores to clear, rather than a torn store. The
+    // walk that adds write on the way down is used so a read-only directory is not what stops it.
     let _ = crate::sandbox::gc::force_remove_dir_all(&tomb);
     Ok(())
 }
@@ -1384,6 +1387,18 @@ const TOMB_ATTEMPTS: u32 = 64;
 /// [`list`] skips, carrying this process's pid.
 fn tomb_for(dir: &Path, name: &str, attempt: u32) -> PathBuf {
     dir.with_file_name(format!(".{name}.removing.{}.{attempt}", std::process::id()))
+}
+
+/// The pid in the name [`tomb_for`] gives, and `None` for any other. Read from its end, since a
+/// store's name may hold dots.
+pub(super) fn tomb_pid(name: &str) -> Option<u32> {
+    use crate::sandbox::atomicfile::decimal;
+    let (rest, attempt) = name.rsplit_once('.')?;
+    decimal::<u32>(attempt)?;
+    let (rest, pid) = rest.rsplit_once('.')?;
+    let store = rest.strip_suffix(".removing")?.strip_prefix('.')?;
+    super::validate_install_name(store).ok()?;
+    decimal(pid)
 }
 
 /// Atomically replace the live store directory `dest` with the freshly staged `stage` by
@@ -1423,8 +1438,15 @@ const CLONE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 ///
 /// Bounded by [`CLONE_DEADLINE`]: the URL is one a user passed to `sbx plugins store add`, or one
 /// a configured store recorded, and neither is a reason to wait on it forever.
+///
+/// Run from the directory `dest` is made in, a stage of this process's own that holds nothing: git
+/// looks for a directory spelled as the URL is before it takes the URL for an address, and the
+/// caller's own directory may hold one.
 fn clone(git: &Path, url: &str, dest: &Path) -> Result<(), String> {
     let mut cmd = git_command(git);
+    if let Some(stage) = dest.parent() {
+        cmd.current_dir(stage);
+    }
     // **No process group of its own, and the reason is measured.** A group would let the deadline
     // reach the transport: git runs it in a `git-remote-https` helper, and a SIGKILL on git alone
     // leaves that helper on the socket the timeout was about (measured against a listener that
@@ -1570,9 +1592,10 @@ fn decode_key(hex: &str) -> Result<[u8; 32], String> {
     })
 }
 
-/// The most a store-root artifact (catalogue or signature) may be — a generous bound over any real
-/// catalogue, so a fetched store cannot make sbx read an unbounded file (a symlink to `/dev/zero`)
-/// into memory before its signature is even checked.
+/// The most a store-root artifact (catalogue or signature) or a plugin's manifest may be — a
+/// generous bound over any real one, so a fetched store cannot make sbx read an unbounded file (a
+/// symlink to `/dev/zero`) into memory before its signature is even checked, nor a plugin source
+/// before it is refused.
 const STORE_FILE_MAX: u64 = 8 * 1024 * 1024;
 
 /// Read a store-root file into memory, refusing a symlink or a non-regular file and bounding the
@@ -1582,12 +1605,16 @@ const STORE_FILE_MAX: u64 = 8 * 1024 * 1024;
 /// FIFO from holding the open until a writer comes, so it reaches the regular-file check; the size
 /// is checked on the open fd. `missing` is the precise message when the file is simply absent.
 fn read_store_file(path: &Path, what: &str, missing: &str) -> Result<Vec<u8>, String> {
-    read_store_file_if_present(path, what)?.ok_or_else(|| missing.to_string())
+    read_plain_file_if_present(path, what)?.ok_or_else(|| missing.to_string())
 }
 
 /// [`read_store_file`], with an absent file answered `None` rather than refused: the form for a
-/// reader to which absence is a state, such as a publish that finds no catalogue yet.
-fn read_store_file_if_present(path: &Path, what: &str) -> Result<Option<Vec<u8>>, String> {
+/// reader to which absence is a state, such as a publish that finds no catalogue yet, or a plugin
+/// directory that holds no manifest.
+pub(super) fn read_plain_file_if_present(
+    path: &Path,
+    what: &str,
+) -> Result<Option<Vec<u8>>, String> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let f = match std::fs::OpenOptions::new()
@@ -1659,12 +1686,21 @@ pub(crate) fn validate_url(url: &str) -> Result<(), String> {
 /// path of a repository on this machine named by a relative one.
 ///
 /// git reads a relative path from the directory it runs in, so recorded as given it would name
-/// another repository, or none, for a `store update` run from elsewhere. A path is told from a URL
-/// as git tells it, by its being there.
+/// another repository, or none, for a `store update` run from elsewhere.
+///
+/// A path is told from an address by its spelling, never by a directory being there: one with a `:`
+/// before any `/` is an address (`https://host/x`, `user@host:x`), and a directory of such a name is
+/// written `./name`. The directory this runs in may be a project nobody approved, where
+/// `https:/host/x` is a directory like any other, and the store and the key read from it would be
+/// recorded as the ones of that address.
 fn recorded_url(url: &str) -> Result<String, String> {
     validate_url(url)?;
     let path = Path::new(url);
-    if path.is_absolute() || !path.exists() {
+    let address = url
+        .split('/')
+        .next()
+        .is_some_and(|first| first.contains(':'));
+    if address || path.is_absolute() || !path.exists() {
         return Ok(url.to_string());
     }
     let absolute = std::path::absolute(path)
@@ -1726,11 +1762,8 @@ fn staged_clone(
     git: &Path,
 ) -> Result<(Stage, PathBuf), String> {
     ensure_owner_only(layout.data_dir())?;
-    let stage = fresh_stage(layout.data_dir().join(format!(
-        "{prefix}-{}-{}",
-        std::process::id(),
-        unique()
-    )))?;
+    let name = crate::sandbox::atomicfile::temp_name(prefix);
+    let stage = fresh_stage(layout.data_dir().join(name))?;
 
     let checkout = stage.0.join(CHECKOUT);
     clone(git, url, &checkout)?;
@@ -1814,9 +1847,10 @@ fn seal_stage(
 /// any error path.
 ///
 /// Through the walk that adds write on the way down, as [`remove`] does: a stage refused because
-/// its `.git` could not be dropped holds the very tree a plain recursive delete stops on, and
-/// nothing sweeps a stage left under the data directory. The asymmetry with [`seal_stage`] is the
-/// point: the seal refuses on any failure to drop `.git`, and the guard leaves nothing behind.
+/// its `.git` could not be dropped holds the very tree a plain recursive delete stops on. A process
+/// that is killed runs no guard: what it leaves goes with the next command that changes the stores.
+/// The asymmetry with [`seal_stage`] is the point: the seal refuses on any failure to drop `.git`,
+/// and the guard leaves nothing behind.
 struct Stage(PathBuf);
 
 impl Drop for Stage {
@@ -2616,7 +2650,8 @@ mod tests {
             let url = commit_repo(&git, repo.path());
             let layout = crate::store::Layout::under(data.path());
             add(&layout, "mine", &url, pubkey, &git).expect("add the store");
-            let held = super::super::hold(&layout.stores_dir()).expect("hold the stores");
+            let held =
+                super::super::hold(&layout, super::super::Tree::Stores).expect("hold the stores");
             let waited =
                 crate::testutil::waits_for_the_lock(held, || verb(&layout, &url, pubkey, &git));
             assert!(waited, "`{name}` did not wait");
@@ -2635,6 +2670,10 @@ mod tests {
         for kept in ["https://example.com/src", "no-such-directory", "/tmp"] {
             assert_eq!(recorded_url(kept), Ok(kept.to_string()));
         }
+        assert_eq!(
+            recorded_url("./src"),
+            Ok(here.join("src").display().to_string())
+        );
         let Some(git) = git_or_skip() else { return };
         let repo = crate::testutil::TmpDir::new();
         let data = crate::testutil::TmpDir::new();
@@ -2650,6 +2689,66 @@ mod tests {
         let recorded = read_configured(&layout, "mine").expect("configured").url;
         assert!(Path::new(&recorded).is_absolute(), "{recorded}");
         update(&layout, "mine", &git).expect("update from it");
+    }
+
+    /// The body of [`a_directory_spelled_as_a_url_is_not_the_store_it_names`], in the directory that
+    /// holds the two; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone, from a directory of its own, by the test that reads how it ended"]
+    fn a_store_is_added_beside_directories_spelled_as_urls() {
+        crate::testutil::when_run_alone(|dir| {
+            std::env::set_current_dir(dir)?;
+            let git = crate::store::resolve_git().expect("the caller found one");
+            let data = crate::testutil::TmpDir::new();
+            let layout = crate::store::Layout::under(data.path());
+            let mut wrong = Vec::new();
+            for url in ["https://h.invalid/x", "u@h.invalid:x/r"] {
+                if !Path::new(url).join(CATALOGUE).exists() {
+                    wrong.push(format!("{url}: the fixture is not there"));
+                }
+                if recorded_url(url).as_deref() != Ok(url) {
+                    wrong.push(format!("{url}: recorded as {:?}", recorded_url(url)));
+                }
+                if let Ok(key) = shipped_pubkey(&layout, url, &git) {
+                    wrong.push(format!("{url}: the key of the directory, {key:?}"));
+                }
+                if let Ok(added) = add_tofu(&layout, "mine", url, &git) {
+                    wrong.push(format!("{url}: added from {}", added.url));
+                    remove(&layout, "mine").expect("remove");
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            // Spelled as a path, the same directory is one.
+            let added = add_tofu(&layout, "mine", "./u@h.invalid:x/r", &git);
+            let from = added.expect("add by a path").url;
+            assert!(Path::new(&from).is_absolute(), "{from}");
+            Ok(())
+        });
+    }
+
+    /// A store given by its address is fetched from there, whatever the directory the command runs in
+    /// holds: a project can hold a store under a path spelled as the address is, and its key would be
+    /// pinned as the one of the address.
+    #[test]
+    fn a_directory_spelled_as_a_url_is_not_the_store_it_names() {
+        let Some(git) = git_or_skip() else { return };
+        let dir = crate::testutil::TmpDir::new();
+        for spelled in ["https:/h.invalid/x", "u@h.invalid:x/r"] {
+            let repo = dir.path().join(spelled);
+            std::fs::create_dir_all(&repo).unwrap();
+            let key = build_signed_store(&repo, 1);
+            std::fs::write(repo.join("pubkey"), crate::plugins::catalogue::to_hex(&key)).unwrap();
+            commit_repo(&git, &repo);
+        }
+        let body = concat!(
+            module_path!(),
+            "::a_store_is_added_beside_directories_spelled_as_urls"
+        );
+        let ran = crate::testutil::run_within(
+            crate::testutil::alone(body, dir.path()).stdin(std::process::Stdio::null()),
+            body,
+        );
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
     }
 
     #[test]
@@ -3433,9 +3532,50 @@ mod tests {
         assert!(leaked.is_empty(), "a temp record leaked: {leaked:?}");
     }
 
+    /// What a command killed while it changed the stores left beside them goes with the next one: a
+    /// clone, a probe's, and a removed store set aside, whose name may hold dots. A live process's
+    /// stay, as does whatever is not named as sbx names one, and what is the plugins' to clear.
+    #[test]
+    fn what_a_dead_command_left_beside_the_stores_goes_with_the_next_one() {
+        let data = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let (dead, live) = (
+            crate::testutil::dead_pid(),
+            std::os::unix::process::parent_id(),
+        );
+        let gone = [
+            format!(".store-stage-{dead}-0"),
+            format!(".store-probe-{dead}-3"),
+            format!("stores/.mine.removing.{dead}.0"),
+            format!("stores/.my.old-hub.removing.{dead}.63"),
+        ];
+        let kept = [
+            format!(".store-stage-{live}-0"),
+            format!(".plugin-stage-{dead}-0"),
+            format!("stores/.mine.removing.{live}.0"),
+            format!("stores/.mine.removing.{}.0", std::process::id()),
+            format!("stores/.mine.removing.{dead}"),
+            format!("stores/.mine.removing.{dead}.x"),
+            format!("stores/.mine.removed.{dead}.0"),
+            format!("stores/..removing.{dead}.0"),
+            format!("stores/mine.removing.{dead}.0"),
+            "stores/mine".to_string(),
+        ];
+        for name in gone.iter().chain(&kept) {
+            let tree = data.path().join(name).join("checkout");
+            std::fs::create_dir_all(&tree).unwrap();
+            std::fs::write(tree.join("file"), "x").unwrap();
+        }
+        super::super::hold(&layout, super::super::Tree::Stores).expect("hold the stores");
+        let there = |name: &&String| data.path().join(name).exists();
+        assert_eq!(gone.iter().find(there), None, "a dead command's was kept");
+        let lost = kept.iter().find(|name| !there(name));
+        assert_eq!(lost, None, "this was not the sweep's to take");
+    }
+
     /// A confirmation leaves every other name in the store's directory as it was: a name a staging
     /// of the record could take is stepped over, never removed, whether it is one the record's own
-    /// staging takes or one the plugins tree's counter names. Fewer of the former are planted than
+    /// staging takes or one numbered by the counter every temp is. Fewer of the former are planted than
     /// a staging tries ([`crate::sandbox::atomicfile::TEMP_ATTEMPTS`]).
     #[test]
     fn a_confirmation_leaves_every_name_beside_its_record_as_it_was() {
@@ -3444,7 +3584,7 @@ mod tests {
         let key = pubkey_of(&keypair());
         pin_store(&layout, "hub", &key, true);
         let dir = layout.store_path("hub");
-        let next = unique() + 1;
+        let next = crate::sandbox::atomicfile::unique() + 1;
         let planted: Vec<std::path::PathBuf> = (next..next + 64)
             .map(|n| dir.join(format!(".store-toml-{}-{n}", std::process::id())))
             .chain(crate::testutil::next_temp_names(
@@ -4201,7 +4341,7 @@ mod tests {
         let fifo = dir.path().join("fifo-read");
         mkfifo(&fifo);
         let path = fifo.clone();
-        match within_or_released(&fifo, move || read_store_file_if_present(&path, CATALOGUE)) {
+        match within_or_released(&fifo, move || read_plain_file_if_present(&path, CATALOGUE)) {
             None => failed.push("the reader waited on a FIFO for a writer".to_string()),
             Some(Ok(read)) => failed.push(format!("the reader read a FIFO: {read:?}")),
             Some(Err(_)) => {}

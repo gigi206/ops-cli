@@ -27,7 +27,7 @@ use crate::sandbox::given::Held;
 use crate::sandbox::proc_control::{self, proc_control_socket};
 use crate::sandbox::proc_enforce::ASK_TIMEOUT;
 use crate::sandbox::proclearn::rule_naming;
-use crate::sandbox::{self, ProcGranularity, control, lens, task_control};
+use crate::sandbox::{self, ProcGranularity, control, task_control};
 use crate::session::{Registry, Session, StopOutcome};
 use crate::{diag, observe};
 
@@ -39,6 +39,9 @@ pub(super) const SAYS_WITHIN: Duration = Duration::from_secs(1);
 /// The most open connections of a session that are listed. The page asks for them every second, and
 /// what a session opens is chosen from inside its cage.
 const OPEN_MAX: usize = 200;
+
+/// The most processes of a session that are listed, for the same reason.
+const PROCESSES_MAX: usize = 500;
 
 /// Why a session did not answer, for a person: the system reports a wait that ran out as a resource
 /// that is unavailable.
@@ -175,7 +178,7 @@ pub(super) fn now(data_dir: Option<&Path>) -> Answer {
                 })
             })),
             // No program is ever parked there: the session decides none, or has ended.
-            (Err(e), Some(_)) if !lens::unanswered(&e) => {}
+            (Err(e), Some(_)) if proc_control::decides_nothing(&e) => {}
             (Err(e), None) if control::session_gone(&e) => {}
             (Err(e), _) => {
                 unread.insert(*pid, silence(&e));
@@ -231,9 +234,10 @@ pub(super) fn inside(data_dir: &Path, args: &OnSession) -> Answer {
     let own = observe::own(&table, session.pid, |pid| {
         observe::runs_the_file_of(pid, session.pid)
     });
-    let processes: Vec<Json> = tree
+    let lines = tree.as_ref().map(observe::lines).unwrap_or_default();
+    let processes: Vec<Json> = lines
         .iter()
-        .flat_map(observe::lines)
+        .take(PROCESSES_MAX)
         .map(|line| {
             json!({
                 "depth": line.depth, "pid": line.pid, "command": diag::visible(&line.command),
@@ -252,7 +256,7 @@ pub(super) fn inside(data_dir: &Path, args: &OnSession) -> Answer {
     let mut rules = Vec::new();
     let mut unread = Vec::new();
     let mut missing = |e: io::Error| {
-        if lens::unanswered(&e) {
+        if !proc_control::decides_nothing(&e) {
             unread.push(silence(&e));
         }
     };
@@ -309,7 +313,8 @@ pub(super) fn inside(data_dir: &Path, args: &OnSession) -> Answer {
     }
     Ok(json!({
         "processes": processes,
-        "deeper": tree.map_or(0, |tree| tree.deeper),
+        // The ones too deep to be placed among them.
+        "more": lines.len().saturating_sub(PROCESSES_MAX) + tree.map_or(0, |tree| tree.deeper),
         "open": connections,
         "unlisted": open.map_or(0, |flows| flows.len().saturating_sub(OPEN_MAX)),
         "rules": rules,
@@ -1049,9 +1054,19 @@ pub(super) mod tests {
         pub(in crate::web) fn under(data_dir: &Path, project: &Path) -> Self {
             let helper = "i=0; while [ $i -lt 600 ]; do sleep 0.2; i=$((i+1)); done";
             std::fs::write(data_dir.join("__net-tap"), helper).unwrap();
+            Self::running(data_dir, project, "sh __net-tap & sleep 121 & wait")
+        }
+
+        /// One that comes to run a process more than is listed.
+        pub(in crate::web) fn crowded(data_dir: &Path, project: &Path) -> Self {
+            let script = format!("for i in $(seq {PROCESSES_MAX}); do sleep 121 & done; wait");
+            Self::running(data_dir, project, &script)
+        }
+
+        fn running(data_dir: &Path, project: &Path, script: &str) -> Self {
             let child = Command::new("sh")
                 .current_dir(data_dir)
-                .args(["-c", "sh __net-tap & sleep 121 & wait"])
+                .args(["-c", script])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .process_group(0)
@@ -1607,6 +1622,29 @@ pub(super) mod tests {
         assert_eq!(now["unread"][0]["why"], "no answer in time");
     }
 
+    /// A session that cannot be asked is not one with nothing parked and no rule. A socket of
+    /// another kind stands in for one that is refused before anything is sent.
+    #[test]
+    fn a_session_that_cannot_be_asked_is_named() {
+        let data = TmpDir::new();
+        let me = registered(data.path(), Path::new("/work/shop"));
+        let socket = proc_control_socket(data.path(), me.pid);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let _other = std::os::unix::net::UnixDatagram::bind(&socket).unwrap();
+        let Ok(now) = now(Some(data.path())) else {
+            panic!("the sessions are listed");
+        };
+        assert_eq!(now["unread"][0]["session"], me.pid, "{now}");
+        let session = OnSession {
+            pid: me.pid,
+            start: me.start_ticks.to_string(),
+        };
+        let Ok(found) = inside(data.path(), &session) else {
+            panic!("a live session is looked into");
+        };
+        assert_eq!(found["unread"].as_array().unwrap().len(), 1, "{found}");
+    }
+
     /// What is known of a session without asking it is what shows that it is stuck, and is not
     /// kept waiting for the answers it does not give.
     #[test]
@@ -1662,6 +1700,34 @@ pub(super) mod tests {
                 break;
             }
             assert!(asked.elapsed() < Duration::from_secs(10), "{told:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The page draws them again each second, and the cage chooses how many there are.
+    #[test]
+    fn the_first_processes_of_a_session_are_listed_and_the_others_counted() {
+        let data = TmpDir::new();
+        let launched = Launched::crowded(data.path(), Path::new("/work/shop"));
+        let pid = launched.0.id();
+        let session = OnSession {
+            pid,
+            start: read_start_ticks(pid).unwrap().to_string(),
+        };
+        let asked = Instant::now();
+        loop {
+            let Ok(found) = inside(data.path(), &session) else {
+                panic!("a live session is looked into");
+            };
+            let listed = found["processes"].as_array().unwrap().len();
+            if (listed, &found["more"]) == (PROCESSES_MAX, &json!(1)) {
+                break;
+            }
+            assert!(
+                asked.elapsed() < Duration::from_secs(20),
+                "{listed} and {}",
+                found["more"]
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     }

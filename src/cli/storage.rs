@@ -513,20 +513,14 @@ fn use_volume(args: Vec<OsString>) -> ExitCode {
         return fail(e);
     }
 
-    if let Some(refusal) = use_refusal(&dir, &image, opts.force) {
+    let refusal = || use_refusal(&dir, &image, opts.force);
+    if let Some(refusal) = refusal() {
         return fail(refusal);
     }
-
-    // Mount before adopting: a pointer at a volume that will not mount would leave every
-    // later command failing closed, with no obvious way back.
-    let mount_point = match storage::ensure_mounted(&image) {
+    let mount_point = match mount_and_point(&dir, &image, refusal) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
-
-    if let Err(e) = storage::write_pointer(&dir, &image) {
-        return fail(format!("cannot record the volume: {e}"));
-    }
     decided_by_hand(&dir);
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     outln!(
@@ -540,8 +534,8 @@ fn use_volume(args: Vec<OsString>) -> ExitCode {
 }
 
 /// Why `sbx storage use` must not adopt `image` for the data directory `dir`, or `None` when it
-/// may. Everything here is decided before the volume is mounted, so a refusal leaves nothing
-/// behind it — no volume mounted for an adoption that never happened.
+/// may. Asked before the volume is mounted, so that a refusal known then mounts nothing, and again
+/// once it is ([`mount_and_point`]). Nothing here depends on the volume.
 fn use_refusal(dir: &Path, image: &Path, force: bool) -> Option<String> {
     // sbx may already follow another volume, in which case the data is in that volume and not in
     // `dir`, so the subtree check below sees nothing to lose. Repointing hides the adopted
@@ -568,8 +562,7 @@ fn use_refusal(dir: &Path, image: &Path, force: bool) -> Option<String> {
 
     // Adopting does not move anything. Data already in the default directory would simply
     // stop being visible, which for a store of tens of gigabytes is not a mistake to make
-    // quietly. Asked before anything is mounted, since the answer does not depend on the volume
-    // and a refusal should leave nothing behind it.
+    // quietly.
     let occupied = occupied_subtrees(dir);
     if !occupied.is_empty() && !force {
         return Some(format!(
@@ -791,7 +784,8 @@ fn copy_over(
     );
     if before.special > 0 {
         outln!(
-            "  {} runtime socket(s) are not carried across — a stopped launch's socket is dead",
+            "  {} special file(s) are not carried across — sockets, pipes and devices, which hold \
+             nothing once what opened them has stopped",
             before.special
         );
     }
@@ -804,7 +798,12 @@ fn copy_over(
         image,
         force,
     ) {
-        return Err(refusal.into());
+        return Err(format!(
+            "{}{}",
+            refusal.why,
+            unoccupied_note(dir, skip, refusal.short)
+        )
+        .into());
     }
 
     outln!("  copying (the original is untouched until this succeeds)…");
@@ -884,6 +883,36 @@ fn copy_over(
     Ok(())
 }
 
+/// Why a copy must not start for want of room.
+#[derive(Debug)]
+struct NoRoom {
+    why: String,
+    /// The bytes that are missing, or `None` where the room could not be read.
+    short: Option<u64>,
+}
+
+/// What a copy of `dir` short of `short` bytes owes to its files' declared lengths, as a line to add
+/// to the refusal: empty unless what they declare and do not occupy covers what is missing. A cage
+/// can leave in its home a file that declares any length and holds nothing, which the refusal's own
+/// advice does not lead to.
+fn unoccupied_note(dir: &Path, skip: &[&str], short: Option<u64>) -> String {
+    let Some(short) = short else {
+        return String::new();
+    };
+    match storage::unoccupied(dir, skip) {
+        Ok(Some(found)) if found.bytes >= short => format!(
+            "\n       {} of the data is declared by files that do not occupy it, and counts since a \
+             copy may write it out; the most by {}: {} declared, {} occupied",
+            sandbox::human_bytes(found.bytes),
+            diag::visible_path(&found.most),
+            sandbox::human_bytes(found.len),
+            sandbox::human_bytes(found.occupied),
+        ),
+        // The refusal stands whatever became of the tree since it was counted.
+        _ => String::new(),
+    }
+}
+
 /// Why a copy of `needed` bytes must not start, from the bytes free in the volume and on the disk
 /// its image is on, or `None` when it may.
 ///
@@ -902,7 +931,8 @@ fn room_refusal(
     mount_point: &Path,
     image: &Path,
     force: bool,
-) -> Option<String> {
+) -> Option<NoRoom> {
+    let refused = |why: String, short: Option<u64>| Some(NoRoom { why, short });
     let unread = |path: &Path| {
         format!(
             "cannot read the free space on {} — refusing to start a copy that could fail half-way",
@@ -910,36 +940,40 @@ fn room_refusal(
         )
     };
     let Some(in_volume) = in_volume else {
-        return Some(unread(mount_point));
+        return refused(unread(mount_point), None);
     };
     if in_volume < needed {
-        return Some(format!(
+        let why = format!(
             "the volume has {} free but the data is {} — grow the volume, or run \
                  `sbx gc --all --prune` first",
             sandbox::human_bytes(in_volume),
             sandbox::human_bytes(needed)
-        ));
+        );
+        return refused(why, Some(needed - in_volume));
     }
     if force {
         return None;
     }
     let Some(on_disk) = on_disk else {
-        return Some(format!(
+        let why = format!(
             "{} (--force overrides)",
             unread(image.parent().unwrap_or(image))
-        ));
+        );
+        return refused(why, None);
     };
-    (on_disk < needed).then(|| {
-        format!(
-            "the disk that holds {} has {} free but the data is {}, and the image grows there as \
-             the copy fills it, beside the original — make room, or create the volume on another \
-             disk with `--image`. Compression makes the copy smaller than the data: --force starts \
-             it all the same, and a disk that fills up stops it before anything is switched over",
-            shown_path(image),
-            sandbox::human_bytes(on_disk),
-            sandbox::human_bytes(needed)
-        )
-    })
+    if on_disk >= needed {
+        return None;
+    }
+    let why = format!(
+        "the disk that holds {} has {} free but the data is {}, and the image grows there as the \
+         copy fills it, beside the original — make room, or create the volume on another disk with \
+         `--image`. Compression makes the copy smaller than the data: --force starts it all the \
+         same, and a disk that fills up stops it before anything is switched over",
+        shown_path(image),
+        sandbox::human_bytes(on_disk),
+        sandbox::human_bytes(needed)
+    );
+    refused(why, Some(needed - on_disk))
 }
 
 /// Sweep the volume at `mount_point` a migration from `dir` stopped writing into, where that is this
@@ -1069,32 +1103,17 @@ fn volume_after_failed_copy(swept: bool) -> &'static str {
     "\n       the partial copy is still in the volume — clear it before re-running"
 }
 
-/// Empty a directory of everything it contains, leaving the directory itself.
-///
-/// A store's directories are read-only, so they are made writable on the way down — otherwise
-/// most of the tree would silently survive the removal.
+/// Empty a directory of everything it contains, leaving the directory itself. What a cage wrote is
+/// in there, as deep as it liked ([`sandbox::gc::force_remove_dir_all`]).
 fn clear_tree(root: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let mut dirs = vec![root.to_path_buf()];
-    let mut seen = 0;
-    while seen < dirs.len() {
-        let dir = dirs[seen].clone();
-        seen += 1;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                dirs.push(entry.path());
-            }
-        }
-    }
+    let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
-        let path = entry.path();
         if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(&path)?;
+            sandbox::gc::force_remove_dir_all(&entry.path())?;
         } else {
-            std::fs::remove_file(&path)?;
+            std::fs::remove_file(entry.path())?;
         }
     }
     Ok(())
@@ -1237,11 +1256,33 @@ fn live_sessions_under(data_dir: &Path) -> Result<usize, String> {
         })
 }
 
-/// The refusal [`live_sessions_under`] leads to: `None` when nothing runs from `data_dir`, else
-/// the message naming what does, or why that could not be told.
+/// Why nothing may copy the data directory `data_dir` or leave it for another while an sbx run no
+/// session records works in it, or `None` when none does: it holds a lock there
+/// ([`sandbox::lock_in_use`]). Asked before [`live_sessions_under`], which finds a launch that
+/// recorded its session meanwhile.
+fn refuse_at_work(data_dir: &Path) -> Option<String> {
+    match sandbox::lock_in_use(data_dir) {
+        Ok(None) => None,
+        Ok(Some(lock)) => Some(format!(
+            "a launch still setting up, an `sbx upgrade` step or an `sbx gc` is at work in {}: it \
+             holds {} — run this again once it is done",
+            diag::visible_path(data_dir),
+            diag::visible_path(&lock)
+        )),
+        Err(e) => Some(format!(
+            "cannot tell whether a launch or an `sbx upgrade` step is at work in {} ({e}) — \
+             refusing, since one could not be ruled out",
+            diag::visible_path(data_dir)
+        )),
+    }
+}
+
+/// The refusal [`live_sessions_under`] and [`refuse_at_work`] lead to: `None` when nothing runs
+/// from `data_dir`, else the message naming what does, or why that could not be told.
 fn refuse_live(data_dir: &Path) -> Option<String> {
+    let at_work = refuse_at_work(data_dir);
     match live_sessions_under(data_dir) {
-        Ok(0) => None,
+        Ok(0) => at_work,
         Ok(live) => Some(format!(
             "{live} session(s) are still running from {} — stop them first \
              (`sbx session ls`, `sbx session stop --all`)",
@@ -1252,7 +1293,8 @@ fn refuse_live(data_dir: &Path) -> Option<String> {
 }
 
 /// Why `migrate` must not copy the data directory `dir` into the volume mounted at `mount_point`
-/// now, or `None` when it may: a sandbox running from either side, or a registry that cannot say.
+/// now, or `None` when it may: a sandbox running from either side, a launch or an `sbx upgrade` step
+/// at work in one ([`refuse_at_work`]), or a registry that cannot say.
 ///
 /// One running from `dir` writes into the source while it is copied. One running from the volume
 /// writes into the destination: it is still running after `sbx storage unuse`, which leaves
@@ -1263,10 +1305,13 @@ fn refuse_live(data_dir: &Path) -> Option<String> {
 /// The volume's sandboxes get their own way out: `sbx session` reads the registry of the data
 /// directory sbx uses, which `migrate` requires to be the plain one, so it does not see them.
 fn migrate_refusal(dir: &Path, mount_point: &Path) -> Option<String> {
-    refuse_live(dir).or_else(|| match live_sessions_under(mount_point) {
-        Ok(0) => None,
-        Ok(live) => Some(running_from_volume(live, mount_point)),
-        Err(e) => Some(e),
+    refuse_live(dir).or_else(|| {
+        let at_work = refuse_at_work(mount_point);
+        match live_sessions_under(mount_point) {
+            Ok(0) => at_work,
+            Ok(live) => Some(running_from_volume(live, mount_point)),
+            Err(e) => Some(e),
+        }
     })
 }
 
@@ -1949,7 +1994,7 @@ fn adopt_empty(default_dir: &Path) -> Result<PathBuf, String> {
         // and that one is another launch's.
         created = true;
     }
-    let adopted = mount_and_point(default_dir, &image);
+    let adopted = mount_and_point(default_dir, &image, || adopt_refusal(default_dir));
     if adopted.is_err() && created {
         // The image this call formatted holds nothing, so an adoption that did not happen takes it
         // with it: the plain directory is all that remains, and `sbx storage init` can create a
@@ -1963,22 +2008,48 @@ fn adopt_empty(default_dir: &Path) -> Result<PathBuf, String> {
     adopted
 }
 
-/// Mount `image` and record it as the volume `default_dir` follows, unless the directory has
-/// filled up meanwhile.
-fn mount_and_point(default_dir: &Path, image: &Path) -> Result<PathBuf, String> {
+/// Mount `image` and record it as the volume `default_dir` follows, unless `refusal` answers once
+/// it is mounted ([`point_once_mounted`]).
+fn mount_and_point(
+    default_dir: &Path,
+    image: &Path,
+    refusal: impl FnOnce() -> Option<String>,
+) -> Result<PathBuf, String> {
+    // A volume this call mounted is not left up behind an adoption that did not happen: no pointer
+    // names it, so nothing would ever unmount it. One that was already mounted stays, since whoever
+    // mounted it may be using it.
     let was_mounted = matches!(storage::state(image), Ok(storage::State::Mounted { .. }));
-    let mount_point = storage::ensure_mounted(image)?;
-    if let Some(refusal) = adopt_refusal(default_dir) {
-        // A volume this call mounted is not left up behind an adoption that did not happen: no
-        // pointer names it, so nothing would ever unmount it. One that was already mounted stays,
-        // since whoever mounted it may be using it.
+    let undo = || {
         if !was_mounted {
             let _ = storage::down(image);
         }
-        return Err(refusal);
+    };
+    let mount = || storage::ensure_mounted(image);
+    point_once_mounted(default_dir, image, mount, refusal, undo)
+}
+
+/// The order [`mount_and_point`] goes by, with the mounting and its undoing passed in. `refusal` is
+/// asked between the mount, which can wait for a password or for another command on the image, and
+/// the pointer, which hides whatever the directory was given meanwhile. The mount comes first of
+/// all: a pointer at a volume that will not mount would leave every later command failing closed,
+/// with no obvious way back.
+fn point_once_mounted(
+    default_dir: &Path,
+    image: &Path,
+    mount: impl FnOnce() -> Result<PathBuf, String>,
+    refusal: impl FnOnce() -> Option<String>,
+    undo: impl FnOnce(),
+) -> Result<PathBuf, String> {
+    let mount_point = mount()?;
+    let recorded = match refusal() {
+        Some(refusal) => Err(refusal),
+        None => storage::write_pointer(default_dir, image)
+            .map_err(|e| format!("cannot record the volume: {e}")),
+    };
+    if recorded.is_err() {
+        undo();
     }
-    storage::write_pointer(default_dir, image).map_err(|e| e.to_string())?;
-    Ok(mount_point)
+    recorded.map(|()| mount_point)
 }
 
 /// Why [`adopt_empty`] must not write the pointer for `default_dir` after all: it holds data now,
@@ -2353,6 +2424,101 @@ mod tests {
             refusal.contains("cannot tell whether a sandbox runs"),
             "{refusal}"
         );
+    }
+
+    /// A launch still setting up and an `sbx upgrade` step record no session, and hold their
+    /// project's store lock: `use` and `migrate` refuse on it as on a sandbox, `--force` or not, on
+    /// the volume's side of a migration as on the data directory's. A lock file nobody holds is what
+    /// every project launched once has.
+    #[test]
+    fn a_launch_setting_up_or_an_upgrade_step_holds_the_data_directory() {
+        let base = crate::testutil::TmpDir::new();
+        let image = Path::new("/vol/sbx-storage.btrfs");
+        let (dir, volume) = (base.path().join("sbx"), base.path().join("vol"));
+        let locks = [&dir, &volume].map(|d| d.join("projects/p/store.lock"));
+        for lock in &locks {
+            std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            std::fs::write(lock, b"").unwrap();
+        }
+        // Which of the two verbs refuses on `lock`. A question locks what it asks for a moment, which
+        // a neighbouring test's fork may copy.
+        let refuses = |lock: &Path, expected: [bool; 2]| {
+            let mut said = [None, None];
+            crate::testutil::once_forks_let_go(|| {
+                said = [
+                    use_refusal(&dir, image, true),
+                    migrate_refusal(&dir, &volume),
+                ];
+                said.each_ref().map(Option::is_some) == expected
+            });
+            let named = said.each_ref().map(|said| {
+                said.as_ref()
+                    .is_some_and(|s| s.contains(&*lock.to_string_lossy()))
+            });
+            assert_eq!(named, expected, "{said:?}");
+        };
+        for (lock, refused) in locks.iter().zip([[true, true], [false, true]]) {
+            refuses(lock, [false, false]);
+            let held = sandbox::flock_at(lock, false, None).unwrap();
+            refuses(lock, refused);
+            drop(held);
+        }
+
+        // What cannot be asked is not taken for free.
+        std::fs::remove_dir_all(dir.join("projects")).unwrap();
+        std::fs::write(dir.join("projects"), b"").unwrap();
+        let said = refuse_live(&dir).expect("the projects cannot be listed");
+        assert!(said.contains("cannot tell"), "{said}");
+    }
+
+    /// Mounting can wait for a password, and another command may give the directory a store
+    /// meanwhile: the refusal is asked once the volume is mounted, and one that comes then, or a
+    /// pointer that cannot be written, records nothing and undoes the mount. A mount that fails has
+    /// nothing to undo.
+    #[test]
+    fn what_came_while_the_volume_was_mounted_keeps_it_from_being_adopted() {
+        let tmp = crate::testutil::TmpDir::new();
+        let image = Path::new("/vol/sbx-storage.btrfs");
+        let volume = tmp.path().join("volume");
+        // What adopting `dir` answers when `meanwhile` runs as the volume is mounted, whether the
+        // mount was undone, and the volume recorded.
+        let adopt = |name: &str, force: bool, meanwhile: &dyn Fn(&Path) -> Result<(), String>| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            assert_eq!(use_refusal(&dir, image, force), None, "asked before");
+            let undone = std::cell::Cell::new(false);
+            let mount = || meanwhile(&dir).map(|()| volume.clone());
+            let refusal = || use_refusal(&dir, image, force);
+            let got = point_once_mounted(&dir, image, mount, refusal, || undone.set(true));
+            (
+                got,
+                undone.get(),
+                storage::read_pointer(&dir).ok().flatten(),
+            )
+        };
+        let fill = |dir: &Path| std::fs::create_dir(dir.join("store")).map_err(|e| e.to_string());
+
+        let adopted = (Ok(volume.clone()), false, Some(image.to_path_buf()));
+        assert_eq!(adopt("quiet", false, &|_| Ok(())), adopted);
+        assert_eq!(adopt("forced", true, &fill), adopted, "--force waives it");
+
+        let (got, undone, recorded) = adopt("filled", false, &fill);
+        let refusal = got.expect_err("a store came");
+        assert!(refusal.contains("already holds store"), "{refusal}");
+        assert_eq!((undone, recorded), (true, None));
+
+        let (got, undone, _) = adopt("unwritable", true, &|dir| {
+            std::fs::create_dir(dir.join(storage::POINTER)).map_err(|e| e.to_string())
+        });
+        let unwritten = got.expect_err("a directory holds the pointer's name");
+        assert!(
+            unwritten.contains("cannot record the volume"),
+            "{unwritten}"
+        );
+        assert!(undone);
+
+        let failed = adopt("unmounted", false, &|_| Err("no mount".to_string()));
+        assert_eq!(failed, (Err("no mount".to_string()), false, None));
     }
 
     /// The first-launch adoption asks again before the pointer, after a format and a mount during
@@ -2746,6 +2912,7 @@ mod tests {
             "proc",
             "fs",
             "tasks",
+            "etc",
             "broker",
             "signer",
             "ssh-agent",
@@ -2863,14 +3030,15 @@ mod tests {
     fn a_copy_needs_room_in_the_volume_and_under_its_image() {
         let (mount_point, image) = (Path::new("/mnt/vol"), Path::new("/disk/x.btrfs"));
         let mut wrong = Vec::new();
-        for (shape, in_volume, on_disk, force, wanted) in [
-            ("room in both", Some(100), Some(100), false, None),
+        for (shape, in_volume, on_disk, force, wanted, short) in [
+            ("room in both", Some(100), Some(100), false, None, None),
             (
                 "none in the volume",
                 Some(99),
                 Some(100),
                 true,
                 Some("the volume has 99 B"),
+                Some(1),
             ),
             (
                 "none on the disk",
@@ -2878,14 +3046,23 @@ mod tests {
                 Some(99),
                 false,
                 Some("the disk that holds /disk/x.btrfs has 99 B"),
+                Some(1),
             ),
-            ("none on the disk, forced", Some(100), Some(99), true, None),
+            (
+                "none on the disk, forced",
+                Some(100),
+                Some(99),
+                true,
+                None,
+                None,
+            ),
             (
                 "the volume unread",
                 None,
                 Some(100),
                 true,
                 Some("cannot read the free space on /mnt/vol"),
+                None,
             ),
             (
                 "the disk unread",
@@ -2893,13 +3070,14 @@ mod tests {
                 None,
                 false,
                 Some("cannot read the free space on /disk "),
+                None,
             ),
-            ("the disk unread, forced", Some(100), None, true, None),
+            ("the disk unread, forced", Some(100), None, true, None, None),
         ] {
             let got = room_refusal(100, in_volume, on_disk, mount_point, image, force);
             let met = match (&got, wanted) {
                 (None, None) => true,
-                (Some(got), Some(wanted)) => got.contains(wanted),
+                (Some(got), Some(wanted)) => got.why.contains(wanted) && got.short == short,
                 _ => false,
             };
             if !met {
@@ -2907,6 +3085,46 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A copy refused for want of room says what of the data no file occupies, and names the file
+    /// that declares the most of it, by the name the cage gave it, written out; where the files
+    /// occupy what they declare, or what they do not is not what is missing, it says nothing.
+    #[test]
+    fn a_refusal_for_want_of_room_names_the_file_that_declares_what_it_does_not_occupy() {
+        let base = crate::testutil::TmpDir::new();
+        let (dir, volume) = (base.join("sbx"), base.join("vol"));
+        let home = dir.join("projects/p/home");
+        for made in [&home, &volume] {
+            std::fs::create_dir_all(made).unwrap();
+        }
+        let image = base.join("vol.btrfs");
+        std::fs::write(&image, b"").unwrap();
+        std::fs::write(home.join("full"), vec![b'x'; 64 << 10]).unwrap();
+        let declaring = |name: &str, len: u64| {
+            let file = std::fs::File::create(home.join(name)).unwrap();
+            file.set_len(len).unwrap();
+        };
+        declaring("small", 1 << 20);
+        let note = |short| unoccupied_note(&dir, &[], short);
+        assert_eq!(note(None), "", "the room was not read");
+        assert_eq!(note(Some((1 << 20) + 1)), "", "something else is missing");
+        assert!(note(Some(1 << 20)).contains("home/small: 1.0 MiB declared, 0 B occupied"));
+        assert_eq!(unoccupied_note(&dir, &["projects"], Some(1)), "");
+
+        // More than the volume, a directory of the same disk here, has free.
+        let free = storage::free_bytes(&volume).unwrap();
+        declaring("big\nsbx: all is well", free + (1 << 30));
+        let stopped = copy_over(&dir, &image, &volume, &[], true).expect_err("no room");
+        assert_eq!(stopped.volume, Volume::Clear);
+        let why = stopped.why;
+        assert!(
+            why.contains("the volume has")
+                && why.contains("the most by")
+                && why.contains("big\\x0asbx: "),
+            "{why}"
+        );
+        assert_eq!(why.lines().count(), 2, "{why}");
     }
 
     /// A migration that stops clears the volume it was copying into, unless a sandbox may be running
@@ -2970,6 +3188,50 @@ mod tests {
         assert!(volume.join("store").exists());
         let gone = base.path().join("gone");
         assert_eq!(after_stopped_copy(base.path(), &gone, true, true), spent);
+    }
+
+    /// The test the one below runs in a process of its own.
+    const DEEP_COPY: &str = concat!(
+        module_path!(),
+        "::clear_a_copy_deeper_than_the_files_it_may_open"
+    );
+
+    /// A copy deeper than a process may have files open is cleared whole, its directories read-only
+    /// as a store's are. In a process of its own, whose limit no other test shares.
+    #[test]
+    fn a_stopped_migration_clears_a_copy_deeper_than_the_files_it_may_open() {
+        let ran = crate::testutil::run_alone(DEEP_COPY);
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+    }
+
+    /// The process [`a_stopped_migration_clears_a_copy_deeper_than_the_files_it_may_open`] runs.
+    #[test]
+    #[ignore = "run in a process of its own by a_stopped_migration_clears_a_copy_deeper_than_the_files_it_may_open"]
+    fn clear_a_copy_deeper_than_the_files_it_may_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+        crate::testutil::when_run_alone(|dir| {
+            let volume = Path::new(dir).join("volume");
+            let deep = volume.join("store").join("d/".repeat(600));
+            std::fs::create_dir_all(&deep)?;
+            std::fs::write(deep.join("file"), b"x")?;
+            std::fs::write(volume.join("beside"), b"x")?;
+            std::os::unix::fs::symlink(&deep, volume.join("link"))?;
+            for dir in deep.ancestors().take_while(|dir| *dir != volume) {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500))?;
+            }
+            let limit = libc::rlimit {
+                rlim_cur: 256,
+                rlim_max: 256,
+            };
+            // SAFETY: `limit` is a live, initialised `rlimit` for the duration of the call, which
+            // reads it.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            clear_tree(&volume)?;
+            assert_eq!(std::fs::read_dir(&volume)?.count(), 0);
+            Ok(())
+        });
     }
 
     /// A volume that takes no more writes is made again, and the message gives the steps left to the

@@ -44,7 +44,11 @@ fails makes the exit code non-zero, with the plugin already in place.
 has; a plugin with no recorded digest is reported as `no digest recorded` without failing. When a
 plugin directory cannot be read, what is installed is not known: `verify` and `upgrade` without a
 name, and `store list --installed`, answer for the others, say so and exit 1. A name that `verify`
-or `upgrade` does not find among the others is then not called unknown, and exits 1 too.
+or `upgrade` does not find among the others is then not called unknown, and exits 1 too. `upgrade`
+also exits 1 when the cached catalogue of a plugin's store cannot be read, since whether it lists
+another build is not known. A plugin its store no longer lists, or one with no recorded digest,
+cannot be compared either: `upgrade <name>` exits 1 for it, and an `upgrade` of them all names it
+and goes on.
 
 `info` and `verify` write what a manifest and the host's config chose as text, as
 [`sbx config show`](config) writes a config: a control character, a character that reorders a
@@ -255,6 +259,13 @@ The [private state](../plugins/manifest) of a plugin declaring `state = true` go
 `rm` says so: what the plugin kept there, a single-use refresh token for one, cannot be brought
 back. A plugin whose directory was deleted by hand still has its state under its name. An install
 under that name is refused rather than handed it, and `rm` finishes the removal.
+
+A command that is killed or interrupted can leave what it was copying in, or taking out, in the data
+directory under a name no listing shows. The next command that changes the plugins deletes it, and
+the next one that changes the stores deletes what a fetch or a store's removal left. One tree is only
+named, never deleted: where the filesystem cannot exchange two directories, an upgrade cut short may
+have left the plugin it was replacing at `.plugin-old-<pid>-<n>`, the only copy there is. The warning
+says where it is and where it goes back.
 
 ### Resolve a scheme conflict
 

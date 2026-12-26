@@ -165,6 +165,26 @@ fn change(table: &mut Table, key: &str, value: &Json, at: &mut At) -> Result<(),
         (Item::ArrayOfTables(tables), Json::Array(want)) if want.iter().all(Json::is_object) => {
             return into_sections(tables, want, at);
         }
+        // One section of a key becomes one of several, or the other way round.
+        (Item::Table(inner), Json::Array(want))
+            if is_list_of_sections(at) && !want.is_empty() && want.iter().all(Json::is_object) =>
+        {
+            let mut section = std::mem::take(inner);
+            section.set_dotted(false);
+            let mut tables = ArrayOfTables::new();
+            tables.push(section);
+            into_sections(&mut tables, want, at)?;
+            *item = Item::ArrayOfTables(tables);
+            return Ok(());
+        }
+        (Item::ArrayOfTables(tables), Json::Object(want)) => {
+            let is: Vec<Json> = tables.iter().map(|table| table_json(table)).collect();
+            let kept = is.iter().position(|table| table == value).unwrap_or(0);
+            let mut section = (std::mem::take(tables).into_iter().nth(kept)).unwrap_or_default();
+            into_table(&mut section, want, at)?;
+            *item = Item::Table(section);
+            return Ok(());
+        }
         (Item::Value(held), _) if !(value.is_object() && !held.is_inline_table()) => {
             return change_value(held, value, at);
         }
@@ -172,16 +192,8 @@ fn change(table: &mut Table, key: &str, value: &Json, at: &mut At) -> Result<(),
     }
     // The shape changes: `network = "deny"` becomes a `[network]` table, or the other way round.
     // The comment written above it stays above it.
-    let above = match item {
-        Item::Table(inner) => inner.decor().prefix().cloned(),
-        _ => table
-            .key(key)
-            .and_then(|key| key.leaf_decor().prefix().cloned()),
-    };
+    let above = above(table, key).filter(|text| text.contains('#'));
     let mut fresh = new_item(value, at)?;
-    let above = above
-        .and_then(|raw| raw.as_str().map(str::to_string))
-        .filter(|text| text.contains('#'));
     if let (Item::Table(inner), Some(above)) = (&mut fresh, &above) {
         inner
             .decor_mut()
@@ -195,6 +207,17 @@ fn change(table: &mut Table, key: &str, value: &Json, at: &mut At) -> Result<(),
             .set_prefix(above.trim_start_matches('\n'));
     }
     Ok(())
+}
+
+/// What is written above the item `table` holds at `key`: above its header, or above the first of its
+/// keys where they are dotted, `network.mode = "deny"`.
+fn above(table: &Table, key: &str) -> Option<String> {
+    let written = match table.get(key)? {
+        Item::Table(inner) if inner.is_dotted() => return above(inner, inner.iter().next()?.0),
+        Item::Table(inner) => inner.decor().prefix()?,
+        _ => table.key(key)?.leaf_decor().prefix()?,
+    };
+    written.as_str().map(str::to_string)
 }
 
 /// Bring `held` to `value`, keeping what is written around it.
@@ -240,16 +263,32 @@ fn into_inline(table: &mut InlineTable, want: &Object, at: &mut At) -> Result<()
 /// gone takes it with it.
 fn into_list(list: &mut Array, want: &[Json], at: &mut At) -> Result<(), String> {
     let mut text = ListText::of(list);
-    let mut held: Vec<(Json, Option<ListEntry>)> = std::mem::take(&mut text.entries)
+    let (is, mut held): (Vec<Json>, Vec<Option<ListEntry>>) = std::mem::take(&mut text.entries)
         .into_iter()
         .map(|entry| (value_json(&entry.value), Some(entry)))
-        .collect();
-    // Which of them each wanted one is, if any.
+        .unzip();
+    for (value, found) in want.iter().zip(paired(&is, want)) {
+        let entry = found.and_then(|idx| held[idx].take());
+        text.entries.push(match entry {
+            Some(mut entry) => {
+                if value_json(&entry.value) != *value {
+                    change_value(&mut entry.value, value, at)?;
+                }
+                entry
+            }
+            None => text.entry(new_value(value, at)?),
+        });
+    }
+    text.write(list);
+    Ok(())
+}
+
+/// Which of `held` each of `want` is, if any.
+fn paired(held: &[Json], want: &[Json]) -> Vec<Option<usize>> {
     let mut taken = vec![false; held.len()];
     let mut from: Vec<Option<usize>> = Vec::new();
     for value in want {
-        let is = |idx: &usize| !taken[*idx] && held[*idx].0 == *value;
-        let found = (0..held.len()).find(is);
+        let found = (0..held.len()).find(|idx| !taken[*idx] && held[*idx] == *value);
         if let Some(idx) = found {
             taken[idx] = true;
         }
@@ -265,46 +304,27 @@ fn into_list(list: &mut Array, want: &[Json], at: &mut At) -> Result<(), String>
         }
         next = found.map_or(next, |idx| idx + 1);
     }
-    for (value, found) in want.iter().zip(from) {
-        let entry = found.and_then(|idx| held[idx].1.take());
-        text.entries.push(match entry {
-            Some(mut entry) => {
-                if value_json(&entry.value) != *value {
-                    change_value(&mut entry.value, value, at)?;
-                }
-                entry
-            }
-            None => text.entry(new_value(value, at)?),
-        });
-    }
-    text.write(list);
-    Ok(())
+    from
 }
 
-/// Bring the `[[tables]]` of one key to `want`, matched by their place.
+/// Bring the `[[tables]]` of one key to `want`: one they still hold stays as it is written, with the
+/// comments about it, and so does one that is changed.
 fn into_sections(tables: &mut ArrayOfTables, want: &[Json], at: &mut At) -> Result<(), String> {
-    // A section taken out of the middle is found by what the others hold, so that they keep their
-    // comments rather than each taking the place of the one before.
-    let mut idx = 0;
-    while tables.len() > want.len() && idx < tables.len() {
-        let kept = tables
-            .get(idx)
-            .is_some_and(|t| want.contains(&table_json(t)));
-        if kept {
-            idx += 1;
-        } else {
-            tables.remove(idx);
-        }
+    let is: Vec<Json> = tables.iter().map(|table| table_json(table)).collect();
+    let mut from = paired(&is, want);
+    // A section is written where it stands in the file. In another order than theirs, or behind a
+    // new one, they are matched by their place.
+    let kept = from.iter().take_while(|found| found.is_some()).count();
+    if !from[..kept].is_sorted() || from[kept..].iter().any(Option::is_some) {
+        let by_place = |idx| (idx < is.len()).then_some(idx);
+        from = (0..want.len()).map(by_place).collect();
     }
-    while tables.len() > want.len() {
-        tables.remove(tables.len() - 1);
-    }
-    for (idx, value) in want.iter().enumerate() {
+    let mut held: Vec<Option<Table>> = std::mem::take(tables).into_iter().map(Some).collect();
+    for (value, found) in want.iter().zip(from) {
         let Json::Object(want) = value else { continue };
-        match tables.get_mut(idx) {
-            Some(table) => into_table(table, want, at)?,
-            None => tables.push(new_table(want, at)?),
-        }
+        let mut table = found.and_then(|idx| held[idx].take()).unwrap_or_default();
+        into_table(&mut table, want, at)?;
+        tables.push(table);
     }
     Ok(())
 }
@@ -575,6 +595,60 @@ type = "bearer"
             "{text}"
         );
         assert!(!text.contains("# second"), "{text}");
+    }
+
+    #[test]
+    fn a_credential_that_is_changed_as_another_goes_keeps_its_comments() {
+        let one = |about: &str, key: &str| format!("# {about}\n[[secret.h]]\nkey = \"{key}\"\n");
+        let before = [one("prod", "a"), one("staging", "b"), one("old", "c")].join("\n");
+        let text = edited(&before, |v| {
+            v["secret"]["h"] = json!([{ "key": "new" }, { "key": "b" }]);
+        });
+        assert_eq!(text, [one("prod", "new"), one("staging", "b")].join("\n"));
+        let text = edited(&before, |v| {
+            v["secret"]["h"] = json!([{ "key": "b" }, { "key": "new" }]);
+        });
+        // With the blank line that parted it from the one before.
+        let kept = [String::new(), one("staging", "b"), one("old", "new")].join("\n");
+        assert_eq!(text, kept);
+        // In another order, each is still what the form says ([`edited`]).
+        for order in [["c", "b", "a"], ["new", "a", "b"], ["b", "new", "a"]] {
+            edited(&before, |v| {
+                v["secret"]["h"] = order.iter().map(|key| json!({ "key": key })).collect();
+            });
+        }
+        // Nor does a section that stands elsewhere come between.
+        let apart = "[app.x]\ncmd = \"x\"\n[[secret.h]]\nkey = \"a\"\n[app.y]\ncmd = \"y\"\n";
+        edited(apart, |v| {
+            v["secret"]["h"] = json!([{ "key": "new" }, { "key": "a" }]);
+        });
+    }
+
+    #[test]
+    fn a_section_that_becomes_one_of_several_keeps_its_comments_and_back() {
+        let one = "# the host\n[secret.h] # bearer\n# read only\nkey = \"a\" # ci\n";
+        let several = one.replace("[secret.h]", "[[secret.h]]") + "\n[[secret.h]]\nkey = \"b\"\n";
+        let text = edited(one, |v| {
+            v["secret"]["h"] = json!([{ "key": "a" }, { "key": "b" }]);
+        });
+        assert_eq!(text, several);
+        let text = edited(&several, |v| v["secret"]["h"] = json!({ "key": "a" }));
+        assert_eq!(text, one);
+        let text = edited(&several, |v| v["secret"]["h"] = json!({ "key": "b" }));
+        assert!(!text.contains('#'), "{text}");
+        // Written with dotted keys, it has no header of its own to begin with.
+        let text = edited("# ci\nsecret.h.key = \"a\"\n", |v| {
+            v["secret"]["h"] = json!([{ "key": "a" }, { "key": "b" }]);
+        });
+        assert!(text.contains("# ci"), "{text}");
+    }
+
+    #[test]
+    fn a_dotted_key_that_becomes_a_word_keeps_the_comment_above_it() {
+        let text = edited("# closed\nnetwork.mode = \"deny\"\n", |v| {
+            v["network"] = json!("deny");
+        });
+        assert_eq!(text, "# closed\nnetwork = \"deny\"\n");
     }
 
     #[test]

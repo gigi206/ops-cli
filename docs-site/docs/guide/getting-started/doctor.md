@@ -111,7 +111,7 @@ differently, and the store moves into it:
 - **git** (optional). Needed only to fetch a remote plugin store, never to run a sandbox.
   When your git reads a bare repository it finds in a directory, a note under the line gives
   the command that makes it refuse one, `git config --global safe.bareRepository explicit`: a
-  bare repository the cage plants below a project is then refused by your git rather than read,
+  bare repository the cage plants in a project is then refused by your git rather than read,
   and sbx names it only once the cage has exited ([below the
   root](../configuration/fs#read-only-without-an-entry-the-project-config-and-git)). Submodules
   and worktrees keep working with it.

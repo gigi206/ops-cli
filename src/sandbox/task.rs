@@ -328,9 +328,11 @@ pub(crate) struct TaskOutcome {
     pub(crate) redacted_withheld: usize,
     /// Whether the timeout killed the command.
     pub(crate) timed_out: bool,
-    /// Whether `sbx task stop` ended it. Distinct from `timed_out` although both end the command the
-    /// same way: one is the declaration's own ceiling firing, the other is a person deciding, and a
-    /// caller that cannot tell them apart cannot know whether to raise the ceiling or ask why.
+    /// Whether `sbx task stop` ended it, or the caller that waited for it going away
+    /// ([`TaskEngine::watch_caller`]). Distinct from `timed_out` although both end the command the
+    /// same way: one is the declaration's own ceiling firing, the other is somebody no longer wanting
+    /// it, and a caller that cannot tell them apart cannot know whether to raise the ceiling or ask
+    /// why.
     pub(crate) stopped: bool,
     /// How long the invocation took, in milliseconds.
     pub(crate) elapsed_ms: u64,

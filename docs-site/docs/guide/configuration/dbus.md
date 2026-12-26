@@ -78,8 +78,8 @@ The app probes *that* portal and gets three things:
   replaces the launch's credentials in every string
   the app sent with their placeholders, folds the name, the title and the button labels to one
   line, cuts the text to a ceiling, and refuses the two
-  ways of asking that a toast stay on screen until it is clicked away (`urgency = critical` and an
-  expiry of `0`, both of which sbx declines for its own toasts as well). It runs in `sbx` itself,
+  ways of asking that a toast stay on screen until it is clicked away: `urgency = critical`, and an
+  expiry of `0` or past one minute, which becomes the desktop's own. It runs in `sbx` itself,
   outside the cage's memory limit, so it serves one call at a time and refuses outright a call
   larger than 1 MiB, which an icon of 512 by 512 RGBA pixels sent as raw image data already is. A
   caged app's ordinary notification is unaffected.

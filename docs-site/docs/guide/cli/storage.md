@@ -167,11 +167,18 @@ volume would leave that behind, not move it.
        adopt an empty volume anyway.
 ```
 
-The check runs before the volume is mounted, so a refusal leaves nothing mounted behind it.
+The check runs before the volume is mounted, so a refusal leaves nothing mounted behind it. It runs
+again once the volume is mounted, since mounting can wait for a password and a launch in another
+terminal may create a store meanwhile: `use` then unmounts the volume it mounted and switches
+nothing.
 `use` also refuses while a sandbox is running from the data directory sbx follows now: once the
 pointer names another one, [`sbx session ls`](session) and `sbx session stop` no longer see that
 sandbox. `--force` does not waive this check, and neither does a session registry that cannot be
-read, which counts as a refusal rather than as "nothing running".
+read, which counts as a refusal rather than as "nothing running". A launch still setting up, a step
+of [`sbx upgrade`](upgrade) and an [`sbx gc`](gc) record no session: `use` and `migrate` tell them by
+the [store lock](gc#a-launch-and-sbx-gc-at-the-same-time) they hold, and refuse the same way, naming
+its file. A launch takes that lock once it sets up its project's store: one still fetching its
+engines, its channel or a distribution image before that is not seen, so let it get past them.
 
 It refuses for the same reason when sbx **already follows another volume**. The data directory
 then holds only the pointer, so the check above finds nothing at risk; the store, projects and app
@@ -473,15 +480,17 @@ dated name rather than deleting it, so an interruption before the switch leaves 
 installation exactly as it was. A sandbox running from the volume counts as much as one running
 from the data directory: one can still run there after `sbx storage unuse`, and it would write
 into the copy. `sbx session` does not see it then, so the refusal names the command that does.
-It asks again for running sandboxes right before the switch, since one may have started during a long
-copy; if one has, nothing is switched. The dated name is always a new directory: should it be taken,
+It asks again for running sandboxes, and for a launch or an upgrade at work, right before the switch,
+since one may have started during a long copy; if one has, nothing is switched. The dated name is always a new directory: should it be taken,
 a `-1`, `-2`… suffix follows.
 
 The copy needs room in two places, and is refused before it starts when either is short of the data's
 size, or cannot be read: in the volume, and on the disk its image is on. The image is
 [sparse](#choosing-the-size), so the room the volume shows says nothing of what that disk has left,
 and the original stays there beside the copy. Compression makes the copy smaller than the data, about
-half for a typical store, so `--force` waives the second check.
+half for a typical store, so `--force` waives the second check. The data's size is the one its files
+declare, since a copy may write out what a sparse file leaves empty: when that is what is missing, the
+refusal says so and names the file that declares the most, which a sandbox may have left in its home.
 
 Once copied, everything is written to the disk and counted again in the volume, against the original,
 before anything is switched. A disk that filled up on the way, or an entry that did not land, stops

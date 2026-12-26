@@ -435,6 +435,22 @@ pub(crate) fn spawn_past_etxtbsy(cmd: &mut std::process::Command) -> std::proces
     past_etxtbsy("spawn", || cmd.spawn())
 }
 
+/// A shell with `args` after its script, which it does not look at: it runs until its input is closed.
+/// It has said that it runs, since the command line of a program that is being started reads as empty.
+pub(crate) fn waiting_with(args: &[&str]) -> std::process::Child {
+    use std::io::Read as _;
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "echo; read line", "sh"])
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("sh starts");
+    let said = child.stdout.as_mut().expect("its output is piped");
+    said.read_exact(&mut [0]).expect("it says that it runs");
+    child
+}
+
 /// Run `cmd` to completion and collect its output, waiting out the same `ETXTBSY`.
 pub(crate) fn output_past_etxtbsy(cmd: &mut std::process::Command) -> std::process::Output {
     past_etxtbsy("run", || cmd.output())
@@ -585,11 +601,30 @@ pub(crate) fn returns_within<T: Send + 'static>(
         .unwrap_or_else(|_| panic!("{what} did not return within {limit:?}"))
 }
 
+/// A pid no process holds: a child that has been waited for.
+pub(crate) fn dead_pid() -> u32 {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
+}
+
 /// Run `verb` while `held` holds a lock file with `flock`, and answer whether it waited for that
 /// lock, which is let go either way so that it ends. The kernel is asked, `/proc/locks` naming each
 /// lock a caller is blocked on: a span the verb is expected to outlast would be one a loaded machine
 /// outlasts on its own.
 pub(crate) fn waits_for_the_lock(held: std::fs::File, verb: impl FnOnce() + Send) -> bool {
+    waits_for_the_lock_while(held, || (), verb)
+}
+
+/// [`waits_for_the_lock`], doing `meanwhile` once the verb waits and before the lock is let go: what
+/// the verb settled before it asked for the lock is then no longer so. Nothing is done when it did
+/// not wait.
+pub(crate) fn waits_for_the_lock_while(
+    held: std::fs::File,
+    meanwhile: impl FnOnce(),
+    verb: impl FnOnce() + Send,
+) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let inode = format!(":{} ", held.metadata().expect("the lock file").ino());
     let blocked_on_it = || {
@@ -609,6 +644,9 @@ pub(crate) fn waits_for_the_lock(held: std::fs::File, verb: impl FnOnce() + Send
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
+        if waited {
+            meanwhile();
+        }
         drop(held);
         waited
     })
@@ -1845,8 +1883,8 @@ mod fixture_root_tests {
             ("session_logs.rs", 1, NEITHER),
             (
                 "web.rs",
-                2,
-                "both run through the suite's `in_terminal`, which sets the global config and the \
+                3,
+                "each runs through the suite's `in_terminal`, which sets the global config and the \
                  trust store, one of them handed to `bash` with that environment",
             ),
         ];

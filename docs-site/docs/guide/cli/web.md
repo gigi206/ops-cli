@@ -8,19 +8,19 @@ description: "The configuration, the checks, the upgrades, the storage, the plug
 sbx web [--port <port>] [--no-open]
 ```
 
-Start the web console: a page served on `127.0.0.1` for as long as the command runs. It prints the
+Start the web console: a page served on this machine for as long as the command runs. It prints the
 link to the page and opens it in the desktop's browser. Ctrl-C stops it, and nothing listens the
 rest of the time. Put in the background of its terminal, it goes on answering, and reads Enter again
 once it is back in the foreground.
 
 | Option | Meaning |
 |---|---|
-| `--port <port>` | the port to listen on, 1 to 65535 (default: one that is free) |
+| `--port <port>` | the port to listen on, 1 to 65535, but for the [few no browser opens](https://fetch.spec.whatwg.org/#port-blocking) (default: one that is free) |
 | `--no-open` | print the link without opening a browser |
 
 ```console
 $ cd ~/code/shop && sbx web
-http://127.0.0.1:40613/#ticket=5b0e…
+http://127.92.140.7:40613/#ticket=5b0e…
 The link opens one session, and is good for two minutes. Ctrl-C stops the console.
 Press Enter for another link.
 ```
@@ -76,7 +76,10 @@ differently, and each line says what its own list does with it:
   [`default_methods`](../networking/modes#default_methods-apps-only) of the app that reads it;
 - a refused one that names no method covers them all, WebSocket included, but only on the ports it
   names;
-- one kept out of the log is so on every port.
+- one kept out of the log is so on every port, or on the ones a [pattern](../networking/rules#regex)
+  matches.
+
+A path is shown as it is [matched](../networking/rules#path-canonicalization), whatever the entry wrote.
 
 The app's `default_methods`, the groups, the credentials and the reserved destinations are the ones a
 launch takes now, from the saved files.
@@ -109,7 +112,8 @@ it:
   `default_methods` of an app. A `tcp://` one also says how the command gets to it: as it would
   outside a sandbox, through ssh alone, or by a tunnel the client has to open;
 - a [program](../tasks/execution#what-the-command-may-run-spawn) named without a path is the one the
-  task's sandbox finds, and the line says who may start it. An interpreter is pointed out;
+  task's sandbox finds, and the line says who may start it, and what it may start in turn. An
+  interpreter is pointed out;
 - a [closed file](../configuration/fs#opening-a-path-for-one-operation) it may read says which files
   the entry names. It opens only what the unreadable files of the project include.
 
@@ -139,7 +143,9 @@ changes in the one it would replace.
 
 Nothing is written before you press **Import**, and nothing at all while one of the files is refused.
 Each takes the name of its file, which you can change there. A file that changed here since the page
-showed it is not written over.
+showed it is not written over. The one that is replaced is kept beside it, as
+`<name>.toml.replaced`, and a file that is a link is not replaced:
+[`sbx app import --force`](app#importing-what-it-references-in-one-gesture) does the same.
 
 ## What it writes
 
@@ -168,7 +174,8 @@ approval has nothing to compare with until you review them.
 
 The files are read again when you open a page of the console, and when you come back to its window. A
 file that changed on disk under a change of yours is not written over; the page offers to load it
-again.
+again. One that was saved and could not be read back is told as saved: **Read it again** gives it back,
+with what you changed since.
 
 A session reads its settings when it starts. When one that read the file is running, saving says that
 it keeps those it has: stop it and start it again, or give it a [rule of its own](#sessions).
@@ -257,7 +264,8 @@ why, and leads to the page where you can act when there is one:
 The **Sessions** page lists what [`sbx session ls`](session#ls) lists. A session opens on the
 programs it runs and the rules it was given while it runs, whether from this page or from a
 terminal. What `sbx` itself runs around those programs is folded under them, with its number:
-[`sbx proc ls`](proc#ls) shows all of it. **Connections open now** lists what
+[`sbx proc ls`](proc#ls) shows all of it. The first 500 processes are listed, and the others counted.
+**Connections open now** lists what
 [`sbx net live`](net#sbx-net-live) lists for that session: where each goes, for how long, and what
 went each way. All of it follows the session while it is unfolded.
 
@@ -367,6 +375,8 @@ program too. In another it fills the window, and those three keys stay the brows
 - The console holds 16 terminals. One whose program has ended gives its place to a new one.
 - What a program sets as its title shows above its terminal. It cannot read what you copied, nor
   what you typed elsewhere.
+- When some of what you type may not have reached the program, nothing more is sent until you press
+  **Type again**: the rest alone would be another command than the one you typed.
 - Pictures are not drawn, and a link is opened by selecting its address.
 
 ### Activity
@@ -393,7 +403,8 @@ it:
 - When the [rules](../networking/rules) refuse a request, the page shows the rule that has the later
   launches let it through, and what writing it does to the project's config. **Save the rule** writes
   it and trusts the result, as the [answer **Always**](#always) does. **Allow in this session** gives
-  the rule to the session alone, while it runs.
+  the rule to the session alone, while it runs. When there is no rule to write, the one the session
+  would be given is shown on its own.
 - When a `deny` rule names it, no rule beats that one: the page names it, and leads to the settings
   that hold it.
 - When one of the [guards](../networking/observability#sbx-net-stats) stopped it, whatever the rules
@@ -693,9 +704,10 @@ A store is trusted by a key, and what counts is that you got it from somewhere t
 control. Give it with the address, and the store is added if it is signed by that key.
 
 With no key, nothing is added: the page shows the key the store ships, for you to compare with the
-one its author gives elsewhere. **Trust the key it ships** adds the store without that comparison. Its
-card then says that the key is not confirmed, and has a field for the one you obtain later, which
-[`sbx plugins store verify`](plugins#stores) compares.
+one its author gives elsewhere. **Trust the key it ships** adds the store without that comparison. The
+store is read again then, and may ship another key by that time: enter the one you compared to have no
+other accepted. Its card shows the key that was kept, says that it is not confirmed, and has a field
+for the one you obtain later, which [`sbx plugins store verify`](plugins#stores) compares.
 
 A store that comes with another key than the one you trust is refused. When its author says that the
 key changed, open **Its author changed the key** on the card of the store and enter the new one. The
@@ -741,10 +753,22 @@ A loopback port is open to every program of the machine, so the console checks e
   terminal for another. The session lasts as long as the command and belongs to that browser tab.
 - The console answers at the exact address it printed, and to calls made by its own page, so a site
   open in the same browser cannot use it.
+- That address is drawn at random for each run, among those of this machine that start with `127`. A
+  browser keeps what a server left it by address and port, so a page another server had left there,
+  one published by [`forward`](../networking/forward) for instance, could open in place of the
+  console and take its ticket. What the browser keeps for the console, the theme you picked, is left
+  behind with the address.
 
 Whoever has that session can change your configuration, approve a project, start a command in a
 sandbox, run an upgrade, install a plugin and remove what `sbx` keeps, logins included, as you can
-from a terminal. They can read what your sessions do, and the traffic of one that keeps it. They can have your credentials read, and are told whether each is found, not its value.
+from a terminal. They can read what your sessions do, and the traffic of one that keeps it. They can
+have your credentials read, and are told whether each is found, not its value.
+
+The page checks the console too. Once `sbx web` ends, another program can listen at the address the
+page was opened at. So when a connection fails, each time you come back to the tab, and before each
+call it makes while the tab is hidden, the page sends neither what you type nor its session before
+the console has proved that it is the one that opened it. Where something else answers, the session
+ends there. A session that ends shows what you had not saved, for you to copy.
 
 The page loads nothing from the network. A program that already runs as you, outside a sandbox, can
 write your configuration or answer a request without the console, and the console does not protect
@@ -752,6 +776,12 @@ against it.
 
 The connection has to be made on this machine and by your user. A relay that opens it as another
 user, root included, is refused.
+
+Run in an ssh session, the console answers at `127.0.0.1`, where the browser of the other machine
+reaches it through a tunnel to the same port, such as `ssh -L 4711:127.0.0.1:4711` for
+`sbx web --port 4711`. The address is then the same at each run: give the console a port that
+nothing else was opened at in that browser. Where it says that the request head is too large, clear
+the cookies the browser keeps for `127.0.0.1`.
 
 ## See also
 

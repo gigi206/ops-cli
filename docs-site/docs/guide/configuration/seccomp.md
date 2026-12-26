@@ -38,9 +38,11 @@ re-permit the syscall they need:
 | `bwrap`-in-`bwrap` | `unshare`, `clone(NEWUSER)`, `clone(NEWNS)`, `mount`, `umount2`, `pivot_root` | `"unshare"`, `"clone:newuser"`, `"clone:newns"`, `"mount"`, `"umount2"`, `"pivot_root"` |
 | `sbx` in `sbx` | the `bwrap` row, then `setns`, `sethostname`, `setdomainname`, `chroot` | the `bwrap` row, then `"setns"`, `"sethostname"`, `"setdomainname"`, `"chroot"` |
 
-Re-permitting `io_uring` also takes something away: a file opened through the ring is opened
-without an open system call, so the [content scan](fs#scan-closing-a-file-by-what-it-holds) never
-sees it.
+Re-permitting `io_uring` also takes two things away, and a launch says so. A file opened through the
+ring is opened without an open system call, so the
+[content scan](fs#scan-closing-a-file-by-what-it-holds) never sees it. A socket made through the ring
+is made without the `socket` call, so it may be of any family, one no
+[`[network]`](../networking/) rule sees included.
 
 ### A nested sandbox on an AppArmor host
 

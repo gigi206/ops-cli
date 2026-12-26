@@ -336,6 +336,63 @@ fn an_attached_command_ends_with_its_client_and_is_told_what_does_not_cover_it()
     );
 }
 
+/// What the agent leaves running does not stand between an attach and the session: one whose
+/// environment tells nothing is passed over, and one with an environment of its own does not lend
+/// it to the command. The agent's is the one it gets, and another's only where the agent has none.
+#[test]
+fn an_attach_takes_the_environment_of_the_agent_and_not_of_what_it_left_running() {
+    let (project, data) = (TmpDir::prefixed("a", "left"), TmpDir::prefixed("a", "data"));
+    probe_or_skip!(
+        "attach beside what the agent left running",
+        sandbox_probe(project.path(), data.path())
+    );
+    let _sweep = common::procs::FingerprintCleanup(vec![
+        "300.621", "300.622", "300.623", "300.624", "300.625",
+    ]);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    // What is left is left by a shell that exits, so the cage's first process takes it over: beside
+    // the agent and started after it, as a daemon is.
+    for (script, secs, from) in [
+        (
+            "export FROM=agent; S=$(command -v sleep); \
+             (env -i FROM=left $S 300.622 &); (env -i $S 300.623 &); exec $S 300.621",
+            &["300.621", "300.622", "300.623"][..],
+            "agent\n",
+        ),
+        (
+            "S=$(command -v sleep); (FROM=left $S 300.625 &); exec env -i $S 300.624",
+            &["300.624", "300.625"][..],
+            "left\n",
+        ),
+    ] {
+        let child = sbx()
+            .args(["run", "--config", "network = \"none\"", "--", "sh", "-c"])
+            .arg(script)
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the session");
+        let child = Reaped(child);
+        wait_for_session(data.path(), child.0.id(), deadline).expect("the session registers");
+        let all = || secs.iter().all(|s| common::procs::any_sleeping_for(s));
+        assert!(common::procs::wait_until(deadline, all), "all of them run");
+
+        let attached = sbx()
+            .args(["session", "attach", &child.0.id().to_string(), "--"])
+            .args(["bash", "-c", "echo \"$FROM\""])
+            .env("XDG_DATA_HOME", data.path())
+            .stdin(Stdio::null())
+            .output()
+            .expect("attach");
+        let said = String::from_utf8_lossy(&attached.stderr);
+        assert!(attached.status.success(), "{said}");
+        assert_eq!(String::from_utf8_lossy(&attached.stdout), from, "{said}");
+    }
+}
+
 /// The prompt a cage whose user is root prints counts as a prompt.
 ///
 /// The two transcripts are real: the first is what a hosted runner produced when this suite's

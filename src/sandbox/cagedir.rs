@@ -134,6 +134,15 @@ pub(crate) fn hold_beneath(root: &Path, rel: &Path) -> io::Result<OwnedFd> {
     walk(root, rel, None, libc::O_PATH).map(|(_, dir)| dir)
 }
 
+/// Whether `rel` names a directory under `root`, the directories above it walked as
+/// [`hold_beneath`] walks them. A link is none, wherever it leads.
+pub(crate) fn is_dir_beneath(root: &Path, rel: &Path) -> io::Result<bool> {
+    let name = rel.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let dir = hold_beneath(root, rel.parent().unwrap_or(Path::new("")))?;
+    let found = super::attach::lstat_at(&dir, name)?;
+    Ok(found.st_mode & libc::S_IFMT == libc::S_IFDIR)
+}
+
 /// [`hold_beneath`] for a leaf that may be a file as well as a directory: the directories above it
 /// are walked the same way, and the leaf is held by `O_PATH` with `O_NOFOLLOW`, a link refused.
 ///

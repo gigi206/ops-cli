@@ -107,6 +107,10 @@ pub(super) fn stopped_at_a_link_of_no_text(pid: u32, dirfd: libc::c_int, path: &
 /// The superblock magic of a procfs.
 pub(super) const PROC_SUPER_MAGIC: u32 = 0x9fa0;
 
+/// The superblock magics of a cgroup hierarchy, v1 then v2.
+pub(super) const CGROUP_SUPER_MAGIC: u32 = 0x0027_e0eb;
+pub(super) const CGROUP2_SUPER_MAGIC: u32 = 0x6367_7270;
+
 /// What the link `spelled` names reads as, from a descriptor that holds the link itself.
 enum LinkText {
     /// The link's target, off a procfs.

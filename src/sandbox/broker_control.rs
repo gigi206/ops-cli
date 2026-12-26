@@ -129,7 +129,11 @@ pub(crate) struct BrokerRing(super::lens::Ring<BrokerEvent>);
 
 impl BrokerRing {
     pub(crate) fn new(cap: usize) -> Self {
-        BrokerRing(super::lens::Ring::new(cap))
+        // A cage is refused, or answered by the plugin alone, as often as it asks: what reached the
+        // host resource is not evicted by either.
+        let costs_nothing =
+            |e: &BrokerEvent| matches!(e.kind, BrokerKind::Refuse | BrokerKind::Answer);
+        BrokerRing(super::lens::Ring::new(cap).sparing(costs_nothing))
     }
 
     /// Attach this session's record, so the events also reach a file that outlives the session.
@@ -229,6 +233,25 @@ mod tests {
             "a second broker's decisions land in the same record, under its own name: {:?}",
             events[1]
         );
+    }
+
+    /// What reached the host resource outlasts whatever the cage is refused, or answered by the
+    /// plugin, afterwards: neither leaves the cage, so a record that forgot by age alone would let
+    /// it push the rest out.
+    #[test]
+    fn a_run_of_what_costs_the_cage_nothing_does_not_evict_what_was_sent() {
+        for cheap in [BrokerKind::Refuse, BrokerKind::Answer] {
+            for sent in [BrokerKind::Forward, BrokerKind::Withhold] {
+                let ring = BrokerRing::new(BROKER_RING_CAP);
+                ring.push(sent, "gpg-agent", "a request", None);
+                for _ in 0..2 * BROKER_RING_CAP {
+                    ring.push(cheap, "gpg-agent", "another", None);
+                }
+                let snap = ring.snapshot(None);
+                assert_eq!(snap.events.len(), BROKER_RING_CAP);
+                assert_eq!(snap.events[0].kind, sent, "under a run of {cheap:?}");
+            }
+        }
     }
 
     /// sbx's account leads, the plugin's follows. A reader scanning the front of each line sees

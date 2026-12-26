@@ -1327,17 +1327,11 @@ fn assemble(cwd: &Path, source: super::Source, cli: &super::CliOverrides) -> Con
 
     let secrets = secret_views(&resolved.secrets);
 
-    let apps = resolved
-        .apps
-        .iter()
-        .map(|(name, app)| {
-            // The app's effective network decides whether its credentials inject — the same posture
-            // the launch enforces. Read off the launch so the compact roster agrees with it (and
-            // with the `--app` detail view), never claiming an injection a narrowed network drops.
-            let launched = launched_config(&unoverridden, app, with_override.then_some((cwd, cli)));
-            app_view(name, app, &launched, &flake_pins)
-        })
-        .collect();
+    let apps = app_views(
+        unoverridden,
+        with_override.then_some((cwd, cli)),
+        &flake_pins,
+    );
 
     // The `[plugin.<name>]` tables as the layers left them: an untrusted project's is already
     // gone by here, so this is what a launch would answer.
@@ -1899,9 +1893,30 @@ pub(crate) fn build_app_overridden(
     ))
 }
 
+/// The compact view of each app of `unoverridden`, as it launches under the one-shot override of
+/// `over` ([`launched_config`]).
+fn app_views(
+    mut unoverridden: Resolved,
+    over: Option<(&Path, &super::CliOverrides)>,
+    flake_pins: &BTreeMap<String, String>,
+) -> Vec<AppView> {
+    // Taken out of the baseline, which each launch below copies whole.
+    let apps = std::mem::take(&mut unoverridden.apps);
+    apps.iter()
+        .map(|(name, app)| {
+            // The app's effective network decides whether its credentials inject — the same posture
+            // the launch enforces. Read off the launch so the compact roster agrees with it (and
+            // with the `--app` detail view), never claiming an injection a narrowed network drops.
+            let launched = launched_config(&unoverridden, app, over);
+            app_view(name, app, &launched, flake_pins)
+        })
+        .collect()
+}
+
 /// The configuration `sbx app <name>` launches with, in the launch's order: the overlay of that
 /// app, `app`, folded onto the baseline, then the one-shot override of `over`, a directory and the
-/// flags given there.
+/// flags given there. It copies `unoverridden`, so a caller that asks for each app in turn takes the
+/// apps out of it first.
 ///
 /// Built rather than inferred, because an override's postures are made from the ones they replace
 /// (a bare `--proc` mode keeps the lists below it, a `[notify]` mode keeps `repeat_after`, a
@@ -1968,7 +1983,9 @@ fn app_detail_view(
     };
 
     // A baseline entry shadowed by a same-key/-name/-path overlay entry is not inherited: what the
-    // launch holds under that key is the app's own.
+    // launch holds under that key is the app's own. A package is the one entry an app of an untrusted
+    // project may carry and not have taken, where the baseline's of that name is trusted, so its
+    // trust is compared as well.
     let (env, env_inherited) = listed(&launched.env, &merged.env, |(key, _)| {
         app.env.iter().any(|(own, _)| own == key)
     });
@@ -1976,7 +1993,8 @@ fn app_detail_view(
         app.binds.iter().any(|own| own.path == bind.path)
     });
     let (packages, packages_inherited) = listed(&launched.packages, &merged.packages, |package| {
-        app.packages.iter().any(|own| own.name == package.name)
+        let own = |own: &super::Package| own.name == package.name && own.state == package.state;
+        app.packages.iter().any(own)
     });
     // What the launch injects, which is nothing under a network that is not an allowlist. A
     // credential an override replaces, or one a faulty entry was written to replace, is in neither
@@ -2191,6 +2209,25 @@ fn app_field_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Thousands of apps are read one by one, without a copy of the whole table for each.
+    #[test]
+    fn the_apps_are_viewed_without_a_copy_of_them_all_for_each() {
+        let text: String = (0..4000)
+            .map(|i| format!("[app.a{i}]\ncmd = [\"x\"]\n"))
+            .collect();
+        let raw = toml::from_str::<super::super::schema::RawConfig>(&text).expect("a valid layer");
+        let resolved = super::super::resolve(
+            Default::default(),
+            Some((raw, TrustState::Trusted)),
+            &crate::plugins::PluginRegistry::default(),
+        );
+        let started = std::time::Instant::now();
+        let views = app_views(resolved, None, &BTreeMap::new());
+        assert_eq!(views.len(), 4000);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
 
     #[test]
     fn net_rules_view_projects_allow_deny_and_builtin_by_source() {
@@ -2921,6 +2958,31 @@ mod tests {
             &BTreeMap::new(),
         );
         (detail, launched)
+    }
+
+    /// The package of an untrusted project's app that a trusted one of the baseline keeps the place
+    /// of is not the app's: the view counts the baseline's as inherited, and lists the app's others.
+    #[test]
+    fn a_package_an_untrusted_app_may_not_replace_is_the_baselines() {
+        let cfg = |text: &str| crate::config::schema::parse(text.as_bytes()).unwrap();
+        for (state, own) in [
+            (TrustState::Untrusted, vec![("fd", "fd")]),
+            (TrustState::Trusted, vec![("jq", "gojq"), ("fd", "fd")]),
+        ] {
+            let project = cfg("[app.demo]\ncmd = [\"demo\"]\n\
+                 [app.demo.packages]\nfd = \"nix:fd\"\njq = \"nix:gojq\"\n");
+            let resolved = crate::config::resolve(
+                cfg("[packages]\njq = \"nix:jq\"\n"),
+                Some((project, state)),
+                &Default::default(),
+            );
+            let (detail, launched) = detail_of_demo(&resolved, "", None);
+            let listed = detail.packages.iter();
+            let listed: Vec<_> = listed.map(|p| (&*p.name, &*p.locator)).collect();
+            assert_eq!(listed, own, "{state:?}");
+            let shown = detail.packages.len() + detail.packages_inherited;
+            assert_eq!(shown, launched.packages.len(), "{state:?}");
+        }
     }
 
     /// How many credentials the detail view of `demo` lists as its own, and how many as inherited,

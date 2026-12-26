@@ -167,11 +167,7 @@ pub(super) fn start(runs: &Runs, terminals: &Terminals, kept: &Kept, args: &Star
     let words = launch_args(args.app.as_deref(), &args.words, &flags);
     if let Some(size) = args.terminal {
         // It would run from a place the data is leaving.
-        if runs.under_way(Kind::Volume) {
-            let why = "the volume of sbx is being changed: start it once that has ended";
-            return Err(Response::refusal(409, why));
-        }
-        let id = terminals.open(terminal::Asked {
+        let asked = terminal::Asked {
             project,
             what,
             of,
@@ -180,8 +176,12 @@ pub(super) fn start(runs: &Runs, terminals: &Terminals, kept: &Kept, args: &Star
             // The first launch in a terminal adopts a volume, where this console would not find its
             // session. A directory that is named is kept.
             data_dir: kept.plain().map(Path::to_path_buf),
-        })?;
-        return Ok(json!({ "terminal": id }));
+        };
+        let Some(opened) = runs.unless(Kind::Volume, || terminals.open(asked)) else {
+            let why = "the volume of sbx is being changed: start it once that has ended";
+            return Err(Response::refusal(409, why));
+        };
+        return Ok(json!({ "terminal": opened? }));
     }
     let id = runs.run(Asked {
         kind: Kind::Launch,
@@ -223,9 +223,7 @@ pub(super) fn progress(data_dir: &Path, runs: &Runs, args: &Seen) -> Answer {
     };
     launch.progress(args, |ended| match ended {
         None => Ok(json!({ "state": "starting" })),
-        Some(Ended { session: None, .. }) if launch.is_stopped() => {
-            Ok(json!({ "state": "cancelled" }))
-        }
+        Some(ended) if launch.was_stopped(ended) => Ok(json!({ "state": "cancelled" })),
         Some(ended) => came_of(data_dir, &launch.project, ended),
     })
 }
@@ -236,7 +234,7 @@ pub(super) fn last(runs: &Runs) -> Json {
     runs.last(Kind::Launch).map_or(Json::Null, |launch| {
         let state = match launch.ended() {
             None => "starting",
-            Some(Ended { session: None, .. }) if launch.is_stopped() => "cancelled",
+            Some(ended) if launch.was_stopped(ended) => "cancelled",
             Some(Ended { session: None, .. }) => "failed",
             Some(_) => "started",
         };
@@ -274,9 +272,9 @@ fn came_of(data_dir: &Path, project: &Path, ended: &Ended) -> Answer {
 /// the log of another, and is not read.
 fn printed(data_dir: &Path, pid: u32, launched: SystemTime) -> Json {
     let log = sandbox::detach_log_path(data_dir, pid);
-    let read = last_header_at(&log).ok().and_then(|(header, at)| {
+    let read = last_header_at(&log, pid).ok().and_then(|(header, at)| {
         let started = UNIX_EPOCH.checked_add(Duration::from_secs(header?.started))?;
-        (started <= launched).then(|| output::read_ended(&log, at).ok())?
+        (started <= launched).then(|| output::read_ended(&log, pid, at).ok())?
     });
     let (text, cut) = read.map_or((None, false), |(text, cut)| (Some(text), cut));
     json!({ "state": "over", "pid": pid, "printed": text, "cut": cut })
@@ -395,6 +393,19 @@ mod tests {
         assert!(!bench.project().join("ran").exists(), "its daemon went on");
         bench.call("leave", json!({ "id": id }));
         assert_eq!(bench.start(None, &["true"]).0, 200);
+    }
+
+    /// The page has the button until it learns that the launch failed, which says why.
+    #[test]
+    fn a_launch_that_failed_before_it_was_cancelled_is_told_as_it_ended() {
+        let bench = Bench::new("exit 1");
+        let (_, begun) = bench.start(Some("claude"), &[]);
+        bench.came(&begun["id"], "failed");
+        bench.call("interrupt", json!({ "id": begun["id"] }));
+        let failed = bench.came(&begun["id"], "failed");
+        assert_eq!(failed["run"]["came"]["why"], "exit status: 1");
+        let listed = &bench.call("live", json!({})).1["starting"];
+        assert_eq!(listed["state"], "failed");
     }
 
     /// The command is over when it ends, and not when all it started has let go of its output.

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::Value as Json;
 
@@ -107,14 +108,9 @@ impl Stage {
             _ => desk.data_dir(),
         };
         let kept = Kept::under(base, written, lacks);
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let console = Arc::new(Console {
-            gate: Gate::new(listener.local_addr().unwrap().port()),
-            project: desk.project(),
-            state: api::State::starting_with(Some(data), "/bin/sh".into()).keeping(kept),
-            answering: AtomicUsize::new(0),
-            stranger_told: AtomicBool::new(false),
-        });
+        let (listener, at) = address::listen(0).unwrap();
+        let state = api::State::starting_with(Some(data), "/bin/sh".into()).keeping(kept);
+        let console = Arc::new(Console::new(Gate::new(at), desk.project(), state, true));
         let address = link(&console.gate).unwrap();
         // It ends with the process: a listener has no end of its own.
         std::thread::spawn(move || {
@@ -123,7 +119,7 @@ impl Stage {
             }
         });
         let profile = TmpDir::new();
-        let mut browser = Browser::start(&exe, profile.path());
+        let mut browser = Browser::start(&exe, profile.path(), &address);
         browser.opens(&address);
         browser.settles();
         Some(Stage {
@@ -381,6 +377,212 @@ fn a_change_is_shown_then_saved_and_never_over_another() {
         .until("sbx.field('Time zone').value === 'Europe/Rome'");
 }
 
+/// What a file holds is told in the order it is written in, wherever it stands in the file.
+#[test]
+fn a_character_that_reorders_a_line_is_written_out() {
+    let text = "[task.build]\ncmd = [\"make\"]\ndescription = \"\"\"\n\u{202e}one\n\u{202e}two\n\u{202e}three # four\"\"\"\n";
+    let Some(mut stage) = Stage::open(|desk| desk.approved(text)) else {
+        return;
+    };
+    stage.browser.goes("#/edit/project/-/tasks");
+    let line = "[...document.querySelectorAll('.entry > summary')].find((line) => line.innerText.includes('build'))";
+    let about = format!("{line}?.querySelector('.about').textContent");
+    let told = "\\u{202e}one";
+    stage.browser.until(&format!("{about} === {told:?}"));
+    // Opened and closed, its line is written again, as the browser tells of it.
+    for open in ["true", "false"] {
+        stage.browser.tells(&format!(
+            "(() => {{ globalThis.toggled = new Promise((then) => \
+             {line}.parentElement.addEventListener('toggle', () => then(true), {{ once: true }})); }})()"
+        ));
+        stage.browser.clicks(line);
+        assert_eq!(stage.browser.tells("toggled"), true);
+        stage
+            .browser
+            .until(&format!("{line}.parentElement.open === {open}"));
+    }
+    assert_eq!(stage.browser.tells(&about), told);
+    stage.browser.presses("Whole file");
+    let file = "document.querySelector('pre.toml').textContent";
+    stage.browser.until(&format!("{file}.includes('two')"));
+    let shown = stage.browser.tells(file);
+    let shown = shown.as_str().unwrap();
+    assert!(!shown.contains('\u{202e}'), "{shown:?}");
+    assert_eq!(shown.matches("\\u{202e}").count(), 3, "{shown:?}");
+}
+
+/// A save is told as one whatever becomes of the page after it, and what is changed before the file
+/// is read again is laid on what was saved.
+#[test]
+fn a_save_is_told_when_the_file_cannot_be_read_after_it() {
+    let text = |ttl: u32| format!("[network]\nmode = \"deny\"\ndns_cache_ttl = {ttl}\n");
+    let Some(mut stage) = Stage::open(|desk| desk.approved(&text(15))) else {
+        return;
+    };
+    stage.browser.goes("#/edit/project/-/network");
+    answers_no_more_once_saved(&mut stage.browser);
+    let name = "Remember an address for, in seconds";
+    let button =
+        |name: &str| format!("Boolean(sbx.named({name:?}, document.querySelector('.ink-pane')))");
+    stage.browser.fills(name, "20");
+    stage.browser.presses("Save and trust");
+    stage
+        .browser
+        .until("document.querySelector('dialog')?.innerText.startsWith('Saved and trusted')");
+    stage
+        .browser
+        .reads("This page could not be read again: the console is busy");
+    assert_eq!(
+        std::fs::read_to_string(stage.desk.config()).unwrap(),
+        text(20)
+    );
+    stage.browser.presses("Close");
+    stage.browser.reads("Saved, and not read again");
+    assert_eq!(
+        stage
+            .browser
+            .tells("sbx.text('body').includes('This cannot be written')"),
+        false
+    );
+    let offers_nothing = |stage: &mut Stage| {
+        for gone in ["Discard", "Save and trust", "Save only"] {
+            let there = format!("{} && !sbx.named({gone:?}).disabled", button(gone));
+            assert_eq!(stage.browser.tells(&there), false, "{gone}");
+        }
+    };
+    offers_nothing(&mut stage);
+    // Still busy, it says so again.
+    stage.browser.presses("Read it again");
+    stage.browser.settles();
+    assert_eq!(stage.browser.tells(&button("Read it again")), true);
+
+    stage.browser.presses("Edit as text");
+    stage.browser.reads("Read the file again first");
+    let writing = "Boolean(document.querySelector('.ink-pane textarea'))";
+    assert_eq!(stage.browser.tells(writing), false);
+
+    stage.browser.fills(name, "30");
+    stage
+        .browser
+        .until("sbx.text('.ink-pane [aria-pressed=true]') === 'Changes'");
+    stage.browser.settles();
+    offers_nothing(&mut stage);
+    // What was saved is still what is shown.
+    assert_eq!(
+        stage
+            .browser
+            .tells("sbx.text('.ink-pane .toml').includes('dns_cache_ttl = 20')"),
+        true
+    );
+    stage.browser.tells("globalThis.busy = false");
+    stage.browser.presses("Read it again");
+    stage
+        .browser
+        .until("sbx.text('.ink-pane').includes('dns_cache_ttl = 30') && sbx.text('.ink-pane').includes('dns_cache_ttl = 20')");
+    assert_eq!(stage.browser.tells(&button("Read it again")), false);
+    stage.browser.presses("Save and trust");
+    stage
+        .browser
+        .until("!sbx.text('.ink-pane').includes('= 20')");
+    assert_eq!(
+        std::fs::read_to_string(stage.desk.config()).unwrap(),
+        text(30)
+    );
+}
+
+/// The same of a text, which the forms take over from once the file is read again.
+#[test]
+fn a_text_that_is_saved_is_edited_on_until_the_file_is_read_again() {
+    let text = |ttl: u32| format!("[network]\nmode = \"deny\"\ndns_cache_ttl = {ttl}\n");
+    let Some(mut stage) = Stage::open(|desk| desk.approved(&text(15))) else {
+        return;
+    };
+    let name = "Remember an address for, in seconds";
+    let is = |ttl: u32| format!("sbx.field({name:?})?.value === '{ttl}'");
+    let written = |stage: &Stage| std::fs::read_to_string(stage.desk.config()).unwrap();
+    stage.browser.goes("#/edit/project/-/network");
+    answers_no_more_once_saved(&mut stage.browser);
+    stage.browser.presses("Edit as text");
+    stage.browser.fills("Text of the file", &text(20));
+    stage.browser.presses("Save and trust");
+    stage.browser.reads("This page could not be read again");
+    stage.browser.presses("Close");
+    assert_eq!(written(&stage), text(20));
+    stage.browser.presses("Whole file");
+    stage.browser.reads("Read the file again first");
+    stage.browser.fills("Text of the file", &text(30));
+    stage.browser.tells("globalThis.busy = false");
+    stage.browser.presses("Read it again");
+    stage.browser.until("!sbx.named('Read it again')");
+    let field = "document.querySelector('.ink-pane textarea')?.value";
+    assert_eq!(stage.browser.tells(field), text(30));
+    stage.browser.tells("globalThis.kept = true");
+    stage.browser.presses("Save and trust");
+    stage.browser.until(&is(30));
+    assert_eq!(written(&stage), text(30));
+
+    // Forms laid on a text that was saved are laid on the file once it is read again.
+    stage.browser.presses("Edit as text");
+    stage.browser.fills("Text of the file", &text(40));
+    stage.browser.presses("Whole file");
+    stage.browser.until(&is(40));
+    stage.browser.tells("globalThis.kept = false");
+    stage.browser.presses("Save and trust");
+    stage.browser.reads("This page could not be read again");
+    stage.browser.presses("Close");
+    stage.browser.fills(name, "50");
+    stage.browser.tells("globalThis.busy = false");
+    stage.browser.presses("Read it again");
+    stage.browser.until("!sbx.named('Read it again')");
+    let changed = |browser: &mut Browser, is: bool| {
+        browser.until(&format!("Boolean(sbx.named('Discard')) === {is}"));
+    };
+    changed(&mut stage.browser, true);
+    stage.browser.fills(name, "40");
+    changed(&mut stage.browser, false);
+}
+
+/// Have the console answer no more for a file once it is saved, until `busy` is taken back, or not at
+/// all when `kept` is set.
+fn answers_no_more_once_saved(browser: &mut Browser) {
+    browser.tells(
+        "(() => { const real = fetch; globalThis.fetch = async (address, ...rest) => { \
+         if (address.endsWith('/document') && globalThis.busy) \
+         return new Response(JSON.stringify({ error: 'the console is busy' }), { status: 503 }); \
+         const answer = await real(address, ...rest); \
+         if (address.endsWith('/apply') && answer.ok && !globalThis.kept) globalThis.busy = true; \
+         return answer; }; })()",
+    );
+}
+
+/// A browser gives a page nothing of what is typed in a field for a number while it is none.
+#[test]
+fn a_number_that_is_not_one_yet_leaves_the_one_that_was_there() {
+    let text = "[network]\nmode = \"deny\"\ndns_cache_ttl = 15\n";
+    let Some(mut stage) = Stage::open(|desk| desk.approved(text)) else {
+        return;
+    };
+    stage.browser.goes("#/edit/project/-/network");
+    let name = "Remember an address for, in seconds";
+    let field = format!("sbx.field({name:?})");
+    stage.browser.fills(name, "20e");
+    stage
+        .browser
+        .until("sbx.text('.ink-pane').includes('dns_cache_ttl = 20')");
+    stage.browser.settles();
+    let is_marked = format!("{field}.matches(':invalid')");
+    assert_eq!(stage.browser.tells(&is_marked), true);
+    stage.browser.types("1");
+    stage
+        .browser
+        .until("sbx.text('.ink-pane').includes('dns_cache_ttl = 200')");
+    assert_eq!(stage.browser.tells(&is_marked), false);
+    stage.browser.fills(name, "");
+    stage
+        .browser
+        .until("!sbx.text('.ink-pane').includes('+dns_cache_ttl') && !sbx.text('.ink-pane').includes('= 200')");
+}
+
 #[test]
 fn a_setting_is_found_by_its_name() {
     let Some(mut stage) = Stage::open(|_| {}) else {
@@ -560,6 +762,54 @@ fn the_apps_tell_what_runs_and_lead_to_what_is_done_with_them() {
         stage.browser.until(&format!("location.hash === {leads:?}"));
     }
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+/// The text of a file that does not read as TOML follows the file: what is written there from
+/// elsewhere is what the field shows, and what is typed next is added to it and not laid over it.
+/// What was typed already stays.
+#[test]
+fn the_text_of_a_file_follows_what_is_written_elsewhere() {
+    let Some(mut stage) = Stage::open(|desk| std::fs::write(desk.config(), "[network\n").unwrap())
+    else {
+        return;
+    };
+    let field = "document.querySelector('.ink-pane textarea')";
+    let looks = |stage: &mut Stage| stage.browser.tells("dispatchEvent(new Event('focus'))");
+    stage.browser.goes("#/edit/project/-/environment");
+    stage
+        .browser
+        .until(&format!("{field}?.value === '[network\\n'"));
+    std::fs::write(stage.desk.config(), "[network\n# Theirs.\n").unwrap();
+    looks(&mut stage);
+    stage
+        .browser
+        .until(&format!("{field}.value === '[network\\n# Theirs.\\n'"));
+    stage
+        .browser
+        .fills("Text of the file", "[network]\n# Theirs.\n");
+    // The text reads now, which the page has worked out before it can be saved.
+    stage.browser.reads("Saved without trust");
+    stage.browser.presses("Save");
+    stage.browser.reads("Saved. Review it to trust it.");
+    let saved = std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert_eq!(saved, "[network]\n# Theirs.\n");
+
+    std::fs::write(stage.desk.config(), "[network\n").unwrap();
+    looks(&mut stage);
+    stage
+        .browser
+        .until(&format!("{field}?.value === '[network\\n'"));
+    stage.browser.fills("Text of the file", "# Mine.");
+    stage
+        .browser
+        .tells(&format!("{field}.setSelectionRange(2, 2)"));
+    std::fs::write(stage.desk.config(), "[network\n# Theirs.\n").unwrap();
+    looks(&mut stage);
+    stage
+        .browser
+        .reads("the file changed since this page read it");
+    let typed = format!("{field}.value + {field}.selectionStart");
+    assert_eq!(stage.browser.tells(&typed), "# Mine.2");
 }
 
 /// Where the settings of the project cannot be read, the apps are still there to be opened.
@@ -870,6 +1120,11 @@ fn what_was_refused_is_explained_and_let_through_from_its_line() {
     stage
         .browser
         .reads("The settings let it through as they are.");
+    // There is no rule to show, but for the one the button gives: the one that was saved, with the
+    // methods it is read with.
+    stage
+        .browser
+        .reads("The rule its session would be given is {GET,HEAD} https://api.test.");
     stage.browser.presses("Close");
 
     // What the search looks for is what a line says, and not the button beside it.
@@ -1326,15 +1581,23 @@ fn a_terminal_gives_a_program_the_forms_it_asks_for() {
         return;
     };
     stage.starts("modes");
+    // A browser lets a page copy where it takes the address for one of this machine.
+    assert_eq!(
+        stage
+            .browser
+            .tells("isSecureContext && 'clipboard' in navigator"),
+        true
+    );
     stage.browser.press("ArrowUp");
     stage.reads("ready ^[OA");
-    // The mark that ends what is pasted is not taken from what is pasted.
+    // The mark that ends what is pasted is not taken from what is pasted, whole or in pieces.
     stage.browser.tells(
-        "(() => { const held = new DataTransfer(); held.setData('text/plain', 'a\\nb\\x1b[201~c'); \
+        "(() => { const held = new DataTransfer(); \
+         held.setData('text/plain', 'a\\nb\\x1b[20\\x1b[201~1~\\x9b201~\\tc'); \
          document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: held, \
          bubbles: true, cancelable: true })); })()",
     );
-    stage.reads("^[OA^[[200~a^Mbc^[[201~");
+    stage.reads("^[OA^[[200~a^Mb[20[201~1~201~^Ic^[[201~");
     let place = stage.browser.tells(
         "(() => { const { x, y, width, height } = document.querySelector('.sheet').getBoundingClientRect(); \
          const { columns, rows } = sbx.size(); \
@@ -1377,6 +1640,260 @@ fn a_terminal_draws_what_a_program_wrote_and_finds_it_again() {
     stage.browser.presses("Close it");
     stage.browser.presses("Close it");
     stage.browser.until("location.hash === '#/sessions'");
+}
+
+/// The address of a console that has ended is free for any program. One that listens there is asked
+/// who it is, and given nothing else: not the token, nor what is typed or edited.
+#[test]
+fn nothing_is_given_to_what_took_the_place_of_the_console() {
+    // What the other program answers may have the right form.
+    let stands_in = |answer: &str, then: &str| {
+        format!(
+            "(() => {{ globalThis.sent = []; globalThis.fetch = async (address, {{ headers, body }}) => {{ \
+             if (globalThis.ended) throw new TypeError('no connection'); \
+             sent.push([address, headers.Authorization ?? null, body]); \
+             return new Response(JSON.stringify({answer}), {{ status: 200 }}); }}; {then} }})()"
+        )
+    };
+    let guess = "{ proof: '0'.repeat(64) }";
+    for (how, stands_in) in [
+        ("seen to end", stands_in("{}", "globalThis.ended = true;")),
+        (
+            "the window is back",
+            stands_in("{}", "dispatchEvent(new Event('focus'));"),
+        ),
+        (
+            "the tab is back",
+            stands_in(
+                guess,
+                "document.dispatchEvent(new Event('visibilitychange'));",
+            ),
+        ),
+        (
+            "nobody looks",
+            stands_in(
+                "{}",
+                "Object.defineProperty(document, 'hidden', { configurable: true, value: true });",
+            ),
+        ),
+    ] {
+        let Some(mut stage) = Stage::open(with_programs) else {
+            return;
+        };
+        stage.starts("keys");
+        stage.browser.tells(&stands_in);
+        match how {
+            // It was seen to end, before another took its place.
+            "seen to end" => {
+                stage.browser.types("x");
+                stage.browser.reads("may not have reached the program");
+                stage.browser.tells("globalThis.ended = false");
+                stage.browser.presses("Type again");
+                stage.browser.types("secret");
+            }
+            "nobody looks" => stage.browser.types("secret"),
+            _ => {}
+        }
+        stage.browser.reads("something else answers at its address");
+        assert_eq!(
+            stage.browser.tells("sessionStorage.getItem('sbx-session')"),
+            Json::Null
+        );
+        let sent = stage.browser.tells("sent");
+        let sent = sent.as_array().unwrap();
+        assert_eq!(sent.len(), 1, "{how}: {sent:?}");
+        assert_eq!(
+            (&sent[0][0], &sent[0][1]),
+            (&"/api/proof".into(), &Json::Null)
+        );
+        let body: Json = serde_json::from_str(sent[0][2].as_str().unwrap()).unwrap();
+        let named: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            (named, body["nonce"].as_str().unwrap().len()),
+            (vec!["nonce"], 64)
+        );
+    }
+}
+
+/// A browser that cannot check a proof is told as what it is, and not as another program.
+#[test]
+fn a_browser_that_cannot_check_a_proof_is_told_so() {
+    let Some(mut stage) = Stage::open(|_| ()) else {
+        return;
+    };
+    stage.browser.tells(
+        "(() => { Object.defineProperty(crypto, 'subtle', { value: undefined }); \
+         dispatchEvent(new Event('focus')); })()",
+    );
+    stage.browser.reads("This browser cannot check");
+}
+
+/// A session that ends takes nothing that was not saved with it: the page shows it, as the text it
+/// would write or as the settings that were changed, and asks before it is left.
+#[test]
+fn what_was_not_saved_is_shown_once_the_session_has_ended() {
+    let text = |ttl: u32| format!("[network]\nmode = \"deny\"\ndns_cache_ttl = {ttl}\n");
+    let name = "Remember an address for, in seconds";
+    let ends = "(() => { const real = fetch; globalThis.fetch = async (address, ...rest) => \
+                address.endsWith('/proof') ? real(address, ...rest) \
+                : new Response(JSON.stringify({ error: 'this session has ended: run `sbx web` again' }), \
+                { status: 401 }); })()";
+    let looks = "dispatchEvent(new Event('focus'))";
+    let asks = "!dispatchEvent(new Event('beforeunload', { cancelable: true }))";
+    let shown = "document.querySelector('.signin textarea')?.value";
+    for how in ["told", "untold", "text", "since", "nothing"] {
+        let Some(mut stage) = Stage::open(|desk| desk.approved(&text(15))) else {
+            return;
+        };
+        stage.browser.goes("#/edit/project/-/network");
+        let held = match how {
+            "told" => {
+                stage.browser.fills(name, "20");
+                stage
+                    .browser
+                    .until("sbx.text('.ink-pane').includes('dns_cache_ttl = 20')");
+                stage.browser.settles();
+                stage.browser.tells(ends);
+                stage.browser.tells(looks);
+                Some(text(20))
+            }
+            // What it would write is never known: the session ends as that is asked for.
+            "untold" => {
+                stage.browser.settles();
+                stage.browser.tells(ends);
+                stage.browser.fills(name, "2");
+                Some("# Changed and not saved\nnetwork.dns_cache_ttl = 2".into())
+            }
+            "text" => {
+                stage.browser.presses("Edit as text");
+                stage.browser.fills("Text of the file", "[network\n");
+                stage.browser.settles();
+                stage.browser.tells(ends);
+                stage.browser.tells(looks);
+                Some("[network\n".into())
+            }
+            // It was saved, and could not be read again before it was changed once more.
+            "since" => {
+                answers_no_more_once_saved(&mut stage.browser);
+                stage.browser.fills(name, "20");
+                stage.browser.presses("Save and trust");
+                stage.browser.reads("This page could not be read again");
+                stage.browser.presses("Close");
+                // What the file held before, which the page still has.
+                stage.browser.fills(name, "15");
+                stage
+                    .browser
+                    .until("sbx.text('.ink-pane [aria-pressed=true]') === 'Changes'");
+                stage.browser.tells(ends);
+                stage.browser.tells(looks);
+                Some("# Changed and not saved\nnetwork.dns_cache_ttl = 15".into())
+            }
+            _ => {
+                stage.browser.settles();
+                stage.browser.tells(ends);
+                stage.browser.tells(looks);
+                None
+            }
+        };
+        stage
+            .browser
+            .reads("this session has ended: run sbx web again");
+        assert_eq!(
+            stage.browser.tells(shown).as_str(),
+            held.as_deref(),
+            "{how}"
+        );
+        assert_eq!(stage.browser.tells(asks), held.is_some(), "{how}");
+    }
+}
+
+/// What is typed reaches the program whole and in its order, or stops where some of it was lost: the
+/// rest alone would be another command than the one typed.
+#[test]
+fn what_is_typed_stops_where_some_of_it_was_lost() {
+    let Some(mut stage) = Stage::open(with_programs) else {
+        return;
+    };
+    stage.starts("keys");
+    stage.browser.tells(
+        "(() => { const real = fetch; globalThis.sent = 0; globalThis.fetch = async (address, ...rest) => { \
+         if (!address.endsWith('/type')) return real(address, ...rest); \
+         globalThis.sent += 1; \
+         if (globalThis.fails === 'lost') throw new TypeError('lost'); \
+         return globalThis.fails === 'busy' \
+         ? new Response(JSON.stringify({ error: 'the console is busy' }), { status: 503 }) \
+         : real(address, ...rest); }; })()",
+    );
+    let fails =
+        |stage: &mut Stage, how: &str| stage.browser.tells(&format!("globalThis.fails = {how:?}"));
+    stage.browser.types("ab");
+    stage.reads("ready ab");
+    fails(&mut stage, "busy");
+    stage.browser.types("cd");
+    stage.browser.reads("the console is busy");
+    stage.browser.types("ef");
+    fails(&mut stage, "");
+    stage.reads("ready abcdef");
+
+    fails(&mut stage, "lost");
+    stage.browser.types("g");
+    stage
+        .browser
+        .reads("Some of what you typed may not have reached the program");
+    fails(&mut stage, "");
+    stage.browser.types("hi");
+    stage.browser.settles();
+    stage.browser.presses("Type again");
+    stage.browser.types("jk");
+    stage.reads("ready abcdefjk");
+    let told = "sbx.text('body').includes('may not have reached')";
+    assert_eq!(stage.browser.tells(told), false);
+
+    // Nothing is sent for a terminal that is not on the page.
+    fails(&mut stage, "busy");
+    stage.browser.types("z");
+    stage.browser.reads("the console is busy");
+    stage.browser.goes("#/sessions");
+    let sent_after = |stage: &mut Stage| {
+        let sent = "new Promise((then) => setTimeout(() => then(sent), 800))";
+        stage.browser.tells(sent)
+    };
+    let sent = sent_after(&mut stage);
+    assert_eq!(sent_after(&mut stage), sent);
+}
+
+/// A browser opens six connections to a console at most, and a terminal at rest answers after
+/// twenty seconds.
+#[test]
+fn a_terminal_that_was_left_holds_up_nothing() {
+    let Some(mut stage) = Stage::open(with_programs) else {
+        return;
+    };
+    stage.starts("keys");
+    let at = stage.browser.tells("location.hash");
+    let from = Instant::now();
+    for _ in 0..7 {
+        stage.browser.goes("#/sessions");
+        stage.browser.goes(at.as_str().unwrap());
+        stage.reads("ready");
+        // It is asked for whole, and then waited for.
+        stage
+            .browser
+            .tells("new Promise((then) => setTimeout(then, 100))");
+    }
+    stage.browser.press("x");
+    stage.reads("ready x");
+    assert!(
+        from.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        from.elapsed()
+    );
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
 #[test]
@@ -1499,6 +2016,49 @@ fn a_launch_in_the_background_leads_to_what_its_session_prints() {
     holds_back(&mut stage.browser, "leave");
     starts(&mut stage);
     stays_elsewhere(&mut stage.browser);
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+/// What a program prints with no end of line is one line, which would grow for as long as the page
+/// is open.
+#[test]
+fn a_line_that_never_ends_is_cut_and_says_so() {
+    let mut child = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let data = desk.data_dir();
+        let text = format!("short\n{}", "a".repeat(3_000));
+        child = Some(asleep(&data, desk.project(), &text));
+        data
+    }) else {
+        return;
+    };
+    let mut child = child.unwrap();
+    within(&mut stage.browser, child.id(), "Follow what it does");
+    stage.browser.presses("Output");
+    let line = "document.querySelector('.journal').lastElementChild";
+    stage
+        .browser
+        .until(&format!("{line}?.textContent.length === 3000"));
+    let log = sandbox::detach_log_path(&stage.desk.data_dir(), child.id());
+    let mut log = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+    let mut prints = |text: &str| log.write_all(text.as_bytes()).unwrap();
+    prints(&"b".repeat(1_005));
+    stage.browser.until(&format!(
+        "{line}.textContent === 'a'.repeat(3000) + 'b'.repeat(1000) + ' … 5 more characters not shown'"
+    ));
+    prints(&"c".repeat(10));
+    stage.browser.reads("15 more characters not shown");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+    // Written again, as a progress bar is, it is another text.
+    prints("\rdone");
+    stage
+        .browser
+        .until(&format!("{line}.textContent === 'done'"));
+    prints("\nnext");
+    stage
+        .browser
+        .until(&format!("{line}.textContent === 'next'"));
     child.kill().unwrap();
     child.wait().unwrap();
 }
@@ -1873,7 +2433,12 @@ fn files_are_brought_in_and_given_out_from_the_page() {
         .browser
         .until("sbx.text('.page .diff').includes('nix:yq')");
     stage.browser.presses("Import it");
-    stage.browser.reads("tools is imported.");
+    // Where the one it replaces is kept has to be read, so it stays until it is closed.
+    stage
+        .browser
+        .reads("the bundle `tools` that was here is kept at ");
+    stage.browser.presses("Close");
+    stage.browser.until("!document.querySelector('dialog')");
     assert_eq!(held(&stage, "bundles/tools.toml"), newer);
 }
 
@@ -2081,6 +2646,26 @@ fn what_sbx_runs_around_a_command_is_folded_under_it() {
     stage.browser.until(&format!(
         "{shown}.includes('  sh __net-tap') && {0}.innerText.includes('With the 2 processes of sbx around') \
          && {0}.querySelectorAll('.tree .own').length === 2",
+        card(pid)
+    ));
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+#[test]
+fn the_processes_that_are_not_listed_are_counted() {
+    let mut launched = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let data = desk.data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        launched = Some(Launched::crowded(&data, &desk.project()));
+        data
+    }) else {
+        return;
+    };
+    let pid = launched.as_ref().unwrap().0.id();
+    unfolds(&mut stage.browser, pid);
+    stage.browser.until(&format!(
+        "{}.innerText.includes('1 more process not listed.')",
         card(pid)
     ));
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
@@ -2394,6 +2979,26 @@ fn what_a_session_wrote_is_listed_with_what_runs_later_first() {
     stage
         .browser
         .reads("Run by your next install or run with npm, pnpm or yarn");
+    // A file that took the place of a folder is a file, whatever was written in the folder; and a
+    // folder with nothing in it is none.
+    std::fs::write(stage.desk.project().join("Makefile"), "").unwrap();
+    std::fs::create_dir(stage.desk.project().join("empty")).unwrap();
+    for (kind, path) in [
+        (FsKind::Write, "Makefile/x"),
+        (FsKind::Remove, "Makefile/x"),
+        (FsKind::Create, "empty"),
+        (FsKind::Create, "Makefile"),
+    ] {
+        ring.push(kind, path);
+    }
+    stage
+        .browser
+        .until(&format!("{first} === 'Makefile,web/package.json'"));
+    assert_eq!(stage.browser.tells(&others), "src/cart.rs");
+    ring.push(FsKind::Remove, "Makefile");
+    stage
+        .browser
+        .until(&format!("{first} === 'web/package.json'"));
     for path in [
         ".github/workflows/release.yml",
         "src/old.rs",
@@ -2408,7 +3013,7 @@ fn what_a_session_wrote_is_listed_with_what_runs_later_first() {
     stage
         .browser
         .until(&format!("{others} === 'src/cart.rs,src/total.rs'"));
-    stage.browser.reads("1 file is no longer there");
+    stage.browser.reads("2 files are no longer there");
     stage
         .browser
         .clicks("sbx.named('What this list does not tell')");
@@ -2447,7 +3052,7 @@ fn what_a_session_wrote_is_listed_with_what_runs_later_first() {
     stage.browser.fills("Find a file", "TOTAL");
     stage.browser.until(&format!("{others} === 'src/total.rs'"));
     assert_eq!(stage.browser.tells(&first), "");
-    stage.browser.reads("1 of 6 files");
+    stage.browser.reads("1 of 7 files");
     stage.browser.fills("Find a file", "nowhere");
     stage.browser.reads("No file matches.");
 
@@ -2496,6 +3101,54 @@ fn what_a_session_wrote_is_listed_with_what_runs_later_first() {
             .tells("sbx.text('.page').includes('No file it wrote is recorded.')"),
         false
     );
+}
+
+/// The page holds what several answers named, so it keeps to the number each one keeps to.
+#[test]
+fn the_files_that_run_later_are_held_to_the_same_number() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let machine = machine.insert(Machine::on(&desk.project()));
+        machine.data.path().into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    let ring = writes(machine.data.path(), std::process::id());
+    // Three files are the most, in place of thousands.
+    stage.browser.tells(
+        "(() => { const real = fetch; globalThis.fetch = async (address, ...rest) => { \
+         const answer = await real(address, ...rest); \
+         return address.endsWith('/written') && answer.ok \
+         ? new Response(JSON.stringify({ ...await answer.json(), most: 3 })) : answer; }; })()",
+    );
+    within(
+        &mut stage.browser,
+        std::process::id(),
+        "Follow what it does",
+    );
+    stage.browser.presses("Files written");
+    stage
+        .browser
+        .reads("Nothing yet. A file shows here once it is written.");
+    let listed = "[...document.querySelectorAll('.files tbody th code')].map((cell) => cell.innerText).sort().join()";
+    let mut first = true;
+    for (path, held) in [
+        ("notes.md", "notes.md"),
+        ("a/Makefile", "a/Makefile,notes.md"),
+        ("b/Makefile", "a/Makefile,b/Makefile,notes.md"),
+        ("c/Makefile", "a/Makefile,b/Makefile,c/Makefile"),
+        ("d/Makefile", "b/Makefile,c/Makefile,d/Makefile"),
+        // One that does not run later leaves before them.
+        ("last.md", "b/Makefile,c/Makefile,d/Makefile"),
+        ("e/Makefile", "c/Makefile,d/Makefile,e/Makefile"),
+    ] {
+        ring.push(FsKind::Write, path);
+        if std::mem::take(&mut first) {
+            stage.browser.settles();
+        }
+        stage.browser.until(&format!("{listed} === {held:?}"));
+    }
 }
 
 /// Narrowed to an app, to an address and to what was refused, then forgotten.

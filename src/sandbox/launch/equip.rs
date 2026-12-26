@@ -376,7 +376,7 @@ fn declared_equip_tokens(cfg: &crate::config::Resolved) -> Vec<String> {
             crate::sandbox::nixhub::parse_nix_tools(&m.files)
                 .non_nix
                 .into_iter()
-                .filter(|t| !disabled.contains(&t.token.strip_prefix("core:").unwrap_or(&t.token)))
+                .filter(|t| !disabled.contains(&crate::sandbox::packages::filed_as(&t.token)))
                 .map(|t| format!("{}@{}", t.token, t.version))
                 .collect()
         })

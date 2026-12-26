@@ -12,8 +12,8 @@
 //! but a read-only bind only freezes the *mountpoint*, not the *inode*. So the
 //! files must live **outside** every read-write bind — otherwise a same-uid
 //! process could rewrite the inode through that read-write alias and the change
-//! would surface at the read-only `/etc/passwd`. [`project_runtime`] places them
-//! in a sibling of the writable home for exactly this reason.
+//! would surface at the read-only `/etc/passwd`. [`launch_etc`] puts them
+//! in a directory of the launch's own, beside everything a cage writes, for exactly this reason.
 
 mod held;
 mod nesting;
@@ -38,7 +38,8 @@ pub(crate) use self::runtime::{
 use self::runtime::{canonicalize_project, project_runtime};
 pub(super) use self::synthetic::hosts_contents;
 use self::synthetic::{
-    SHELL_RC_CONTENTS, current_identity, machine_id_contents, materialize_etc, stage,
+    SHELL_RC_CONTENTS, current_identity, launch_etc, machine_id_contents, materialize_etc, stage,
+    stage_executable,
 };
 
 /// The sandbox's `$HOME` inside the sandbox. Distinct from the host's, and the
@@ -2226,57 +2227,45 @@ pub(crate) fn build_spec(
         .recursive(true)
         .mode(0o700)
         .create(&rt.home_src)?;
-    let (passwd, group) = materialize_etc(&rt.etc_dir, &current_identity())?;
+    // Everything staged below goes in a directory of this launch's own, so what this cage reads is
+    // what this launch wrote, whatever another launch of the same project or app writes later.
+    let etc = launch_etc(data_dir)?;
+    let (passwd, group) = materialize_etc(&etc, &current_identity())?;
 
     // Materialize the synthetic interactive-shell rc beside the synthetic identity
     // (outside every writable mount, so it has no writable alias the agent could use to
     // rewrite it); an interactive `sbx run` binds it read-only and points bash's `--rcfile` at it.
-    let shell_rc = rt.etc_dir.join("bashrc");
+    let shell_rc = etc.join("bashrc");
     stage(&shell_rc, SHELL_RC_CONTENTS)?;
 
     // Materialize the generated in-cage contract beside the rc (same outside-every-writable-
     // mount placement, for the same reason: the agent must not be able to rewrite the
-    // contract it is told to read). Regenerated each launch, so it never goes stale.
-    let contract = rt.etc_dir.join("contract.md");
+    // contract it is told to read).
+    let contract = etc.join("contract.md");
     stage(&contract, &documents.contract)?;
-    let contract_summary = rt.etc_dir.join("contract-summary.md");
+    let contract_summary = etc.join("contract-summary.md");
     stage(&contract_summary, &documents.summary)?;
 
     // Materialize the URL router beside the other synthetic files (outside every writable mount, so
-    // it has no writable alias the agent could rewrite), then make it executable so a tool calling
-    // `xdg-open` runs it. Undeclared, it is the printing stub; with `[open]` it routes by scheme.
-    // Regenerated every launch, so a handler removed from the config is gone from the next run.
+    // it has no writable alias the agent could rewrite), executable so a tool calling `xdg-open`
+    // runs it. Undeclared, it is the printing stub; with `[open]` it routes by scheme.
     //
     // In a directory of its own, holding nothing else: that directory is what the cage binds at
     // [`OPEN_ROUTER_DIR`], and it leads the cage's `PATH`, so every name in it is a name the cage
-    // resolves ahead of the project's tools. The temp sibling a write renames is the one other name
-    // that appears here, briefly and never as an executable one.
-    let open_router = rt.etc_dir.join("open");
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&open_router)?;
+    // resolves ahead of the project's tools.
+    let open_router = etc.join("open");
+    DirBuilder::new().mode(0o700).create(&open_router)?;
     let xdg_open = open_router.join("xdg-open");
 
     // The portal's route to the same router: a desktop-entry directory and the mime defaults naming
     // it, staged here (outside every writable mount, like the router) and bound read-only at the
     // `$HOME` paths the XDG lookup prefers. Written only when a handler is declared — with none,
     // there is nothing to route and no reason to freeze a directory the cage did not ask for.
-    // Regenerated every launch: the two files name every scheme there is, so one dropped from the
-    // config stops being claimed. The directory itself stays, for the reason [`stage`] gives.
-    let (open_apps, open_mimeapps) = (
-        rt.etc_dir.join("applications"),
-        rt.etc_dir.join("mimeapps.list"),
-    );
+    let (open_apps, open_mimeapps) = (etc.join("applications"), etc.join("mimeapps.list"));
     let (open_apps_src, open_mimeapps_src) = if open.is_empty() {
-        let _ = std::fs::remove_dir_all(&open_apps);
-        let _ = std::fs::remove_file(&open_mimeapps);
         (None, None)
     } else {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&open_apps)?;
+        DirBuilder::new().mode(0o700).create(&open_apps)?;
         stage(
             &open_apps.join(super::openuri::DESKTOP_FILE),
             super::openuri::desktop_entry(open, OPEN_ROUTER_INCAGE),
@@ -2345,7 +2334,7 @@ pub(crate) fn build_spec(
     // writable mount, so the agent has no writable alias to rewrite the name resolution it
     // relies on). It maps `localhost` and the cage's own `sbx-<slug>` hostname to loopback;
     // the hostname matches the `--hostname` the launch sets, both from this same slug.
-    let hosts = rt.etc_dir.join("hosts");
+    let hosts = etc.join("hosts");
     stage(
         &hosts,
         hosts_contents(&super::naming::cage_hostname(&slug), &tcp.destinations),
@@ -2354,19 +2343,15 @@ pub(crate) fn build_spec(
     // The synthetic ssh client config, materialized beside the other synthetic `/etc` files (and,
     // like them, outside every writable mount — the agent may override it from its own home, but
     // not rewrite the file the cage is handed). Written only when a declared destination needs one;
-    // otherwise no such mount exists at all. A stale file from a previous launch of the same home is
-    // removed rather than left behind, so the cage never reads a rule the current config dropped.
-    let ssh_config = rt.etc_dir.join("ssh_config");
+    // otherwise no such mount exists at all.
+    let ssh_config = etc.join("ssh_config");
     let ssh_config_src =
         match super::egress::ssh_config_contents(&userland.socat_bin, &tcp.connect_only) {
             Some(contents) => {
                 stage(&ssh_config, contents)?;
                 Some(ssh_config.as_path())
             }
-            None => {
-                let _ = std::fs::remove_file(&ssh_config);
-                None
-            }
+            None => None,
         };
 
     // A synthetic `/etc/machine-id`, stable per app-home and unique per home, materialized beside
@@ -2374,7 +2359,7 @@ pub(crate) fn build_spec(
     // alias to forge its own machine identity). Bound read-only at both conventional paths so a
     // desktop app's fingerprinting reads a distinct, persistent id instead of hashing an empty
     // string (identical in every hermetic cage).
-    let machine_id = rt.etc_dir.join("machine-id");
+    let machine_id = etc.join("machine-id");
     stage(&machine_id, machine_id_contents(&rt.home_src))?;
 
     // The resolver the cage is pointed at, when the transparent-capture tap is standing: every
@@ -2382,12 +2367,11 @@ pub(crate) fn build_spec(
     // `/etc` files and, like them, outside every writable mount — a cage that could rewrite this
     // file could point itself at nothing and turn its own capture off. Without the tap there is no
     // such file and the mount below stays the host's resolv.conf, exactly as before.
-    let tap_resolv = rt.etc_dir.join("resolv.conf");
+    let tap_resolv = etc.join("resolv.conf");
     let tap_resolv_src = if capture_resolver {
         stage(&tap_resolv, super::nettap::resolv_conf())?;
         Some(tap_resolv.as_path())
     } else {
-        let _ = std::fs::remove_file(&tap_resolv);
         None
     };
 
@@ -2485,11 +2469,7 @@ pub(crate) fn build_spec(
             .rev()
             .find(|(key, _)| key == "PATH")
             .map_or("", |(_, value)| value.as_str());
-        super::atomicfile::write_atomic_if_changed(
-            &xdg_open,
-            super::openuri::router(open, path).as_bytes(),
-            Some(0o755),
-        )?;
+        stage_executable(&xdg_open, super::openuri::router(open, path))?;
         Ok(spec)
     })
 }

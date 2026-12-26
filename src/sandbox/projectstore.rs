@@ -200,8 +200,11 @@ pub(crate) struct SharedGcLock(
 /// The shared-store gc lock file — a top-level sibling of `store/`, `projects/`, and `gcroots/`, so
 /// neither the dead-tree reaper nor the gcroot prune ever walks it.
 fn shared_gc_lock_path(layout: &Layout) -> PathBuf {
-    layout.data_dir().join("store-gc.lock")
+    layout.data_dir().join(SHARED_GC_LOCK)
 }
+
+/// The name of the shared store's gc lock file in the data directory.
+const SHARED_GC_LOCK: &str = "store-gc.lock";
 
 fn acquire_shared_gc_lock(
     layout: &Layout,
@@ -245,6 +248,8 @@ enum Parent {
     Create,
     /// Takes no lock: the tree the lock belongs to is gone, and is not made again to hold one.
     Existing,
+    /// Takes no lock, and none either where the lock file itself is not there: nothing is created.
+    Untouched,
 }
 
 /// One attempt at a lock that does not wait.
@@ -253,7 +258,8 @@ pub(crate) enum Attempt<T> {
     Held(T),
     /// Another open of the file holds it.
     Busy,
-    /// The directory of the lock file is not there ([`Parent::Existing`]).
+    /// The directory of the lock file is not there ([`Parent::Existing`]), or the file itself
+    /// ([`Parent::Untouched`]).
     Gone,
 }
 
@@ -324,7 +330,8 @@ fn lock_is_at(file: &fs::File, path: &Path) -> io::Result<bool> {
 }
 
 /// The lock file at `path`, created owner-only if absent, its parent with it under
-/// [`Parent::Create`]; `None` under [`Parent::Existing`] when the parent is not there.
+/// [`Parent::Create`]; `None` under [`Parent::Existing`] when the parent is not there, and under
+/// [`Parent::Untouched`] when the file is not.
 fn open_lock_file(path: &Path, parent: Parent) -> io::Result<Option<fs::File>> {
     use std::os::unix::fs::OpenOptionsExt;
     if let (Parent::Create, Some(dir)) = (parent, path.parent()) {
@@ -334,14 +341,14 @@ fn open_lock_file(path: &Path, parent: Parent) -> io::Result<Option<fs::File>> {
             .create(dir)?;
     }
     let opened = fs::OpenOptions::new()
-        .create(true)
+        .create(!matches!(parent, Parent::Untouched))
         .write(true)
         .truncate(false)
         .mode(0o600)
         .open(path);
     match opened {
         Ok(file) => Ok(Some(file)),
-        Err(e) if matches!(parent, Parent::Existing) && e.kind() == io::ErrorKind::NotFound => {
+        Err(e) if !matches!(parent, Parent::Create) && e.kind() == io::ErrorKind::NotFound => {
             Ok(None)
         }
         Err(e) => Err(e),
@@ -546,6 +553,49 @@ pub(crate) fn try_lock_tree_store(tree: &Path) -> io::Result<Attempt<ProjectStor
             Attempt::Gone => Attempt::Gone,
         },
     )
+}
+
+/// A lock file under the data directory `data_dir` that an sbx run holds now, or `None` when none is
+/// held: a project's store lock ([`ProjectStoreLock`]), or the shared store's, which a collection
+/// of it keeps. For a verb that copies the whole data directory or leaves it for another, beside the
+/// session registry: a launch still setting up, an `sbx upgrade` step and a collection work there
+/// and are in no registry.
+///
+/// Asked **before** the registry is read. A launch lets its lock go once its session is recorded,
+/// so one that does between the two questions is found by the second; in the other order it would
+/// be found by neither.
+///
+/// Nothing is kept and nothing is created: a launch that comes next finds every lock free, and the
+/// directory holds the entries it held. A lock that cannot be asked is an error that names it.
+pub(crate) fn lock_in_use(data_dir: &Path) -> io::Result<Option<PathBuf>> {
+    let naming = |path: &Path, e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("{}: {e}", crate::diag::visible_path(path)),
+        )
+    };
+    let projects = data_dir.join("projects");
+    let mut locks = vec![data_dir.join(SHARED_GC_LOCK)];
+    match fs::read_dir(&projects) {
+        Ok(trees) => {
+            for tree in trees {
+                let tree = tree.map_err(|e| naming(&projects, e))?;
+                locks.push(tree.path().join(STORE_LOCK));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(naming(&projects, e)),
+    }
+    for lock in locks {
+        match try_flock_in(&lock, true, Parent::Untouched) {
+            Ok(Attempt::Busy) => return Ok(Some(lock)),
+            Ok(Attempt::Held(_) | Attempt::Gone) => {}
+            // An entry of `projects` that is no tree holds no lock.
+            Err(e) if e.kind() == io::ErrorKind::NotADirectory => {}
+            Err(e) => return Err(naming(&lock, e)),
+        }
+    }
+    Ok(None)
 }
 
 /// [`lock_project_store`] for a verb that goes on only while the project still has a store (`sbx gc`
@@ -2279,6 +2329,45 @@ mod tests {
             "the write skipped the store lock its thread had let go"
         );
         drop(writing);
+    }
+
+    /// The lock a launch, a step or a collection holds under a data directory is found and named,
+    /// whichever way it is held; one nobody holds is not, and asking leaves the directory as it was,
+    /// a tree without a lock file included. A lock that cannot be asked is an error.
+    #[test]
+    fn a_held_lock_is_found_under_the_data_directory_and_none_is_created() {
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        let in_use = || lock_in_use(data.path()).map_err(|e| e.to_string());
+        assert_eq!(in_use(), Ok(None), "no project yet");
+
+        let bare = project_dir(&layout, "bare");
+        fs::create_dir_all(&bare).unwrap();
+        fs::write(data.path().join("projects/stray"), b"").unwrap();
+        let tree = project_dir(&layout, "p");
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join(STORE_LOCK), b"").unwrap();
+        assert_eq!(in_use(), Ok(None), "a lock nobody holds");
+        let entries = |dir: &Path| fs::read_dir(dir).unwrap().count();
+        assert_eq!((entries(&bare), entries(data.path())), (0, 1), "created");
+
+        for (exclusive, lock) in [
+            (false, tree.join(STORE_LOCK)),
+            (true, tree.join(STORE_LOCK)),
+            (false, data.path().join(SHARED_GC_LOCK)),
+            (true, data.path().join(SHARED_GC_LOCK)),
+        ] {
+            let held = flock_at(&lock, exclusive, None).unwrap();
+            assert_eq!(in_use(), Ok(Some(lock)));
+            drop(held);
+            crate::testutil::once_forks_let_go(|| in_use() == Ok(None));
+            assert_eq!(in_use(), Ok(None), "let go");
+        }
+
+        fs::remove_file(tree.join(STORE_LOCK)).unwrap();
+        fs::create_dir(tree.join(STORE_LOCK)).unwrap();
+        let said = in_use().expect_err("a directory takes the lock's name");
+        assert!(said.contains("projects/p/store.lock"), "{said}");
     }
 
     /// A writer of a lock in a project's tree holds the tree's store lock shared while it writes: a

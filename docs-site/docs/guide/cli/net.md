@@ -79,7 +79,9 @@ will not open one). With `-a <name>`, the posture the app inherits from the laye
 file counts, and the rule joins it: for a profile (`-g`) that is the global config alone,
 whatever the project of the current directory gives the app. The exception is a profile with no
 `network` of its own under a global `network = "allow"`: an `allow` rule gives it a table that runs
-under `deny`, and the command says so in a note. Writing the project config re-trusts it; the global config and `-a <name>` app profile are trusted by location. A
+under `deny`, and the command says so in a note. A project's table for an app that names no `mode`
+over a `none` below takes no rule: the app keeps `none`, so the command refuses, with exit code 2,
+and names the one that sets the `mode`. Writing the project config re-trusts it; the global config and `-a <name>` app profile are trusted by location. A
 project whose path is not UTF-8 text can record no trust, so a write to its config is
 refused before anything is written, with exit code 1 and `--global` named instead. A config
 that is a link is refused too, with exit code 2, since a file of sbx's own in its place
@@ -286,8 +288,9 @@ Per destination host, how many requests this project's launches **allowed**, **d
 outbound-secret tripwire, a host mismatch). Persist after the session (owner-only);
 recording is on by default (a trusted `[network] stats = false` disables it). A project
 whose path is not UTF-8 text records none, and the command run there says so and exits 1.
-A stat file that cannot be read, or that `--reset` cannot remove, is named on standard error beside
-the answer the others give, and the command exits 1. `--reset` does not combine with `--json`
+A stat file that cannot be read, that does not say which project it counts for, or that `--reset`
+cannot remove, is named on standard error beside the answer the others give, and the command exits
+1. sbx leaves such a file as it is: delete it to do without what it counted. `--reset` does not combine with `--json`
 (exit 2). See [Egress observability](../networking/observability).
 
 ## `sbx net logs`

@@ -56,13 +56,13 @@ impl InstalledTool {
 
 /// Map a declared mise locator to the directory name mise gives it under `installs/`: `:` and `/`
 /// become `-` and `@` is dropped, so `aqua:example/demo-tool` → `aqua-example-demo-tool`,
-/// `npm:@example/other-tool` → `npm-example-other-tool`, and a bare registry token like `bare-tool`
-/// is unchanged. Best-effort: it follows mise's naming for a token without capitals only, since
-/// mise also splits and lowercases a word written in capitals (`github:vinhnx/VTCode` is installed
-/// as `github-vinhnx-vt-code`). An installed tool is therefore paired with a declaration by
-/// [`mise_key`], which both names reduce to, and never by this.
+/// `npm:@example/other-tool` → `npm-example-other-tool`, `core:node` → `node`, and a bare registry
+/// token like `bare-tool` is unchanged. Best-effort: it follows mise's naming for a token without
+/// capitals only, since mise also splits and lowercases a word written in capitals
+/// (`github:vinhnx/VTCode` is installed as `github-vinhnx-vt-code`). An installed tool is therefore
+/// paired with a declaration by [`mise_key`], which both names reduce to, and never by this.
 pub(crate) fn mise_munge(locator: &str) -> String {
-    locator
+    super::packages::filed_as(locator)
         .chars()
         .filter(|c| *c != '@')
         .map(|c| if c == ':' || c == '/' { '-' } else { c })
@@ -77,7 +77,8 @@ pub(crate) fn mise_munge(locator: &str) -> String {
 /// separators and case share one, so a comparison on it can keep a tool it should not, never take
 /// for undeclared one that is declared.
 pub(crate) fn mise_key(name: &str) -> String {
-    name.chars()
+    super::packages::filed_as(name)
+        .chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect()
@@ -992,6 +993,28 @@ mod tests {
         std::fs::write(path, vec![b'x'; bytes]).unwrap();
     }
 
+    /// Sizing a home a cage filled with small files costs in proportion to their number: the walk
+    /// of the whole leaves out the entries sized already, all of them, and looks each up once. Held
+    /// against [`crate::sandbox::tree_usage`], which reads the same entries and leaves none out, so
+    /// that the machine's speed counts on both sides.
+    #[test]
+    fn a_home_of_many_entries_is_composed_in_proportion_to_their_number() {
+        const ENTRIES: usize = 20_000;
+        let tmp = crate::testutil::TmpDir::new();
+        let home = tmp.path().to_path_buf();
+        for n in 0..ENTRIES {
+            std::fs::write(home.join(format!("f{n}")), b"x").unwrap();
+        }
+        let timed = |walk: &dyn Fn()| {
+            let from = std::time::Instant::now();
+            walk();
+            from.elapsed()
+        };
+        let plain = timed(&|| assert_eq!(crate::sandbox::tree_usage(&home).inodes, 20_001));
+        let composed = timed(&|| assert_eq!(home_composition(&home).len(), ENTRIES));
+        assert!(composed < plain * 40, "{composed:?} for {plain:?}");
+    }
+
     #[test]
     fn a_home_composition_lists_its_children_largest_first() {
         let tmp = crate::testutil::TmpDir::new();
@@ -1133,8 +1156,9 @@ mod tests {
             mise_munge("aqua:example/pinned-tool"),
             "aqua-example-pinned-tool"
         );
-        // A bare registry token is unchanged.
+        // A bare registry token is unchanged, and a built-in tool goes by its bare name.
         assert_eq!(mise_munge("bare-tool"), "bare-tool");
+        assert_eq!(mise_munge("core:demo-runtime"), "demo-runtime");
     }
 
     #[test]

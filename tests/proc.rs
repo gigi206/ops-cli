@@ -287,6 +287,48 @@ fn proc_live_ends_with_its_session_though_the_pid_lingers() {
     );
 }
 
+/// The two listings across sessions name one they could not ask and exit 1, as `sbx net rules`
+/// does: passed over, it reads as one that parks nothing and holds no rule. A socket of another kind
+/// stands in for a session refused before anything is sent. One that has none, or left it behind,
+/// decides no exec and is passed over.
+#[test]
+fn the_listings_name_a_session_they_could_not_ask() {
+    let (data, proj) = (TmpDir::new("p"), TmpDir::new("p"));
+    let pid = std::process::id();
+    common::write_session_record(data.path(), pid, "project", proj.path());
+    let dir = data.path().join("sbx").join("proc");
+    std::fs::create_dir_all(&dir).expect("the control directory");
+    let socket = dir.join(format!("control-{pid}.sock"));
+    let listings = [
+        (["proc", "rules"], "its rules are not listed"),
+        (["proc", "pending"], "what it has parked is not listed"),
+    ];
+    let quiet = |shape: &str| {
+        for (args, _) in listings {
+            let out = sbx(&args, data.path(), proj.path());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{shape}, {args:?}: {stderr}");
+            assert!(!stderr.contains("could not"), "{shape}, {args:?}: {stderr}");
+        }
+    };
+    quiet("no socket");
+    drop(std::os::unix::net::UnixListener::bind(&socket).expect("a session's socket"));
+    quiet("a socket left behind");
+    std::fs::remove_file(&socket).expect("the socket left behind");
+
+    let _other = std::os::unix::net::UnixDatagram::bind(&socket).expect("a socket of another kind");
+    for (args, missing) in listings {
+        let out = sbx(&args, data.path(), proj.path());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("session {pid} could not be read"))
+                && stderr.contains(missing),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 /// `sbx proc deny --session` passes over a session that only observes: it applies no `[proc]`
 /// rule, so there is nothing to load the rule into, and it is not named as having refused it. The
 /// session is a stand-in answering the load as an observing session does.
@@ -1227,6 +1269,172 @@ fn proc_deny_is_refused_where_it_would_lift_the_posture_below() {
         } else {
             assert_eq!(out.status.code(), Some(0), "{at}: {err}");
             assert!(held().concat().contains("\"curl\""), "{at}: {:?}", held());
+        }
+    }
+}
+
+/// A write that lays a `[proc]` over a layer below names each `deny` rule of that layer it no longer
+/// enforces: a program blocked there runs here. It is said once, by the write that brings it, under
+/// the path of the file, whichever verb wrote it, and of a project's baseline, an app's overlay and
+/// an app's profile alike. Under a mode that enforces no rule, it names the mode to write beside
+/// them. Nothing is said of a rule the table keeps or covers, nor of one nothing enforced below.
+#[test]
+fn a_write_names_the_exec_deny_rules_it_leaves_behind() {
+    const PROJECT: &str = "PROJECT/.sbx.toml: ";
+    const PROFILE: &str = "CONFIG/apps/my.toml: ";
+    const OVERLAY: &str = "PROJECT/.sbx.toml [app.my]: ";
+    let below = "[proc]\nmode = \"enforce\"\ndeny = [\"curl\", \"ssh\"]\n";
+    let app = "cmd = \"x\"\n";
+    let posed = format!("{app}{below}");
+    let (both, one) = ("`curl`, `ssh`. To keep them", "`curl`. To keep them");
+    let beside = ", beside `mode = \"enforce\"`";
+    let set_ask = ["config", "set", "proc.mode", "ask", "-l"];
+    let keeps = "[proc]\nmode = \"ask\"\ndeny = [\"cur*\", \"ssh\"]\n";
+    let dropped = "[proc]\nmode = \"ask\"\ndeny = [\"ssh\"]\n";
+    type Case<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], &'a str, &'a str);
+    let cases: &[Case] = &[
+        (below, "", "", &set_ask, PROJECT, both),
+        (
+            below,
+            "",
+            "",
+            &["config", "set", "proc.mode", "off", "-l"],
+            PROJECT,
+            beside,
+        ),
+        (
+            below,
+            "",
+            below,
+            &["config", "unset", "proc.deny", "-l"],
+            PROJECT,
+            both,
+        ),
+        (
+            below,
+            "",
+            below,
+            &["config", "rm", "proc.deny", "curl", "-l"],
+            PROJECT,
+            one,
+        ),
+        (
+            below,
+            "",
+            below,
+            &["proc", "undeny", "curl", "-l"],
+            PROJECT,
+            one,
+        ),
+        (
+            below,
+            app,
+            "",
+            &["config", "set", "proc.mode", "ask", "-a", "my", "-g"],
+            PROFILE,
+            both,
+        ),
+        (
+            below,
+            &posed,
+            "",
+            &["proc", "undeny", "curl", "-a", "my", "-g"],
+            PROFILE,
+            one,
+        ),
+        (
+            "",
+            &posed,
+            "",
+            &["config", "set", "app.my.proc.mode", "ask", "-l"],
+            OVERLAY,
+            both,
+        ),
+        (
+            below,
+            app,
+            "",
+            &["config", "set", "app.my.proc.mode", "ask", "-l"],
+            OVERLAY,
+            both,
+        ),
+        (below, "", "", &["config", "edit", "-l"], PROJECT, both),
+        // Left behind before the write, kept, covered, or below nothing that enforces it.
+        (
+            below,
+            "",
+            dropped,
+            &["config", "set", "proc.mode", "enforce", "-l"],
+            PROJECT,
+            "",
+        ),
+        (
+            below,
+            "",
+            keeps,
+            &["config", "set", "proc.mode", "enforce", "-l"],
+            PROJECT,
+            "",
+        ),
+        (
+            below,
+            "",
+            below,
+            &["config", "unset", "proc", "-l"],
+            PROJECT,
+            "",
+        ),
+        (
+            "[proc]\nmode = \"observe\"\ndeny = [\"curl\"]\n",
+            "",
+            "",
+            &set_ask,
+            PROJECT,
+            "",
+        ),
+        (
+            below,
+            "",
+            dropped,
+            &["config", "set", "env.A", "1", "-l"],
+            PROJECT,
+            "",
+        ),
+    ];
+    for (global, profile, project, write, label, said) in cases {
+        let at = format!("{write:?} over {global:?}, {profile:?}, {project:?}");
+        let fx = Project::new("proc");
+        fx.write_global(global);
+        if !profile.is_empty() {
+            fx.write_profile("my", profile);
+        }
+        if !project.is_empty() {
+            fx.write_project(project);
+            fx.run_ok(&["trust", "--yes"]);
+        }
+        let config = fx.config_home.path().join("sbx");
+        let label = label
+            .replace("PROJECT", &fx.proj.path().display().to_string())
+            .replace("CONFIG", &config.display().to_string());
+        let out = fx
+            .cmd(write)
+            .env("VISUAL", "sh -c 'printf %s \"$FIX_BODY\" > \"$1\"' sh")
+            .env("FIX_BODY", "[proc]\nmode = \"ask\"\n")
+            .output()
+            .expect("spawn sbx");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{at}: {stderr}");
+        let notes: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains("this `proc` posture replaces the one below it"))
+            .collect();
+        assert_eq!(notes.len(), usize::from(!said.is_empty()), "{at}: {stderr}");
+        for note in notes {
+            assert!(
+                note.starts_with(&format!("sbx: note: {label}")) && note.contains(said),
+                "{at}: {stderr}"
+            );
+            assert_eq!(note.contains(beside), *said == beside, "{at}: {stderr}");
         }
     }
 }

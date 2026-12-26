@@ -13,13 +13,13 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Instant, SystemTime};
 
 use serde::Deserialize;
@@ -56,6 +56,11 @@ pub(super) struct Seen {
 pub(super) struct Named {
     id: u64,
 }
+
+/// How far into what a command says its warnings are looked for, and the most bytes read of a line.
+/// What a command runs may write there too, without end.
+const WARNED_WITHIN: u64 = 64 * 1024 * 1024;
+const LINE_MAX: u64 = 16 * 1024;
 
 /// What a command is run for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,6 +127,27 @@ pub(super) struct Run {
     ended: OnceLock<Ended>,
 }
 
+/// The warnings among the lines of `said`, but for the one about `--observe` ([`Run::warnings`]).
+fn warnings_in(said: impl Read) -> Vec<String> {
+    let mut said = BufReader::new(said.take(WARNED_WITHIN));
+    let (mut warned, mut line, mut begins) = (Vec::new(), Vec::new(), true);
+    while warned.len() < WARNINGS_MAX {
+        line.clear();
+        match said.by_ref().take(LINE_MAX).read_until(b'\n', &mut line) {
+            Ok(n) if n > 0 => {}
+            _ => break,
+        }
+        let whole = line.pop_if(|last| *last == b'\n').is_some();
+        if std::mem::replace(&mut begins, whole)
+            && let Some(warning) = diag::warning_in(&String::from_utf8_lossy(&line))
+            && !warning.starts_with(sandbox::OBSERVE_FEED_ABSENT)
+        {
+            warned.push(diag::visible(warning));
+        }
+    }
+    warned
+}
+
 /// How a command ended.
 pub(super) struct Ended {
     pub(super) at: SystemTime,
@@ -163,6 +189,16 @@ impl Runs {
 
     /// Run what is `asked`, or say why nothing was run. The answer is the number of the run.
     pub(super) fn run(&self, asked: Asked) -> Result<u64, Response> {
+        self.run_if(asked, || Ok(()))
+    }
+
+    /// [`Self::run`], unless `may` says why not. Nothing begins between the two, here or by
+    /// [`Self::unless`], and every page waits meanwhile: `may` looks at nothing that takes time.
+    pub(super) fn run_if(
+        &self,
+        asked: Asked,
+        may: impl FnOnce() -> Result<(), Response>,
+    ) -> Result<u64, Response> {
         let mut held = locked(&self.held);
         if let Some(last) = held.last.values().find(|last| last.ended().is_none()) {
             let still = match last.kind {
@@ -174,11 +210,14 @@ impl Runs {
                 &format!("`{}` is {still}: one at a time", last.what),
             ));
         }
+        may()?;
         let not_run = |e: std::io::Error| {
             let why = format!("sbx could not be run: {e}");
             Response::refusal(500, &diag::visible(&why))
         };
         let said = sandbox::memfd::empty(c"sbx-run").map_err(not_run)?;
+        let follows = once_given(|(run, command): (Arc<Run>, Child)| run.wait(command));
+        let follows = follows.map_err(not_run)?;
         let command = self
             .command(&asked, &said)
             .and_then(|mut command| command.spawn())
@@ -197,16 +236,22 @@ impl Runs {
             said,
             ended: OnceLock::new(),
         });
-        let own = Arc::clone(&run);
-        std::thread::Builder::new()
-            .spawn(move || own.wait(command))
-            .map_err(|e| {
-                let why = format!("the command goes on, and this console cannot follow it: {e}");
-                Response::refusal(500, &why)
-            })?;
+        // It waits for it, so it is there to take it.
+        let _ = follows.send((Arc::clone(&run), command));
         let id = run.id;
         held.last.insert(asked.kind, run);
         Ok(id)
+    }
+
+    /// Do `act` unless something of `kind` is under way, which then does not begin before it is done.
+    /// Every page waits meanwhile.
+    pub(super) fn unless<T>(&self, kind: Kind, act: impl FnOnce() -> T) -> Option<T> {
+        let held = locked(&self.held);
+        let under_way = held
+            .last
+            .get(&kind)
+            .is_some_and(|run| run.ended().is_none());
+        (!under_way).then(act)
     }
 
     /// The last run of `kind`, unless the page is done with it.
@@ -235,17 +280,8 @@ impl Runs {
             let why = format!("`{}` goes on to its end once it is started", run.what);
             return Err(Response::refusal(422, &why));
         }
-        let (pid, Some(start)) = run.process else {
-            return Err(Response::refusal(500, "its process could not be named"));
-        };
-        run.stopped.store(true, Ordering::SeqCst);
-        match session::stop_process(pid, start, STOP_DEFAULT_DELAY) {
-            StopOutcome::StillRunning => Err(live::outlived()),
-            StopOutcome::NotSignalled(errno) => Err(live::unsignalled(errno)),
-            StopOutcome::Terminated | StopOutcome::Killed | StopOutcome::AlreadyGone => {
-                Ok(json!({}))
-            }
-        }
+        end(run.process, || run.stopped.store(true, Ordering::SeqCst))?;
+        Ok(json!({}))
     }
 
     /// How the last run of `kind` goes, for one whose work is the command: what it said past what
@@ -259,19 +295,12 @@ impl Runs {
                 return Ok(json!({ "state": "under way" }));
             };
             let status = ended.status.as_ref();
-            // It may have ended by itself as it was asked to stop, and is told as it ended.
-            let stopped = run.is_stopped() && status.is_ok_and(|s| s.signal().is_some());
             Ok(json!({
-                "state": if stopped { "stopped" } else { "ended" },
+                "state": if run.was_stopped(ended) { "stopped" } else { "ended" },
                 "code": status.ok().and_then(|s| s.code()),
                 "why": status.map_or_else(Clone::clone, ToString::to_string),
             }))
         })
-    }
-
-    /// Whether something of `kind` is under way.
-    pub(super) fn under_way(&self, kind: Kind) -> bool {
-        self.last(kind).is_some_and(|run| run.ended().is_none())
     }
 
     /// The last run of `kind` in a word, for the other pages: what it is, and whether it is under
@@ -301,9 +330,11 @@ impl Run {
         self.ended.get()
     }
 
-    /// Whether the page asked for the end of this run.
-    pub(super) fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+    /// Whether this run `ended` because the page asked for it. It may have ended by itself as it was
+    /// asked to stop, and is then told as it ended.
+    pub(super) fn was_stopped(&self, ended: &Ended) -> bool {
+        let signalled = |status: &ExitStatus| status.signal().is_some();
+        self.stopped.load(Ordering::SeqCst) && ended.status.as_ref().is_ok_and(signalled)
     }
 
     /// Wait for the command to end, and note how it did.
@@ -335,15 +366,7 @@ impl Run {
         let Ok(said) = File::open(path_of(&self.said)) else {
             return Vec::new();
         };
-        let lines = BufReader::new(said).split(b'\n').map_while(Result::ok);
-        lines
-            .filter_map(|line| {
-                let line = String::from_utf8_lossy(&line);
-                diag::warning_in(&line).map(diag::visible)
-            })
-            .filter(|warning| !warning.starts_with(sandbox::OBSERVE_FEED_ABSENT))
-            .take(WARNINGS_MAX)
-            .collect()
+        warnings_in(said)
     }
 
     /// How the command goes: what it said past what the page has, and `came`, which tells what came
@@ -359,7 +382,8 @@ impl Run {
             Some(id) if id == self.id => args.from,
             _ => 0,
         };
-        let (text, next, cut) = output::read(&path_of(&self.said), Some(from)).map_err(|e| {
+        let since = output::Since::Offset(from);
+        let (text, next, cut) = output::read(&path_of(&self.said), since).map_err(|e| {
             let why = format!("what the command says could not be read: {e}");
             Response::refusal(500, &diag::visible(&why))
         })?;
@@ -380,6 +404,31 @@ impl Run {
     }
 }
 
+/// A thread that does `work` on what it is given, and ends when it is given nothing. It is made
+/// before the command it is for, which would run with nobody to follow it if the system refused the
+/// thread after that.
+pub(super) fn once_given<T: Send + 'static>(
+    work: impl FnOnce(T) + Send + 'static,
+) -> std::io::Result<mpsc::Sender<T>> {
+    let (gives, given) = mpsc::channel();
+    std::thread::Builder::new().spawn(move || given.recv().map(work))?;
+    Ok(gives)
+}
+
+/// End a process this console started, by its pid and its start time, as a session is stopped, or
+/// say why it goes on. `asked` is called once it is known which process that is.
+pub(super) fn end(process: (u32, Option<u64>), asked: impl FnOnce()) -> Result<(), Response> {
+    let (pid, Some(start)) = process else {
+        return Err(Response::refusal(500, "its process could not be named"));
+    };
+    asked();
+    match session::stop_process(pid, start, STOP_DEFAULT_DELAY) {
+        StopOutcome::StillRunning => Err(live::outlived()),
+        StopOutcome::NotSignalled(errno) => Err(live::unsignalled(errno)),
+        StopOutcome::Terminated | StopOutcome::Killed | StopOutcome::AlreadyGone => Ok(()),
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use std::time::Duration;
@@ -388,6 +437,75 @@ pub(super) mod tests {
     use super::super::volume::Kept;
     use super::*;
     use crate::testutil::TmpDir;
+
+    /// What a command runs writes among its lines, as much as it wants.
+    #[test]
+    fn warnings_are_looked_for_in_a_bounded_part_of_what_is_said() {
+        struct Endless(u64);
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(self.0 <= WARNED_WITHIN, "it is read without end");
+                buf.fill(b'x');
+                self.0 += buf.len() as u64;
+                Ok(buf.len())
+            }
+        }
+        let long = "x".repeat(LINE_MAX as usize * 2);
+        let said = format!(
+            "sbx: warning: one\n{long}sbx: warning: no\nsbx: warning: {long}\nsbx: warning: two\n"
+        );
+        let warned = warnings_in(said.as_bytes().chain(Endless(0)));
+        assert_eq!((warned.len(), &*warned[0], &*warned[2]), (3, "one", "two"));
+        assert!(warned[1].len() < LINE_MAX as usize, "{}", warned[1].len());
+
+        // A line read in parts begins once.
+        let part = "x".repeat(LINE_MAX as usize);
+        assert!(warnings_in(format!("{part}sbx: warning: no\n").as_bytes()).is_empty());
+    }
+
+    /// What the start of a run was allowed on still holds once it has begun.
+    #[test]
+    fn nothing_begins_between_the_look_at_what_a_run_needs_and_the_run() {
+        let dir = TmpDir::new();
+        let runs = Runs::with("/bin/sh".into());
+        let asked = Asked {
+            kind: Kind::Volume,
+            project: dir.path().to_path_buf(),
+            what: "a test".into(),
+            of: Json::Null,
+            args: ["-c", "until [ -e go ]; do sleep 0.01; done"]
+                .map(OsString::from)
+                .into(),
+            may_stop: false,
+        };
+        let ((asks, looking), (lets, may)) = (mpsc::channel(), mpsc::channel());
+        assert_eq!(runs.unless(Kind::Volume, || 1), Some(1));
+        std::thread::scope(|scope| {
+            let runs = &runs;
+            let begins = scope.spawn(move || {
+                let looks = || {
+                    asks.send(()).unwrap();
+                    may.recv_timeout(WITHIN).unwrap();
+                    Ok(())
+                };
+                runs.run_if(asked, looks).is_ok()
+            });
+            looking.recv_timeout(WITHIN).unwrap();
+            let other = scope.spawn(move || runs.unless(Kind::Volume, || 1));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!other.is_finished(), "it did not wait for the look to end");
+            lets.send(()).unwrap();
+            assert!(begins.join().unwrap());
+            assert_eq!(other.join().unwrap(), None);
+        });
+        assert_eq!(runs.unless(Kind::Clean, || 1), Some(1));
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        let from = Instant::now();
+        while runs.unless(Kind::Volume, || ()).is_none() {
+            assert!(from.elapsed() < WITHIN, "it goes on");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     /// How long a test waits for what is bound to come.
     pub(in crate::web) const WITHIN: Duration = Duration::from_secs(30);

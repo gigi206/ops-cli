@@ -28,7 +28,8 @@ substitution (`psql -c ""` is a different command than the one declared). An und
 no escape: an argument that needs some of its own (an `awk` program, a JSON document, a Go
 template) goes in a script that `cmd` runs.
 A parameter name holds letters, digits, `_` or `-` (empty, braces and NUL refused), and a
-`match` pattern is anchored whole-value (`\A(?:…)\z`).
+`match` pattern is anchored whole-value (`\A(?:…)\z`). In a project's `.sbx.toml` these patterns
+count, with the `re:` rules, in [what the file may hold](../concepts/trust#the-safety-gate).
 
 A value stays inside the `cmd` element that names it: sbx never splits it and runs no shell on it.
 The program still reads that element as it reads any argument, and one that begins with `-` is an

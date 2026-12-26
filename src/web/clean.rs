@@ -15,7 +15,7 @@ use std::path::{Component, Path};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::api::{Answer, project_dir};
+use super::api::{Answer, Target, changed_since, find, project_dir};
 use super::http::Response;
 use super::live;
 use super::runs::{Asked, Kind, Runs, as_typed};
@@ -24,7 +24,7 @@ use crate::cli::gc::{Sweep, gc_args};
 use crate::cli::projects::rm_args;
 use crate::sandbox::gc::{TreeState, classify_tree};
 use crate::sandbox::inspect::app_home_dirs;
-use crate::{diag, sandbox};
+use crate::{config, diag, sandbox};
 
 /// What to free, and from which project.
 #[derive(Deserialize)]
@@ -54,7 +54,17 @@ enum What {
     /// All that the homes of an app hold.
     Home { app: String },
     /// An app: its file, and its homes with all they hold.
-    App { app: String },
+    App { app: String, file: Shown },
+}
+
+/// What the page showed of the file of an app it asks to remove.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Shown {
+    /// Whether there was one, when what is stored was measured.
+    There(bool),
+    /// What it held, as [`super::api::Found::base`] says it.
+    Base(String),
 }
 
 impl What {
@@ -62,7 +72,7 @@ impl What {
     fn app(&self) -> Option<&str> {
         match self {
             What::Tools { app } => app.as_deref(),
-            What::Entry { app, .. } | What::Home { app } | What::App { app } => Some(app),
+            What::Entry { app, .. } | What::Home { app } | What::App { app, .. } => Some(app),
             What::Unused { .. } | What::Copies { .. } | What::Trees { .. } => None,
         }
     }
@@ -111,7 +121,11 @@ pub(super) fn clean(data_dir: &Path, runs: &Runs, args: &Clean) -> Answer {
         What::Home { app } => {
             prune_args(Taken::Everything(app), apply).map_err(|why| unfit(&why))?
         }
-        What::App { app } => purge_args(app).map_err(|why| unfit(&why))?,
+        What::App { app, file } => {
+            let line = purge_args(app).map_err(|why| unfit(&why))?;
+            as_shown(&project, app, file)?;
+            line
+        }
     };
     if let Some(app) = args.of.app().filter(|_| apply) {
         idle(data_dir, app)?;
@@ -158,6 +172,35 @@ fn as_listed(data_dir: &Path, project: &Path, trees: &[Tree]) -> Result<(), Resp
     Ok(())
 }
 
+/// Refuse to remove `app` unless its file is as it was `shown`: it is removed with the homes, and
+/// the person agreed to what the page said of it.
+fn as_shown(project: &Path, app: &str, shown: &Shown) -> Result<(), Response> {
+    let why = match shown {
+        Shown::Base(base) => {
+            let found = find(&Target::App { name: app.into() }, project)?;
+            return match *base == found.base {
+                true => Ok(()),
+                false => Err(changed_since()),
+            };
+        }
+        // Whether it is there, as the list of the apps says it and the command removes it: one that
+        // does not read, or that leads nowhere, is removed too.
+        Shown::There(there) => {
+            let path = config::profile_path(app);
+            match (
+                there,
+                path.is_some_and(|path| path.is_symlink() || path.exists()),
+            ) {
+                (true, false) => "has no file any more",
+                (false, true) => "has a file now, which would go too",
+                _ => return Ok(()),
+            }
+        }
+    };
+    let why = format!("`{app}` {why}: measure again");
+    Err(Response::refusal(409, &why))
+}
+
 /// Refuse to take `entry` from the homes of `app` unless it is in one of them: the command says
 /// nothing of a name none of them holds, or that leads out of them.
 fn held(data_dir: &Path, app: &str, entry: &str) -> Result<(), Response> {
@@ -190,6 +233,7 @@ mod tests {
 
     use serde_json::Value as Json;
 
+    use super::super::api::tests::Desk;
     use super::super::live::tests::registered;
     use super::super::runs::tests::Bench;
     use super::*;
@@ -227,6 +271,8 @@ mod tests {
 
     #[test]
     fn a_cleaning_is_the_command_asked_for_and_a_check_takes_nothing() {
+        // The apps of this machine are not the test's.
+        let _desk = Desk::new();
         let bench = Bench::new("echo \"$0\" \"$@\"; pwd");
         let dead = bench.tree_of(&bench.project().join("gone"));
         let trees = json!([{ "id": dead, "state": "dead" }]);
@@ -278,7 +324,7 @@ mod tests {
                 "app prune claude --drop .cache --yes",
             ),
             (
-                json!({ "what": "app", "app": "claude" }),
+                json!({ "what": "app", "app": "claude", "file": false }),
                 None,
                 "app rm claude --purge",
             ),
@@ -313,6 +359,62 @@ mod tests {
         assert_eq!(ended["run"]["came"], came);
     }
 
+    /// The file goes with the homes, whatever became of it since the page told of it.
+    #[test]
+    fn an_app_is_removed_as_the_page_showed_it() {
+        let (desk, bench) = (Desk::new(), Bench::new("echo run"));
+        let clean =
+            |file: &Json| bench.clean(false, json!({ "what": "app", "app": "demo", "file": file }));
+        let base = || {
+            let target = json!({ "kind": "app", "name": "demo" });
+            desk.get("document", json!({ "target": target }))["base"].clone()
+        };
+        let (status, refused) = clean(&json!(true));
+        assert_eq!(status, 409, "{refused}");
+        assert!(
+            refused["error"]
+                .to_string()
+                .contains("has no file any more")
+        );
+        let none = base();
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        for (file, why) in [
+            (json!(false), "`demo` has a file now"),
+            (none, "the file changed since"),
+        ] {
+            let (status, refused) = clean(&file);
+            assert_eq!(status, 409, "{refused}");
+            assert!(
+                refused["error"].as_str().unwrap().starts_with(why),
+                "{refused}"
+            );
+        }
+        let shown = base();
+        desk.write_global("apps/demo.toml", "cmd = \"other\"\n");
+        assert_eq!(clean(&shown).0, 409);
+        assert_eq!(bench.call("cleaning", json!({})).1["run"], Json::Null);
+        assert_eq!(clean(&base()).0, 200);
+        assert_eq!(bench.cleaned()["run"]["what"], "sbx app rm demo --purge");
+    }
+
+    /// The page that measures what is stored lists it, and it is what a person wants gone.
+    #[test]
+    fn an_app_whose_file_does_not_read_can_be_removed() {
+        for broken in ["bytes", "link"] {
+            let (desk, bench) = (Desk::new(), Bench::new("echo run"));
+            desk.write_global("apps/other.toml", "cmd = \"other\"\n");
+            let file = desk.config_dir().join("apps/demo.toml");
+            match broken {
+                "bytes" => std::fs::write(&file, b"cmd = \"\xff\"").unwrap(),
+                _ => std::os::unix::fs::symlink("/nonexistent/demo.toml", &file).unwrap(),
+            }
+            let of = json!({ "what": "app", "app": "demo", "file": true });
+            let (status, said) = bench.clean(false, of);
+            assert_eq!(status, 200, "{broken}: {said}");
+            bench.cleaned();
+        }
+    }
+
     #[test]
     fn what_names_nothing_that_can_be_cleaned_runs_nothing() {
         let bench = Bench::new("echo run");
@@ -334,7 +436,7 @@ mod tests {
                 "no app is named `--all`",
             ),
             (
-                json!({ "what": "app", "app": "../claude" }),
+                json!({ "what": "app", "app": "../claude", "file": false }),
                 "no app is named `../claude`",
             ),
             (
@@ -388,12 +490,15 @@ mod tests {
     /// What a session uses is not taken from under it, and can still be looked at.
     #[test]
     fn nothing_is_taken_from_an_app_that_runs() {
+        // The apps of this machine are not the test's.
+        let _desk = Desk::new();
         let bench = Bench::new("echo run");
         bench.home_with("demo", ".cache");
         bench.home_with("codex", ".cache");
         registered(&bench.data(), Path::new("/work/shop"));
         for what in ["tools", "entry", "home", "app"] {
-            let of = |app: &str| json!({ "what": what, "app": app, "entry": ".cache" });
+            let of =
+                |app: &str| json!({ "what": what, "app": app, "entry": ".cache", "file": false });
             let (status, refused) = bench.clean(false, of("demo"));
             assert_eq!(status, 409, "{what}: {refused}");
             let told = refused["error"].as_str().unwrap();

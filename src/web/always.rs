@@ -144,7 +144,11 @@ fn planned(launches: &Launches, allow: bool, asked: &Asked) -> Result<Json, Unsa
         return Err(Unsaved::because(format!("a launch there stops: {stop}")));
     }
     if asked.decided(&now, allow) {
-        return Ok(json!({ "already": true }));
+        let mut already = json!({ "already": true });
+        if let Some(rule) = asked.allowed_by(&now) {
+            already["rule"] = rule.into();
+        }
+        return Ok(already);
     }
 
     // The app's own table first, which reaches the fewest launches.
@@ -394,6 +398,32 @@ impl Asked {
         }
     }
 
+    /// The `allow` rule of `now` that lets all of these requests through.
+    fn allowed_by(&self, now: &Resolved) -> Option<String> {
+        let (
+            Asked::Requests {
+                proto,
+                host,
+                port,
+                each,
+            },
+            NetworkPolicy::Allowlist(egress),
+        ) = (self, &now.network)
+        else {
+            return None;
+        };
+        let mut rules = each.iter().map(|(method, path)| {
+            match decision(egress, *proto, (host, *port), path, method) {
+                Decision::AllowedBy(rule) => Some(rule.to_string()),
+                _ => None,
+            }
+        });
+        let first = rules.next()??;
+        rules
+            .all(|rule| rule.as_ref() == Some(&first))
+            .then_some(first)
+    }
+
     /// The `deny` rule that decides some of this in `now`.
     fn denied_by(&self, now: &Resolved) -> Option<String> {
         match self {
@@ -530,7 +560,12 @@ mod tests {
                 (200, json!({ "trusted": true, "stops": [], "notes": [] }))
             );
             assert_eq!(desk.trust_word(), "trusted");
-            assert_eq!(desk.plan(None, allow, &asked), json!({ "already": true }));
+            // What lets it through is told, for a session that was started without it.
+            let already = match allow {
+                true => json!({ "already": true, "rule": "https://api.test" }),
+                false => json!({ "already": true }),
+            };
+            assert_eq!(desk.plan(None, allow, &asked), already);
         }
         let text = std::fs::read_to_string(desk.config()).unwrap();
         assert!(text.contains("# kept"), "{text}");
@@ -545,6 +580,18 @@ mod tests {
         std::fs::write(desk.config(), since).unwrap();
         assert_eq!(desk.save(&plan).0, 409);
         assert_eq!(std::fs::read_to_string(desk.config()).unwrap(), since);
+    }
+
+    /// A session is given one rule, and it is to let all of them through.
+    #[test]
+    fn requests_that_no_single_rule_lets_through_name_none() {
+        let desk = Desk::new();
+        let rules = "allow = [\"{GET} api.test\", \"{POST} api.test\"]\n";
+        desk.approved(&format!("[network]\nmode = \"ask\"\n{rules}"));
+        let plan = |methods: &[&str]| desk.plan(None, true, &request(443, methods));
+        assert_eq!(plan(&["GET", "POST"]), json!({ "already": true }));
+        let one = json!({ "already": true, "rule": "{POST} https://api.test" });
+        assert_eq!(plan(&["POST"]), one);
     }
 
     /// An app reads its unscoped rules as its `default_methods`, so the host alone would have the
@@ -576,7 +623,7 @@ mod tests {
         assert_eq!(desk.save(&desk.plan(Some("demo"), true, &asked)).0, 200);
         assert_eq!(
             desk.plan(Some("demo"), true, &asked),
-            json!({ "already": true })
+            json!({ "already": true, "rule": "{*} https://api.test" })
         );
     }
 

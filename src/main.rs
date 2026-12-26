@@ -1659,7 +1659,9 @@ fn inherited_posture(
         return Inherited::Nothing;
     };
     // The app's own posture when a layer set one, else the baseline it runs under. A filtering
-    // posture is the one that reads rules at all: `none`/`shared` carry none.
+    // posture is the one that reads rules at all: `none`/`shared` carry none. `none` is told apart
+    // for an app: a table of the project that names no `mode` resolves to the `none` below it,
+    // where it filters over `shared`.
     match (&entry.network, &resolved.network) {
         (None, config::NetworkPolicy::Allowlist(baseline))
             if baseline.default_action() == allowlist::DefaultAction::Allow =>
@@ -1668,6 +1670,7 @@ fn inherited_posture(
         }
         (Some(config::NetworkPolicy::Allowlist(_)), _)
         | (None, config::NetworkPolicy::Allowlist(_)) => Inherited::FilteringPosture,
+        (Some(config::NetworkPolicy::Isolated), _) => Inherited::NoNetwork,
         _ => Inherited::Nothing,
     }
 }
@@ -1756,7 +1759,8 @@ fn rules_left(
 /// [`rules_left`] for the exec `rules` a learning run could not write
 /// ([`persist_learned_proc_rules`]). The posture comes first, since `sbx proc allow` takes a rule
 /// only under the one its list is live under, and a `--local` one is trusted in the same command,
-/// which the rules after it need.
+/// which the rules after it need. The `deny` rules of the layer below that this posture replaces
+/// come next, as the write would have taken them over ([`config::manage::learned_proc_left`]).
 fn learned_execs_left(
     why: &str,
     rules: &[String],
@@ -1768,12 +1772,22 @@ fn learned_execs_left(
         return why.to_string();
     }
     left_to_write(why, scope, app, base, |flags, local| {
-        let trusted = if local { " --trust" } else { "" };
+        use config::manage::{Scope, learned_proc_left};
+        let (scope, trusted) = match local {
+            true => (Scope::Local, " --trust"),
+            false => (Scope::Global, ""),
+        };
+        let file = base.and_then(|base| Some((base, egress_write_target(&scope, app, base).ok()?)));
+        let denied = file.map_or_else(Vec::new, |(base, (path, app_key, _))| {
+            learned_proc_left(&path, app_key, &proc_below(&scope, app, base))
+        });
+        let command = |verb: &str, rule: &String| {
+            let rule = config::view::shell_word(&diag::visible(rule));
+            format!("sbx proc {verb} {rule}{flags}")
+        };
         std::iter::once(format!("sbx config set proc.mode ask{flags}{trusted}"))
-            .chain(rules.iter().map(|rule| {
-                let rule = config::view::shell_word(&diag::visible(rule));
-                format!("sbx proc allow {rule}{flags}")
-            }))
+            .chain(denied.iter().map(|rule| command("deny", rule)))
+            .chain(rules.iter().map(|rule| command("allow", rule)))
             .collect()
     })
 }

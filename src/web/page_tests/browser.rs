@@ -64,8 +64,14 @@ pub(super) fn installed() -> Option<PathBuf> {
 
 impl Browser {
     /// Start the Chrome at `exe`, on an empty page. What it keeps of a person, which is nobody here,
-    /// goes in the folder `profile`.
-    pub(super) fn start(exe: &Path, profile: &Path) -> Self {
+    /// goes in the folder `profile`. It is given the server of the page `link` to talk to, and
+    /// nothing else.
+    pub(super) fn start(exe: &Path, profile: &Path, link: &str) -> Self {
+        let host = link.trim_start_matches("http://");
+        let host = host
+            .split([':', '/'])
+            .next()
+            .expect("a link names its host");
         let (reads, commands) = std::io::pipe().expect("a pipe");
         let (answers, writes) = std::io::pipe().expect("a pipe");
         let mut command = Command::new(exe);
@@ -82,9 +88,10 @@ impl Browser {
                 "--disable-gpu",
                 "--disable-sync",
                 "--password-store=basic",
-                // It is given the console to talk to, and nothing else.
-                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
             ])
+            .arg(format!(
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE {host}"
+            ))
             .arg(format!("--user-data-dir={}", profile.display()))
             .env("HOME", profile)
             .env("LANG", "C.UTF-8")

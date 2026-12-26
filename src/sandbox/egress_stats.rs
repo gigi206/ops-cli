@@ -710,7 +710,10 @@ fn take_compact_lock(egress_dir: &Path, operation: libc::c_int) -> Option<std::f
 ///
 /// Best-effort throughout. A session file that cannot be read or parsed is left where it is, and a
 /// group whose rollup cannot be written keeps its sources: the counters are worth more than the
-/// tidiness. A rollup that cannot be read answers for nothing, and the next fold writes it afresh.
+/// tidiness. So does a group whose rollup is there and cannot be read or parsed: written afresh, it
+/// would hold this pass's sessions and none of those it had folded before. `sbx net stats` names
+/// such a file ([`session_files`]).
+///
 /// The rollup is written *before* its sources are unlinked for that same reason — a pass that stops
 /// in between leaves the counters in two places rather than none. What that ordering costs is a
 /// source that survives its own unlink: it still answers for its counters, which the rollup has just
@@ -760,12 +763,17 @@ fn compact_with(
     }
     // Group the finished files by the project+app they belong to, carrying their parsed counters.
     let mut groups: BTreeMap<(String, Option<String>), Group> = BTreeMap::new();
-    for (_, path) in finished {
-        let Ok(contents) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Some(session) = parse(&contents) else {
-            continue;
+    let mut unread: Vec<PathBuf> = Vec::new();
+    for (name, path) in finished {
+        let session = match read_stats_file(&path) {
+            Ok(session) => session,
+            Err(e) => {
+                // One taken away since it was listed, by a reset, leaves nothing to keep.
+                if name.starts_with(ROLLUP_PREFIX) && e.kind() != io::ErrorKind::NotFound {
+                    unread.push(path);
+                }
+                continue;
+            }
         };
         groups
             .entry((session.project, session.app))
@@ -776,6 +784,9 @@ fn compact_with(
     let mut folded = Vec::new();
     for ((project, app), sources) in groups {
         let target = egress_dir.join(rollup_name(&project, app.as_deref()));
+        if unread.contains(&target) {
+            continue;
+        }
         // A group that is already exactly its own rollup has nothing to fold; re-writing it every
         // pass would be churn for no change.
         if sources.len() == 1 && sources[0].0 == target {
@@ -885,6 +896,18 @@ fn write_stats_file(target: &Path, tmp_suffix: &str, body: &str, durable: bool) 
     result
 }
 
+/// Read one stats file. One that says no project is an error like one that cannot be read: whose
+/// counters it holds is not known.
+fn read_stats_file(path: &Path) -> io::Result<SessionStats> {
+    parse(&std::fs::read_to_string(path)?).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "it does not say which project it counts for, and nothing sbx does repairs it (delete \
+             it to do without it)",
+        )
+    })
+}
+
 /// The stat files, or the directory holding them, that a pass could not get through, each with why.
 /// What such a file counts, and for which project, is not known, so a caller names it rather than
 /// give a total, or a reset, as whole.
@@ -892,8 +915,8 @@ pub(crate) type Missed = Vec<(PathBuf, io::Error)>;
 
 /// The session-stat files under an egress directory (`stats-*`, excluding the `.tmp.*` flush
 /// intermediates) that are for `project` (and `app`, when given), each parsed, and what could not
-/// be read. An absent directory holds none, a file gone since it was listed was folded or reset
-/// beside this read, and one with no header is not a stat file.
+/// be read ([`read_stats_file`]). An absent directory holds none, and a file gone since it was
+/// listed was folded or reset beside this read.
 fn session_files(
     egress_dir: &Path,
     project: &str,
@@ -927,13 +950,13 @@ fn session_files(
             continue;
         }
         let path = entry.path();
-        match std::fs::read_to_string(&path) {
-            Ok(contents) => found.extend(
-                parse(&contents)
-                    .filter(|s| s.project == project)
-                    .filter(|s| app.is_none_or(|want| s.app.as_deref() == Some(want)))
-                    .map(|session| (path, session)),
-            ),
+        match read_stats_file(&path) {
+            Ok(session) => {
+                let asked = app.is_none_or(|want| session.app.as_deref() == Some(want));
+                if session.project == project && asked {
+                    found.push((path, session));
+                }
+            }
             Err(e) => miss(path, e),
         }
     }
@@ -1158,6 +1181,29 @@ mod tests {
             aggregate(egress, "/p", None).hosts["api.example.com"].allow,
             7
         );
+    }
+
+    /// A rollup that does not read holds every session folded before, so a fold leaves it as it is,
+    /// and the sessions beside it, which still answer for themselves. Another project's folds.
+    #[test]
+    fn a_rollup_that_does_not_read_is_not_written_over() {
+        for held in [&b"\xff not text"[..], b"no statistics"] {
+            let dir = TmpDir::new();
+            let egress = dir.path();
+            session_file(egress, 1, 11, "/p", "api.example.com", 3);
+            compact(egress, true);
+            let rollup = egress.join(rollup_name("/p", None));
+            std::fs::write(&rollup, held).unwrap();
+            session_file(egress, 1, 12, "/p", "api.example.com", 4);
+            session_file(egress, 1, 13, "/q", "api.example.com", 5);
+            for prune in [false, true] {
+                assert_eq!(compact(egress, prune), [egress.join("stats-1-13")]);
+            }
+            assert_eq!(std::fs::read(&rollup).unwrap(), held);
+            let (tally, missed) = super::aggregate(egress, "/p", None);
+            assert_eq!(tally.hosts["api.example.com"].allow, 4);
+            assert!(matches!(&missed[..], [(path, _)] if *path == rollup));
+        }
     }
 
     /// A source the fold cannot unlink is still on disk, and every consumer sums the files it finds
@@ -1577,13 +1623,21 @@ mod tests {
         write();
         let unreadable = dir.path().join("stats-2");
         std::fs::create_dir(&unreadable).unwrap();
-        let named = |missed: Missed| missed.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
+        // One that says no project may be this one's.
+        let damaged = dir.path().join("stats-4");
+        std::fs::write(&damaged, "h.test\t5\t0\t0\n").unwrap();
+        let unread = vec![unreadable, damaged];
+        let named = |missed: Missed| {
+            let mut named: Vec<_> = missed.into_iter().map(|(path, _)| path).collect();
+            named.sort();
+            named
+        };
 
         let (tally, missed) = super::aggregate(dir.path(), "/p", None);
         assert_eq!(tally.hosts["h.test"].allow, 2);
-        assert_eq!(named(missed), std::slice::from_ref(&unreadable));
+        assert_eq!(named(missed), unread);
         let (removed, missed) = reset(dir.path(), "/p", None);
-        assert_eq!((removed, named(missed)), (1, vec![unreadable]));
+        assert_eq!((removed, named(missed)), (1, unread));
 
         // The directory itself is named when it cannot be listed, and an absent one is empty.
         let (tally, missed) = super::aggregate(&dir.path().join("stats-3"), "/p", None);

@@ -364,7 +364,10 @@ read as a repository: asked about one, git answers as if nothing were configured
 leave the hooks directory and the includes it names unprotected (a configuration your git cannot
 parse refuses the launch too, wherever the repository lies, since what git reads there is then
 not known). Such a file cannot be held before it exists, so sbx names any
-that appeared once the cage has exited. A repository below the project's root that is no
+that appeared once the cage has exited, and so it does what git would take for a repository beside
+`.git`, which it reads once the cage has broken `.git/HEAD`. While the cage runs, nothing keeps your
+own git from reading them: [ask it from a
+cage](../configuration/fs#read-only-without-an-entry-the-project-config-and-git) meanwhile. A repository below the project's root that is no
 submodule, one the cage plants in a subdirectory or an ignored clone already there, is not held
 either: sbx names each whose configuration or hooks changed during the session, or that was
 moved there, once the cage has exited ([below the root](../configuration/fs#read-only-without-an-entry-the-project-config-and-git)).

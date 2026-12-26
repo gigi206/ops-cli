@@ -519,7 +519,7 @@ Of the secret sources in the project, a `sops` file is decrypted only as the byt
 | `src/sandbox/caller.rs` | the command lines, socket tables and executables of the cage's processes, to name the program behind a connection | a secret with `by`, or `[network.reserve]` |
 | `src/cli/proc.rs`, `src/observe.rs` | the command lines of the cage's processes | `sbx proc ls`, `sbx proc live` |
 | `src/sandbox/inspect.rs`, `src/cli/app.rs`, `src/sandbox/projects.rs` | the app homes and install pools, their tools and their entries | `sbx app show`, `sbx app list`, `sbx projects show`, `sbx web` |
-| `src/web/http.rs`, `auth.rs`, `src/sandbox/proxy/wire.rs` | the requests that reach its loopback port, which a cage on `network = "shared"` can make too: the head is parsed and the body received, up to 4 MiB, and without a session the only body parsed is the JSON that carries a link's ticket | `sbx web` |
+| `src/web/http.rs`, `auth.rs`, `waiting.rs`, `src/sandbox/proxy/wire.rs` | the requests that reach its loopback port, which a cage on `network = "shared"` can make too: the head is parsed, up to 1 MiB, and the body is received from a session alone, up to 4 MiB, but for the JSON of at most 1 KiB that carries a link's ticket | `sbx web` |
 | `src/web/live.rs`, `src/web/always.rs`, `src/web/journal.rs`, `src/sandbox/control/`, `src/sandbox/proc_control.rs` | the requests and the programs a session has parked and the events its feeds hold, whose hosts, paths and names the cage chose, and the command lines of its processes | `sbx web`, `sbx net pending`, `sbx proc pending` |
 
 ### In what reads an earlier session's work
@@ -573,7 +573,8 @@ foreground session, through a terminal or in `sbx session logs`. Your terminal r
 bytes, not sbx. What the egress proxy writes to its standard error is not among them: the
 supervisor relays it a line at a time, with control characters, the characters that reorder a
 line and the Unicode line and paragraph separators replaced, to the terminal of a foreground
-session or to the log of a detached one. The capture tap's standard error is a pipe of its own
+session or to the log of a detached one. What the commands of a `[distro] run` list print while
+the image is built is relayed the same way. The capture tap's standard error is a pipe of its own
 rather than the session's terminal; when the tap does not come up, what it wrote there is
 quoted, cleaned the same way, in the warning that says so. sbx's own diagnostics (the `sbx: …`
 lines on standard error) quote values sbx did not write, such as a path the cage chose, a

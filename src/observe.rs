@@ -11,16 +11,75 @@
 //! renderers are pure over an injected process table, so they are unit-tested
 //! without touching `/proc`; only [`read_proc_table`] does I/O.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 
 /// One process in a cage's tree: host-side pid, `comm`, argv, and its children.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ProcNode {
     pub(crate) pid: u32,
     pub(crate) comm: String,
-    pub(crate) args: Vec<String>,
+    #[serde(flatten)]
+    pub(crate) cmdline: Cmdline,
     pub(crate) children: Vec<ProcNode>,
 }
+
+/// The arguments of a process, as many of them as were read ([`Cmdline::read`]).
+///
+/// They are kept as the one text the kernel gives, and told apart when they are shown. A process
+/// chooses how many it has, and one by one they take some twenty times the room.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Cmdline {
+    #[serde(rename = "args", serialize_with = "one_by_one")]
+    raw: Vec<u8>,
+    /// Whether the process has more than was read.
+    pub(crate) cut: bool,
+}
+
+/// The arguments `raw` holds, as a list.
+fn one_by_one<S: serde::Serializer>(raw: &[u8], to: S) -> Result<S::Ok, S::Error> {
+    to.collect_seq(arguments(raw))
+}
+
+impl Cmdline {
+    /// The first `most` bytes of `/proc/<pid>/cmdline`. Empty for a kernel thread or a process whose
+    /// command line is unreadable, which is then shown by its `comm`.
+    pub(crate) fn read(pid: u32, most: usize) -> Self {
+        let mut raw = Vec::new();
+        let read = std::fs::File::open(format!("/proc/{pid}/cmdline"))
+            .and_then(|file| file.take(most as u64 + 1).read_to_end(&mut raw));
+        if read.is_err() {
+            return Self::default();
+        }
+        let cut = raw.len() > most;
+        raw.truncate(most);
+        raw.shrink_to_fit();
+        Cmdline { raw, cut }
+    }
+
+    pub(crate) fn args(&self) -> Vec<String> {
+        argv_of(&self.raw)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(args: &[&str]) -> Self {
+        let raw = args.iter().flat_map(|arg| [arg.as_bytes(), b"\0"].concat());
+        Cmdline {
+            raw: raw.collect(),
+            cut: false,
+        }
+    }
+}
+
+/// The most bytes read of the command line of each process. They are more than a view shows of one,
+/// whatever its characters ([`crate::sandbox::SANITIZED_CHARS`], of four bytes each at most), so
+/// what is cut here is cut there too.
+const CMDLINE_SHOWN: usize = 4 * (crate::sandbox::SANITIZED_CHARS + 1);
+
+/// How many bytes past [`CMDLINE_SHOWN`] the command lines of a table hold together, for a reader
+/// that wants them whole. A machine has a handful that long, and a cage can have thousands.
+const CMDLINES_WHOLE: usize = 16 * 1024 * 1024;
 
 /// A flat process-table row: the parent pid, `comm`, and argv. Kept separate
 /// from [`ProcNode`] so the tree builder is a pure function of an injectable
@@ -29,7 +88,7 @@ pub(crate) struct ProcNode {
 pub(crate) struct ProcInfo {
     pub(crate) ppid: u32,
     pub(crate) comm: String,
-    pub(crate) args: Vec<String>,
+    pub(crate) cmdline: Cmdline,
 }
 
 /// A built tree, and what did not fit in it.
@@ -48,14 +107,13 @@ pub(crate) struct ProcTree {
 ///
 /// The walk is recursive, and its depth is the cage's to choose: a process tree is as deep as the
 /// chain of `fork`s that made it, bounded only by the cgroup's `pids.max` (16384). Measured on this
-/// host, `build_tree` followed by `render_human` and `to_json` overflows between 4000 and 8000 on
-/// the 8 MiB stack a main thread gets, and between 1000 and 1500 on the 2 MiB a spawned thread
-/// gets. A ceiling well under the lower of the two is what keeps `sbx proc ls` from being a way for
-/// the thing it observes to end it.
+/// host, `build_tree` followed by `render_human` and [`document`] overflows between 3000 and 4000 on
+/// the 2 MiB stack a spawned thread gets. A ceiling well under that is what keeps `sbx proc ls` from
+/// being a way for the thing it observes to end it.
 ///
 /// 256 is far above any real tree — a shell running `make` running `cc` running `ld` is under ten —
-/// and roughly a quarter of the smallest measured limit, so the margin holds on a host with a
-/// tighter `ulimit -s` than this one. What is cut is reported rather than dropped.
+/// and less than a tenth of the measured limit, so the margin holds on a host with a tighter
+/// `ulimit -s` than this one. What is cut is reported rather than dropped.
 pub(crate) const MAX_DEPTH: usize = 256;
 
 /// Build the tree rooted at `root` from a flat table. Pure. Children are ordered
@@ -107,7 +165,7 @@ fn node(
     Some(ProcNode {
         pid,
         comm: info.comm.clone(),
-        args: info.args.clone(),
+        cmdline: info.cmdline.clone(),
         children,
     })
 }
@@ -134,8 +192,14 @@ fn count_below(pid: u32, kids: &BTreeMap<u32, Vec<u32>>, visited: &mut BTreeSet<
 }
 
 /// Read `/proc` into a flat process table (host pid-space). Best-effort: an
-/// entry that races away mid-read is simply skipped.
+/// entry that races away mid-read is simply skipped. Each command line is read as far as a view
+/// shows it ([`CMDLINE_SHOWN`]).
 pub(crate) fn read_proc_table() -> BTreeMap<u32, ProcInfo> {
+    table_with(0)
+}
+
+/// [`read_proc_table`], the command lines longer than a view shows sharing `room` more bytes.
+fn table_with(mut room: usize) -> BTreeMap<u32, ProcInfo> {
     let mut table = BTreeMap::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return table;
@@ -157,15 +221,27 @@ pub(crate) fn read_proc_table() -> BTreeMap<u32, ProcInfo> {
         let comm = crate::session::proc_text(format!("/proc/{pid}/comm"))
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
-        let args = read_cmdline(pid);
-        table.insert(pid, ProcInfo { ppid, comm, args });
+        let cmdline = Cmdline::read(pid, CMDLINE_SHOWN + room);
+        room -= cmdline.raw.len().saturating_sub(CMDLINE_SHOWN);
+        table.insert(
+            pid,
+            ProcInfo {
+                ppid,
+                comm,
+                cmdline,
+            },
+        );
     }
     table
 }
 
-/// The process tree of the cage rooted at `root_pid`, read live from `/proc`.
-pub(crate) fn tree(root_pid: u32) -> Option<ProcTree> {
-    build_tree(&read_proc_table(), root_pid)
+/// The process tree of the cage rooted at `root_pid`, read live from `/proc`, its command lines
+/// `whole` or as far as a view shows them.
+pub(crate) fn tree(root_pid: u32, whole: bool) -> Option<ProcTree> {
+    build_tree(
+        &table_with(if whole { CMDLINES_WHOLE } else { 0 }),
+        root_pid,
+    )
 }
 
 /// Whether `comm` is the name of a program that sets a launch up around its command: bubblewrap,
@@ -210,11 +286,13 @@ pub(crate) fn own(
     let mut own = BTreeSet::from([root]);
     let mut stack = vec![root];
     while let Some(parent) = stack.pop() {
-        let of_parent = table.get(&parent).map(|info| &info.args);
+        let of_parent = table.get(&parent).map(|info| &info.cmdline);
         for &pid in kids.get(&parent).into_iter().flatten() {
             let info = &table[&pid];
-            let helper = info.args.get(1).is_some_and(|verb| verb.starts_with("__"));
-            let forked = !info.args.is_empty() && of_parent == Some(&info.args);
+            let mut args = arguments(&info.cmdline.raw);
+            let some = args.next().is_some();
+            let helper = args.next().is_some_and(|verb| verb.starts_with("__"));
+            let forked = some && of_parent == Some(&info.cmdline);
             let of_launch = is_plumbing(&info.comm) || ((helper || forked) && same_file(pid));
             if of_launch && own.insert(pid) {
                 stack.push(pid);
@@ -243,13 +321,6 @@ fn parse_ppid(stat: &str) -> Option<u32> {
     after.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// The argv of `pid` from `/proc/<pid>/cmdline` ([`argv_of`]). Empty for a kernel
-/// thread or a process whose cmdline is unreadable — the renderer falls back to
-/// `comm` there.
-fn read_cmdline(pid: u32) -> Vec<String> {
-    std::fs::read(format!("/proc/{pid}/cmdline")).map_or_else(|_| Vec::new(), |raw| argv_of(&raw))
-}
-
 /// The arguments a `/proc/<pid>/cmdline` holds, each ended by a NUL. Pure.
 ///
 /// An empty argument is kept where it stands: `grep "" file` and `grep file` are two commands. The
@@ -257,13 +328,15 @@ fn read_cmdline(pid: u32) -> Vec<String> {
 /// title over its own argv leaves the rest of it as NULs, and those are no arguments. So an empty
 /// argument at the very end of a command is not told from them, and is the one that does not show.
 pub(crate) fn argv_of(raw: &[u8]) -> Vec<String> {
-    let Some(last) = raw.iter().rposition(|&b| b != 0) else {
-        return Vec::new();
-    };
-    raw[..=last]
-        .split(|&b| b == 0)
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect()
+    arguments(raw).map(Cow::into_owned).collect()
+}
+
+/// [`argv_of`], one at a time.
+fn arguments(raw: &[u8]) -> impl Iterator<Item = Cow<'_, str>> {
+    let last = raw.iter().rposition(|&b| b != 0);
+    last.into_iter()
+        .flat_map(|last| raw[..=last].split(|&b| b == 0))
+        .map(String::from_utf8_lossy)
 }
 
 /// A process as one line of text: its arguments joined by a space, an empty one written `''` so that
@@ -314,7 +387,7 @@ pub(crate) struct TreeLine {
 /// whatever the process set, and `comm` is 16 bytes `prctl(PR_SET_NAME)` accepts without inspecting
 /// them. A newline in either would put a second line in this view under a pid and an indent the
 /// process chose, and an escape would drive the terminal reading it. The same treatment the exec and
-/// filesystem feeds give their own free-form field, through the same definition; `to_json` needs
+/// filesystem feeds give their own free-form field, through the same definition; [`document`] needs
 /// none, since the serialiser escapes what it emits.
 pub(crate) fn lines(tree: &ProcTree) -> Vec<TreeLine> {
     let mut out = Vec::new();
@@ -324,7 +397,7 @@ pub(crate) fn lines(tree: &ProcTree) -> Vec<TreeLine> {
 
 /// The lines of `n` and of what it started, for [`lines`].
 fn push_lines(n: &ProcNode, depth: usize, out: &mut Vec<TreeLine>) {
-    let cmd = crate::sandbox::sanitize(&command_line(&n.comm, &n.args));
+    let cmd = crate::sandbox::sanitize(&command_line(&n.comm, &n.cmdline.args()));
     out.push(TreeLine {
         depth,
         pid: n.pid,
@@ -335,17 +408,22 @@ fn push_lines(n: &ProcNode, depth: usize, out: &mut Vec<TreeLine>) {
     }
 }
 
-/// Serialise the tree for `--json` consumers.
+/// The JSON document a `--json` view gives of `tree`, the tree of `session`: the count of what did
+/// not fit is a sibling of the tree, zero for every one that fits.
 ///
-/// Takes the node rather than the [`ProcTree`] so the shape under `.tree` is the one already
-/// published: the count of what did not fit is a sibling of that key, written by the caller, and
-/// adding it here would have moved every field a consumer reads one level down.
-pub(crate) fn to_json(n: &ProcNode) -> serde_json::Value {
-    serde_json::json!({
-        "pid": n.pid,
-        "comm": n.comm,
-        "args": n.args,
-        "children": n.children.iter().map(to_json).collect::<Vec<_>>(),
+/// Written out as it is walked: a value of it whole takes many times the room of its text, and the
+/// cage chooses how much there is of it.
+pub(crate) fn document(session: serde_json::Value, tree: &ProcTree) -> serde_json::Result<String> {
+    #[derive(serde::Serialize)]
+    struct Document<'a> {
+        session: serde_json::Value,
+        tree: &'a ProcNode,
+        deeper: usize,
+    }
+    serde_json::to_string(&Document {
+        session,
+        tree: &tree.root,
+        deeper: tree.deeper,
     })
 }
 
@@ -367,7 +445,7 @@ mod tests {
         ProcInfo {
             ppid,
             comm: comm.to_string(),
-            args: args.iter().map(|s| s.to_string()).collect(),
+            cmdline: Cmdline::of(args),
         }
     }
 
@@ -399,12 +477,15 @@ mod tests {
         let node = |args: &[u8]| ProcNode {
             pid: 7,
             comm: "grep".to_string(),
-            args: argv_of(args),
+            cmdline: Cmdline {
+                raw: args.to_vec(),
+                cut: false,
+            },
             children: Vec::new(),
         };
         let kept = node(b"grep\0\0file\0");
         assert_eq!(
-            to_json(&kept)["args"],
+            serde_json::to_value(&kept).unwrap()["args"],
             serde_json::json!(["grep", "", "file"])
         );
         let mut shown = Vec::new();
@@ -412,6 +493,44 @@ mod tests {
         push_lines(&node(b""), 0, &mut shown);
         let shown: Vec<&str> = shown.iter().map(|line| line.command.as_str()).collect();
         assert_eq!(shown, ["grep '' file", "[grep]"]);
+    }
+
+    /// A process chooses how long its command line is, and a view shows the start of it: what is
+    /// held of one does not grow with it. A reader that wants them whole has them so, and is told of
+    /// one that is not.
+    #[test]
+    fn what_is_held_of_a_command_line_does_not_grow_with_it() {
+        let long = "x".repeat(100_000);
+        let mut children = [(); 2].map(|()| crate::testutil::waiting_with(&[&long]));
+        let pid = children[0].id();
+        let held = |table: BTreeMap<u32, ProcInfo>| table[&pid].cmdline.clone();
+        let shown = held(read_proc_table());
+        assert_eq!((shown.raw.len(), shown.cut), (CMDLINE_SHOWN, true));
+        assert_eq!(shown.args()[..2], ["sh", "-c"]);
+        let whole = held(table_with(CMDLINES_WHOLE));
+        assert_eq!((whole.args()[4].len(), whole.cut), (long.len(), false));
+        // The room is one for all of them.
+        let some = table_with(1000);
+        assert!(children.iter().all(|child| some[&child.id()].cmdline.cut));
+        let past = |info: &ProcInfo| info.cmdline.raw.len().saturating_sub(CMDLINE_SHOWN);
+        assert_eq!(some.values().map(past).sum::<usize>(), 1000);
+        let told = tree(pid, true).unwrap();
+        let told: serde_json::Value =
+            serde_json::from_str(&document(serde_json::json!({ "pid": pid }), &told).unwrap())
+                .unwrap();
+        assert_eq!(told["tree"]["args"][4], long.as_str());
+        assert_eq!(
+            (
+                &told["tree"]["cut"],
+                &told["deeper"],
+                &told["session"]["pid"]
+            ),
+            (&false.into(), &0.into(), &pid.into())
+        );
+        for child in &mut children {
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        }
     }
 
     #[test]
@@ -647,7 +766,7 @@ mod tests {
             (1, info(0, "root", &["root"])),
             (2, info(1, "kid", &["kid", "arg"])),
         ]);
-        let j = to_json(&build_tree(&t, 1).unwrap().root);
+        let j = serde_json::to_value(&build_tree(&t, 1).unwrap().root).unwrap();
         assert_eq!(j["pid"], 1);
         assert_eq!(j["children"][0]["pid"], 2);
         assert_eq!(j["children"][0]["args"][1], "arg");
@@ -684,18 +803,18 @@ mod tests {
         let execed = |n: &ProcNode| {
             n.children
                 .first()
-                .and_then(|c| c.args.first())
+                .and_then(|c| c.cmdline.args().into_iter().next())
                 .is_some_and(|a| a.contains("sleep"))
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         let found = loop {
-            if let Some(t) = tree(root_pid)
+            if let Some(t) = tree(root_pid, false)
                 && execed(&t.root)
             {
                 break Some(t);
             }
             if Instant::now() >= deadline {
-                break tree(root_pid);
+                break tree(root_pid, false);
             }
             std::thread::sleep(Duration::from_millis(20));
         };
@@ -704,11 +823,12 @@ mod tests {
         assert_eq!(node.children.len(), 1, "the shell should have one child");
         assert!(
             node.children[0]
-                .args
+                .cmdline
+                .args()
                 .first()
                 .is_some_and(|a| a.contains("sleep")),
             "child is the sleep: {:?}",
-            node.children[0].args
+            node.children[0].cmdline.args()
         );
 
         // The `sleep` first: killed after the shell, it would be left to a subreaper for its 30 s.

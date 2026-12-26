@@ -2099,24 +2099,30 @@ fn handle(stream: UnixStream, dispatch: &dyn Fn(&str) -> Option<String>) -> io::
 /// Map a control command to its response. `LIST` returns one `pending …` line per parked request
 /// then `ok`; `ALLOW <seq>`/`DENY <seq>` answer every parked request to that request's destination
 /// (its `host:port/path` — identical retries are one decision; a trailing `session` token also
-/// remembers it as a manual rule), replying `ok host=<host> count=<n>` or `err not-found`;
+/// remembers it as a manual rule, and `for=<seconds>` as one held for that long), replying
+/// `ok host=<host> count=<n>` or `err not-found`. The reply to `for=` ends with how the rule is
+/// held, `for=<seconds>`, or `session` for one that was already held until the session ends;
 /// `ALLOW *`/`DENY *` drain *every* parked request, replying one
 /// `answered host=<host> port=<port> method=<method>` line each then `ok` (the `session` token
-/// remembers each); `REMEMBER ALLOW|DENY|MUTE <rule>` loads a
+/// remembers each, and `for=` is a bad request); `REMEMBER ALLOW|DENY|MUTE <rule>` loads a
 /// proactive `--session` rule into the overlay (`ok`, or `err bad-request` for an
-/// unclassifiable/absent rule), which the proxy folds into its effective policy. Every verb that
-/// remembers a rule replies [`UNCONFIRMED`] instead when the proxy did not confirm it holds it, and
-/// an answer that was to remember then answers nothing; one whose request timed out while its rule
-/// was being confirmed keeps the rule and replies `ok host=<host> count=0`. `RULES` returns the
-/// session's manual rules (`manual allow|deny <rule>` lines) then `ok`. `LOG` returns the recent
-/// egress events (a `dropped=` line when a `--follow` cursor fell behind the ring, a `head=`
-/// cursor, then one `event …` line each) then `ok`; `LOG after=<seq>` returns only events past that
-/// cursor, and a `follow=<pid>:<ms>` token names a `--follow` reader and its poll interval
-/// ([`LogRing::followed`]). `TRAFFIC` says how much of each exchange the session captures (a
-/// `captures=` line), and `TRAFFIC <seq>` what it has of the one logged as `seq` as well (a
-/// `traffic=` line, then its `cap` lines). `path` is emitted last on a `pending`/`event` line so a
-/// query string's `=` cannot be mistaken for a field separator (the reader splits each token on its
-/// first `=`).
+/// unclassifiable/absent rule), which the proxy folds into its effective policy, and
+/// `REMEMBER FOR <seconds> ALLOW|DENY <rule>` one held for that long ([`KEPT`] when it is already
+/// held until the session ends). Every verb that remembers a rule replies [`UNCONFIRMED`] instead
+/// when the proxy did not confirm it holds it, and an answer that was to remember then answers
+/// nothing; one whose request timed out while its rule was being confirmed keeps the rule and
+/// replies `ok host=<host> count=0`. `RULES` returns the session's manual rules
+/// (`manual allow|deny|mute <rule>` lines, each held for a time after a [`given::LEFT`] line that
+/// says what is left of it) then `ok`. `LOG` returns the recent egress events (a `dropped=` line
+/// when a `--follow` cursor fell behind the ring, a `head=` and an `amended=` cursor, then one
+/// `event …` line each and what is known of it) then `ok`; `LOG after=<seq>` returns only events
+/// past that cursor, with `amended=<seq>` those completed since and with `noted=<seq>` those whose
+/// line changed in any view ([`Amended`]), and a `follow=<pid>:<ms>` token names a `--follow`
+/// reader and its poll interval ([`LogRing::followed`]). `TRAFFIC` says how much of each exchange
+/// the session captures (a `captures=` line), and `TRAFFIC <seq>` what it has of the one logged as
+/// `seq` as well (a `traffic=` line, then its `cap` lines). `path` is emitted last on a
+/// `pending`/`event` line so a query string's `=` cannot be mistaken for a field separator (the
+/// reader splits each token on its first `=`).
 ///
 /// The transparent-capture tap's reports are not verbs of this socket: they arrive on the tap's own
 /// ([`report`]), and here they are a bad request like any other unknown word.

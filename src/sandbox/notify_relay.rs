@@ -59,12 +59,13 @@
 //!   daemon persist or execute, or one that decides something the arguments above were held to,
 //!   where the question stops being size.
 //! - **Insistence.** Two fields ask the desktop to keep a toast on screen until a person clicks it
-//!   away: `urgency = critical` and `expire_timeout = 0`. Neither is something sbx sends for its
-//!   own announcements — [`super::notify_sink`] writes the reason, that a toast which must be
-//!   dismissed by hand, repeated, is what makes a person turn notifications off — so neither is
-//!   something a cage may ask for through this relay. The urgency hint is dropped at `critical` and
-//!   `0` becomes the daemon's own default ([`capped_urgency`], [`relayed_expire_timeout`]); a lower
-//!   urgency and a finite lifetime are the ordinary case and cross untouched.
+//!   away: `urgency = critical` and `expire_timeout = 0`, and an expiry of days asks the same.
+//!   Neither is something sbx sends for its own announcements — [`super::notify_sink`] writes the
+//!   reason, that a toast which must be dismissed by hand, repeated, is what makes a person turn
+//!   notifications off — so neither is something a cage may ask for through this relay. The urgency hint is dropped at `critical` and
+//!   `0` becomes the daemon's own default ([`capped_urgency`], [`relayed_expire_timeout`]), as an
+//!   expiry past [`EXPIRY_MAX`] does; a lower urgency and a shorter lifetime are the ordinary case
+//!   and cross untouched.
 //! - **Other applications' notifications.** `Notify`'s `replaces_id` and `CloseNotification` are
 //!   checked against the ids the host daemon actually returned for this cage's own calls
 //!   ([`OwnedIds`]), so the cage can neither overwrite nor dismiss a notification it never raised,
@@ -606,9 +607,13 @@ const RELAYED_HINTS: &[&str] = &[
     "y",
 ];
 
-/// The in-band pixel hints, which carry an image as `(iiibiiay)` and cross whole: the one structured
-/// value a relayed hint may have.
+/// The in-band pixel hints, which carry an image ([`IMAGE_DATA`]) and cross whole: the one
+/// structured value a relayed hint may have.
 const PIXEL_HINTS: &[&str] = &["image-data", "image_data", "icon_data"];
+
+/// The signature of an image's pixels: width, height, row stride, whether there is an alpha channel,
+/// bits per sample, channels, and the bytes. Of what it holds, nothing is text.
+const IMAGE_DATA: &str = "(iiibiiay)";
 
 /// The capabilities of the host daemon a caged app is told of: the ones whose feature works through
 /// the relay.
@@ -691,15 +696,24 @@ fn capped_urgency(mut hints: HashMap<String, OwnedVariant>) -> HashMap<String, O
     hints
 }
 
+/// The longest expiry a caged app may ask for, in milliseconds: a minute, several times what a
+/// desktop keeps a toast on screen for on its own.
+const EXPIRY_MAX: i32 = 60_000;
+
 /// The expiry a relayed notification is forwarded with.
 ///
 /// `0` means "never expires" in the specification, which is the other way to pin a toast on screen,
-/// and it arrives from the cage. It becomes `-1`, "let the daemon decide", which is what
-/// [`crate::sandbox::notify_sink`] sends for sbx's own toasts. Every other value is a finite
-/// lifetime the app chose and goes through: a notification that expires on its own is the ordinary
-/// case this exists to keep working.
+/// and it arrives from the cage. One past [`EXPIRY_MAX`] keeps the toast there for as long as the
+/// app likes, up to weeks. Both become `-1`, "let the daemon decide", which is what
+/// [`crate::sandbox::notify_sink`] sends for sbx's own toasts. Every other value is a lifetime the
+/// app chose and goes through: a notification that expires on its own is the ordinary case this
+/// exists to keep working.
 fn relayed_expire_timeout(asked: i32) -> i32 {
-    if asked == 0 { -1 } else { asked }
+    if asked == 0 || asked > EXPIRY_MAX {
+        -1
+    } else {
+        asked
+    }
 }
 
 /// The application name a relayed notification is announced under: [`RELAYED_BY`], then whatever the
@@ -821,11 +835,11 @@ impl Served {
     }
 
     /// The hints of [`RELAYED_HINTS`] that cross, by the type of their value: a string, redacted
-    /// like the summary; a number or a boolean, which carries no text; and the in-band pixel hints
-    /// ([`PIXEL_HINTS`]),
-    /// whose structure holds an image and not words. Anything else — an array, a dictionary, a
-    /// variant wrapping a string, an object path — is dropped: each is a place a credential could
-    /// ride past a redaction that reads strings alone, and no hint of the specification is one.
+    /// like the summary; a number or a boolean, which carries no text; and under the name of an
+    /// in-band pixel hint ([`PIXEL_HINTS`]), an image and nothing else. Anything else — an array, a
+    /// dictionary, a variant wrapping a string, an object path — is dropped: each is a place a
+    /// credential could ride past a redaction that reads strings alone, and no hint of the
+    /// specification is one.
     fn redacted_hints(
         &self,
         hints: HashMap<String, OwnedVariant>,
@@ -836,7 +850,7 @@ impl Served {
             .filter(|(name, _)| RELAYED_HINTS.contains(&name.as_str()))
             .filter_map(|(name, value)| {
                 if PIXEL_HINTS.contains(&name.as_str()) {
-                    return Some((name, value));
+                    return (value.value_signature() == IMAGE_DATA).then_some((name, value));
                 }
                 match &*value {
                     Variant::Str(text) => {
@@ -1537,7 +1551,8 @@ async fn relay(
                         }
                     }
                     Some(None) => {}
-                    None => break,
+                    // The host's bus went, and nothing dials it again.
+                    None => return Err("the host's session bus closed the connection".into()),
                 }
             }
         }
@@ -1942,7 +1957,8 @@ mod tests {
     fn a_credential_in_the_identity_fields_or_a_hint_does_not_reach_the_host_daemon() {
         let host = FakeHost::default();
         let with_secret = served_with_needle(&host, "gh_token", "ghp-abcdefghij");
-        let string = |s: &str| zbus::Variant::from(s).try_to_owned().unwrap();
+        let owned = |value: zbus::Variant| value.try_to_owned().unwrap();
+        let string = |s: &str| owned(zbus::Variant::from(s));
         let wrapped = zbus::Variant::Variant(Box::new(zbus::Variant::from("ghp-abcdefghij")))
             .try_to_owned()
             .unwrap();
@@ -1955,6 +1971,12 @@ mod tests {
             ("x".to_string(), wrapped),
             ("y".to_string(), listed),
             ("transient".to_string(), OwnedVariant::from(true)),
+            ("image-data".to_string(), string("ghp-abcdefghij")),
+            ("image_data".to_string(), owned(("ghp-abcdefghij",).into())),
+            (
+                "icon_data".to_string(),
+                owned((1i32, 1i32, 4i32, true, 8i32, 4i32, vec![0u8; 4]).into()),
+            ),
         ]);
         notify_as(
             &with_secret,
@@ -1977,6 +1999,12 @@ mod tests {
             call.hints.keys().collect::<Vec<_>>()
         );
         assert!(call.hints.contains_key("transient"), "a boolean crosses");
+        assert!(
+            !call.hints.contains_key("image-data") && !call.hints.contains_key("image_data"),
+            "what is no image does not cross under an image's name: {:?}",
+            call.hints.keys().collect::<Vec<_>>()
+        );
+        assert!(call.hints.contains_key("icon_data"), "an image crosses");
     }
 
     /// The one-line fields cannot forge a second line, and the body keeps its own line breaks
@@ -2732,11 +2760,16 @@ mod tests {
         // `0` is the specification's "never expires", and becomes the daemon's own default.
         assert_eq!(relayed_expire_timeout(0), -1);
         assert_eq!(relayed_expire_timeout(-1), -1);
-        assert_eq!(
-            relayed_expire_timeout(5000),
-            5000,
-            "a finite lifetime the app chose is the ordinary case, and goes through"
-        );
+        for ordinary in [5000, EXPIRY_MAX] {
+            assert_eq!(
+                relayed_expire_timeout(ordinary),
+                ordinary,
+                "a finite lifetime the app chose is the ordinary case, and goes through"
+            );
+        }
+        for pinned in [EXPIRY_MAX + 1, i32::MAX] {
+            assert_eq!(relayed_expire_timeout(pinned), -1, "{pinned}");
+        }
     }
 
     /// The identity fields are bounded like every other field the cage chooses.
@@ -3001,6 +3034,34 @@ mod tests {
         });
         done.recv_timeout(HOST_CALL_DEADLINE / 2)
             .expect("the teardown waited on a call the host daemon never answered");
+    }
+
+    /// The host's bus going while the cage runs leaves the app without notifications, which is an
+    /// error of the relay's and not its end: the caller warns of one.
+    #[test]
+    fn a_host_bus_that_goes_stops_the_relay_on_an_error() {
+        let dir = crate::testutil::TmpDir::new();
+        let (host, sock) = (dir.join("host"), dir.join("bus"));
+        let (Some(host_bus), Some(_private_bus)) = (test_bus(&host), test_bus(&sock)) else {
+            skip_incapable!("skipping: no dbus-daemon on PATH");
+            return;
+        };
+        let (_shutdown, asked) = async_channel::bounded::<()>(1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (private, address) = (sock.clone(), bus_address(&host));
+        std::thread::spawn(move || {
+            let ended = zbus::block_on(run(private, Some(address), asked, Default::default()));
+            let _ = tx.send(ended.map_err(|e| e.to_string()));
+        });
+        let _app = zbus::block_on(cage_app(&sock));
+        assert!(
+            rx.try_recv().is_err(),
+            "the relay serves while both buses do"
+        );
+        drop(host_bus);
+        let ended = rx.recv_timeout(SOCKET_WAIT).expect("the relay stops");
+        let why = ended.expect_err("a bus that went is said");
+        assert!(!ended_with_the_cage(&why), "{why}");
     }
 
     /// A call over the relay's ceiling is answered `LimitsExceeded` and forwarded nowhere, while an

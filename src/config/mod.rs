@@ -16,6 +16,7 @@
 
 mod apps;
 mod below;
+mod ceiling;
 pub(crate) mod fspolicy;
 mod gate;
 mod grants;
@@ -80,9 +81,7 @@ use apps::project_app_source;
 // sentences it does not phrase itself, and the close it ends a project table dropped whole on.
 use gate::{Gate, TRUSTED_PROJECT_ONLY, dropped_binds_warning, refuse_untrusted};
 // The declared-tool folds the resolution engine drives, one per layer it reads.
-use tools::{
-    apply_fresh_releases, apply_packages, apply_tools, upsert_package, warn_mise_nix_packages,
-};
+use tools::{apply_fresh_releases, apply_packages, apply_tools, warn_mise_nix_packages};
 // Reached directly by the (cross-cutting) config unit tests, which exercise the declared-tool folds
 // and the locator grammar a layer below the resolution engine that normally calls them.
 #[cfg(test)]
@@ -947,27 +946,21 @@ impl Resolved {
     /// consistency is re-checked at the end, since the overlay can add secrets or change the
     /// posture.
     pub(crate) fn merge_app(&mut self, app: ResolvedApp) {
-        for (key, val) in app.env {
-            upsert(&mut self.env, key, val);
-        }
+        upsert_env(&mut self.env, app.env);
         // Unioned, not overridden: the baseline and the app each speak for the packages they
         // declared, and a name only ever means "lift the delay", so there is nothing for one layer
         // to take back from the other.
-        for name in app.accepts_fresh_releases {
-            if !self.accepts_fresh_releases.contains(&name) {
-                self.accepts_fresh_releases.push(name);
-            }
-        }
+        fspolicy::union_entries(&mut self.accepts_fresh_releases, app.accepts_fresh_releases);
         let mut withheld = Vec::new();
+        let mut packages = tools::Folding::onto(&mut self.packages);
         for pkg in app.packages {
             // An app of an untrusted project adds a tool and never takes the baseline's away, as
             // the project's own `[packages]` may not.
-            if tools::overrides_trusted(&self.packages, &pkg.name, pkg.state) {
+            if packages.overrides_trusted(&pkg.name, pkg.state) {
                 withheld.push((pkg.name, pkg.state));
                 continue;
             }
-            upsert_package(
-                &mut self.packages,
+            packages.upsert(
                 pkg.name,
                 pkg.backend,
                 pkg.state,
@@ -3783,18 +3776,18 @@ pub(super) fn written_scan_refusal(kept: Vec<String>) -> Option<String> {
     layer_scan_set(kept, &mut ScanChecks::every()).err()
 }
 
-/// The building of `[fs] scan` lists that reading a configuration does, to name the layer whose
-/// list builds no scanner.
+/// The reading and building of `[fs] scan` lists that reading a configuration does, to name the
+/// layer whose list builds no scanner.
 ///
 /// Every command reads every app, an untrusted project's file declares as many as it likes, and one
-/// list takes up to a second to build. So the lists of apps share an amount of building, and those
-/// past it are left to the launch of their app, which builds the scanner it runs with and is
-/// refused without one.
+/// list takes up to a second to read and another to build. So the lists of apps share an amount of
+/// both, and those past it are left to the launch of their app, which builds the scanner it runs
+/// with and is refused without one.
 pub(super) struct ScanChecks {
     /// The program ceilings still to build under, in bytes, or `None` for no bound: the layers of
-    /// the baseline are a fixed few.
+    /// the baseline are a fixed few. Reading takes from it what a build of the same length does.
     left: Option<usize>,
-    /// Whether a list was left unbuilt.
+    /// Whether a list was left unread or unbuilt.
     skipped: bool,
 }
 
@@ -3820,28 +3813,59 @@ impl ScanChecks {
         }
     }
 
-    /// Why the patterns `set` build no scanner, or `None` when they do or were left unbuilt.
+    /// Takes `amount` from what is left, and tells whether there was as much.
+    fn affords(&mut self, amount: usize) -> bool {
+        let Some(left) = &mut self.left else {
+            return true;
+        };
+        let rest = left.checked_sub(amount);
+        match rest {
+            Some(rest) => *left = rest,
+            None => self.skipped = true,
+        }
+        rest.is_some()
+    }
+
+    /// Whether the patterns of `list`, whose reading costs `cost`
+    /// ([`check_list`](crate::open_policy::check_list)), are to be read.
+    fn reads(&mut self, list: &[String], cost: u64) -> bool {
+        self.affords(Self::parsing(list) + Self::reading(cost))
+    }
+
+    /// What parsing the syntax of `list` takes.
+    fn parsing(list: &[String]) -> usize {
+        64 * list.iter().map(String::len).sum::<usize>()
+    }
+
+    /// What reading patterns that cost `cost` takes: a list that costs all one may takes as long as a
+    /// scanner that is full.
+    fn reading(cost: u64) -> usize {
+        usize::try_from(cost / 2).unwrap_or(usize::MAX)
+    }
+
+    /// Why the patterns `set`, each valid, build no scanner, or `None` when they do or were left
+    /// unbuilt.
     fn refusal(&mut self, set: &[String]) -> Option<String> {
-        use crate::open_policy::{MAX_SCAN_DEFAULT, OpenPolicy, SET_SIZE_LIMIT};
-        if set.is_empty() {
+        use crate::open_policy::{MAX_SCAN_DEFAULT, OpenPolicy, SET_SIZE_LIMIT, check_list};
+        if set.is_empty() || !self.affords(Self::parsing(set)) {
             return None;
         }
+        let reading = match check_list(set) {
+            Ok(cost) => Self::reading(cost),
+            Err(reason) => return Some(reason),
+        };
         let ceilings: &[usize] = match self.left {
             Some(_) => &[Self::ORDINARY, SET_SIZE_LIMIT],
             None => &[SET_SIZE_LIMIT],
         };
         let mut refused = None;
         for &size in ceilings {
-            if let Some(left) = &mut self.left {
-                let Some(rest) = left.checked_sub(size) else {
-                    self.skipped = true;
-                    return None;
-                };
-                *left = rest;
+            if !self.affords(size + reading) {
+                return None;
             }
             // The scan ceiling is the built-in one: it bounds how many bytes a scan *reads* and has
             // no bearing on whether the set compiles, which is the only question asked.
-            refused = OpenPolicy::compile_under(size, set, MAX_SCAN_DEFAULT).err();
+            refused = OpenPolicy::build_under(size, set, MAX_SCAN_DEFAULT).err();
             if refused.is_none() {
                 break;
             }
@@ -3946,26 +3970,34 @@ fn apply_fs(
         }
         fspolicy::union_entries(out, kept);
     }
-    let scan = match crate::open_policy::check_count(raw.scan.len()) {
-        Ok(()) => raw.scan,
+    let (scan, read) = match crate::open_policy::check_list(&raw.scan) {
+        Ok(cost) => {
+            let read = scans.reads(&raw.scan, cost);
+            (raw.scan, read)
+        }
         Err(reason) => {
             unapplied(format!(
                 "{source}: cannot apply `[fs] scan` ({reason}), and a launch stops rather than scan \
                  no file for those shapes"
             ));
-            Vec::new()
+            (Vec::new(), true)
         }
+    };
+    // Left unread, a pattern is still one the messages can name.
+    let judge = match read {
+        true => crate::open_policy::validate_pattern,
+        false => crate::open_policy::check_text,
     };
     let mut kept = Vec::new();
     for entry in scan {
-        match crate::open_policy::validate_pattern(&entry) {
+        match judge(&entry) {
             Ok(()) => kept.push(entry),
             // The reason may be the regex library's drawing, over several lines: folded, so the
             // refusal reads as the one line it is.
             Err(reason) => unapplied(format!(
                 "{source}: cannot apply `[fs] scan` pattern `{}` ({}), and a launch stops rather \
                  than let a file of that shape through",
-                crate::diag::visible(&entry),
+                crate::open_policy::quoted(&entry),
                 crate::diag::one_line(&reason)
             )),
         }
@@ -4930,6 +4962,7 @@ fn apply_env(
     untrusted: Option<TrustState>,
 ) {
     let mut held = Vec::new();
+    let mut admitted = Vec::new();
     for (key, val) in env {
         let label = folded.label(source, load::Folded::Env, &key);
         let source: &str = &label;
@@ -4952,14 +4985,15 @@ fn apply_env(
             held.push(format!("`{}`", crate::diag::visible(&key)));
             continue;
         }
-        // Record the admitting layer at the upsert point — admission depends on the checks
+        // Record the admitting layer where the variable is admitted — admission depends on the checks
         // above, so it cannot be reconstructed from outside. A later layer overwrites the key
         // here too, so the recorded layer always matches the value `out` ends up holding.
         if let Some((layer, map)) = origin.as_mut() {
             map.insert(key.clone(), *layer);
         }
-        upsert(out, key, val);
+        admitted.push((key, val));
     }
+    upsert_env(out, admitted);
     if let Some(state) = untrusted.filter(|_| !held.is_empty()) {
         let what = format!("`env` variable(s) {}", held.join(", "));
         refuse_untrusted(warnings, source, &what, state);
@@ -5691,7 +5725,7 @@ const DENY_LEFT_OUT: &str = "a launch stops rather than deny nothing for it";
 /// refusal that offers a way out (the bare `*` catch-all) offers the one this list's author wanted.
 /// An unknown `@<name>` reference is left out the same way. Only a leading `@` is a reference: a
 /// `@` anywhere else (a URL path like `host/@user`, a `re:` pattern) is a legitimate part of the
-/// entry and is classified as written.
+/// entry and is classified as written. A group is expanded, and what is wrong with it said, once.
 ///
 /// What leaving an entry out costs depends on the list. An `allow` entry left out leaves its host
 /// unreachable, a `mute` entry leaves a denial logged: the note is enough. A `deny` entry left out
@@ -5733,7 +5767,12 @@ fn classify_entries(
         Slot::Target => None,
     };
     let mut rules = Vec::new();
+    // A group named again brings nothing the list does not hold.
+    let mut expanded = BTreeSet::new();
     for entry in entries {
+        if group_ref(&entry).is_some_and(|name| !expanded.insert(name.to_string())) {
+            continue;
+        }
         let origin = field.map_or(std::borrow::Cow::Borrowed(source_label), |field| {
             folded.label(source_label, field, &entry)
         });
@@ -6070,12 +6109,24 @@ fn is_valid_env_key(key: &str) -> bool {
     !key.is_empty() && !key.contains('=') && !key.chars().any(char::is_control)
 }
 
-/// Set `key` to `val`, overriding an existing entry so a later layer wins over an
-/// earlier one at the same key while preserving declaration order.
-fn upsert(env: &mut Vec<(String, String)>, key: String, val: String) {
-    match env.iter_mut().find(|(k, _)| *k == key) {
-        Some(slot) => slot.1 = val,
-        None => env.push((key, val)),
+/// Set each variable of `vars` in `env`, overriding an existing entry so a later layer wins over an
+/// earlier one at the same key while preserving declaration order. The keys are found by an index
+/// and not by a search each, as the packages are ([`tools::Folding`]).
+fn upsert_env(env: &mut Vec<(String, String)>, vars: Vec<(String, String)>) {
+    if vars.is_empty() {
+        return;
+    }
+    let held = env.iter().enumerate();
+    let mut at: std::collections::HashMap<String, usize> =
+        held.map(|(at, (key, _))| (key.clone(), at)).collect();
+    for (key, val) in vars {
+        match at.get(&key) {
+            Some(&at) => env[at].1 = val,
+            None => {
+                at.insert(key.clone(), env.len());
+                env.push((key, val));
+            }
+        }
     }
 }
 

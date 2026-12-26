@@ -375,9 +375,9 @@ fn proc_rules(args: &[OsString]) -> ExitCode {
     });
     let app_pids: ScopeFilter = parsed.app.as_deref().map(|n| pids_of_app(&sessions, n));
     let mut rows: Vec<LiveRule> = Vec::new();
-    // A session with no exec supervisor has no socket to connect to and holds no rule; one that was
-    // reached and did not answer in full may hold some, so it is named rather than left out.
-    let mut unanswered = false;
+    // A session that decides no exec holds no rule; one that could not be read may hold some, so it
+    // is named rather than left out.
+    let mut unread = false;
     for s in sessions {
         let pid = s.pid;
         if !in_scope(pid, &project_pids, &app_pids) {
@@ -388,14 +388,14 @@ fn proc_rules(args: &[OsString]) -> ExitCode {
             Ok(overlay) => {
                 rows.extend(overlay.into_iter().map(|rule| (pid, rule)));
             }
-            Err(e) if sandbox::lens::unanswered(&e) => {
-                crate::cli::warn_unanswered("proc rules", pid, &e, "its rules are not listed");
-                unanswered = true;
+            Err(e) if sandbox::proc_control::decides_nothing(&e) => {}
+            Err(e) => {
+                crate::cli::warn_unread("proc rules", pid, &e, "its rules are not listed");
+                unread = true;
             }
-            Err(_) => {}
         }
     }
-    let listed = if unanswered {
+    let listed = if unread {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -408,7 +408,7 @@ fn proc_rules(args: &[OsString]) -> ExitCode {
         return listed;
     }
     if rows.is_empty() {
-        if !unanswered {
+        if !unread {
             outln!("no live session rules");
         }
         return listed;
@@ -476,28 +476,23 @@ fn proc_pending_list(args: &[OsString]) -> ExitCode {
         Ok(s) => s,
         Err(code) => return code,
     };
-    // Read once, for both renderings. A session with no exec supervisor has no socket to connect
-    // to and parks nothing; one that was reached and did not answer in full may hold parked execs,
-    // so it is named rather than read as holding none.
+    // Read once, for both renderings. A session that decides no exec parks nothing; one that could
+    // not be read may hold parked execs, so it is named rather than read as holding none.
     let mut parked: Vec<(u32, sandbox::proc_control::ParkedView)> = Vec::new();
-    let mut unanswered = false;
+    let mut unread = false;
     for s in &sessions {
         let socket = sandbox::proc_control::proc_control_socket(layout.data_dir(), s.pid);
         match sandbox::proc_control::read_pending(&socket) {
             Ok(rows) => parked.extend(rows.into_iter().map(|p| (s.pid, p))),
-            Err(e) if sandbox::lens::unanswered(&e) => {
-                crate::cli::warn_unanswered(
-                    "proc pending",
-                    s.pid,
-                    &e,
-                    "what it has parked is not listed",
-                );
-                unanswered = true;
+            Err(e) if sandbox::proc_control::decides_nothing(&e) => {}
+            Err(e) => {
+                let missing = "what it has parked is not listed";
+                crate::cli::warn_unread("proc pending", s.pid, &e, missing);
+                unread = true;
             }
-            Err(_) => {}
         }
     }
-    let listed = if unanswered {
+    let listed = if unread {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -530,7 +525,7 @@ fn proc_pending_list(args: &[OsString]) -> ExitCode {
     if parked.is_empty() {
         // Said only when every session in reach answered: with one unread, "nothing is parked" is
         // a claim this listing cannot make, and the warning above says why.
-        if !unanswered {
+        if !unread {
             outln!("{dim}no exec is parked awaiting a decision.{r}");
         }
         return listed;
@@ -716,7 +711,7 @@ fn proc_ls(args: &[OsString]) -> ExitCode {
         Err(code) => return code,
     };
 
-    let Some(tree) = observe::tree(target.pid) else {
+    let Some(tree) = observe::tree(target.pid, json) else {
         diag::error(&format!(
             "sbx: proc ls: session {} has no readable process tree (it may have just exited).",
             target.pid
@@ -725,19 +720,21 @@ fn proc_ls(args: &[OsString]) -> ExitCode {
     };
 
     if json {
-        let obj = serde_json::json!({
-            "session": {
-                "pid": target.pid,
-                "label": target.label(),
-                "project": target.project.display().to_string(),
-            },
-            "tree": observe::to_json(&tree.root),
-            // Zero for every tree that fits, which is every real one. It is here so a consumer
-            // counting processes can tell a small tree from a truncated one.
-            "deeper": tree.deeper,
+        let session = serde_json::json!({
+            "pid": target.pid,
+            "label": target.label(),
+            "project": target.project.display().to_string(),
         });
-        crate::cli::print_document(&format!("{obj}\n"));
-        return ExitCode::SUCCESS;
+        return match observe::document(session, &tree) {
+            Ok(obj) => {
+                crate::cli::print_document(&format!("{obj}\n"));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                diag::error(&format!("sbx: proc ls: cannot serialize: {e}"));
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
@@ -847,23 +844,22 @@ fn proc_live(args: &[OsString]) -> ExitCode {
     let secs = parsed.interval.as_secs();
     loop {
         let tree = if session.is_running() {
-            observe::tree(pid)
+            observe::tree(pid, parsed.json)
         } else {
             None
         };
         let mut out = std::io::stdout().lock();
         let wrote = match &tree {
             Some(tree) if parsed.json => {
-                let obj = serde_json::json!({
-                    "session": {
-                        "pid": pid,
-                        "label": label.as_str(),
-                        "project": project.display().to_string(),
-                    },
-                    "tree": observe::to_json(&tree.root),
-                    "deeper": tree.deeper,
+                let session = serde_json::json!({
+                    "pid": pid,
+                    "label": label.as_str(),
+                    "project": project.display().to_string(),
                 });
-                writeln!(out, "{obj}").and_then(|_| out.flush())
+                observe::document(session, tree)
+                    .map_err(std::io::Error::from)
+                    .and_then(|obj| writeln!(out, "{obj}"))
+                    .and_then(|()| out.flush())
             }
             Some(tree) => {
                 let header = format!(

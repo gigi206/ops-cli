@@ -161,7 +161,8 @@ pub(super) fn about(args: &Refused) -> Answer {
         }
     };
     let rule = always::plan(&launches, true, &asked);
-    // The one that is written reads the methods the same way in the session.
+    // The one that is written reads the methods the same way in the session, and so does the one
+    // that lets the later launches through already.
     let given = (given && rule["by"].is_null())
         .then(|| rule["rule"].as_str().map(str::to_string))
         .map(|written| written.or_else(|| asked.rules(true).last()));
@@ -280,8 +281,24 @@ mod tests {
             });
             assert_eq!(desk.call("apply", write).0, 200);
             let now = desk.refused(None, &about);
-            assert_eq!(now["rule"], json!({ "already": true }), "{now}");
+            let written = crate::allowlist::classify(rule).unwrap().to_string();
+            let already = json!({ "already": true, "rule": written });
+            assert_eq!(now["rule"], already, "{now}");
+            assert_eq!(now["session"], written, "{now}");
         }
+    }
+
+    /// The session keeps the rules it was started with, and is given the one that was written, which
+    /// may be narrower than any that is offered.
+    #[test]
+    fn a_session_is_given_the_rule_that_lets_later_launches_through() {
+        let desk = Desk::new();
+        desk.approved("[network]\nmode = \"deny\"\nallow = [\"{GET} api.test/v1\"]\n");
+        let mut about = request(Proto::Https, 443, "GET", "denied-default", Plane::Agent);
+        about["path"] = json!("/v1");
+        let said = desk.refused(None, &about);
+        assert_eq!(said["rule"]["already"], true, "{said}");
+        assert_eq!(said["session"], "{GET} https://api.test/v1", "{said}");
     }
 
     #[test]

@@ -336,6 +336,24 @@ class Checked(unittest.TestCase):
             f"files: the binary holds a program at byte {at} that the SBOM does not name"
         )
 
+    def test_a_program_copied_into_an_embedded_one(self):
+        """An engine is declared by its bytes, and a program inside them is still one to name."""
+        engine = PROGRAM + b" nix " + PROGRAM + b" a shell"
+        self.binary += engine
+        self.files.append(self.put("out/bundled_nix.bin", engine))
+        hashes = sbom.sha256_of(engine)
+        self.document["components"].append(sbom.component("application", "nix", "nix", "1", hashes=hashes))
+        shell = sbom.component(
+            "application", "shell", "shell", "1", properties=[sbom.prop(sbom.COPIED_INTO, "nix")]
+        )
+        for named in range(3):
+            problems = [
+                *sbom.check_files(self.document, self.binary, self.files, self.root)
+            ]
+            told = f"files: nix holds a copy of 1 program(s), where the SBOM names {named}"
+            self.assertEqual(problems, [] if named == 1 else [told])
+            self.document["components"].append(shell)
+
     # --- compilers
 
     def test_a_compiler_the_sbom_does_not_name(self):
@@ -434,8 +452,10 @@ class Written(unittest.TestCase):
             with open(f"{out_dir}/bundled_nix.bin", "wb") as file:
                 file.write(PROGRAM)
             build = type("Build", (), {"out_dir": out_dir})
+            made = sbom.Sbom()
             with unittest.mock.patch.dict(os.environ, SBX_BUNDLED_NIX="/nix/store/one/bin/nix"):
-                sbom.add_engines(sbom.Sbom(), build, {"nix": engine})
+                sbom.add_engines(made, build, {"nix": engine})
+            return made
 
     def test_an_engine_nixpkgs_does_not_describe_is_refused(self):
         with self.assertRaisesRegex(sbom.Refused, "the nix embedded is /nix/store/one/bin/nix"):
@@ -444,6 +464,29 @@ class Written(unittest.TestCase):
     def test_an_engine_described_without_a_library_is_refused(self):
         with self.assertRaisesRegex(sbom.Refused, "describes no library nix is built from"):
             self.embed_nix({"out": "/nix/store/one", "components": [{}]})
+
+    def test_a_program_an_engine_copies_is_described_as_one(self):
+        def package(name, *inputs):
+            licenses = [{"spdx": "GPL-2.0-only", "name": "GPL"}]
+            about = {"version": "1", "licenses": licenses, "homepage": None, "sources": []}
+            return about | {"drv": name, "name": name, "inputs": list(inputs)}
+
+        made = self.embed_nix({
+            "out": "/nix/store/one",
+            "root": "nix",
+            "components": [package("nix", "store"), package("store", "shell"), package("shell")],
+            "copied": ["shell"],
+            "libc": package("musl"),
+            "compiler": package("gcc"),
+        })
+        store, shell = (
+            next(one for one in made.components if one["bom-ref"] == ref) for ref in ("store", "shell")
+        )
+        self.assertEqual((store["type"], sbom.values(store, sbom.COPIED_INTO)), ("library", []))
+        self.assertEqual((shell["type"], sbom.values(shell, sbom.COPIED_INTO)), ("application", ["nix"]))
+        self.assertEqual((shell["scope"], sbom.values(shell, "sbx:linked")), ("required", []))
+        self.assertEqual(made.edges["store"], ["shell"])
+        self.assertEqual(made.edges["shell"], ["gcc", "musl"])
 
     def test_only_the_objects_kept_say_who_compiled_the_c_of_rust(self):
         """The archive holds objects the linker left out, and their compiler is not the binary's."""

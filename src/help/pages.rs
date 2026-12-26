@@ -1628,11 +1628,11 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "--port <port>",
-                "the port to listen on, 1 to 65535 (default: one that is free)",
+                "the port to listen on, 1 to 65535, but for the few no browser opens (default: one that is free)",
             ),
             ("--no-open", "print the link without opening a browser"),
         ],
-        details: "Serves a page on 127.0.0.1 for as long as the command runs, prints the link to it\n\
+        details: "Serves a page on this machine for as long as the command runs, prints the link to it\n\
             and opens it in the desktop's browser; Ctrl-C stops it, and nothing listens\n\
             otherwise. It opens on the project of the current directory.\n\n\
             Every setting of the project, of the global config, of the apps, the bundles and\n\
@@ -2421,8 +2421,8 @@ pub(super) const PAGES: &[Page] = &[
             second.\n\
             \n\
             It refuses while a sandbox is still running from the data directory or from the\n\
-            volume, and when the session registry cannot be read to tell; `--force` does not\n\
-            waive that.",
+            volume, while a launch still setting up, an `sbx upgrade` step or an `sbx gc` is at\n\
+            work in one, and when either cannot be told; `--force` does not waive that.",
     },
     Page {
         path: &["storage", "use"],
@@ -2448,8 +2448,8 @@ pub(super) const PAGES: &[Page] = &[
             volume.\n\
             \n\
             It refuses while a sandbox is still running from the data directory it would switch\n\
-            away from, and when the session registry cannot be read to tell; `--force` does not\n\
-            waive that.",
+            away from, while a launch still setting up, an `sbx upgrade` step or an `sbx gc` is\n\
+            at work there, and when either cannot be told; `--force` does not waive that.",
     },
     Page {
         path: &["storage", "status"],
@@ -2716,12 +2716,12 @@ pub(super) const PAGES: &[Page] = &[
             printed so the act is informed. The bytes are copied verbatim.\n\
             \n\
             Without --force, a profile of that name already on disk is refused rather than\n\
-            replaced. With it, the settings the incoming file no longer carries are named, and\n\
-            the bytes it replaced are kept beside it as `<name>.toml.replaced` — a per-machine\n\
-            rule or credential added by hand can be read back from there. That copy is not a\n\
-            profile (only `*.toml` is read) and is removed with `sbx app rm <name>`. A profile\n\
-            that is a link is refused, --force or not, since the file it leads to would stay as\n\
-            it was: remove the link to import there.\n\
+            replaced. With it, the settings the incoming file no longer declares are named, and\n\
+            so are those it declares on top, and the bytes it replaced are kept beside it as\n\
+            `<name>.toml.replaced` — a per-machine rule or credential added by hand can be read\n\
+            back from there. That copy is not a profile (only `*.toml` is read) and is removed\n\
+            with `sbx app rm <name>`. A profile that is a link is refused, --force or not, since\n\
+            the file it leads to would stay as it was: remove the link to import there.\n\
             \n\
             A profile is not self-contained: it names bundles in `use` and egress groups as\n\
             `@<name>`, both of which live in the global config. By default the import names\n\
@@ -2905,7 +2905,8 @@ pub(super) const PAGES: &[Page] = &[
             alias (`latest`, `2`) is resolved against the pool rather than matched as text. A tool\n\
             no activation mentions **at all** is left alone: that means the file asking for it may\n\
             simply not have been read, and a pool whose project directory is gone is skipped for\n\
-            the same reason (`sbx projects rm --dead` is the verb for those trees).\n\
+            the same reason (`sbx projects rm --dead` is the verb for those trees). A file that\n\
+            says what to keep and cannot be read leaves the pool alone too, and the sweep fails.\n\
             \n\
             For a per-project pool a third source is read: the activation record of every other app\n\
             that has run in that project, whether or not it installed anything there. Where the\n\
@@ -2924,6 +2925,11 @@ pub(super) const PAGES: &[Page] = &[
             under a command in flight. Stop it with `sbx session stop` and retry. Under `--all` such\n\
             an app is skipped and named instead, so one running agent does not hold up the rest, and\n\
             the sweep then exits non-zero. The preview deletes nothing and stays available.\n\
+            \n\
+            A tool is declared when the app or the baseline it runs over declares it, in the\n\
+            working directory or in a project the home serves: its own for a per-project home, and\n\
+            every project the app was launched in for the global one. A home whose project is gone\n\
+            is left alone and named.\n\
             \n\
             Which tools are undeclared is read from the configuration, so an app's tools are left\n\
             alone while its configuration is one a launch refuses: a config file that cannot be\n\
@@ -2949,7 +2955,10 @@ pub(super) const PAGES: &[Page] = &[
             built it; an inline `[flakes.<name>]` one by the out-link its build leaves in the home.\n\
             A place those trees are read from that cannot be read is an error naming it, not a\n\
             package reported `not installed`. A package a launch would not provision because an\n\
-            untrusted layer declared it reads `withheld`, distinct from `not installed`. Every size\n\
+            untrusted layer declared it reads `withheld`, distinct from `not installed`. A mise tool\n\
+            of a home that nothing declares is listed as `installed (undeclared)`, and as one that\n\
+            `may be declared`, with the reason, where the project of that home is gone or a\n\
+            configuration the home is launched under cannot be read. Every size\n\
             in the disk breakdown is the size of the **data** held, not the space removing it\n\
             returns: a compressing volume stored those bytes smaller, and a block shared with\n\
             another tree survives until its last reference goes; `sbx storage status` reports what\n\
@@ -3003,10 +3012,10 @@ pub(super) const PAGES: &[Page] = &[
             closes it. The verdict comes from the same expansion the launch binds, so it cannot\n\
             drift from the mounts; the expansion's own warnings (an entry matching nothing, a\n\
             symbolic link an entry goes through, a second hard link to a closed file, a path git\n\
-            tracks, a project whose root is itself a git directory) are printed here too, and a\n\
-            refusal is fatal here because it is fatal to a launch. Symlinks are followed, since a\n\
-            mask names a link's target rather than the link, except on the way to the files git\n\
-            reads, where a link refuses the launch.\n\
+            tracks, a project whose root is itself a git directory or has the shape of one beside\n\
+            its `.git`) are printed here too, and a refusal is fatal here because it is fatal to\n\
+            a launch. Symlinks are followed, since a mask names a link's target rather than the\n\
+            link, except on the way to the files git reads, where a link refuses the launch.\n\
             \n\
             What it does not answer is `[fs] scan`, the other half of the same table: that lens\n\
             decides at each open on what a file holds, so there is no verdict without the bytes and\n\
@@ -3292,7 +3301,9 @@ pub(super) const PAGES: &[Page] = &[
             ),
         ],
         details: "Validates the rule, then adds it. With no filtering posture yet, `allow` bootstraps a\n\
-            deny-by-default allowlist. Writing the project config re-trusts it (it must be absent or\n\
+            deny-by-default allowlist, except in an app's table that names no `mode` over a `none`\n\
+            below: the app keeps `none`, so the rule is refused until the table names one.\n\
+            Writing the project config re-trusts it (it must be absent or\n\
             already trusted first); the global config is trusted by location. A config that is a\n\
             link is refused, which a write would replace: the refusal names the\n\
             `sbx config edit -c <file>` that opens the file it leads to.\n\
@@ -3977,7 +3988,11 @@ pub(super) const PAGES: &[Page] = &[
             The programs `[plugin.<name>] programs` names are then built, as an install builds\n\
             them, for each plugin replaced. Given a name, they are built whether or not there was\n\
             anything to replace, whatever the plugin came from: that is how one configured after\n\
-            the install is built. `--dry-run` builds nothing.",
+            the install is built. `--dry-run` builds nothing.\n\
+            \n\
+            Exit 1 means an upgrade or a build failed, or that a plugin could not be read or\n\
+            compared: the catalogue of its store cannot be read or, for the one named, its store no\n\
+            longer lists it or no digest was recorded when it was installed.",
     },
     Page {
         path: &["plugins", "verify"],
@@ -4035,7 +4050,10 @@ pub(super) const PAGES: &[Page] = &[
         summary: "configure and fetch a remote signed store",
         options: &[
             ("--name <n>", "a local name for the store"),
-            ("--url <git-url>", "the store's git repository"),
+            (
+                "--url <git-url>",
+                "the store's git repository, by its address or its path on this machine",
+            ),
             (
                 "--key <hex|@file>",
                 "pin a public key obtained out of band (the strong form)",

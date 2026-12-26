@@ -108,7 +108,13 @@ reason. A [task](../tasks)'s own cage keeps the masks it started with: a denied 
 replace while a task runs is open to that task until it ends.
 
 This takes Linux 5.12 or later, and a bubblewrap that is not setuid. Without them a file you replace
-is open to the cage from then on, and the end of every session with a mask says so.
+is open to the cage from then on, and the end of every session with a mask says so, unless it ended
+within a couple of seconds.
+
+It also takes inotify watches, which the kernel counts for all your programs together
+(`fs.inotify.max_user_watches`, `fs.inotify.max_user_instances`). When none is left, `sbx` looks at
+the masked paths five times a second in place of being told, and the end of the session says so: a
+file you removed and made again can stay open to the cage for that long.
 
 ### Links
 
@@ -212,8 +218,9 @@ it and git would read it, and sbx does not write a configuration file into your 
 it (empty is enough), remove the include, or set `git_writable`. sbx follows no more than 256
 included files, those of your global config and of every repository it protects counted once
 each, whether or not the cage writes them, and **refuses the launch** past that, naming the first
-one: a project handed over could otherwise include thousands, each a question to your `git`. It
-reads no more than 1 MiB of any one answer of your `git`, and refuses a longer one.
+one: a project handed over could otherwise include thousands, each a question to your `git`. The
+different `core.hooksPath` values the included files set are held to 256 for each repository in the
+same way. It reads no more than 1 MiB of any one answer of your `git`, and refuses a longer one.
 
 A repository with no `config` of its own, where the cage writes, refuses the launch the way an
 include that does not exist does: git reads one whenever it is there, and there is nothing to
@@ -261,6 +268,23 @@ already does. The cages of `sbx upgrade` are looked at the same way. A detached 
 warning to its log, and a session whose `sbx` is ended first, along with its terminal or by
 `sbx session stop`, cannot write it at all: the next launch is then what catches a
 `.git/commondir`.
+
+Your git reads `.git` only while it recognizes it, and `.git/HEAD` is the cage's to write. With
+that file broken, git reads the project's root itself when it has the shape of a git directory: a
+`HEAD` with `objects` and `refs`, or with a `commondir`. What `.git` protects is then not what your
+git reads. sbx names that shape **beside a `.git`** once the cage has exited, at the root, in a
+repository below it and in another checkout held in a read-write bind, whether or not `.git` is
+mended by then, and a launch that finds it at the root warns.
+
+:::warning Your git while a cage runs
+
+All of this is named once the cage has **exited**. While it runs, a git command on your side, a
+`git status` included, can already read what the cage put there, a `.git/commondir`, a repository
+beside `.git` or a submodule added to the index, and run the program its configuration names. An
+editor or a shell prompt that asks git for the state of the project does the same without you. In
+a project where a cage you do not trust is running, ask git from a cage: `sbx run -- git status`.
+
+:::
 
 A project with **no repository at its root**, a directory of a larger repository or a tree not
 yet under version control, has no git file for sbx to hold, and the cage can make it one: a
@@ -331,7 +355,8 @@ moves in with the directory it tags, is not honored.
 For a bare repository, your own git can refuse it outright:
 `git config --global safe.bareRepository explicit` has git read a bare repository only when
 named with `--git-dir`, which the cage cannot turn off from the repository's configuration,
-while submodules and worktrees keep working.
+while submodules and worktrees keep working. That covers one beside a `.git` too, during the session
+as after it; it does not cover a `.git/commondir` or a submodule added to the index.
 
 A **symbolic link** on the way to any of these refuses the launch, naming the link, wherever it
 leads: `.git` itself, `.git/hooks`, `.git/config`, a directory above the one `core.hooksPath`
@@ -725,8 +750,10 @@ trusted project sets the ceiling as before.
 
 **One scanner per layer.** Every pattern a layer lists is compiled into a single scanner, so the
 cost of a scan does not grow with the length of the list; that scanner has a size ceiling, though,
-and takes at most 1000 patterns, and a list too large to fit it compiles into nothing. Such a list
-stops the launch, named with the
+and a list too large to fit it compiles into nothing. It takes at most 1000 patterns, of 4096 bytes
+each and 64 KiB in all. Classes that hold most of Unicode, such as `[\s\S]` or `\p{L}`, take the
+longest to read under `(?i)`, and a list holds about sixty of those. A list past any of these
+ceilings stops the launch, named with the
 layer that wrote it, since a scan that compiled into nothing would let every file through. That
 holds for a project you have not trusted too: its `[fs]` applies without trust, so a project that
 piles on patterns is fixed in its own file. The config verbs build the list the same way before
@@ -767,7 +794,11 @@ only the ones that hold a file. That breadth is the point rather than thoroughne
 the cage chooses what its path names **first**, so any shape `sbx` could not answer for would be the
 shape to name. A pipe, a device and a socket are each served or replied to on their own terms, and a
 path that is not there is answered with the same error the cage would have received, rather than
-being looked up a second time once something has been moved into place behind it.
+being looked up a second time once something has been moved into place behind it. A file the cage
+creates is made for it, with the permissions it would have had, and one it could not have created is
+refused for the reason the kernel gives. One answer differs: an open that creates, on a symbolic
+link whose target is missing, fails with "no such file or directory", where the kernel would create
+the target, or refuse the link itself to an open that is exclusive or follows none.
 
 Four gaps are left, and the last three **are** shapes a cage can arrange.
 
@@ -796,16 +827,19 @@ The third is `/dev/tty`. That name is the terminal of **whoever opens it**, so a
 performed would hand the cage the terminal `sbx` was launched from: what you type there, and a way to
 write to it. `sbx` therefore leaves this one open to the cage's own system call, which reaches the
 cage's private terminal in an interactive session and fails with "no such device" where the cage has
-none. The second walk comes with it, as it does for a restricted `openat2`.
+none. The second walk comes with it, as it does for a restricted `openat2`. Two devices a
+[`[devices]`](devices) grant can add are left to the cage in the same way: `/dev/net/tun`, which
+belongs to the network of whoever opens it, and `/dev/fuse`, which belongs to their user namespace.
 
 A terminal named outright (`/dev/pts/<n>`) is served like any other device, except that an open
 `sbx` serves makes it nobody's controlling terminal. A program that starts a session of its own
 takes its terminal with `TIOCSCTTY`, as `login_tty(3)` does, rather than by opening it.
 
-The fourth is what stands under `/proc`, for the same reason. The kernel answers those files for
-**whoever opens them**: `/proc/sys/net` holds the settings of the opener's own network,
-`/proc/<pid>/uid_map` is written as the opener's identities read it, and `/proc/<pid>/mem` is open to
-a process allowed to trace that one, which `sbx` is and the cage's other processes may not be. An
+The fourth is what stands under `/proc`, or in a cgroup hierarchy, for the same reason. The kernel
+answers those files for **whoever opens them**: `/proc/sys/net` holds the settings of the opener's
+own network, `/proc/<pid>/uid_map` is written as the opener's identities read it, `/proc/<pid>/mem`
+is open to a process allowed to trace that one, which `sbx` is and the cage's other processes may not
+be, and a `cgroup.procs` moves the processes its opener may move. An
 open of any of them therefore runs in the cage, by whatever name or link it was reached, and the
 second walk comes with it. A link of the kernel's that leads out of `/proc`, such as
 `/proc/self/fd/<n>` or `/proc/self/cwd`, is served and scanned like the file it leads to.

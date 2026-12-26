@@ -5,7 +5,7 @@
 //! is told once, from the record it left when it kept one.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
@@ -44,6 +44,8 @@ pub(super) struct Told {
     pub(super) ended: bool,
     /// What is known of one that has ended.
     pub(super) session: Option<Json>,
+    /// The folder of its project, where it is known.
+    pub(super) project: Option<PathBuf>,
     /// Where each feed that was asked stands.
     pub(super) feeds: Vec<Json>,
     /// Their events, in the order of the feeds.
@@ -113,6 +115,7 @@ pub(super) fn read(
     Ok(Told {
         ended: false,
         session: None,
+        project: Some(session.project),
         feeds: stand,
         rows,
         missed,
@@ -160,6 +163,7 @@ fn ended(data_dir: &Path, args: &Since, wanted: fn(&Feed) -> bool) -> Result<Tol
     Ok(Told {
         ended: true,
         session: kept.map(|(_, session)| session),
+        project: args.project.as_ref().map(PathBuf::from),
         feeds: stand,
         rows,
         missed: 0,

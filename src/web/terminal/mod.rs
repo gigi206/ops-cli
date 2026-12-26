@@ -24,13 +24,11 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use self::screen::{Had, Screen};
+use self::screen::{DRAWS_WITHIN, Had, Screen};
 use super::api::{Answer, shown};
 use super::http::Response;
-use super::live;
-use crate::cli::session::STOP_DEFAULT_DELAY;
+use super::runs::{self, once_given};
 use crate::sandbox::locks::locked;
-use crate::session::StopOutcome;
 use crate::{sandbox, session};
 
 /// The most terminals held at once.
@@ -42,6 +40,13 @@ const WAITS: Duration = Duration::from_secs(20);
 
 /// How long what comes after a first change is waited for, so that the two are drawn as one.
 const GATHERS: Duration = Duration::from_millis(8);
+
+/// How long what a program writes is drawn before the pages may look, for how long they then may,
+/// and how many bytes are drawn between two looks at the time. A few bytes can ask for the whole
+/// screen, and a lock is not given in turn to who waits for it.
+const DRAWS_FOR: Duration = Duration::from_millis(5);
+const LETS_LOOK: Duration = Duration::from_millis(1);
+const DRAWN_AT_ONCE: usize = 16;
 
 /// The most bytes typed that the program has not read.
 const TYPED_MAX: usize = 4 * 1024 * 1024;
@@ -155,18 +160,28 @@ impl Terminals {
 
     /// Run what is `asked` in a new terminal, or say why nothing was run. The answer is its number.
     pub(super) fn open(&self, asked: Asked) -> Result<u64, Response> {
+        // One that has ended makes room, looked for before the table is held for good.
+        let full = locked(&self.held).all.len() >= TERMINALS_MAX;
+        let ended = (full.then(|| self.all()).into_iter().flatten())
+            .find(|one| locked(&one.state).over)
+            .map(|one| one.id);
         let mut held = locked(&self.held);
-        if held.all.len() >= TERMINALS_MAX {
-            let ended = held.all.iter().find(|(_, one)| locked(&one.state).over);
-            let Some(id) = ended.map(|(id, _)| *id) else {
+        let room = if held.all.len() >= TERMINALS_MAX {
+            // Another call may have taken its room since.
+            let Some(id) = ended.filter(|id| held.all.contains_key(id)) else {
                 let why = format!("{TERMINALS_MAX} terminals are open: close one first");
                 return Err(Response::refusal(409, &why));
             };
-            held.all.remove(&id);
-        }
+            Some(id)
+        } else {
+            None
+        };
         let id = held.count + 1;
         let terminal = Terminal::open(id, &self.exe, asked)
             .map_err(|e| Response::refusal(500, &format!("sbx could not be run: {e}")))?;
+        if let Some(room) = room {
+            held.all.remove(&room);
+        }
         held.count = id;
         held.all.insert(id, terminal);
         Ok(id)
@@ -177,16 +192,21 @@ impl Terminals {
             .ok_or_else(|| Response::refusal(404, "this terminal is closed"))
     }
 
+    /// Every terminal. They are looked into once the table is let go of: one that is busy is waited
+    /// for, and the others are not to wait with it.
+    fn all(&self) -> Vec<Arc<Terminal>> {
+        locked(&self.held).all.values().cloned().collect()
+    }
+
     /// Whether what one of them runs has not ended.
     pub(super) fn any_open(&self) -> bool {
-        let held = locked(&self.held);
-        held.all.values().any(|one| !locked(&one.state).over)
+        self.all().iter().any(|one| !locked(&one.state).over)
     }
 
     /// The terminals, for the pages that list what runs.
     pub(super) fn listed(&self) -> Json {
-        let held = locked(&self.held);
-        let all = held.all.values().map(|one| {
+        let all = self.all();
+        let all = all.iter().map(|one| {
             let state = locked(&one.state);
             json!({
                 "id": one.id,
@@ -252,23 +272,20 @@ impl Terminals {
             return Ok(json!({}));
         }
         let (columns, rows) = state.screen.resize(args.size.columns, args.size.rows);
-        one.moved.notify_all();
-        drop(state);
-        // One whose program has ended has nobody to tell.
+        // Before the screen is let go of, so that two pages leave both at the same size. One whose
+        // program has ended has nobody to tell.
         let _ = sandbox::resize_terminal(one.master.as_fd(), columns as u16, rows as u16);
+        drop(state);
+        one.moved.notify_all();
         Ok(json!({}))
     }
 
     /// Close a terminal: what still runs in it is asked to end, and killed if it does not.
     pub(super) fn close(&self, args: &Named) -> Answer {
         let one = self.named(args.id)?;
-        let runs = locked(&one.state).status.is_none();
-        if let (true, (pid, Some(start))) = (runs, one.process) {
-            match session::stop_process(pid, start, STOP_DEFAULT_DELAY) {
-                StopOutcome::StillRunning => return Err(live::outlived()),
-                StopOutcome::NotSignalled(errno) => return Err(live::unsignalled(errno)),
-                StopOutcome::Terminated | StopOutcome::Killed | StopOutcome::AlreadyGone => {}
-            }
+        let goes_on = locked(&one.state).status.is_none();
+        if goes_on {
+            runs::end(one.process, || ())?;
         }
         locked(&self.held).all.remove(&args.id);
         Ok(json!({}))
@@ -308,6 +325,8 @@ impl Terminal {
             .stdout(slave.try_clone()?)
             .stderr(slave);
         sandbox::on_its_own_terminal(&mut command);
+        let waits = once_given(|(one, child): (Arc<Terminal>, Child)| one.wait(child))?;
+        let reads = once_given(|one: Arc<Terminal>| one.relay())?;
         let child = command.spawn()?;
         // The end of the program is told by its terminal, which the command must not hold open.
         drop(command);
@@ -328,9 +347,9 @@ impl Terminal {
             }),
             moved: Condvar::new(),
         });
-        let (waits, reads) = (Arc::clone(&terminal), Arc::clone(&terminal));
-        std::thread::Builder::new().spawn(move || waits.wait(child))?;
-        std::thread::Builder::new().spawn(move || reads.relay())?;
+        // Each waits for it, so it is there to take it.
+        let _ = waits.send((Arc::clone(&terminal), child));
+        let _ = reads.send(Arc::clone(&terminal));
         Ok(terminal)
     }
 
@@ -364,9 +383,15 @@ impl Terminal {
         drop(state);
         std::thread::sleep(GATHERS);
         state = locked(&self.state);
+        // A program that begins one drawing after another is waited for as long as for one.
+        let by = Instant::now() + DRAWS_WITHIN;
         while let Some(left) = state.screen.held_for()
             && !state.over
         {
+            let left = left.min(by.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                break;
+            }
             state = self.woken(state, left);
         }
         state
@@ -451,14 +476,31 @@ impl Terminal {
             let kind = io::Error::last_os_error().kind();
             return matches!(kind, io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock);
         };
-        let mut state = locked(&self.state);
-        state.screen.write(&bytes[..n]);
-        let replies = state.screen.replies();
-        if state.typed.len() + replies.len() <= TYPED_MAX {
-            state.typed.extend(replies);
-        }
-        self.moved.notify_all();
+        self.draw(&bytes[..n]);
         n > 0
+    }
+
+    /// Put `bytes` on the screen, and let the pages look at it on the way when that is long.
+    fn draw(&self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let mut state = locked(&self.state);
+            let from = Instant::now();
+            while !bytes.is_empty() && from.elapsed() < DRAWS_FOR {
+                let (next, rest) = bytes.split_at(bytes.len().min(DRAWN_AT_ONCE));
+                state.screen.write(next);
+                bytes = rest;
+            }
+            let replies = state.screen.replies();
+            if state.typed.len() + replies.len() <= TYPED_MAX {
+                state.typed.extend(replies);
+            }
+            drop(state);
+            self.moved.notify_all();
+            // After the last part too: the next read would otherwise take the lock again at once.
+            if from.elapsed() >= LETS_LOOK {
+                std::thread::sleep(LETS_LOOK);
+            }
+        }
     }
 
     /// Write some of what was typed to the terminal.
@@ -479,7 +521,7 @@ impl Terminal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::testutil::TmpDir;
 
@@ -506,6 +548,44 @@ mod tests {
             data_dir: None,
         };
         terminals.open(asked).map_err(|refusal| refusal.status())
+    }
+
+    /// A terminal whose program has ended.
+    pub(in crate::web) fn ended(terminals: &Terminals) -> u64 {
+        let id = open(terminals, "true").unwrap();
+        once(terminals, id, |told| !told["over"].is_null());
+        // The threads that followed it are done with it too.
+        let by = Instant::now() + PATIENCE;
+        while Arc::strong_count(&locked(&terminals.held).all[&id]) > 1 {
+            assert!(Instant::now() < by, "{id} is followed after its end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        id
+    }
+
+    /// What `looks` answers when a terminal is opened after it began to look at them all, and before
+    /// it was done with `busy`.
+    pub(in crate::web) fn opens_while_looked_at<T: Send>(
+        terminals: &Terminals,
+        busy: u64,
+        looks: impl FnOnce() -> T + Send,
+    ) -> T {
+        let one = locked(&terminals.held).all[&busy].clone();
+        let known = Arc::strong_count(&one);
+        std::thread::scope(|scope| {
+            let state = locked(&one.state);
+            let told = scope.spawn(looks);
+            let by = Instant::now() + PATIENCE;
+            while Arc::strong_count(&one) <= known {
+                assert!(Instant::now() < by, "it does not look at the terminals");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let id = open(terminals, "exec cat").unwrap();
+            drop(state);
+            let told = told.join().unwrap();
+            assert!(terminals.close(&Named { id }).is_ok());
+            told
+        })
     }
 
     fn whole(terminals: &Terminals, id: u64) -> Json {
@@ -608,6 +688,155 @@ mod tests {
         assert!(terminals.close(&Named { id }).is_ok());
     }
 
+    /// The page would be left without an answer, and one that left would keep its place.
+    #[test]
+    fn a_program_that_begins_drawing_again_and_again_is_not_waited_for() {
+        let script = "for i in $(seq 100); do printf '\\033[?2026l\\033[?2026h'; sleep 0.05; done";
+        let (terminals, id) = runs(script);
+        let told = once(&terminals, id, |told| told["seen"] != 0);
+        let args = json!({ "id": id, "seen": told["seen"], "past": 0, "waits": true });
+        let from = Instant::now();
+        assert!(
+            terminals
+                .told(&serde_json::from_value(args).unwrap())
+                .is_ok()
+        );
+        assert!(
+            from.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            from.elapsed()
+        );
+        assert!(terminals.close(&Named { id }).is_ok());
+    }
+
+    /// A few bytes can clear the whole screen, and a block of them takes seconds.
+    #[test]
+    fn a_page_looks_at_a_terminal_while_it_is_drawn() {
+        let (terminals, id) = runs("exec cat");
+        let size = Size {
+            columns: 500,
+            rows: 300,
+        };
+        assert!(terminals.fit(&Fit { id, size }).is_ok());
+        let one = terminals.named(id).unwrap_or_else(|_| panic!("closed"));
+        let from = locked(&one.state).screen.clock();
+        let block = ["\x1bc".repeat(1000), "the end".into()].concat();
+        std::thread::scope(|scope| {
+            scope.spawn(|| one.draw(block.as_bytes()));
+            let told = once(&terminals, id, |told| told["seen"].as_u64().unwrap() > from);
+            assert!(!shows("the end")(&told), "it was drawn whole first");
+        });
+        assert!(shows("the end")(&whole(&terminals, id)));
+        assert!(terminals.close(&Named { id }).is_ok());
+    }
+
+    #[test]
+    fn a_terminal_that_is_busy_holds_up_no_other() {
+        let (terminals, busy) = runs("exec cat");
+        for _ in 1..TERMINALS_MAX {
+            open(&terminals, "exec cat").unwrap();
+        }
+        let one = terminals.named(busy).unwrap_or_else(|_| panic!("closed"));
+        let lists = || drop(terminals.listed());
+        let looks = || assert!(terminals.any_open());
+        let opens = || assert_eq!(open(&terminals, "true"), Err(409));
+        let asks: [&(dyn Fn() + Sync); 3] = [&lists, &looks, &opens];
+        std::thread::scope(|scope| {
+            let held = locked(&one.state);
+            for ask in asks {
+                scope.spawn(ask);
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(terminals.held.try_lock().is_ok(), "the others wait");
+            }
+            drop(held);
+        });
+        for one in terminals.listed().as_array().unwrap() {
+            let id = one["id"].as_u64().unwrap();
+            assert!(terminals.close(&Named { id }).is_ok());
+        }
+    }
+
+    /// Two tabs of different sizes can show one terminal.
+    #[test]
+    fn the_program_has_the_size_of_the_screen_whoever_gave_it_last() {
+        let (terminals, id) = runs("exec cat");
+        let one = terminals.named(id).unwrap_or_else(|_| panic!("closed"));
+        let meet = std::sync::Barrier::new(3);
+        // The two are on one processor: the one that waits often runs as soon as the other lets it
+        // in, before that one goes on.
+        // SAFETY: the set is of the type and the size the calls expect, and this thread's to fill.
+        let alone = unsafe {
+            let mut alone: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(libc::sched_getcpu().unsigned_abs() as usize, &mut alone);
+            alone
+        };
+        std::thread::scope(|scope| {
+            for columns in [60, 80] {
+                let (terminals, meet) = (&terminals, &meet);
+                scope.spawn(move || {
+                    // SAFETY: as above, for the thread that calls it alone.
+                    unsafe { libc::sched_setaffinity(0, size_of_val(&alone), &raw const alone) };
+                    for turn in 0..300 {
+                        let rows = 5 + turn % 2;
+                        let size = Size { columns, rows };
+                        meet.wait();
+                        let _ = terminals.fit(&Fit { id, size });
+                        meet.wait();
+                    }
+                });
+            }
+            let mut apart = 0;
+            for _ in 0..300 {
+                let held = locked(&one.state);
+                meet.wait();
+                std::thread::sleep(Duration::from_millis(1));
+                drop(held);
+                meet.wait();
+                // SAFETY: the call fills the structure it is given, of the type it expects.
+                let given = unsafe {
+                    let mut size: libc::winsize = std::mem::zeroed();
+                    libc::ioctl(one.master.as_raw_fd(), libc::TIOCGWINSZ, &raw mut size);
+                    (usize::from(size.ws_col), usize::from(size.ws_row))
+                };
+                apart += usize::from(given != locked(&one.state).screen.size());
+            }
+            assert_eq!(apart, 0, "times the two were not at one size");
+        });
+        assert!(terminals.close(&Named { id }).is_ok());
+    }
+
+    /// What runs in it would go on, with nothing left in the page to end it from.
+    #[test]
+    fn a_terminal_whose_program_cannot_be_named_stays_open() {
+        let (terminals, id) = runs("exec cat");
+        let one = terminals.named(id).unwrap_or_else(|_| panic!("closed"));
+        let (columns, rows) = locked(&one.state).screen.size();
+        let unnamed = Terminal {
+            id,
+            project: one.project.clone(),
+            what: one.what.clone(),
+            of: Json::Null,
+            began: one.began,
+            process: (one.process.0, None),
+            master: one.master.try_clone().unwrap(),
+            wake: one.wake.try_clone().unwrap(),
+            state: Mutex::new(State {
+                screen: Screen::new(columns, rows),
+                typed: VecDeque::new(),
+                status: None,
+                over: false,
+            }),
+            moved: Condvar::new(),
+        };
+        let puts = |one| locked(&terminals.held).all.insert(id, one);
+        puts(Arc::new(unnamed));
+        let refused = terminals.close(&Named { id }).err().map(|r| r.status());
+        assert_eq!(refused, Some(500));
+        assert!(terminals.named(id).is_ok());
+        puts(one);
+        assert!(terminals.close(&Named { id }).is_ok());
+    }
+
     /// The end of the console closes its terminals, which is what ends the programs in them.
     #[test]
     fn a_program_whose_terminal_goes_away_is_hung_up_on() {
@@ -643,13 +872,18 @@ mod tests {
 
     #[test]
     fn a_terminal_that_ended_gives_way_to_a_new_one_and_one_that_runs_does_not() {
-        let (terminals, first) = runs("exec cat");
+        let (mut terminals, first) = runs("exec cat");
         for _ in 1..TERMINALS_MAX {
             open(&terminals, "exec cat").unwrap();
         }
         assert_eq!(open(&terminals, "true"), Err(409));
         typed(&terminals, first, "\u{4}").unwrap();
         once(&terminals, first, |told| !told["over"].is_null());
+        // Nothing takes its place when what was asked cannot be run.
+        let exe = std::mem::replace(&mut terminals.exe, "/nowhere/sbx".into());
+        assert_eq!(open(&terminals, "true"), Err(500));
+        assert!(terminals.named(first).is_ok());
+        terminals.exe = exe;
         let last = open(&terminals, "true").unwrap();
         assert_eq!(last, TERMINALS_MAX as u64 + 1);
         let gone = json!({ "id": first });

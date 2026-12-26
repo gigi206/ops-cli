@@ -199,21 +199,12 @@ fn manual_rules_of(
     for pid in pids {
         let rows = match sandbox::control::query_manual(data_dir, pid) {
             Ok(rows) => rows,
-            // Reached, and its answer did not arrive in full: it may hold rules, so it is named
-            // rather than read as holding none.
-            Err(e) if sandbox::lens::unanswered(&e) => {
-                crate::cli::warn_unanswered("net rules", pid, &e, "its rules are not listed");
-                unanswered = true;
-                continue;
-            }
             // The session ended between the registry read and the query.
             Err(e) if sandbox::control::session_gone(&e) => continue,
             // Reached or not, it answered nothing about its rules, so it is named rather than read
             // as holding none.
             Err(e) => {
-                crate::diag::warn(&format!(
-                    "net rules: session {pid} could not be read ({e}), so its rules are not listed"
-                ));
+                crate::cli::warn_unread("net rules", pid, &e, "its rules are not listed");
                 unanswered = true;
                 continue;
             }

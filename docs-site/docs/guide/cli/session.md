@@ -168,7 +168,7 @@ acts on it exactly as it would have in a foreground session, where the agent wri
 
 Logs are keyed by PID and appended to, so a PID the kernel later reuses writes into the same
 file. A header line separates the sessions and only the most recent one is shown; pass `--all`
-for the whole file.
+for the whole file. The header of another PID, in a log the session printed, separates nothing.
 
 ### The two lines sbx writes itself
 
@@ -248,6 +248,10 @@ and CA settings, read from the live agent process, the same path the interactive
 (so it does not carry any host secret). Unlike the interactive shell, it does **not** source the
 in-cage rc, so it does not re-run `mise activate`; declared tools and the base toolset are on the
 launch `PATH` and resolve, but a tool the agent activated purely at runtime may not be.
+
+What the agent left running does not stand in the way. An environment that only root may read, as
+that of `ssh-agent` or `gpg-agent`, is passed over; if the agent's own is one, the oldest process
+that can be read gives its environment instead, and `attach` refuses, saying so, when there is none.
 
 `attach` provisions nothing and reads no config: it enters namespaces the cage already built.
 The joined shell or command **re-applies the cage's confinement**: the full seccomp denylist,

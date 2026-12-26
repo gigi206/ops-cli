@@ -16,23 +16,39 @@ fn a_zone_the_database_does_not_carry_falls_back_to_the_default() {
     std::fs::write(db.join("Europe/Paris"), b"TZif").unwrap();
     std::fs::write(db.join("UTC"), b"TZif").unwrap();
 
+    let over = |zoneinfo_src: &Path| Userland {
+        zoneinfo_src: zoneinfo_src.to_path_buf(),
+        ..stand_in_userland(PathBuf::new(), PathBuf::new())
+    };
+    let hermetic = over(&db);
+    let on_an_image = Userland {
+        distro: Some(base.path().join("rootfs")),
+        ..over(&db)
+    };
+
     // Nothing declared: the built-in zone, which is a zone and not an absence.
-    assert_eq!(cage_timezone(None, &db), "UTC");
+    assert_eq!(cage_timezone(None, &hermetic), "UTC");
     // Declared and present: taken.
-    assert_eq!(cage_timezone(Some("Europe/Paris"), &db), "Europe/Paris");
+    assert_eq!(
+        cage_timezone(Some("Europe/Paris"), &hermetic),
+        "Europe/Paris"
+    );
     // Declared and absent: the default, not a refused launch — a misspelled zone costs a wrong
     // clock, never the session.
-    assert_eq!(cage_timezone(Some("Europe/Pariss"), &db), "UTC");
+    assert_eq!(cage_timezone(Some("Europe/Pariss"), &hermetic), "UTC");
     // A directory inside the database is not a zone: `Europe` resolves to something that
     // exists, so only the is-a-file test tells the two apart.
-    assert_eq!(cage_timezone(Some("Europe"), &db), "UTC");
+    assert_eq!(cage_timezone(Some("Europe"), &hermetic), "UTC");
     // The shape rule is applied here too, at the join site: a traversal that would otherwise
     // resolve to a real file outside the database never becomes a link target.
     std::fs::write(base.path().join("escaped"), b"x").unwrap();
-    assert_eq!(cage_timezone(Some("../escaped"), &db), "UTC");
+    assert_eq!(cage_timezone(Some("../escaped"), &hermetic), "UTC");
     // And a database that is not there at all still yields a launchable cage.
     assert_eq!(
-        cage_timezone(Some("Europe/Paris"), Path::new("/nonexistent-zoneinfo")),
+        cage_timezone(
+            Some("Europe/Paris"),
+            &over(Path::new("/nonexistent-zoneinfo"))
+        ),
         "UTC"
     );
     // The C library's other spelling of a name is that name; what names no zone is said, since the
@@ -48,7 +64,10 @@ fn a_zone_the_database_does_not_carry_falls_back_to_the_default() {
         (":/etc/localtime", "UTC", Some("`TZ` is `/etc/localtime`")),
         ("Europe/Pariss", "UTC", Some("carries no `Europe/Pariss`")),
     ] {
-        let (got, warning) = zone_and_warning(Some(declared), &db);
+        // An image supplies its own `/etc/localtime`, which nothing said here would describe.
+        let under_an_image = zone_and_warning(Some(declared), &on_an_image);
+        assert_eq!(under_an_image, ("UTC".to_string(), None), "{declared}");
+        let (got, warning) = zone_and_warning(Some(declared), &hermetic);
         assert_eq!(got, zone, "{declared}");
         match (said, &warning) {
             (None, None) => {}

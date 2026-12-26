@@ -295,9 +295,16 @@ fn one(
     let mut cage =
         crate::sandbox::launch::cage_command(ctx.bwrap, &spec, ctx.limits)?.into_command();
     cage.stdin(std::process::Stdio::null());
-    // What a command prints is about the build. The launch's standard output is the command's it was
-    // asked to run, and a reader of that one must not find a package manager's log ahead of it.
-    cage.stdout(std::io::stderr());
+    // What a command prints is about the build, and goes to standard error: the launch's standard
+    // output is the command's it was asked to run, and a reader of that one must not find a package
+    // manager's log ahead of it. It is relayed rather than handed over: what is behind it, a terminal
+    // or the file a console reads, is not the cage's to drive or to cut short.
+    let (prints, to) = io::pipe()?;
+    cage.stdout(to.try_clone()?).stderr(to);
+    // Started first: nothing runs yet if it cannot be, and it ends by itself if the cage does not start.
+    let relay = std::thread::Builder::new().spawn(move || {
+        crate::sandbox::observe_feed::relay_lines(prints, io::stderr());
+    })?;
     // Through [`crate::sandbox::task::spawn_launcher`], which closes this process's copies of those
     // descriptors once bwrap holds its own: a command runs for minutes, and nothing here needs them
     // past the spawn.
@@ -307,6 +314,9 @@ fn one(
     let deadline = Instant::now() + BUILD_TIMEOUT;
     let (status, timed_out) =
         crate::sandbox::cagewait::wait_capped(&mut child, deadline, POLL_INTERVAL)?;
+    // So that nothing the cage printed comes after what is said of it. All that ran in it ended with
+    // its pid namespace, a program a command left running included, and let go of the pipe.
+    let _ = relay.join();
     if timed_out {
         return Err(io::Error::other(format!(
             "`{command}` passed its {}s ceiling and was killed",

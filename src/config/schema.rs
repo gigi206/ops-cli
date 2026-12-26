@@ -1787,6 +1787,28 @@ pub(crate) struct RawSecretDefaults {
     pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
+impl RawSecretDefaults {
+    /// The table with the keys sbx knows: any other is ignored where the table is read, so it is
+    /// shown nowhere as set.
+    pub(crate) fn known(&self) -> toml::Table {
+        let mut known = self.clone();
+        known.rest.clear();
+        if let Some(sops) = &mut known.sops {
+            sops.rest.clear();
+        }
+        if let Some(env) = &mut known.env {
+            env.rest.clear();
+        }
+        if let Some(file) = &mut known.file {
+            file.rest.clear();
+        }
+        for binding in known.resolver.values_mut() {
+            binding.rest.clear();
+        }
+        toml::Table::try_from(known).unwrap_or_default()
+    }
+}
+
 /// The `sops` resolver binding: a terse key `k` expands to `sops://<file>#k`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct RawSopsDefaults {
@@ -2864,6 +2886,19 @@ fn with_location<T: serde::de::DeserializeOwned>(
 pub(crate) fn parse_layer(bytes: &[u8], dropped: &mut Vec<String>) -> Result<RawConfig, String> {
     // One budget for everything this parse spends searching, the refusal's message included.
     parse_layer_within(bytes, dropped, &mut Budget::full())
+}
+
+/// [`parse_layer`] for a project's config, which is read before anyone approved it: one that holds
+/// more than sbx reads of such a file ([`ceiling`](super::ceiling)) is refused whole, before anything
+/// is made of it.
+pub(super) fn parse_project_layer(
+    bytes: &[u8],
+    dropped: &mut Vec<String>,
+) -> Result<RawConfig, String> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        super::ceiling::check(text)?;
+    }
+    parse_layer(bytes, dropped)
 }
 
 /// [`parse_layer`], its search held to `budget`. A file is read with [`Budget::full`]; a smaller

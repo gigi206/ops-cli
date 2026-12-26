@@ -973,6 +973,190 @@ fn prune_previews_the_undeclared_tool_by_provider_and_removes_nothing() {
     );
 }
 
+/// The undeclared tools `sbx app show` lists for `app`.
+fn undeclared(fx: &Project, app: &str) -> Vec<String> {
+    let shown = common::json_of(&fx.run(&["app", "show", app, "--json"]));
+    let orphans = shown["orphans"].as_array().unwrap();
+    orphans
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A launch equips what the baseline declares in the home of the app it runs, so neither `prune` nor
+/// `show` takes such a tool for a leftover. A home whose app nothing declares any more is launched
+/// over no baseline, and all it holds is one.
+#[test]
+fn a_tool_the_baseline_declares_is_no_leftover_of_an_app() {
+    let fx = fixture_with_a_leftover();
+    fx.write_global("[packages]\nshared = \"mise:pipx:orphan\"\n");
+    fx.install_mise_tool("demo-app", "pipx-other", "0.1.0");
+    fx.set_tool_token("demo-app", "pipx-other", "pipx:other");
+    fx.install_mise_tool("former-app", "pipx-orphan", "0.9.0");
+    fx.set_tool_token("former-app", "pipx-orphan", "pipx:orphan");
+
+    assert_eq!(undeclared(&fx, "demo-app"), ["mise:pipx:other"]);
+    assert_eq!(undeclared(&fx, "former-app"), ["mise:pipx:orphan"]);
+    for (app, tool, kept) in [
+        ("demo-app", "pipx-orphan", true),
+        ("demo-app", "pipx-other", false),
+        ("former-app", "pipx-orphan", false),
+    ] {
+        let out = fx.run(&["app", "prune", app, "--yes"]);
+        assert!(out.status.success(), "{}", text(&out));
+        let there = fx.installs_dir(app).join(tool).exists();
+        assert_eq!(there, kept, "{app} {tool}: {}", text(&out));
+    }
+}
+
+/// An app's home is swept from whatever directory the verb runs in, and what is declared there is
+/// what the projects it is launched in declare: the project of a home of its own, every project an
+/// app was launched in for its global one, approved or not: as it stands, and as its approval would
+/// have it. One whose configuration cannot be read, or that its tree names in no readable way,
+/// leaves the home alone, and so does a home of a project that is gone; the global home does not
+/// wait for a project that launches nothing any more.
+#[test]
+fn a_tool_another_project_declares_is_no_leftover_of_an_app() {
+    let packages = "[packages]\nshared = \"mise:pipx:orphan\"\n";
+    let bundled = "[app.demo-app]\nuse = [\"tools\"]\n";
+    // What another launch of the project would equip in place of the shared package.
+    let replaced = "[packages]\nshared = \"mise:pipx:another\"\n";
+    let nothing = "gpu = true\n";
+    #[derive(Debug)]
+    enum Tree {
+        /// The project's config, approved first in this other form when there is one.
+        Config(&'static str, Option<&'static str>),
+        NoConfig,
+        Gone,
+        Unnamed,
+        UnreadableName,
+    }
+    use Tree::*;
+    for global in [true, false] {
+        // The baseline declares it as well where `replaced` is what the project says.
+        for (project, baseline, kept, said) in [
+            (Config(packages, None), false, true, None),
+            (Config(bundled, None), false, true, None),
+            (Config(replaced, None), true, true, None),
+            (Config(nothing, None), false, false, None),
+            (Config(packages, Some(nothing)), false, true, None),
+            (Config(nothing, Some(packages)), false, false, None),
+            (
+                Config("gpu = [", None),
+                false,
+                true,
+                Some((".sbx.toml", false)),
+            ),
+            (NoConfig, false, false, None),
+            (
+                Gone,
+                false,
+                !global,
+                (!global).then_some(("gone or unknown", true)),
+            ),
+            (
+                Unnamed,
+                false,
+                !global,
+                (!global).then_some(("gone or unknown", true)),
+            ),
+            (
+                UnreadableName,
+                false,
+                true,
+                Some(("names no project", false)),
+            ),
+        ] {
+            let fx = fixture_with_a_leftover();
+            let bundles = fx.config_home.path().join("sbx/bundles");
+            std::fs::create_dir_all(&bundles).unwrap();
+            std::fs::write(bundles.join("tools.toml"), packages).unwrap();
+            // The one the baseline declares is declared here too, unless this project replaces it.
+            if baseline {
+                fx.write_global(packages);
+                std::fs::write(fx.proj.path().join(".sbx.toml"), replaced).unwrap();
+                assert!(fx.run(&["trust", "--yes"]).status.success());
+            }
+            let other = fx.data_home.path().join("other");
+            if !matches!(project, Gone) {
+                std::fs::create_dir(&other).unwrap();
+            }
+            if let Config(config, approved) = project {
+                let file = other.join(".sbx.toml");
+                if let Some(approved) = approved {
+                    std::fs::write(&file, approved).unwrap();
+                    let trusted = fx.run(&["trust", file.to_str().unwrap(), "--yes"]);
+                    assert!(trusted.status.success(), "{}", text(&trusted));
+                }
+                std::fs::write(&file, config).unwrap();
+            }
+            let tree = fx.data_home.path().join("sbx/projects/other");
+            let app = tree.join("apps/demo-app");
+            let installs = if global {
+                // What every launch of the app leaves in the project's tree, whatever it equips.
+                std::fs::create_dir_all(app.join("mise")).unwrap();
+                fx.installs_dir("demo-app")
+            } else {
+                app.join("home/.local/share/mise/installs")
+            };
+            let tool = installs.join("pipx-orphan");
+            std::fs::create_dir_all(tool.join("0.9.0")).unwrap();
+            let token = "short = \"pipx:orphan\"\n";
+            std::fs::write(tool.join(".mise.backend.toml"), token).unwrap();
+            let name: Option<&[u8]> = match project {
+                Unnamed => None,
+                UnreadableName => Some(b""),
+                _ => Some(other.as_os_str().as_bytes()),
+            };
+            if let Some(name) = name {
+                std::fs::write(tree.join("project"), name).unwrap();
+            }
+
+            let shown = common::json_of(&fx.run(&["app", "show", "demo-app", "--json"]));
+            let page = common::stdout_of(&fx.run(&["app", "show", "demo-app"]));
+            let out = fx.run(&["app", "prune", "demo-app", "--yes"]);
+            let case = format!("global {global}, {project:?}: {}", text(&out));
+            assert_eq!(tool.exists(), kept, "{case}");
+            let fails = said.is_some_and(|(_, succeeds)| !succeeds);
+            assert_eq!(out.status.success(), !fails, "{case}");
+            let untold: Vec<_> = shown["untold"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|home| home["location"].as_str().unwrap())
+                .collect();
+            if let Some((word, _)) = said {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let note = "undeclared mise tools are left alone";
+                assert!(err.contains(word) && err.contains(note), "{case}");
+                let home = if global { "global" } else { "project other" };
+                assert_eq!(untold, [home], "{case}");
+                // Listed apart, with the reason, since it may be one the project declares.
+                let mut apart = page.lines().skip_while(|line| {
+                    !line.starts_with(&format!("  installed ({home} home, may be declared): "))
+                });
+                assert!(
+                    apart.next().is_some_and(|line| line.contains(word)),
+                    "{page}"
+                );
+                assert!(
+                    apart
+                        .next()
+                        .is_some_and(|line| line.contains("mise:pipx:orphan")),
+                    "{page}"
+                );
+            } else {
+                assert!(untold.is_empty(), "{case}: {shown}");
+            }
+            // Nothing is wrong with the app here, and what is listed as a leftover is one: in the
+            // global home of the fixture it stays one whatever a project with its own home says.
+            assert!(shown["refused"].is_null(), "{case}: {shown}");
+            let listed = shown["orphans"].as_array().unwrap();
+            assert_eq!(listed.is_empty(), global && kept, "{case}: {shown}");
+        }
+    }
+}
+
 /// Register a live session of `app` in the fixture's registry: a record for *this* process, which
 /// is alive, so it survives the liveness pruning the registry does on every read.
 #[track_caller]
@@ -1845,6 +2029,99 @@ fn prune_stale_leaves_a_pool_alone_when_a_file_that_says_what_to_keep_is_refused
         err.contains("mise.toml") && err.contains("left alone"),
         "the note must name the file and what was not done: {err}"
     );
+}
+
+/// The project's `.sbx.toml` says which other files mise reads there, so one that cannot be read, or
+/// does not parse, leaves the pool alone as a mise file does, and so does a file in a directory that
+/// cannot be searched. A project with no `.sbx.toml`, or where a name of the way to a mise file is
+/// a plain file, asks for nothing there and holds nothing back.
+#[test]
+fn prune_stale_leaves_a_pool_alone_when_the_config_that_names_a_mise_file_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let named = "mise_files = [\"tools/dev.toml\"]\n";
+    for (config, mode, left_alone) in [
+        (Some(named.to_string()), 0o755, None),
+        (Some(format!("{named}gpu = [")), 0o755, Some(".sbx.toml")),
+        (
+            Some(format!("{named}#{}", "#".repeat(1024 * 1024))),
+            0o755,
+            Some(".sbx.toml"),
+        ),
+        (None, 0o755, None),
+        (Some(named.to_string()), 0o000, Some("tools/dev.toml")),
+    ] {
+        let fx = fixture_with_a_leftover();
+        let project = fx.proj.path();
+        fx.write_home_mise_config("demo-app", "[tools]\n\"aqua:demo/keep\" = \"2.0.0\"\n");
+        for version in ["0.5.0", "1.0.0"] {
+            fx.install_pool_tool("demo-app", "testproj", "aqua-demo-keep", version);
+        }
+        let tree = fx.data_home.path().join("sbx/projects/testproj");
+        std::fs::write(tree.join("project"), project.as_os_str().as_bytes()).unwrap();
+        // The added file asks for 1.0.0.
+        let tools = project.join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        let asks = "[tools]\n\"aqua:demo/keep\" = \"1.0.0\"\n";
+        std::fs::write(tools.join("dev.toml"), asks).unwrap();
+        std::fs::write(project.join("mise"), "a program\n").unwrap();
+        match &config {
+            Some(config) => std::fs::write(project.join(".sbx.toml"), config).unwrap(),
+            None => _ = std::fs::remove_file(project.join(".sbx.toml")),
+        }
+        let set = |mode| std::fs::set_permissions(&tools, std::fs::Permissions::from_mode(mode));
+        set(mode).unwrap();
+        if mode == 0o000 && tools.join("dev.toml").exists() {
+            set(0o755).unwrap();
+            skip_incapable!("running as root, which searches a directory its mode refuses");
+            return;
+        }
+
+        let out = fx.run(&["app", "prune", "demo-app", "--stale", "--yes"]);
+        set(0o755).unwrap();
+        let installs = tree.join("apps/demo-app/mise/installs/aqua-demo-keep");
+        let kept = ["0.5.0", "1.0.0"].map(|version| installs.join(version).exists());
+        let expected = match (&config, left_alone) {
+            (_, Some(_)) => [true, true],
+            (Some(_), None) => [false, true],
+            (None, None) => [false, false],
+        };
+        assert_eq!(kept, expected, "{}", text(&out));
+        assert_eq!(out.status.success(), left_alone.is_none(), "{}", text(&out));
+        if let Some(file) = left_alone {
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(file) && err.contains("left alone"), "{err}");
+        }
+    }
+}
+
+/// A tree whose record of its project is there and names none may belong to one that launches: its
+/// pool and the app's home are left alone, with the record named. A tree with no record leaves its
+/// own pool alone, and does not hold back the home.
+#[test]
+fn prune_stale_leaves_the_pools_alone_when_a_project_cannot_be_told() {
+    for unreadable in [true, false] {
+        let fx = fixture_with_a_leftover();
+        fx.write_home_mise_config("demo-app", "[tools]\n\"aqua:demo/keep\" = \"2.0.0\"\n");
+        fx.install_pool_tool("demo-app", "testproj", "aqua-demo-keep", "1.0.0");
+        let tree = fx.data_home.path().join("sbx/projects/testproj");
+        if unreadable {
+            std::fs::write(tree.join("project"), "").unwrap();
+        }
+
+        let out = fx.run(&["app", "prune", "demo-app", "--stale", "--yes"]);
+        let pool = tree.join("apps/demo-app/mise/installs/aqua-demo-keep/1.0.0");
+        let home = fx.installs_dir("demo-app").join("aqua-demo-keep/1.0.0");
+        let kept = (pool.exists(), home.exists());
+        assert_eq!(kept, (true, unreadable), "{}", text(&out));
+        assert_eq!(out.status.success(), !unreadable, "{}", text(&out));
+        let err = String::from_utf8_lossy(&out.stderr);
+        let said = if unreadable {
+            "testproj/project: the marker is empty"
+        } else {
+            "gone or unknown"
+        };
+        assert!(err.contains(said), "{err}");
+    }
 }
 
 /// mise names a tool's directory by its own rule, which a token with capitals does not survive as
@@ -3037,9 +3314,10 @@ fn an_import_names_the_credential_the_load_leaves_out() {
 
 /// An import says what the profile's `network` leaves behind of the global config, in the words
 /// `sbx config show -a` gives it: the settings and the `deny` rules a posture laid over it
-/// replaces, and the posture a table with no `mode` does not take up. It is said of the app as it
-/// now stands, so again by `--force` over the same file, and once the bundles `--with-deps` brings
-/// are there, whose `deny` may close the same hosts. Nothing is said where nothing is left behind.
+/// replaces, and the posture a table with no `mode` does not take up. So for the exec `deny` rules
+/// its `proc` replaces. It is said of the app as it now stands, so again by `--force` over the same
+/// file, and once the bundles `--with-deps` brings are there, whose `deny` may close the same hosts.
+/// Nothing is said where nothing is left behind.
 #[test]
 fn an_import_says_what_its_network_leaves_behind() {
     let open = "[network]\nmode = \"allow\"\ndeny = [\"bad.test\"]\ncapture = \"headers\"\n";
@@ -3049,6 +3327,7 @@ fn an_import_says_what_its_network_leaves_behind() {
     let deny = "`https://bad.test`";
     let closes = "use = [\"b\"]\n[network]\nmode = \"allow\"\ncapture = \"headers\"\n";
     let deps = &["--with-deps"][..];
+    let execs = "[proc]\nmode = \"enforce\"\ndeny = [\"curl\"]\n";
     for (global, profile, flags, says) in [
         (open, no_mode, &[][..], &[mode, setting, deny][..]),
         (open, "network = \"shared\"\n", &[], &[deny]),
@@ -3059,6 +3338,8 @@ fn an_import_says_what_its_network_leaves_behind() {
         ("network = \"shared\"\n", no_mode, &[], &[mode]),
         ("network = \"ask\"\n", no_mode, &[], &[]),
         ("", no_mode, &[], &[]),
+        (execs, "[proc]\nmode = \"ask\"\n", &[], &["`curl`"]),
+        (execs, execs, &[], &[]),
     ] {
         let fx = Project::new("app");
         fx.write_global(global);
@@ -4453,7 +4734,7 @@ fn a_config_directory_a_message_names_is_written_out() {
                 std::fs::write(apps.join("demo.toml"), "cmd = \"other\"\n").unwrap();
                 (
                     cmd(&["app", "import", "--force"]),
-                    "the previous file is kept at",
+                    "the previous one is kept at",
                 )
             }
             4 => {
@@ -4462,7 +4743,7 @@ fn a_config_directory_a_message_names_is_written_out() {
                 std::fs::write(&src, body.replace("demo =", "other =")).unwrap();
                 (
                     cmd(&["bundle", "import", "--force"]),
-                    "the previous fragment is kept at",
+                    "the previous one is kept at",
                 )
             }
             5 => {

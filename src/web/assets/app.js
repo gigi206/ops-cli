@@ -49,35 +49,104 @@ function say(box, ...kids) {
 
 let token = sessionStorage.getItem("sbx-session");
 
-async function call(name, body) {
-  let answer;
+/** Aborted when the page is replaced by another, for what it waits for then. */
+let left = new AbortController();
+
+/** How many times this page had to wonder whether the console is still what answers, and how many it
+ * had when that was last proved. The address of a console that has ended is free for any program: one
+ * that listens there is given nothing, the token no more than what is typed. */
+let doubts = 0;
+let proved = 0;
+const doubt = () => { doubts += 1; };
+// A page nobody looks at asks for little, and may not have seen the console end. This comes before
+// what else these two have done, which asks the console.
+document.addEventListener("visibilitychange", doubt);
+addEventListener("focus", doubt);
+
+/** Send `body` to `name`, with `headers`, and give what came back. */
+async function post(name, body, headers, signal) {
   try {
-    answer = await fetch(`/api/${name}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify(body),
-    });
-  } catch {
-    throw new Error("The console has stopped. Run `sbx web` again and open its link.");
+    const answer = await fetch(`/api/${name}`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal });
+    return { status: answer.status, ok: answer.ok, data: await answer.json() };
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    doubt();
+    throw Object.assign(new Error("The console has stopped. Run `sbx web` again and open its link."), { lost: true });
   }
-  const data = await answer.json();
-  if (answer.status === 401) showSignIn(data.error);
-  if (!answer.ok) throw Object.assign(new Error(data.error), { status: answer.status });
+}
+
+/** Have what answers prove that it is the console this page was opened by, or end the session. */
+async function prove() {
+  const asked = doubts;
+  if (!sessionStorage.getItem("sbx-proof") || !crypto.subtle) return endSession("This browser cannot check that the console is still what answers here, so the page keeps no session once you leave it. Open a new link, in another browser if you can.");
+  const nonce = [...crypto.getRandomValues(new Uint8Array(32))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  const { data } = await post("proof", { nonce });
+  if (await isProof(data?.proof, nonce)) proved = asked;
+  else endSession("The console this page was opened by has ended, and something else answers at its address. Run `sbx web` again and open its link.");
+}
+/** Whether `proof` is the one the console gives for `nonce`. */
+async function isProof(proof, nonce) {
+  if (!/^[0-9a-f]{64}$/.test(proof)) return false;
+  const bytes = (text) => new TextEncoder().encode(text);
+  const key = await crypto.subtle.importKey("raw", bytes(sessionStorage.getItem("sbx-proof")), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  return crypto.subtle.verify("HMAC", key, Uint8Array.from(proof.match(/../g), (byte) => parseInt(byte, 16)), bytes(`sbx web proof\0${nonce}`));
+}
+let proving;
+
+/** Ask the console `name`, until `signal` is aborted. */
+async function call(name, body, signal) {
+  // Nobody comes back to a page that is hidden, and what answers it may change between two calls.
+  if (document.hidden) doubt();
+  while (token && proved !== doubts) await (proving ??= prove().finally(() => { proving = undefined; }));
+  if (!token) throw new Error("This page is not connected to the console any more.");
+  const { status, ok, data } = await post(name, body, { Authorization: `Bearer ${token}` }, signal);
+  if (status === 401) endSession(data.error);
+  if (!ok) throw Object.assign(new Error(data.error), { status });
   return data;
 }
 
-function showSignIn(why) {
-  sessionStorage.removeItem("sbx-session");
+/** Ask the console nothing more, and say why. What was changed and is in no file is kept to be read:
+ * a new link opens a page that knows nothing of it. */
+function endSession(why) {
+  if (!token) return;
+  const unsaved = [...drafts.values()].filter((draft) => draft.touched);
+  if (!unsaved.length) drafts.clear();
+  delete document.documentElement.dataset.full;
+  showSignIn(why, unsaved);
+}
+
+function showSignIn(why, unsaved = []) {
   token = null;
-  drafts.clear();
+  for (const kept of ["sbx-session", "sbx-proof"]) sessionStorage.removeItem(kept);
   document.body.replaceChildren(
     h("main", { class: "signin" },
       h("img", { src: "/mark.svg", alt: "" }),
       h("h1", {}, "Open the console from your terminal"),
-      h("p", {}, why ?? "The console is opened by the link `sbx web` prints."),
-      h("p", { class: "help" }, "In the terminal where ", h("code", {}, "sbx web"), " runs, press Enter to print a new link, then open it here."),
-    ),
+      h("p", {}, coded(why ?? "The console is opened by the link `sbx web` prints.")),
+      h("p", { class: "help" }, "In the terminal where ", h("code", {}, "sbx web"), " runs, press Enter to print a new link, or run it again, then open the link."),
+      unsaved.length > 0 && h("section", {}, h("h2", {}, "What you had not saved"),
+        h("p", {}, "It is in this tab alone. Copy it before you close the tab, or open the link in it."),
+        unsaved.map((draft) => { const id = freshId(); return [h("label", { for: id }, h("code", {}, draft.file.path)), h("textarea", { id, class: "mono", readonly: true, spellcheck: "false", rows: 12, value: unsavedText(draft) })]; }))),
   );
+}
+
+/** What `draft` holds that its file does not: the whole text where this page has it, or else each
+ * setting that was changed. */
+function unsavedText({ asText, told: isTold, outcome, laidOn, value, file, saved }) {
+  if (asText !== undefined) return asText;
+  // What was told of a change that is saved says nothing of the ones made since.
+  if (!saved && isTold && outcome?.text) return outcome.text;
+  const was = (saved ? saved.value : file.value) ?? {};
+  return [!saved && laidOn, "# Changed and not saved", ...changesOf(was, value)].filter(Boolean).join("\n");
+}
+/** Each setting that is not the same in two tables, as a line of its own. */
+function changesOf(was, now, path = []) {
+  return [...new Set([...Object.keys(was), ...Object.keys(now)])].flatMap((key) => {
+    if (same(was[key], now[key])) return [];
+    const at = [...path, /^[\w-]+$/.test(key) ? key : JSON.stringify(key)];
+    if (isTable(now[key]) && (was[key] === undefined || isTable(was[key]))) return changesOf(was[key] ?? {}, now[key], at);
+    return [now[key] === undefined ? `# removed: ${at.join(".")}` : `${at.join(".")} = ${JSON.stringify(now[key])}`];
+  });
 }
 
 // ---------------------------------------------------------------- what is being edited
@@ -99,6 +168,7 @@ class Draft {
 
   async load() {
     this.file = await call("document", { project, target: this.target });
+    this.saved = undefined;
     this.drop();
     this.outcome = undefined;
     this.problem = undefined;
@@ -106,7 +176,9 @@ class Draft {
     return this;
   }
 
+  /** Whether something here is in no file. What was just saved, and is not read again yet, is. */
   get touched() {
+    if (this.saved) return this.asText !== this.saved.asText || !same(this.value, this.saved.value);
     return this.asText !== undefined
       ? this.asText !== this.file.text
       : this.laidOn !== undefined || !same(this.value, this.file.value ?? {});
@@ -128,11 +200,14 @@ class Draft {
    * it held, and is told as refused when it does not. */
   async look() {
     const now = await call("document", { project, target: this.target });
-    const { file } = this;
-    if (now.base === file.base && now.trust === file.trust) return;
-    const kept = this.touched;
-    if (!kept || now.base === file.base) this.file = now;
+    const { file, saved, touched: kept } = this;
+    if (!saved && now.base === file.base && now.trust === file.trust) return;
+    this.saved = undefined;
+    // What was changed since a save was so on what it wrote.
+    const follows = now.text === saved?.text;
+    if (!kept || now.base === file.base || follows) this.file = now;
     if (!kept) this.drop();
+    else if (follows) this.laidOn = undefined;
     await this.preview();
   }
 
@@ -152,6 +227,10 @@ class Draft {
     clearTimeout(this.timer);
     const turn = (this.turn = (this.turn ?? 0) + 1);
     this.told = false;
+    if (this.saved) {
+      this.told = true;
+      return drawFile();
+    }
     if (!this.touched) {
       this.outcome = this.problem = undefined;
       this.told = true;
@@ -447,7 +526,8 @@ const CONTROLS = {
     return h("div", {},
       h("input", {
         id, "aria-describedby": helpOf(field, id), type: "number", class: "mono", min: field.min, max: field.max, step: 1, placeholder: field.placeholder ?? rest.value, value: slot.get() ?? "",
-        oninput: (e) => slot.set(e.target.value === "" ? undefined : Math.trunc(Number(e.target.value))),
+        // What is no number yet reads as nothing: the one that was there is kept, and the field is marked.
+        oninput: (e) => e.target.validity.badInput || slot.set(e.target.value === "" ? undefined : Math.trunc(Number(e.target.value))),
       }),
       rest.value !== undefined && h("p", { class: "hint" }, `Unset: ${rest.value} (${rest.from})`));
   },
@@ -831,7 +911,7 @@ function namedEntries(field, slot, path, reserved) {
         const inside = h("div", { class: "inside" });
         const entry = h("details", { class: "entry", open: name === opened, ontoggle: () => {
           if (entry.open && !inside.firstChild) fill();
-          if (!entry.open) line.textContent = about(own.get());
+          if (!entry.open) line.textContent = visible(about(own.get()));
         } }, h("summary", {}, h("code", {}, name), line), inside);
         const fill = () => {
           const held = own.get();
@@ -917,10 +997,10 @@ function tomlLine(text) {
   else {
     let at = 0;
     for (const found of text.matchAll(/"(?:\\.|[^"\\])*"|'[^']*'|#.*$/g)) {
-      line.append(text.slice(at, found.index), h("span", { class: found[0][0] === "#" ? "comment" : "string" }, found[0]));
+      line.append(visible(text.slice(at, found.index)), h("span", { class: found[0][0] === "#" ? "comment" : "string" }, found[0]));
       at = found.index + found[0].length;
     }
-    line.append(text.slice(at));
+    line.append(visible(text.slice(at)));
   }
   return line;
 }
@@ -993,6 +1073,8 @@ function drawPane(pane) {
   const tab = (id, label) => h("button", { type: "button", "aria-pressed": String(!writing && view === id), onclick: async () => { if (!writing || (await leaveText(draft))) { fileTab = id; drawFile(); } } }, label);
   const held = $("textarea", pane);
   if (writing && held?.dataset.of === keyOf(draft.target)) {
+    // It is another text once the file was read again: the field's own would be saved over it.
+    held.value = draft.asText;
     $(".verdict", pane).replaceWith(drawVerdict(draft));
     $("footer", pane).replaceWith(drawActions(draft));
     return;
@@ -1018,11 +1100,15 @@ function drawPane(pane) {
 }
 
 function drawVerdict(draft) {
-  const { outcome, problem, file } = draft;
+  const { outcome, problem, file, saved } = draft;
+  if (saved) {
+    return h("div", { class: "verdict" }, told("Saved, and not read again", [saved.why]),
+      h("div", {}, h("button", { class: "button", type: "button", onclick: () => readBack(draft) }, "Read it again")));
+  }
   if (problem) {
     // What the server did not refuse, it may take at the next try: a save that failed has its button.
     const again = problem.status === 409 ? ["Load the file again", () => reload(draft)] : !outcome && !(problem.status < 500) && ["Try again", () => draft.preview()];
-    return h("div", { class: "verdict" }, told("This cannot be written", [problem.message], true),
+    return h("div", { class: "verdict" }, told(problem.lost ? "The console did not answer" : "This cannot be written", [problem.message], true),
       again && h("div", {}, h("button", { class: "button", type: "button", onclick: again[1] }, again[0])));
   }
   return h("div", { class: "verdict" },
@@ -1096,20 +1182,25 @@ async function showTrial(draft) {
 function drawActions(draft) {
   const { outcome, problem, file } = draft;
   // While a change is looked at, saving waits for what is told of it.
-  const ready = draft.touched && (!problem || (outcome && problem.status !== 409)) && !outcome?.refused.length;
+  const ready = !draft.saved && draft.touched && (!problem || (outcome && problem.status !== 409)) && !outcome?.refused.length;
   const save = (label, trust, primary) => h("button", { class: `button${primary ? " primary" : ""}`, type: "button", disabled: !ready, onclick: (e) => write(draft, trust, e.target) }, label);
   const others = [...drafts.values()].filter((other) => other !== draft && other.touched);
   return h("footer", {},
     file.gated && outcome?.may_trust ? [save("Save and trust", true, true), save("Save only", false)] : save("Save", false, true),
-    draft.touched && h("button", { class: "button", type: "button", onclick: () => { draft.drop(); $("textarea", $(".ink-pane"))?.remove(); draft.preview(); drawPage(); } }, "Discard"),
+    draft.touched && !draft.saved && h("button", { class: "button", type: "button", onclick: () => { draft.drop(); $("textarea", $(".ink-pane"))?.remove(); draft.preview(); drawPage(); } }, "Discard"),
     file.gated && draft.touched && outcome && !outcome.may_trust && h("p", { class: "others" }, `Saved without trust: ${outcome.why_untrusted}. You can review and trust it after.`),
     others.length > 0 && h("p", { class: "others" }, "Also changed and not saved: ", others.flatMap((other, i) => [i > 0 && ", ", h("a", { href: linkTo(scopeOf(other.target), null) }, other.target.name ?? other.file.path.split("/").pop())])));
 }
 const scopeOf = (target) => (target.kind === "project" ? { kind: "project" } : target);
 
+/** Said where the forms and the text would take over from one another, on a file that was saved and
+ * could not be read since. */
+const UNREAD = "Read the file again first: it was saved, and this page does not have it yet.";
+
 /** Have the file be edited as text, with what the forms changed in it. */
 async function editText(draft) {
   await draft.settle();
+  if (draft.saved) return toast(UNREAD);
   if (draft.touched && !draft.outcome) return toast("What you changed cannot be written yet. Correct it, or discard it.");
   draft.asText = draft.outcome?.text ?? draft.file.text;
   drawFile();
@@ -1120,6 +1211,10 @@ async function editText(draft) {
 /** Go back to the forms: they are laid on the text as it was edited. */
 async function leaveText(draft) {
   await draft.settle();
+  if (draft.saved) {
+    toast(UNREAD);
+    return false;
+  }
   if (draft.asText === draft.file.text && draft.file.value !== null) {
     draft.drop();
   } else {
@@ -1135,6 +1230,20 @@ async function leaveText(draft) {
   draft.preview();
   drawPage();
   return true;
+}
+
+/** Read again a file that was saved, and draw what it holds: what was changed since stays. */
+async function readBack(draft) {
+  try {
+    await draft.look();
+    await readOverview();
+  } catch (e) {
+    if (draft.saved) draft.saved.why = e.message;
+    return drawFile();
+  }
+  $("textarea", $(".ink-pane"))?.remove();
+  drawFile();
+  drawPage();
 }
 
 async function reload(draft) {
@@ -1170,19 +1279,8 @@ async function write(draft, trust, button) {
   const shell = $(".shell");
   shell.inert = true;
   try {
-    const text = draft.asText !== undefined;
     const done = await call("apply", { project, target: draft.target, base: draft.file.base, text: outcome.text, trust });
-    await draft.load();
-    $("textarea", $(".ink-pane"))?.remove();
-    await readOverview();
-    if (text) await drawRoute();
-    else await drawSaved();
-    const said = [...done.stops.map((stop) => `A launch now stops: ${stop}`), ...done.notes.filter((note) => !outcome.notes.includes(note))];
-    const keeps = keepsFormer(draft.target);
-    const saved = done.trusted ? "Saved and trusted" : "Saved";
-    if (said.length) inform(saved, [...said, keeps].filter(Boolean));
-    else if (done.trusted || !draft.file.gated) toast(keeps ? `${saved}. ${keeps}` : saved, Boolean(keeps));
-    else toast([saved, overview.trust === "changed" ? "A launch stops until you approve it" : "Review it to trust it", keeps].filter(Boolean).join(". ").replace(/\.?$/, "."), true);
+    await tellSaved(draft, outcome, done);
   } catch (e) {
     draft.problem = e;
     drawFile();
@@ -1191,6 +1289,31 @@ async function write(draft, trust, button) {
   }
   // The button is drawn anew: the keyboard goes on from the page.
   if (document.activeElement === document.body) $(".page")?.focus({ preventScroll: true });
+}
+
+/** Draw `draft` as it was saved with this `outcome`, and tell what was `done`. It is saved whether or
+ * not the page can be read again, so nothing here fails. */
+async function tellSaved(draft, outcome, done) {
+  const { asText, value } = draft;
+  draft.saved = { text: outcome.text, asText, value };
+  let unread;
+  try {
+    await draft.load();
+    $("textarea", $(".ink-pane"))?.remove();
+    await readOverview();
+    if (asText !== undefined) await drawRoute();
+    else await drawSaved();
+  } catch (e) {
+    unread = `This page could not be read again: ${e.message}`;
+    if (draft.saved) draft.saved.why = e.message;
+    drawFile();
+  }
+  const said = [...done.stops.map((stop) => `A launch now stops: ${stop}`), ...done.notes.filter((note) => !outcome.notes.includes(note)), unread].filter(Boolean);
+  const keeps = keepsFormer(draft.target);
+  const saved = done.trusted ? "Saved and trusted" : "Saved";
+  if (said.length) inform(saved, [...said, keeps].filter(Boolean));
+  else if (done.trusted || !draft.file.gated) toast(keeps ? `${saved}. ${keeps}` : saved, Boolean(keeps));
+  else toast([saved, overview.trust === "changed" ? "A launch stops until you approve it" : "Review it to trust it", keeps].filter(Boolean).join(". ").replace(/\.?$/, "."), true);
 }
 
 /** What the sessions that run now make of a change in the file of `target`: a session reads its
@@ -1402,6 +1525,9 @@ async function drawPage(stays = false) {
   if (turn !== drawing) return;
   const { scrollTop } = page;
   page.replaceChildren(...[content].flat(Infinity).filter(Boolean));
+  // A browser asks a console a few things at once, and one it waits for in vain would hold its turn.
+  left.abort();
+  left = new AbortController();
   drawMarks();
   drawLive();
   // What the keyboard was on went with the page before: it goes on from this one.
@@ -1630,7 +1756,7 @@ async function removeEntry(scope) {
   }
   try {
     if (whole) {
-      await clean(project, false, { what: "app", app: scope.name });
+      await clean(project, false, { what: "app", app: scope.name, file: draft.file.base });
       drafts.delete(keyOf(draft.target));
       return;
     }
@@ -2209,6 +2335,7 @@ async function showRefused(row, about, of) {
     h("p", {}, coded(`${why[0].toUpperCase()}${why.slice(1).replace(/\.$/, "")}.`)),
     h("p", {}, says()),
     rule?.text !== undefined && ruleShown(rule),
+    session && running && (rule?.text === undefined || session !== rule.rule) && h("p", { class: "help" }, "The rule its session would be given is ", h("code", {}, session), "."),
     h("div", { class: "row" }, close(),
       session && running && button("Allow in this session", give),
       rule?.at && button(goLabel(rule.at), () => goAbout(rule.at, of.project), true),
@@ -2409,13 +2536,13 @@ function processList() {
   const none = h("p", { class: "help" }, "Nothing of its own runs in it now.");
   const told = h("summary", {});
   const around = h("details", { class: "more" }, told, all);
-  const deeper = h("p", { class: "hint" });
+  const more = h("p", { class: "hint" });
   let drawn;
   return {
-    els: [mine, none, around, deeper],
+    els: [mine, none, around, more],
     update(detail) {
       const { processes } = detail;
-      const now = JSON.stringify([processes, detail.deeper]);
+      const now = JSON.stringify([processes, detail.more]);
       if (now === drawn) return;
       drawn = now;
       // A program starts a tree of its own where the process above it is of sbx.
@@ -2433,8 +2560,8 @@ function processList() {
       told.textContent = `With the ${count(others, "process", "processes")} of sbx around ${programs.length === 1 ? "it" : "them"}`;
       fill(all, processes.map((process) => ({ ...process, at: process.depth })));
       around.hidden = !others;
-      deeper.textContent = `${count(detail.deeper, "process", "processes")} deeper than these.`;
-      deeper.hidden = !detail.deeper;
+      more.textContent = `${count(detail.more, "more process", "more processes")} not listed.`;
+      more.hidden = !detail.more;
     },
   };
 }
@@ -2578,6 +2705,8 @@ function sessionCard(session) {
 const FEEDS = { proc: "Programs", net: "Network", fs: "Files", ssh: "SSH keys", broker: "Brokers", signer: "Signatures", task: "Tasks" };
 /** The most lines kept on screen: past them, the oldest leave. */
 const LINES_MAX = 2000;
+/** The most characters drawn of one line of what a program printed: past them, they are counted. */
+const LINE_MAX = 4000;
 
 /** Words sbx wrote for a terminal, with what it puts between backticks as code. */
 const coded = (text) => text.split("`").map((part, i) => (i % 2 ? h("code", {}, part) : part));
@@ -3046,10 +3175,10 @@ function drawFiles() {
   const write = (el, text) => { if (el.textContent !== text) el.textContent = text; };
   const draw = () => {
     const text = words.value.trim().toLowerCase();
-    // A folder is told by the files in it.
+    // Where the console does not know whether it is a folder, the files in it tell.
     const folders = new Set();
     for (const path of files.keys()) for (let cut = path.lastIndexOf("/"); cut > 0 && !folders.has(path.slice(0, cut)); cut = path.lastIndexOf("/", cut - 1)) folders.add(path.slice(0, cut));
-    const all = [...files.values()].filter(({ path }) => !folders.has(path));
+    const all = [...files.values()].filter(({ path, folder }) => !(folder ?? folders.has(path)));
     const fits = all.filter(({ path }) => path.toLowerCase().includes(text)).sort((a, b) => (a.path < b.path ? -1 : 1));
     const parts = [fits.filter((file) => file.later), fits.filter((file) => !file.later && !file.gone), fits.filter((file) => file.gone)];
     [later, others, gone].forEach((table, i) => table.show(parts[i]));
@@ -3093,7 +3222,8 @@ function drawFiles() {
     for (const file of answer.files) files.set(file.path, file);
     if (files.size > most) {
       more = true;
-      const oldest = [...files.values()].filter((file) => !file.later).sort((a, b) => a.at - b.at);
+      // The ones that run later stay the longest.
+      const oldest = [...files.values()].sort((a, b) => Boolean(a.later) - Boolean(b.later) || a.at - b.at);
       for (const { path } of oldest.slice(0, files.size - most)) files.delete(path);
     }
     lost = undefined;
@@ -3110,19 +3240,33 @@ function drawFiles() {
 function lineWriter(log) {
   let line;
   let again = false;
+  /** How many characters of the line are drawn, and the word on the ones that are not. */
+  let drawn;
+  let rest;
+  const clear = () => { line.replaceChildren(); drawn = 0; rest = undefined; };
+  const add = (piece) => {
+    const fits = piece.slice(0, LINE_MAX - drawn);
+    drawn += fits.length;
+    if (fits) line.append(visible(fits));
+    if (fits.length === piece.length) return;
+    if (!rest) { line.append(rest = h("span", { class: "rest" })); rest.holds = 0; }
+    rest.holds += piece.length - fits.length;
+    rest.textContent = ` … ${count(rest.holds, "more character")} not shown`;
+  };
   return {
     /** The lines `text` adds, or writes on. */
     write(text) {
       const put = new Set();
-      const open = () => { if (!line) log.append(line = h("div", {})); put.add(line); };
+      const open = () => { if (!line) { log.append(line = h("div", {})); clear(); } put.add(line); };
       text.split("\n").forEach((part, i) => {
         if (i) { open(); line = undefined; again = false; }
         part.split("\r").forEach((piece, j) => {
           if (j) again = true;
           if (!piece) return;
           open();
-          line.textContent = (again ? "" : line.textContent) + visible(piece);
+          if (again) clear();
           again = false;
+          add(piece);
         });
       });
       return put;
@@ -3613,10 +3757,11 @@ function mouseSent(e, button, row, column, released) {
 }
 
 /** What a terminal sends for `text` that is pasted, which a program that asked for it is told from
- * what is typed. The end of that mark in the text itself would have the rest taken for keys. */
+ * what is typed. The end of that mark in the text itself would have the rest taken for keys, so no
+ * character that begins one, or does anything but part the text, is sent with it. */
 function pasted(text, marked) {
   const lines = text.replace(/\r?\n/g, "\r");
-  return marked ? `\x1b[200~${lines.replaceAll("\x1b[201~", "")}\x1b[201~` : lines;
+  return marked ? `\x1b[200~${lines.replace(/[^\P{Cc}\t\r]/gu, "")}\x1b[201~` : lines;
 }
 
 /** The colour `of` a character: the sixteen of the page, the cube and the greys, or one given whole. */
@@ -3701,8 +3846,11 @@ function drawTerminal() {
   // ---- what is typed goes one call after another, in the order it was typed
   let typing = "";
   let sending = false;
+  /** Why some of it may be lost. The rest would then make another command than the one typed, so
+   * nothing more is sent until the person says so. */
+  let broken;
   const type = async (text) => {
-    if (over || !text) return;
+    if (over || broken || !text) return;
     typing += text;
     if (sending) return;
     sending = true;
@@ -3712,12 +3860,19 @@ function drawTerminal() {
       try {
         await call("type", { id, text: part });
       } catch (e) {
+        // A console that is busy has read nothing of it: it is sent again, before what came since.
+        if (e.status === 503) {
+          tell(e.message);
+          await pause(500);
+          if (!over && box.isConnected) { typing = part + typing; continue; }
+        }
         typing = "";
-        if (!over) tell(e.message);
+        if (!over) { broken = e.message; drawState(); }
       }
     }
     sending = false;
   };
+  const typeAgain = () => { broken = undefined; drawState(); field.focus({ preventScroll: true }); };
   const chosen = () => { const of = getSelection(); return !of.isCollapsed && box.contains(of.anchorNode) ? of.toString() : ""; };
   const copy = () => { navigator.clipboard.writeText(chosen()).then(() => getSelection().removeAllRanges(), () => toast("The browser did not let it be copied.")); };
 
@@ -3810,7 +3965,11 @@ function drawTerminal() {
   const toEnd = () => { box.scrollTop = box.scrollHeight; away = false; latest.hidden = true; };
   box.addEventListener("scroll", () => { away = box.scrollHeight - box.scrollTop - box.clientHeight > 4; latest.hidden = !away; });
 
-  const tell = (why) => { lost = why; say(state, unread(lost), over && ended()); };
+  const tell = (why) => { lost = why; drawState(); };
+  const drawState = () => say(state, unread(lost === broken && !over ? undefined : lost), !over && broken && h("div", { class: "notice bad" },
+    h("p", {}, "Some of what you typed may not have reached the program, and nothing more is sent. ", coded(broken)),
+    h("p", {}, "Look at what the terminal shows before you go on."),
+    h("div", {}, h("button", { class: "button", type: "button", onclick: typeAgain }, "Type again"))), over && ended());
   const line = (runs) => h("div", {}, runs.map(runOf));
   const drawPast = ({ first, from, next, lines }) => {
     const had = now.past.next;
@@ -3886,7 +4045,7 @@ function drawTerminal() {
     let waits = false;
     while (box.isConnected || !waits) {
       try {
-        const next = await call("screen", { id, seen: now.seen, past: now.past.next, waits: waits && !document.hidden });
+        const next = await call("screen", { id, seen: now.seen, past: now.past.next, waits: waits && !document.hidden }, waits ? left.signal : undefined);
         if (waits && !box.isConnected) return;
         waits = true;
         over = Boolean(next.over);
@@ -4996,7 +5155,7 @@ function drawHomes({ apps, total_bytes: total }) {
           h("button", { class: "button danger", type: "button", onclick: (e) => cleanAsked(e.currentTarget, whole, [
             `${app.profile ? "The file that describes it goes, and every home it has with" : "Every home it has goes, with"} its tools, its settings, its history and its logins, in every project. It cannot be undone.`,
             "What the file of a project says of the app stays there.",
-          ], "Delete", { what: "app", app: name }) }, app.profile ? "Delete the app and its home…" : "Delete its home…"))));
+          ], "Delete", { what: "app", app: name, file: Boolean(app.profile) }) }, app.profile ? "Delete the app and its home…" : "Delete its home…"))));
   };
   return [
     h("h2", { class: "section-title" }, "Apps"),
@@ -5390,7 +5549,7 @@ function drawAct(acting) {
     if (looks) {
       // The command shows the key and configures nothing, which is a refusal, as is a store it cannot reach.
       const trust = button("Trust the key it ships…", async () => {
-        if (await ask("Trust the key this store ships?", "Nothing outside the store confirms it: whoever holds that address could have you install their plugins. Once it is trusted, a store that comes with another key is refused, and you can still confirm it later.", "Trust it")) await act(at, { ...of, shipped: true });
+        if (await ask("Trust the key this store ships?", "Nothing outside the store confirms it: whoever holds that address could have you install their plugins. Once it is trusted, a store that comes with another key is refused, and you can still confirm it later. The store is read again for this, and may ship another key by then: its card shows the one that was kept. Enter the key you compared to have no other accepted.", "Trust it")) await act(at, { ...of, shipped: true });
       }, "danger");
       return ["The store is not added yet", () => over("", ["What it said tells the key the store ships, or why it could not be read. Compare that key with the one its author gives elsewhere, then go back and enter the one you obtained."], done, trust)];
     }
@@ -5575,6 +5734,7 @@ async function start() {
     token = data.token;
     project = data.project;
     sessionStorage.setItem("sbx-session", token);
+    sessionStorage.setItem("sbx-proof", data.proof ?? "");
     sessionStorage.setItem("sbx-project", project);
     sessionStorage.setItem("sbx-started-in", project);
   }

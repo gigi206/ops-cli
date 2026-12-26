@@ -785,6 +785,10 @@ pub(crate) enum Caution {
     /// the like): what goes through one meets no `[network]` rule and appears in no log, and the
     /// call has a host load the family's kernel module on request.
     SocketFamily,
+    /// Reopens making an `io_uring` (`io_uring_setup`), through which a file is opened and a socket
+    /// of any family made without the calls that are filtered and watched. The two other calls act
+    /// on a ring, and only this one makes it.
+    Ring,
     /// Reopens tearing down a mount (`umount2`). The cage's own mounts are out of its reach: the
     /// cage holds no capability, and a nested namespace receives them locked.
     Unmount,
@@ -806,6 +810,10 @@ impl Caution {
             Caution::SocketFamily => {
                 "a kind of socket `[network]` neither rules nor logs (kernel code a host may load \
                  on request)"
+            }
+            Caution::Ring => {
+                "making an io_uring (it opens files `[fs] scan` does not see, and makes any kind \
+                 of socket, those `[network]` neither rules nor logs included)"
             }
             Caution::Unmount => {
                 "tearing down a mount (only one made in a nested namespace: the cage's own, \
@@ -868,6 +876,7 @@ pub(crate) fn resolve_allow(token: &str) -> Result<(Allow, Option<Caution>), Str
             Some(nr) => {
                 let caution = match name {
                     "umount2" => Some(Caution::Unmount),
+                    "io_uring_setup" => Some(Caution::Ring),
                     // clone3 cannot be argument-filtered (its flags live behind a struct pointer a
                     // cBPF cannot read), so lifting it reopens unfiltered namespace creation.
                     "clone3" => Some(Caution::Userns),
@@ -1359,6 +1368,13 @@ mod tests {
         assert!(
             matches!(resolve_allow("socket"), Ok((Allow::Whole(nr), Some(Caution::SocketFamily))) if nr == libc::SYS_socket)
         );
+        // The call that makes a ring says what goes through one, and the two that use it do not.
+        assert!(
+            matches!(resolve_allow("io_uring_setup"), Ok((Allow::Whole(nr), Some(Caution::Ring))) if nr == libc::SYS_io_uring_setup)
+        );
+        for uses in ["io_uring_enter", "io_uring_register"] {
+            assert!(matches!(resolve_allow(uses), Ok((Allow::Whole(_), None))));
+        }
         // A family every cage opens is not one an entry gives back, and a call filtered under
         // another's name is named by that one.
         assert!(resolve_allow("socket:inet").is_err());

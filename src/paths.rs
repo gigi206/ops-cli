@@ -162,6 +162,12 @@ const DATA_ENTRIES: &[Entry] = &[
         enumerate: Enumerate::None,
     },
     Entry {
+        label: "etc/",
+        rel: "etc",
+        desc: "per-launch synthetic `/etc` files and URL router (one directory per cage)",
+        enumerate: Enumerate::None,
+    },
+    Entry {
         label: "broker/",
         rel: "broker",
         desc: "per-launch broker-plugin sockets and their record",

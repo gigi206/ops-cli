@@ -190,6 +190,11 @@ fail-closed:
   weaker; `sbx` prints the pinned key so you can compare it afterward against a
   source the store does not control.
 
+The URL may also be the path of a repository on this machine; a relative one is recorded as an
+absolute path. A value with a `:` before any `/` is always an address, whatever the directory you run
+the command in holds; write `./name` for a directory of such a name. `store add` ends by saying
+where the store was fetched from.
+
 Run `store add` with **neither** flag and sbx fetches the store into a throwaway
 staging clone, shows you the key it ships, and stops without configuring
 anything, so the decision is made with the key in view rather than after

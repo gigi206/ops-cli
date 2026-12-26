@@ -23,7 +23,7 @@
 //! A project's store is the project's cage's to write, so `nix-store` runs on it in a cage of its
 //! own ([`StoreAt::Project`]); the shared store, which no cage writes, is collected on the host.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -504,6 +504,73 @@ pub(crate) fn collect(store: &StoreAt<'_>, prune: bool) -> io::Result<GcReport> 
         paths: dead.len(),
         bytes,
     })
+}
+
+/// [`collect`] on the shared store, whose builds are rooted by the out-links under `data_gcroots`,
+/// `<data>/gcroots`: each is registered first ([`register_out_links`]). An out-link that cannot be
+/// read is an error, and nothing is collected, since the build it roots would be.
+pub(crate) fn collect_shared(
+    store: &StoreAt<'_>,
+    data_gcroots: &Path,
+    prune: bool,
+) -> io::Result<GcReport> {
+    register_out_links(store.store_dir(), data_gcroots)?;
+    collect(store, prune)
+}
+
+/// Registers in the store at `store_dir` each out-link under `data_gcroots` it has no registration
+/// for.
+///
+/// nix roots an out-link by a link in its `gcroots/auto` that holds the out-link's absolute path,
+/// and removes that link once the path is gone. A data directory that moved, copied into a volume by
+/// `sbx storage migrate` or on a volume mounted under another name, holds every out-link and no
+/// registration that leads to one. A launch does not make them again, since it finds its builds by
+/// the out-links and runs no nix, so a collection would take everything the store holds.
+///
+/// The names nix gives its own registrations are a hash of the path, and any name does: these are
+/// told apart from them, and one path always gets the same.
+fn register_out_links(store_dir: &Path, data_gcroots: &Path) -> io::Result<()> {
+    use sha2::Digest as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let named = |path: &Path, e: io::Error| {
+        let path = crate::diag::visible_path(path);
+        io::Error::new(e.kind(), format!("cannot read {path}: {e}"))
+    };
+    let listed = |dir: &Path| match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|e| named(dir, e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(named(dir, e)),
+    };
+    let auto = store_dir.join("nix/var/nix/gcroots/auto");
+    let registered: BTreeSet<PathBuf> = listed(&auto)?
+        .iter()
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .collect();
+    let mut dirs = vec![data_gcroots.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in listed(&dir)? {
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| named(&path, e))?;
+            if kind.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if !kind.is_symlink() || registered.contains(&path) {
+                continue;
+            }
+            let target = std::fs::read_link(&path).map_err(|e| named(&path, e))?;
+            if !target.starts_with("/nix/store") {
+                continue;
+            }
+            let digest = sha2::Sha256::digest(path.as_os_str().as_bytes());
+            let name = format!("sbx-{}", crate::plugins::catalogue::to_hex(&digest));
+            std::fs::create_dir_all(&auto)?;
+            std::os::unix::fs::symlink(&path, auto.join(name))?;
+        }
+    }
+    Ok(())
 }
 
 /// The store paths `nix-store --gc` would collect, without collecting them: nix still deletes an
@@ -1058,7 +1125,7 @@ pub(crate) struct PurgedHome {
     pub(crate) path: PathBuf,
     pub(crate) bytes: u64,
     /// Whether this tree actually carried a `home/`. A per-app tree holds more than a home — the
-    /// synthetic `/etc`, the app's channel lock — so an app that has only ever been pinned has a
+    /// app's channel lock — so an app that has only ever been pinned has a
     /// tree to remove and no home in it. Reported apart, or the purge would name mise tools and
     /// login state that were never there.
     pub(crate) carried_home: bool,
@@ -1614,7 +1681,7 @@ fn pool_holds_a_tool(pool: &Path) -> bool {
 /// point (it drives the purge decision).
 ///
 /// The `home/` test applies to the global tree for the same reason it applies to a per-project one:
-/// `<data>/apps/<name>/` holds more than a home (the synthetic `/etc`, the app's channel lock), so
+/// `<data>/apps/<name>/` holds more than a home (the app's channel lock), so
 /// its mere existence does not mean the app has installed anything. An app that has only ever had
 /// its revision pinned would otherwise be listed as carrying isolated state, and its size offered
 /// as disk a purge would reclaim.
@@ -2066,11 +2133,13 @@ pub(crate) fn mise_tool_specs(path: &Path) -> io::Result<ToolSpecs> {
 
 /// [`mise_tool_specs`] for a mise file of the project, read through the gate the trust hash reads
 /// it with ([`crate::config::safety::read_safe_bytes`]): a regular file of ours, bounded, a link
-/// followed as it would be for the `.sbx.toml` beside it. The same answers otherwise.
+/// followed as it would be for the `.sbx.toml` beside it. The same answers otherwise, a file a
+/// project has where a directory on the way to `path` would be leaving it as absent.
 pub(crate) fn project_mise_tool_specs(path: &Path) -> io::Result<ToolSpecs> {
+    use io::ErrorKind::{NotADirectory, NotFound};
     match crate::config::safety::read_safe_bytes(path) {
         Ok(body) => tool_specs_of(path, &body),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ToolSpecs::default()),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(ToolSpecs::default()),
         Err(e) => Err(e),
     }
 }
@@ -2727,13 +2796,13 @@ pub(crate) fn force_remove_dir_all_ending_with(
 /// unlinked. The walk is a loop over a stack of levels on the heap, not a recursion: a cage can
 /// make a tree as deep as it likes in a directory it writes, and one native stack frame per level
 /// aborts the process on a stack overflow, which nothing can report. Each level holds its handle
-/// open, and its entries are read before the walk goes down, so a tree deeper than the process's
-/// descriptor limit stops with `EMFILE` and is left in place.
+/// open, so a directory met [`LEVELS_HELD`] levels down is moved up to `dir` and emptied from there
+/// ([`move_up`]). One that cannot be moved is gone down into where it is, as far as the process may
+/// open files.
 ///
 /// `last`, when given, names an entry of `dir` itself that is removed after every other one.
 fn empty_dir(dir: &OwnedFd, last: Option<&std::ffi::OsStr>) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A directory being emptied: its handle, the entries still to remove from it, and the name it
     /// has in the level above, which the root does not have (its caller removes it).
@@ -2743,11 +2812,7 @@ fn empty_dir(dir: &OwnedFd, last: Option<&std::ffi::OsStr>) -> io::Result<()> {
         name: Option<std::ffi::CString>,
     }
     let read = |handle: OwnedFd, name: Option<std::ffi::CString>| -> io::Result<Level> {
-        let held = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
-        // `chmod` through the descriptor's own entry acts on the inode it holds, where `fchmod`
-        // refuses an `O_PATH` handle.
-        let _ = std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o700));
-        let pending = std::fs::read_dir(&held)?
+        let pending = std::fs::read_dir(made_writable(&handle))?
             .map(|entry| entry.map(|e| e.file_name()))
             .collect::<io::Result<_>>()?;
         Ok(Level {
@@ -2777,6 +2842,15 @@ fn empty_dir(dir: &OwnedFd, last: Option<&std::ffi::OsStr>) -> io::Result<()> {
         if is_dir_at(&level.handle, &name)? {
             // A link swapped in since the `fstatat` fails this open rather than being followed.
             let handle = open_dir_handle(Some(&level.handle), &name)?;
+            if stack.len() >= LEVELS_HELD {
+                // Moving a directory writes the `..` it holds, which its own mode must allow.
+                made_writable(&handle);
+                if let Some(name) = move_up(&level.handle, &name, dir) {
+                    stack[0].pending.push(name);
+                    stack.push(level);
+                    continue;
+                }
+            }
             let below = read(handle, Some(name))?;
             stack.push(level);
             stack.push(below);
@@ -2786,6 +2860,45 @@ fn empty_dir(dir: &OwnedFd, last: Option<&std::ffi::OsStr>) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The levels [`empty_dir`] holds open at once, a descriptor each: more than the trees people and
+/// programs make have, and far fewer than the files any process may open.
+const LEVELS_HELD: usize = 128;
+
+/// Make the directory `handle` holds writable by its owner, as far as this user may, and return the
+/// path that names it by that handle.
+fn made_writable(handle: &OwnedFd) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let held = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+    // `chmod` through the descriptor's own entry acts on the inode it holds, where `fchmod` refuses
+    // an `O_PATH` handle.
+    let _ = std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o700));
+    held
+}
+
+/// Move the entry `name` of the directory `from` into `to` and return the name it has there, or
+/// `None` when it stays where it is, on another filesystem for one. Both ends are resolved from a
+/// handle and no link is followed, so what a cage swaps in meanwhile is moved as the entry it is.
+/// The name is drawn at random and tried once: one that could be told beforehand would be taken by a
+/// cage that still writes there.
+fn move_up(from: &OwnedFd, name: &std::ffi::CStr, to: &OwnedFd) -> Option<std::ffi::OsString> {
+    use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
+    let mut drawn = [0; 16];
+    SystemRandom::new().fill(&mut drawn).ok()?;
+    let up = format!(".sbx-removing-{:032x}", u128::from_ne_bytes(drawn));
+    let target = std::ffi::CString::new(up.as_str()).ok()?;
+    // SAFETY: both descriptors are live directories and both names are NUL-terminated and valid for
+    // the call.
+    let done = unsafe {
+        libc::renameat(
+            from.as_raw_fd(),
+            name.as_ptr(),
+            to.as_raw_fd(),
+            target.as_ptr(),
+        )
+    };
+    (done == 0).then(|| up.into())
 }
 
 /// What a tree occupies on disk: its allocated bytes and the number of distinct inodes it holds.
@@ -2856,8 +2969,8 @@ fn tree_usage_without(path: &Path, without: &[PathBuf]) -> TreeUsage {
     if !root.is_dir() {
         return usage;
     }
-    let mut seen = std::collections::HashSet::new();
-    accumulate_usage(path, without, &mut seen, &mut usage);
+    let skip = without.iter().map(PathBuf::as_path).collect();
+    accumulate_usage(path, &skip, &mut HashSet::new(), &mut usage);
     usage
 }
 
@@ -2898,10 +3011,11 @@ fn tree_usage_parts_without(
     };
     total.bytes += meta.blocks() * 512;
     total.inodes += 1;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
+    let mut skip: HashSet<&Path> = without.iter().map(PathBuf::as_path).collect();
     // The named subtrees first, each into its own figures, so a part reports exactly what it would
     // have on its own; the walk of the rest then skips them rather than visiting them again.
-    let mut walked = without.to_vec();
+    let mut walked: Vec<&Path> = Vec::new();
     for (usage, part) in split.iter_mut().zip(parts) {
         let part_meta = match part.symlink_metadata() {
             Ok(part_meta) => part_meta,
@@ -2915,16 +3029,17 @@ fn tree_usage_parts_without(
         // Descended into only when the part is a directory in its own right — a part that is a
         // symlink is sized as the link, for the reason [`tree_usage`] gives for its root.
         if part_meta.is_dir() {
-            accumulate_usage(part, without, &mut seen, usage);
+            accumulate_usage(part, &skip, &mut seen, usage);
         }
         total.bytes += usage.bytes;
         total.inodes += usage.inodes;
         total.unreadable += usage.unreadable;
-        walked.push(part.clone());
+        walked.push(part);
     }
+    skip.extend(walked);
     // ...and the rest of the tree, skipping the parts already accounted for above.
     if meta.is_dir() {
-        accumulate_usage(root, &walked, &mut seen, &mut total);
+        accumulate_usage(root, &skip, &mut seen, &mut total);
     }
     (total, split)
 }
@@ -2935,7 +3050,8 @@ fn unread(e: &io::Error) -> u64 {
     u64::from(e.kind() != io::ErrorKind::NotFound)
 }
 
-/// Add up everything under the directory `path` into `usage`, `skip` aside.
+/// Add up everything under the directory `path` into `usage`, `skip` aside. That is a set, looked up
+/// for each entry met: it may name every entry of a home, whose number a cage chooses.
 ///
 /// The directories still to list are held on the heap rather than in a native frame each: the walk
 /// descends into trees a cage writes, whose depth it does not choose, and one frame per level
@@ -2944,8 +3060,8 @@ fn unread(e: &io::Error) -> u64 {
 /// walk holds one descriptor whatever the depth.
 fn accumulate_usage(
     path: &Path,
-    skip: &[PathBuf],
-    seen: &mut std::collections::HashSet<(u64, u64)>,
+    skip: &HashSet<&Path>,
+    seen: &mut HashSet<(u64, u64)>,
     usage: &mut TreeUsage,
 ) {
     use std::os::unix::fs::MetadataExt;
@@ -2967,7 +3083,7 @@ fn accumulate_usage(
                 }
             };
             let child = entry.path();
-            if skip.contains(&child) {
+            if skip.contains(child.as_path()) {
                 continue;
             }
             // A directory whose own entry cannot be examined cannot be listed either, so it is
@@ -3212,6 +3328,9 @@ const RUNTIME_DIRS: &[(&str, &[&str])] = &[
     // decoys in (two entries, whatever the size of the policy).
     ("fs", &["control-", "mask-"]),
     ("tasks", &[""]),
+    // The files a cage reads its identity, its hosts table and its URL router from, one directory
+    // per cage: `<pid>.<n>`.
+    ("etc", &[""]),
 ];
 
 /// The launcher pid a runtime entry is keyed by, given the `prefixes` of its directory — or `None`
@@ -3770,6 +3889,35 @@ mod tests {
         );
     }
 
+    /// mise installs a tool it builds in under its bare name, and records it so, whichever name
+    /// declares it. Declared with its `core:`, it is kept, in the pool and in the config.
+    #[test]
+    fn prune_keeps_a_tool_declared_with_its_core_prefix() {
+        let tmp = TmpDir::new();
+        let home = tmp.path().join("home");
+        let installs = home.join(".local/share/mise/installs");
+        for tool in ["demo-runtime", "drop-me"] {
+            std::fs::create_dir_all(installs.join(tool).join("2.0")).unwrap();
+        }
+        let config = home.join(".config/mise/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config,
+            "[tools]\ndemo-runtime = \"2.0\"\ndrop-me = \"1\"\n",
+        )
+        .unwrap();
+
+        let declared = ["core:demo-runtime"];
+        let pruned = prune_app_tools(&home, &declared, true, &mut Swept::default()).gone;
+
+        let pruned: Vec<&str> = pruned.iter().map(|p| p.token.as_str()).collect();
+        assert_eq!(pruned, ["drop-me"]);
+        assert!(installs.join("demo-runtime/2.0").exists());
+        let doc: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
+        let kept: Vec<&String> = doc["tools"].as_table().unwrap().keys().collect();
+        assert_eq!(kept, ["demo-runtime"]);
+    }
+
     /// The home's mise config loses the pruned tool's entry, and keeps the declared one and every
     /// other table, so the next launch does not install the pruned tool again.
     #[test]
@@ -4229,6 +4377,11 @@ mod tests {
                 Some(&["1.0.0".to_string()][..])
             );
         }
+        // A project with a file where a directory on the way would be has no mise file there.
+        assert_eq!(
+            project_mise_tool_specs(&at("config.toml/mise.toml")).unwrap(),
+            ToolSpecs::default()
+        );
         // The one mise file of a project that is not TOML is read in its own format.
         std::fs::write(
             at(".tool-versions"),
@@ -5121,6 +5274,8 @@ mod tests {
         );
         // A bare-pid directory name (the portal's) matches the empty prefix.
         assert_eq!(runtime_entry_pid("4242", &[""]), Some(4242));
+        // So does the directory a cage's own files are staged in, whatever its number.
+        assert_eq!(runtime_entry_pid("1234.7", &[""]), Some(1234));
 
         // Anything not positively identified is left alone — the sweep never guesses.
         assert_eq!(runtime_entry_pid("ca-notapid.pem", egress), None);
@@ -5190,15 +5345,23 @@ mod tests {
                 .unwrap();
         }
 
+        // The files each cage reads in its `/etc`, one directory per cage a launch has made.
+        let etc = root.join("etc");
+        for cage in ["1.0", "2.0", "2.7"] {
+            std::fs::create_dir_all(etc.join(cage).join("open")).unwrap();
+            std::fs::write(etc.join(cage).join("open/xdg-open"), b"x").unwrap();
+        }
+
         let live = |pid: u32| pid == 1;
 
         // A dry run identifies the dead entries and changes nothing.
         let listed = sweep_runtime_dirs_with(root, false, &live);
         assert_eq!(
             listed.len(),
-            11,
+            13,
             "ca-2, control-2, fwd-2, portal/2, agent-2, ssh-agent/control-2, broker/2, \
-             broker/control-2, signer/control-2, fs/control-2, fs/mask-2: {listed:?}"
+             broker/control-2, signer/control-2, fs/control-2, fs/mask-2, etc/2.0, etc/2.7: \
+             {listed:?}"
         );
         assert!(
             egress.join("ca-2.pem").exists(),
@@ -5206,9 +5369,14 @@ mod tests {
         );
         assert!(forward.join("fwd-2").exists());
 
-        // The sweep removes exactly those four — files and directories alike.
+        // The sweep removes exactly those — files and directories alike.
         let removed = sweep_runtime_dirs_with(root, true, &live);
-        assert_eq!(removed.len(), 11);
+        assert_eq!(removed.len(), 13);
+        assert!(
+            etc.join("1.0/open/xdg-open").exists(),
+            "a live launch keeps the files its cage reads"
+        );
+        assert!(!etc.join("2.0").exists() && !etc.join("2.7").exists());
         assert!(
             !broker.join("2").exists() && !broker.join("control-2.sock").exists(),
             "a dead launch's broker sockets and their shared record go together"
@@ -5272,7 +5440,6 @@ mod tests {
     /// on a path longer than `PATH_MAX` fails it for a test running nix at the same time.
     #[test]
     fn a_tree_deeper_than_its_stack_is_removed() {
-        crate::testutil::hold_a_descriptor_a_level();
         let tmp = TmpDir::new();
         let root = tmp.path().join("deep");
         let mut dir = root.clone();
@@ -5291,6 +5458,29 @@ mod tests {
             .unwrap();
         removed.expect("the deep tree is removed");
         assert!(!root.exists());
+    }
+
+    /// A directory is moved up whole, under another name each time, and one that is no longer there
+    /// is not said to be.
+    #[test]
+    fn a_directory_moved_up_is_found_under_the_name_it_was_given() {
+        let tmp = TmpDir::new();
+        let open = |path: &Path| {
+            use std::os::unix::ffi::OsStrExt as _;
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            open_dir_handle(None, &path).unwrap()
+        };
+        let mut names = HashSet::new();
+        for _ in 0..2 {
+            std::fs::create_dir_all(tmp.path().join("below/dir/in")).unwrap();
+            let (from, to) = (open(&tmp.path().join("below")), open(tmp.path()));
+            let up = move_up(&from, c"dir", &to).expect("it is moved");
+            assert!(tmp.path().join(&up).join("in").is_dir());
+            assert!(!tmp.path().join("below/dir").exists());
+            assert_eq!(move_up(&from, c"dir", &to), None);
+            names.insert(up);
+        }
+        assert_eq!(names.len(), 2);
     }
 
     /// An entry the sweep cannot remove stays, and is not counted among those removed: the count
@@ -6525,7 +6715,7 @@ done"#,
         let base = TmpDir::new();
         let projects = base.path().join("projects");
         let tree = projects.join("aaaaaaaaaaaaaaaa");
-        for dir in ["store/nix", "home", "apps/demo", "etc", "mise-config"] {
+        for dir in ["store/nix", "home", "apps/demo", "mise-config"] {
             std::fs::create_dir_all(tree.join(dir)).unwrap();
         }
         for name in [
@@ -6551,7 +6741,7 @@ done"#,
         });
         assert_eq!(
             unlinked.len(),
-            9,
+            8,
             "every entry of the tree is reported: {unlinked:?}"
         );
         assert_eq!(
@@ -6946,6 +7136,106 @@ done"#,
             outside.exists(),
             "a symlink target was followed and deleted"
         );
+    }
+
+    /// The shared store's builds are rooted by the out-links of the data directory it is in, wherever
+    /// that directory was when nix registered them: after a migration into a volume, or on a volume
+    /// mounted elsewhere, every registration leads to where it was, and a collection took all the
+    /// store holds, a dry run removing the registrations by itself.
+    #[test]
+    fn the_shared_store_keeps_its_builds_once_the_data_directory_moved() {
+        use std::os::unix::fs::symlink;
+        let Some(nix_store) = crate::store::resolve_nix_store(None) else {
+            skip_incapable!("skipping a collection of a moved data directory: no nix-store");
+            return;
+        };
+        let base = TmpDir::new();
+        let data = base.join("volume/sbx");
+        let store_dir = data.join("store");
+        let add = |name: &str| {
+            let file = base.join(name);
+            std::fs::write(&file, format!("{name}\n")).unwrap();
+            let out = Command::new(&nix_store)
+                .env("NIX_REMOTE", "")
+                .arg("--store")
+                .arg(&store_dir)
+                .arg("--add")
+                .arg(&file)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{said}");
+            PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+        };
+        let [base_build, tool, orphan] = ["base-build", "tool", "orphan"].map(add);
+        let gcroots = data.join("gcroots");
+        let auto = store_dir.join("nix/var/nix/gcroots/auto");
+        std::fs::create_dir_all(&auto).unwrap();
+        for (link, built) in [
+            ("base/rev/busybox", &base_build),
+            ("projects/id/apps/demo/tool", &tool),
+        ] {
+            let link = Path::new(link);
+            std::fs::create_dir_all(gcroots.join(link).parent().unwrap()).unwrap();
+            symlink(built, gcroots.join(link)).unwrap();
+            // As nix registered it, where the data directory was.
+            let was = base.join("home/sbx/gcroots").join(link);
+            symlink(was, auto.join(built.file_name().unwrap())).unwrap();
+        }
+        // Beside an out-link, and rooting nothing.
+        std::fs::write(gcroots.join("base/rev/busybox.expr"), "stamp").unwrap();
+        symlink("/etc/hostname", gcroots.join("base/rev/elsewhere")).unwrap();
+
+        let store = StoreAt::Host {
+            nix_store: &nix_store,
+            store_dir: &store_dir,
+        };
+        let held = |path: &Path| store_dir.join(path.strip_prefix("/").unwrap()).exists();
+        let dead = [false, false, true, true].map(|prune| {
+            let report = collect_shared(&store, &gcroots, prune).unwrap();
+            assert!(held(&base_build), "prune {prune}: the base is gone");
+            assert!(held(&tool), "prune {prune}: a project's tool is gone");
+            report.paths
+        });
+        assert_eq!(dead, [1, 1, 1, 0], "the one build no out-link leads to");
+        assert!(!held(&orphan));
+        assert_eq!(
+            std::fs::read_dir(&auto).unwrap().count(),
+            2,
+            "one registration for each out-link, made once"
+        );
+
+        // An out-link that goes takes its registration with it.
+        std::fs::remove_file(gcroots.join("projects/id/apps/demo/tool")).unwrap();
+        assert_eq!(collect_shared(&store, &gcroots, true).unwrap().paths, 1);
+        assert!(held(&base_build) && !held(&tool));
+        assert_eq!(std::fs::read_dir(&auto).unwrap().count(), 1);
+    }
+
+    /// Out-links that cannot be listed stop the collection: the builds they root would go.
+    #[test]
+    fn out_links_that_cannot_be_read_stop_the_collection_of_the_shared_store() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = TmpDir::new();
+        let gcroots = base.join("gcroots");
+        let shut = gcroots.join("base/rev");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let ran = base.join("ran");
+        let store = StoreAt::Host {
+            nix_store: &ran,
+            store_dir: &base.join("store"),
+        };
+        let refused = collect_shared(&store, &gcroots, true).map(|report| report.paths);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root reads a directory no mode opens to it.
+        if unsafe { libc::geteuid() } != 0 {
+            let why = refused.expect_err("nothing to collect on").to_string();
+            assert!(
+                why.starts_with("cannot read ") && why.contains("base/rev"),
+                "{why}"
+            );
+        }
     }
 
     #[test]
@@ -7477,8 +7767,7 @@ done"#,
 
     #[test]
     fn installed_app_homes_does_not_list_an_app_that_only_has_a_channel_lock() {
-        // `<data>/apps/<name>/` holds more than a home: the synthetic `/etc`, and the app's own
-        // `nixpkgs.lock`. A per-project app that never had a global home still gets that lock the
+        // `<data>/apps/<name>/` holds more than a home: the app's own `nixpkgs.lock`. A per-project app that never had a global home still gets that lock the
         // first time it launches, so counting any directory here would report isolated state the
         // app does not have — and offer its size as disk a purge would free.
         let data = TmpDir::new();

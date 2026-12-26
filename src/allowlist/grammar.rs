@@ -182,6 +182,13 @@ pub(crate) fn compile_pattern(pattern: &str) -> Result<Regex, String> {
         .map_err(|e| format!("invalid regex `{pattern}`: {e}"))
 }
 
+/// The pattern of a `re:` entry, its method prefix aside, or `None` for an entry of another kind.
+/// What [`classify_in`] compiles, for a reader that weighs the patterns of a file before any is.
+pub(crate) fn pattern_of(entry: &str) -> Option<&str> {
+    let (_, rest) = split_method_prefix(entry.trim()).ok()?;
+    rest.trim().strip_prefix("re:")
+}
+
 /// Classify one declared entry (in `slot`'s list) by its syntax, or report why it is malformed. The
 /// optional pieces are peeled in order: a leading `{VERB,...}` method prefix, then — for a non-`re:`
 /// entry — a `tcp://`/`http://`/`https://` scheme that selects the enforcement [`Layer`]. A `re:`
@@ -803,7 +810,7 @@ pub(crate) fn parse_tcp_target(target: &str) -> Result<(String, u16), String> {
 /// Written out: the canonicalization decodes the path, so a `%0a` the entry could carry past
 /// [`reject_control_bytes`] is a line break here and a `%1b` an escape, and a listing that keeps
 /// a refusal's own line breaks would let the decoded one start a line.
-fn opened_path(path: &str) -> String {
+pub(super) fn opened_path(path: &str) -> String {
     crate::diag::visible(&format!("/{}", canonical_segments(path).join("/")))
 }
 

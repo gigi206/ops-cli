@@ -19,8 +19,10 @@ on:
     branches:
       - main
 
+# Building runs what the crates and the engines' own builds bring, so it is given a token that
+# reads; only `publish` writes.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: nightly
@@ -56,6 +58,8 @@ jobs:
     steps:
       # No history needed here: the tag is moved by `publish`, which checks out for itself.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Build the self-contained static musl binary
         uses: ./.github/actions/build-static-sbx
@@ -84,6 +88,8 @@ jobs:
     needs: build
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       # First, so the checkout does not land on top of the downloaded assets.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

@@ -198,12 +198,15 @@ there at launch; and read by the cage's mise, under that name and no other. A fi
 `conf.d` directory ranks below the fixed names, `.tool-versions` excepted, as mise ranks such a file
 below the configuration beside it; any other ranks above them, and of two such files the later in
 the list wins. A file listed that is not there at launch is not read, even if it appears
-during the session: there was nothing to approve.
+during the session: there was nothing to approve. When `sbx trust` is given the config by a
+path that is also the name of a listed file, it shows that file as
+`<name> (a file its trust covers)`.
 
 A name is a path inside the project that only descends: no absolute path, no `.` or
 `..`, no `:` (mise's separator), no pattern, and it ends in `.toml`. A file that resolves
-out of the project through a link is not read. Up to sixteen files; an entry that breaks
-one of these rules, or leads out through a link, is named in a warning and ignored. The key is read from a project's
+out of the project through a link is not read, nor is one that takes more than 4096 names
+looked up to reach, through each link met. Up to sixteen files; an entry that breaks one of these
+rules is named in a warning and ignored. The key is read from a project's
 `.sbx.toml` only: the global config, an app profile and a one-shot `--config` say so and
 ignore it, since the files belong to the project and to its approval. Like the fixed
 names, a listed name is looked for in every directory a `mise` walks up from, so a
@@ -249,10 +252,12 @@ A named sops file passes the same [safety gate](#the-safety-gate) as the config,
 ceiling of 1 MiB included. Together, the sops files a config names in the project come
 to 4 MiB at most, a file counted once for each way the config spells it: every sbx
 command that loads the project's config (`sbx run`, `sbx config show`, `sbx trust`)
-reads them all, before any verdict. A file the gate
-refuses, or one that takes the total past 4 MiB, makes the project unverifiable: a
-project you approved reads changed, so a launch stops, and one you never approved reads
-untrusted. `sbx trust` refuses too: it reads the same files. The error names the file.
+reads them all, before any verdict. Finding them is bounded too, at 65 536 steps in all: one
+for each name looked up on the way to a file, through each symbolic link met. A file the gate
+refuses, one that takes the total past 4 MiB, or names that lead further than that, makes the
+project unverifiable: a project you approved reads changed, so a launch stops, and one you never
+approved reads untrusted. `sbx trust` refuses too: it reads the same files. The error names the
+file, or the config whose names lead too far.
 Fix it or name fewer, or keep it outside the project and name it by its absolute path,
 which the trust does not hash.
 
@@ -287,6 +292,15 @@ go on, naming it, rather than applying it or running without it. `sbx config sho
 the layer aside and says why. The same gate
 protects the open file descriptor whose bytes are then hashed, so the validated
 metadata and the consumed bytes are one inode (no time-of-check/time-of-use window).
+
+What the file weighs and holds is bounded too, since every command run in a project reads its
+`.sbx.toml` before anyone approved it. A config file is at most 1 MiB. A project's holds at most
+5 000 keys and list entries, all tables together, and at most 100 patterns: the
+[`re:` rules](../networking/rules#regex) of every list and the
+[parameters](../tasks/parameters) of its tasks, which also have a size they may not pass
+together. A project's config past one of these bounds is one that cannot be read: a launch stops
+on it, and the verbs that write one refuse to bring it there. Your global config, your profiles and
+your bundles are not counted.
 
 Every surface that reads a config passes the same gate, so they cannot disagree about
 which files exist to be acted on: the layers a launch loads, the `@<file>` form of a

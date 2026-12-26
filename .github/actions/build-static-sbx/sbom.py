@@ -13,7 +13,8 @@ No such record exists for what others compiled: the inside of the two engines an
 library. They are listed from what nixpkgs and the toolchain describe, and the SBOM says so: their
 dependencies are of unknown completeness, and a library of an engine is one its link may have kept.
 The link of the two helpers is not recorded either. What is compared for them is their crates and
-the compilers that signed them.
+the compilers that signed them. A program an engine holds a copy of is one the bytes show: they say
+how many there are, and not which.
 
 `write` reads one thing in the record of the linker: whether it kept the C code that Rust's standard
 library carries, and which compiler signed that code. For that component, what `check` compares with
@@ -26,6 +27,7 @@ Only the standard library is used, so nothing has to be installed to run this.
 """
 
 import argparse
+import collections
 import datetime
 import glob
 import hashlib
@@ -94,6 +96,9 @@ FROM_THE_TOOLCHAINS = ["rust-std", *sorted(set(LINKED_BY_ZIG.values()))]
 # The part of LLVM's compiler-rt that Rust ships compiled, in the archive of `compiler_builtins`.
 # Zig's runtime of the same name is another library.
 RUST_COMPILER_RT = "rust-std/compiler-rt"
+
+# The property of a program an embedded one holds a copy of. Its value is the name of that one.
+COPIED_INTO = "sbx:copied-into"
 
 # What a first launch fetches from nixpkgs: outside the binary, and named because a cage runs on it.
 # `src/sbom_coverage.rs` holds this list to `src/sandbox/fhs.rs`.
@@ -696,17 +701,17 @@ def add_engines(sbom, build, engines):
             root = package["drv"] == engine["root"]
             sbom.add(
                 nix_package(package, engine, data if root else None),
-                engine_needs(package, engine, root),
+                engine_needs(package, engine, root or package["drv"] in engine["copied"]),
             )
         refs.append(engine["root"])
     return refs
 
 
-def engine_needs(package, engine, root):
+def engine_needs(package, engine, linked):
     if package["drv"] in (engine["libc"]["drv"], engine["compiler"]["drv"]):
         return []
     # The standard environment gives every link its C library and its compiler's runtime.
-    return package["inputs"] + ([engine["libc"]["drv"], engine["compiler"]["drv"]] if root else [])
+    return package["inputs"] + ([engine["libc"]["drv"], engine["compiler"]["drv"]] if linked else [])
 
 
 def nix_package(package, engine, program):
@@ -716,7 +721,11 @@ def nix_package(package, engine, program):
         {"license": {"id": one["spdx"]} if one["spdx"] else {"name": one["name"]}}
         for one in package["licenses"]
     ]
+    holder = next(one["name"] for one in engine["components"] if one["drv"] == engine["root"])
+    copied = package["drv"] in engine["copied"]
     description = "" if program else "A library the engine's static link can draw from."
+    if copied:
+        description = f"A program {holder} holds a copy of."
     if package["drv"] == engine["compiler"]["drv"]:
         # The compiler itself stays out of what it links: only its runtime libraries can enter.
         name = "gcc runtime libraries"
@@ -727,17 +736,21 @@ def nix_package(package, engine, program):
         if package["sources"]:
             purl += f"?download_url={urllib.parse.quote(package['sources'][0], safe='')}"
     return component(
-        "application" if program else "library",
+        "application" if program or copied else "library",
         package["drv"],
         name,
         version,
         licenses=licenses,
         description=description,
-        scope="required" if program else None,
+        scope="required" if program or copied else None,
         hashes=sha256_of(program) if program else [],
         purl=purl,
         externalReferences=link("website", package["homepage"]),
-        properties=[] if program else [prop("sbx:linked", "possible")],
+        properties=(
+            [prop(COPIED_INTO, holder)] if copied
+            else [] if program
+            else [prop("sbx:linked", "possible")]
+        ),
     )
 
 
@@ -894,7 +907,10 @@ def check_toolchains(document, build):
 
 
 def check_files(document, binary, files, root):
-    """Every file compiled in is sbx's own or has a component, and every embedded one is found."""
+    """Every file compiled in is sbx's own or has a component, and every embedded one is found.
+
+    So is every program one of those files holds a copy of.
+    """
     declared = {
         entry["content"]: one["name"]
         for one in walk(document["components"])
@@ -920,12 +936,25 @@ def check_files(document, binary, files, root):
         if at < 0:
             yield f"files: {relative} is declared as embedded and its bytes are not in the binary"
         else:
-            ranges.append(range(at, at + len(data)))
+            ranges.append((name, range(at, at + len(data))))
     for content in sorted(set(declared) - embedded, key=declared.get):
         yield f"files: {declared[content]} is in the SBOM, and no file compiled in has its hash"
+    copies = collections.Counter()
     for offset in elf_files_in(binary):
-        if not any(offset in one for one in ranges):
+        name, held = next((one for one in ranges if offset in one[1]), (None, None))
+        if name is None:
             yield f"files: the binary holds a program at byte {offset} that the SBOM does not name"
+        elif offset != held.start:
+            copies[name] += 1
+    named = collections.Counter(
+        name for one in walk(document["components"]) for name in values(one, COPIED_INTO)
+    )
+    for name in sorted(copies.keys() | named.keys()):
+        if copies[name] != named[name]:
+            yield (
+                f"files: {name} holds a copy of {copies[name]} program(s), "
+                f"where the SBOM names {named[name]}"
+            )
 
 
 def check_compilers(document, signed):

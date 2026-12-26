@@ -405,6 +405,100 @@ fn the_walk_does_not_follow_a_link_back_up_the_tree() {
     assert_eq!(found, [tmp.join("f.rs")]);
 }
 
+/// The text of the workflow `name`.
+fn workflow(name: &str) -> String {
+    let path = root().join(".github/workflows").join(name);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The change-driven selection reads every changed file. Its `case` says what each one selects, and
+/// a list of paths on the diff itself hides from it the files that list forgot.
+#[test]
+fn the_change_driven_selection_reads_every_changed_file() {
+    let ci = workflow("ci.yml");
+    let diffs: Vec<&str> = ci
+        .lines()
+        .filter(|l| l.contains("git diff --name-only"))
+        .collect();
+    assert_eq!(diffs.len(), 1, "{diffs:?}");
+    assert!(
+        diffs[0].contains(r#"git diff --name-only "$BASE" HEAD)"#),
+        "the diff leaves files out: {}",
+        diffs[0].trim()
+    );
+}
+
+/// No workflow gives its token a right to write for every job: the job that writes asks for it, and
+/// one that builds runs what its dependencies bring with a token that only reads.
+#[test]
+fn no_workflow_gives_every_job_a_right_to_write() {
+    let dir = root().join(".github/workflows");
+    let mut read = 0;
+    for entry in std::fs::read_dir(&dir).expect("the workflows are readable") {
+        let name = entry.expect("a readable directory entry").file_name();
+        let name = name.to_str().expect("a workflow's name is text");
+        let text = workflow(name);
+        let shared: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.starts_with("permissions:"))
+            .enumerate()
+            .take_while(|(i, l)| *i == 0 || l.starts_with(' '))
+            .map(|(_, l)| l)
+            .collect();
+        assert!(
+            !shared.is_empty(),
+            "{name} does not say what its token may do"
+        );
+        assert!(
+            !shared.iter().any(|l| l.contains("write")),
+            "{name} lets every job write: {shared:?}"
+        );
+        read += 1;
+    }
+    assert!(read > 5, "{read} workflows read");
+}
+
+/// The run that builds every shipped package takes a launch that failed for one that stopped on
+/// whatever sbx said, but for the lines of a launch that goes on. An error that reads as one of
+/// those would pass for a package that built, so each error the pattern matches is named here.
+#[test]
+fn the_catalogue_run_excuses_only_what_a_launch_that_goes_on_says() {
+    let run = workflow("catalogue-build.yml");
+    let goes_on = run
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("goes_on='")?.strip_suffix('\''))
+        .expect("what a launch that goes on prints");
+    let goes_on = regex::Regex::new(goes_on).expect("the pattern reads the same here");
+    let mut excused = BTreeSet::new();
+    let mut read = 0;
+    for path in files_under(&root().join("src/sandbox"), &["rs"]) {
+        let Some(text) = read_listed(&path) else {
+            continue;
+        };
+        for error in text.split("diag::error(").skip(1) {
+            // The first literal of the call, up to where a value is put in it.
+            let Some(said) = error.split('"').nth(1) else {
+                continue;
+            };
+            read += 1;
+            if goes_on.is_match(said) {
+                excused.insert(said.split(' ').take(5).collect::<Vec<_>>().join(" "));
+            }
+        }
+    }
+    assert!(read > 50, "{read} errors read");
+    let going_on = [
+        "sbx: building inline flakes in-cage",
+        "sbx: egress proxy: accept error:",
+        "sbx: egress reports: {e}",
+        "sbx: equipping non-nix tools in-cage",
+        "sbx: netns holder unavailable ({e});",
+        "sbx: {who}: accept error: {e}",
+        "sbx: {who}: could not start",
+    ];
+    assert_eq!(excused, going_on.map(String::from).into());
+}
+
 #[test]
 fn both_cage_runs_name_every_suite_that_carries_a_cage_skip() {
     // Both lists are pinned to the same set in both directions, which is also what makes them

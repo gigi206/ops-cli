@@ -3849,7 +3849,7 @@ fn a_forced_import_names_what_it_dropped_and_keeps_the_profile_it_replaced() {
         "an identical re-import must not keep a copy"
     );
     assert!(
-        !String::from_utf8_lossy(&same.stderr).contains("replaced a profile"),
+        !String::from_utf8_lossy(&same.stderr).contains("replaced profile"),
         "an identical re-import must report no loss"
     );
 
@@ -4503,7 +4503,7 @@ fn a_forced_bundle_import_names_what_it_dropped_and_keeps_the_bundle_it_replaced
 /// The shipped fragments gain settings over time, and the one that made this visible was a
 /// `shared_credential` group: a config imported before the field existed had none, the app it
 /// belonged to refused its own account API as an outbound leak, and re-importing the shipped bundle
-/// announced the fix as a fragment that "differed only in layout".
+/// announced the fix as a fragment that differed only in its layout.
 #[test]
 fn a_forced_bundle_import_names_what_the_incoming_fragment_adds() {
     let fx = Project::new("cfg");
@@ -4534,6 +4534,31 @@ fn a_forced_bundle_import_names_what_the_incoming_fragment_adds() {
     assert!(
         err.contains("shared_credential") && !err.contains("only in layout"),
         "the added group must be named rather than read as a reflow:\n{err}"
+    );
+    // An entry that goes from a list to the one beside it widens as much, though its line is the same.
+    let lists = |mute: &str, allow: &str| {
+        format!(
+            "mute = [\n  \"{{GET}} https://c.example.com\",\n{mute}]\nallow = [\n  \"{{GET}} https://api.example.com\",\n{allow}]\n\
+             shared_credential = [[\"api.example.com\", \"app.example.com\"]]\n"
+        )
+    };
+    let entry = "  \"{GET} https://b.example.com\",\n";
+    let import = |text: &str| {
+        std::fs::write(&after, text).unwrap();
+        fx.run_with_path(
+            &["bundle", "import", "--force", "--as", "demo-agent"],
+            &after,
+            &[],
+        )
+    };
+    assert!(import(&lists(entry, "")).status.success());
+    let moved = import(&lists("", entry));
+    let err = String::from_utf8_lossy(&moved.stderr).to_string();
+    assert!(
+        err.contains(
+            "declares 1 setting the previous one did not (`allow: \"{GET} https://b.example.com\"`)"
+        ),
+        "the entry must be named where it now is:\n{err}"
     );
     // And it reaches the listing the warning sends the reader to.
     let listed = fx.run_ok(&["bundle", "demo-agent"]);
