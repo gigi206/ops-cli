@@ -9,10 +9,8 @@
     }
   },
   "lsp": {
-    "servers": {
-      "rust": {
-        "command": ["/home/sandbox/.cargo/bin/rust-analyzer"]
-      }
+    "rust": {
+      "command": ["/home/sandbox/.cargo/bin/rust-analyzer"]
     }
   }
 }
