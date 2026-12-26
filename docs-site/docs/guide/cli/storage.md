@@ -167,7 +167,10 @@ volume would leave that behind, not move it.
        adopt an empty volume anyway.
 ```
 
-The check runs before the volume is mounted, so a refusal leaves nothing mounted behind it.
+The check runs before the volume is mounted, so a refusal leaves nothing mounted behind it. It runs
+again once the volume is mounted, since mounting can wait for a password and a launch in another
+terminal may create a store meanwhile: `use` then unmounts the volume it mounted and switches
+nothing.
 `use` also refuses while a sandbox is running from the data directory sbx follows now: once the
 pointer names another one, [`sbx session ls`](session) and `sbx session stop` no longer see that
 sandbox. `--force` does not waive this check, and neither does a session registry that cannot be

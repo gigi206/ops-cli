@@ -513,20 +513,14 @@ fn use_volume(args: Vec<OsString>) -> ExitCode {
         return fail(e);
     }
 
-    if let Some(refusal) = use_refusal(&dir, &image, opts.force) {
+    let refusal = || use_refusal(&dir, &image, opts.force);
+    if let Some(refusal) = refusal() {
         return fail(refusal);
     }
-
-    // Mount before adopting: a pointer at a volume that will not mount would leave every
-    // later command failing closed, with no obvious way back.
-    let mount_point = match storage::ensure_mounted(&image) {
+    let mount_point = match mount_and_point(&dir, &image, refusal) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
-
-    if let Err(e) = storage::write_pointer(&dir, &image) {
-        return fail(format!("cannot record the volume: {e}"));
-    }
     decided_by_hand(&dir);
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     outln!(
@@ -540,8 +534,8 @@ fn use_volume(args: Vec<OsString>) -> ExitCode {
 }
 
 /// Why `sbx storage use` must not adopt `image` for the data directory `dir`, or `None` when it
-/// may. Everything here is decided before the volume is mounted, so a refusal leaves nothing
-/// behind it — no volume mounted for an adoption that never happened.
+/// may. Asked before the volume is mounted, so that a refusal known then mounts nothing, and again
+/// once it is ([`mount_and_point`]). Nothing here depends on the volume.
 fn use_refusal(dir: &Path, image: &Path, force: bool) -> Option<String> {
     // sbx may already follow another volume, in which case the data is in that volume and not in
     // `dir`, so the subtree check below sees nothing to lose. Repointing hides the adopted
@@ -568,8 +562,7 @@ fn use_refusal(dir: &Path, image: &Path, force: bool) -> Option<String> {
 
     // Adopting does not move anything. Data already in the default directory would simply
     // stop being visible, which for a store of tens of gigabytes is not a mistake to make
-    // quietly. Asked before anything is mounted, since the answer does not depend on the volume
-    // and a refusal should leave nothing behind it.
+    // quietly.
     let occupied = occupied_subtrees(dir);
     if !occupied.is_empty() && !force {
         return Some(format!(
@@ -1949,7 +1942,7 @@ fn adopt_empty(default_dir: &Path) -> Result<PathBuf, String> {
         // and that one is another launch's.
         created = true;
     }
-    let adopted = mount_and_point(default_dir, &image);
+    let adopted = mount_and_point(default_dir, &image, || adopt_refusal(default_dir));
     if adopted.is_err() && created {
         // The image this call formatted holds nothing, so an adoption that did not happen takes it
         // with it: the plain directory is all that remains, and `sbx storage init` can create a
@@ -1963,22 +1956,48 @@ fn adopt_empty(default_dir: &Path) -> Result<PathBuf, String> {
     adopted
 }
 
-/// Mount `image` and record it as the volume `default_dir` follows, unless the directory has
-/// filled up meanwhile.
-fn mount_and_point(default_dir: &Path, image: &Path) -> Result<PathBuf, String> {
+/// Mount `image` and record it as the volume `default_dir` follows, unless `refusal` answers once
+/// it is mounted ([`point_once_mounted`]).
+fn mount_and_point(
+    default_dir: &Path,
+    image: &Path,
+    refusal: impl FnOnce() -> Option<String>,
+) -> Result<PathBuf, String> {
+    // A volume this call mounted is not left up behind an adoption that did not happen: no pointer
+    // names it, so nothing would ever unmount it. One that was already mounted stays, since whoever
+    // mounted it may be using it.
     let was_mounted = matches!(storage::state(image), Ok(storage::State::Mounted { .. }));
-    let mount_point = storage::ensure_mounted(image)?;
-    if let Some(refusal) = adopt_refusal(default_dir) {
-        // A volume this call mounted is not left up behind an adoption that did not happen: no
-        // pointer names it, so nothing would ever unmount it. One that was already mounted stays,
-        // since whoever mounted it may be using it.
+    let undo = || {
         if !was_mounted {
             let _ = storage::down(image);
         }
-        return Err(refusal);
+    };
+    let mount = || storage::ensure_mounted(image);
+    point_once_mounted(default_dir, image, mount, refusal, undo)
+}
+
+/// The order [`mount_and_point`] goes by, with the mounting and its undoing passed in. `refusal` is
+/// asked between the mount, which can wait for a password or for another command on the image, and
+/// the pointer, which hides whatever the directory was given meanwhile. The mount comes first of
+/// all: a pointer at a volume that will not mount would leave every later command failing closed,
+/// with no obvious way back.
+fn point_once_mounted(
+    default_dir: &Path,
+    image: &Path,
+    mount: impl FnOnce() -> Result<PathBuf, String>,
+    refusal: impl FnOnce() -> Option<String>,
+    undo: impl FnOnce(),
+) -> Result<PathBuf, String> {
+    let mount_point = mount()?;
+    let recorded = match refusal() {
+        Some(refusal) => Err(refusal),
+        None => storage::write_pointer(default_dir, image)
+            .map_err(|e| format!("cannot record the volume: {e}")),
+    };
+    if recorded.is_err() {
+        undo();
     }
-    storage::write_pointer(default_dir, image).map_err(|e| e.to_string())?;
-    Ok(mount_point)
+    recorded.map(|()| mount_point)
 }
 
 /// Why [`adopt_empty`] must not write the pointer for `default_dir` after all: it holds data now,
@@ -2353,6 +2372,56 @@ mod tests {
             refusal.contains("cannot tell whether a sandbox runs"),
             "{refusal}"
         );
+    }
+
+    /// Mounting can wait for a password, and another command may give the directory a store
+    /// meanwhile: the refusal is asked once the volume is mounted, and one that comes then, or a
+    /// pointer that cannot be written, records nothing and undoes the mount. A mount that fails has
+    /// nothing to undo.
+    #[test]
+    fn what_came_while_the_volume_was_mounted_keeps_it_from_being_adopted() {
+        let tmp = crate::testutil::TmpDir::new();
+        let image = Path::new("/vol/sbx-storage.btrfs");
+        let volume = tmp.path().join("volume");
+        // What adopting `dir` answers when `meanwhile` runs as the volume is mounted, whether the
+        // mount was undone, and the volume recorded.
+        let adopt = |name: &str, force: bool, meanwhile: &dyn Fn(&Path) -> Result<(), String>| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            assert_eq!(use_refusal(&dir, image, force), None, "asked before");
+            let undone = std::cell::Cell::new(false);
+            let mount = || meanwhile(&dir).map(|()| volume.clone());
+            let refusal = || use_refusal(&dir, image, force);
+            let got = point_once_mounted(&dir, image, mount, refusal, || undone.set(true));
+            (
+                got,
+                undone.get(),
+                storage::read_pointer(&dir).ok().flatten(),
+            )
+        };
+        let fill = |dir: &Path| std::fs::create_dir(dir.join("store")).map_err(|e| e.to_string());
+
+        let adopted = (Ok(volume.clone()), false, Some(image.to_path_buf()));
+        assert_eq!(adopt("quiet", false, &|_| Ok(())), adopted);
+        assert_eq!(adopt("forced", true, &fill), adopted, "--force waives it");
+
+        let (got, undone, recorded) = adopt("filled", false, &fill);
+        let refusal = got.expect_err("a store came");
+        assert!(refusal.contains("already holds store"), "{refusal}");
+        assert_eq!((undone, recorded), (true, None));
+
+        let (got, undone, _) = adopt("unwritable", true, &|dir| {
+            std::fs::create_dir(dir.join(storage::POINTER)).map_err(|e| e.to_string())
+        });
+        let unwritten = got.expect_err("a directory holds the pointer's name");
+        assert!(
+            unwritten.contains("cannot record the volume"),
+            "{unwritten}"
+        );
+        assert!(undone);
+
+        let failed = adopt("unmounted", false, &|_| Err("no mount".to_string()));
+        assert_eq!(failed, (Err("no mount".to_string()), false, None));
     }
 
     /// The first-launch adoption asks again before the pointer, after a format and a mount during
