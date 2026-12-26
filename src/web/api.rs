@@ -25,7 +25,7 @@ use super::runs::{Kind, Runs};
 use super::terminal::Terminals;
 use super::volume::{self, Kept};
 use super::{carry, clean, counts, finished, plugins, refused, roll, start, storage};
-use super::{journal, live, output, reconcile, rules, tasks, traffic, trial, written};
+use super::{journal, live, output, reconcile, rules, shields, tasks, traffic, trial, written};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, UNENDED, line_diff};
 use crate::config::manage::{self, ManageError};
@@ -496,6 +496,8 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "revoke" => read(body).and_then(|args| revoke(&args)),
         "effective" => read(body).and_then(|args| effective(&args)),
         "rules" => read(body).and_then(|args| rules::describe(&args)),
+        "exposed" => read(body).and_then(|args| shields::found(data_dir, &args)),
+        "shielded" => read(body).and_then(|args| shields::tried(data_dir, &args)),
         "live" => {
             let moved = moved();
             // A volume that could not be mounted leaves this console with no directory, and is told.

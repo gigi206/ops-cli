@@ -643,6 +643,7 @@ dialog > input:focus { outline: none; border-color: var(--line-strong); }
 .rule { width: min(46rem, calc(100vw - 2rem)); }
 .rule .diff { margin: 0; max-height: 16rem; padding: 0.4rem 0 0.8rem; }
 .ticks { max-height: 22rem; overflow-y: auto; }
+section > .ticks { max-height: 14rem; }
 .ticks label { display: flex; align-items: baseline; gap: 0.7rem; padding: 0.45rem 0; cursor: pointer; }
 .ticks code { color: var(--ink); }
 .ticks small { display: block; color: var(--muted); font-size: 0.9rem; }

@@ -1590,6 +1590,9 @@ function drawSection() {
         section.id === "packages" && h("div", { class: "row section-title" },
           h("button", { class: "button", type: "button", onclick: () => findTool(childSlot(slot, "packages")) }, "Find a tool…"),
           h("p", { class: "hint" }, "Looks it up among the nix packages, and adds it to the list below.")),
+        section.id === "files" && ["project", "here"].includes(route.scope.kind) && h("div", { class: "row section-title" },
+          h("button", { class: "button", type: "button", onclick: () => findExposed(draft, childSlot(childSlot(slot, "fs"), "deny"), route.scope.name) }, "Find files to close…"),
+          h("p", { class: "hint" }, "Looks through the project for environment files, keys and credentials.")),
         drawFields(type, slot, [], listed),
       ],
   ];
@@ -4906,6 +4909,81 @@ function findTool(slot) {
     h("p", { class: "hint" }, "The name is sent to nixhub, an index of the nix packages, when you press Search."));
   document.body.append(box);
   box.showModal();
+}
+
+/** The kinds of files that are looked for, by the word the console has for each. */
+const EXPOSED = {
+  environment: ["Environment files", "They often hold the passwords and keys a program starts with."],
+  keys: ["Keys and certificates", "A certificate alone is no secret: untick the ones the work needs."],
+  tools: ["Credentials of tools", "A tool that reads its own in the sandbox no longer gets it: npm does with .npmrc."],
+};
+
+/** Look through the project for files that usually hold credentials, and add the entries that close
+ * the ones the person keeps ticked to the list of `slot`, in `draft`. `app` is the one it is for. */
+async function findExposed(draft, slot, app) {
+  const id = freshId();
+  const { button, fill, close, open } = laterDialog(id, [h("h2", { id }, "Files to close")]);
+  const ends = (...buttons) => h("div", { class: "row" }, close(), buttons);
+  const ask = async (what, more) => {
+    await draft.settle();
+    return call(what, { project, target: draft.target, base: draft.file.base, text: draft.outcome?.text ?? draft.file.text, app: app ?? null, ...more });
+  };
+  fill(h("p", { class: "help" }, "Looking through the project…"), ends());
+  open();
+
+  let said;
+  try {
+    said = await ask("exposed");
+  } catch (e) {
+    fill(unread(e.message), ends());
+    return;
+  }
+  const { sets, left, already, unnamed, unread: closed, cut, passed_over: over } = said;
+  const some = ({ names, more }) => `${names.join(", ")}${more ? ` and ${more} more` : ""}`;
+  const chosen = new Set(sets.flatMap(({ entries }) => entries.map(({ entry }) => entry)));
+  const put = () => {
+    slot.set([...[slot.get() ?? []].flat(), ...chosen]);
+    drawPage();
+    toast(`${count(chosen.size, "entry", "entries")} added. Save to keep ${chosen.size === 1 ? "it" : "them"}.`);
+  };
+  const list = () => {
+    const status = h("div", { role: "status" });
+    const add = async () => {
+      let tried;
+      try {
+        tried = await ask("shielded", { chosen: [...chosen] });
+      } catch (e) {
+        status.replaceChildren(unread(e.message));
+        return false;
+      }
+      if (tried.refused) {
+        status.replaceChildren(unread(`No sandbox would start with all of these: ${tried.refused}`));
+        return false;
+      }
+      if (!tried.warnings.length) return put();
+      fill(told("What a launch will say of them", tried.warnings.map(coded)), ends(button("Back", () => { list(); return false; }), button("Add them", put, true)));
+      return false;
+    };
+    const go = button("Add to the unreadable files", add, true);
+    const line = ({ entry, files, more }) => h("li", {}, h("label", {},
+      h("input", { type: "checkbox", checked: chosen.has(entry), onchange: (e) => { chosen[e.target.checked ? "add" : "delete"](entry); status.replaceChildren(); go.disabled = !chosen.size; } }),
+      h("span", {}, h("code", {}, entry), (files.length > 1 || files[0] !== entry) && h("small", {}, `Closes ${some({ names: files, more })}`))));
+    fill(
+      sets.length > 0
+        ? h("p", {}, "The sandbox sees the names of these files and cannot open them. Untick what it needs to read.")
+        : !left.names.length && !unnamed.names.length && h("p", {}, already ? "Every file of these kinds that was found is closed already." : "No environment file, key or credential was found."),
+      sets.map(({ kind, entries }) => h("section", {}, h("h3", {}, EXPOSED[kind][0]), h("p", { class: "help" }, EXPOSED[kind][1]), h("ul", { class: "ticks" }, entries.map(line)))),
+      left.names.length > 0 && h("div", { class: "notice" }, h("p", {}, `Still open: ${some(left)}. That is more than a sandbox can close file by file. Close whole folders instead, in `, h("b", {}, "Unreadable"), ": one entry each.")),
+      unnamed.names.length > 0 && h("div", { class: "notice" }, h("p", {}, `No entry can name ${some(unnamed)}. Rename what holds a wildcard, or close its folder.`)),
+      cut && h("div", { class: "notice" }, h("p", {}, "The project holds more files than are looked through: the deepest folders were left out.")),
+      closed > 0 && h("div", { class: "notice" }, h("p", {}, `${count(closed, "folder")} could not be read.`)),
+      already > 0 && (sets.length > 0 || left.names.length > 0 || unnamed.names.length > 0) && h("p", { class: "help" }, `${already === 1 ? "1 other file of these kinds is" : `${already} other files of these kinds are`} closed already.`),
+      h("p", { class: "help" }, "The files are closed when a sandbox starts. One that comes up later is not, or only at the next start if its folder is listed here. ", h("b", {}, "Unreadable by content"), " closes one wherever it is, by what it holds. ", `Not looked through: ${over.join(", ")}.`),
+      status,
+      ends(sets.length > 0 && go),
+    );
+  };
+  list();
 }
 
 // ---------------------------------------------------------------- upgrading

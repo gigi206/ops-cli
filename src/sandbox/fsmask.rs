@@ -75,7 +75,7 @@ const MASK_WARN: usize = 64;
 /// also bounds the submodules with a `.git` a launch looks at ([`submodule_carrier`]), the files
 /// git includes that it follows and the hooks directories they name ([`git_include_files`]), and
 /// the linked worktrees it reads.
-const MASK_MAX: usize = 256;
+pub(crate) const MASK_MAX: usize = 256;
 
 /// How many gitlinks a launch looks at in all, with a repository in their directory or not, those
 /// of every index it reads counted together, and how many the end of a session does. Each costs a

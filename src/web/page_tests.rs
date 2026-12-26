@@ -377,6 +377,163 @@ fn a_change_is_shown_then_saved_and_never_over_another() {
         .until("sbx.field('Time zone').value === 'Europe/Rome'");
 }
 
+/// The files that hold credentials are looked for, and the entries that close them join the draft
+/// once a person kept them: nothing is written before it is saved.
+#[test]
+fn files_to_close_are_found_and_added_to_the_draft() {
+    let Some(mut stage) = Stage::open(|desk| {
+        desk.approved("[fs]\ndeny = [\"old.txt\"]\n");
+        desk.holds(&[
+            "old.txt",
+            ".env",
+            "api/.env",
+            "api/.env.example",
+            "tls/a.pem",
+        ]);
+    }) else {
+        return;
+    };
+    let deny = "JSON.stringify([...document.querySelectorAll('dialog .ticks code')].map((at) => at.textContent))";
+    stage.browser.goes("#/edit/global/-/files");
+    assert_eq!(
+        stage
+            .browser
+            .tells("Boolean(sbx.named('Find files to close…'))"),
+        false,
+        "an entry of every project names no file of this one"
+    );
+    stage.browser.goes("#/edit/project/-/files");
+    stage.browser.presses("Find files to close…");
+    stage
+        .browser
+        .until("document.querySelector('dialog .ticks')");
+    assert_eq!(
+        stage.browser.tells(deny),
+        r#"[".env","api/.env","tls/*.pem"]"#
+    );
+    stage
+        .browser
+        .clicks("[...document.querySelectorAll('dialog .ticks input')].at(-1)");
+    stage.browser.presses("Add to the unreadable files");
+    stage
+        .browser
+        .until("!document.querySelector('dialog[open]')");
+    stage
+        .browser
+        .until("sbx.text('.ink-pane').includes('api/.env')");
+    let held = || std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert!(!held().contains(".env"), "written before it was saved");
+    stage.browser.presses("Save and trust");
+    stage
+        .browser
+        .until("sbx.text('body').includes('Saved and trusted')");
+    let saved = std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert!(
+        saved.contains(r#"deny = ["old.txt", ".env", "api/.env"]"#),
+        "{saved}"
+    );
+
+    // What is closed now is counted and not proposed again.
+    stage.browser.presses("Find files to close…");
+    stage
+        .browser
+        .until("document.querySelector('dialog .ticks')");
+    assert_eq!(stage.browser.tells(deny), r#"["tls/*.pem"]"#);
+    stage
+        .browser
+        .until("sbx.text('dialog').includes('2 other files of these kinds are closed already')");
+    stage
+        .browser
+        .clicks("document.querySelector('dialog .ticks input')");
+    stage
+        .browser
+        .until("sbx.named('Add to the unreadable files').disabled");
+}
+
+/// What the project turned into while the window was open is told before the entries join the draft,
+/// and what the window cannot offer an entry for is told in it.
+#[test]
+fn files_to_close_are_tried_before_they_join_the_draft() {
+    fn reads(folder: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let app = "[app.demo]\ncmd = \"demo\"\n";
+    let Some(mut stage) = Stage::open(|desk| {
+        desk.approved(app);
+        desk.holds(&[".env", "tls/a.pem", "a[1]/.env", "shut/x"]);
+        reads(&desk.project().join("shut"), 0);
+    }) else {
+        return;
+    };
+    let draft = "sbx.text('.ink-pane')";
+    let shut = stage.desk.project().join("shut");
+    stage.browser.goes("#/edit/here/demo/files");
+    stage.browser.presses("Find files to close…");
+    stage
+        .browser
+        .until("document.querySelector('dialog .ticks')");
+    let said = stage.browser.tells("sbx.text('dialog')").to_string();
+    assert!(said.contains("No entry can name a[1]/.env."), "{said}");
+    assert!(said.contains("1 folder could not be read"), "{said}");
+    reads(&shut, 0o700);
+
+    let many: Vec<String> = (0..300).map(|n| format!("tls/{n}.pem")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    stage.desk.holds(&many);
+    stage.browser.presses("Add to the unreadable files");
+    stage
+        .browser
+        .until("sbx.text('dialog').includes('No sandbox would start with all of these')");
+    for file in many {
+        std::fs::remove_file(stage.desk.project().join(file)).unwrap();
+    }
+    std::fs::remove_file(stage.desk.project().join(".env")).unwrap();
+    stage.browser.presses("Add to the unreadable files");
+    stage
+        .browser
+        .until("sbx.text('dialog').includes('entry .env matches nothing')");
+    stage.browser.presses("Back");
+    stage
+        .browser
+        .until("document.querySelector('dialog .ticks')");
+    assert_eq!(
+        stage.browser.tells(&format!("{draft}.includes('.env')")),
+        false
+    );
+    stage.browser.presses("Add to the unreadable files");
+    stage.browser.until("sbx.named('Add them')");
+    stage.browser.presses("Add them");
+    stage
+        .browser
+        .until("!document.querySelector('dialog[open]')");
+    stage.browser.until(&format!("{draft}.includes('.env')"));
+    stage.browser.presses("Save and trust");
+    stage
+        .browser
+        .until("sbx.text('body').includes('Saved and trusted')");
+    let saved = std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert!(
+        saved.contains("[app.demo.fs]\ndeny = [\".env\", \"tls/*.pem\"]"),
+        "{saved}"
+    );
+
+    // What one entry a file cannot close is told, and nothing is said not to be there.
+    let many: Vec<String> = (0..300).map(|n| format!("tls/{n}.key")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    stage.desk.holds(&many);
+    stage.browser.presses("Find files to close…");
+    stage
+        .browser
+        .until("sbx.text('dialog').includes('Still open: tls/*.key.')");
+    let said = stage.browser.tells("sbx.text('dialog')").to_string();
+    assert!(!said.contains("was found"), "{said}");
+    assert!(
+        said.contains("1 other file of these kinds is closed already"),
+        "{said}"
+    );
+}
+
 /// What a file holds is told in the order it is written in, wherever it stands in the file.
 #[test]
 fn a_character_that_reorders_a_line_is_written_out() {

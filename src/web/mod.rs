@@ -27,6 +27,7 @@ mod reports;
 mod roll;
 mod rules;
 mod runs;
+mod shields;
 mod start;
 mod storage;
 mod tasks;

@@ -117,6 +117,25 @@ it:
 - a [closed file](../configuration/fs#opening-a-path-for-one-operation) it may read says which files
   the entry names. It opens only what the unreadable files of the project include.
 
+### Find files to close
+
+**Find files to close**, on the **Files** page of a project or of an app within it, looks through the
+project for the files that usually hold credentials: environment files, keys and certificates, and
+the credentials of tools such as npm, git or Terraform. Each `[fs] deny` entry it proposes is listed
+with the files it closes today, and the ones you keep ticked join the unreadable files of the draft,
+to review and save like any other change. What the settings close already is counted and not proposed.
+
+A launch closes [a limited number of files](../configuration/fs#prefer-a-directory) one by one. No more
+is proposed than it takes with the draft, and the entries past that are named: close whole folders for
+them instead. A file whose path no entry can be written for is named too.
+
+An entry covers one folder, and closes what is there when the sandbox starts. A file that comes up
+later in another folder is not covered:
+[`scan`](../configuration/fs#scan-closing-a-file-by-what-it-holds) closes a file by what it holds,
+wherever it is. A template such as `.env.example` stays open. The folders that hold what was installed
+or built, `node_modules` or `target` for example, are not looked through, and the window names them. It
+also says when a project holds too many files to be looked through to the end.
+
 ### Find a tool
 
 **Find a tool**, on the **Packages** page, looks a name up as [`sbx search`](search) does and lists the
