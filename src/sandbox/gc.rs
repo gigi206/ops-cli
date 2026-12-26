@@ -3839,6 +3839,35 @@ mod tests {
         );
     }
 
+    /// mise installs a tool it builds in under its bare name, and records it so, whichever name
+    /// declares it. Declared with its `core:`, it is kept, in the pool and in the config.
+    #[test]
+    fn prune_keeps_a_tool_declared_with_its_core_prefix() {
+        let tmp = TmpDir::new();
+        let home = tmp.path().join("home");
+        let installs = home.join(".local/share/mise/installs");
+        for tool in ["demo-runtime", "drop-me"] {
+            std::fs::create_dir_all(installs.join(tool).join("2.0")).unwrap();
+        }
+        let config = home.join(".config/mise/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config,
+            "[tools]\ndemo-runtime = \"2.0\"\ndrop-me = \"1\"\n",
+        )
+        .unwrap();
+
+        let declared = ["core:demo-runtime"];
+        let pruned = prune_app_tools(&home, &declared, true, &mut Swept::default()).gone;
+
+        let pruned: Vec<&str> = pruned.iter().map(|p| p.token.as_str()).collect();
+        assert_eq!(pruned, ["drop-me"]);
+        assert!(installs.join("demo-runtime/2.0").exists());
+        let doc: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
+        let kept: Vec<&String> = doc["tools"].as_table().unwrap().keys().collect();
+        assert_eq!(kept, ["demo-runtime"]);
+    }
+
     /// The home's mise config loses the pruned tool's entry, and keeps the declared one and every
     /// other table, so the next launch does not install the pruned tool again.
     #[test]

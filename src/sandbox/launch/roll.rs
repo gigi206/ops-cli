@@ -850,8 +850,9 @@ fn parse_mise_state(
 
 /// Why mise could not look up what is newest for `key`, from the warning it prints before it exits 0
 /// all the same: `outdated` and `upgrade --bump` word it one way, a plain `upgrade` another. The tool
-/// is followed by the version the configuration pins, when it pins one, as every launch does. The
-/// words are the registry's as much as mise's, so they are sanitised.
+/// is followed by the version the configuration pins, when it pins one, as every launch does, and
+/// one mise builds in is named as it is declared, with its `core:` or without. The words are the
+/// registry's as much as mise's, so they are sanitised.
 fn lookup_failure(captured: &str, key: &str) -> Option<String> {
     const SAID: [&str; 2] = [
         "Error getting latest version for ",
@@ -859,7 +860,7 @@ fn lookup_failure(captured: &str, key: &str) -> Option<String> {
     ];
     captured.lines().find_map(|line| {
         let (_, named) = SAID.iter().find_map(|said| line.split_once(said))?;
-        let after = named.strip_prefix(key)?;
+        let after = crate::sandbox::packages::filed_as(named).strip_prefix(key)?;
         let why = match after.strip_prefix('@') {
             Some(pinned) => pinned.split_once(": ")?.1,
             None => after.strip_prefix(": ")?,

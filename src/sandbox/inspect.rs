@@ -56,13 +56,13 @@ impl InstalledTool {
 
 /// Map a declared mise locator to the directory name mise gives it under `installs/`: `:` and `/`
 /// become `-` and `@` is dropped, so `aqua:example/demo-tool` → `aqua-example-demo-tool`,
-/// `npm:@example/other-tool` → `npm-example-other-tool`, and a bare registry token like `bare-tool`
-/// is unchanged. Best-effort: it follows mise's naming for a token without capitals only, since
-/// mise also splits and lowercases a word written in capitals (`github:vinhnx/VTCode` is installed
-/// as `github-vinhnx-vt-code`). An installed tool is therefore paired with a declaration by
-/// [`mise_key`], which both names reduce to, and never by this.
+/// `npm:@example/other-tool` → `npm-example-other-tool`, `core:node` → `node`, and a bare registry
+/// token like `bare-tool` is unchanged. Best-effort: it follows mise's naming for a token without
+/// capitals only, since mise also splits and lowercases a word written in capitals
+/// (`github:vinhnx/VTCode` is installed as `github-vinhnx-vt-code`). An installed tool is therefore
+/// paired with a declaration by [`mise_key`], which both names reduce to, and never by this.
 pub(crate) fn mise_munge(locator: &str) -> String {
-    locator
+    super::packages::filed_as(locator)
         .chars()
         .filter(|c| *c != '@')
         .map(|c| if c == ':' || c == '/' { '-' } else { c })
@@ -77,7 +77,8 @@ pub(crate) fn mise_munge(locator: &str) -> String {
 /// separators and case share one, so a comparison on it can keep a tool it should not, never take
 /// for undeclared one that is declared.
 pub(crate) fn mise_key(name: &str) -> String {
-    name.chars()
+    super::packages::filed_as(name)
+        .chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect()
@@ -1133,8 +1134,9 @@ mod tests {
             mise_munge("aqua:example/pinned-tool"),
             "aqua-example-pinned-tool"
         );
-        // A bare registry token is unchanged.
+        // A bare registry token is unchanged, and a built-in tool goes by its bare name.
         assert_eq!(mise_munge("bare-tool"), "bare-tool");
+        assert_eq!(mise_munge("core:demo-runtime"), "demo-runtime");
     }
 
     #[test]

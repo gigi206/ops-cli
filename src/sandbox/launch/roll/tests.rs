@@ -787,6 +787,44 @@ fn a_tool_whose_registry_does_not_answer_is_not_called_up_to_date() {
     assert_eq!(shortfall(&state(""), &tokens), Ok(None));
 }
 
+/// A tool mise builds in is filed under its bare name in every report, whichever name declares it.
+/// Its failed lookup alone is told by the declared one.
+#[test]
+fn a_tool_declared_with_its_core_prefix_is_found_in_every_report() {
+    let tokens = vec!["core:node@24".to_string()];
+    let state = |outdated: &str, warned: &str| {
+        format!(
+            "{MISE_STATE_MARKER}\n{{\"ls\":{{\"node\":[{{\"version\":\"24.22.2\",\
+             \"installed\":true}}]}}\n,\"outdated\":{outdated}}}\n{warned}"
+        )
+    };
+    let checked = |captured: &str| parse_mise_state(captured, &tokens, "bump").unwrap();
+
+    let current = state("{}", "");
+    let version = "24.22.2".to_string();
+    let tool = "node".to_string();
+    assert_eq!(checked(&current), [MiseCheck::Current { tool, version }]);
+    assert_eq!(shortfall(&current, &tokens), Ok(None));
+    assert!(matches!(
+        &checked(&state(r#"{"node":{"current":"24.22.2","bump":"26.15.1"}}"#, ""))[..],
+        [MiseCheck::Behind { from, to, .. }] if from == "24.22.2" && to == "26.15.1"
+    ));
+    for named in ["core:node@24.22.2", "core:node", "node@24.22.2", "node"] {
+        let warned = format!("mise WARN  Error getting latest version for {named}: no answer\n");
+        assert!(
+            matches!(&checked(&state("{}", &warned))[..],
+                [MiseCheck::Unknown { why, .. }] if why == "no answer"),
+            "{named}"
+        );
+    }
+
+    let moved = captured_roll("24.22.2", "", "24.23.0");
+    assert_eq!(
+        pool_moves(&moved, &tokens),
+        Some(vec!["node 24.22.2 → 24.23.0".to_string()])
+    );
+}
+
 /// A roll whose equip could not install a tool exits 0 with the same verdict a current pool gets,
 /// so only the pool's listing after it tells the two apart. Both captures are what mise 2026.10.17
 /// printed in a cage, the first with the attestation host refused, the second after a roll.
@@ -858,6 +896,7 @@ fn a_mise_token_is_keyed_without_its_options_or_its_version() {
     );
     assert_eq!(mise_tool_key("npm:demo@1.2"), "npm:demo");
     assert_eq!(mise_tool_key("opencode"), "opencode");
+    assert_eq!(mise_tool_key("core:demo-runtime@2"), "demo-runtime");
 }
 
 #[test]
