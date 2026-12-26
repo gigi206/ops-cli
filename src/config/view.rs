@@ -1983,7 +1983,9 @@ fn app_detail_view(
     };
 
     // A baseline entry shadowed by a same-key/-name/-path overlay entry is not inherited: what the
-    // launch holds under that key is the app's own.
+    // launch holds under that key is the app's own. A package is the one entry an app of an untrusted
+    // project may carry and not have taken, where the baseline's of that name is trusted, so its
+    // trust is compared as well.
     let (env, env_inherited) = listed(&launched.env, &merged.env, |(key, _)| {
         app.env.iter().any(|(own, _)| own == key)
     });
@@ -1991,7 +1993,8 @@ fn app_detail_view(
         app.binds.iter().any(|own| own.path == bind.path)
     });
     let (packages, packages_inherited) = listed(&launched.packages, &merged.packages, |package| {
-        app.packages.iter().any(|own| own.name == package.name)
+        let own = |own: &super::Package| own.name == package.name && own.state == package.state;
+        app.packages.iter().any(own)
     });
     // What the launch injects, which is nothing under a network that is not an allowlist. A
     // credential an override replaces, or one a faulty entry was written to replace, is in neither
@@ -2955,6 +2958,31 @@ mod tests {
             &BTreeMap::new(),
         );
         (detail, launched)
+    }
+
+    /// The package of an untrusted project's app that a trusted one of the baseline keeps the place
+    /// of is not the app's: the view counts the baseline's as inherited, and lists the app's others.
+    #[test]
+    fn a_package_an_untrusted_app_may_not_replace_is_the_baselines() {
+        let cfg = |text: &str| crate::config::schema::parse(text.as_bytes()).unwrap();
+        for (state, own) in [
+            (TrustState::Untrusted, vec![("fd", "fd")]),
+            (TrustState::Trusted, vec![("jq", "gojq"), ("fd", "fd")]),
+        ] {
+            let project = cfg("[app.demo]\ncmd = [\"demo\"]\n\
+                 [app.demo.packages]\nfd = \"nix:fd\"\njq = \"nix:gojq\"\n");
+            let resolved = crate::config::resolve(
+                cfg("[packages]\njq = \"nix:jq\"\n"),
+                Some((project, state)),
+                &Default::default(),
+            );
+            let (detail, launched) = detail_of_demo(&resolved, "", None);
+            let listed = detail.packages.iter();
+            let listed: Vec<_> = listed.map(|p| (&*p.name, &*p.locator)).collect();
+            assert_eq!(listed, own, "{state:?}");
+            let shown = detail.packages.len() + detail.packages_inherited;
+            assert_eq!(shown, launched.packages.len(), "{state:?}");
+        }
     }
 
     /// How many credentials the detail view of `demo` lists as its own, and how many as inherited,
