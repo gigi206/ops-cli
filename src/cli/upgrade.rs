@@ -1486,9 +1486,11 @@ fn upgrade_tools_summary(
                 "  {n}nix:{pkg}{r} ({request}): {dim}{} (no longer declared).{r}",
                 mode.says("removed from the lock", "would be removed from the lock")
             ),
-            // One of the fixed names sbx reads mise files under (`trust::MISE_CONFIG_NAMES`).
+            // One of the fixed names sbx reads mise files under (`trust::MISE_CONFIG_NAMES`), or one
+            // the project lists (`mise_files`), which may reorder a line.
             Unread { file } => format!(
-                "  {n}{file}{r}: {err}cannot be read as a mise file{r} — {}",
+                "  {n}{}{r}: {err}cannot be read as a mise file{r} — {}",
+                diag::visible(file),
                 mode.says(
                     "no pin was pruned, since what it declares is unknown.",
                     "no pin would be pruned, since what it declares is unknown."
@@ -3894,6 +3896,20 @@ mod tests {
             "{lines}"
         );
         assert!(!lines.contains("nix:.mise.toml"), "{lines}");
+
+        // A name the project lists is shown with what would reorder the line written out.
+        let listed = upgrade_tools_summary(
+            sandbox::RollMode::Apply,
+            &[sandbox::ToolUpgrade::Unread {
+                file: "conf\u{202e}lmot.toml".into(),
+            }],
+            &style::Palette::plain(),
+        )
+        .join("\n");
+        assert!(
+            listed.contains("conf\\u{202e}lmot.toml: cannot be read"),
+            "{listed}"
+        );
     }
 
     #[test]
