@@ -55,3 +55,5 @@
       network: none (isolated — no network)
       gui: offscreen (fonts + proxy CA, no display)
       limits: MemoryHigh=2G, MemoryMax=3G
+    epsilon: bash -c (3 lines)
+      home: global (shared across projects)

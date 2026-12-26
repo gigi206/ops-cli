@@ -46,6 +46,11 @@ space in an operation's description, which is cut at 200 characters. An environm
 `[fs]` entry is shown whole, however long, though a warning that quotes one is a single line
 cut at 512. `--json` keeps the bytes the file holds.
 
+One field is laid out instead: an app's command, which is often an inline script. The roster names
+such a command by its shape (`bash -c (62 lines)`), because printing it whole would put a page of
+escaped line breaks on the row; `--details` prints the display whole on one line, and
+`--app <name>` keeps the script's line breaks, each line indented under the `cmd:` label.
+
 The declared operations are the **static** view of `[task.<name>]`, and the one place to
 confirm a block survived validation without launching anything:
 
@@ -67,7 +72,7 @@ whole contract is read. `[task]` is trust-gated, so an untrusted project shows n
 | Option | Meaning |
 |---|---|
 | `--json` | the resolved model as JSON (warnings included) |
-| `--details` | expand what each app overlay's entries *are* (env values, package backend lines, credential shapes), plus the postures left at their default and the allowlist machinery |
+| `--details` | expand what each app overlay's entries *are* (env values, package backend lines, credential shapes, the full text of a command carrying an inline script), plus the postures left at their default and the allowlist machinery |
 | `-a, --app <name>` | one app's **effective** config, each field tagged `default`, `inherited`, `app:global`/`app:project`, or `override` |
 | `-g, --global` | only what the global config (and imported profiles) contributes |
 | `-l, --local` | only what the project `.sbx.toml` contributes |

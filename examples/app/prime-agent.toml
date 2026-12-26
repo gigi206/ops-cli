@@ -37,11 +37,13 @@
 # PACKAGING — a bootstrap install, NOT a clean sbx backend. There is no `prime-agent` on the public
 # npm registry (the `@earendil-works/pi-*` workspace names in the source tree are pi's, which Prime
 # Agent is built on, and upstream says they are not the install path), no nixpkgs attribute, and no
-# native release binary: the release assets are npm `.tgz` archives — packed packages carrying
-# their own `postinstall.cjs`, not something `tarball:` can wrap (measured against
-# `prime-agent-0.7.2.tgz`). The official path is Prime
-# Intellect's installer, which reads the `stable` channel file, downloads the release tarball,
-# verifies it against the release `SHA256SUMS` and runs `npm install -g`. So the `prime-agent`
+# `tarball:`-wrappable asset: the release assets were npm `.tgz` archives through 0.9.x (packed
+# packages carrying their own `postinstall.cjs`, measured against `prime-agent-0.7.2.tgz`), and
+# from 0.10.x a native `prime-agent-<version>-linux-x64.tar.gz` extracted by the installer's
+# `install-rust.sh` (observed 0.10.1: 22.9 MB download, verify, then extract — which needs `tar` +
+# `gzip` in the cage, provided by the bundle's `[packages]`). The official path is Prime
+# Intellect's installer, which reads the `stable` channel file, downloads the release tarball and
+# verifies it against the release `SHA256SUMS`. So the `prime-agent`
 # bundle's install step runs THAT installer inside the cage on the first launch — contained by
 # bubblewrap + seccomp + the empty netns + the egress allowlist — into the app's isolated home, and
 # again at any launch where the release channel serves a version other than the installed one;
@@ -110,11 +112,13 @@ cmd = [
     '''
 set -e
 # The install is the `prime-agent` bundle's `provision`, and sbx has already run it by the time
-# this starts. What is left here is what the launch needs: the installer writes into a prefix under
-# the app's home, and a `provision` is a separate process, so nothing it exported reaches this
-# shell. Put that prefix back on PATH and hand the process to the agent.
+# this starts. What is left here is what the launch needs: the installer writes into prefixes
+# under the app's home, and a `provision` is a separate process, so nothing it exported reaches
+# this shell. Put those prefixes back on PATH and hand the process to the agent: `~/.local/bin`
+# holds the 0.10.x native launcher, `$NPM_CONFIG_PREFIX/bin` the 0.9.x npm binary (kept for the
+# rollback the installer itself offers).
 export NPM_CONFIG_PREFIX="$HOME/.npm-global"
-export PATH="$NPM_CONFIG_PREFIX/bin:$PATH"
+export PATH="$HOME/.local/bin:$NPM_CONFIG_PREFIX/bin:$PATH"
 # The cage's summary as a context file at the root (see the note below `cmd`).
 if [ -r /opt/sbx/contract-summary.md ]; then
   ln -sf /opt/sbx/contract-summary.md /AGENTS.md
@@ -151,7 +155,8 @@ exec prime-agent "$@"
 # from one declaration shared with the bundle file itself, so this profile cannot fall behind when
 # the agent's requirements change — including the install step that fetches the agent, which sbx
 # runs before `cmd`. The bundle is COMPLETE: an app that names it gets the agent. What stays here is
-# the launch: the installer's prefix goes back on PATH, then the agent takes the process.
+# the launch: the installer's prefixes go back on PATH (`~/.local/bin` since 0.10.x), then the
+# agent takes the process.
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/prime-agent.toml

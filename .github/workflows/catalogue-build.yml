@@ -145,9 +145,14 @@ jobs:
 
           # What sbx says of a launch that goes on. Any other line of its own, from one that failed,
           # is what it stopped on, however it is worded.
-          goes_on='^sbx: (launching app |note: |warning: |equipping |building inline flakes |netns holder unavailable |service |flake |.dbus = true. |egress reports: |.*: (accept error|could not start a connection thread|the Python its environment ))'
+          goes_on='^sbx: (launching app |note: |warning: |equipping |building inline flakes |netns holder unavailable |service |flake |forward |installing task tools: |.dbus = true. |egress reports: |.*: (accept error|could not start a connection thread|the Python its environment ))'
+          # What the shipped profiles say of themselves under the same name, up to the first value
+          # they put in. Their scripts run inside the cage, once the packages are built, so no such
+          # line is what a launch stopped on.
+          profile_says="$RUNNER_TEMP/profile-says"
+          grep -rhoE 'echo "sbx: [^"$]+' examples/app examples/bundle | cut -d'"' -f2 >"$profile_says"
           stopped_on() {
-            grep '^sbx: ' <<<"$1" | grep -vE "$goes_on" | head -n 1
+            grep '^sbx: ' <<<"$1" | grep -vE "$goes_on" | grep -vF -f "$profile_says" | head -n 1
           }
 
           # Whether the launch that exited `$1` and printed `$2` never reached the app's command.

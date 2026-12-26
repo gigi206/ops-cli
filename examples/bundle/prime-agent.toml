@@ -53,22 +53,24 @@ provision = [
     "-c",
     '''
 set -eo pipefail
-# `npm install -g` needs a writable prefix, and the nix node's own prefix lives in the read-only
-# store, so the global install is pinned into the app's isolated home. The consuming app puts the
-# same prefix on PATH for the launch.
+# A writable prefix for anything that still reaches for `npm install -g` (the 0.9.x layout, and the
+# vendor's own rollback advice); the 0.10.x native installer ignores it and writes into
+# `~/.local/{bin,share}/prime-agent` instead. The consuming app puts both prefixes on PATH.
 export NPM_CONFIG_PREFIX="$HOME/.npm-global"
 export PATH="$NPM_CONFIG_PREFIX/bin:$PATH"
-# Guard on the VERSION, not merely on the binary's existence. The vendor publishes this agent as an
-# npm package that is NOT on the public registry, so no sbx backend can pin it and this step is the
-# only thing that advances it — and a guard that just asks "is it installed?" never fires again,
-# leaving the agent at whatever the first launch fetched until someone runs a re-install by hand.
-# Both halves of the comparison already exist: the release channel is a few bytes of text, and the
-# installed version is in the package's own manifest.
+# Guard on the VERSION, not merely on the binary's existence. The vendor publishes no package any
+# sbx backend can pin (an off-registry npm .tgz through 0.9.x, a native linux-x64 tarball from
+# 0.10.x), so this step is the only thing that advances the agent — and a guard that just asks
+# "is it installed?" never fires again, leaving the agent at whatever the first launch fetched
+# until someone runs a re-install by hand. Both halves of the comparison already exist: the
+# release channel is a few bytes of text, and the installed version is in the shipped manifest
+# (`~/.local/share/prime-agent/package.json` since 0.10.x; the 0.9.x npm manifest lived under
+# `$NPM_CONFIG_PREFIX/lib/node_modules`).
 #
 # The channel is read through the SAME variable the vendor installer reads, so what this compares
 # against is what an install would actually fetch.
 served="$(curl -fsSL --max-time 10 "https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev/${PRIME_AGENT_RELEASE_CHANNEL:-stable}" 2>/dev/null | tr -d '[:space:]' | sed 's/^v//' || true)"
-installed="$(node -p "require('$NPM_CONFIG_PREFIX/lib/node_modules/prime-agent/package.json').version" 2>/dev/null || true)"
+installed="$(node -p "require('$HOME/.local/share/prime-agent/package.json').version" 2>/dev/null || true)"
 # One definition of "it moved", read by the condition below and by the line that explains it. An
 # unreachable channel or an unreadable manifest leaves it EMPTY on purpose: a failed fetch is not
 # evidence that anything moved, and treating it as one would re-download on every offline launch.
@@ -76,7 +78,7 @@ moved=""
 if [ -n "$served" ] && [ -n "$installed" ] && [ "$served" != "$installed" ]; then
   moved="$installed -> $served"
 fi
-if [ ! -x "$NPM_CONFIG_PREFIX/bin/prime-agent" ] || [ -n "$moved" ] || [ -n "${SBX_UPGRADE:-}${PRIME_AGENT_SBX_UPDATE:-}" ]; then
+if [ ! -x "$HOME/.local/bin/prime-agent" ] || [ -n "$moved" ] || [ -n "${SBX_UPGRADE:-}${PRIME_AGENT_SBX_UPDATE:-}" ]; then
   [ -z "$moved" ] || echo "prime-agent: the release channel moved ($moved) — re-installing …" >&2
   export PRIME_AGENT_BOOTSTRAP_KERNEL_ON_INSTALL=1
   curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | bash
@@ -104,6 +106,12 @@ uv = "nix:uv"        # the Python kernel's resolver
 git = "nix:git"      # called directly for repository state
 ripgrep = "nix:ripgrep"
 fd = "nix:fd"
+# The vendor installer extracts a release tarball (0.10.x ships a linux-x64.tar.gz via
+# install-rust.sh, no longer an npm .tgz): without these the step dies with
+# `tar: commande introuvable` after the download verifies. gnutar shells out to gzip
+# for .tar.gz, so both ride the cage (precedent: examples/bundle/codex-desktop.toml).
+tar = "nix:gnutar"
+gzip = "nix:gzip"
 
 [env]
 # The agent's Node runtime reaches its endpoints through Node's built-in fetch (undici), which

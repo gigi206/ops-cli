@@ -236,6 +236,29 @@ pub(crate) fn display_argv(argv: &[String]) -> String {
         .join(" ")
 }
 
+/// How the app roster names a command whose text spans lines — a program carrying an inline
+/// script — `bash -c (62 lines)`, or `None` when the command reads on one line.
+///
+/// The words before the script are written the way [`display_argv`] writes them, so the summary
+/// is a prefix of the display rather than a second reading of it. The count is of the value's own
+/// line breaks, which include a script's blank lines. Derived here, from the argv, because the
+/// roster's display string is escaped for the terminal (a newline becomes `\x0a`) and the
+/// renderer cannot tell a script's line break from those four characters. `--json` carries `cmd`
+/// alone, the full text this summarises.
+fn command_summary(argv: &[String]) -> Option<String> {
+    let script = argv.iter().position(|word| word.contains('\n'))?;
+    let head = display_argv(&argv[..script]);
+    let lines = 1 + argv[script..]
+        .iter()
+        .map(|word| word.matches('\n').count())
+        .sum::<usize>();
+    Some(if head.is_empty() {
+        format!("({lines} lines)")
+    } else {
+        format!("{head} ({lines} lines)")
+    })
+}
+
 /// One word as a shell reads it back as itself: single-quoted when a shell would split, expand or
 /// unquote it, shown as it is otherwise. "Otherwise" is a closed set, the one Python's
 /// `shlex.quote` leaves bare, so a byte nobody thought of is quoted rather than passed through.
@@ -904,9 +927,9 @@ pub(crate) struct AppProvisionView {
 
 /// One environment entry an app overlay adds over the baseline. It carries no per-entry layer:
 /// the resolved overlay flattens its global and project sources into one list, so unlike the
-/// baseline `env` there is no single layer to attribute. The value is shown as-is — `env` is a
-/// free field that enters the cage (an in-cage placeholder for a credential profile), not the
-/// injected secret, which never appears.
+/// baseline `env` there is no single layer to attribute. The value is shown as-is: it enters the
+/// cage (an in-cage placeholder for a credential profile), unlike the injected secret, which never
+/// appears.
 #[derive(Serialize)]
 pub(crate) struct AppEnvVar {
     pub(crate) key: String,
@@ -945,6 +968,11 @@ pub(crate) struct AppView {
     pub(crate) name: String,
     /// The argv joined for display, or `None` when no layer declared a command.
     pub(crate) cmd: Option<String>,
+    /// How the roster names a command that carries an inline script — `bash -c (62 lines)` — or
+    /// `None` when it reads on one line. Derived from the argv, not from `cmd`, whose escaped copy
+    /// no longer shows where a line ended; not serialized, since `--json` carries the whole `cmd`.
+    #[serde(skip)]
+    pub(crate) cmd_summary: Option<String>,
     /// What the launch appends to `cmd` to hand the program the cage's summary, or `None` when the
     /// app declares no contract. See [`contract_view`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1739,6 +1767,7 @@ fn app_view(
         service: service_views(&app.service),
         tasks: task_views(&app.tasks),
         cmd: (!app.cmd.is_empty()).then(|| display_argv(&app.cmd)),
+        cmd_summary: command_summary(&app.cmd),
         contract: contract_view(app),
         provisions: app
             .provisions
@@ -2415,6 +2444,29 @@ mod tests {
         );
     }
 
+    /// A command that carries an inline script is named by its shape for the roster: the words
+    /// before the script, then how many lines its text spans — a script's own blank line counts.
+    /// A one-line command has no shape to name, so the roster shows its display instead.
+    #[test]
+    fn a_script_command_is_summarised_by_its_program_and_line_count() {
+        let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_summary(&argv(&["bash", "-c", "set -e\nagent --serve\n"])),
+            Some("bash -c (3 lines)".to_string())
+        );
+        // A script with no program before it still names its size.
+        assert_eq!(
+            command_summary(&argv(&["line one\nline two"])),
+            Some("(2 lines)".to_string())
+        );
+        assert_eq!(command_summary(&argv(&["agent", "--serve"])), None);
+        // A word before the script is written as the display writes it.
+        assert_eq!(
+            command_summary(&argv(&["my tool", "line one\nline two"])),
+            Some("'my tool' (2 lines)".to_string())
+        );
+    }
+
     #[test]
     fn ask_timeout_view_reflects_only_the_ask_default() {
         use crate::allowlist::{DefaultAction, EgressPolicy};
@@ -2584,6 +2636,7 @@ mod tests {
                 notify: None,
                 name: "demo-app".into(),
                 cmd: Some("demo-app".into()),
+                cmd_summary: None,
                 home_scope: "global (shared across projects)".into(),
                 env: vec![AppEnvVar {
                     key: "DEMO_API_KEY".into(),
@@ -2685,7 +2738,7 @@ mod tests {
         assert_eq!(app_net["builtin"][0], "cache.nixos.org");
         // An app overlay's env and binds serialize in full — the overlay's own additions, the same
         // metadata the baseline `env`/`binds` sections carry (no per-entry layer, since the overlay
-        // is flattened). The env value is the placeholder, a free field, never an injected secret.
+        // is flattened). The env value is the placeholder, never an injected secret.
         assert_eq!(json["apps"][0]["env"][0]["key"], "DEMO_API_KEY");
         assert_eq!(json["apps"][0]["env"][0]["value"], "placeholder");
         assert_eq!(json["apps"][0]["binds"][0]["path"], "/data/cache");

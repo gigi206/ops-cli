@@ -409,7 +409,7 @@ The 69 shipped bundles, and what each carries:
 | `openwork` | 1 (`appimage:`) | 14 egress entries, an `appimage:` resolver | `chromium-spellcheck`, `models-catalog`, `npm-audit`, `npm-jsr`, `npm-runtime` |
 | `pi` | 1 (`mise:`) | 1 egress entry | none |
 | `pool` | 1 (`tarball:`) | 1 egress entry, a `tarball:` resolver | none |
-| `prime-agent` | 5 (`nix:`) | 6 egress entries, 1 env var, an install step | `npm-audit`, `npm-jsr`, `npm-registry`, `pypi` |
+| `prime-agent` | 7 (`nix:`) | 6 egress entries, 1 env var, an install step | `npm-audit`, `npm-jsr`, `npm-registry`, `pypi` |
 | `qoder` | 3 (`mise:`, `nix:`) | 7 egress entries | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `qwen-code` | 2 (`mise:`, `nix:`) | 5 egress entries | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `reasonix` | 2 (`mise:`, `nix:`) | 5 egress entries, 1 env var | `npm-audit`, `npm-jsr`, `npm-registry` |

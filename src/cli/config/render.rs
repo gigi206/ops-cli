@@ -910,8 +910,8 @@ fn tasks_section(tasks: &[config::view::TaskView], pal: &style::Palette) -> Opti
     Some(o)
 }
 
-/// One app's headline row: the command it runs, the install steps its bundles put before that
-/// command, and where its home is keyed.
+/// One app's headline row: the command it runs — named by its shape when it carries an inline
+/// script — the install steps its bundles put before that command, and where its home is keyed.
 fn app_row_command(
     o: &mut String,
     app: &config::view::AppView,
@@ -920,9 +920,19 @@ fn app_row_command(
 ) {
     use std::fmt::Write as _;
     let (n, warn, dim, r) = (pal.name, pal.warn, pal.dim, pal.reset);
+    // A command carrying an inline script is a page of shell, not a value: shown whole it would
+    // put thousands of escaped `\x0a` sequences on one line and swallow the fields that follow.
+    // The compact roster names its shape instead (`bash -c (62 lines)`) and `--details` prints the
+    // display whole, where a reader asking for every value gets it. The script laid out for
+    // reading is `sbx config show --app <name>`, one hop away.
     match &app.cmd {
         Some(cmd) => {
-            let _ = writeln!(o, "    {n}{}{r}: {cmd}", app.name);
+            let shown = if details {
+                cmd.as_str()
+            } else {
+                app.cmd_summary.as_deref().unwrap_or(cmd.as_str())
+            };
+            let _ = writeln!(o, "    {n}{}{r}: {shown}", app.name);
         }
         // No layer declared a command — the app cannot launch, so flag it.
         None => {
@@ -1463,8 +1473,9 @@ fn app_row_notes(o: &mut String, app: &config::view::AppView, pal: &style::Palet
     }
 }
 
-/// Named application profiles, each a gated overlay over the baseline: the command it runs, what
-/// its overlay adds, and its own dropped-field notes (so `sbx app <name>` holds no surprises).
+/// Named application profiles, each a gated overlay over the baseline: the command it runs (named
+/// by its shape when it carries an inline script), what its overlay adds, and its own
+/// dropped-field notes (so `sbx app <name>` holds no surprises).
 ///
 /// Security fields appear only when their source was trusted, exactly as at launch.
 ///
@@ -1619,6 +1630,7 @@ mod tests {
             notify: None,
             name: name.into(),
             cmd: Some(name.into()),
+            cmd_summary: None,
             home_scope: "global (shared across projects)".into(),
             env: vec![],
             binds: vec![],
@@ -1786,10 +1798,11 @@ mod tests {
         }
     }
 
-    /// Four app overlays that between them reach every branch of [`apps_section`]: a minimal one
+    /// Five app overlays that between them reach every branch of [`apps_section`]: a minimal one
     /// that declares nothing but its command, one that sets every field an overlay can carry and
     /// declares no command at all, one on the host network with every optional posture turned
-    /// explicitly *off*, and one isolated from the network with an offscreen display.
+    /// explicitly *off*, one isolated from the network with an offscreen display, and one whose
+    /// command carries an inline script (named by shape in the compact roster).
     ///
     /// `sample_config_view` carries no app at all, so the section returns `None` on it and nothing
     /// below its `apps:` header was ever rendered by a test.
@@ -2027,7 +2040,14 @@ mod tests {
             }),
             ..blank_app_view("delta")
         };
-        vec![minimal, loaded, opened_out, closed_in]
+        // The roster receives the sanitized copy, where a script's line breaks have become `\x0a`;
+        // the shape beside it is what the compact view prints instead.
+        let scripted = AppView {
+            cmd: Some("bash -c 'set -e\\x0aagent --serve\\x0a'".into()),
+            cmd_summary: Some("bash -c (3 lines)".into()),
+            ..blank_app_view("epsilon")
+        };
+        vec![minimal, loaded, opened_out, closed_in, scripted]
     }
 
     /// The whole `apps:` block, byte for byte, under both palettes and both settings of
@@ -2765,6 +2785,29 @@ mod tests {
         );
     }
 
+    /// A command carrying an inline script is named by its shape in the compact roster — printing
+    /// it whole would put a page of escaped line breaks on the row and swallow the fields that
+    /// follow — and shown whole under `--details`, where every value is shown. The script laid out
+    /// for reading is `config show --app`, which the docs name.
+    #[test]
+    fn an_app_command_with_an_inline_script_is_named_by_shape() {
+        use config::view::*;
+        let p = style::Palette::plain();
+        let app = AppView {
+            cmd: Some("bash -c 'set -e\\x0aagent --serve\\x0a'".into()),
+            cmd_summary: Some("bash -c (3 lines)".into()),
+            ..blank_app_view("demo")
+        };
+        let compact = apps_section(std::slice::from_ref(&app), &p, false).expect("one app");
+        assert!(compact.contains("demo: bash -c (3 lines)"), "{compact}");
+        assert!(!compact.contains("\\x0a"), "{compact}");
+        let detailed = apps_section(std::slice::from_ref(&app), &p, true).expect("one app");
+        assert!(
+            detailed.contains("demo: bash -c 'set -e\\x0aagent --serve\\x0a'"),
+            "{detailed}"
+        );
+    }
+
     #[test]
     fn config_render_shows_an_app_limits_override() {
         use config::view::*;
@@ -3238,9 +3281,9 @@ mod tests {
     #[test]
     fn config_render_shows_app_env_and_binds_compactly_then_expands_under_details() {
         // An app overlay's env and binds are one-line counts by default and expand under
-        // `--details` — env to each `KEY=value` (the value is the in-cage placeholder, a free
-        // field, never an injected secret) and binds to each path. This is the only place a
-        // profile's overlay env/binds surface, mirroring the baseline `env`/`binds` sections.
+        // `--details` — env to each `KEY=value` (the value is the in-cage placeholder, never
+        // an injected secret) and binds to each path. This is the only place a profile's overlay
+        // env/binds surface, mirroring the baseline `env`/`binds` sections.
         use config::view::*;
         let view = ConfigView {
             apps: vec![AppView {

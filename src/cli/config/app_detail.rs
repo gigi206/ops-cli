@@ -57,13 +57,7 @@ fn app_detail_head(o: &mut String, view: &config::view::AppDetailView, pal: &sty
 
     // The command — never inherited (the baseline carries none of its own).
     match &view.cmd {
-        Some(cmd) => {
-            let _ = writeln!(
-                o,
-                "  {h}cmd:{r}     {cmd}{}",
-                app_provenance_tag(view.cmd_origin, pal)
-            );
-        }
+        Some(cmd) => app_detail_command(o, cmd, view.cmd_origin, pal),
         None => {
             let _ = writeln!(o, "  {h}cmd:{r}     {warn}(no command){r}");
         }
@@ -91,6 +85,35 @@ fn app_detail_head(o: &mut String, view: &config::view::AppDetailView, pal: &sty
         view.home_scope,
         app_provenance_tag(view.home_scope_origin, pal)
     );
+}
+
+/// The command, laid out as its own text: a program carrying an inline script keeps the script's
+/// line breaks, each continuation indented under the first line, and the provenance tag closes the
+/// last of them. The copy this prints from holds no control character (see
+/// [`super::terminal::app_detail_view`]), and the indent is wider than the `cmd:` label, so no line
+/// of the value can pass for a field of the document.
+fn app_detail_command(
+    o: &mut String,
+    cmd: &str,
+    origin: config::view::ProvenanceView,
+    pal: &style::Palette,
+) {
+    use std::fmt::Write as _;
+    let (h, r) = (pal.head, pal.reset);
+    // Aligned under the command, past the `cmd:` label and its gutter.
+    const INDENT: &str = "           ";
+    let mut lines = cmd.split('\n');
+    let _ = write!(o, "  {h}cmd:{r}     {}", lines.next().unwrap_or_default());
+    for line in lines {
+        // An empty line stays empty rather than carrying the indent: a blank row cannot pass for
+        // anything, and the document is left without trailing spaces.
+        if line.is_empty() {
+            let _ = writeln!(o);
+        } else {
+            let _ = write!(o, "\n{INDENT}{line}");
+        }
+    }
+    let _ = writeln!(o, "{}", app_provenance_tag(origin, pal));
 }
 
 /// The effective network posture and, when it filters, the policy under it: the rules this app
@@ -496,10 +519,10 @@ fn app_detail_collections(
         )
     );
     if details {
-        // `[env]` is the one table an untrusted project's `.sbx.toml` fills whose *values* nothing
-        // validates — only reserved keys are dropped — so an escape sequence or a newline in a
-        // value would otherwise repaint the lines above, which on this surface are the ones saying
-        // what the app's real posture is. Filtered like the baseline `env_section` and the app rows
+        // Nothing validates what an `[env]` *value* holds, and the profile or the project that sets
+        // it may be someone else's work, so an escape sequence or a newline in a value would
+        // otherwise repaint the lines above, which on this surface are the ones saying what the
+        // app's real posture is. Filtered like the baseline `env_section` and the app rows
         // of `sbx config show --details`; `--json` and `sbx config get` keep the bytes.
         for e in &view.env {
             let _ = writeln!(
@@ -1302,9 +1325,9 @@ mod tests {
         );
     }
 
-    /// `[env]` values come verbatim from a project that may never have been trusted, so this view
-    /// filters them exactly as the baseline `env_section` does: an escape sequence expanded under
-    /// `--details` would repaint the posture lines printed above it.
+    /// `[env]` values come verbatim from a profile or a project, so this view filters them exactly
+    /// as the baseline `env_section` does: an escape sequence expanded under `--details` would
+    /// repaint the posture lines printed above it.
     #[test]
     fn an_app_env_value_cannot_paint_the_terminal_of_whoever_audits_the_profile() {
         let p = style::Palette::plain();
@@ -1325,6 +1348,39 @@ mod tests {
         assert!(!out.contains('\u{1b}'), "{out}");
         assert!(!out.contains("\nnetwork: shared"), "{out}");
         assert!(out.contains("PLAIN=ordinary value"), "{out}");
+    }
+
+    /// A command that carries an inline script is laid out as the script it is: its line breaks
+    /// are kept, every continuation is indented under the first line, and the provenance tag
+    /// closes the value. The sanitized copy still escapes what a config chose, so a line of the
+    /// value can neither start a line of the document nor drive the terminal.
+    #[test]
+    fn an_app_command_with_an_inline_script_is_laid_out_as_a_block() {
+        let p = style::Palette::plain();
+        let mut view = sample_app_detail_view();
+        view.cmd = Some("bash -c 'set -e\nagent --serve\n'".into());
+        let out = render_app_detail(&view, &p, false);
+        assert!(
+            out.contains(
+                "  cmd:     bash -c 'set -e\n           agent --serve\n           '  (app:global)"
+            ),
+            "{out}"
+        );
+
+        view.cmd = Some("bash -c 'set -e\n\nnetwork: shared (host network)\u{1b}[2K'".into());
+        let out = render_app_detail(&view, &p, false);
+        assert!(
+            out.contains("\n\n"),
+            "an empty script line stays empty:\n{out}"
+        );
+        assert!(
+            !out.contains('\u{1b}'),
+            "an escape sequence is escaped:\n{out}"
+        );
+        assert!(
+            !out.contains("\nnetwork: shared"),
+            "a script line cannot begin a line of the document:\n{out}"
+        );
     }
 
     #[test]

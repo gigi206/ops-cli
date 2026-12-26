@@ -367,6 +367,51 @@ fn config_show_says_so_when_the_ambient_override_will_not_parse() {
     );
 }
 
+/// A profile's command is often an inline script. The compact roster names it by its shape instead
+/// of printing a page of escaped line breaks; `--details` still shows the display whole, the
+/// per-app view lays the script out for reading, and `--json` keeps the command's bytes.
+#[test]
+fn config_show_names_a_script_command_by_shape() {
+    let fx = Project::new("cfg");
+    fx.write_profile(
+        "scripted",
+        "cmd = [\"bash\", \"-c\", \"set -e\\nagent --serve\\n\"]\n",
+    );
+
+    let out = fx.run_ok(&["config", "show"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("scripted: bash -c (3 lines)"),
+        "the compact roster must name the script by its shape:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("\\x0a"),
+        "the compact roster must not print the script's escaped line breaks:\n{stdout}"
+    );
+
+    let details = fx.run_ok(&["config", "show", "--details"]);
+    let detailed = String::from_utf8_lossy(&details.stdout);
+    assert!(
+        detailed.contains("scripted: bash -c 'set -e\\x0aagent --serve\\x0a'"),
+        "--details must print the display whole:\n{detailed}"
+    );
+
+    let app = fx.run_ok(&["config", "show", "--app", "scripted"]);
+    let app_view = String::from_utf8_lossy(&app.stdout);
+    assert!(
+        app_view.contains(
+            "cmd:     bash -c 'set -e\n           agent --serve\n           '  (app:global)"
+        ),
+        "the per-app view must lay the script out line by line:\n{app_view}"
+    );
+
+    let json = common::json_of(&fx.run_ok(&["config", "show", "--json"]));
+    assert_eq!(
+        json["apps"][0]["cmd"], "bash -c 'set -e\nagent --serve\n'",
+        "`--json` keeps the command's bytes"
+    );
+}
+
 /// The per-app view inherits every field the app does not set from the baseline, so an ambient
 /// override decides what it is reporting. It read the raw baseline instead, and named a network the
 /// launch would not use.
