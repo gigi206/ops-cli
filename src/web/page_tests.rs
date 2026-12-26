@@ -3029,9 +3029,12 @@ fn what_a_session_wrote_is_listed_with_what_runs_later_first() {
         ".github/workflows/release.yml"
     );
     ring.push(FsKind::Write, "README.md");
+    ring.gap("the watch stopped, `why`");
     stage
         .browser
         .until(&format!("{others}.startsWith('README.md')"));
+    stage.browser.reads("Not everything was seen:");
+    stage.browser.reads("the watch stopped, why");
     stage.browser.reads("node_modules");
     assert_eq!(
         stage.browser.tells(selected),
@@ -3063,6 +3066,7 @@ fn what_a_session_wrote_is_listed_with_what_runs_later_first() {
         std::process::id(),
         "Follow what it does",
     );
+    stage.browser.reads("Not everything was seen:");
     stage.browser.presses("Files written");
     stage
         .browser

@@ -88,17 +88,35 @@ explains the step that places it there.
 The memory ceiling is honestly **per-cage**, not host-global (N concurrent cages can
 sum past total RAM); the task cap is the clean host-wide anti-DoS guarantee.
 
+## When a session runs out of memory
+
+Past the ceiling, the kernel kills a process of the cage, and the user manager then stops
+everything left in the scope, which is what systemd does by default (`OOMPolicy=stop`). So one
+greedy build ends the whole session, with code 137 or 143 and no word from the program that ran.
+
+`sbx` says so once the session has ended, on the launch's terminal or in the log of a detached one:
+
+```
+sbx: warning: the cage reached its memory ceiling (`MemoryMax=90%`), and the kernel killed a process in it. Raise `[limits] memory_max`, or have it do less at once
+```
+
+A process killed while the cage was below its ceiling is told apart: it is the machine that ran out.
+A launch that becomes the cage, with no proxy, observation, mask or git watch beside it, leaves no
+`sbx` behind to say any of this; the user journal still names the kill
+(`journalctl --user -n 50`).
+
 ## What the agent is told
 
 The ceilings a launch really carries are written into the generated contract the cage reads at
 `/opt/sbx/contract.md`, named by `SBX_CONTRACT`.
 
-They are there because a cage cannot find them out for itself. It reads a fresh `procfs` rather
-than a cgroup-aware one, and no `/sys/fs/cgroup` is mounted, so `free` and `/proc/meminfo` answer
-for the **host**. A process that sizes a build or a heap from those figures aims above what its
-cage may spend, and the answer it gets is an out-of-memory kill that leaves nothing behind to
-read. Most of the file withholds what a process could discover by trying; this section exists
-for the opposite reason, because trying is not an option here.
+They are there because a cage cannot find them out for itself. It reads a fresh `procfs` rather than
+a cgroup-aware one, and no `/sys/fs/cgroup` is mounted, so `free` and `/proc/meminfo` answer for the
+**host**. A process that sizes a build or a heap from those figures aims above what its cage may
+spend, and the answer it gets is an out-of-memory kill that leaves nothing behind to read in there
+([the host is told](#when-a-session-runs-out-of-memory)). Most of the file withholds what a process
+could discover by trying; this section exists for the opposite reason, because trying is not an
+option here.
 
 The note speaks of memory only, and deliberately. The profile caps memory and tasks and caps no
 CPU time, so naming `nproc` among the interfaces that answer for the host would imply a ceiling

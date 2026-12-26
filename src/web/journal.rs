@@ -18,6 +18,7 @@ use super::{refused, traffic};
 use crate::cli::json_epoch_ms;
 use crate::cli::logs::{Answered, FEED_NAMES, Feed, Recorded, Row, Tone, feeds_for};
 use crate::diag;
+use crate::sandbox::lens::Gap;
 
 /// The most rows one answer carries, the latest ones. The page keeps no more than that on screen.
 const ROWS_MAX: usize = 2000;
@@ -96,10 +97,11 @@ pub(super) fn read(
     let asked = at_once(&feeds, |feed| feed.ask(cursor(feed), SAYS_WITHIN));
     for (feed, answered) in feeds.iter().zip(asked) {
         stand.push(match answered.unwrap_or_else(Answered::Cut) {
-            Answered::Whole((new, head, evicted)) => {
-                rows.extend(new);
-                missed += evicted;
-                json!({ "name": feed.name, "state": "read", "cursor": head })
+            Answered::Whole(new) => {
+                rows.extend(new.rows);
+                missed += new.evicted;
+                let gaps = gaps_json(&new.gaps);
+                json!({ "name": feed.name, "state": "read", "cursor": new.head, "gaps": gaps })
             }
             Answered::Gone if cursor(feed).is_some() => {
                 json!({ "name": feed.name, "state": "gone" })
@@ -139,9 +141,15 @@ fn ended(data_dir: &Path, args: &Since, wanted: fn(&Feed) -> bool) -> Result<Tol
     if let Some((key, _)) = recorded.filter(|_| args.after.is_empty()) {
         for feed in feeds_for(data_dir, pid).into_iter().filter(wanted) {
             stand.push(match feed.recorded(data_dir, key, pid, ticks) {
-                Recorded::Rows(held, cut) => {
-                    rows.extend(held);
-                    json!({ "name": feed.name, "state": "read", "cursor": null, "cut": cut })
+                Recorded::Rows(held) => {
+                    rows.extend(held.rows);
+                    json!({
+                        "name": feed.name,
+                        "state": "read",
+                        "cursor": null,
+                        "cut": held.cut,
+                        "gaps": gaps_json(&held.gaps),
+                    })
                 }
                 Recorded::Nothing => {
                     json!({ "name": feed.name, "state": "absent", "why": feed.no_record })
@@ -160,6 +168,15 @@ fn ended(data_dir: &Path, args: &Since, wanted: fn(&Feed) -> bool) -> Result<Tol
         rows,
         missed: 0,
     })
+}
+
+/// What a feed did not see by its own account, all of it at every read, as the page shows it.
+fn gaps_json(gaps: &[Gap]) -> Json {
+    gaps.iter()
+        .map(
+            |gap| json!({ "at": json_epoch_ms(gap.at_epoch_ms), "said": diag::visible(&gap.said) }),
+        )
+        .collect()
 }
 
 /// The latest [`ROWS_MAX`] of `rows` in the order they happened, and how many earlier ones are left

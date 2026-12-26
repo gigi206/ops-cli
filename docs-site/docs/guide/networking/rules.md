@@ -413,9 +413,13 @@ Key properties:
 - A credential is **never** injected into a cleartext request (a bearer must not
   travel in the clear), so a `[secret]` `to` host must be inspected-over-TLS: the
   secret-target validator rejects an `http://` destination.
-- What it costs versus the default, beside that, is **transport confidentiality**: the bytes are
-  unencrypted on the wire. The empty-netns + allowlist boundary is unchanged: only
-  the named host on its named port is reachable.
+- What it costs versus the default, beside that, is **transport confidentiality**: the
+  bytes are unencrypted on the wire. A credential the cage sends for itself goes out the
+  same way: the request is not refused, and [`sbx net logs`](../cli/net#sbx-net-logs)
+  says so in a `!` line under it, for each request that carries one in a [header `sbx`
+  watches](../secrets/redaction#credentials-the-cage-obtained-for-itself). A credential
+  in a cookie or in the body is not told. The empty-netns + allowlist boundary is
+  unchanged: only the named host on its named port is reachable.
 
 Prefer `https://` wherever the host offers it; reach for `http://` only for a host
 that genuinely has no TLS.

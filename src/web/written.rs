@@ -31,9 +31,12 @@ const LATER: &[(&str, &[&str])] = &[
         "your next install or run with npm, pnpm or yarn",
         &[
             "package.json",
+            ".npmrc",
             ".pnpmfile.cjs",
             ".pnpmfile.mjs",
             ".yarnrc.yml",
+            ".yarn/releases/",
+            ".yarn/plugins/",
         ],
     ),
     (
@@ -86,6 +89,8 @@ const LATER: &[(&str, &[&str])] = &[
             "mise.toml",
             ".mise.toml",
             "mise.local.toml",
+            ".mise/config.toml",
+            "mise/config.toml",
             ".vscode/",
             "*.code-workspace",
             ".idea/",
@@ -102,11 +107,16 @@ const LATER: &[(&str, &[&str])] = &[
             "build.rs",
             ".cargo/config.toml",
             "setup.py",
+            "pyproject.toml",
             "conftest.py",
+            "tox.ini",
+            "noxfile.py",
             "cmakelists.txt",
             "build.gradle",
             "build.gradle.kts",
             "rakefile",
+            "flake.nix",
+            "shell.nix",
         ],
     ),
     (
@@ -115,6 +125,11 @@ const LATER: &[(&str, &[&str])] = &[
             ".claude/settings.json",
             ".claude/settings.local.json",
             ".claude/hooks/",
+            ".claude/commands/",
+            ".claude/agents/",
+            ".claude/skills/",
+            "claude.md",
+            "agents.md",
             ".mcp.json",
             ".cursor/mcp.json",
             ".cursor/hooks.json",
@@ -259,7 +274,22 @@ pub(super) mod tests {
             ".vscode/tasks.json",
             "shop.code-workspace",
             ".claude/settings.local.json",
+            ".claude/commands/ship.md",
+            ".claude/agents/reviewer.md",
+            ".claude/skills/release/SKILL.md",
+            "CLAUDE.md",
+            "sub/AGENTS.md",
+            ".npmrc",
+            ".yarn/releases/yarn-4.5.0.cjs",
+            ".yarn/plugins/audit.cjs",
+            ".mise/config.toml",
+            ".config/mise/config.toml",
             "crates/a/build.rs",
+            "pyproject.toml",
+            "tox.ini",
+            "noxfile.py",
+            "flake.nix",
+            "nix/shell.nix",
         ] {
             assert!(runs_later(path).is_some(), "{path}");
         }
@@ -272,6 +302,12 @@ pub(super) mod tests {
             ".github/ISSUE_TEMPLATE/bug.md",
             "vscode/tasks.json",
             "src/build.rs.bak",
+            ".claude/projects/notes.md",
+            ".claude/worktrees/fix/src/main.rs",
+            "CLAUDE.md.bak",
+            ".yarn/cache/left-pad.zip",
+            "premise/config.toml",
+            "flake.lock",
         ] {
             assert_eq!(runs_later(path), None, "{path}");
         }
@@ -440,6 +476,17 @@ pub(super) mod tests {
         let next = machine.get("written", about(&machine, after));
         assert_eq!(next["files"].as_array().unwrap().len(), 4, "{next}");
         assert_eq!(next["missed"], 2);
+        assert_eq!(next["feed"]["gaps"], json!([]));
+
+        // What it could not see is told at every read, whatever went by since.
+        ring.gap("the watch stopped");
+        for after in [json!({}), json!({ "fs": next["feed"]["cursor"] })] {
+            let told = machine.get("written", about(&machine, after));
+            assert_eq!(
+                told["feed"]["gaps"][0]["said"], "the watch stopped",
+                "{told}"
+            );
+        }
     }
 
     #[test]
@@ -460,6 +507,7 @@ pub(super) mod tests {
         }
         std::fs::create_dir(here.join("src")).unwrap();
         ring.push(FsKind::Create, "src");
+        ring.gap("the watch stopped");
         was.execs(machine.data.path()).push(1, "sh");
         let ask = |after: Json| {
             let args = json!({ "pid": was.pid, "start": "1", "project": here, "after": after });
@@ -471,6 +519,7 @@ pub(super) mod tests {
             (&json!(true), &json!(false))
         );
         assert_eq!(whole["session"]["name"], "sbx-agent");
+        assert_eq!(whole["feed"]["gaps"][0]["said"], "the watch stopped");
         // The record holds more than the session did.
         assert_eq!(whole["files"].as_array().unwrap().len(), 6);
         assert_eq!(whole["files"][0]["path"], ".envrc");

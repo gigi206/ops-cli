@@ -756,6 +756,11 @@ One reason in the log comes from somewhere else: `dns-bypassed` is written by th
 when a client connects to an address no name was handed out for. It carries no header and
 no status, because that connection is closed before the proxy is dialed.
 
+And one is written of a request that was let through: `credential-in-clear`, for a cleartext
+`http://` request that carried a [credential header](../secrets/redaction). Nothing is refused by
+it, and the client sees nothing of it: [`sbx net logs`](observability#sbx-net-logs) and
+[`sbx logs`](../cli/logs) say it on a line of its own.
+
 The statuses behind them: policy and guard refusals are `403` (`denied-*`,
 `asked-denied`, `http2-ask-unsupported`, `outbound-secret`, `ssrf-blocked`, `supervisor-denied`, `ip-literal`,
 `ws-injection-refused`, `signer-refused`, `by-mismatch`), a too-large signer body is `413`, the shared

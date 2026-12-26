@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
 
-use super::parser::{Act, Parser, Sequence};
 use super::width::columns;
+use crate::escapes::{Act, Parser, Sequence};
 
 /// The most columns, and the most rows, a screen may have.
 pub(super) const COLUMNS_MAX: usize = 500;

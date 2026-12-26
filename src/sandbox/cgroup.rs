@@ -27,8 +27,12 @@
 //! or a controller is not delegated, the cage launches **without** limits rather
 //! than failing — `doctor` is where availability is surfaced.
 
+mod memory;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+pub(crate) use memory::MemoryWatch;
 
 /// Memory pressure threshold: above this fraction of RAM the kernel reclaims and
 /// throttles the cage (a heavy build slows but survives) rather than killing it.

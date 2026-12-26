@@ -53,6 +53,19 @@ protects **integrity**, not **confidentiality**: the process inside runs as your
 uid, so it can *read* whatever is bound. To keep a secret out of the cage, do not
 bind it at all; bind read-only only what the tool may read but must not modify.
 
+A **socket** is the case where a read-only bind protects nothing. Connecting to one is no write to
+the file system, so what listens on it answers the cage in either mode, and it runs outside the
+sandbox: a container engine's socket, in a folder bound for the files beside it, starts containers
+as that engine does. The launch names the sockets of this machine it is about to show the cage, in a
+bind or in the project, and that you can connect to:
+
+- bind a folder that does not hold the socket, or close one that is in the project with
+  [`[fs] deny`](fs);
+- the notice holds for the moment of the launch. A socket created there during the session is
+  reachable as well, and is not announced, nor is one bound from another network namespace, such as
+  from inside a container;
+- a socket that `binds` names itself is not announced: it is what the config asks for.
+
 A read-only bind is named in the generated contract the cage reads at
 `/opt/sbx/contract.md`, alongside the paths a [`[fs]`](fs) mask closes, under the
 heading that lists what refuses a write. The two mechanisms differ on the host and not from

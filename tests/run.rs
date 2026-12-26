@@ -1122,6 +1122,122 @@ fn missing_lines<'a>(stdout: &str, want: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
+/// A session that takes more memory than its ceiling allows is ended by a signal nobody sent, and
+/// says that it was for memory. The cage waits for this test to have closed the swap to its scope,
+/// which it would otherwise fill first.
+#[test]
+fn a_session_that_runs_out_of_memory_says_so() {
+    use std::time::{Duration, Instant};
+    let [project, data, state, config] =
+        ["p", "d", "s", "c"].map(|name| TmpDir::prefixed("r", name));
+    probe_or_skip!(
+        "a session out of memory",
+        probe_without_pins(project.path(), data.path())
+    );
+    let capped = scope_properties(project.path(), data.path());
+    if !capped.is_some_and(|properties| properties.contains("MemoryMax=")) {
+        skip_incapable!("skipping the memory ceiling: a launch caps no memory here");
+        return;
+    }
+
+    std::fs::create_dir_all(config.path().join("sbx")).unwrap();
+    std::fs::write(
+        config.path().join("sbx/sbx.toml"),
+        "[limits]\nmemory_max = \"256M\"\n",
+    )
+    .unwrap();
+    let mut cage = sh_command(
+        project.path(),
+        [data.path(), state.path(), config.path()],
+        "echo > up; until [ -e go ]; do sleep 0.1; done; (tail /dev/zero); echo went on; sleep 5",
+        &[],
+    );
+    let cage = cage
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sbx run");
+    let pid = cage.id();
+    let waiting = common::procs::wait_until(Instant::now() + Duration::from_secs(120), || {
+        project.path().join("up").exists()
+    });
+    // The scope is below this user's manager, whose cgroups belong to the user.
+    let closed = scope_launched_by(pid)
+        .is_some_and(|scope| std::fs::write(scope.join("memory.swap.max"), "0").is_ok());
+    std::fs::write(project.path().join("go"), "").unwrap();
+    let out = cage.wait_with_output().expect("the session ends");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(waiting && closed, "{waiting} {closed}: {stderr}");
+    let told = "its memory ceiling (`MemoryMax=256M`)";
+    assert_eq!(
+        stderr.matches(told).count(),
+        1,
+        "{:?}: {stderr}",
+        out.status
+    );
+}
+
+/// The systemd scope of the session the sbx process `pid` launched, whose name ends with that pid.
+fn scope_launched_by(pid: u32) -> Option<PathBuf> {
+    // SAFETY: `getuid` reads this process's credentials and cannot fail.
+    let user = unsafe { libc::getuid() };
+    let ending = format!("-{pid}.scope");
+    let mut left = vec![PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{user}.slice"
+    ))];
+    while let Some(dir) = left.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            if entry.file_name().to_string_lossy().ends_with(&ending) {
+                return Some(entry.path());
+            }
+            left.push(entry.path());
+        }
+    }
+    None
+}
+
+/// A socket of the host in a bind or in the project is one the cage can talk to, a read-only bind
+/// included, so the launch names it. One `[fs] deny` closes is not named, and is no socket in there.
+#[test]
+fn a_launch_names_the_host_sockets_it_shows_the_cage() {
+    use std::os::unix::net::UnixListener;
+    let [project, data, bound, state, config] =
+        ["p", "d", "b", "s", "c"].map(|name| TmpDir::prefixed("r", name));
+    let project = std::fs::canonicalize(project.path()).unwrap();
+    let dir = std::fs::canonicalize(bound.path()).unwrap();
+    probe_or_skip!(
+        "host sockets in a bind",
+        probe_without_pins(&project, data.path())
+    );
+
+    global_binds(config.path(), &[(&dir, "ro")]);
+    std::fs::write(project.join(".sbx.toml"), "[fs]\ndeny = [\"shut.sock\"]\n").unwrap();
+    let paths = [
+        dir.join("engine.sock"),
+        project.join("dev.sock"),
+        project.join("shut.sock"),
+    ];
+    let _listening = paths.each_ref().map(|p| UnixListener::bind(p).unwrap());
+    let out = sh_with_roots(
+        &project,
+        [data.path(), state.path(), config.path()],
+        "for p; do [ -S \"$p\" ] && echo open || echo shut; done",
+        &paths.each_ref().map(PathBuf::as_path),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let seen = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(seen, "open\nopen\nshut\n", "{stderr}");
+    let named = format!("`{}`, `{}`. ", paths[1].display(), paths[0].display());
+    let warning = "the cage can reach sockets of this machine: ";
+    assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+    assert!(stderr.contains(&format!("{warning}{named}")), "{stderr}");
+    assert!(!stderr.contains("shut.sock"), "{stderr}");
+}
+
 #[test]
 fn a_read_write_home_bind_keeps_the_control_plane_pinned_in_place() {
     // The security teeth of the mountpoint-chain protection. A whole-home read-write bind that

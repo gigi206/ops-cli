@@ -103,6 +103,12 @@ an app profile that sets a `network` of its own does not, and the command names 
 rule misses, with the command that adds it there
 ([what a table does not inherit](../configuration/network#what-a-table-does-not-inherit)).
 
+An `allow` under a `deny` that covers it is written, and opens nothing: the `deny` wins. The command
+says so, names that `deny`, and gives the `sbx net undeny` that takes it out when the same file holds
+it. It names only a `deny` whose hosts and ports take in all of the rule's, for every verb and path:
+a `re:` pattern, a path or a set of verbs in a `deny` can close part of what you allow, or all of it,
+with nothing said here. [`sbx test net`](test) answers for one request.
+
 A `deny` or a `mute` for an app that runs under an inherited `network = "allow"` is refused,
 with exit code 2. It needs a `[network]` table of the app's own, which does not take that posture
 up: the app would run under `deny`, and every host no rule allows would close. The refusal gives
@@ -335,6 +341,9 @@ verdict: an open tunnel is relayed byte-exact, so nothing was blocked or masked.
 `--follow`, a secret that crosses after the tunnel's line was printed shows that line again,
 tagged `update`, with the report under it. See
 [Redaction](../secrets/redaction#the-third-tripwire-a-websocket-is-watched-not-filtered).
+The same line reports an allowed [`http://`](../networking/rules#cleartext-http-http) request that
+carried a credential of the cage's own, which anyone on the way to the host can read; under
+`--json`, the `reason` of that event is `credential-in-clear`.
 
 ## `sbx net live`
 

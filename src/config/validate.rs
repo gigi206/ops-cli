@@ -954,7 +954,15 @@ pub(super) fn reservations_replaced(
 
 /// Whether a `deny` of `policy` covers `rule` whole ([`Rule::covers`]).
 pub(super) fn denied_by(policy: &crate::allowlist::EgressPolicy, rule: &Rule) -> bool {
-    policy.deny_rules().iter().any(|kept| kept.covers(rule))
+    deny_covering(policy, rule).is_some()
+}
+
+/// The `deny` of `policy` that covers `rule` whole, the first of them.
+pub(super) fn deny_covering<'p>(
+    policy: &'p crate::allowlist::EgressPolicy,
+    rule: &Rule,
+) -> Option<&'p Rule> {
+    policy.deny_rules().iter().find(|kept| kept.covers(rule))
 }
 
 /// Every note on what `incoming`, a posture laid over `below`, leaves behind of the rules that

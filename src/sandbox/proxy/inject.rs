@@ -1188,14 +1188,38 @@ fn failure_table(pattern: &[u8]) -> Vec<u32> {
 
 /// The request headers whose value is a credential worth remembering when the cage sends one of its
 /// own. Deliberately a short, explicit list rather than a heuristic: a guess that swept in a
-/// correlation id or a trace token would tripwire ordinary traffic and mask ordinary responses.
+/// correlation id or a trace token would tripwire ordinary traffic and mask ordinary responses. A
+/// header whose value a program sends to several hosts by design (`x-amz-security-token`, one
+/// session token for every AWS service; `ocp-apim-subscription-key`, one Azure key for every speech
+/// endpoint) is left out too: the tripwire would refuse the second host.
 const OBSERVED_AUTH_HEADERS: &[&str] = &[
     "authorization",
     "x-api-key",
     "api-key",
     "x-auth-token",
     "x-goog-api-key",
+    "private-token",
+    "job-token",
+    "deploy-token",
+    "x-vault-token",
+    "x-functions-key",
 ];
+
+/// Whether a request head carries a credential, in one of the headers one is watched for in
+/// ([`OBSERVED_AUTH_HEADERS`]).
+///
+/// Asked of the head alone: a value too short to be kept, or one already held, is a credential on
+/// its way all the same, which is what separates this from the count
+/// [`Credentials::observe_head`] gives.
+pub(crate) fn carries_a_credential(headers: &dyn HeaderLookup) -> bool {
+    let mut found = false;
+    for name in OBSERVED_AUTH_HEADERS {
+        headers.for_each(name, &mut |value| {
+            found |= !credential_in(name, value).is_empty();
+        });
+    }
+    found
+}
 
 /// The shortest observed value kept. Higher than the built-in floor for a *declared* secret, because
 /// that one was named by a human who accepted the consequence, while this one is inferred: a short
@@ -1225,7 +1249,8 @@ const OBSERVE_MAX: usize = 8;
 /// The credential inside an auth header value: the token, with a `Bearer`/`Basic`/`Token` scheme
 /// prefix removed however the client cased it, and, in `Authorization`, any other one-word scheme
 /// before a one-word credential (`ApiKey`, `SSWS`). The bare token is what matters, since that is
-/// the spelling that would appear if it leaked somewhere other than this header.
+/// the spelling that would appear if it leaked somewhere other than this header. Empty where one of
+/// the three stands with no token after it, as a client given an empty variable sends it.
 fn credential_in<'a>(header: &str, value: &'a str) -> &'a str {
     let value = value.trim();
     // Case-insensitively, because RFC 9110 makes the auth scheme case-insensitive and clients do use
@@ -1237,11 +1262,13 @@ fn credential_in<'a>(header: &str, value: &'a str) -> &'a str {
     // `get(..)` rather than an index: the value is attacker-shaped, and a byte offset that lands
     // inside a multi-byte character (`abcdef\u{e9}`) panics a slice while it merely yields `None`
     // here. A panic on this path is a killed proxy thread, not a refused request.
-    for scheme in ["bearer ", "basic ", "token "] {
+    for scheme in ["bearer", "basic", "token"] {
         if let Some(prefix) = value.get(..scheme.len())
             && prefix.eq_ignore_ascii_case(scheme)
+            && let rest = &value[scheme.len()..]
+            && (rest.is_empty() || rest.starts_with(' '))
         {
-            return value[scheme.len()..].trim();
+            return rest.trim();
         }
     }
     // `Authorization` is `<scheme> <credentials>` (RFC 9110 §11.4), whatever the scheme is called,
@@ -2371,6 +2398,61 @@ mod tests {
         let set = creds.snapshot();
         assert_eq!(set.needles.len(), 1);
         assert_eq!(set.needles[0].as_bytes(), b"tok-0123456789abcdef");
+    }
+
+    /// The headers whole services authenticate by are watched as `Authorization` is, and the one
+    /// whose value goes to several hosts by design is not.
+    #[test]
+    fn a_token_in_the_header_of_its_service_is_observed() {
+        for (header, watched) in [
+            ("PRIVATE-TOKEN", true),
+            ("JOB-TOKEN", true),
+            ("Deploy-Token", true),
+            ("X-Vault-Token", true),
+            ("x-functions-key", true),
+            ("X-Amz-Security-Token", false),
+        ] {
+            let creds = default_creds(Vec::new(), Vec::new());
+            let sent = vec![(header.to_string(), "tok-0123456789abcdef".to_string())];
+            let kept = creds.observe_head(&sent, &[], "host.test");
+            assert_eq!(kept, usize::from(watched), "{header}");
+        }
+    }
+
+    /// The guide names the headers that are watched, each of them and no other number of them.
+    #[test]
+    fn the_guide_names_every_header_that_is_watched() {
+        let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs-site/docs/guide/secrets/redaction.md");
+        let page = std::fs::read_to_string(page).unwrap();
+        let (_, told) = page
+            .split_once("- only these headers are watched (")
+            .unwrap();
+        let (told, _) = told.split_once(')').unwrap();
+        let told: Vec<&str> = told.split('`').skip(1).step_by(2).collect();
+        assert_eq!(told, OBSERVED_AUTH_HEADERS);
+    }
+
+    /// A credential is told on a head whether or not it is one to keep: a short one, and one that is
+    /// held already, travel as much as a new one.
+    #[test]
+    fn a_head_with_a_credential_is_told_from_one_without() {
+        let head = |name: &str, value: &str| vec![(name.to_string(), value.to_string())];
+        for (name, value) in [
+            ("Authorization", "Basic dTpw"),
+            ("authorization", "Bearer tok-0123456789abcdef"),
+            ("PRIVATE-TOKEN", "short"),
+        ] {
+            assert!(carries_a_credential(&head(name, value)), "{name}: {value}");
+        }
+        for (name, value) in [
+            ("X-Request-Id", "req-0123456789abcdef"),
+            ("Authorization", ""),
+            ("Authorization", "Bearer "),
+            ("Authorization", "basic"),
+        ] {
+            assert!(!carries_a_credential(&head(name, value)), "{name}: {value}");
+        }
     }
 
     /// A request that carries the same credential header twice is observed twice. A client library

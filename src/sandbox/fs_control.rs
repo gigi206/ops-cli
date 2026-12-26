@@ -153,6 +153,12 @@ impl FsRing {
             path,
         })
     }
+
+    /// Keep for good that part of what the cage wrote was not seen ([`super::lens::Gap`]), cleaned
+    /// as a path is: it may name a directory of the cage's.
+    pub(crate) fn gap(&self, said: &str) {
+        self.0.gap(super::sanitize(said));
+    }
 }
 
 impl FsRing {

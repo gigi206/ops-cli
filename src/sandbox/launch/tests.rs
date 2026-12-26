@@ -458,12 +458,13 @@ fn every_path_that_runs_a_cage_reports_what_appeared_in_the_projects_git() {
             taken < ran && ran < released && released < said,
             "`{name}` takes the watch before the cage runs and reports it once the guard is gone"
         );
-        // And the masks of `[fs]` are looked after on every one of them, from before the cage runs:
-        // a path that does not leaves a file the host replaced open for the rest of its session.
-        let (kept, told) = (at("MaskKeeper::start("), at("report_masks(masks)"));
+        // And the masks of `[fs]` and the memory are looked after on every one of them, from before
+        // the cage runs: a path that does not leaves a file the host replaced open for the rest of
+        // its session, and a cage that ran out of memory to end without a word.
+        let (kept, told) = (at("Beside::start("), at("beside.report()"));
         assert!(
-            kept < ran && body[ran..].contains("masks.as_mut()") && ran < told && told < said,
-            "`{name}` starts the keeper, hands it the cage and says what it found"
+            kept < ran && body[ran..].contains("&mut beside") && ran < told && told < said,
+            "`{name}` starts what looks after the cage, hands it the cage and says what it found"
         );
     }
 }
@@ -522,8 +523,12 @@ fn the_guardless_launch_paths_ask_the_predicate_and_not_the_observe_flag() {
              decision for whichever matches first ({arms:?})",
             arms.len()
         );
+        // Without its blanks and the comma a call on several lines ends with: how it is laid out
+        // says nothing of what it asks.
+        let decision: String = arms[0].split_whitespace().collect();
         assert_eq!(
-            arms[0], "may_exec_replace(&prep.cfg, observe, git_watch.is_some() || masks.is_some())",
+            decision.replace(",)", ")"),
+            "may_exec_replace(&prep.cfg,observe,git_watch.is_some()||beside.needs_this_process())",
             "`{name}` decides the exec-replace shortcut with `{}` instead of asking \
              `may_exec_replace`, so a config-declared `[proc] mode = \"observe\"` — which sets \
              no flag — takes the shortcut again and its observation is lost with no error",

@@ -1,6 +1,7 @@
 //! What a write to a config file means for the layers around that file, for the verb that writes it
 //! to say: what a `network` leaves behind of those below, the `deny` rules a posture laid over the
-//! file leaves behind of it, and a project's broker none of them binds.
+//! file leaves behind of it, the `allow` a `deny` keeps closed, and a project's broker none of them
+//! binds.
 //!
 //! A `[network]` table is rebuilt from its own keys, so one created to hold a single setting drops
 //! the rules and the settings the layer below carried, and with no `mode` it takes up only a
@@ -30,8 +31,8 @@ use super::validate::{
     proc_deny_rules_replaced, replaced_proc_deny_note,
 };
 use super::validate::{
-    deny_rules_replaced, replaced_deny_note, replaced_reserve_note, replaced_settings_note,
-    reservations_replaced,
+    deny_covering, deny_rules_replaced, replaced_deny_note, replaced_reserve_note,
+    replaced_settings_note, reservations_replaced,
 };
 use super::view::shell_word;
 use super::{
@@ -148,6 +149,78 @@ impl LayersBelow {
                 }
             })
             .chain(not_reaching)
+            .map(|note| crate::diag::visible(&note))
+            .collect()
+    }
+
+    /// A note for each of `rules`, `allow`s a rule verb wrote to the file, now holding `written`,
+    /// that a `deny` of the policy they are read in covers whole: the `deny` wins, so the rule opens
+    /// nothing. `app` is the app of a project's overlay they were written for, and `flags` what the
+    /// verb takes to reach the file again from here ([`super::manage::Reach::rule_flags`]), `None`
+    /// where it cannot: the command that takes the `deny` out is named only for one the file holds.
+    ///
+    /// What covers a rule is read as [`crate::allowlist::Rule::covers`] reads it, which answers no
+    /// for a `re:` pattern, a path or a set of verbs: a write with no note may still be of a rule a
+    /// `deny` narrows or closes.
+    pub(crate) fn closed(
+        &self,
+        written: &str,
+        rules: &[String],
+        app: Option<&str>,
+        flags: Option<&str>,
+    ) -> Vec<String> {
+        let Ok(now) = written.parse::<DocumentMut>() else {
+            return Vec::new();
+        };
+        let directory = directory_of(&self.path);
+        let name = self.app_name();
+        let (resolved, reads, writes) = match self.shape {
+            ConfigShape::Global => (Some(load_scoped(directory, Source::Global)), None, None),
+            ConfigShape::Profile => {
+                let global = load_scoped(directory, Source::Global);
+                (Some(global), Some(name.as_str()), None)
+            }
+            _ if is_project_config_file(&self.path) => (approved(directory, &now), app, app),
+            _ => (None, None, None),
+        };
+        let Some(resolved) = resolved else {
+            return Vec::new();
+        };
+        let NetworkPolicy::Allowlist(policy) = policy_of(&resolved, reads) else {
+            return Vec::new();
+        };
+        let held: Vec<&str> = network_of(&now, writes)
+            .and_then(Item::as_table_like)
+            .and_then(|table| table.get("deny")?.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|rule| rule.as_str())
+            .collect();
+        let file = crate::diag::visible_path(&self.path);
+        let of_app = reads.map_or_else(String::new, |app| format!(" -a {app}"));
+        rules
+            .iter()
+            .filter_map(|rule| {
+                let deny = deny_covering(policy, &crate::allowlist::classify(rule).ok()?)?;
+                let said = format!(
+                    "{file}: `{rule}` opens nothing there: a `deny` wins over an `allow`, and \
+                     `{deny}` covers it"
+                );
+                let wrote = held
+                    .iter()
+                    .find(|held| crate::allowlist::classify(held).is_ok_and(|held| held == *deny));
+                Some(match (wrote, flags) {
+                    (Some(wrote), Some(flags)) => {
+                        let wrote = shell_word(&crate::diag::visible(wrote));
+                        format!("{said}. To take it out: `sbx net undeny {wrote}{flags}`")
+                    }
+                    (Some(_), None) => format!("{said}. That one is in the same file"),
+                    (None, _) => format!(
+                        "{said}. That one is not written in this file: `sbx config show{of_app}` says which \
+                         layer it comes from"
+                    ),
+                })
+            })
             .map(|note| crate::diag::visible(&note))
             .collect()
     }

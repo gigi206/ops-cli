@@ -11,7 +11,7 @@
 //! parser on the other.
 
 use super::build::build;
-use super::cage::{exec, register, run_status};
+use super::cage::{Beside, exec, register, run_status};
 use super::*;
 
 /// The byte the detached child writes to the readiness pipe once the cage is built and recorded and
@@ -217,10 +217,15 @@ fn detached_child(
 
     // Taken now, before the cage runs; what it finds goes to the session log.
     let git_watch = start_git_watch(&prep);
-    let mut masks = MaskKeeper::start(&spec);
+    let mut beside = Beside::start(&spec);
 
     match guard {
-        None if may_exec_replace(&prep.cfg, observe, git_watch.is_some() || masks.is_some()) => {
+        None if may_exec_replace(
+            &prep.cfg,
+            observe,
+            git_watch.is_some() || beside.needs_this_process(),
+        ) =>
+        {
             // exec-replace: bwrap (pid 1 of the cage's namespace) inherits the redirected stdio.
             //
             // This is the one launch that must not carry `--die-with-parent`. Replacing the daemon
@@ -237,10 +242,10 @@ fn detached_child(
             // observer, and bwrap (`--die-with-parent`) hang from. Drop the guard and observer
             // explicitly before exiting — a bare `process::exit` runs no destructors, so their
             // sockets would otherwise leak even on a clean exit.
-            let code = run_status(&prep.bwrap, &spec, &prep.cfg.limits, masks.as_mut());
+            let code = run_status(&prep.bwrap, &spec, &prep.cfg.limits, &mut beside);
             drop(observer);
             drop(maybe_guard);
-            report_masks(masks);
+            beside.report();
             report_git_watch(git_watch.as_ref());
             std::process::exit(code);
         }

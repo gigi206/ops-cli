@@ -76,6 +76,7 @@ mod config;
 mod diag;
 #[cfg(test)]
 mod docs_coverage;
+mod escapes;
 mod help;
 mod notify;
 mod observe;
@@ -1871,7 +1872,8 @@ fn persist_egress_rule(
 /// [`persist_egress_rule`] for each of `rules` in turn, up to the first that fails: the success
 /// line of each one written, and why it stopped. What each write introduced is noted here, as
 /// `sbx config set` notes it, and so is what the table the rules land in means for the layers around
-/// it, once for all of them ([`config::LayersBelow::replaced`]).
+/// it, once for all of them ([`config::LayersBelow::replaced`]), and each `allow` a `deny` keeps
+/// closed ([`config::LayersBelow::closed`]).
 fn persist_egress_rules(
     list: config::manage::EgressList,
     rules: &[String],
@@ -1897,8 +1899,18 @@ fn persist_egress_rules(
         }
     }
     if let Some((below, text)) = below.zip(text) {
-        for note in below.replaced(&text) {
-            diag::note(&note);
+        let closed = match list {
+            config::manage::EgressList::Allow => {
+                let reach = config::manage::Reach::of(scope, app, Path::new(""));
+                let global = matches!(scope, config::manage::Scope::Global);
+                let flags = reach.rule_flags();
+                let flags = flags.filter(|_| global || is_current_dir(base));
+                below.closed(&text, &rules[..said.len()], app, flags)
+            }
+            _ => Vec::new(),
+        };
+        for note in below.replaced(&text).iter().chain(&closed) {
+            diag::note(note);
         }
     }
     (said, failed)
