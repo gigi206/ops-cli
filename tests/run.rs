@@ -12311,6 +12311,96 @@ fn a_masked_path_is_closed_again_as_what_it_has_become() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A process stopped for as long as this lives: a test that fails meanwhile leaves none stopped.
+struct Paused(libc::pid_t);
+
+impl Paused {
+    fn new(pid: u32) -> Self {
+        let pid = libc::pid_t::try_from(pid).unwrap();
+        // SAFETY: a signal to a process of this test's own, which its parent has not reaped.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        Paused(pid)
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        // SAFETY: as above. One that is gone is refused, and there is nothing left to wake.
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
+
+/// A directory above a protected file is held in place again when the host replaces it before
+/// what looks after the masks has reached the cage, which a loaded machine makes late: the file is
+/// closed again, and the cage cannot move the directory away with it.
+#[test]
+fn a_directory_replaced_before_the_masks_are_looked_after_is_held_again() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let project = TmpDir::prefixed("r", "late-proj");
+    let data = TmpDir::prefixed("r", "late-data");
+    let at = |name: &str| project.path().join(name);
+    for name in ["kept", "new"] {
+        std::fs::create_dir(at(name)).unwrap();
+        std::fs::write(at(name).join("file"), name).unwrap();
+    }
+    std::fs::write(at(".sbx.toml"), "[fs]\nreadonly = [\"kept/file\"]\n").unwrap();
+    probe_or_skip!(
+        "late keeper e2e",
+        run_in(project.path(), data.path(), &["true"])
+    );
+
+    let script = "echo up > ready
+         until [ -e go ]; do sleep 0.05; done
+         n=0
+         while (: >> kept/file) 2>/dev/null && [ $n -lt 100 ]; do n=$((n+1)); sleep 0.05; done
+         (: >> kept/file) 2>/dev/null && echo open || echo closed
+         mv kept moved 2>/dev/null && echo moved || echo held";
+    let session = sbx()
+        .args(["run", "--", "sh", "-c", script])
+        .current_dir(project.path())
+        .env("XDG_DATA_HOME", data.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the background sbx run");
+    let mut session = KillOnDrop(session);
+    let keeper = |of: u32| {
+        let children = proc_children().remove(&of).unwrap_or_default();
+        children.into_iter().find(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|argv| argv.split(|&b| b == 0).any(|arg| arg == b"__mask-keeper"))
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut late = None;
+    while !at("ready").exists() || late.is_none() {
+        assert!(
+            Instant::now() < deadline && matches!(session.0.try_wait(), Ok(None)),
+            "the cage did not come up with its keeper, though one did before it"
+        );
+        match late {
+            None => late = keeper(session.0.id()).map(Paused::new),
+            Some(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    std::fs::rename(at("kept"), at("aside")).unwrap();
+    std::fs::rename(at("new"), at("kept")).unwrap();
+    drop(late);
+    std::fs::write(at("go"), "").unwrap();
+
+    let mut told = String::new();
+    let mut said = String::new();
+    use std::io::Read as _;
+    let (out, err) = (session.0.stdout.as_mut(), session.0.stderr.as_mut());
+    out.expect("piped").read_to_string(&mut said).unwrap();
+    err.expect("piped").read_to_string(&mut told).unwrap();
+    assert!(session.0.wait().unwrap().success(), "{said}{told}");
+    assert_eq!(said, "closed\nheld\n", "{told}");
+}
+
 /// Ending a session tears down every shell attached to it. `sbx session attach` runs the shell **inside**
 /// the cage's pid namespace, so when the cage's init (bubblewrap, pid 1 of that namespace) dies —
 /// here via `sbx session stop` — the kernel SIGKILLs every process in the namespace, the attached shell

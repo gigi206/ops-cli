@@ -15,8 +15,9 @@
 //!
 //! The mask is off between the host's change and the keeper's answer to it. The keeper is woken by
 //! the change and answers in a fraction of a millisecond, which a program that happens to open the
-//! file does not meet and one that opens it over and over does. What such a program opened then it
-//! keeps, since a mount covers a path and not a descriptor. So this narrows what a replaced file
+//! file does not meet and one that opens it over and over does. A change made as the session starts,
+//! before the keeper has reached the cage, is answered when it has. What such a program opened then
+//! it keeps, since a mount covers a path and not a descriptor. So this narrows what a replaced file
 //! gives away and does not make `[fs]` a boundary, and each file put back under its mask is told at
 //! the end of the session ([`MaskKeeper::findings`]).
 //!
@@ -60,7 +61,9 @@ const VERB: &str = "__mask-keeper";
 /// What a mount the keeper looks after does to the path it is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Keeps {
-    /// Holds a directory in place, writable, so that the cage cannot rename it.
+    /// Holds a directory in place, writable, so that the cage cannot rename it. The keeper lays one
+    /// again wherever it is told of one, so it is told only of those the cage was launched with
+    /// ([`SandboxSpec::with_kept_masks`]).
     Held,
     /// Refuses writes.
     ReadOnly,
@@ -716,9 +719,6 @@ const SPARES: usize = 4;
 /// The masks of a cage, from inside its mount namespace.
 struct Kept {
     masks: Vec<KeptMask>,
-    /// The masks that were there when the keeper arrived, by their place. A held directory is laid
-    /// only where the launch had one ([`super::spec::SandboxSpec::with_parents_held`]).
-    laid: BTreeSet<usize>,
     /// The cage's mount namespace, and the project in it.
     mounts: File,
     project: PathBuf,
@@ -848,7 +848,6 @@ impl Kept {
         }
         let mut kept = Kept {
             masks,
-            laid: BTreeSet::new(),
             mounts,
             project,
             decoys: Decoys::default(),
@@ -858,11 +857,10 @@ impl Kept {
             above,
             names,
         };
-        for (at, mask) in kept.masks.iter().enumerate() {
+        // Only whether the kernel answers is asked here. What is on a path already says nothing of
+        // what the launch laid there: the host may have replaced it before the keeper arrived.
+        for mask in &kept.masks {
             match named(&mask.path) {
-                Ok(Some(named)) if named.mounted => {
-                    kept.laid.insert(at);
-                }
                 Ok(_) => {}
                 // Put there since the launch, which the first look tells.
                 Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {}
@@ -886,9 +884,6 @@ impl Kept {
     fn put_back(&mut self) -> io::Result<()> {
         for at in 0..self.masks.len() {
             let mask = &self.masks[at];
-            if mask.keeps == Keeps::Held && !self.laid.contains(&at) {
-                continue;
-            }
             let outcome = match named(&mask.path) {
                 // Nothing there to protect. What appears there wakes the wait.
                 Ok(None) => continue,
