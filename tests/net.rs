@@ -532,25 +532,34 @@ fn a_time_is_refused_where_no_session_holds_the_rule_for_it() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
 }
 
-/// Each removal verb names ITSELF when it refuses a session flag. The message used to be a fixed
-/// `unmute` string, which was invisible while `unmute` was the only routed removal and would have
-/// told an `undeny` user about a command they had not run.
+/// `--session` takes a rule back from the running sessions and touches no file: with none in scope
+/// it fails and leaves the config as it is, and what only fits the other form is refused with it.
 #[test]
-fn a_removal_verb_names_itself_when_it_refuses_a_session_flag() {
+fn a_removal_with_session_reaches_the_running_sessions_and_no_file() {
     let fx = Project::new("net");
+    fx.write_project("[network]\nmode = \"deny\"\nallow = [\"a.test\"]\n");
+    assert!(fx.run(&["trust", "--yes"]).status.success());
+    let before = std::fs::read_to_string(fx.proj.path().join(".sbx.toml")).unwrap();
     for verb in ["unallow", "undeny", "unmute"] {
-        let out = fx.run(&["net", verb, "api.example.com", "--session"]);
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "`net {verb} --session` must fail"
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains(&format!("net {verb}:")),
-            "the refusal must name `{verb}`, not another verb:\n{stderr}"
-        );
+        for (args, code, says) in [
+            (
+                &["a.test", "--session"][..],
+                1,
+                "no reachable session with egress filtering for this project",
+            ),
+            (&["a.test", "--session", "--global"], 2, "--global"),
+            (&["a.test", "--all"], 2, "--session"),
+            (&["--session"], 2, "usage: sbx net"),
+        ] {
+            let args = [&["net", verb], args].concat();
+            let out = fx.run(&args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(code), "{args:?}: {stderr}");
+            assert!(stderr.contains(says), "{args:?}: {stderr}");
+        }
     }
+    let after = std::fs::read_to_string(fx.proj.path().join(".sbx.toml")).unwrap();
+    assert_eq!(after, before);
 }
 
 /// The removal path re-trusts only after it actually changed the file. This is the case that makes

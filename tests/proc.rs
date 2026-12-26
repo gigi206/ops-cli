@@ -1592,10 +1592,10 @@ fn proc_unallow_refuses_an_untrusted_existing_project() {
     );
 }
 
-/// Each removal verb names ITSELF when it refuses a session flag, rather than reporting a command
-/// the user never ran.
+/// `--session` takes a rule back from the running sessions: with none in scope it fails, and what
+/// only fits a config file is refused with it.
 #[test]
-fn a_proc_removal_verb_names_itself_when_it_refuses_a_session_flag() {
+fn a_proc_removal_with_session_reaches_the_running_sessions() {
     let (proj, state, config, data) = (
         TmpDir::new("p"),
         TmpDir::new("p"),
@@ -1603,23 +1603,22 @@ fn a_proc_removal_verb_names_itself_when_it_refuses_a_session_flag() {
         TmpDir::new("p"),
     );
     for verb in ["unallow", "undeny"] {
-        let out = sbx_config_write(
-            &["proc", verb, "curl", "--session"],
-            proj.path(),
-            state.path(),
-            config.path(),
-            data.path(),
-        );
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "`proc {verb} --session` must fail"
-        );
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            err.contains(&format!("proc {verb}:")),
-            "the refusal must name `{verb}`, not another verb:\n{err}"
-        );
+        for (args, code, says) in [
+            (
+                &["curl", "--session"][..],
+                1,
+                "no reachable session with `[proc]` enforcement for this project",
+            ),
+            (&["curl", "--session", "--global"], 2, "--global"),
+            (&["curl", "--all"], 2, "--session"),
+        ] {
+            let args = [&["proc", verb], args].concat();
+            let out =
+                sbx_config_write(&args, proj.path(), state.path(), config.path(), data.path());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(code), "{args:?}: {err}");
+            assert!(err.contains(says), "{args:?}: {err}");
+        }
     }
 }
 
@@ -1821,6 +1820,9 @@ fn deny_session_loads_a_rule_into_a_running_enforcing_cage() {
     };
     let reordering = in_project(&["proc", "deny", "cu\u{202e}rl", "--session"]);
     let listing = in_project(&["proc", "rules"]);
+    let taken_back = in_project(&["proc", "undeny", "curl", "--session"]);
+    let again = in_project(&["proc", "undeny", "curl", "--session"]);
+    let left = in_project(&["proc", "rules"]);
 
     // Best-effort teardown before asserting, so a failure does not leave the cage running.
     let _ = sbx_isolated()
@@ -1837,6 +1839,9 @@ fn deny_session_loads_a_rule_into_a_running_enforcing_cage() {
     for (out, expected) in [
         (&reordering, "loaded deny rule `cu\\u{202e}rl` into 1"),
         (&listing, "deny  cu\\u{202e}rl"),
+        (&taken_back, "took deny rule `curl` back from 1"),
+        (&again, "deny rule `curl` was not held by"),
+        (&left, "deny  cu\\u{202e}rl"),
     ] {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
@@ -1845,6 +1850,11 @@ fn deny_session_loads_a_rule_into_a_running_enforcing_cage() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    let left = String::from_utf8_lossy(&left.stdout);
+    assert!(
+        !left.contains("deny  curl"),
+        "the rule taken back is listed no more: {left}"
+    );
 }
 
 // ---------------------------------------------------------------------------

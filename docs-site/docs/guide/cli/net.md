@@ -162,9 +162,9 @@ until it is removed.
 ## sbx net unallow, undeny and unmute
 
 ```
-sbx net unallow <rule> [-l|--local|-g|--global] [-a|--app <name>]
-sbx net undeny <rule> [-l|--local|-g|--global] [-a|--app <name>]
-sbx net unmute <rule> [-l|--local|-g|--global] [-a|--app <name>]
+sbx net unallow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
+sbx net undeny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
+sbx net unmute <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
 ```
 
 Each takes one rule back out of the config file it was written to, in the vocabulary it was
@@ -202,10 +202,19 @@ a permission away; taking a deny out lets through whatever the rest of the polic
 said, which on a denylist posture is everything that host answers. Read the result back with
 [`rules`](#sbx-net-rules) rather than assuming the host stayed closed.
 
-There is no `--session` form on any of the three. A rule loaded into a running session's live
-overlay cannot be un-loaded (the overlay takes rules and has no retraction): it ends with the
-session, or with the time [`--for`](#sbx-net-allow-and-deny) gave it. A session flag here is refused
-rather than silently ignored.
+`--session` takes the rule back from the running session(s) instead of a file: one loaded with
+`--session`, or kept from an answer to a [pending request](#sbx-net-pending). It writes nothing, and
+scopes to the current project as the add verbs do, `-a <app>` narrowing it and `--all` widening it.
+The `<rule>` is written as [`sbx net rules --source session`](#sbx-net-rules) lists it, or as it was
+given. The next request is decided without it, by what the session was started with and its other live
+rules. What the rule let through is not cut: a raw tunnel (`tcp://`), a WebSocket or a long answer
+opened by then runs on until one side ends it. After `unmute`, the refusals that follow are listed
+again, and the ones muted by then stay behind [`sbx net logs --all`](#sbx-net-logs).
+
+A session that was not holding the rule is a reported no-op, as it is for a file. The command exits 1
+when it reached no session to ask, or when one refused, which an older sbx does: the rule then ends
+with that session. It exits 2 when a session did not say what became of the rule, or did not confirm
+it let go of it; running the command again is safe.
 
 `sbx config rm network.allow <rule>` is the same removal through the generic
 [config surface](config). For `[proc]` rule lists, prefer the dedicated
@@ -215,6 +224,7 @@ rather than silently ignored.
 sbx net unallow api.example.com              # take a persisted allow back out
 sbx net undeny tracker.example.com           # reopen what a deny rule closed
 sbx net unmute play.googleapis.com -a agy -g # stop suppressing that refusal's log line
+sbx net unallow api.example.com --session    # take a live allow back from this project's sessions
 ```
 
 ## sbx net mute
@@ -234,8 +244,8 @@ out with [`unmute`](#sbx-net-unallow-undeny-and-unmute).
 
 `--session` instead loads the mute into a **running** session's live overlay: it takes
 effect immediately and dies with the session, exactly like `sbx net allow|deny --session`
-(scope with `-a <app>`/`--all`). A live mute is not un-loaded by `unmute` (a log filter has no
-counter-verdict); it ends with the session.
+(scope with `-a <app>`/`--all`). [`unmute --session`](#sbx-net-unallow-undeny-and-unmute) takes it
+back before.
 
 A mute quiets both surfaces a denied request reaches, its log line and its desktop
 notification, but only for a `deny`. A security-guard `blocked` (a refused credential

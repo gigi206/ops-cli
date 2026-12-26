@@ -102,9 +102,10 @@ A **removal verb completes what it can remove**. `sbx net unallow <TAB>` offers 
 rules already written, `undeny` the deny rules, `unmute` the mute rules,
 `sbx proc unallow`/`undeny` their `[proc]` twins, and `sbx fs undeny`/`unreadonly` the path masks
 of `[fs]`. `--app <name>` moves the offer to that
-app's own profile, the file the removal would edit. The add verbs deliberately offer none
-of them: `sbx net allow` takes precisely a rule that is *not* in the list yet. A rule is
-inserted quoted, so `*.example.com` and `{GET,HEAD}api.test` reach the command as the rules
+app's own profile, the file the removal would edit. With `--session` before the rule, `sbx net` and
+`sbx proc` offer the rules the project's running sessions were given, or those of every session with
+`--all`. The add verbs deliberately offer none of them: `sbx net allow` takes precisely a rule that is
+*not* in the list yet. A rule is inserted quoted, so `*.example.com` and `{GET,HEAD}api.test` reach the command as the rules
 they are, not as the files a glob matches or as two words. A rule that holds a space, such as
 `{GET} https://example.com`, or a character a shell acts on, as a `re:` pattern often does, is not
 offered: type it in full, in quotes.

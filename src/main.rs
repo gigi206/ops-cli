@@ -413,8 +413,8 @@ fn split_scope_without_trust(args: &[OsString]) -> Result<ScopeArgs, String> {
     Ok(parsed)
 }
 
-/// `--session` (load the rule into the live overlay of the running session(s) instead of a config
-/// file) and its `--all` scope widener, lifted out before [`split_scope`], which rejects any flag it
+/// `--session` (give the rule to the running session(s), or take it back from them, instead of a
+/// config file) and its `--all` scope widener, lifted out before [`split_scope`], which rejects any flag it
 /// does not know. The config-scope flags (`--local`/`--global`/`-c`) and `-a` ride that call.
 ///
 /// A bare `--` ends the options here as it does in [`split_scope`], which this runs before. Read
@@ -1062,13 +1062,12 @@ fn session_pids_for_project(
 /// pair [`session_scope_pids`] resolves and [`in_scope`] tests a session against.
 type ScopeFilter = Option<std::collections::HashSet<u32>>;
 
-/// The two composing pid filters a `--session` rule load is scoped by: the project the command was
-/// run in (unless `--all` widens the load machine-wide) and the app named by `-a`. `None` is "no
-/// filter of this kind"; a session must pass every active one to receive the rule, which
-/// [`in_scope`] decides.
+/// The two composing pid filters a `--session` rule verb is scoped by: the project the command was
+/// run in (unless `--all` widens it machine-wide) and the app named by `-a`. `None` is "no
+/// filter of this kind"; a session must pass every active one to receive the rule or give it back,
+/// which [`in_scope`] decides.
 ///
-/// Shared by `sbx net allow|deny|mute --session` and `sbx proc allow|deny --session` because the
-/// scope is the security-relevant half of those commands: how far `--all` widens a live rule is not
+/// Shared by the `sbx net` and `sbx proc` verbs that take `--session` because the scope is the security-relevant half of those commands: how far `--all` widens a live rule is not
 /// a rule two independent copies may come to answer differently.
 fn session_scope_pids(
     data_dir: &Path,
@@ -1111,7 +1110,7 @@ fn session_scope_pids(
     Ok((project_pids, app_pids))
 }
 
-/// Whether the live session `pid` is in scope for a `--session` rule load: it must pass every filter
+/// Whether the live session `pid` is in scope for a `--session` rule verb: it must pass every filter
 /// [`session_scope_pids`] left active, an absent one selecting everything.
 fn in_scope(pid: u32, project_pids: &ScopeFilter, app_pids: &ScopeFilter) -> bool {
     let passes = |filter: &ScopeFilter| filter.as_ref().is_none_or(|p| p.contains(&pid));
@@ -1126,9 +1125,11 @@ fn in_scope(pid: u32, project_pids: &ScopeFilter, app_pids: &ScopeFilter) -> boo
 /// A session that refused it, one running an sbx too old to load a live rule, goes on without it,
 /// and a load that reached none applied nothing: both exit 1, so `sbx net deny X --session && …`
 /// does not go on as if X were denied there. An unconfirmed session exits 2, the code the answer by
-/// id and the drain give the same state, and running the load again settles it. Shared by `sbx net allow|deny|mute --session` and `sbx proc
-/// allow|deny --session` for the reason [`session_scope_pids`] is: two copies of when a live rule
-/// counts as loaded would come to disagree.
+/// id and the drain give the same state, and running the load again settles it. Shared by
+/// `sbx net allow|deny|mute --session` and `sbx proc allow|deny --session` for the reason
+/// [`session_scope_pids`] is: two copies of when a live rule counts as loaded would come to
+/// disagree. Taking a rule back ends with the same codes (`cli/take_back.rs`), where a
+/// session that `held` what was asked is one that holds the rule no more.
 fn session_load_code(held: usize, refused: usize, unconfirmed: usize) -> ExitCode {
     if unconfirmed > 0 {
         ExitCode::from(2)
@@ -1548,16 +1549,16 @@ fn open_rule_write<'a>(
     })
 }
 
-/// Why `--session` refuses the config-scope flags: it loads a rule into the live overlay of a
-/// running session and writes no file, so a `--local`/`--global`/`-c` the user expected to matter
-/// would be silently ignored. Shared by `sbx net allow|deny|mute` and `sbx proc allow|deny`, whose
-/// `--session` semantics are identical by design — as is this refusal, so it is written once.
-const SESSION_IGNORES_FILE_SCOPE: &str = "sbx: --session loads a live rule and writes no file, so --local/--global/-c do not apply — \
+/// Why `--session` refuses the config-scope flags: it acts on the live overlay of a running session
+/// and writes no file, so a `--local`/`--global`/`-c` the user expected to matter would be silently
+/// ignored. Shared by the `sbx net` and `sbx proc` verbs that give a session a rule or take one back,
+/// whose `--session` semantics are identical by design — as is this refusal, so it is written once.
+const SESSION_IGNORES_FILE_SCOPE: &str = "sbx: --session acts on live rules and writes no file, so --local/--global/-c do not apply — \
      use -a <app> or --all to scope the session(s)";
 
-/// Why `--all` without `--session` is refused: it widens a *live* load to every session, and a
-/// config write targets exactly one file. The egress and proc add paths refuse it identically.
-const ALL_NEEDS_SESSION: &str = "sbx: --all only applies with --session (it widens a live rule to every session); a config \
+/// Why `--all` without `--session` is refused: it reaches every *running* session, and a config write
+/// targets exactly one file. The egress and proc paths refuse it identically.
+const ALL_NEEDS_SESSION: &str = "sbx: --all only applies with --session (it reaches every running session); a config \
      write targets one file — drop --all";
 
 /// Why `--for` without `--session` is refused: a time is how long a running session holds a rule,
@@ -1579,16 +1580,6 @@ fn already_held(verb: &str, sessions: &[u32]) -> String {
     format!(
         "session(s) {} already hold this {verb} rule until they end, so --for changed nothing there",
         sessions.join(", ")
-    )
-}
-
-/// Why a removal verb refuses `--session`/`--all`: it removes a rule from a config file, and the
-/// live overlay has no retraction for those flags to aim at (a loaded rule ends with its session or its time).
-/// `family` is the command namespace — `net` or `proc` — and `verb` the removal verb as typed.
-fn removal_takes_no_session_flags(family: &str, verb: &str) -> String {
-    format!(
-        "sbx: {family} {verb}: --session/--all do not apply — this removes a rule from a config \
-         file"
     )
 }
 

@@ -22,6 +22,7 @@ pub(crate) mod session;
 pub(crate) mod sshagent;
 pub(crate) mod storage;
 pub(crate) mod store;
+mod take_back;
 pub(crate) mod task;
 pub(crate) mod test;
 pub(crate) mod trust;
@@ -139,15 +140,26 @@ pub(crate) fn json_epoch_ms(at: u128) -> u64 {
     u64::try_from(at).unwrap_or(u64::MAX)
 }
 
-/// The error a `--session` rule load gives a session in scope it could not get an answer from, each
-/// with why: reached and not answered in full, or not asked at all. Whether that session holds the
-/// rule is not known, so the load exits 2, the code a load left unconfirmed gives. Shared by `sbx net`
-/// and `sbx proc`, whose loads end in that same state.
-pub(crate) fn unread_load(pid: u32, e: &std::io::Error) -> String {
+/// The error a command that has running sessions `load` a rule, or `let go of` one, gives a session
+/// in scope it could not get an answer from, each with why: reached and not answered in full, or not
+/// asked at all. Whether that session holds the rule is not known, so the command exits 2, the code
+/// one left unconfirmed gives. Shared by `sbx net` and `sbx proc`, whose commands end in that same
+/// state.
+pub(crate) fn unread_rule(pid: u32, doing: &str, e: &std::io::Error) -> String {
     format!(
-        "sbx: session {pid} could not be asked to load the rule ({e}), so whether it holds it is \
+        "sbx: session {pid} could not be asked to {doing} the rule ({e}), so whether it holds it is \
          not known — run the command again once it answers."
     )
+}
+
+/// The sessions a command about the rules of running sessions was scoped to, for the report that it
+/// reached none.
+fn session_scope_named(app: Option<&str>, all: bool) -> String {
+    match (app, all) {
+        (Some(app), _) => format!("app `{app}`"),
+        (None, true) => "any session".to_string(),
+        (None, false) => "this project".to_string(),
+    }
 }
 
 /// Say that a listing across sessions reached `pid` and did not get its whole answer, so what that

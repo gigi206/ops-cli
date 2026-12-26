@@ -2524,7 +2524,28 @@ function drawGive(about, takes, silent, then) {
       h("button", { class: "button" }, "Give it this rule"));
   };
   draw();
-  return h("div", {}, form, h("p", { class: "hint" }, "It goes when the session ends or its time is over, and cannot be taken back before. What it let through by then is not cut."), failed);
+  return h("div", {}, form, h("p", { class: "hint" }, "It goes when the session ends, when its time is over, or when you take it back. What it let through by then is not cut."), failed);
+}
+/** The `held` rules of the session `about`, each with the button that has it let go of it. `then` reads
+ * the session again. */
+function drawGiven(about, held, then) {
+  const takeBack = async (e, { about: on, verdict, rule }) => {
+    const button = e.target;
+    button.disabled = true;
+    try {
+      const { note } = await call("forget", { ...about, about: on, verdict, rule });
+      await then();
+      toast(note ?? "It decides nothing any more", Boolean(note));
+    } catch (error) {
+      button.disabled = false;
+      inform("It was not taken back", [error.message]);
+    }
+  };
+  return h("ul", { class: "given" }, held.map((given) => h("li", {},
+    h("span", {}, `${VERDICTS[given.verdict]}${given.about === "programs" ? " the program" : ""}`),
+    h("code", {}, given.rule),
+    given.left && h("span", {}, given.left),
+    h("button", { class: "quiet", type: "button", "aria-label": `Take back ${given.rule}`, onclick: (e) => takeBack(e, given) }, "Take it back"))));
 }
 
 /** What a session runs: the programs of its command, then on request what sbx runs around them. Part
@@ -2623,6 +2644,12 @@ function sessionCard(session) {
     h("h3", {}, "What it runs"), runs.els,
     h("h3", {}, "Connections open now"), open.els,
     h("h3", {}, "Rules given while it runs"), rules, give);
+  const again = async () => take(await call("inside", about));
+  // The button that was pressed goes with its rule: the next one takes its place.
+  const freed = async () => {
+    await again();
+    ($("button", rules) ?? $("input", give))?.focus();
+  };
   const take = (detail) => {
     const silent = [...new Set(detail.unread)].join(", ");
     reading.replaceChildren();
@@ -2633,12 +2660,12 @@ function sessionCard(session) {
     const held = detail.rules.map((rule) => ({ ...rule, left: rule.left && `${span(rule.left)} left` }));
     redraw(rules, [held, silent], () => [
       held.length
-        ? h("ul", { class: "given" }, held.map(({ about: on, verdict, rule, left }) => h("li", {}, h("span", {}, `${VERDICTS[verdict]}${on === "programs" ? " the program" : ""}`), h("code", {}, rule), left && h("span", {}, left))))
+        ? drawGiven(about, held, freed)
         : !silent && h("p", { class: "help" }, "None. An answer given for the session shows here."),
       silent && h("p", { class: "help" }, `The session did not say all of them (${silent}).`),
     ]);
     // One that stops answering for a while still takes what it took.
-    if (!silent || !drawnFrom.has(give)) redraw(give, detail.takes, () => drawGive(about, detail.takes, silent, async () => take(await call("inside", about))));
+    if (!silent || !drawnFrom.has(give)) redraw(give, detail.takes, () => drawGive(about, detail.takes, silent, again));
   };
   let turn = 0;
   const follow = () => {

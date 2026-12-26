@@ -88,7 +88,8 @@ config re-trusts it (it must be already trusted, or absent with no
 and app profiles are trusted by location.
 
 `sbx net unallow` / `sbx net undeny` take a persisted rule back out of the file it was
-written to, matched exactly as `rules` lists it; the posture is left alone. See
+written to, matched exactly as `rules` lists it; the posture is left alone. With `--session` they
+take a live one back from the running sessions. See
 [`sbx net unallow`, `undeny` and `unmute`](../cli/net#sbx-net-unallow-undeny-and-unmute).
 
 ---
@@ -305,8 +306,7 @@ sbx net unmute play.googleapis.com -a agy -g   # remove (idempotent)
 A config write needs an existing filtering posture (there is nothing to suppress under
 `shared`/`none`), so set one first. You can also mute a **running** session live, `sbx net mute <host> --session [-a <app>] [--all]` folds the rule into the session's
 effective policy immediately (writes no file, dies with the session); it is the log-filter
-sibling of `sbx net allow|deny --session`. A live mute is not un-loaded by `unmute` (a log
-filter has no counter-verdict): it simply ends with the session.
+sibling of `sbx net allow|deny --session`, and `sbx net unmute <host> --session` takes it back.
 
 ### Live, unless a record was asked for
 

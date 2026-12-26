@@ -2584,6 +2584,31 @@ fn what_a_session_does_and_prints_is_read_then_it_is_stopped() {
     ));
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 
+    // Each of them is taken back from its own button, and the next one is at hand.
+    let given = format!(
+        "[...{own}.querySelectorAll('.given:not(.flows) code')].map((el) => el.innerText).join()"
+    );
+    assert_eq!(
+        stage.browser.tells(&given),
+        "https://for.example.com,https://ads.example.com"
+    );
+    stage.browser.presses("Take back https://ads.example.com");
+    stage.browser.reads("It decides nothing any more");
+    stage
+        .browser
+        .until(&format!("{given} === 'https://for.example.com'"));
+    stage.browser.until(
+        "document.activeElement?.getAttribute('aria-label') === 'Take back https://for.example.com'",
+    );
+    stage.browser.press("Enter");
+    stage.browser.until(&format!(
+        "{own}.innerText.includes('An answer given for the session shows here')"
+    ));
+    stage
+        .browser
+        .until("document.activeElement === sbx.field('Rule')");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+
     // One that filters nothing is offered no rule to give it.
     let bare = card(child.id());
     unfolds(&mut stage.browser, child.id());

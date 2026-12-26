@@ -7,7 +7,7 @@
 use super::*;
 // Every verb below goes through the one connect the lenses use: it is bounded, and refuses a server
 // outside this PID namespace.
-use crate::sandbox::given::LEFT;
+use crate::sandbox::given::{LEFT, LetGo};
 use crate::sandbox::lens::connect;
 
 /// The egress control directory under the data dir, where the per-session control sockets live.
@@ -968,6 +968,29 @@ pub(crate) enum ManualKind {
     Mute,
 }
 
+impl ManualKind {
+    /// The word a session is sent for it.
+    pub(super) const fn verb(self) -> &'static str {
+        match self {
+            ManualKind::Allow => "ALLOW",
+            ManualKind::Deny => "DENY",
+            ManualKind::Mute => "MUTE",
+        }
+    }
+}
+
+/// The list a config file's rule would be in, which is the one a session's is in.
+impl From<crate::config::manage::EgressList> for ManualKind {
+    fn from(list: crate::config::manage::EgressList) -> Self {
+        use crate::config::manage::EgressList;
+        match list {
+            EgressList::Allow => ManualKind::Allow,
+            EgressList::Deny => ManualKind::Deny,
+            EgressList::Mute => ManualKind::Mute,
+        }
+    }
+}
+
 /// One manual rule reported by a live session: its kind and its display text.
 pub(crate) struct ManualRuleRow {
     pub(crate) kind: ManualKind,
@@ -977,6 +1000,7 @@ pub(crate) struct ManualRuleRow {
 }
 
 /// The outcome of loading a proactive `--session` rule into one session's overlay.
+#[derive(Debug)]
 pub(crate) enum InjectOutcome {
     /// The rule was loaded into the live overlay — the proxy folds it into its effective policy, so
     /// it decides the matching request from now on.
@@ -1003,11 +1027,11 @@ pub(crate) fn inject_rule(
     rule: &str,
     held: Held,
 ) -> io::Result<InjectOutcome> {
-    let verb = match verdict {
-        Verdict::Allow => "ALLOW",
-        Verdict::Deny => "DENY",
+    let kind = match verdict {
+        Verdict::Allow => ManualKind::Allow,
+        Verdict::Deny => ManualKind::Deny,
     };
-    send_remember(data_dir, pid, verb, rule, held)
+    send_remember(data_dir, pid, kind, rule, held)
 }
 
 /// Load a proactive **mute** (`dontaudit`) `rule` into one session's live overlay — the
@@ -1015,24 +1039,54 @@ pub(crate) fn inject_rule(
 /// for this session; the verdict and the `sbx net stats` count are untouched. Same wire shape as
 /// [`inject_rule`], with the `MUTE` verb.
 pub(crate) fn inject_mute(data_dir: &Path, pid: u32, rule: &str) -> io::Result<InjectOutcome> {
-    send_remember(data_dir, pid, "MUTE", rule, Held::Session)
+    send_remember(data_dir, pid, ManualKind::Mute, rule, Held::Session)
+}
+
+/// Have one session let go of the `kind` rule `rule` (`FORGET ALLOW|DENY|MUTE <rule>`), the
+/// `sbx net unallow|undeny|unmute <rule> --session` path. Errors as [`inject_rule`] does.
+pub(crate) fn retract_rule(
+    data_dir: &Path,
+    pid: u32,
+    kind: ManualKind,
+    rule: &str,
+) -> io::Result<LetGo> {
+    let reply = send_rule(data_dir, pid, FORGET, kind, rule)?;
+    Ok(LetGo::read(&reply, Some(super::UNCONFIRMED)))
 }
 
 /// Send one `REMEMBER <verb> <rule>` to a session's control socket and read its one-line reply.
-/// Shared by [`inject_rule`] (ALLOW/DENY) and [`inject_mute`] (MUTE) so the connection handling and
-/// the reply parsing cannot drift.
-///
-/// A rule carrying a control character is refused before anything is sent: the server reads one
-/// line, so a newline would end the command early and load the part of the rule before it as a rule
-/// of its own. The rule grammar every caller admits rules through refuses them already; this keeps
-/// the wire from depending on that.
+/// Shared by [`inject_rule`] (ALLOW/DENY) and [`inject_mute`] (MUTE) so the reply parsing cannot
+/// drift.
 fn send_remember(
     data_dir: &Path,
     pid: u32,
-    verb: &str,
+    kind: ManualKind,
     rule: &str,
     held: Held,
 ) -> io::Result<InjectOutcome> {
+    let reply = send_rule(data_dir, pid, &given::remember(held), kind, rule)?;
+    Ok(match reply.as_str() {
+        "ok" => InjectOutcome::Loaded,
+        KEPT => InjectOutcome::Kept,
+        reply if reply == super::UNCONFIRMED => InjectOutcome::Unconfirmed,
+        _ => InjectOutcome::Refused,
+    })
+}
+
+/// Send a session `verb`, a command about one of its rules up to the list the rule is in, for the
+/// `kind` rule `rule`, and read its one-line reply ([`crate::sandbox::reply::one_line`]).
+///
+/// A rule carrying a control character is refused before anything is sent: the server reads one
+/// line, so a newline would end the command early and take the part of the rule before it for a rule
+/// of its own. The rule grammar every caller admits rules through refuses them already; this keeps
+/// the wire from depending on that.
+fn send_rule(
+    data_dir: &Path,
+    pid: u32,
+    verb: &str,
+    kind: ManualKind,
+    rule: &str,
+) -> io::Result<String> {
     if rule.chars().any(char::is_control) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1040,16 +1094,9 @@ fn send_remember(
         ));
     }
     let stream = connect(&control_socket(data_dir, pid), Duration::from_secs(10))?;
-    (&stream).write_all(format!("{}{verb} {rule}\n", given::remember(held)).as_bytes())?;
+    (&stream).write_all(format!("{verb}{} {rule}\n", kind.verb()).as_bytes())?;
     (&stream).flush()?;
-    let mut response = String::new();
-    BufReader::new((&stream).take(REPLY_MAX)).read_line(&mut response)?;
-    Ok(match response.trim() {
-        "ok" => InjectOutcome::Loaded,
-        KEPT => InjectOutcome::Kept,
-        reply if reply == super::UNCONFIRMED => InjectOutcome::Unconfirmed,
-        _ => InjectOutcome::Refused,
-    })
+    crate::sandbox::reply::one_line(&stream, REPLY_MAX)
 }
 
 /// Query a session's live manual rules (`RULES`) — the runtime rules added by `--session` answers.
@@ -1291,7 +1338,8 @@ mod tests {
     /// A verdict whose answer ends before it is complete is an error that says the session did not
     /// answer in full, never an answer: a drain cut before its `ok` may have answered more than
     /// arrived, and an answer by id that ends before its line would read as a request the session
-    /// does not have. A drain cut inside a character is that cut too.
+    /// does not have. A drain cut inside a character is that cut too. So is the answer to a rule that
+    /// was given, which would read as refused when the session may hold it.
     #[test]
     fn a_verdict_answer_cut_short_is_an_error_and_not_an_answer() {
         let data = crate::testutil::TmpDir::new();
@@ -1332,6 +1380,18 @@ mod tests {
             Err(e) => taken_as_answers.push(format!("by id: {e} ({:?})", e.kind())),
             Ok(AnswerOutcome::NotFound) => taken_as_answers.push("by id: not found".into()),
             Ok(_) => taken_as_answers.push("by id: another outcome".into()),
+        }
+        // What became of a rule: neither in force nor refused.
+        for (pid, reply) in [(14, &b""[..]), (15, b"err unconf")] {
+            let server = serve(pid, reply);
+            let loaded = inject_rule(data.path(), pid, Verdict::Deny, "a.test", Held::Session);
+            server.join().unwrap();
+            let reply = String::from_utf8_lossy(reply);
+            match loaded {
+                Err(e) if crate::sandbox::reply::unanswered(&e) => {}
+                Err(e) => taken_as_answers.push(format!("rule {reply:?}: {e} ({:?})", e.kind())),
+                Ok(outcome) => taken_as_answers.push(format!("rule {reply:?}: {outcome:?}")),
+            }
         }
         assert!(
             taken_as_answers.is_empty(),

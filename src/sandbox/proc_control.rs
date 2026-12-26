@@ -21,13 +21,13 @@
 //! by the reader; the observer sanitises it of control characters, so it can never inject a second
 //! line.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::given::{self, Held, KEPT, LEFT};
+use super::given::{self, FORGET, Held, KEPT, LEFT, LetGo, NOT_HELD};
 use super::lens::head_field;
 use super::proc_enforce::ProcOverlay;
 use crate::proc_policy::{self, ProcMode, Verdict};
@@ -187,18 +187,20 @@ pub(crate) fn serve(listener: UnixListener, ring: Arc<ExecRing>) -> io::Result<(
     super::lens::serve(listener, move |cmd| dispatch_observing(cmd, &ring))
 }
 
-/// What an observing session answers: its exec log, and to a rule load, that it enforces nothing.
+/// What an observing session answers: its exec log, to a rule load that it enforces nothing, and to
+/// one taken back that it holds none.
 ///
-/// The load is the one verb an observing session must answer in words of its own. `sbx proc
-/// allow|deny --session` asks every live session that has this socket, and an observing one is
-/// among them: told `err bad-request`, the caller read a refusal, from an older sbx or a rule the
-/// server could not load, when the session simply applies no `[proc]` rule
+/// Those two are the verbs an observing session must answer in words of its own. `sbx proc
+/// allow|deny|unallow|undeny --session` asks every live session that has this socket, and an
+/// observing one is among them: told `err bad-request`, the caller read a refusal, from an older sbx
+/// or a rule the server could not load, when the session simply applies no `[proc]` rule
 /// ([`InjectOutcome::NotEnforcing`]). Every other verb an enforcing session serves is refused as
 /// before, which its readers already take for a session that decides nothing.
 fn dispatch_observing(cmd: &str, ring: &ExecRing) -> String {
-    match cmd.starts_with("REMEMBER ") {
-        true => format!("{NOT_ENFORCING}\n"),
-        false => super::lens::dispatch_log(cmd, &ring.0),
+    match cmd {
+        _ if cmd.starts_with("REMEMBER ") => format!("{NOT_ENFORCING}\n"),
+        _ if cmd.starts_with(FORGET) => format!("{NOT_HELD}\n"),
+        _ => super::lens::dispatch_log(cmd, &ring.0),
     }
 }
 
@@ -231,23 +233,17 @@ fn dispatch_enforced(
     overlay: &ProcOverlay,
     mode: ProcMode,
 ) -> String {
-    // `REMEMBER [FOR <secs>] ALLOW|DENY <rule>` loads a live `--session` rule into the overlay; the
-    // rule is taken verbatim (not whitespace-split) so a glob with a space survives. `RULES` lists
-    // the overlay.
+    // `REMEMBER [FOR <secs>] ALLOW|DENY <rule>` loads a live `--session` rule into the overlay, and
+    // `FORGET ALLOW|DENY <rule>` takes one out; the rule is taken verbatim (not whitespace-split) so a
+    // glob with a space survives. `RULES` lists the overlay.
     if let Some(body) = cmd.strip_prefix("REMEMBER ") {
         let Some((held, body)) = given::asked(body) else {
             return "err bad-request\n".to_string();
         };
-        let (verdict, rule) = if let Some(r) = body.strip_prefix("ALLOW ") {
-            (Verdict::Allow, r.trim())
-        } else if let Some(r) = body.strip_prefix("DENY ") {
-            (Verdict::Deny, r.trim())
-        } else {
+        let given = named(body).filter(|(_, rule)| proc_policy::validate_rule(rule).is_ok());
+        let Some((verdict, rule)) = given else {
             return "err bad-request\n".to_string();
         };
-        if proc_policy::validate_rule(rule).is_err() {
-            return "err bad-request\n".to_string();
-        }
         // An `allow` only takes effect under `ask` (under `enforce` everything not denied already
         // runs), so loading one into an enforce session would be inert — refuse it, consistent with
         // the config-write guard, rather than store a rule that does nothing.
@@ -259,6 +255,13 @@ fn dispatch_enforced(
             "ok\n".to_string()
         } else {
             format!("{KEPT}\n")
+        };
+    }
+    if let Some(body) = cmd.strip_prefix(FORGET) {
+        return match named(body) {
+            Some((verdict, rule)) if overlay.forget(verdict, rule) => "ok\n".to_string(),
+            Some(_) => format!("{NOT_HELD}\n"),
+            None => "err bad-request\n".to_string(),
         };
     }
     if cmd == "RULES" {
@@ -310,6 +313,16 @@ fn dispatch_enforced(
         }
         _ => "err bad-request\n".to_string(),
     }
+}
+
+/// The rule a `REMEMBER` or a `FORGET` names, with its verdict, from what follows the verb:
+/// `ALLOW|DENY <rule>`.
+fn named(body: &str) -> Option<(Verdict, &str)> {
+    let (verdict, rule) = match body.strip_prefix("DENY ") {
+        Some(rule) => (Verdict::Deny, rule),
+        None => (Verdict::Allow, body.strip_prefix("ALLOW ")?),
+    };
+    Some((verdict, rule.trim())).filter(|(_, rule)| !rule.is_empty())
 }
 
 // ── Client side (the `sbx proc logs` process) ─────────────────────────────────────────────────
@@ -436,11 +449,7 @@ pub(crate) fn inject_proc_rule(
     rule: &str,
     held: Held,
 ) -> io::Result<InjectOutcome> {
-    let verb = if verdict == Verdict::Deny {
-        "DENY"
-    } else {
-        "ALLOW"
-    };
+    let verb = verb_of(verdict);
     let first = answer_line(socket, &format!("{}{verb} {rule}", given::remember(held)))?;
     Ok(if first == "ok" {
         InjectOutcome::Loaded
@@ -453,6 +462,22 @@ pub(crate) fn inject_proc_rule(
     } else {
         InjectOutcome::Refused
     })
+}
+
+/// The word a session is sent for the list a rule is in.
+fn verb_of(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Deny => "DENY",
+        _ => "ALLOW",
+    }
+}
+
+/// Have one session let go of a live `--session` rule (`FORGET ALLOW|DENY <rule>`). Errors as
+/// [`inject_proc_rule`] does: an answer that did not arrive whole leaves it unknown whether the rule
+/// is still in force.
+pub(crate) fn retract_proc_rule(socket: &Path, verdict: Verdict, rule: &str) -> io::Result<LetGo> {
+    let line = answer_line(socket, &format!("{FORGET}{} {rule}", verb_of(verdict)))?;
+    Ok(LetGo::read(&line, None))
 }
 
 /// One live `--session` overlay rule, as `sbx proc rules` lists it.
@@ -536,26 +561,10 @@ const LINE_MAX: usize = "pending id= pid= waiting= path=\n".len()
 const PARKED_ANSWER_MAX: u64 =
     (super::proc_enforce::ASK_PENDING_CAP * LINE_MAX + "ok\n".len()) as u64;
 
-/// Send `cmd` and read the one line a verb that acts is answered with, at most [`LINE_MAX`] bytes.
-///
-/// A line that ends before its newline is an [`io::ErrorKind::UnexpectedEof`] error, which
-/// [`super::reply::unanswered`] counts: the session closed before it had answered, or wrote a line
-/// longer than any it answers such a verb with. Either way it was reached and its answer did not
-/// arrive whole, so what the verb did is not known, and a caller says so rather than read the
-/// fragment as a refusal. The line is read as bytes and decoded only once whole, for the reason
-/// [`super::reply::answer`] does: a cut inside a character is a cut, not a decode error no caller
-/// counts as one.
+/// Send `cmd`, a verb that acts, and read the one line it is answered with, at most [`LINE_MAX`]
+/// bytes ([`super::reply::one_line`]).
 fn answer_line(socket: &Path, cmd: &str) -> io::Result<String> {
-    let stream = send(socket, cmd, QUERY_TIMEOUT)?;
-    let mut line = Vec::new();
-    BufReader::new((&stream).take(LINE_MAX as u64)).read_until(b'\n', &mut line)?;
-    match line.strip_suffix(b"\n") {
-        Some(whole) => Ok(String::from_utf8_lossy(whole).into_owned()),
-        None => Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "the session's answer ended before its line did",
-        )),
-    }
+    super::reply::one_line(&send(socket, cmd, QUERY_TIMEOUT)?, LINE_MAX as u64)
 }
 
 /// Send `cmd` and take its answer whole ([`super::reply`]): the lines before the closing `ok`, read
@@ -626,6 +635,7 @@ fn parse_pending_line(line: &str) -> Option<ParkedView> {
 mod tests {
     use super::*;
     use crate::sandbox::lens::Event as _;
+    use std::io::BufRead as _;
 
     /// Neither free-form field can put a second line on the wire. Both are the cage's to choose —
     /// the exec target is read out of the calling process's memory and the caller is what
@@ -1177,6 +1187,43 @@ mod tests {
         assert!(listing.contains("rule allow git"), "{listing}");
         assert!(listing.contains("rule deny curl"), "{listing}");
         assert!(listing.trim_end().ends_with("ok"));
+    }
+
+    /// A program's rule is taken back by the text it is listed under, and the next start is decided
+    /// without it. A session that only observes holds none.
+    #[test]
+    fn dispatch_forgets_a_rule_and_the_next_start_is_decided_without_it() {
+        let ring = ExecRing::new(4);
+        let pending = crate::sandbox::proc_enforce::PendingExec::new();
+        let overlay = ProcOverlay::new();
+        let policy = proc_policy::ProcPolicy::new(ProcMode::Ask, &[], &[]);
+        let say = |cmd: &str| dispatch_enforced(cmd, &ring, &pending, &overlay, ProcMode::Ask);
+
+        for load in [
+            "REMEMBER DENY /opt/my tool",
+            "REMEMBER DENY git",
+            "REMEMBER FOR 3600 ALLOW git",
+        ] {
+            assert_eq!(say(load), "ok\n", "{load}");
+        }
+        assert_eq!(overlay.decide(&policy, &[], "/usr/bin/git"), Verdict::Deny);
+        assert_eq!(say("FORGET DENY git"), "ok\n");
+        assert_eq!(overlay.decide(&policy, &[], "/usr/bin/git"), Verdict::Allow);
+        assert_eq!(say("FORGET ALLOW git"), "ok\n");
+        assert_eq!(overlay.decide(&policy, &[], "/usr/bin/git"), Verdict::Ask);
+        assert_eq!(say("FORGET ALLOW git"), "ok not-held\n");
+        assert_eq!(say("RULES"), "rule deny /opt/my tool\nok\n");
+        assert_eq!(say("FORGET DENY a\u{7}b"), "ok not-held\n");
+        for refused in ["FORGET", "FORGET git", "FORGET DENY ", "FORGET MUTE git"] {
+            assert_eq!(say(refused), "err bad-request\n", "{refused}");
+        }
+        assert_eq!(say("FORGET DENY /opt/my tool"), "ok\n");
+        assert_eq!(say("RULES"), "ok\n");
+
+        assert_eq!(
+            dispatch_observing("FORGET DENY git", &ring),
+            "ok not-held\n"
+        );
     }
 
     #[test]

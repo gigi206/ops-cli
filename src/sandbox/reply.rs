@@ -22,7 +22,7 @@
 //! answer through [`answer`] all the same, and take the cut as the error that says what was decided
 //! is not known.
 
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, BufReader, Read};
 
 /// Whether a read verb's error says the session was reached and its answer did not arrive in full.
 ///
@@ -108,6 +108,27 @@ impl<R: BufRead> Iterator for Answer<R> {
                 })
             }
         }
+    }
+}
+
+/// The one line a verb that acts is answered with, without its newline, read from at most `most`
+/// bytes.
+///
+/// A line that ends before its newline is an [`io::ErrorKind::UnexpectedEof`] error, which
+/// [`unanswered`] counts: the session closed before it had answered, or wrote a line longer than any
+/// it answers such a verb with. Either way it was reached and its answer did not arrive whole, so
+/// what the verb did is not known, and a caller says so rather than read the fragment as a refusal.
+/// The line is read as bytes and decoded only once whole, for the reason [`answer`] does: a cut
+/// inside a character is a cut, not a decode error no caller counts as one.
+pub(crate) fn one_line(stream: impl Read, most: u64) -> io::Result<String> {
+    let mut line = Vec::new();
+    BufReader::new(stream.take(most)).read_until(b'\n', &mut line)?;
+    match line.strip_suffix(b"\n") {
+        Some(whole) => Ok(String::from_utf8_lossy(whole).into_owned()),
+        None => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the session's answer ended before its line did",
+        )),
     }
 }
 

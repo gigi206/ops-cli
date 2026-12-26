@@ -33,7 +33,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::allowlist::Rule;
-use crate::sandbox::given::{self, Given, Held, KEPT};
+use crate::sandbox::given::{self, FORGET, Given, Held, KEPT, NOT_HELD};
 use crate::sandbox::lens::{head_field, trailing_field};
 use crate::sandbox::locks::{locked, read_locked, write_locked};
 
@@ -537,6 +537,45 @@ impl ManualRules {
             inner.rules.mute.push(rule);
             ((), true)
         })
+    }
+
+    /// Let go of the `kind` rule `rule` names, whether it was loaded or remembered from an answer, and
+    /// say whether it was in force: the next request is decided without it. What it let through by
+    /// then is not cut.
+    ///
+    /// `rule` is any spelling of the rule, or the text it is listed under. An answer remembers the
+    /// host of its request, which may be one no rule can spell (a name with a `_`), so that text is
+    /// compared as it is.
+    ///
+    /// An error when the proxy did not confirm it let go of it. The rule is then held as it was, so
+    /// it is still listed and can be taken back again, which pushes the change once more.
+    pub(crate) fn forget(&self, kind: ManualKind, rule: &str) -> io::Result<bool> {
+        let spelled = crate::allowlist::classify(rule).ok();
+        let is = |held: &Rule| spelled.as_ref() == Some(held) || held.to_string() == rule;
+        let held = locked(&self.proxy);
+        let before = {
+            let mut inner = write_locked(&self.inner);
+            let before = inner.rules.clone();
+            let released = match kind {
+                ManualKind::Allow => inner.rules.allow.release(is),
+                ManualKind::Deny => inner.rules.deny.release(is),
+                ManualKind::Mute => {
+                    inner.rules.mute.retain(|muted| !is(muted));
+                    inner.rules.mute.len() < before.mute.len()
+                }
+            };
+            if !released {
+                return Ok(false);
+            }
+            inner.version += 1;
+            before
+        };
+        self.confirm(held.as_ref()).inspect_err(|_| {
+            let mut inner = write_locked(&self.inner);
+            inner.rules = before;
+            inner.version += 1;
+        })?;
+        Ok(true)
     }
 
     /// Apply `edit`, which gives its outcome and whether it changed anything, and bring the proxy up
@@ -2096,6 +2135,17 @@ fn handle(stream: UnixStream, dispatch: &dyn Fn(&str) -> Option<String>) -> io::
     (&stream).flush()
 }
 
+/// The rule a `REMEMBER` or a `FORGET` names, with the list it goes in or comes out of, from what
+/// follows the verb: `ALLOW|DENY|MUTE <rule>`. The rule is the rest of the line verbatim.
+fn named(body: &str) -> Option<(ManualKind, &str)> {
+    let kinds = [ManualKind::Allow, ManualKind::Deny, ManualKind::Mute];
+    let (kind, rule) = kinds.into_iter().find_map(|kind| {
+        let rule = body.strip_prefix(kind.verb())?.strip_prefix(' ')?;
+        Some((kind, rule))
+    })?;
+    Some((kind, rule.trim())).filter(|(_, rule)| !rule.is_empty())
+}
+
 /// Map a control command to its response. `LIST` returns one `pending …` line per parked request
 /// then `ok`; `ALLOW <seq>`/`DENY <seq>` answer every parked request to that request's destination
 /// (its `host:port/path` — identical retries are one decision; a trailing `session` token also
@@ -2111,7 +2161,9 @@ fn handle(stream: UnixStream, dispatch: &dyn Fn(&str) -> Option<String>) -> io::
 /// held until the session ends). Every verb that remembers a rule replies [`UNCONFIRMED`] instead
 /// when the proxy did not confirm it holds it, and an answer that was to remember then answers
 /// nothing; one whose request timed out while its rule was being confirmed keeps the rule and
-/// replies `ok host=<host> count=0`. `RULES` returns the session's manual rules
+/// replies `ok host=<host> count=0`. `FORGET ALLOW|DENY|MUTE <rule>` lets go of one such rule
+/// ([`NOT_HELD`] when it was not held, and [`UNCONFIRMED`] as above, the rule then being held still).
+/// `RULES` returns the session's manual rules
 /// (`manual allow|deny|mute <rule>` lines, each held for a time after a [`given::LEFT`] line that
 /// says what is left of it) then `ok`. `LOG` returns the recent egress events (a `dropped=` line
 /// when a `--follow` cursor fell behind the ring, a `head=` and an `amended=` cursor, then one
@@ -2268,31 +2320,30 @@ fn dispatch(
             let Some((held, body)) = given::asked(cmd["REMEMBER".len()..].trim_start()) else {
                 return "err bad-request\n".to_string();
             };
-            // `MUTE` is a log-suppression rule, not a verdict, so it routes to the mute overlay
-            // rather than [`ManualRules::remember_rule`]; `ALLOW`/`DENY` stay verdict rules.
-            enum Kind {
-                Verdict(Verdict),
-                Mute,
-            }
-            let (kind, rule_text) = if let Some(r) = body.strip_prefix("ALLOW ") {
-                (Kind::Verdict(Verdict::Allow), r.trim())
-            } else if let Some(r) = body.strip_prefix("DENY ") {
-                (Kind::Verdict(Verdict::Deny), r.trim())
-            } else if let (Held::Session, Some(r)) = (held, body.strip_prefix("MUTE ")) {
-                (Kind::Mute, r.trim())
-            } else {
-                return "err bad-request\n".to_string();
-            };
-            let Ok(rule) = crate::allowlist::classify(rule_text) else {
-                return "err bad-request\n".to_string();
-            };
-            let loaded = match kind {
-                Kind::Verdict(v) => manual.remember_rule(v, rule, held),
-                Kind::Mute => manual.remember_mute(rule).map(|()| held),
+            let given = named(body)
+                .and_then(|(kind, rule)| Some((kind, crate::allowlist::classify(rule).ok()?)));
+            let loaded = match given {
+                Some((ManualKind::Allow, rule)) => manual.remember_rule(Verdict::Allow, rule, held),
+                Some((ManualKind::Deny, rule)) => manual.remember_rule(Verdict::Deny, rule, held),
+                // A log-suppression rule, not a verdict: it has no time.
+                Some((ManualKind::Mute, rule)) if held == Held::Session => {
+                    manual.remember_mute(rule).map(|()| held)
+                }
+                _ => return "err bad-request\n".to_string(),
             };
             match loaded {
                 Ok(now) if now == held => "ok\n".to_string(),
                 Ok(_) => format!("{KEPT}\n"),
+                Err(_) => format!("{UNCONFIRMED}\n"),
+            }
+        }
+        Some("FORGET") => {
+            let Some((kind, rule)) = cmd.strip_prefix(FORGET).and_then(named) else {
+                return "err bad-request\n".to_string();
+            };
+            match manual.forget(kind, rule) {
+                Ok(true) => "ok\n".to_string(),
+                Ok(false) => format!("{NOT_HELD}\n"),
                 Err(_) => format!("{UNCONFIRMED}\n"),
             }
         }
@@ -2741,6 +2792,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::sandbox::given::LetGo;
     use std::thread;
 
     #[test]
@@ -3486,8 +3538,81 @@ mod tests {
         );
     }
 
+    /// A rule is taken back by the text the session lists it under, whatever its shape and however
+    /// it was given, and only from the list it is named in.
+    #[test]
+    fn dispatch_forgets_a_rule_named_as_it_is_listed() {
+        let state = Arc::new(PendingState::new());
+        let manual = Arc::new(ManualRules::new());
+        let (log, flows) = (LogRing::new(LOG_RING_CAP), FlowRegistry::new());
+        let say = |cmd: &str| dispatch(cmd, &state, &manual, &log, &flows, None);
+
+        // What an answer remembers, of a name and of the two kinds of address.
+        for (host, port) in [
+            ("api.test", 443),
+            ("api.test", 8080),
+            ("192.0.2.1", 443),
+            ("2001:db8::1", 8443),
+            ("h_t.test", 443),
+        ] {
+            manual
+                .remember(Verdict::Allow, host, port, Held::Session)
+                .unwrap();
+        }
+        for rule in [
+            "a.test",
+            "*.a.test",
+            "a.test/v1/*",
+            "{GET,POST} a.test/v1",
+            "{*} a.test",
+            "http://a.test",
+            "tcp://a.test:443",
+            "re:^https://a b",
+        ] {
+            assert_eq!(say(&format!("REMEMBER ALLOW {rule}")), "ok\n", "{rule}");
+        }
+        assert_eq!(say("REMEMBER FOR 3600 ALLOW timed.test"), "ok\n");
+        assert_eq!(say("REMEMBER DENY a.test"), "ok\n");
+        assert_eq!(say("REMEMBER MUTE a.test"), "ok\n");
+
+        let listed = say("RULES");
+        let rules: Vec<&str> = listed
+            .lines()
+            .filter_map(|line| line.strip_prefix("manual allow "))
+            .collect();
+        assert_eq!(rules.len(), 14, "{listed}");
+        for rule in rules {
+            assert_eq!(say(&format!("FORGET ALLOW {rule}")), "ok\n", "{rule}");
+            assert_eq!(
+                say(&format!("FORGET ALLOW {rule}")),
+                "ok not-held\n",
+                "{rule}"
+            );
+        }
+        let left = "manual deny https://a.test\nmanual mute https://a.test\nok\n";
+        assert_eq!(say("RULES"), left);
+        for refused in [
+            "FORGET",
+            "FORGET ",
+            "FORGET ALLOW",
+            "FORGET ALLOW ",
+            "FORGET a.test",
+            "FORGET ASK a.test",
+            "FORGET FOR 60 DENY a.test",
+        ] {
+            assert_eq!(say(refused), "err bad-request\n", "{refused}");
+        }
+        for never in ["FORGET ALLOW *", "FORGET ALLOW @dev", "FORGET DENY b.test"] {
+            assert_eq!(say(never), "ok not-held\n", "{never}");
+        }
+        assert_eq!(say("RULES"), left);
+        assert_eq!(say("FORGET MUTE a.test"), "ok\n");
+        assert_eq!(say("FORGET DENY https://a.test"), "ok\n");
+        assert!(manual.is_empty());
+    }
+
     /// The owner's verbs, each in a form the owner's socket would carry out.
-    const OWNER_VERBS: [&str; 11] = [
+    const OWNER_VERBS: [&str; 14] = [
         "LIST",
         "ALLOW 1",
         "ALLOW 1 session",
@@ -3497,6 +3622,9 @@ mod tests {
         "REMEMBER ALLOW https://api.test",
         "REMEMBER DENY https://api.test",
         "REMEMBER MUTE https://api.test",
+        "FORGET ALLOW https://api.test",
+        "FORGET DENY https://api.test",
+        "FORGET MUTE https://api.test",
         "RULES",
         "LOG",
     ];
@@ -4285,6 +4413,70 @@ mod tests {
             AnswerOutcome::Answered { .. }
         ));
         assert_eq!(parked.join().unwrap(), Verdict::Allow);
+    }
+
+    /// A rule is taken back from the proxy that decides, over the real socket. While the proxy does
+    /// not confirm it, the rule may still decide there: it is reported, stays listed, and can be
+    /// taken back again, once there is a proxy to confirm it.
+    #[test]
+    fn a_rule_taken_back_no_longer_decides_at_the_proxy() {
+        use crate::testutil::TmpDir;
+        let data = TmpDir::new();
+        std::fs::create_dir_all(control_dir(data.path())).unwrap();
+        let pid = 24682u32;
+        let listener = UnixListener::bind(control_socket(data.path(), pid)).unwrap();
+        let manual = Arc::new(ManualRules::new());
+        let (link, supervisor) = crate::sandbox::proxy::link::pair();
+        manual.attach(supervisor).unwrap();
+        {
+            let manual = manual.clone();
+            thread::spawn(move || {
+                let _ = serve(
+                    listener,
+                    Planes {
+                        state: Arc::new(PendingState::new()),
+                        manual,
+                        log: Arc::new(LogRing::new(LOG_RING_CAP)),
+                        flows: Arc::new(FlowRegistry::new()),
+                        capture: None,
+                    },
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                );
+            });
+        }
+        let give = |verdict, rule| {
+            let given = inject_rule(data.path(), pid, verdict, rule, Held::Session).unwrap();
+            assert!(matches!(given, InjectOutcome::Loaded), "{rule}");
+        };
+        let take_back = |kind, rule| retract_rule(data.path(), pid, kind, rule).unwrap();
+        let listed = || {
+            let rules = query_manual(data.path(), pid).unwrap();
+            rules.into_iter().map(|row| row.rule).collect::<Vec<_>>()
+        };
+
+        give(Verdict::Allow, "a.test");
+        give(Verdict::Deny, "b.test");
+        inject_mute(data.path(), pid, "c.test").unwrap();
+        assert_eq!(take_back(ManualKind::Deny, "a.test"), LetGo::NotHeld);
+        assert_eq!(link.overlay().allow.rules().len(), 1);
+        assert_eq!(take_back(ManualKind::Allow, "a.test"), LetGo::Done);
+        assert!(link.overlay().allow.rules().is_empty());
+        assert_eq!(take_back(ManualKind::Deny, "b.test"), LetGo::Done);
+        assert_eq!(take_back(ManualKind::Mute, "c.test"), LetGo::Done);
+        assert!(link.overlay().is_empty());
+
+        give(Verdict::Allow, "a.test");
+        drop(link);
+        for _ in 0..2 {
+            assert_eq!(take_back(ManualKind::Allow, "a.test"), LetGo::Unconfirmed);
+            assert_eq!(listed(), ["https://a.test"]);
+        }
+        let (link, supervisor) = crate::sandbox::proxy::link::pair();
+        manual.attach(supervisor).unwrap();
+        assert_eq!(link.overlay().allow.rules().len(), 1);
+        assert_eq!(take_back(ManualKind::Allow, "a.test"), LetGo::Done);
+        assert!(link.overlay().is_empty());
+        assert_eq!(listed(), [""; 0]);
     }
 
     /// A rule the proxy did not confirm is kept, and reaches the next proxy attached: an unconfirmed

@@ -389,7 +389,8 @@ pub(crate) enum ProcList {
 }
 
 impl ProcList {
-    fn key(self) -> &'static str {
+    /// The list's key under `[proc]`, which is also the `sbx proc` verb that writes it.
+    pub(crate) fn key(self) -> &'static str {
         match self {
             ProcList::Allow => "allow",
             ProcList::Deny => "deny",

@@ -11,12 +11,13 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use crate::cli::logs;
+use crate::cli::take_back::{self, Removal, TakeBack};
 use crate::{
     ALL_NEEDS_SESSION, FOR_NEEDS_SESSION, SESSION_IGNORES_FILE_SCOPE, ScopeFilter, already_held,
     egress_dir_or_fail, format_age, format_log_time, held_for, in_scope, interval_seconds,
-    persist_proc_rule, pids_of_app, removal_takes_no_session_flags, report_rule_write,
-    resolve_session_target, session_scope_pids, sessions_of_project, split_for_flag,
-    split_one_rule, split_scope_without_trust, split_session_flags,
+    persist_proc_rule, pids_of_app, report_rule_write, resolve_session_target, session_scope_pids,
+    sessions_of_project, split_for_flag, split_one_rule, split_scope_without_trust,
+    split_session_flags,
 };
 use crate::{
     config, config_cwd, diag, help, layout_or_fail, live_sessions, observe, proc_policy, sandbox,
@@ -37,9 +38,8 @@ pub(crate) fn proc_cmd(args: &[OsString]) -> ExitCode {
         Some("pending") => proc_pending(&args[1..]),
         Some("rules") => proc_rules(&args[1..]),
         // Each list is added to and taken back out with one vocabulary, so undoing a rule never
-        // means dropping to the schema key it was written under. The removal verbs are config-only:
-        // a `--session` overlay rule cannot be un-loaded (the control plane injects, it does not
-        // retract), so it ends with the session, or with the time it was given (`--for`).
+        // means dropping to the schema key it was written under. `--session` is that vocabulary for
+        // the rules a running session holds, both ways.
         Some("allow") => proc_add_rule(config::manage::ProcList::Allow, &args[1..]),
         Some("unallow") => proc_remove_rule(config::manage::ProcList::Allow, &args[1..]),
         Some("deny") => proc_add_rule(config::manage::ProcList::Deny, &args[1..]),
@@ -129,32 +129,31 @@ fn removal_words(list: config::manage::ProcList) -> (&'static str, &'static str)
 /// from a config file — the inverse of `sbx proc allow|deny`, so a rule is undone with the
 /// vocabulary it was written in. Idempotent (removing a rule that is not there is a reported no-op,
 /// not an error); a project `.sbx.toml` write is trust-gated and re-trusted exactly like the add
-/// path. There is no `--session` form: the live overlay only takes rules
-/// ([`sandbox::proc_control::inject_proc_rule`] has no retraction), so an overlay rule ends with the
-/// session, or with the time it was given, rather than being un-loaded.
+/// path. `--session` takes it back from the running sessions that were given it instead
+/// ([`proc_retract_session`]).
 ///
 /// The posture is deliberately left alone. The add path refuses a rule that would sit inert under
 /// the current mode; taking one back out cannot create that state, so `mode` is untouched.
 fn proc_remove_rule(list: config::manage::ProcList, args: &[OsString]) -> ExitCode {
     let (verb, _) = removal_words(list);
-    if args
-        .iter()
-        .any(|a| matches!(a.to_str(), Some("--session") | Some("--all")))
-    {
-        diag::error(&removal_takes_no_session_flags("proc", verb));
-        return ExitCode::from(2);
-    }
-    let (parsed, rule) = match split_one_rule("proc", verb, args) {
+    let Removal {
+        scope: parsed,
+        rule,
+        from,
+    } = match take_back::removal("proc", verb, args) {
         Ok(v) => v,
         Err(code) => return code,
     };
-    // The rule is NOT validated here, unlike the add path. A config file may already hold a rule a
-    // later grammar would refuse, and refusing to remove it would leave the user no way out but a
-    // hand edit; matching is an exact string compare, so an invalid rule simply matches nothing.
     let cwd = match config_cwd() {
         Ok(d) => d,
         Err(code) => return code,
     };
+    if let take_back::From::Sessions { all } = from {
+        return proc_retract_session(list, &rule, all, parsed.app.as_deref(), &cwd);
+    }
+    // The rule is NOT validated here, unlike the add path. A config file may already hold a rule a
+    // later grammar would refuse, and refusing to remove it would leave the user no way out but a
+    // hand edit; matching is an exact string compare, so an invalid rule simply matches nothing.
     report_rule_write(persist_proc_removal(
         list,
         &rule,
@@ -185,6 +184,45 @@ fn persist_proc_removal(
         base,
         |path, app_key| config::manage::remove_proc_rule(path, app_key, list, rule),
     )
+}
+
+/// `sbx proc unallow|undeny <rule> --session [-a <app>] [--all]`: have the running enforcing
+/// session(s) in scope, as [`proc_inject_session`] scopes them, let go of a rule they were given, by
+/// `--session` or by the answer to a parked start. The next start is decided without it; a program it
+/// let start runs on. The rule is not validated, as a config file's is not on its way out.
+fn proc_retract_session(
+    list: config::manage::ProcList,
+    rule: &str,
+    all: bool,
+    app: Option<&str>,
+    cwd: &Path,
+) -> ExitCode {
+    use sandbox::proc_control;
+    let verdict = match list {
+        config::manage::ProcList::Allow => proc_policy::Verdict::Allow,
+        config::manage::ProcList::Deny => proc_policy::Verdict::Deny,
+    };
+    let data_dir = match egress_dir_or_fail() {
+        Ok(d) => d,
+        Err(code) => return code,
+    };
+    let sessions = match live_sessions(&data_dir) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let asked = TakeBack {
+        noun: removal_words(list).1,
+        rule,
+        all,
+        app,
+        cwd,
+        holding: "`[proc]` enforcement",
+    };
+    let sessions = sessions.into_iter().map(|session| session.pid);
+    take_back::take_back(&asked, &data_dir, sessions, |pid| {
+        let socket = proc_control::proc_control_socket(&data_dir, pid);
+        proc_control::retract_proc_rule(&socket, verdict, rule)
+    })
 }
 
 /// `sbx proc allow|deny <rule> --session [--for <time>] [-a <app>] [--all]`: load a rule into the
@@ -286,7 +324,7 @@ fn proc_inject_session(
         ));
     }
     for (pid, e) in &unread {
-        diag::error(&crate::cli::unread_load(*pid, e));
+        diag::error(&crate::cli::unread_rule(*pid, "load", e));
     }
     if !refused.is_empty() {
         diag::error(&format!(

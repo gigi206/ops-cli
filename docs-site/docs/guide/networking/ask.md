@@ -199,7 +199,8 @@ The proxy folds the overlay into its effective policy, so this works on **any** 
 posture, not just `ask`. On an **allowlist** agent (the common case for a running
 [`sbx app`](../cli/app)), `sbx net allow <host> --session` opens a host the allowlist
 omits, and `sbx net deny <host> --session` cuts one it permits (deny wins), all without
-relaunching. It writes no file and dies with the session, or sooner with `--for 1h`. See
+relaunching. It writes no file and dies with the session, or sooner with `--for 1h` or once
+[`sbx net unallow --session`](../cli/net#sbx-net-unallow-undeny-and-unmute) takes it back. See
 [`sbx net allow`/`deny`](../cli/net#sbx-net-allow-and-deny).
 
 ---

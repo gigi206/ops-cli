@@ -408,8 +408,8 @@ pub(super) mod tests {
         assert_eq!(ask("finished").0, 200);
         storage::write_pointer(&base, &image).unwrap();
         for name in [
-            "start", "roll", "clean", "act", "measure", "finished", "counts", "give", "answer",
-            "attach", "tasks", "invoke", "ahead", "ask", "journal", "output", "leaves",
+            "start", "roll", "clean", "act", "measure", "finished", "counts", "give", "forget",
+            "answer", "attach", "tasks", "invoke", "ahead", "ask", "journal", "output", "leaves",
         ] {
             let (status, refused) = ask(name);
             assert_eq!(status, 409, "{name}: {refused}");

@@ -54,16 +54,14 @@ pub(crate) fn net_cmd(args: &[OsString]) -> ExitCode {
         Some("rules") => net_rules(&args[1..]),
         Some("groups") => net_groups(&args[1..]),
         // Each rule list is added to and taken back out with one vocabulary, so undoing a rule never
-        // means dropping to the schema key it was written under. The removal verbs are config-only:
-        // an `--session` overlay rule cannot be un-loaded (the control plane injects, it does not
-        // retract), so it ends with the session, or with the time it was given (`--for`).
+        // means dropping to the schema key it was written under. `--session` is that vocabulary for
+        // the rules a running session holds, both ways.
         Some("allow") => net_add_rule(config::manage::EgressList::Allow, &args[1..]),
         Some("unallow") => net_remove_rule(config::manage::EgressList::Allow, &args[1..]),
         Some("deny") => net_add_rule(config::manage::EgressList::Deny, &args[1..]),
         Some("undeny") => net_remove_rule(config::manage::EgressList::Deny, &args[1..]),
         // `mute` adds a `dontaudit` log-suppression rule; `unmute` removes one. Both take the
-        // same scopes as allow/deny, and `mute --session` loads the mute into the live overlay on
-        // the same terms as `allow`/`deny` above.
+        // same scopes as allow/deny, and `--session` on the same terms.
         Some("mute") => net_add_rule(config::manage::EgressList::Mute, &args[1..]),
         Some("unmute") => net_remove_rule(config::manage::EgressList::Mute, &args[1..]),
         Some("pending") => net_pending(&args[1..]),
@@ -154,7 +152,7 @@ fn write_session_header_line(
 /// [`write_session_header_line`] for a caller holding the registry snapshot rather than an
 /// already-resolved entry: the pid is looked up in `context`, and an absent one reads as
 /// unregistered.
-fn write_session_header(
+pub(super) fn write_session_header(
     o: &mut String,
     pid: u32,
     context: &[(u32, PathBuf, String)],

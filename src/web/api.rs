@@ -524,6 +524,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "output" => on_data(body, data_dir, output::past),
         "stop" => on_data(body, data_dir, live::stop),
         "give" => on_data(body, data_dir, live::give),
+        "forget" => on_data(body, data_dir, live::forget),
         "tasks" => on_data(body, data_dir, tasks::offered),
         "task" => on_data(body, data_dir, tasks::one),
         "invocations" => on_data(body, data_dir, tasks::invocations),

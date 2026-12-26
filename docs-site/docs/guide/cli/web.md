@@ -274,10 +274,11 @@ went each way. All of it follows the session while it is unfolded.
 **Give it this rule** adds one without waiting for the session to ask: an address or a program it
 allows or refuses from then on, or an address it leaves out of its log. It is what
 [`sbx net allow --session`](net#sbx-net-allow-and-deny) and [`sbx proc allow --session`](proc#--session-load-a-rule-into-a-running-session) do, for that
-session alone. It decides until the session ends, or for the time you choose, and cannot be taken back
-before: a rule given for a time shows how much of it is left. A session is offered only the rules it
-applies: none about addresses when nothing filters its network, none about programs when it does not
-control them.
+session alone. It decides until the session ends, or for the time you choose: a rule given for a time
+shows how much of it is left. **Take it back** ends one before, as
+[`sbx net unallow --session`](net#sbx-net-unallow-undeny-and-unmute) does: what the rule let through by
+then is not cut. A session is offered only the rules it applies: none about addresses when nothing
+filters its network, none about programs when it does not control them.
 
 A session that was reached and did not say what it has waiting is named as such on both pages, and
 the top bar says that it does not answer. It may be stopped or stuck, and it may have something

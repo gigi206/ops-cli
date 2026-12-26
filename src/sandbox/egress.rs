@@ -3051,7 +3051,13 @@ mod tests {
         let control = guard.control_uds.clone().expect("a control socket");
         let tap = UnixDatagram::from(wiring.report.dup().expect("the tap's end"));
 
-        for verb in ["REMEMBER ALLOW https://api.test", "ALLOW *", "RULES", "LOG"] {
+        for verb in [
+            "REMEMBER ALLOW https://api.test",
+            "FORGET DENY https://api.test",
+            "ALLOW *",
+            "RULES",
+            "LOG",
+        ] {
             tap.send(format!("{verb}\n").as_bytes()).expect("send");
         }
         // The reports arrive in order, so once this one is in the record every verb above has been

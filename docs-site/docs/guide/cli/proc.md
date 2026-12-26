@@ -13,8 +13,8 @@ sbx proc pending allow <id>
 sbx proc pending deny <id>
 sbx proc allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]
 sbx proc deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]
-sbx proc unallow <rule> [-l|--local|-g|--global] [-a|--app <name>]
-sbx proc undeny <rule> [-l|--local|-g|--global] [-a|--app <name>]
+sbx proc unallow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
+sbx proc undeny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
 sbx proc rules [-a <app>] [--all] [--json]
 ```
 
@@ -26,8 +26,8 @@ cooperation from the cage, launching nothing. `sbx proc logs` is the **exec-even
 processes the agent spawns, in order, each with its enforcement verdict when the session is
 enforcing. `sbx proc pending` lists, and decides, the `execve`s an `ask`-mode session has parked.
 `sbx proc allow`/`deny` persist an exec rule to a config file's [`[proc]`](../configuration/proc)
-list, and `sbx proc unallow`/`undeny` take a persisted one back out: the sibling of
-[`sbx net allow`/`deny`](net).
+list, or load it into a running session, and `sbx proc unallow`/`undeny` take one back out of either:
+the sibling of [`sbx net allow`/`deny`](net).
 
 To set the posture for a **single launch** without editing a config, use the one-shot
 [`--proc <mode>` / `SBX_PROC`](../configuration/overrides) override: e.g. `sbx run --proc off`
@@ -319,8 +319,8 @@ refuse (`deny`) an `execve` already parked; decide those with [`pending`](#pendi
 ## `unallow` / `undeny`
 
 ```
-sbx proc unallow <rule> [-l|--local|-g|--global] [-a|--app <name>]
-sbx proc undeny <rule> [-l|--local|-g|--global] [-a|--app <name>]
+sbx proc unallow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
+sbx proc undeny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
 ```
 
 Take one rule back out of the config file it was written to, in the vocabulary it was
@@ -358,14 +358,19 @@ difference from `sbx config rm proc.deny <rule>`, whose empty list is a delibera
 that the layer closes nothing.
 
 Read the result back with [`sbx config show`](config), **not** with [`rules`](#rules): that
-lists the live `--session` overlay and never the config layer these verbs edit. There is no
-`--session` form either, because the overlay takes rules and has no retraction: a live rule ends
-with its session, or with the time `--for` gave it.
+lists the live `--session` overlay, which holds no rule of a config file.
+
+`--session` takes the rule back from the running session(s) instead: one loaded with `--session`, or
+kept from an answer to a [pending exec](#pending). It writes nothing, and its scope and its exit codes
+are those of [`sbx net unallow --session`](net#sbx-net-unallow-undeny-and-unmute). The `<rule>` is
+written as [`rules`](#rules) lists it. The next exec is decided without it: under `ask`, a program it
+allowed parks again, and one it denied is decided by the config. A program started by then runs on.
 
 ```sh
 sbx proc unallow git                 # `git` parks again under an `ask` posture
 sbx proc undeny curl                 # stop blocking `curl`
 sbx proc undeny ssh -a claude-code   # from that app's own [proc] list
+sbx proc unallow git --session       # take a live allow back from this project's sessions
 ```
 
 ## `rules`

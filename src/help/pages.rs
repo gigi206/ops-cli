@@ -30,6 +30,13 @@ const EGRESS_SESSION_OPT: &str = "load the rule into the live overlay of the run
 /// programs alike.
 const HELD_FOR_OPT: &str = "with `--session`, hold the rule for this long (`90s`, `10m`, `1h`) instead of until the session ends. Given again, the time asked last counts; a rule already held until the session ends stays so";
 
+/// The `--session` option text of the verbs that take a rule back out: `net unallow`, `undeny` and
+/// `unmute`, `proc unallow` and `undeny`.
+const TAKE_BACK_OPT: &str = "take the rule back from the running session(s) instead of a config file (writes nothing, no re-trust): one loaded with `--session`, or kept from an answer with `--session`. Scopes to the current project by default";
+
+/// What `--all` does on a verb that takes a rule back from running sessions.
+const TAKE_BACK_ALL_OPT: &str = "with `--session`, take it back from every reachable session (all projects), not just the current one's";
+
 /// Every command and subcommand. Entries may be declared in any order — the renderer sorts
 /// both the top-level command list and each subcommand listing alphabetically.
 pub(super) const PAGES: &[Page] = &[
@@ -471,9 +478,9 @@ pub(super) const PAGES: &[Page] = &[
         options: &[],
         details: "The egress-policy surface. `rules` lists the effective allow/deny rules by source;\n\
             `groups` lists the reusable `[network.groups]` egress groups (referenced by `@<name>`) and\n\
-            resolves one to its entries; `allow`/`deny <rule>` persist a rule to config and\n\
-            `unallow`/`undeny` take one back out; `mute`/`unmute <rule>` add/remove a\n\
-            log-suppression (`dontaudit`) rule; `pending`\n\
+            resolves one to its entries; `allow`/`deny <rule>` persist a rule to config, or load it\n\
+            into running sessions with `--session`, and `unallow`/`undeny` take one back out of\n\
+            either; `mute`/`unmute <rule>` add/remove a log-suppression (`dontaudit`) rule; `pending`\n\
             lists and answers requests parked by the `ask` posture; `stats` reports the per-host\n\
             allow/deny/blocked decision counters launches recorded; `logs` is the live, per-request\n\
             egress log of a running session; and `live` is a `top`-style view of the egress tunnels\n\
@@ -492,7 +499,7 @@ pub(super) const PAGES: &[Page] = &[
             order, each with its enforcement verdict when the session is enforcing. `sbx proc pending`\n\
             lists — and decides — the execs an `ask`-mode session has parked. `sbx proc allow`/`deny`\n\
             persist an exec rule to a config file's `[proc]` list — or, with `--session`, load it into a\n\
-            running session live — and `sbx proc unallow`/`undeny` take a persisted one back out;\n\
+            running session live — and `sbx proc unallow`/`undeny` take one back out of either;\n\
             `sbx proc rules` lists those live rules (the sibling of `sbx net`).\n\
             \n\
             Enforcement is configured by `[proc]` (a trusted-only security field): `enforce` blocks a\n\
@@ -671,8 +678,8 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["proc", "unallow"],
-        synopsis: "sbx proc unallow <rule> [-l|--local|-g|--global] [-a|--app <name>]",
-        summary: "remove an allow rule from a config file's [proc] list (the inverse of `sbx proc allow`)",
+        synopsis: "sbx proc unallow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]",
+        summary: "remove an allow rule from a config file's [proc] list, or from running sessions with --session",
         options: &[
             (
                 "<rule>",
@@ -680,7 +687,12 @@ pub(super) const PAGES: &[Page] = &[
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
-            ("-a, --app <name>", "edit that app's `[app.<name>.proc]`"),
+            (
+                "-a, --app <name>",
+                "edit that app's `[app.<name>.proc]`; with `--session`, take it back from that app's session(s) alone",
+            ),
+            ("--session", TAKE_BACK_OPT),
+            ("--all", TAKE_BACK_ALL_OPT),
         ],
         details: "Removes an `allow` rule added by `sbx proc allow`. Idempotent: removing a rule that is\n\
             not there is a reported no-op, not an error. Editing the project config re-trusts it\n\
@@ -694,11 +706,13 @@ pub(super) const PAGES: &[Page] = &[
             state, so there is nothing to guard here.\n\
             \n\
             An emptied list is dropped rather than left as `allow = []`. Read the result back with\n\
-            `sbx config show`, not `sbx proc rules` — that lists the live `--session` overlay, never\n\
-            the config layer this verb edits.\n\
+            `sbx config show`, not `sbx proc rules` — that lists the live `--session` overlay, which\n\
+            holds no rule of a config file.\n\
             \n\
-            Config only: a rule loaded with `--session` cannot be un-loaded (the overlay takes rules\n\
-            and has no retraction). It ends with the session, or with the time `--for` gave it.",
+            `--session` takes the rule back from the running session(s) instead, as `sbx proc rules`\n\
+            lists it: the next exec is decided without it, so under `ask` the target parks again. A\n\
+            program started by then runs on. A session that was not holding the rule is a reported\n\
+            no-op. One on an older sbx takes no rule back, and the command exits 1.",
     },
     Page {
         path: &["proc", "deny"],
@@ -746,8 +760,8 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["proc", "undeny"],
-        synopsis: "sbx proc undeny <rule> [-l|--local|-g|--global] [-a|--app <name>]",
-        summary: "remove a deny rule from a config file's [proc] list (the inverse of `sbx proc deny`)",
+        synopsis: "sbx proc undeny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]",
+        summary: "remove a deny rule from a config file's [proc] list, or from running sessions with --session",
         options: &[
             (
                 "<rule>",
@@ -755,7 +769,12 @@ pub(super) const PAGES: &[Page] = &[
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
-            ("-a, --app <name>", "edit that app's `[app.<name>.proc]`"),
+            (
+                "-a, --app <name>",
+                "edit that app's `[app.<name>.proc]`; with `--session`, take it back from that app's session(s) alone",
+            ),
+            ("--session", TAKE_BACK_OPT),
+            ("--all", TAKE_BACK_ALL_OPT),
         ],
         details: "Removes a `deny` rule added by `sbx proc deny`. Idempotent: removing a rule that is not\n\
             there is a reported no-op, not an error. Editing the project config re-trusts it (only\n\
@@ -770,11 +789,13 @@ pub(super) const PAGES: &[Page] = &[
             enforcement off; it empties what enforcement acts on.\n\
             \n\
             An emptied list is dropped rather than left as `deny = []`. Read the result back with\n\
-            `sbx config show`, not `sbx proc rules` — that lists the live `--session` overlay, never\n\
-            the config layer this verb edits.\n\
+            `sbx config show`, not `sbx proc rules` — that lists the live `--session` overlay, which\n\
+            holds no rule of a config file.\n\
             \n\
-            Config only: a rule loaded with `--session` cannot be un-loaded (the overlay takes rules\n\
-            and has no retraction). It ends with the session, or with the time `--for` gave it.",
+            `--session` takes the rule back from the running session(s) instead, as `sbx proc rules`\n\
+            lists it: the next exec is decided by what the session was started with, and its other\n\
+            live rules. A session that was not holding the rule is a reported no-op. One on an older\n\
+            sbx takes no rule back, and the command exits 1.",
     },
     Page {
         path: &["proc", "rules"],
@@ -3338,8 +3359,8 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["net", "unallow"],
-        synopsis: "sbx net unallow <rule> [-l|--local|-g|--global] [-a|--app <name>]",
-        summary: "remove an allow rule from a config file (the inverse of `sbx net allow`)",
+        synopsis: "sbx net unallow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]",
+        summary: "remove an allow rule from a config file, or from running sessions with --session",
         options: &[
             (
                 "<rule>",
@@ -3347,7 +3368,12 @@ pub(super) const PAGES: &[Page] = &[
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
-            ("-a, --app <name>", "edit that app's `[app.<name>.network]`"),
+            (
+                "-a, --app <name>",
+                "edit that app's `[app.<name>.network]`; with `--session`, take it back from that app's session(s) alone",
+            ),
+            ("--session", TAKE_BACK_OPT),
+            ("--all", TAKE_BACK_ALL_OPT),
         ],
         details: "Removes an `allow` rule added by `sbx net allow`. Idempotent: removing a rule that is not\n\
             present is a reported no-op, not an error. Editing the project config re-trusts it (only\n\
@@ -3363,8 +3389,12 @@ pub(super) const PAGES: &[Page] = &[
             back. This is the one visible difference from `sbx config rm network.allow <rule>`,\n\
             which keeps the empty list to state that this layer closes nothing.\n\
             \n\
-            Config only: a rule loaded with `--session` cannot be un-loaded (the live overlay takes\n\
-            rules and has no retraction). It ends with the session, or with the time `--for` gave it.",
+            `--session` takes the rule back from the running session(s) instead, as `sbx net rules\n\
+            --source session` lists it. Their next request is decided without it: by what the session\n\
+            was started with, and its other live rules. What the rule let through is not cut: a tunnel\n\
+            (`tcp://`), a WebSocket or a long answer opened by then runs on until one side ends it. A\n\
+            session that was not holding the rule is a reported no-op. One on an older sbx takes no\n\
+            rule back, and the command exits 1.",
     },
     Page {
         path: &["net", "deny"],
@@ -3402,8 +3432,8 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["net", "undeny"],
-        synopsis: "sbx net undeny <rule> [-l|--local|-g|--global] [-a|--app <name>]",
-        summary: "remove a deny rule from a config file (the inverse of `sbx net deny`)",
+        synopsis: "sbx net undeny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]",
+        summary: "remove a deny rule from a config file, or from running sessions with --session",
         options: &[
             (
                 "<rule>",
@@ -3411,7 +3441,12 @@ pub(super) const PAGES: &[Page] = &[
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
-            ("-a, --app <name>", "edit that app's `[app.<name>.network]`"),
+            (
+                "-a, --app <name>",
+                "edit that app's `[app.<name>.network]`; with `--session`, take it back from that app's session(s) alone",
+            ),
+            ("--session", TAKE_BACK_OPT),
+            ("--all", TAKE_BACK_ALL_OPT),
         ],
         details: "Removes a `deny` rule added by `sbx net deny`. Idempotent: removing a rule that is not\n\
             present is a reported no-op, not an error. Editing the project config re-trusts it (only\n\
@@ -3429,8 +3464,11 @@ pub(super) const PAGES: &[Page] = &[
             back. This is the one visible difference from `sbx config rm network.deny <rule>`, which\n\
             keeps the empty list to state that this layer closes nothing.\n\
             \n\
-            Config only: a rule loaded with `--session` cannot be un-loaded (the live overlay takes\n\
-            rules and has no retraction). It ends with the session, or with the time `--for` gave it.",
+            `--session` takes the rule back from the running session(s) instead, as `sbx net rules\n\
+            --source session` lists it. Their next request is decided without it, so a host the\n\
+            session was started with a right to reach is reached again. A session that was not holding\n\
+            the rule is a reported no-op. One on an older sbx takes no rule back, and the command exits\n\
+            1.",
     },
     Page {
         path: &["net", "mute"],
@@ -3470,8 +3508,7 @@ pub(super) const PAGES: &[Page] = &[
             `--session` instead loads the mute into the **live overlay** of the running session(s),\n\
             which the proxy folds into its effective policy — so it quiets the log immediately, on\n\
             any filtering-posture session. It writes no file (no re-trust) and dies with the session;\n\
-            scope it with `-a <app>`/`--all`. A live mute is not un-loaded by `unmute` (it is a\n\
-            log filter with no counter-verdict) — it simply ends with the session.\n\
+            scope it with `-a <app>`/`--all`, and take it back with `sbx net unmute --session`.\n\
             \n\
             A mute quiets both surfaces a denied request reaches — its log line and its desktop\n\
             notification — but only for a `deny`. A security-guard `blocked` (a refused credential\n\
@@ -3483,8 +3520,8 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["net", "unmute"],
-        synopsis: "sbx net unmute <rule> [-l|--local|-g|--global] [-a|--app <name>]",
-        summary: "remove a mute rule from a config file (the inverse of `sbx net mute`)",
+        synopsis: "sbx net unmute <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]",
+        summary: "remove a mute rule from a config file, or from running sessions with --session",
         options: &[
             (
                 "<rule>",
@@ -3492,12 +3529,22 @@ pub(super) const PAGES: &[Page] = &[
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
-            ("-a, --app <name>", "edit that app's `[app.<name>.network]`"),
+            (
+                "-a, --app <name>",
+                "edit that app's `[app.<name>.network]`; with `--session`, take it back from that app's session(s) alone",
+            ),
+            ("--session", TAKE_BACK_OPT),
+            ("--all", TAKE_BACK_ALL_OPT),
         ],
         details: "Removes a `mute` rule added by `sbx net mute`. Idempotent: unmuting a rule that is not\n\
             present is a reported no-op, not an error. Editing the project config re-trusts it (only\n\
             when something actually changed); the global config and app profiles are trusted by\n\
-            location.",
+            location.\n\
+            \n\
+            `--session` takes the rule back from the running session(s) instead, as `sbx net rules\n\
+            --source session` lists it: the refusals that follow are listed again, and the ones muted\n\
+            by then stay behind `sbx net logs --all`. A session that was not holding the rule is a\n\
+            reported no-op. One on an older sbx takes no rule back, and the command exits 1.",
     },
     Page {
         path: &["net", "pending"],

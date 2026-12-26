@@ -459,10 +459,10 @@ label.button:has(:focus-visible) { outline: 2px solid var(--ink); outline-offset
 .facts { display: grid; grid-template-columns: 5.5rem 1fr; gap: 0.25rem 1rem; margin: 0; }
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
-.given li { display: flex; gap: 0.6rem; padding: 0.15rem 0; }
+.given li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.6rem; padding: 0.15rem 0; }
 .given code { color: var(--ink); overflow-wrap: anywhere; }
 .given:not(.flows) span { white-space: nowrap; }
-.flows li { flex-wrap: wrap; gap: 0 0.75rem; }
+.flows li { gap: 0 0.75rem; }
 .flows span { color: var(--muted); font-variant-numeric: tabular-nums; }
 .entry > summary a { color: var(--waiting-strong); font-weight: 600; font-size: 0.9rem; }
 .diff { background: var(--stone); color: var(--stone-ink); border-radius: var(--radius); max-height: 32rem; margin-top: 0.6rem; }

@@ -12,13 +12,14 @@ use std::process::ExitCode;
 use crate::{
     ALL_NEEDS_SESSION, FOR_NEEDS_SESSION, SESSION_IGNORES_FILE_SCOPE, admit_egress_rule,
     already_held, config_cwd, egress_dir_or_fail, fold_app_overlay, held_for, in_scope,
-    net_mode_word, pending_session_context, persist_egress_rule, removal_takes_no_session_flags,
-    report_rule_write, session_scope_pids, split_for_flag, split_one_rule, split_session_flags,
+    net_mode_word, pending_session_context, persist_egress_rule, report_rule_write,
+    session_scope_pids, split_for_flag, split_one_rule, split_session_flags,
 };
 use crate::{config, diag, sandbox, style};
 use sandbox::given::Held;
 
 use super::write_session_header;
+use crate::cli::take_back::{self, Removal, TakeBack};
 
 /// `sbx net rules [--source config|builtin|session] [--filter <substr>] [--json]`: list the effective
 /// egress rules, each tagged by source, optionally filtered. Reflects the trust gate (an untrusted
@@ -533,9 +534,8 @@ pub(super) fn net_add_rule(list: config::manage::EgressList, args: &[OsString]) 
 /// rule from a config file — the inverse of `sbx net allow|deny|mute`, so a rule is undone with the
 /// vocabulary it was written in. Idempotent (removing a rule that is not there is a reported no-op,
 /// not an error); a project `.sbx.toml` write is trust-gated and re-trusted exactly like the add
-/// path. There is no `--session` form on any of the three: the live overlay only takes rules
-/// (`inject_rule` has no retraction), so an overlay rule ends with the session, or with the time it was
-/// given, rather than being un-loaded, and a session-scope flag is refused rather than silently ignored.
+/// path. `--session` takes it back from the running sessions that were given it instead
+/// ([`net_retract_session`]).
 ///
 /// The posture is deliberately left alone. `sbx net allow` sets one because a rule without it
 /// decides nothing; taking the rule back out cannot leave that inert state behind, so removing the
@@ -543,14 +543,11 @@ pub(super) fn net_add_rule(list: config::manage::EgressList, args: &[OsString]) 
 /// stricter than what was there before, never looser.
 pub(super) fn net_remove_rule(list: config::manage::EgressList, args: &[OsString]) -> ExitCode {
     let (verb, _) = removal_words(list);
-    if args
-        .iter()
-        .any(|a| matches!(a.to_str(), Some("--session") | Some("--all")))
-    {
-        diag::error(&removal_takes_no_session_flags("net", verb));
-        return ExitCode::from(2);
-    }
-    let (parsed, rule) = match split_one_rule("net", verb, args) {
+    let Removal {
+        scope: parsed,
+        rule,
+        from,
+    } = match take_back::removal("net", verb, args) {
         Ok(v) => v,
         Err(code) => return code,
     };
@@ -558,6 +555,9 @@ pub(super) fn net_remove_rule(list: config::manage::EgressList, args: &[OsString
         Ok(d) => d,
         Err(code) => return code,
     };
+    if let take_back::From::Sessions { all } = from {
+        return net_retract_session(list, &rule, all, parsed.app.as_deref(), &cwd);
+    }
     report_rule_write(persist_egress_removal(
         list,
         &rule,
@@ -565,6 +565,37 @@ pub(super) fn net_remove_rule(list: config::manage::EgressList, args: &[OsString
         parsed.app.as_deref(),
         &cwd,
     ))
+}
+
+/// `sbx net unallow|undeny|unmute <rule> --session [-a <app>] [--all]`: have the running session(s) in
+/// scope, as [`net_inject_session`] scopes them, let go of a rule they were given, by `--session` or
+/// by the answer to a request. Their next request is decided without it; what it let through runs on.
+///
+/// The rule is not validated, as a config file's is not on its way out: the text a session lists may
+/// be one no rule could be written as, and one it does not hold is reported as such.
+fn net_retract_session(
+    list: config::manage::EgressList,
+    rule: &str,
+    all: bool,
+    app: Option<&str>,
+    cwd: &Path,
+) -> ExitCode {
+    use sandbox::control;
+    let data_dir = match egress_dir_or_fail() {
+        Ok(d) => d,
+        Err(code) => return code,
+    };
+    let asked = TakeBack {
+        noun: removal_words(list).1,
+        rule,
+        all,
+        app,
+        cwd,
+        holding: "egress filtering",
+    };
+    take_back::take_back(&asked, &data_dir, control::session_pids(&data_dir), |pid| {
+        control::retract_rule(&data_dir, pid, list.into(), rule)
+    })
 }
 
 /// `sbx net allow|deny <rule> --session [--for <time>] [-a <app>] [--all]`: load a rule into the
@@ -773,18 +804,14 @@ fn inject_shortfall(
         ));
     }
     for (pid, e) in unread {
-        errors.push(crate::cli::unread_load(*pid, e));
+        errors.push(crate::cli::unread_rule(*pid, "load", e));
     }
     if !loaded.is_empty() || !kept.is_empty() {
         return (errors, None);
     }
     // Nothing took the rule: no session with egress filtering is running in scope.
     if refused.is_empty() && unconfirmed.is_empty() && unread.is_empty() {
-        let scope = match (app, all) {
-            (Some(a), _) => format!("app `{a}`"),
-            (None, true) => "any session".to_string(),
-            (None, false) => "this project".to_string(),
-        };
+        let scope = crate::cli::session_scope_named(app, all);
         errors.push(format!(
             "sbx: no reachable session with egress filtering for {scope} — nothing to load the \
              rule into."
@@ -1017,6 +1044,34 @@ mod tests {
             let _ = (&poke).write_all(b"QUIT\n");
         }
         session.join().expect("the stand-in session thread")
+    }
+
+    /// Each removal verb has the sessions in scope let go of its own kind of rule, and a config file
+    /// is left alone.
+    #[test]
+    fn a_removal_verb_takes_a_rule_back_from_the_sessions() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        use config::manage::EgressList;
+
+        let _lock = env_lock();
+        for (list, sent, reply, code) in [
+            (EgressList::Allow, "FORGET ALLOW a.test", "ok", 0),
+            (EgressList::Deny, "FORGET DENY a.test", "ok not-held", 0),
+            (EgressList::Mute, "FORGET MUTE a.test", "err bad-request", 1),
+            (EgressList::Deny, "FORGET DENY a.test", "err unconfirmed", 2),
+        ] {
+            let data = TmpDir::new();
+            let _data_var = EnvVar::set("SBX_DATA_DIR", data.path());
+            let (socket, session) = stand_in_session(data.path(), 424_295, reply.to_string());
+            let args = ["a.test", "--session", "--all"].map(OsString::from);
+            let got = net_remove_rule(list, &args);
+            assert_eq!(received(&socket, session), sent);
+            assert_eq!(
+                format!("{got:?}"),
+                format!("{:?}", ExitCode::from(code)),
+                "{reply}"
+            );
+        }
     }
 
     /// A `--session` rule that a session's proxy did not confirm exits 2, so a script does not go

@@ -38,6 +38,10 @@ mod volume;
 mod waiting;
 mod written;
 
+/// A session in a data directory of its own, for the tests of what reads one.
+#[cfg(test)]
+pub(crate) use live::tests::Machine;
+
 use std::io::{BufRead as _, IsTerminal as _};
 use std::net::TcpStream;
 use std::path::PathBuf;

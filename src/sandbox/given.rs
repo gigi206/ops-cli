@@ -69,6 +69,39 @@ pub(crate) fn asked(body: &str) -> Option<(Held, &str)> {
 /// time asked for changed nothing.
 pub(crate) const KEPT: &str = "ok kept";
 
+/// What starts the line that has a session let go of a rule it was given: `FORGET ALLOW <rule>`.
+pub(crate) const FORGET: &str = "FORGET ";
+
+/// A session's answer to [`FORGET`] when it was not holding the rule: there was nothing to let go of.
+pub(crate) const NOT_HELD: &str = "ok not-held";
+
+/// What became of a rule a session was asked to let go of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LetGo {
+    /// It no longer decides there.
+    Done,
+    /// The session was not holding it: one it never had, or whose time was over.
+    NotHeld,
+    /// What filters its network did not confirm that it let go of it. The session goes on holding it.
+    Unconfirmed,
+    /// The session did not take the request: it runs an sbx whose sessions let go of no rule, or it
+    /// cannot read this one.
+    Refused,
+}
+
+impl LetGo {
+    /// Read the line a session answers [`FORGET`] with. `unconfirmed` is the one that says its
+    /// network did not confirm it, on the plane that has one.
+    pub(crate) fn read(line: &str, unconfirmed: Option<&str>) -> LetGo {
+        match line {
+            "ok" => LetGo::Done,
+            NOT_HELD => LetGo::NotHeld,
+            _ if unconfirmed == Some(line) => LetGo::Unconfirmed,
+            _ => LetGo::Refused,
+        }
+    }
+}
+
 /// The line that says how long the rule listed on the next one is still held, in seconds. A line of
 /// its own, so a reader that does not know it lists the rule all the same.
 pub(crate) const LEFT: &str = "left=";
@@ -160,6 +193,15 @@ impl<R: PartialEq> Given<R> {
         }
         (held, true)
     }
+
+    /// Let go of the rule `is` tells, however it was held, and say whether it was in force.
+    pub(crate) fn release(&mut self, is: impl Fn(&R) -> bool) -> bool {
+        let in_force = self.in_force().any(&is);
+        self.session.retain(|held| !is(held));
+        self.timed
+            .retain(|(held, until)| !is(held) && until.left().is_some());
+        in_force
+    }
 }
 
 impl<R> Given<R> {
@@ -248,6 +290,45 @@ pub(crate) mod tests {
             assert_eq!(given.hold("a", held), (Held::Session, false));
             assert_eq!(listed(&given), [("a", false)]);
         }
+    }
+
+    /// A rule let go of decides nothing more, however it was held, and leaves the others as they
+    /// are. One whose time was over was not in force, which is what is said of one never held.
+    #[test]
+    fn a_rule_let_go_of_is_held_no_more() {
+        let mut given = Given::default();
+        given.hold("session", Held::Session);
+        given.hold("timed", HOUR);
+        given.hold("other", HOUR);
+        given.hold("over", OVER);
+        for (rule, was) in [
+            ("session", true),
+            ("timed", true),
+            ("over", false),
+            ("never", false),
+        ] {
+            assert_eq!(given.release(|held| *held == rule), was, "{rule}");
+            assert!(!given.release(|held| *held == rule), "{rule} a second time");
+        }
+        assert_eq!(listed(&given), [("other", true)]);
+        assert_eq!(given.timed.len(), 1, "what is over is not kept");
+        assert_eq!(given.hold("session", HOUR), (HOUR, true), "held anew");
+    }
+
+    /// Every answer a session gives is told apart, one of an older sbx being a refusal.
+    #[test]
+    fn what_became_of_a_rule_is_read_from_the_answer() {
+        let unconfirmed = "err unconfirmed";
+        for (line, read) in [
+            ("ok", LetGo::Done),
+            (NOT_HELD, LetGo::NotHeld),
+            (unconfirmed, LetGo::Unconfirmed),
+            ("err bad-request", LetGo::Refused),
+            ("", LetGo::Refused),
+        ] {
+            assert_eq!(LetGo::read(line, Some(unconfirmed)), read, "{line}");
+        }
+        assert_eq!(LetGo::read(unconfirmed, None), LetGo::Refused);
     }
 
     #[test]

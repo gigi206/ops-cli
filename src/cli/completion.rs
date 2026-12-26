@@ -25,7 +25,7 @@
 //! and is left to the shell, so `sbx run -- ls <TAB>` never shows sbx's verbs.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::plugins::stores;
@@ -343,6 +343,15 @@ enum ValueKind {
         /// The app the line names, whose overlay the removal would edit.
         app: Option<String>,
     },
+    /// A rule the running sessions in scope were given, for the verb that has them let go of one
+    /// (`--session`).
+    SessionRules {
+        which: RuleList,
+        /// The app the line narrows the sessions to.
+        app: Option<String>,
+        /// Those of every project, and not of the one the line is typed in alone (`--all`).
+        all: bool,
+    },
     /// A fixed set of words the grammar spells out.
     Literal(Vec<String>),
     /// A path the shell completes for itself (see [`FILES`]).
@@ -410,6 +419,59 @@ fn rule_files(app: Option<&str>) -> Vec<(PathBuf, Option<&str>)> {
         out.push((path, None));
     }
     out
+}
+
+/// The rules the running sessions in scope were given, each asked on a glance budget: the ones
+/// `--session` can have them let go of.
+fn session_rules(
+    data_dir: &Path,
+    which: RuleList,
+    app: Option<&str>,
+    all: bool,
+) -> Vec<(String, String)> {
+    use crate::sandbox::{control, project_identity};
+    let Ok(sessions) = session::Registry::at(data_dir).live() else {
+        return Vec::new();
+    };
+    let here = std::env::current_dir()
+        .and_then(|cwd| project_identity(&cwd))
+        .map(|(_, project)| project)
+        .ok();
+    let in_scope = |s: &session::Session| {
+        (all || here.as_deref() == Some(s.project.as_path()))
+            && app.is_none_or(|app| s.app() == Some(app))
+    };
+    let asks = sessions
+        .into_iter()
+        .filter(in_scope)
+        .map(|s| {
+            let data_dir = data_dir.to_path_buf();
+            Box::new(move || match which {
+                RuleList::Egress(list) => {
+                    let kind = control::ManualKind::from(list);
+                    control::query_manual_within(&data_dir, s.pid, proc_control::GLANCE_TIMEOUT)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|row| row.kind == kind)
+                        .map(|row| (row.rule, String::new()))
+                        .collect()
+                }
+                RuleList::Proc(list) => {
+                    let verdict = list.key();
+                    let socket = proc_control::proc_control_socket(&data_dir, s.pid);
+                    proc_control::read_overlay_rules_within(&socket, proc_control::GLANCE_TIMEOUT)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|row| row.verdict == verdict)
+                        .map(|row| (row.rule, String::new()))
+                        .collect()
+                }
+                // A session is given no mask.
+                RuleList::Fs(_) => Vec::new(),
+            }) as Ask<(String, String)>
+        })
+        .collect();
+    asked_at_once(asks, proc_control::GLANCE_TIMEOUT)
 }
 
 /// The candidates of a value position, filtered by the prefix typed so far.
@@ -640,6 +702,14 @@ fn registry_values(kind: &ValueKind) -> Vec<(String, String)> {
                 })
                 .collect();
             out.extend(asked_at_once(asks, proc_control::GLANCE_TIMEOUT));
+        }
+        SessionRules { which, app, all } => {
+            out.extend(session_rules(
+                layout.data_dir(),
+                *which,
+                app.as_deref(),
+                *all,
+            ));
         }
         // These name no registry — `value_candidates` answers them without coming here.
         // Answering nothing rather than panicking is what keeps the promise above: a panic
@@ -1185,9 +1255,19 @@ fn cursor_value_kind(path: &[&str], before: &[String]) -> Option<ValueKind> {
     // `the_forms_that_meet_at_a_position_agree_on_what_it_takes` holds across the table.
     let name = value?;
     let kind = kind_of_metavar(name, path);
-    // A removal reads the rules of the scope it would edit, which the line's `--app` names.
+    // A removal reads the rules of the scope it would edit, which the line's `--app` names, or the
+    // ones the running sessions hold with `--session`.
     if let Some(ValueKind::Rules { which, .. }) = kind {
-        return Some(ValueKind::Rules { which, app });
+        let flags = before.split(|word| word == "--").next().unwrap_or_default();
+        let given = |flag: &str| flags.iter().any(|word| word == flag);
+        return Some(match (which, given("--session")) {
+            (RuleList::Egress(_) | RuleList::Proc(_), true) => ValueKind::SessionRules {
+                which,
+                app,
+                all: given("--all"),
+            },
+            _ => ValueKind::Rules { which, app },
+        });
     }
     // A `config` verb reads its keys in the file its scope flags name.
     if let Some(ValueKind::ConfigKeys { verb, .. }) = kind {
@@ -2360,6 +2440,68 @@ mod tests {
         );
         // The add verb takes a rule that is *not* there yet, so it offers none of them.
         assert!(!names_at(&["net", "allow"], "").contains(&"api.example.com".to_string()));
+    }
+
+    /// With `--session`, a removal offers the rules the running sessions hold, each verb those of its
+    /// own list, and the ones of the config file no more: a session cannot let go of them.
+    #[test]
+    fn a_removal_from_a_session_completes_the_rules_it_was_given() {
+        use crate::sandbox::control::{self, Verdict};
+        use crate::sandbox::given::Held;
+        use crate::web::Machine;
+        let _lock = env_lock();
+        let config = TmpDir::new();
+        std::fs::create_dir_all(config.join("sbx")).unwrap();
+        std::fs::write(
+            config.join("sbx").join("sbx.toml"),
+            "[network]\nmode = \"deny\"\nallow = [\"written.test\"]\n",
+        )
+        .unwrap();
+        let _config_home = EnvVar::set("XDG_CONFIG_HOME", config.path());
+        let machine = Machine::new();
+        let data = machine.data.path();
+        let _data_dir = EnvVar::set("SBX_DATA_DIR", data);
+        let me = std::process::id();
+        for (verdict, rule) in [(Verdict::Allow, "given.test"), (Verdict::Deny, "no.test")] {
+            control::inject_rule(data, me, verdict, rule, Held::Session).unwrap();
+        }
+        control::inject_mute(data, me, "quiet.test").unwrap();
+        machine
+            .overlay
+            .remember(crate::proc_policy::Verdict::Deny, "curl", Held::Session);
+
+        // The session is one of another project than the working directory.
+        let all = ["--session", "--all"];
+        for (path, offers) in [
+            (["net", "unallow"], &["https://given.test"][..]),
+            (["net", "undeny"], &["https://no.test"]),
+            (["net", "unmute"], &["https://quiet.test"]),
+            (["proc", "unallow"], &[]),
+            (["proc", "undeny"], &["curl"]),
+        ] {
+            assert_eq!(names_at_with(&path, &all, ""), offers, "{path:?}");
+            assert_eq!(
+                names_at_with(&path, &["--session"], ""),
+                [""; 0],
+                "{path:?}"
+            );
+        }
+        let of =
+            |app: &str| names_at_with(&["net", "unallow"], &["--session", "--all", "-a", app], "");
+        assert_eq!(of("demo"), ["https://given.test"]);
+        assert_eq!(of("other"), [""; 0]);
+        // `--` ends the flags, and what follows it is the rule.
+        assert_eq!(
+            cursor_value_kind(&["net", "unallow"], &words(&["--session", "--"])),
+            Some(ValueKind::SessionRules {
+                which: RuleList::Egress(config::manage::EgressList::Allow),
+                app: None,
+                all: false,
+            })
+        );
+        let written = names_at(&["net", "unallow"], "");
+        assert!(written.contains(&"written.test".to_string()), "{written:?}");
+        assert!(!written.contains(&"https://given.test".to_string()));
     }
 
     /// `net pending allow|deny <TAB>` offers the network requests parked for an answer, read from

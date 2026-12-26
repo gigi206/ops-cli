@@ -43,6 +43,14 @@ impl OverlayInner {
     fn has_rules(&self) -> bool {
         !self.allow.is_empty() || !self.deny.is_empty()
     }
+
+    /// The rules of one verdict: the deny list for a `Deny`, else the allow list.
+    fn given(&mut self, verdict: Verdict) -> &mut Given<ProcRule> {
+        match verdict {
+            Verdict::Deny => &mut self.deny,
+            _ => &mut self.allow,
+        }
+    }
 }
 
 impl ProcOverlay {
@@ -62,13 +70,16 @@ impl ProcOverlay {
     /// the exact raw string, and say how it is held then ([`Given::hold`]).
     pub(crate) fn remember(&self, verdict: Verdict, rule: &str, held: Held) -> Held {
         let rule = ProcRule::new(rule);
-        let mut g = write_locked(&self.inner);
-        let given = if verdict == Verdict::Deny {
-            &mut g.deny
-        } else {
-            &mut g.allow
-        };
-        given.hold(rule, held).0
+        write_locked(&self.inner).given(verdict).hold(rule, held).0
+    }
+
+    /// Take a rule out of the overlay, matched on the exact raw string, and say whether it was in
+    /// force. The next start is decided without it.
+    pub(crate) fn forget(&self, verdict: Verdict, rule: &str) -> bool {
+        let rule = ProcRule::new(rule);
+        write_locked(&self.inner)
+            .given(verdict)
+            .release(|held| *held == rule)
     }
 
     /// Decide an exec target with the current overlay folded onto `base` (a short read-lock held for
