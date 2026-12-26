@@ -111,79 +111,206 @@ pub(super) fn plan(launches: &Launches, allow: bool, asked: &Asked) -> Json {
 
 /// [`plan`], with why there is none as an error.
 fn planned(launches: &Launches, allow: bool, asked: &Asked) -> Result<Json, Unsaved> {
-    let Launches { project, app, .. } = *launches;
-    let Some(named) = project.to_str() else {
-        return Err(Unsaved::because(
-            "the path of its project is not text, and no trust can be recorded for it",
-        ));
-    };
-    let found = api::find(&Target::Project, project)
-        .map_err(|refused| Unsaved::because(refused.why().unwrap_or_default()))?;
-    let file = found.place.file.as_path();
-    if let Some(why) = &found.untrusted_write {
-        return Err(Unsaved {
-            why: format!("{}: {why}", shown(file)),
-            at: json!({ "trust": true }),
-            by: None,
-        });
-    }
-
-    let over = |text: &str| {
-        config::load_as(project, text.as_bytes(), TrustState::Trusted)
-            .map_err(|why| Unsaved::because(format!("{}: {why}", shown(file))))
-    };
-    let layers = over(&found.text)?;
-    if let Some(name) = app.filter(|name| !layers.apps.contains_key(*name)) {
-        return Err(Unsaved::because(format!(
-            "no app is named `{}` any more",
-            diag::visible(name)
-        )));
-    }
-    let now = at_launch(layers.clone(), app);
-    if let Some(stop) = now.refusals.first() {
-        return Err(Unsaved::because(format!("a launch there stops: {stop}")));
-    }
-    if asked.decided(&now, allow) {
-        let mut already = json!({ "already": true });
-        if let Some(rule) = asked.allowed_by(&now) {
-            already["rule"] = rule.into();
+    let ground = Ground::of(launches)?;
+    Ok(match ground.laid(&ground.now, allow, asked)? {
+        Laid::Already(by) => already(by),
+        Laid::With { rule, after, notes } => {
+            let mut plan = ground.outcome(&after.text, notes);
+            plan["rule"] = json!(rule);
+            plan
         }
-        return Ok(already);
-    }
+    })
+}
 
-    // The app's own table first, which reaches the fewest launches.
-    let tables = app.map(Some).into_iter().chain([None]);
-    let mut refused = None;
-    for (table, rule) in tables.flat_map(|table| asked.rules(allow).map(move |rule| (table, rule)))
-    {
-        let text = match asked.laid(file, &found.text, table, allow, &rule, project) {
-            Ok(text) => text,
-            Err(why) => {
-                refused.get_or_insert(why);
-                continue;
+/// The answer where the launches do it already, with the `allow` rule that has them, if one does.
+fn already(by: Option<String>) -> Json {
+    let mut already = json!({ "already": true });
+    if let Some(rule) = by {
+        already["rule"] = rule.into();
+    }
+    already
+}
+
+/// For each of `asked`, the rule that has `launches` allow it, that they already do, or why none is
+/// offered; or why no rule can be written there at all.
+pub(super) fn rules_for<'a>(
+    launches: &Launches,
+    asked: impl Iterator<Item = &'a Asked>,
+) -> Result<Vec<Json>, Json> {
+    let ground = Ground::of(launches).map_err(Unsaved::json)?;
+    let found = |asked| match ground.laid(&ground.now, true, asked) {
+        Ok(Laid::Already(by)) => already(by),
+        Ok(Laid::With { rule, .. }) => json!({ "rule": rule }),
+        Err(why) => why.json(),
+    };
+    Ok(asked.map(found).collect())
+}
+
+/// The rules that have `launches` allow all that was `asked`, and what writing them at once would do;
+/// that they already do; or why none are offered.
+pub(super) fn plan_all(launches: &Launches, asked: &[Asked]) -> Json {
+    planned_all(launches, asked).unwrap_or_else(Unsaved::json)
+}
+
+/// [`plan_all`], with why there are none as an error. Each rule is laid onto the text the ones before
+/// it gave, and what they give together is held to what one of them is held to alone.
+fn planned_all(launches: &Launches, asked: &[Asked]) -> Result<Json, Unsaved> {
+    let ground = Ground::of(launches)?;
+    let mut last = None;
+    let mut rules = Vec::new();
+    let mut said: Vec<String> = Vec::new();
+    for one in asked {
+        let at = last.as_deref().unwrap_or(&ground.now);
+        if let Laid::With { rule, after, notes } = ground.laid(at, true, one)? {
+            rules.push(rule);
+            for note in notes {
+                if !said.contains(&note) {
+                    said.push(note);
+                }
             }
-        };
-        let after = at_launch(over(&text)?, app);
-        if !asked.decided(&after, allow) || !asked.keeps(&now, &after) {
-            continue;
+            last = Some(after);
         }
-        let was = match &found.read {
+    }
+    let Some(after) = last else {
+        return Ok(already(None));
+    };
+    let stands = |one: &Asked| {
+        one.decided(&after.policy, true) && one.keeps(&ground.now.policy, &after.policy)
+    };
+    if !asked.iter().all(stands) {
+        return Err(Unsaved::because(
+            "these rules do not all hold once they are written together",
+        ));
+    }
+    let mut plan = ground.outcome(&after.text, said);
+    plan["rules"] = json!(rules);
+    Ok(plan)
+}
+
+/// The config of a project a rule can be written in, as it was found, and what its launches run
+/// under.
+struct Ground<'a> {
+    launches: &'a Launches<'a>,
+    named: &'a str,
+    found: api::Found,
+    now: Under,
+}
+
+/// What the launches run under with `text` in the config of their project.
+struct Under {
+    text: String,
+    layers: Resolved,
+    policy: Resolved,
+}
+
+/// What has the launches answer as asked.
+enum Laid {
+    /// They do, by this `allow` rule where one lets all of it through.
+    Already(Option<String>),
+    /// They do `after` this rule is written.
+    With {
+        rule: String,
+        after: Box<Under>,
+        notes: Vec<String>,
+    },
+}
+
+impl<'a> Ground<'a> {
+    fn of(launches: &'a Launches<'a>) -> Result<Self, Unsaved> {
+        let Launches { project, app, .. } = *launches;
+        let Some(named) = project.to_str() else {
+            return Err(Unsaved::because(
+                "the path of its project is not text, and no trust can be recorded for it",
+            ));
+        };
+        let found = api::find(&Target::Project, project)
+            .map_err(|refused| Unsaved::because(refused.why().unwrap_or_default()))?;
+        if let Some(why) = &found.untrusted_write {
+            return Err(Unsaved {
+                why: format!("{}: {why}", shown(&found.place.file)),
+                at: json!({ "trust": true }),
+                by: None,
+            });
+        }
+        let now = under(launches, &found.place.file, found.text.clone())?;
+        if let Some(name) = app.filter(|name| !now.layers.apps.contains_key(*name)) {
+            return Err(Unsaved::because(format!(
+                "no app is named `{}` any more",
+                diag::visible(name)
+            )));
+        }
+        if let Some(stop) = now.policy.refusals.first() {
+            return Err(Unsaved::because(format!("a launch there stops: {stop}")));
+        }
+        Ok(Ground {
+            launches,
+            named,
+            found,
+            now,
+        })
+    }
+
+    /// The first rule that, written over `at`, has the launches answer `asked` with `allow`.
+    fn laid(&self, at: &Under, allow: bool, asked: &Asked) -> Result<Laid, Unsaved> {
+        let Launches { project, app, .. } = *self.launches;
+        let file = self.found.place.file.as_path();
+        if asked.decided(&at.policy, allow) {
+            return Ok(Laid::Already(asked.allowed_by(&at.policy)));
+        }
+        // The app's own table first, which reaches the fewest launches.
+        let tables = app.map(Some).into_iter().chain([None]);
+        let mut refused = None;
+        for (table, rule) in
+            tables.flat_map(|table| asked.rules(allow).map(move |rule| (table, rule)))
+        {
+            let text = match asked.laid(file, &at.text, table, allow, &rule, project) {
+                Ok(text) => text,
+                Err(why) => {
+                    refused.get_or_insert(why);
+                    continue;
+                }
+            };
+            let after = under(self.launches, file, text)?;
+            if asked.decided(&after.policy, allow) && asked.keeps(&at.policy, &after.policy) {
+                let whole = app.is_some() && table.is_none();
+                let notes = asked.notes(self.launches, &at.policy, &rule, whole);
+                let after = Box::new(after);
+                return Ok(Laid::With { rule, after, notes });
+            }
+        }
+        Err(asked.unsaved(&at.layers, &at.policy, app, allow, refused))
+    }
+
+    /// What writing `text` would do, with `notes` about the rules it holds.
+    fn outcome(&self, text: &str, notes: Vec<String>) -> Json {
+        let file = self.found.place.file.as_path();
+        let was = match &self.found.read {
             ConfigRead::Absent => Err(std::io::ErrorKind::NotFound.into()),
             read => Ok(read.bytes().to_vec()),
         };
-        let mut plan = api::outcome(project, &found, &text);
-        let mut notes = LayersBelow::over(file, &was).replaced(&text);
-        notes.extend(asked.notes(launches, &now, &rule, app.is_some() && table.is_none()));
+        let mut plan = api::outcome(self.launches.project, &self.found, text);
+        let below = LayersBelow::over(file, &was).replaced(text);
         if let Some(held) = plan["notes"].as_array_mut() {
-            held.extend(notes.into_iter().map(|note| json!(diag::visible(&note))));
+            let notes = below.into_iter().chain(notes);
+            held.extend(notes.map(|note| json!(diag::visible(&note))));
         }
-        plan["rule"] = json!(rule);
-        plan["project"] = json!(named);
+        plan["project"] = json!(self.named);
         plan["path"] = json!(shown(file));
-        plan["base"] = json!(found.base);
-        return Ok(plan);
+        plan["base"] = json!(self.found.base);
+        plan
     }
-    Err(asked.unsaved(&layers, &now, app, allow, refused))
+}
+
+/// What `launches` run under with `text` in `file`, the config of their project.
+fn under(launches: &Launches, file: &Path, text: String) -> Result<Under, Unsaved> {
+    let layers = config::load_as(launches.project, text.as_bytes(), TrustState::Trusted)
+        .map_err(|why| Unsaved::because(format!("{}: {why}", shown(file))))?;
+    let policy = at_launch(layers.clone(), launches.app);
+    Ok(Under {
+        text,
+        layers,
+        policy,
+    })
 }
 
 /// What a launch of `app` runs under, with the addresses sbx opens by itself, which only a `deny`

@@ -12,6 +12,7 @@
 //! runs are never among the lines: each run of one keeps a log of its own, which its session does
 //! not serve or record.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -19,6 +20,7 @@ use serde_json::{Value as Json, json};
 
 use super::always::{self, Asked, Launches};
 use super::api::{Answer, project_dir};
+use super::http::Response;
 use super::live::rule_for;
 use crate::allowlist::is_request_host;
 use crate::cli::logs::{About, Row, Tone};
@@ -41,6 +43,9 @@ const BY_RULE: &str = "denied-by-rule";
 /// The reason of what a person refused, or left without an answer. The session may hold a `deny`
 /// since, and asks about the next one otherwise.
 const ASKED: &str = "asked-denied";
+
+/// How many addresses and programs a page is told about at once.
+const SORTED_MAX: usize = 100;
 
 /// What the page gives back to ask about `row`, for a request or a program that was refused, or
 /// that was let through and that a rule can refuse.
@@ -90,13 +95,23 @@ pub(super) struct Decided {
 }
 
 impl Decided {
-    /// The launches a rule for it is for, those of `project`.
     fn launches<'a>(&'a self, project: &'a Path) -> Launches<'a> {
-        Launches {
-            project,
-            app: self.app.as_deref(),
-            asked: false,
-        }
+        launches(project, self.app.as_deref())
+    }
+}
+
+impl Refusals {
+    fn launches<'a>(&'a self, project: &'a Path) -> Launches<'a> {
+        launches(project, self.app.as_deref())
+    }
+}
+
+/// The launches a rule for what a session did is for: those of its `project`, or of its `app` there.
+fn launches<'a>(project: &'a Path, app: Option<&'a str>) -> Launches<'a> {
+    Launches {
+        project,
+        app,
+        asked: false,
     }
 }
 
@@ -119,6 +134,29 @@ enum What {
 }
 
 impl What {
+    /// Why it was refused, whether rules decided of that, and whether one given to its session beats
+    /// what did.
+    fn refusal(&self) -> (&'static str, bool, bool) {
+        match self {
+            What::Request { reason, .. } => (
+                reason_in_words(reason),
+                RULED.contains(&reason.as_str()),
+                reason != BY_RULE && reason != ASKED,
+            ),
+            // One is refused by a `deny` rule alone, which no rule given to the session beats.
+            What::Program { .. } => {
+                let why = "the program rules of its session do not let it start";
+                (why, true, false)
+            }
+        }
+    }
+
+    /// What a rule that lets it through is made of, or what the page is told where none does.
+    fn opened(&self) -> Result<Asked, Json> {
+        let (_, ruled, _) = self.refusal();
+        if ruled { self.asked() } else { Err(Json::Null) }
+    }
+
     /// What a rule for this is made of, or, where the rules of the project have none for it, what the
     /// page is told in its place.
     fn asked(&self) -> Result<Asked, Json> {
@@ -183,33 +221,134 @@ impl What {
 /// session do so, where there are any.
 pub(super) fn about(args: &Decided) -> Answer {
     let project = project_dir(&args.project)?;
-    let (why, ruled, given) = match &args.what {
-        What::Request { reason, .. } => (
-            reason_in_words(reason),
-            RULED.contains(&reason.as_str()),
-            reason != BY_RULE && reason != ASKED,
-        ),
-        // One is refused by a `deny` rule alone, which no rule given to the session beats.
-        What::Program { .. } => {
-            let why = "the program rules of its session do not let it start";
-            (why, true, false)
-        }
-    };
-    let asked = match ruled {
-        true => args.what.asked(),
-        false => Err(Json::Null),
-    };
-    let asked = match asked {
+    let (why, _, given) = args.what.refusal();
+    let asked = match args.what.opened() {
         Ok(asked) => asked,
         Err(rule) => return Ok(json!({ "why": why, "rule": rule, "session": null })),
     };
     let rule = always::plan(&args.launches(&project), true, &asked);
-    // The one that is written reads the methods the same way in the session, and so does the one
-    // that lets the later launches through already.
-    let given = (given && rule["by"].is_null())
-        .then(|| rule["rule"].as_str().map(str::to_string))
-        .map(|written| written.or_else(|| asked.rules(true).last()));
+    let given = given.then(|| for_session(&rule, &asked));
     Ok(json!({ "why": why, "rule": rule, "session": given }))
+}
+
+/// The rule that has a session allow `asked`, where `rule` is what later launches are offered for it.
+/// The one that is written reads the methods the same way in the session, and so does the one that
+/// lets the later launches through already. None beats a `deny` of the configuration.
+fn for_session(rule: &Json, asked: &Asked) -> Option<String> {
+    let written = rule["rule"].as_str().map(str::to_string);
+    let free = rule["by"].is_null();
+    free.then(|| written.or_else(|| asked.rules(true).last()))
+        .flatten()
+}
+
+/// All that a session was refused and that is looked at together, and the launches the rules for it
+/// are for.
+#[derive(Deserialize)]
+pub(super) struct Refusals {
+    project: String,
+    app: Option<String>,
+    of: Vec<What>,
+}
+
+/// One address or one program among the refusals.
+struct Gathered {
+    whys: Vec<&'static str>,
+    asked: Result<Asked, Json>,
+    /// Whether a rule given to the session beats what refused each of them.
+    given: bool,
+    /// Which of the refusals are about it.
+    of: Vec<usize>,
+}
+
+/// The addresses and the programs `of` is about, each once, in the order they come. What a rule lets
+/// through is kept apart from what none does, and a WebSocket from the requests to the same address:
+/// one rule does not open both.
+fn gathered(of: &[What]) -> Vec<Gathered> {
+    let mut items: Vec<Gathered> = Vec::new();
+    let mut places = HashMap::new();
+    for (at, what) in of.iter().enumerate() {
+        let (why, _, given) = what.refusal();
+        let asked = what.opened();
+        let named = match what {
+            What::Request {
+                host,
+                port,
+                proto,
+                method,
+                ..
+            } => (host, Some((*port, proto, method.as_deref() == Some("WS")))),
+            What::Program { path } => (path, None),
+        };
+        let none = asked.as_ref().err().map(|none| (why, none.to_string()));
+        let place = *places.entry((named, none)).or_insert(items.len());
+        let Some(item) = items.get_mut(place) else {
+            items.push(Gathered {
+                whys: vec![why],
+                asked,
+                given,
+                of: vec![at],
+            });
+            continue;
+        };
+        item.of.push(at);
+        item.given &= given;
+        if !item.whys.contains(&why) {
+            item.whys.push(why);
+        }
+        if let (Ok(Asked::Requests { each, .. }), Ok(Asked::Requests { each: more, .. })) =
+            (&mut item.asked, asked)
+        {
+            each.extend(more);
+        }
+    }
+    items
+}
+
+/// Each address and program among the refusals, with the rule that has later launches let it through
+/// and the one that has its session do so, where there are any.
+pub(super) fn sorted(args: &Refusals) -> Answer {
+    let project = project_dir(&args.project)?;
+    let mut items = gathered(&args.of);
+    let left = items.len().saturating_sub(SORTED_MAX);
+    items.truncate(SORTED_MAX);
+    let asked = items.iter().filter_map(|item| item.asked.as_ref().ok());
+    let (rules, none) = match always::rules_for(&args.launches(&project), asked) {
+        Ok(rules) => (rules, Json::Null),
+        Err(none) => (Vec::new(), none),
+    };
+    let mut rules = rules.into_iter();
+    let told: Vec<Json> = items
+        .iter()
+        .map(|item| {
+            let (rule, session) = match &item.asked {
+                Ok(asked) => {
+                    let rule = rules.next().unwrap_or_default();
+                    let session = item.given.then(|| for_session(&rule, asked));
+                    (rule, session.flatten())
+                }
+                Err(none) => (none.clone(), None),
+            };
+            json!({ "why": item.whys, "rule": rule, "session": session, "of": item.of })
+        })
+        .collect();
+    Ok(json!({ "items": told, "none": none, "left": left }))
+}
+
+/// What writing the rules for all these refusals at once would do, or why none can be.
+pub(super) fn laid(args: &Refusals) -> Answer {
+    let project = project_dir(&args.project)?;
+    let items = gathered(&args.of);
+    if items.len() > SORTED_MAX {
+        let why =
+            format!("rules are written for {SORTED_MAX} addresses and programs at most at once");
+        return Err(Response::refusal(422, &why));
+    }
+    let asked: Result<Vec<Asked>, Json> = items.into_iter().map(|item| item.asked).collect();
+    Ok(match asked {
+        Ok(asked) => always::plan_all(&args.launches(&project), &asked),
+        Err(Json::Null) => always::none("no rule lets one of these through"),
+        Err(why) => why,
+    })
 }
 
 /// The rule that has later launches refuse what the session was let do, and the one that has its
@@ -612,6 +751,190 @@ mod tests {
         let why = gone["rule"]["why"].as_str().unwrap();
         assert!(why.contains("no app is named `gone`"), "{why}");
         assert_eq!(gone["session"], "api.test", "{gone}");
+    }
+
+    /// The line of a request to `host`, over HTTPS, that was refused for `reason`.
+    fn denied(host: &str, port: u16, method: &str, path: &str, reason: &str) -> Json {
+        let mut about = logged(
+            host,
+            LogVerdict::Deny,
+            Proto::Https,
+            port,
+            method,
+            reason,
+            Plane::Agent,
+        );
+        about["path"] = json!(path);
+        about
+    }
+
+    fn started(path: &str) -> Json {
+        json!({ "kind": "program", "path": path })
+    }
+
+    impl Desk {
+        fn several(&self, call: &str, app: Option<&str>, of: &[Json]) -> Json {
+            self.get(call, json!({ "app": app, "of": of }))
+        }
+    }
+
+    /// One line stands for all the refusals one rule ends, and what no rule ends is told apart.
+    #[test]
+    fn refusals_are_sorted_by_what_one_rule_lets_through() {
+        let desk = Desk::new();
+        let rules = "allow = [\"{GET} half.test\", \"now.test\"]\ndeny = [\"never.test\"]\n";
+        desk.approved(&format!(
+            "[network]\nmode = \"deny\"\n{rules}[proc]\nmode = \"enforce\"\ndeny = [\"curl\"]\n"
+        ));
+        let mut build = denied("api.test", 443, "GET", "/v1", "denied-default");
+        build["plane"] = json!(Plane::Build.as_wire());
+        let of = [
+            denied("api.test", 443, "GET", "/v1", "denied-default"),
+            denied("half.test", 443, "GET", "/", "denied-default"),
+            denied("api.test", 443, "POST", "/v2", "denied-method"),
+            denied("api.test", 8443, "GET", "/v1", "denied-default"),
+            denied("api.test", 443, "WS", "/v1", "denied-default"),
+            denied("never.test", 443, "GET", "/", BY_RULE),
+            denied("api.test", 443, "GET", "/v1", "outbound-secret"),
+            denied("now.test", 443, "GET", "/", "denied-default"),
+            started("/usr/bin/curl"),
+            build,
+            denied("held.test", 443, "GET", "/", "denied-default"),
+            denied("held.test", 443, "GET", "/", ASKED),
+            denied("half.test", 443, "POST", "/", "denied-method"),
+        ];
+        let said = desk.several("sort", None, &of);
+        assert_eq!((&said["none"], &said["left"]), (&Json::Null, &json!(0)));
+        let items = said["items"].as_array().unwrap();
+        let brief: Vec<Json> = items
+            .iter()
+            .map(|item| json!([item["of"], item["rule"]["rule"], item["session"]]))
+            .collect();
+        assert_eq!(
+            brief,
+            [
+                json!([[0, 2], "api.test", "api.test"]),
+                json!([[1, 12], "half.test", "half.test"]),
+                json!([[3], "api.test:8443", "api.test:8443"]),
+                json!([[4], "{WS} api.test", "{WS} api.test"]),
+                json!([[5], null, null]),
+                json!([[6], null, null]),
+                json!([[7], "https://now.test", "https://now.test"]),
+                json!([[8], null, null]),
+                json!([[9], null, null]),
+                json!([[10, 11], "held.test", null]),
+            ],
+            "{said}"
+        );
+        let whys = |at: usize| items[at]["why"].as_array().unwrap().len();
+        assert_eq!((whys(0), whys(2)), (2, 1), "{said}");
+        assert_eq!(items[4]["rule"]["by"], "https://never.test", "{said}");
+        assert_eq!(items[5]["rule"], Json::Null, "{said}");
+        assert_eq!(items[6]["rule"]["already"], true, "{said}");
+        assert_eq!(items[7]["rule"]["by"], "curl", "{said}");
+        assert_eq!(items[8]["rule"]["at"]["section"], "network", "{said}");
+    }
+
+    /// They are written together and shown as one change, over the contents the file has.
+    #[test]
+    fn the_rules_for_several_refusals_are_written_at_once() {
+        let desk = Desk::new();
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.approved("[network]\nmode = \"deny\"\nallow = [\"example.com\"] # kept\n");
+        for app in [Some("demo"), None] {
+            let of = [
+                denied("api.test", 443, "GET", "/v1", "denied-default"),
+                denied("b.test", 443, "POST", "/", "denied-default"),
+                denied("c.test", 443, "POST", "/", "denied-default"),
+                denied("api.test", 443, "WS", "/v1", "denied-default"),
+                denied("api.test", 443, "GET", "/v2", "denied-default"),
+            ];
+            let before = std::fs::read_to_string(desk.config()).unwrap();
+            let said = desk.several("lay", app, &of);
+            assert_eq!(std::fs::read_to_string(desk.config()).unwrap(), before);
+            let every = if app.is_some() { "{*} " } else { "" };
+            assert_eq!(
+                said["rules"],
+                json!([
+                    "api.test",
+                    format!("{every}b.test"),
+                    format!("{every}c.test"),
+                    "{WS} api.test"
+                ]),
+                "{said}"
+            );
+            assert_eq!(said["stops"], json!([]), "{said}");
+            // What two rules have to say alike is said once.
+            let told = said["notes"]
+                .to_string()
+                .matches("stands for every method")
+                .count();
+            assert_eq!(told, usize::from(app.is_some()), "{said}");
+            desk.saves(&json!({ "rule": said }));
+            let now = desk.several("lay", app, &of);
+            assert_eq!(now, json!({ "already": true }), "{now}");
+        }
+        let kept = std::fs::read_to_string(desk.config()).unwrap();
+        assert!(
+            kept.contains("[\"example.com\"") && kept.contains("# kept"),
+            "{kept}"
+        );
+    }
+
+    #[test]
+    fn several_refusals_get_no_rule_where_one_of_them_can_have_none() {
+        let desk = Desk::new();
+        desk.approved("[network]\nmode = \"deny\"\ndeny = [\"never.test\"]\n");
+        let open = denied("api.test", 443, "GET", "/", "denied-default");
+        for (other, why) in [
+            (denied("never.test", 443, "GET", "/", BY_RULE), "never.test"),
+            (
+                denied("leak.test", 443, "GET", "/", "outbound-secret"),
+                "no rule lets one of these through",
+            ),
+        ] {
+            let said = desk.several("lay", None, &[open.clone(), other]);
+            assert!(said["text"].is_null(), "{said}");
+            assert!(said["why"].as_str().unwrap().contains(why), "{said}");
+        }
+    }
+
+    /// The page is told of as many as it can show, and how many there are besides.
+    #[test]
+    fn no_more_are_sorted_at_once_than_a_page_shows() {
+        let desk = Desk::new();
+        desk.approved("network = \"deny\"\n");
+        let first = denied("h0.test", 443, "GET", "/", "denied-default");
+        let of: Vec<Json> = (0..SORTED_MAX + 2)
+            .map(|n| {
+                let mut about = first.clone();
+                about["host"] = json!(format!("h{n}.test"));
+                about
+            })
+            .collect();
+        let said = desk.several("sort", None, &of);
+        assert_eq!(said["items"].as_array().unwrap().len(), SORTED_MAX);
+        assert_eq!(said["left"], 2);
+        let args = json!({ "project": desk.project(), "app": null, "of": of });
+        let (status, refused) = desk.call("lay", args);
+        assert_eq!(status, 422, "{refused}");
+        let said = desk.several("lay", None, &of[..SORTED_MAX]);
+        assert_eq!(said["rules"].as_array().unwrap().len(), SORTED_MAX);
+    }
+
+    /// Nothing is written to a config nobody approved, and the session can still be given its rules.
+    #[test]
+    fn refusals_of_a_project_nobody_approved_are_for_its_session_alone() {
+        let desk = Desk::new();
+        std::fs::write(desk.config(), "network = \"deny\"\n").unwrap();
+        let said = desk.several(
+            "sort",
+            None,
+            &[denied("api.test", 443, "GET", "/", "denied-default")],
+        );
+        assert_eq!(said["none"]["at"], json!({ "trust": true }), "{said}");
+        assert_eq!(said["items"][0]["rule"], Json::Null, "{said}");
+        assert_eq!(said["items"][0]["session"], "{*} api.test", "{said}");
     }
 
     /// A line is asked about when a rule of the project decides of what it tells.

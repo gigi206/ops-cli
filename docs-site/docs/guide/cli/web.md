@@ -414,6 +414,21 @@ it:
   it. Nor is one for a request of an image build, or for a line that does not say who asked, which
   is what a session started by an earlier sbx records.
 
+**Sort the refusals** looks at all of them together, once a session has shown what it needs. The button
+counts the refusals among the lines shown, so a search or a filter narrows what it opens:
+
+- Each address and each program is listed once, with how many times it was refused and why, the most
+  refused first. Nothing is ticked in advance: what you leave stays refused.
+- **Allow in this session** gives the ticked ones to the session, while it runs.
+- **See the change** shows the rules for the ticked ones as one edit of the project's config, with what
+  it grants. **Save** writes it for the later launches, and trusts the result.
+- What no rule is offered for is listed apart, with the reason: a guard stopped it, a `deny` rule of
+  the settings wins over any `allow`, or a task or an image build asked for it.
+- It says so when lines are missing from the page, since more may have been refused than it lists. It
+  lists 100 addresses and programs at most, and counts the others.
+
+It works the same on a session that has ended, from the record it left on disk.
+
 **Deny**, on a line that says a request or a program was let through, refuses it from then on. It shows
 on the line you point at, or reach with the keyboard. The page shows the rule before anything is
 written:

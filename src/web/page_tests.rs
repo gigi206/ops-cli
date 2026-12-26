@@ -1131,6 +1131,226 @@ fn what_was_refused_is_explained_and_let_through_from_its_line() {
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
+/// All that was refused is looked at together, and what the person ticks is let through: in the
+/// session, and in later launches by one change that is shown before it is saved.
+#[test]
+fn what_was_refused_is_sorted_and_let_through_at_once() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.approved("[network]\nmode = \"deny\"\nallow = [\"example.com\"]\n");
+        machine
+            .insert(Machine::on(&desk.project()))
+            .data
+            .path()
+            .into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    let pushed = |host: &str, path: &str, verdict: LogVerdict, reason: &str| {
+        machine.log.push(
+            false,
+            host,
+            443,
+            Some("GET"),
+            Some(path),
+            verdict,
+            reason,
+            Proto::Https,
+            HttpVer::H1,
+            RpcKind::None,
+            Plane::Agent,
+        );
+    };
+    within(
+        &mut stage.browser,
+        std::process::id(),
+        "Follow what it does",
+    );
+    // The log of the session holds four of them, and the page all that it read.
+    let first = [
+        ("example.com", "/", LogVerdict::Allow, "allowed"),
+        ("rare.test", "/", LogVerdict::Deny, "denied-default"),
+        ("api.test", "/a", LogVerdict::Deny, "denied-default"),
+        ("api.test", "/b", LogVerdict::Deny, "denied-default"),
+    ];
+    let then = [
+        ("api.test", "/c", LogVerdict::Deny, "denied-default"),
+        ("cdn.test", "/", LogVerdict::Deny, "denied-default"),
+        ("cdn.test", "/", LogVerdict::Deny, "denied-default"),
+        ("leak.test", "/", LogVerdict::Blocked, "outbound-secret"),
+    ];
+    for (some, said) in [(first, "Sort 3 refusals"), (then, "Sort 7 refusals")] {
+        for (host, path, verdict, reason) in some {
+            pushed(host, path, verdict, reason);
+        }
+        stage.browser.until(&format!("sbx.named({said:?})"));
+    }
+    let listed =
+        "[...document.querySelectorAll('dialog .ticks code')].map((el) => el.innerText).join()";
+    let off = |name: &str| {
+        format!(
+            "[...document.querySelectorAll('dialog button')].find((el) => el.innerText === {name:?}).disabled"
+        )
+    };
+    let tick = |name: &str| {
+        format!(
+            "[...document.querySelectorAll('dialog .ticks label')].find((el) => el.textContent.includes({name:?})).querySelector('input')"
+        )
+    };
+
+    let missing = "sbx.text('dialog').includes('Lines are missing from the page')";
+    for (width, dark) in [(1280, false), (375, true)] {
+        stage.browser.sized(width, 820, dark);
+        stage.browser.presses("Sort 7 refusals");
+        stage
+            .browser
+            .until("document.querySelector('dialog .ticks')");
+        assert_eq!(stage.browser.tells(listed), "api.test,cdn.test,rare.test");
+        stage
+            .browser
+            .reads("Refused 3 times. No rule in the network policy allows this host.");
+        assert_eq!(
+            stage
+                .browser
+                .tells("document.querySelectorAll('dialog input:checked').length"),
+            0,
+            "nothing is let through but what is chosen"
+        );
+        assert_eq!(stage.browser.tells(missing), false);
+        assert_eq!(stage.browser.tells(&off("See the change")), true);
+        assert_eq!(stage.browser.tells(&off("Allow in this session")), true);
+        stage
+            .browser
+            .clicks("document.querySelector('dialog summary')");
+        stage.browser.reads("leak.test:443");
+        assert_eq!(stage.browser.wrong(), Vec::<String>::new(), "at {width}");
+        stage.browser.presses("Close");
+        stage.browser.until("!document.querySelector('dialog')");
+    }
+    stage.browser.sized(1280, 820, false);
+
+    // The lines that are shown are the ones that are sorted.
+    stage.browser.fills("Find in these lines", "api.test");
+    stage.browser.until("sbx.named('Sort 3 refusals')");
+    stage.browser.fills("Find in these lines", "");
+    stage.browser.presses("Sort 7 refusals");
+    stage
+        .browser
+        .until("document.querySelector('dialog .ticks')");
+    stage.browser.clicks(&tick("api.test"));
+    stage.browser.clicks(&tick("rare.test"));
+    stage.browser.presses("Allow in this session");
+    stage
+        .browser
+        .reads("This session allows these 2 from now on.");
+    let me = machine.get("live", serde_json::json!({}))["sessions"][0].clone();
+    let about = serde_json::json!({ "pid": me["pid"], "start": me["start"] });
+    let given = machine.get("inside", about)["rules"].to_string();
+    assert!(
+        given.contains("https://api.test") && given.contains("https://rare.test"),
+        "{given}"
+    );
+    assert!(!given.contains("cdn.test"), "{given}");
+
+    // The same ones, for the launches to come. A step back keeps what was ticked.
+    stage.browser.presses("See the change");
+    stage
+        .browser
+        .reads("These rules have the later launches of");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+    let before = std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert!(!before.contains("api.test"), "{before}");
+    stage.browser.presses("Back");
+    stage.browser.clicks(&tick("rare.test"));
+    stage.browser.presses("See the change");
+    stage.browser.reads("let api.test:443 through.");
+    stage.browser.presses("Save");
+    stage.browser.until("!document.querySelector('dialog')");
+    stage.browser.reads("Later launches allow api.test:443.");
+    let kept = std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert!(
+        kept.contains("api.test") && !kept.contains("rare.test"),
+        "{kept}"
+    );
+    assert_eq!(stage.desk.trust_word(), "trusted");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+
+    // More at once than the log of the session holds, so some go by unread.
+    for n in 0..6 {
+        pushed(
+            &format!("h{n}.test"),
+            "/",
+            LogVerdict::Deny,
+            "denied-default",
+        );
+    }
+    stage.browser.reads("went by before this page could read");
+    stage.browser.clicks("[...document.querySelectorAll('.tools button')].find((el) => el.innerText.startsWith('Sort'))");
+    stage.browser.until(missing);
+}
+
+/// The refusals are sorted from the lines, so whatever keeps one of them off the page is told there.
+#[test]
+fn refusals_are_sorted_with_word_of_the_lines_that_are_missing() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.approved("network = \"deny\"\n");
+        let machine = machine.insert(Machine::on(&desk.project()));
+        machine.data.path().into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    request(&machine, LogVerdict::Deny, Proto::Https);
+    stage.browser.tells(
+        "(() => { const ask = fetch; globalThis.fetch = async (...asked) => { \
+           const got = await ask(...asked); \
+           if (!String(asked[0]).endsWith('/journal')) return got; \
+           const said = await got.json(); \
+           change(said, said.feeds.find((feed) => feed.name === 'proc') ?? said.feeds[0]); \
+           return new Response(JSON.stringify(said)); }; })()",
+    );
+    for (what, missing) in [
+        ("", false),
+        ("said.left = 3", true),
+        ("said.missed = 2", true),
+        ("feed.cut = true", true),
+        ("feed.gaps = [{ at: 1, said: 'a file' }]", true),
+        (
+            "Object.assign(feed, { state: 'silent', why: 'no answer' })",
+            true,
+        ),
+        (
+            "Object.assign(feed, { state: 'unreadable', why: 'damaged' })",
+            true,
+        ),
+    ] {
+        stage.browser.goes("#/sessions");
+        stage.browser.tells(&format!(
+            "(globalThis.change = (said, feed) => {{ {what} }}, 0)"
+        ));
+        within(
+            &mut stage.browser,
+            std::process::id(),
+            "Follow what it does",
+        );
+        stage.browser.presses("Sort 1 refusal");
+        stage.browser.reads("Refused 1 time.");
+        assert_eq!(
+            stage
+                .browser
+                .tells("sbx.text('dialog').includes('Lines are missing from the page')"),
+            missing,
+            "{what}"
+        );
+        stage.browser.presses("Close");
+        stage.browser.until("!document.querySelector('dialog')");
+    }
+}
+
 /// What was let through is denied from its line: in the session at once, and in later launches by the
 /// rule that is shown before it is saved.
 #[test]
@@ -3433,6 +3653,17 @@ fn a_session_that_ended_is_found_again_and_read_whole() {
     stage.browser.reads("no app is named agent any more");
     stage.browser.presses("Close");
     // There is no session left to give a rule to.
+    stage.browser.presses("Sort 1 refusal");
+    stage.browser.reads("1 refusal no rule is offered for");
+    stage.browser.reads("no app is named agent any more");
+    stage.browser.reads("Lines are missing from the page");
+    assert_eq!(
+        stage.browser.tells(
+            "[...document.querySelectorAll('dialog button')].map((el) => el.innerText).join()"
+        ),
+        "Close"
+    );
+    stage.browser.presses("Close");
     stage
         .browser
         .clicks("document.querySelector('.journal [aria-label=\"Deny /usr/bin/jq\"]')");

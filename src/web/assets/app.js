@@ -2291,14 +2291,19 @@ async function showTraffic(row, about, of) {
 /** What became of what a line of the activity tells of, by its word. */
 const ENDINGS = { deny: "was refused", blocked: "was stopped", error: "failed" };
 
+/** What a line of the activity is about, in a word: the file of a program, or an address and its port. */
+const named = ({ kind, host, port, path }) => (kind === "program" ? path : host ? `${host.includes(":") ? `[${host}]` : host}:${port}` : "A connection");
+/** A reason as a sentence. */
+const sentence = (why) => coded(`${why[0].toUpperCase()}${why.slice(1).replace(/\.$/, "")}.`);
+
 /** What decides of the thing `row` of the activity tells of, and the rule that has it decided the
  * other way: in its session `about`, while it runs, and in the launches to come. `of` is the project
  * and the app it ran. `asks` is the call that finds the rule, `title` makes the heading out of what
  * the line is about, and `says` tells its answer in paragraphs. */
 async function showDecided(row, about, of, { asks, allow, title, says }) {
-  const { kind, host, port, method, path } = row.about;
+  const { kind, method, path } = row.about;
   const program = kind === "program";
-  const to = program ? path : host ? `${host.includes(":") ? `[${host}]` : host}:${port}` : "A connection";
+  const to = named(row.about);
   const id = freshId();
   const { body, button, fill, close, open } = laterDialog(id, [
     h("h2", { id }, title(to)),
@@ -2352,7 +2357,7 @@ const showRefused = (row, about, of) => {
     asks: "refused", allow: true,
     title: (to) => `${to} ${ENDINGS[row.token] ?? "was refused"}`,
     says: ({ why, rule }) => [
-      h("p", {}, coded(`${why[0].toUpperCase()}${why.slice(1).replace(/\.$/, "")}.`)),
+      h("p", {}, sentence(why)),
       h("p", {}, lets(rule)),
     ],
   });
@@ -2375,6 +2380,127 @@ const showAllowed = (row, about, of) => {
     ],
   });
 };
+
+/** What the lines shown in `log` say was refused: each different thing once, with how many times it
+ * was, the most refused first. */
+const refusalsIn = (log) => {
+  const each = new Map();
+  for (const { hidden, refusal } of log.children) {
+    if (hidden || !refusal) continue;
+    const key = JSON.stringify(refusal);
+    each.set(key, { about: refusal, times: (each.get(key)?.times ?? 0) + 1 });
+  }
+  return [...each.values()].sort((a, b) => b.times - a.times);
+};
+
+/** Each address and program of `refusals`, for the person to tick those to let through: in the session
+ * `about`, while it runs, and in the launches to come. `of` is the project and the app it ran, and
+ * `partial` says that lines are missing from those the refusals were read in. */
+async function sortRefusals(refusals, about, of, partial) {
+  const id = freshId();
+  const { body, button, fill, close, open } = laterDialog(id, [h("h2", { id }, "What was refused")]);
+  const ends = (...buttons) => h("div", { class: "row" }, close(), buttons);
+  const asks = (what, lines) => call(what, { project: of.project, app: of.app ?? null, of: lines.map((at) => refusals[at].about) });
+  fill(h("p", { class: "help" }, "Looking at the rules…"), ends());
+  open();
+
+  let said;
+  try {
+    said = await asks("sort", [...refusals.keys()]);
+  } catch (e) {
+    fill(unread(e.message), ends());
+    return;
+  }
+  const { items, none, left } = said;
+  const running = sessionOf(about.pid, about.start);
+  for (const item of items) {
+    const first = refusals[item.of[0]].about;
+    item.to = named(first);
+    item.about = first.kind === "program" ? "programs" : "network";
+    item.times = item.of.reduce((sum, at) => sum + refusals[at].times, 0);
+    item.saves = Boolean(item.rule?.rule) && !item.rule.already;
+    item.gives = Boolean(item.session && running);
+  }
+  items.sort((a, b) => b.times - a.times);
+  const able = items.filter((item) => item.saves || item.gives);
+  const shut = items.filter((item) => !able.includes(item));
+  const chosen = new Set();
+  const these = (some) => (some.length === 1 ? some[0].to : `these ${some.length}`);
+  const told = (item) => {
+    const { why, rule } = item;
+    return [
+      `Refused ${count(item.times, "time")}. `, why.map((why) => [sentence(why), " "]),
+      rule?.already && "The settings let it through as they are.",
+      rule?.why && ["No rule is offered for later launches: ", coded(rule.why), "."],
+    ];
+  };
+
+  const list = () => {
+    const buttons = [];
+    const picks = (key) => [...chosen].filter((item) => item[key]);
+    const tell = () => { for (const { el, key } of buttons) el.disabled = !picks(key).length; };
+    const act = (label, key, does, main) => {
+      const el = button(label, does, main);
+      buttons.push({ el, key });
+      return el;
+    };
+    const status = h("div", { role: "status" });
+    const give = async () => {
+      const given = [];
+      const failed = [];
+      for (const item of picks("gives")) {
+        try {
+          const { note } = await call("give", { ...about, about: item.about, verdict: "allow", rule: item.session });
+          given.push(item);
+          if (note) failed.push(`${item.to}: ${note}`);
+        } catch (e) {
+          failed.push(`${item.to}: ${e.message}`);
+        }
+      }
+      status.replaceChildren(...[given.length > 0 && h("p", {}, `This session allows ${these(given)} from now on.`), ...failed.map(unread)].filter(Boolean));
+      return false;
+    };
+    const line = (item) => h("li", {}, h("label", {},
+      h("input", { type: "checkbox", checked: chosen.has(item), onchange: (e) => { chosen[e.target.checked ? "add" : "delete"](item); status.replaceChildren(); tell(); } }),
+      h("span", {}, h("code", {}, item.rule?.rule ?? item.session ?? item.to), h("small", {}, told(item)))));
+    const at = items.find(({ rule }) => rule?.at)?.rule.at ?? none?.at;
+    fill(
+      able.length > 0 && h("p", {}, "Tick what to let through. What you leave stays refused."),
+      none && h("div", { class: "notice" }, h("p", {}, coded(`No rule can be saved for later launches: ${none.why}.`))),
+      able.length > 0 && h("ul", { class: "ticks" }, able.map(line)),
+      shut.length > 0 && h("details", { class: "more", open: !able.length },
+        h("summary", {}, `${count(shut.length, able.length ? "other" : "refusal")} no rule is offered for`),
+        h("ul", { class: "tried" }, shut.map((item) => h("li", {}, h("code", {}, item.to), h("span", {}, told(item)))))),
+      left > 0 && h("p", { class: "help" }, `${left} more are not listed. Search the lines to sort fewer at once.`),
+      partial && h("p", { class: "help" }, "Lines are missing from the page, so more may have been refused."),
+      status,
+      ends(
+        at && button(goLabel(at), () => goAbout(at, of.project)),
+        able.some((item) => item.gives) && act("Allow in this session", "gives", give),
+        able.some((item) => item.saves) && act("See the change", "saves", () => change(picks("saves")), true)),
+    );
+    tell();
+  };
+
+  const change = async (picked) => {
+    let rule;
+    try {
+      rule = await asks("lay", picked.flatMap((item) => item.of));
+    } catch (e) {
+      rule = { why: e.message.replace(/\.$/, "") };
+    }
+    const back = button("Back", () => { list(); return false; });
+    fill(
+      h("p", {}, rule.already ? "The settings let them through as they are by now."
+        : rule.why ? coded(`No rule can be saved: ${rule.why}.`)
+          : `${picked.length === 1 ? "This rule has" : "These rules have"} the later launches of ${of.name} let ${these(picked)} through.`),
+      rule.text !== undefined && ruleShown(rule),
+      ends(back, rule.text !== undefined && button("Save", () => saveRule(rule, { to: these(picked), allow: true }), true)),
+    );
+    return false;
+  };
+  list();
+}
 
 function parkedCard(first) {
   let parked = first;
@@ -3046,10 +3172,13 @@ function drawActivity() {
     (line) => (only === "all" || line.dataset.feed === only) && (!refused || ["refused", "asked"].includes(line.dataset.tone)),
     "Nothing yet. What it does shows here as it happens.");
   const { log } = box;
+  /** Whether something it did may be in none of the lines. */
+  const lacks = () => box.lacks() || Boolean($(".gap", log)) || [short, Object.keys(spoilt), Object.keys(silent), ...Object.values(gaps)].flat().length > 0;
   const which = h("div", { class: "segments", role: "group", "aria-label": "What to show", hidden: true });
+  const sort = h("button", { class: "button", type: "button", hidden: true, onclick: () => sortRefusals(refusalsIn(log), { pid, start }, whose(), lacks()) });
   const tools = h("div", { class: "tools", hidden: true }, which,
     h("label", { class: "switch" }, h("input", { type: "checkbox", onchange: (e) => { refused = e.target.checked; box.filter(); } }), "Refused or asked only"),
-    box.find);
+    sort, box.find);
   const times = timeLine(box);
   const tally = h("div", { class: "tally" });
   const state = h("div", { class: "state", role: "status" });
@@ -3071,7 +3200,7 @@ function drawActivity() {
     const open = () => acts.prepend(...button("Open", showTraffic));
     if (row.opens && keeps) open();
     else if (row.opens && keeps === undefined) unopened.push(open);
-    return Object.assign(line, { at: row.at, says });
+    return Object.assign(line, { at: row.at, says, refusal: row.tone === "refused" && row.about });
   };
   /** Put a line where it happened: an operation is told once it ends, at the time it began. */
   const place = (line) => {
@@ -3102,6 +3231,9 @@ function drawActivity() {
     times.draw();
     const mute = Object.entries(silent).map(([feed, reason]) => `${FEEDS[feed]} (${reason})`);
     tally.replaceChildren(box.count());
+    const denied = refusalsIn(log).reduce((sum, { times }) => sum + times, 0);
+    sort.hidden = !denied;
+    sort.textContent = `Sort ${count(denied, "refusal")}`;
     say(state,
       unseen(Object.values(gaps).flat()),
       mute.length > 0 && !ended && h("div", { class: "notice bad" }, h("p", {}, `It did not answer for: ${mute.join(", ")}. It may be stopped or stuck, and is asked again.`)),
