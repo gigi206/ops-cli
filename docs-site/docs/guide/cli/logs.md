@@ -138,7 +138,11 @@ asks again from the same cursor.
 A lens keeps a bounded number of events in memory, and says when it no longer holds all of them:
 the first read and each `--follow` poll give the number of earlier events that were evicted, in the
 view or, under `--json`, on standard error. The same holds for `sbx proc logs`, `sbx fs logs` and
-`sbx ssh-agent logs`. [`[observe] record`](../configuration/observe) keeps what the ring lets go of, up to the size it stops at.
+`sbx ssh-agent logs`. A sandbox can have as many refusals as it asks for, so in the `ssh`, `broker`
+and `signer` feeds they give way first, with the `list` and `answer` lines: what was signed or sent
+is evicted only once it fills more than half of its feed.
+[`[observe] record`](../configuration/observe) keeps what the ring lets go of, up to the size it
+stops at.
 
 At the first read, a feed that did not answer in full while another feed answered is shown as such,
 in the header or, under `--json`, on standard error, and `--follow` asks it again from the start of

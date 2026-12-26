@@ -115,7 +115,10 @@ pub(crate) struct SignerRing(super::lens::Ring<SignerEvent>);
 
 impl SignerRing {
     pub(crate) fn new(cap: usize) -> Self {
-        SignerRing(super::lens::Ring::new(cap))
+        // A refused request leaves nowhere, so the cage can have as many as it likes: what was
+        // signed is not evicted by them.
+        let costs_nothing = |e: &SignerEvent| matches!(e.kind, SignerKind::Refuse);
+        SignerRing(super::lens::Ring::new(cap).sparing(costs_nothing))
     }
 
     /// Attach this session's record, so the events also reach a file that outlives the session.
@@ -328,6 +331,23 @@ mod tests {
 
     fn ring() -> SignerRing {
         SignerRing::new(SIGNER_RING_CAP)
+    }
+
+    /// What was signed outlasts whatever is refused afterwards: a refused request is not sent, so a
+    /// record that forgot by age alone would let the cage push a signature out.
+    #[test]
+    fn a_run_of_refusals_does_not_evict_a_signature() {
+        let ring = ring();
+        ring.push_detail(
+            SignerKind::Sign,
+            "demo-sigv4: PUT s3.example.com/bucket/key",
+        );
+        for _ in 0..2 * SIGNER_RING_CAP {
+            ring.push_detail(SignerKind::Refuse, "demo-sigv4: GET s3.example.com/bucket");
+        }
+        let snap = ring.snapshot(None);
+        assert_eq!(snap.events.len(), SIGNER_RING_CAP);
+        assert_eq!(snap.events[0].kind, SignerKind::Sign);
     }
 
     /// One ring serves every declaration, so an event that did not say which one formed it would
