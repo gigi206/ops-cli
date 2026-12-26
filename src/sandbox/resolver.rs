@@ -973,8 +973,8 @@ pub(crate) fn unbindable(value: &str) -> Option<&'static str> {
 
 /// Where a host keeps the certificates a TLS client trusts, `/etc/ssl` and what the files there
 /// link to: Fedora and its kin keep them under `/etc/pki`, which their own tools read directly, Arch
-/// under `/etc/ca-certificates`, openSUSE under `/var/lib`. Each holds public certificates alone, so
-/// binding one shows a plugin nothing the host keeps to itself.
+/// under `/etc/ca-certificates`, openSUSE under `/var/lib`. Each holds public certificates, and
+/// nothing the host keeps to itself but in [`HOST_PRIVATE_KEYS`].
 const HOST_CERTIFICATES: &[&str] = &[
     "/etc/ssl",
     "/etc/pki/tls/certs",
@@ -982,6 +982,18 @@ const HOST_CERTIFICATES: &[&str] = &[
     "/etc/ca-certificates/extracted",
     "/var/lib/ca-certificates",
 ];
+
+/// The directory of [`HOST_CERTIFICATES`] where Debian and its kin put the keys of the host's
+/// servers. A user the host lets read it lets a plugin read it too, which runs as that user, so an
+/// empty directory is laid over it. What the grant names goes over that: a path in it, or it whole
+/// with a directory above it.
+const HOST_PRIVATE_KEYS: &str = "/etc/ssl/private";
+
+/// Whether the host has [`HOST_PRIVATE_KEYS`] as a directory of its own. bubblewrap can make none
+/// on a read-only bind, and one that is a link is left as it is.
+fn host_keeps_private_keys() -> bool {
+    std::fs::symlink_metadata(HOST_PRIVATE_KEYS).is_ok_and(|held| held.is_dir())
+}
 
 /// Locate every program the manifest declares, on **sbx's own `PATH`** — the one the user's
 /// shell hands us, so a tool found by the user is found by the resolver, whatever installed it.
@@ -1396,7 +1408,8 @@ fn outside_userland(name: &str, first: &Path) -> String {
 
 /// Build the cage for one resolver run. Pure: a plugin grant, the already-resolved `allow_env`
 /// values and the already-located `programs` in, a [`SandboxSpec`] out, so the bind/env/network
-/// shape is testable without launching bubblewrap.
+/// shape is testable without launching bubblewrap. All it asks of the host is whether it has
+/// [`HOST_PRIVATE_KEYS`] to cover.
 fn cage_spec(
     plugin: &CagePlan<'_>,
     allow_env: &[(String, String)],
@@ -1449,6 +1462,27 @@ fn cage_spec(
         src: plugin.dir.to_path_buf(),
         dest: plugin.dir.to_path_buf(),
     });
+
+    // A network grant shares the host network and binds the DNS + TLS files a resolver needs to
+    // reach a remote secret store; without it the cage gets an empty network namespace (no egress
+    // at all — fail-closed). The files are `try`, so a host missing one does not fail the launch.
+    // Before the paths the grant names, so that one it names among the host's private keys is there.
+    let net = if plugin.grant.network {
+        for f in ["/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/hosts"]
+            .iter()
+            .chain(HOST_CERTIFICATES)
+        {
+            mounts.push(ro_try(f));
+        }
+        if host_keeps_private_keys() {
+            mounts.push(Mount::Tmpfs {
+                dest: PathBuf::from(HOST_PRIVATE_KEYS),
+            });
+        }
+        NetPolicy::Shared
+    } else {
+        NetPolicy::Isolated
+    };
 
     // The grant's extra read-only paths, layered over the structural mounts above. Each becomes a
     // separate `--ro-bind-try <src> <dest>` argv pair (see [`to_argv`](super::argv::to_argv)) — never interpolated into a
@@ -1521,21 +1555,6 @@ fn cage_spec(
             dest: PathBuf::from(CAGE_STATE),
         });
     }
-
-    // A network grant shares the host network and binds the DNS + TLS files a resolver needs to
-    // reach a remote secret store; without it the cage gets an empty network namespace (no egress
-    // at all — fail-closed). The files are `try`, so a host missing one does not fail the launch.
-    let net = if plugin.grant.network {
-        for f in ["/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/hosts"]
-            .iter()
-            .chain(HOST_CERTIFICATES)
-        {
-            mounts.push(ro_try(f));
-        }
-        NetPolicy::Shared
-    } else {
-        NetPolicy::Isolated
-    };
 
     // The masks, laid over everything the grant bound. After the binds, never before: a tmpfs put
     // down first would simply be covered by the bind that follows it. `Tmpfs` rather than an
@@ -2115,7 +2134,7 @@ mod tests {
         let grant = SandboxGrant {
             state: false,
             programs: vec![],
-            allow_paths: vec![],
+            allow_paths: vec!["/etc/ssl/private/client.key".into()],
             allow_env: vec![],
             allow_env_paths: vec![],
             mask_paths: vec![],
@@ -2123,8 +2142,9 @@ mod tests {
             brokers: vec![],
         };
         let staged = plugin_in(dir.path(), grant);
-        let spec = cage_spec(&plan_for(&staged, "vault://x"), &[], &[], &[], &[], &[])
-            .expect("valid spec");
+        let named = ("CERT".to_string(), "/etc/ssl/private/named.key".to_string());
+        let plan = plan_for(&staged, "vault://x");
+        let spec = cage_spec(&plan, &[], &[named], &[], &[], &[]).expect("valid spec");
         let argv = super::super::argv::to_argv(&spec);
         assert!(
             !argv.iter().any(|a| a == "--unshare-net"),
@@ -2133,6 +2153,18 @@ mod tests {
         assert!(contains_pair(&argv, "--ro-bind-try", "/etc/resolv.conf"));
         for certificates in HOST_CERTIFICATES {
             assert!(contains_pair(&argv, "--ro-bind-try", certificates));
+        }
+        // The host's private keys are covered where it has any: after the bind that holds them,
+        // which would otherwise cover the cover, and before the ones the manifest or the user
+        // names, which the cover would otherwise hide.
+        let at = |what: &str, path: &str| argv.windows(2).position(|w| w == [what, path]);
+        let covered = at("--tmpfs", HOST_PRIVATE_KEYS);
+        assert_eq!(covered.is_some(), host_keeps_private_keys());
+        let bound = at("--ro-bind-try", "/etc/ssl").expect("the certificates are bound");
+        for key in ["client.key", "named.key"] {
+            let key = at("--ro-bind-try", &format!("{HOST_PRIVATE_KEYS}/{key}"));
+            let key = key.expect("a path that is named is bound");
+            assert!(bound < covered.unwrap_or(bound + 1) && covered.unwrap_or(bound) < key);
         }
     }
 
