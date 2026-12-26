@@ -71,7 +71,7 @@ fn descendant_pids(table: &BTreeMap<u32, ProcInfo>, root: u32) -> Vec<u32> {
 /// are replaced with a space, and the result is length-capped, so a hostile argv can neither inject a
 /// forged event line nor bloat the ring.
 fn command_of(info: &ProcInfo) -> String {
-    sanitize(&observe::command_line(&info.comm, &info.args))
+    sanitize(&observe::command_line(&info.comm, &info.cmdline.args()))
 }
 
 /// The most characters [`sanitize`] keeps of a value; a longer one keeps one fewer and ends in `…`.
@@ -517,7 +517,7 @@ mod tests {
         ProcInfo {
             ppid,
             comm: comm.to_string(),
-            args: args.iter().map(|s| s.to_string()).collect(),
+            cmdline: observe::Cmdline::of(args),
         }
     }
 

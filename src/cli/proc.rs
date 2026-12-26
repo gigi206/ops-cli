@@ -716,7 +716,7 @@ fn proc_ls(args: &[OsString]) -> ExitCode {
         Err(code) => return code,
     };
 
-    let Some(tree) = observe::tree(target.pid) else {
+    let Some(tree) = observe::tree(target.pid, json) else {
         diag::error(&format!(
             "sbx: proc ls: session {} has no readable process tree (it may have just exited).",
             target.pid
@@ -725,19 +725,21 @@ fn proc_ls(args: &[OsString]) -> ExitCode {
     };
 
     if json {
-        let obj = serde_json::json!({
-            "session": {
-                "pid": target.pid,
-                "label": target.label(),
-                "project": target.project.display().to_string(),
-            },
-            "tree": observe::to_json(&tree.root),
-            // Zero for every tree that fits, which is every real one. It is here so a consumer
-            // counting processes can tell a small tree from a truncated one.
-            "deeper": tree.deeper,
+        let session = serde_json::json!({
+            "pid": target.pid,
+            "label": target.label(),
+            "project": target.project.display().to_string(),
         });
-        crate::cli::print_document(&format!("{obj}\n"));
-        return ExitCode::SUCCESS;
+        return match observe::document(session, &tree) {
+            Ok(obj) => {
+                crate::cli::print_document(&format!("{obj}\n"));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                diag::error(&format!("sbx: proc ls: cannot serialize: {e}"));
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
@@ -847,23 +849,22 @@ fn proc_live(args: &[OsString]) -> ExitCode {
     let secs = parsed.interval.as_secs();
     loop {
         let tree = if session.is_running() {
-            observe::tree(pid)
+            observe::tree(pid, parsed.json)
         } else {
             None
         };
         let mut out = std::io::stdout().lock();
         let wrote = match &tree {
             Some(tree) if parsed.json => {
-                let obj = serde_json::json!({
-                    "session": {
-                        "pid": pid,
-                        "label": label.as_str(),
-                        "project": project.display().to_string(),
-                    },
-                    "tree": observe::to_json(&tree.root),
-                    "deeper": tree.deeper,
+                let session = serde_json::json!({
+                    "pid": pid,
+                    "label": label.as_str(),
+                    "project": project.display().to_string(),
                 });
-                writeln!(out, "{obj}").and_then(|_| out.flush())
+                observe::document(session, tree)
+                    .map_err(std::io::Error::from)
+                    .and_then(|obj| writeln!(out, "{obj}"))
+                    .and_then(|()| out.flush())
             }
             Some(tree) => {
                 let header = format!(

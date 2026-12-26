@@ -2136,6 +2136,26 @@ fn what_sbx_runs_around_a_command_is_folded_under_it() {
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
+#[test]
+fn the_processes_that_are_not_listed_are_counted() {
+    let mut launched = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let data = desk.data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        launched = Some(Launched::crowded(&data, &desk.project()));
+        data
+    }) else {
+        return;
+    };
+    let pid = launched.as_ref().unwrap().0.id();
+    unfolds(&mut stage.browser, pid);
+    stage.browser.until(&format!(
+        "{}.innerText.includes('1 more process not listed.')",
+        card(pid)
+    ));
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
 /// The card of a session follows it by itself while it is unfolded, and leaves alone what the person
 /// types and unfolds in it.
 #[test]

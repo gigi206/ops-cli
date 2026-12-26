@@ -2411,13 +2411,13 @@ function processList() {
   const none = h("p", { class: "help" }, "Nothing of its own runs in it now.");
   const told = h("summary", {});
   const around = h("details", { class: "more" }, told, all);
-  const deeper = h("p", { class: "hint" });
+  const more = h("p", { class: "hint" });
   let drawn;
   return {
-    els: [mine, none, around, deeper],
+    els: [mine, none, around, more],
     update(detail) {
       const { processes } = detail;
-      const now = JSON.stringify([processes, detail.deeper]);
+      const now = JSON.stringify([processes, detail.more]);
       if (now === drawn) return;
       drawn = now;
       // A program starts a tree of its own where the process above it is of sbx.
@@ -2435,8 +2435,8 @@ function processList() {
       told.textContent = `With the ${count(others, "process", "processes")} of sbx around ${programs.length === 1 ? "it" : "them"}`;
       fill(all, processes.map((process) => ({ ...process, at: process.depth })));
       around.hidden = !others;
-      deeper.textContent = `${count(detail.deeper, "process", "processes")} deeper than these.`;
-      deeper.hidden = !detail.deeper;
+      more.textContent = `${count(detail.more, "more process", "more processes")} not listed.`;
+      more.hidden = !detail.more;
     },
   };
 }

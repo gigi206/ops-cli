@@ -40,6 +40,9 @@ pub(super) const SAYS_WITHIN: Duration = Duration::from_secs(1);
 /// what a session opens is chosen from inside its cage.
 const OPEN_MAX: usize = 200;
 
+/// The most processes of a session that are listed, for the same reason.
+const PROCESSES_MAX: usize = 500;
+
 /// Why a session did not answer, for a person: the system reports a wait that ran out as a resource
 /// that is unavailable.
 pub(super) fn silence(e: &io::Error) -> String {
@@ -231,9 +234,10 @@ pub(super) fn inside(data_dir: &Path, args: &OnSession) -> Answer {
     let own = observe::own(&table, session.pid, |pid| {
         observe::runs_the_file_of(pid, session.pid)
     });
-    let processes: Vec<Json> = tree
+    let lines = tree.as_ref().map(observe::lines).unwrap_or_default();
+    let processes: Vec<Json> = lines
         .iter()
-        .flat_map(observe::lines)
+        .take(PROCESSES_MAX)
         .map(|line| {
             json!({
                 "depth": line.depth, "pid": line.pid, "command": diag::visible(&line.command),
@@ -309,7 +313,8 @@ pub(super) fn inside(data_dir: &Path, args: &OnSession) -> Answer {
     }
     Ok(json!({
         "processes": processes,
-        "deeper": tree.map_or(0, |tree| tree.deeper),
+        // The ones too deep to be placed among them.
+        "more": lines.len().saturating_sub(PROCESSES_MAX) + tree.map_or(0, |tree| tree.deeper),
         "open": connections,
         "unlisted": open.map_or(0, |flows| flows.len().saturating_sub(OPEN_MAX)),
         "rules": rules,
@@ -1049,9 +1054,19 @@ pub(super) mod tests {
         pub(in crate::web) fn under(data_dir: &Path, project: &Path) -> Self {
             let helper = "i=0; while [ $i -lt 600 ]; do sleep 0.2; i=$((i+1)); done";
             std::fs::write(data_dir.join("__net-tap"), helper).unwrap();
+            Self::running(data_dir, project, "sh __net-tap & sleep 121 & wait")
+        }
+
+        /// One that comes to run a process more than is listed.
+        pub(in crate::web) fn crowded(data_dir: &Path, project: &Path) -> Self {
+            let script = format!("for i in $(seq {PROCESSES_MAX}); do sleep 121 & done; wait");
+            Self::running(data_dir, project, &script)
+        }
+
+        fn running(data_dir: &Path, project: &Path, script: &str) -> Self {
             let child = Command::new("sh")
                 .current_dir(data_dir)
-                .args(["-c", "sh __net-tap & sleep 121 & wait"])
+                .args(["-c", script])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .process_group(0)
@@ -1662,6 +1677,34 @@ pub(super) mod tests {
                 break;
             }
             assert!(asked.elapsed() < Duration::from_secs(10), "{told:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The page draws them again each second, and the cage chooses how many there are.
+    #[test]
+    fn the_first_processes_of_a_session_are_listed_and_the_others_counted() {
+        let data = TmpDir::new();
+        let launched = Launched::crowded(data.path(), Path::new("/work/shop"));
+        let pid = launched.0.id();
+        let session = OnSession {
+            pid,
+            start: read_start_ticks(pid).unwrap().to_string(),
+        };
+        let asked = Instant::now();
+        loop {
+            let Ok(found) = inside(data.path(), &session) else {
+                panic!("a live session is looked into");
+            };
+            let listed = found["processes"].as_array().unwrap().len();
+            if (listed, &found["more"]) == (PROCESSES_MAX, &json!(1)) {
+                break;
+            }
+            assert!(
+                asked.elapsed() < Duration::from_secs(20),
+                "{listed} and {}",
+                found["more"]
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     }

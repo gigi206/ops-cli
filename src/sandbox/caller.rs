@@ -155,10 +155,17 @@ fn carries_from_argv(argv: &[String]) -> Option<Carries> {
     }
 }
 
-/// What the relay `pid` carries, from its command line ([`carries_from_argv`]).
+/// The most bytes of the command line of a relay, which a cage can start with any.
+const RELAY_CMDLINE_MAX: usize = 16 * 1024;
+
+/// What the relay `pid` carries, from its command line ([`carries_from_argv`]), of which the end
+/// tells: one that is not read to it tells nothing.
 fn relay_carries(pid: u32) -> Option<Carries> {
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    carries_from_argv(&crate::observe::argv_of(&cmdline))
+    let cmdline = crate::observe::Cmdline::read(pid, RELAY_CMDLINE_MAX);
+    if cmdline.cut {
+        return None;
+    }
+    carries_from_argv(&cmdline.args())
 }
 
 /// Where a relay leads, from the socket the walk reached it by.
@@ -869,6 +876,26 @@ mod tests {
         assert_eq!(carries(&["-", "-"]), None);
         assert_eq!(carries(&["PROXY:a:b:1", "UNIX-CONNECT:/x"]), None);
         assert_eq!(carries(&["-"]), None);
+    }
+
+    /// Read in part, a command line can end on what looks like the two addresses of a relay.
+    #[test]
+    fn a_relay_whose_command_line_is_not_read_whole_carries_nothing() {
+        let relay = ["-", "PROXY:127.0.0.1:h:1"];
+        let line = |pad: &str, more: &[&str]| {
+            let args = [&[pad], &relay[..], more].concat();
+            let mut child = crate::testutil::waiting_with(&args);
+            let whole = std::fs::read(format!("/proc/{}/cmdline", child.id())).unwrap();
+            let carries = relay_carries(child.id());
+            drop(child.stdin.take());
+            child.wait().unwrap();
+            (whole.len(), carries)
+        };
+        // As long as can be read whole, and then with one argument more.
+        let pad = "x".repeat(RELAY_CMDLINE_MAX - line("", &[]).0);
+        let read = (RELAY_CMDLINE_MAX, Some(Carries::Stdio));
+        assert_eq!(line(&pad, &[]), read);
+        assert_eq!(line(&pad, &["more"]).1, None);
     }
 
     /// The bound on what is hashed holds on the read itself, not only on the length seen before it.

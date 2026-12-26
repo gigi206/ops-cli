@@ -435,6 +435,22 @@ pub(crate) fn spawn_past_etxtbsy(cmd: &mut std::process::Command) -> std::proces
     past_etxtbsy("spawn", || cmd.spawn())
 }
 
+/// A shell with `args` after its script, which it does not look at: it runs until its input is closed.
+/// It has said that it runs, since the command line of a program that is being started reads as empty.
+pub(crate) fn waiting_with(args: &[&str]) -> std::process::Child {
+    use std::io::Read as _;
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "echo; read line", "sh"])
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("sh starts");
+    let said = child.stdout.as_mut().expect("its output is piped");
+    said.read_exact(&mut [0]).expect("it says that it runs");
+    child
+}
+
 /// Run `cmd` to completion and collect its output, waiting out the same `ETXTBSY`.
 pub(crate) fn output_past_etxtbsy(cmd: &mut std::process::Command) -> std::process::Output {
     past_etxtbsy("run", || cmd.output())

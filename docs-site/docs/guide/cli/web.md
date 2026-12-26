@@ -257,7 +257,8 @@ why, and leads to the page where you can act when there is one:
 The **Sessions** page lists what [`sbx session ls`](session#ls) lists. A session opens on the
 programs it runs and the rules it was given while it runs, whether from this page or from a
 terminal. What `sbx` itself runs around those programs is folded under them, with its number:
-[`sbx proc ls`](proc#ls) shows all of it. **Connections open now** lists what
+[`sbx proc ls`](proc#ls) shows all of it. The first 500 processes are listed, and the others counted.
+**Connections open now** lists what
 [`sbx net live`](net#sbx-net-live) lists for that session: where each goes, for how long, and what
 went each way. All of it follows the session while it is unfolded.
 
