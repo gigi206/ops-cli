@@ -1056,9 +1056,8 @@ fn render_result(
     ExitCode::from(exit_byte(result.exit))
 }
 
-/// The byte `sbx task run` returns for the command's exit code `exit`. A code no process returns —
-/// a negative one, which is what the client reads for an `exit` field it could not parse, or one
-/// past 255 — is a failure, never clamped into the success `0` is.
+/// The byte `sbx task run` returns for the command's exit code `exit`. A code no process returns, a
+/// negative one or one past 255, is a failure, never clamped into the success `0` is.
 pub(crate) fn exit_byte(exit: i32) -> u8 {
     u8::try_from(exit).unwrap_or(1)
 }
@@ -1087,8 +1086,8 @@ pub(crate) struct RunView<'a> {
     stderr: Option<std::borrow::Cow<'a, str>>,
     /// The command was killed at the operation's `timeout`.
     timed_out: bool,
-    /// A person ended it with `sbx task stop`. Distinct from `timed_out`: same lever, different
-    /// event.
+    /// `sbx task stop` ended it, or its caller going away. Distinct from `timed_out`: same lever,
+    /// different event.
     stopped: bool,
     /// A stream reached `max_output` and what follows it is missing.
     truncated: bool,
@@ -2147,8 +2146,8 @@ mod tests {
         assert!(doc["task"].is_null(), "{doc}");
     }
 
-    /// A command's exit code is returned as it is, and one no process returns is a failure: the
-    /// `-1` the client reads for an `exit` field it could not parse is never clamped into a success.
+    /// A command's exit code is returned as it is, and one no process returns is a failure, never
+    /// clamped into a success.
     #[test]
     fn an_exit_code_no_process_returns_is_a_failure() {
         assert_eq!(exit_byte(0), 0);

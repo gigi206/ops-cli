@@ -261,8 +261,8 @@ pub(crate) struct LogEntry {
     pub(crate) redacted: usize,
     pub(crate) truncated: bool,
     pub(crate) timed_out: bool,
-    /// Whether `sbx task stop` ended it — recorded separately from `timed_out` because they are
-    /// different events with the same effect.
+    /// Whether `sbx task stop` ended it, or its caller going away — recorded separately from
+    /// `timed_out` because they are different events with the same effect.
     pub(crate) stopped: bool,
     pub(crate) elapsed_ms: u64,
     /// A refusal reason, when the invocation never ran.
@@ -2237,7 +2237,7 @@ pub(crate) mod client {
         pub(crate) redacted: usize,
         pub(crate) truncated: bool,
         pub(crate) timed_out: bool,
-        /// Whether `sbx task stop` ended it.
+        /// Whether `sbx task stop` ended it, or its caller going away.
         pub(crate) stopped: bool,
         pub(crate) elapsed_ms: u64,
         /// This invocation's substitution nonce, when the section enabled it — the out-of-band half

@@ -157,7 +157,7 @@ fn app_detail_network(
             let _ = writeln!(o, "    {dim}(deny wins over allow){r}");
         } else {
             // What stays behind the flag decides nothing about reachability: `mute` only
-            // silences an already-permitted request in the log, `http2` picks a transport, and
+            // keeps a refused request out of the default log, `http2` picks a transport, and
             // the built-in set is the same for every app. Counted, not listed — and only when
             // non-zero, so an app that uses neither reads as if the line were not there.
             let mut extra = String::new();
