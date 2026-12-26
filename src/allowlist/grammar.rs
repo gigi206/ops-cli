@@ -182,6 +182,13 @@ pub(crate) fn compile_pattern(pattern: &str) -> Result<Regex, String> {
         .map_err(|e| format!("invalid regex `{pattern}`: {e}"))
 }
 
+/// The pattern of a `re:` entry, its method prefix aside, or `None` for an entry of another kind.
+/// What [`classify_in`] compiles, for a reader that weighs the patterns of a file before any is.
+pub(crate) fn pattern_of(entry: &str) -> Option<&str> {
+    let (_, rest) = split_method_prefix(entry.trim()).ok()?;
+    rest.trim().strip_prefix("re:")
+}
+
 /// Classify one declared entry (in `slot`'s list) by its syntax, or report why it is malformed. The
 /// optional pieces are peeled in order: a leading `{VERB,...}` method prefix, then — for a non-`re:`
 /// entry — a `tcp://`/`http://`/`https://` scheme that selects the enforcement [`Layer`]. A `re:`

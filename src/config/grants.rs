@@ -649,6 +649,8 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
         (&before.fs.readonly, &fs.readonly, "readonly"),
         (&before.fs.scan, &fs.scan, "scan"),
     ] {
+        // Through a set: any project fills these lists, and this is asked once for each app.
+        let now: std::collections::HashSet<&String> = now.iter().collect();
         for entry in was.iter().filter(|e| !now.contains(e)) {
             // A read-only path that is now denied is closed further.
             if list == "readonly" && fs.deny.contains(entry) {
@@ -1283,6 +1285,26 @@ mod tests {
         let named = grants(&resolved, &resolved.clone());
         assert!(named.is_empty(), "{} named", named.len());
         let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+
+    /// The closed paths are compared once for each app, in a time their count bounds and not its
+    /// square.
+    #[test]
+    fn the_closed_paths_are_compared_without_a_search_per_entry() {
+        let paths: Vec<String> = (0..9000).map(|i| format!("f{i}")).collect();
+        let apps: String = (0..100)
+            .map(|i| format!("[app.a{i}]\ncmd = [\"x\"]\n"))
+            .collect();
+        let of = |paths: &[String]| {
+            resolved(&format!("fs.deny = {paths:?}\n{apps}"), TrustState::Trusted)
+        };
+        let (before, after) = (of(&paths), of(&paths[1..]));
+        let started = std::time::Instant::now();
+        let named = grants(&before, &after);
+        let took = started.elapsed();
+        let whats: Vec<&str> = named.iter().map(|g| g.what.as_str()).collect();
+        assert_eq!(whats, ["deny f0"]);
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
 

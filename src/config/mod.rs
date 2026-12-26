@@ -16,6 +16,7 @@
 
 mod apps;
 mod below;
+mod ceiling;
 pub(crate) mod fspolicy;
 mod gate;
 mod grants;
@@ -5724,7 +5725,7 @@ const DENY_LEFT_OUT: &str = "a launch stops rather than deny nothing for it";
 /// refusal that offers a way out (the bare `*` catch-all) offers the one this list's author wanted.
 /// An unknown `@<name>` reference is left out the same way. Only a leading `@` is a reference: a
 /// `@` anywhere else (a URL path like `host/@user`, a `re:` pattern) is a legitimate part of the
-/// entry and is classified as written.
+/// entry and is classified as written. A group is expanded, and what is wrong with it said, once.
 ///
 /// What leaving an entry out costs depends on the list. An `allow` entry left out leaves its host
 /// unreachable, a `mute` entry leaves a denial logged: the note is enough. A `deny` entry left out
@@ -5766,7 +5767,12 @@ fn classify_entries(
         Slot::Target => None,
     };
     let mut rules = Vec::new();
+    // A group named again brings nothing the list does not hold.
+    let mut expanded = BTreeSet::new();
     for entry in entries {
+        if group_ref(&entry).is_some_and(|name| !expanded.insert(name.to_string())) {
+            continue;
+        }
         let origin = field.map_or(std::borrow::Cow::Borrowed(source_label), |field| {
             folded.label(source_label, field, &entry)
         });

@@ -2219,6 +2219,13 @@ fn layer_faults_among(
     shape: ConfigShape,
     groups: &super::NetGroups,
 ) -> Vec<String> {
+    // Alone, as the load says it: it reads nothing else of such a file. One under another name is
+    // held to it as well, since a project's config may be a link to it.
+    if shape == ConfigShape::Layer
+        && let Err(too_much) = super::ceiling::check(&doc.to_string())
+    {
+        return vec![too_much];
+    }
     let mut faults = Vec::new();
     let mut doc = Cow::Borrowed(doc);
     loop {

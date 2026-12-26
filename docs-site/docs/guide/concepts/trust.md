@@ -291,6 +291,15 @@ the layer aside and says why. The same gate
 protects the open file descriptor whose bytes are then hashed, so the validated
 metadata and the consumed bytes are one inode (no time-of-check/time-of-use window).
 
+What the file weighs and holds is bounded too, since every command run in a project reads its
+`.sbx.toml` before anyone approved it. A config file is at most 1 MiB. A project's holds at most
+5 000 keys and list entries, all tables together, and at most 100 patterns: the
+[`re:` rules](../networking/rules#regex) of every list and the
+[parameters](../tasks/parameters) of its tasks, which also have a size they may not pass
+together. A project's config past one of these bounds is one that cannot be read: a launch stops
+on it, and the verbs that write one refuse to bring it there. Your global config, your profiles and
+your bundles are not counted.
+
 Every surface that reads a config passes the same gate, so they cannot disagree about
 which files exist to be acted on: the layers a launch loads, the `@<file>` form of a
 [one-shot override](../configuration/overrides), and the files the editing verbs

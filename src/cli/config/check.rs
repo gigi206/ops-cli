@@ -6,6 +6,7 @@
 //! it applies once approved, because a checkout nobody approved is the usual place to run it, and
 //! the findings of every app are gathered, where a launch only meets those of the app it runs.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::Path;
@@ -140,17 +141,32 @@ fn findings(resolved: &Resolved, unloaded: Vec<String>) -> (Vec<Finding>, Vec<Fi
     (errors, warnings)
 }
 
+/// The most pairs of a warning and a refusal [`beyond`] looks for in one another: a thousand of each.
+/// A project nobody approved makes as many of both as its file holds entries.
+const MAX_COMPARED: usize = 1 << 20;
+
 /// The `warnings` that say something none of `refusals` does.
 ///
 /// A resolution that refuses usually warns of the same thing, for the verbs that show warnings and
 /// never refuse. One fault is one finding here: a warning is left out when a refusal quotes it, or
 /// when it only adds to a refusal that the launch stops.
+///
+/// Where they are too many to look for each in every other ([`MAX_COMPARED`]), only a warning that is
+/// a refusal word for word is left out.
 fn beyond(warnings: &[String], refusals: &[String]) -> Vec<String> {
     let folded: Vec<String> = refusals.iter().map(|why| diag::one_line(why)).collect();
+    let whole: HashSet<&String> = folded.iter().collect();
+    let compared = warnings.len().saturating_mul(refusals.len()) <= MAX_COMPARED;
     warnings
         .iter()
         .filter(|warning| {
             let said = diag::one_line(warning);
+            if whole.contains(&said) {
+                return false;
+            }
+            if !compared {
+                return true;
+            }
             let said = said.strip_prefix("ignoring ").unwrap_or(&said);
             !folded
                 .iter()
@@ -242,6 +258,22 @@ mod tests {
         assert!(errors.is_empty() && warnings.is_empty());
         let took = started.elapsed();
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+
+    /// Thousands of faults are told from thousands of warnings without looking for each in every
+    /// other, and one said twice in the same words is still one finding.
+    #[test]
+    fn a_report_of_thousands_of_faults_is_not_compared_word_by_word() {
+        let said = |of: &str| -> Vec<String> {
+            let one = |i| format!("`.sbx.toml`: {of} {i} {}", "and what it costs ".repeat(12));
+            (0..5000).map(one).collect()
+        };
+        let (refusals, kept) = (said("refused"), said("unknown"));
+        let warnings = [refusals.clone(), kept.clone()].concat();
+        let started = std::time::Instant::now();
+        assert!(beyond(&warnings, &refusals) == kept);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
     /// One fault is one finding: a warning a refusal already says, whole or less its opening, is

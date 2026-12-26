@@ -895,7 +895,7 @@ fn a_group_reference_expands_in_an_allow_list() {
         &mut w,
         &mut Vec::new(),
         GLOBAL_CONFIG,
-        net_field("deny", &["@mcp", "c.example.com:443"], &[]),
+        net_field("deny", &["@mcp", "c.example.com:443", " @mcp"], &[]),
         &g,
         &NetworkPolicy::default(),
     )
@@ -903,7 +903,8 @@ fn a_group_reference_expands_in_an_allow_list() {
     let NetworkPolicy::Allowlist(p) = policy else {
         panic!("expected an allowlist policy");
     };
-    // The two group entries plus the one literal → three allow rules.
+    // The two group entries plus the one literal → three allow rules, a group named again adding
+    // none.
     assert_eq!(p.allow_rules().len(), 3);
     assert!(w.is_empty(), "no warnings for a resolved reference: {w:?}");
 }

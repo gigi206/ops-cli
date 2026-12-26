@@ -131,12 +131,34 @@ pub(crate) fn check_list(patterns: &[String]) -> Result<u64, String> {
              {MAX_PATTERNS_LEN}"
         ));
     }
-    let costs = short.filter_map(|p| Some(cost::of(&syntax(p).ok()?)));
-    let cost = costs.sum();
+    let cost = reading(short.map(String::as_str));
     if cost > MAX_COST {
         return Err(too_wide("these patterns name"));
     }
     Ok(cost)
+}
+
+/// Why the patterns of another field, taken together, are not to be read, if they are not: the
+/// bounds [`check_list`] holds the patterns of a scanner to, in words that follow "are".
+pub(crate) fn read_within_bounds(patterns: &[&str]) -> Result<(), String> {
+    let written: usize = patterns.iter().map(|p| p.len()).sum();
+    if written > MAX_PATTERNS_LEN {
+        return Err(format!(
+            "{written} bytes long together, more than {MAX_PATTERNS_LEN} bytes"
+        ));
+    }
+    if reading(patterns.iter().copied()) > MAX_COST {
+        return Err(format!("too wide to read together: {WHAT_IS_WIDE}"));
+    }
+    Ok(())
+}
+
+/// What reading `patterns` costs, in the characters [`cost::of`] counts. One that is no pattern
+/// counts for nothing.
+fn reading<'a>(patterns: impl Iterator<Item = &'a str>) -> u64 {
+    patterns
+        .filter_map(|p| Some(cost::of(&syntax(p).ok()?)))
+        .sum()
 }
 
 /// The syntax of `pattern`, which its length bounds the parsing of.
@@ -147,12 +169,13 @@ fn syntax(pattern: &str) -> Result<regex_syntax::ast::Ast, String> {
 
 /// The refusal of what costs more than [`MAX_COST`], `who` being the one pattern or the list.
 fn too_wide(who: &str) -> String {
-    format!(
-        "{who} more characters than one scanner reads: each class that holds most of Unicode \
-         (`[\\s\\S]`, `\\p{{…}}`) is gone through whole where `(?i)` ignores case, and each `\\w` or \
-         `\\p{{…}}` is a table of its own. Name narrower classes, or leave `(?i)` out"
-    )
+    format!("{who} more characters than one scanner reads: {WHAT_IS_WIDE}")
 }
+
+/// What makes the reading of a pattern cost, and what to write instead.
+const WHAT_IS_WIDE: &str = "each class that holds most of Unicode (`[\\s\\S]`, `\\p{…}`) is gone \
+     through whole where `(?i)` ignores case, and each `\\w` or `\\p{…}` is a table of its own. \
+     Name narrower classes, or leave `(?i)` out";
 
 /// `pattern` as a message quotes it: what would change the line written out, and its start alone
 /// where it is long.

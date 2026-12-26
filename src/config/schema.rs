@@ -2865,6 +2865,19 @@ pub(crate) fn parse_layer(bytes: &[u8], dropped: &mut Vec<String>) -> Result<Raw
     parse_layer_within(bytes, dropped, &mut Budget::full())
 }
 
+/// [`parse_layer`] for a project's config, which is read before anyone approved it: one that holds
+/// more than sbx reads of such a file ([`ceiling`](super::ceiling)) is refused whole, before anything
+/// is made of it.
+pub(super) fn parse_project_layer(
+    bytes: &[u8],
+    dropped: &mut Vec<String>,
+) -> Result<RawConfig, String> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        super::ceiling::check(text)?;
+    }
+    parse_layer(bytes, dropped)
+}
+
 /// [`parse_layer`], its search held to `budget`. A file is read with [`Budget::full`]; a smaller
 /// budget is how the bound itself is exercised, on documents small enough to generate.
 fn parse_layer_within(
