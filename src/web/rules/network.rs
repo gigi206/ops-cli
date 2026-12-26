@@ -244,7 +244,7 @@ impl Reading<'_> {
             (List::Allow, Methods::Unspecified, Reader::Project) => {
                 format!("{verbs}. An app that runs under this policy keeps to its default_methods")
             }
-            (List::Mute, Methods::Only(_), _) => {
+            (List::Mute, methods, _) if is_scoped(methods) => {
                 format!("{verbs}. A refusal whose method is not known stays in the log")
             }
             _ => verbs,
@@ -277,7 +277,7 @@ impl Reading<'_> {
             _ => true,
         };
         let regex = matches!(rule.kind, RuleKind::Regex { .. });
-        let scoped = matches!(rule.methods, Methods::Only(_));
+        let scoped = is_scoped(&rule.methods);
         const BY_PATTERN: &str =
             "HTTPS and HTTP, and raw TCP where the pattern matches the address alone";
         match (self.list, rule.layer) {
@@ -301,6 +301,11 @@ impl Reading<'_> {
         }
         .into()
     }
+}
+
+/// Whether a `mute` leaves some methods, and what shows none, in the log.
+fn is_scoped(methods: &Methods) -> bool {
+    matches!(methods, Methods::Only(named) if !named.iter().any(|verb| verb == "*"))
 }
 
 /// Methods as the page writes them.
@@ -714,6 +719,18 @@ mod tests {
                 "GET http://a.test:80",
                 "tcp://a.test:22",
             ],
+            leaves: &["GET https://b.a.test:443"],
+        },
+        // `*` among others is every method, and the one of what shows none.
+        Case {
+            list: "mute",
+            rule: "{*,WS} a.test",
+            gist: "every method, and WebSocket",
+            says: &[
+                ("Methods", "every method, and WebSocket"),
+                ("Connection", "HTTPS, HTTP and raw TCP"),
+            ],
+            covers: &["WS https://a.test:443", "tcp://a.test:22"],
             leaves: &["GET https://b.a.test:443"],
         },
         Case {

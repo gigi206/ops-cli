@@ -2123,9 +2123,9 @@ impl EgressPolicy {
     /// or `tcp://`, and whether the refusal was an HTTP verb or a `WS` upgrade — the method set is
     /// read the way a deny's is, because a mute is not an allowance (see [`Rule::matches_mute`]).
     /// Method and path scope are still honored, so a `{POST} host/log` mute stays precise. A
-    /// method-less request (an early-CONNECT block) is matched with an empty method, so a
-    /// method-scoped mute rule does not match it — failing toward *showing* the log, the safe
-    /// direction when the verb is unknown.
+    /// method-less request (an early-CONNECT block) is matched with an empty method, so a mute rule
+    /// whose methods do not include `*` does not match it — failing toward *showing* the log, the
+    /// safe direction when the verb is unknown.
     pub(crate) fn muted(
         &self,
         host: &str,
