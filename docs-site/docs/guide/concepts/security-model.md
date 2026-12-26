@@ -299,13 +299,13 @@ The carriers are ordinary files, and they are executed by ordinary commands:
 | What the agent can write | What runs it, outside the cage |
 |---|---|
 | a hook in `.git/hooks/`, or `core.hooksPath` in `.git/config` | your next `commit`, `push` or `checkout` |
-| a `package.json` script (`postinstall`, `prepare`), a `.pnpmfile.mjs`, the `yarnPath` of a `.yarnrc.yml` | your next install or run with `npm`, `pnpm` or `yarn` |
+| a `package.json` script (`postinstall`, `prepare`), the `script-shell` of an `.npmrc`, a `.pnpmfile.mjs`, the `yarnPath` of a `.yarnrc.yml` or the program it names in `.yarn/releases/` | your next install or run with `npm`, `pnpm` or `yarn` |
 | a recipe of a `Makefile`, a `justfile`, a `Taskfile.yml` | the next `make`, `just` or `task` you type |
 | the script a git hook runs, kept in the project (`.husky/`, `.pre-commit-config.yaml`) | your next `commit`, `push` or `checkout` |
 | a CI workflow (`.github/workflows/`, `.gitlab-ci.yml`) | the CI runner, which holds the secrets of the repository |
-| an `.envrc`, an editor's tasks or launch config (`.vscode/`) | your shell or your editor, as it opens the folder |
-| a script of the build or of the tests (`build.rs`, `setup.py`, `conftest.py`) | your next build or test |
-| the hooks or the servers an agent is given by the project (`.claude/settings.json`, `.mcp.json`) | an agent you start there without `sbx` |
+| an `.envrc`, a `mise.toml`, an editor's tasks or launch config (`.vscode/`) | your shell or your editor, as it opens the folder |
+| a script of the build or of the tests (`build.rs`, `setup.py`, `pyproject.toml`, `conftest.py`, `flake.nix`) | your next build or test |
+| the hooks, the servers, the commands or the instructions an agent is given by the project (`.claude/settings.json`, `.mcp.json`, `.claude/commands/`, `CLAUDE.md`, `AGENTS.md`) | an agent you start there without `sbx` |
 
 None of this is a hole in the cage. It is the cage doing its job, and the boundary being
 crossed later, by you. So the control that covers it is not an `sbx` setting: it is
