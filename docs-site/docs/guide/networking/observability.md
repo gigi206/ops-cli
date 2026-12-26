@@ -153,6 +153,9 @@ For each destination host it reports how many requests this project's launches:
   other programs, a signer that refused, or a limit reached (connections, raw tunnels, request
   bodies). [`sbx net logs`](#sbx-net-logs) names which.
 
+The file also keeps when each destination was first let out, which the
+[console](../cli/web#connections) tells the new ones by.
+
 A host, the project's path and an app name are shown as written: a control character, a
 character that reorders a line or a line separator is written out as an escape (`\x1b`,
 `\u{202e}`, `\u{2028}`), so no name can print a line of its own.

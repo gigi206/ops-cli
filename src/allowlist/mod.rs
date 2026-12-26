@@ -2164,6 +2164,19 @@ impl EgressPolicy {
         rules.into_iter().any(about)
     }
 
+    /// Whether a rule here names `host` and no other: one that allows it, denies it or mutes it, on
+    /// whichever port, path, method or transport. What [`Self::speaks_of`] answers for, without the
+    /// rules that reach `host` along with others.
+    pub(crate) fn names(&self, host: &str) -> bool {
+        let req = Request::new(host, 443, "/");
+        let names = |rule: &Rule| match rule.kind.host_reach() {
+            Some((HostReach::Exact(named), _)) => named == req.host,
+            _ => false,
+        };
+        let rules = self.allow.iter().chain(&self.deny).chain(&self.mute);
+        rules.into_iter().any(names)
+    }
+
     /// Whether a request to `host`:`port` for `path` is permitted: it must match some
     /// allow rule and no deny rule — **deny always wins**. A thin bool view over
     /// [`Self::explain`], for the verb `GET` (these tests exercise method-agnostic rules).

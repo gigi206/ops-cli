@@ -1,6 +1,7 @@
 //! Where the sandboxes of a project asked to connect, and what was decided, as `sbx net stats`
 //! counts it.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -10,10 +11,11 @@ use serde_json::{Value as Json, json};
 
 use super::api::{Answer, project_dir, project_key};
 use super::http::Response;
-use crate::allowlist::{DefaultAction, is_request_host};
+use crate::allowlist::{DefaultAction, EgressPolicy, is_request_host};
 use crate::config::{self, NetworkPolicy, launched};
 use crate::diag;
-use crate::sandbox::egress_stats::{self, Counts, Missed};
+use crate::sandbox::builtin_allow_rules;
+use crate::sandbox::egress_stats::{self, Counts, Missed, Tally};
 
 /// How long clearing the counters may take before the page is told that it goes on without it. It
 /// waits for a launch that is folding them, which is short unless that launch is stopped.
@@ -40,6 +42,7 @@ pub(super) fn counts(data_dir: &Path, args: &Of) -> Answer {
     let project = project_key(&args.project)?;
     let dir = data_dir.join("egress");
     let (tally, missed) = egress_stats::aggregate(&dir, &project, args.app.as_deref());
+    let now = egress_stats::now();
     let mut hosts: Vec<_> = tally.hosts.iter().collect();
     hosts.sort_by(|(a, of_a), (b, of_b)| of_b.total().cmp(&of_a.total()).then(a.cmp(b)));
     let hosts: Vec<Json> = hosts
@@ -47,6 +50,8 @@ pub(super) fn counts(data_dir: &Path, args: &Of) -> Answer {
         .map(|(host, counts)| {
             let mut row = counts_json(counts);
             row["host"] = json!(diag::visible(host));
+            // Told of the new ones alone: when the others were first reached is of no use there.
+            row["new"] = json!(first_way_out(&tally, host, now).filter(|ago| *ago < NEW_FOR));
             row
         })
         .collect();
@@ -64,26 +69,37 @@ fn counts_json(counts: &Counts) -> Json {
     json!({ "allow": counts.allow, "deny": counts.deny, "blocked": counts.blocked })
 }
 
-/// The most addresses [`unruled`] names.
-const UNRULED_MAX: usize = 3;
+/// What was counted for the project itself and for each of its apps, with the network policy its next
+/// launch runs under. An app the settings no longer hold is not launched, and is left out.
+fn by_launch(
+    data_dir: &Path,
+    args: &Of,
+) -> Result<Vec<(Option<String>, Tally, NetworkPolicy)>, Response> {
+    let settings = config::load(&project_dir(&args.project)?);
+    let counted = egress_stats::by_app(&data_dir.join("egress"), &project_key(&args.project)?);
+    let held = |app: &Option<String>| match app {
+        Some(app) => settings.apps.contains_key(app),
+        None => true,
+    };
+    let launches = counted.into_iter().filter(|(app, _)| held(app));
+    Ok(launches
+        .map(|(app, tally)| {
+            let policy = launched(settings.clone(), app.as_deref()).network;
+            (app, tally, policy)
+        })
+        .collect())
+}
+
+/// The most addresses [`unruled`] and [`fresh`] name.
+const NAMED_MAX: usize = 3;
 
 /// The addresses the sessions of a project were refused and that no rule is about, the most refused
 /// first: a launch refuses them again until a person decides. One that a rule allows, denies or
 /// mutes is a decision taken, and one no rule can name would stay here for good.
 pub(super) fn unruled(data_dir: &Path, args: &Of) -> Answer {
-    let settings = config::load(&project_dir(&args.project)?);
-    let counted = egress_stats::by_app(&data_dir.join("egress"), &project_key(&args.project)?);
     let mut found = Vec::new();
-    for (app, tally) in counted {
-        // An app the settings no longer hold is not launched.
-        if app
-            .as_ref()
-            .is_some_and(|app| !settings.apps.contains_key(app))
-        {
-            continue;
-        }
-        let NetworkPolicy::Allowlist(policy) = launched(settings.clone(), app.as_deref()).network
-        else {
+    for (app, tally, policy) in by_launch(data_dir, args)? {
+        let NetworkPolicy::Allowlist(policy) = policy else {
             continue;
         };
         if policy.default_action() != DefaultAction::Deny {
@@ -98,12 +114,63 @@ pub(super) fn unruled(data_dir: &Path, args: &Of) -> Answer {
         );
     }
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| (&a.1, &a.2).cmp(&(&b.1, &b.2))));
-    let hosts = found.iter().take(UNRULED_MAX).map(|(times, host, app)| {
+    let hosts = found.iter().take(NAMED_MAX).map(|(times, host, app)| {
         json!({ "host": diag::visible(host), "app": app.as_deref().map(diag::visible), "times": times })
     });
     Ok(json!({
         "hosts": hosts.collect::<Vec<_>>(),
-        "more": found.len().saturating_sub(UNRULED_MAX),
+        "more": found.len().saturating_sub(NAMED_MAX),
+    }))
+}
+
+/// For how long an address is told as new, in seconds.
+const NEW_FOR: u64 = 24 * 60 * 60;
+
+/// How many seconds ago `tally` has `host` let out for the first time, when it knows. A date to come
+/// was written before the clock was put back, and tells nothing.
+fn first_way_out(tally: &Tally, host: &str, now: u64) -> Option<u64> {
+    now.checked_sub(*tally.first.get(host)?)
+}
+
+/// The addresses the sessions of a project were let out to for the first time less than [`NEW_FOR`]
+/// ago, the latest first, each with the app that went there first. One that a rule names is a
+/// decision taken, and one that sbx opens by itself is not the project's. Where all are new, as in a
+/// project that has just begun, none stands out.
+pub(super) fn fresh(data_dir: &Path, args: &Of) -> Answer {
+    let project = project_key(&args.project)?;
+    let (whole, _) = egress_stats::aggregate(&data_dir.join("egress"), &project, None);
+    let now = egress_stats::now();
+    let new = |host: &str| first_way_out(&whole, host, now).is_some_and(|ago| ago < NEW_FOR);
+    let own = EgressPolicy::new(builtin_allow_rules(), Vec::new());
+    let mut let_out = whole.hosts.iter().filter(|(_, counts)| counts.allow > 0);
+    let mut found: BTreeMap<String, (u64, Option<String>)> = BTreeMap::new();
+    if !let_out.all(|(host, _)| new(host)) {
+        for (app, tally, policy) in by_launch(data_dir, args)? {
+            let named = |host: &str| match &policy {
+                NetworkPolicy::Allowlist(policy) => policy.names(host),
+                _ => false,
+            };
+            for host in tally.hosts.keys() {
+                let Some(ago) = first_way_out(&tally, host, now) else {
+                    continue;
+                };
+                if !new(host) || named(host) || own.speaks_of(host) {
+                    continue;
+                }
+                if found.get(host).is_none_or(|(before, _)| *before < ago) {
+                    found.insert(host.clone(), (ago, app.clone()));
+                }
+            }
+        }
+    }
+    let mut found: Vec<_> = found.iter().collect();
+    found.sort_by_key(|(host, (ago, _))| (*ago, *host));
+    let hosts = found.iter().take(NAMED_MAX).map(|(host, (ago, app))| {
+        json!({ "host": diag::visible(host), "app": app.as_deref().map(diag::visible), "ago": ago })
+    });
+    Ok(json!({
+        "hosts": hosts.collect::<Vec<_>>(),
+        "more": found.len().saturating_sub(NAMED_MAX),
     }))
 }
 
@@ -127,6 +194,7 @@ pub(super) fn clear(data_dir: &Path, args: &Of) -> Answer {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::collections::BTreeSet;
     use std::os::fd::AsRawFd as _;
 
     use super::super::api::tests::Desk;
@@ -181,8 +249,17 @@ pub(super) mod tests {
 
         let whole = machine.get("counts", json!({ "project": here }));
         assert_eq!(hosts(&whole), ["busy.test", "quiet.test"]);
+        // When it was first let out depends on when this is read.
+        let mut busy = whole["hosts"][0].clone();
+        assert!(
+            busy.as_object_mut()
+                .unwrap()
+                .remove("new")
+                .unwrap()
+                .is_u64()
+        );
         assert_eq!(
-            whole["hosts"][0],
+            busy,
             json!({ "host": "busy.test", "allow": 1, "deny": 1, "blocked": 1 })
         );
         assert_eq!(whole["hosts"][1]["allow"], 2);
@@ -405,6 +482,124 @@ pub(super) mod tests {
             .collect();
         counted(machine.data.path(), &desk.project(), None, &asked);
         let (told, more) = unnamed(&desk, &machine);
-        assert_eq!((told.len(), more), (UNRULED_MAX, 2));
+        assert_eq!((told.len(), more), (NAMED_MAX, 2));
+    }
+
+    /// The addresses told as new for the project of `desk`, with the app that went there.
+    fn told_new(desk: &Desk, machine: &Machine) -> (Vec<String>, u64) {
+        let said = machine.get("fresh", json!({ "project": desk.project() }));
+        let line = |row: &Json| {
+            let app = row["app"].as_str().unwrap_or("-");
+            format!("{} {app}", row["host"].as_str().unwrap())
+        };
+        let hosts = said["hosts"].as_array().unwrap().iter().map(line).collect();
+        (hosts, said["more"].as_u64().unwrap())
+    }
+
+    /// Have a session of `project` let out to each of `hosts` once, for the first time so many
+    /// seconds ago, or at a time nobody kept.
+    pub(in crate::web) fn let_out(
+        data: &Path,
+        project: &Path,
+        n: u32,
+        hosts: &[(&str, Option<i64>)],
+    ) {
+        let dir = data.join("egress");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut file = format!("project={}\n", project.display());
+        for (host, ago) in hosts {
+            file += &format!("{host}\t1\t0\t0\n");
+            if let Some(ago) = ago {
+                let at = egress_stats::now() as i64 - ago;
+                file += &format!("first={host}\t{at}\n");
+            }
+        }
+        std::fs::write(dir.join(format!("stats-{}-2-{n}", u32::MAX)), file).unwrap();
+    }
+
+    #[test]
+    fn an_address_let_out_for_the_first_time_is_told_for_a_day() {
+        let desk = Desk::new();
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.approved("[network]\nmode = \"allow\"\nallow = [\"named.test\", \"*.wide.test\"]\n");
+        let machine = Machine::on(&desk.project());
+        let (data, project) = (machine.data.path(), desk.project());
+        let day = NEW_FOR as i64;
+        let new = [
+            ("new.test", Some(60)),
+            ("a.wide.test", Some(120)),
+            ("named.test", Some(60)),
+        ];
+        let_out(data, &project, 1, &new);
+        // Every address is new to a project that has just begun.
+        assert_eq!(told_new(&desk, &machine).0, Vec::<String>::new());
+
+        let_out(
+            data,
+            &project,
+            2,
+            &[("known.test", None), ("past.test", Some(day + 60))],
+        );
+        assert_eq!(told_new(&desk, &machine).0, ["new.test -", "a.wide.test -"]);
+        // A date to come is no news, nor is an address sbx opens by itself.
+        let own = ["cache.nixos.org", "raw.githubusercontent.com"].map(|host| (host, Some(5)));
+        let_out(
+            data,
+            &project,
+            3,
+            &[("ahead.test", Some(-3600)), own[0], own[1]],
+        );
+        assert_eq!(told_new(&desk, &machine).0, ["new.test -", "a.wide.test -"]);
+        // What was refused went nowhere, and an app that goes where another had been is no news.
+        let asked = [
+            ("no.test", StatKind::Deny),
+            ("known.test", StatKind::Allow),
+            ("app.test", StatKind::Allow),
+            ("a.wide.test", StatKind::Deny),
+        ];
+        counted(data, &project, Some("demo"), &asked);
+        counted(
+            data,
+            &project,
+            Some("lost"),
+            &[("gone.test", StatKind::Allow)],
+        );
+        let (told, more) = told_new(&desk, &machine);
+        assert_eq!(told, ["app.test demo", "new.test -", "a.wide.test -"]);
+        assert_eq!(more, 0);
+        counted(data, &project, None, &[("z.test", StatKind::Allow)]);
+        assert_eq!(told_new(&desk, &machine).1, 1);
+        // One that several went to is told once, of the one that went there first.
+        counted(data, &project, None, &[("app.test", StatKind::Allow)]);
+        counted(
+            data,
+            &project,
+            Some("demo"),
+            &[("new.test", StatKind::Allow)],
+        );
+        let_out(data, &project, 4, &[("app.test", Some(30))]);
+        let (told, more) = told_new(&desk, &machine);
+        assert_eq!(told, ["z.test -", "app.test -", "new.test -"]);
+        assert_eq!(more, 1);
+        // The page that holds every address tells the new ones too, those a rule names included.
+        let counts = machine.get("counts", json!({ "project": project }));
+        let rows = counts["hosts"].as_array().unwrap().iter();
+        let new = rows.filter(|row| row["new"].is_u64());
+        let new: BTreeSet<_> = new.map(|row| row["host"].as_str().unwrap()).collect();
+        let told = [
+            "a.wide.test",
+            "app.test",
+            "cache.nixos.org",
+            "gone.test",
+            "named.test",
+            "new.test",
+            "raw.githubusercontent.com",
+            "z.test",
+        ];
+        assert_eq!(new, BTreeSet::from(told));
+        // Counters that were cleared leave nothing to tell the new ones from.
+        machine.get("clear", json!({ "project": project }));
+        counted(data, &project, None, &[("known.test", StatKind::Allow)]);
+        assert_eq!(told_new(&desk, &machine).0, Vec::<String>::new());
     }
 }

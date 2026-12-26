@@ -20,7 +20,7 @@ use serde_json::Value as Json;
 
 use self::browser::Browser;
 use super::api::tests::Desk;
-use super::counts::tests::counted;
+use super::counts::tests::{counted, let_out};
 use super::finished::tests::Was;
 use super::live::tests::{Launched, Machine, bound, registered};
 use super::tasks::tests::{offers, task};
@@ -1887,6 +1887,62 @@ fn the_overview_names_what_waits_and_what_no_rule_is_about() {
     stage.browser.until(&format!("{asks} === ''"));
 }
 
+/// The overview names the addresses a session went to for the first time, until a rule names them.
+#[test]
+fn the_overview_names_where_a_session_went_for_the_first_time() {
+    let Some(mut stage) = Stage::open(|desk| {
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.approved("[network]\nmode = \"allow\"\n");
+        let (data, project) = (desk.data_dir(), desk.project());
+        let met = [
+            ("known.test", None),
+            ("new.test", Some(7300)),
+            ("next.test", Some(10_900)),
+            ("last.test", Some(14_500)),
+        ];
+        let_out(&data, &project, 1, &met);
+        let asked = [("late.test", StatKind::Allow)];
+        counted(&data, &project, Some("demo"), &asked);
+    }) else {
+        return;
+    };
+    // How long ago the last one was depends on when this is read.
+    let told = "[...document.querySelectorAll('.notice li > span')].map((at) => at.innerText.replace(/\\s+/g, ' ').replace(/ First reached .*(?= in demo)/, '')).join('|')";
+    stage.browser.reads("Reached for the first time");
+    assert_eq!(
+        stage.browser.tells(told),
+        "late.test in demo|new.test First reached 2 h ago|next.test First reached 3 h ago"
+    );
+    let listed = "[...document.querySelectorAll('.counts tbody th')].map((at) => at.firstChild.data).sort().join()";
+    stage.browser.presses("See 1 more among the connections");
+    let new = "last.test,late.test,new.test,next.test";
+    stage.browser.until(&format!("{listed} === {new:?}"));
+    stage.browser.reads("First reached 4 h ago");
+    let fits = |stage: &mut Stage| {
+        for (width, dark) in [(1280, false), (375, true)] {
+            stage.browser.sized(width, 820, dark);
+            assert_eq!(stage.browser.wrong(), Vec::<String>::new(), "at {width}");
+        }
+    };
+    fits(&mut stage);
+    stage.browser.clicks("sbx.field('New only')");
+    let all = "known.test,last.test,late.test,new.test,next.test";
+    stage.browser.until(&format!("{listed} === {all:?}"));
+    stage.browser.goes("#/");
+    stage.browser.reads("Reached for the first time");
+    fits(&mut stage);
+    stage
+        .desk
+        .approved("[network]\nmode = \"allow\"\ndeny = [\"new.test\", \"next.test\", \"last.test\", \"late.test\"]\n");
+    stage.browser.goes("#/connections");
+    stage.browser.reads("known.test");
+    stage.browser.goes("#/");
+    stage.browser.reads("Start a session");
+    stage.browser.until("document.querySelector('.page .two')");
+    let page = stage.browser.tells("sbx.text('.page')").to_string();
+    assert!(!page.contains("Reached for the first time"), "{page}");
+}
+
 /// A change of the network rules is tried on what the sessions of the project asked for, before it
 /// is saved. A change of anything else has nothing to try.
 #[test]
@@ -3641,7 +3697,8 @@ fn where_the_project_connected_is_read_and_cleared_from_the_page() {
     }) else {
         return;
     };
-    let rows = "[...document.querySelectorAll('.counts tbody tr')].map((row) => row.innerText.trim().split(/\\s+/).join(' '))";
+    // When an address was first reached depends on when this is read.
+    let rows = "[...document.querySelectorAll('.counts tbody tr')].map((row) => row.innerText.replace(/First reached.*/, '').trim().split(/\\s+/).join(' '))";
     let reads = |browser: &mut Browser, wanted: &[&str]| {
         let wanted = serde_json::json!(wanted).to_string();
         browser.until(&format!("JSON.stringify({rows}) === {wanted:?}"));

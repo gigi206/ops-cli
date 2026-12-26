@@ -397,7 +397,7 @@ mod tests {
                 deny: 44,
                 blocked: 2,
             },
-            resolutions: 0,
+            ..Tally::default()
         };
         let out = render_stats("/home/u/proj", None, &tally, &p);
         let folded = out
@@ -445,7 +445,7 @@ mod tests {
                 deny: 44,
                 blocked: 2,
             },
-            resolutions: 0,
+            ..Tally::default()
         };
         let out = render_stats("/home/u/proj", None, &tally, &p);
         let row = |needle: &str| -> String {

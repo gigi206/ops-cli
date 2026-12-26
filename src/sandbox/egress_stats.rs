@@ -135,13 +135,24 @@ pub(crate) struct Tally {
     /// register is for — whether this session resolved more names than its bounded live log can
     /// still be holding — and naming them is the live log's job, for as long as it has them.
     pub(crate) resolutions: u64,
+    /// When each destination was first let out, in seconds since the epoch. One that `hosts` counts
+    /// as let out and that has no date here was let out at a time nobody kept.
+    pub(crate) first: BTreeMap<String, u64>,
 }
 
-/// The line prefixes the session-file format reserves for its own lines: the two identity headers
-/// and the folded-counter line. [`parse`] recognises a line by these, so a destination whose name
-/// begins with one would write a row that reads back as that line instead of as a counter row —
-/// see [`Tally::bump`], which is where a name that could spell one is refused a row.
-const RESERVED_PREFIXES: [&str; 4] = ["project=", "app=", "overflow=", "resolutions="];
+/// The time, in seconds since the epoch.
+pub(crate) fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// The line prefixes the session-file format reserves for its own lines: the two identity headers,
+/// the folded counters, the resolutions and the dates. [`parse`] recognises a line by these, so a
+/// destination whose name begins with one would write a row that reads back as that line instead of
+/// as a counter row — see [`Tally::bump`], which is where a name that could spell one is refused a
+/// row.
+const RESERVED_PREFIXES: [&str; 5] = ["project=", "app=", "overflow=", "resolutions=", "first="];
 
 impl Tally {
     /// Count one request for `host`, into its row when it has or gets one ([`Self::row`]) and into
@@ -162,7 +173,7 @@ impl Tally {
     /// refused a row of its own and folded like a destination past the cap: its requests are still
     /// counted, and nothing it can spell reaches the file as a line the reader would take for the
     /// session's identity.
-    fn bump(&mut self, host: &str, kind: StatKind) {
+    fn bump(&mut self, host: &str, kind: StatKind, now: u64) {
         let host = super::observe_feed::sanitize(host);
         // An **empty** name folds like a reserved prefix, and for the same reason: it is not a
         // destination, so it cannot have a row of its own. The refusal a connection meets before it
@@ -175,7 +186,12 @@ impl Tally {
             .then(|| self.row(&host, kind == StatKind::Allow))
             .flatten()
         {
-            Some(row) => row.bump(kind),
+            Some(row) => {
+                row.bump(kind);
+                if kind == StatKind::Allow && row.allow == 1 {
+                    self.first.insert(host, now);
+                }
+            }
             None => self.overflow.bump(kind),
         }
     }
@@ -210,13 +226,33 @@ impl Tally {
     /// ([`Self::row`]), so merging many sessions that each stayed under it cannot walk past it.
     pub(crate) fn merge(&mut self, other: &Tally) {
         for (host, c) in &other.hosts {
+            let first = self.first_of(host, c, other.first.get(host).copied());
             match self.row(host, c.allow > 0) {
-                Some(row) => row.add(c),
+                Some(row) => {
+                    row.add(c);
+                    match first {
+                        Some(at) => self.first.insert(host.clone(), at),
+                        None => self.first.remove(host),
+                    };
+                }
                 None => self.overflow.add(c),
             }
         }
         self.overflow.add(&other.overflow);
         self.resolutions += other.resolutions;
+    }
+
+    /// When `host` was first let out, by what this holds of it and by `counts`, which date it from
+    /// `theirs`. The earliest date holds, and a time nobody kept is earlier than any.
+    fn first_of(&self, host: &str, counts: &Counts, theirs: Option<u64>) -> Option<u64> {
+        let mine = self.first.get(host).copied();
+        let let_out = self.hosts.get(host).is_some_and(|counts| counts.allow > 0);
+        match (let_out, counts.allow > 0) {
+            (true, true) => mine.zip(theirs).map(|(mine, theirs)| mine.min(theirs)),
+            (true, false) => mine,
+            (false, true) => theirs,
+            (false, false) => None,
+        }
     }
 
     /// Whether nothing has been recorded at all — the "nothing recorded yet" case, which the
@@ -326,7 +362,7 @@ impl EgressStats {
 
     /// Record one request's outcome for `host` and flush the session file.
     pub(crate) fn record(&self, host: &str, kind: StatKind) {
-        self.mutate(|tally| tally.bump(host, kind));
+        self.mutate(|tally| tally.bump(host, kind, now()));
     }
 
     /// Record one name the capture tap answered. No host and no [`StatKind`]: a resolution is not a
@@ -446,7 +482,9 @@ pub(crate) struct SessionStats {
 }
 
 /// The session-file body: `project=`/`app=` metadata lines, then one `host\tallow\tdeny\tblocked`
-/// row per destination (host first; a host carries no tab, so the four fields are unambiguous).
+/// row per destination (host first; a host carries no tab, so the four fields are unambiguous), and a
+/// `first=host\tseconds` line for each one whose first way out has a date. That date has a line of its
+/// own rather than a fifth field, which would have the whole row skipped by a reader of four.
 ///
 /// Both halves of that are held upstream rather than here, each where the value enters: a host is
 /// sanitised — and kept clear of the format's own line prefixes — by [`Tally::bump`], and an
@@ -461,8 +499,8 @@ fn serialize(project: &str, app: Option<&str>, tally: &Tally) -> String {
     for (host, c) in &tally.hosts {
         out.push_str(&format!("{host}\t{}\t{}\t{}\n", c.allow, c.deny, c.blocked));
     }
-    // Written only when something was actually folded, so a file from a session that stayed under
-    // the cap — every real one — is byte-for-byte what it was before the cap existed.
+    // Written only when something was actually folded, which no real session comes to: a file with
+    // this line is one worth a look.
     let o = &tally.overflow;
     if o.total() > 0 {
         out.push_str(&format!(
@@ -470,10 +508,12 @@ fn serialize(project: &str, app: Option<&str>, tally: &Tally) -> String {
             o.allow, o.deny, o.blocked
         ));
     }
-    // Written on the same terms as the fold, and for the same reason: a session whose tap answered
-    // nothing writes the file it wrote before this line existed.
+    // Written on the same terms as the fold: a session whose tap answered nothing has nothing to say.
     if tally.resolutions > 0 {
         out.push_str(&format!("resolutions={}\n", tally.resolutions));
+    }
+    for (host, at) in &tally.first {
+        out.push_str(&format!("first={host}\t{at}\n"));
     }
     out
 }
@@ -527,6 +567,14 @@ fn parse(contents: &str) -> Option<SessionStats> {
                 continue;
             };
             tally.resolutions += n;
+        } else if let Some(rest) = line.strip_prefix("first=") {
+            let Some((host, at)) = rest.split_once('\t') else {
+                continue;
+            };
+            let Ok(at) = at.parse() else {
+                continue;
+            };
+            tally.first.insert(host.to_string(), at);
         } else {
             let mut f = line.split('\t');
             // The trailing `None` holds this branch to the same shape as `overflow=` above: four
@@ -551,6 +599,9 @@ fn parse(contents: &str) -> Option<SessionStats> {
             );
         }
     }
+    // A date is about a row that was let out: one with none is damage.
+    let let_out = |host: &str| tally.hosts.get(host).is_some_and(|row| row.allow > 0);
+    tally.first.retain(|host, _| let_out(host));
     project.map(|project| SessionStats {
         project,
         app,
@@ -1095,13 +1146,19 @@ mod tests {
         session_file(egress, 1, 11, "/p", "api.example.com", 3);
         session_file(egress, 1, 12, "/p", "api.example.com", 4);
         session_file(egress, 1, 13, "/p", "cdn.example.com", 5);
+        // The first way out of an address is among what is kept: known of one, and of the other not.
+        let dates = "new.example.com\t1\t0\t0\napi.example.com\t1\t0\t0\n\
+                     first=new.example.com\t20\nfirst=api.example.com\t20\n";
+        let dated_file = egress.join("stats-1-14");
+        std::fs::write(dated_file, format!("project=/p\n{dates}")).unwrap();
         let before = aggregate(egress, "/p", None);
+        assert_eq!(before.first, dated(&[("new.example.com", 20)]));
 
         let folded = compact(egress, true);
 
         assert_eq!(
             folded.len(),
-            3,
+            4,
             "every finished file is folded away: {folded:?}"
         );
         assert_eq!(
@@ -1745,7 +1802,7 @@ mod tests {
     fn a_destination_past_the_cap_is_folded_rather_than_dropped() {
         let mut tally = Tally::default();
         for i in 0..300 {
-            tally.bump(&format!("h{i}.test"), StatKind::Deny);
+            tally.bump(&format!("h{i}.test"), StatKind::Deny, 7);
         }
         assert_eq!(tally.hosts.len(), 256, "the cap is where rows stop");
         assert_eq!(
@@ -1765,7 +1822,7 @@ mod tests {
 
         // A destination that already has a row keeps counting into it, so the cap never turns a busy
         // one anonymous part-way through.
-        tally.bump("h0.test", StatKind::Deny);
+        tally.bump("h0.test", StatKind::Deny, 7);
         assert_eq!(tally.hosts["h0.test"].deny, 2);
         assert_eq!(tally.overflow.deny, 44, "and does not fold on the way");
     }
@@ -1778,14 +1835,14 @@ mod tests {
         let refused = || {
             let mut tally = Tally::default();
             for i in 0..256 {
-                tally.bump(&format!("h{i}.test"), StatKind::Deny);
-                tally.bump(&format!("h{i}.test"), StatKind::Blocked);
+                tally.bump(&format!("h{i}.test"), StatKind::Deny, 7);
+                tally.bump(&format!("h{i}.test"), StatKind::Blocked, 7);
             }
             tally
         };
         let mut session = refused();
-        session.bump("h7.test", StatKind::Deny);
-        session.bump("real.test", StatKind::Allow);
+        session.bump("h7.test", StatKind::Deny, 7);
+        session.bump("real.test", StatKind::Allow, 7);
         assert_eq!(session.hosts["real.test"].allow, 1);
         assert_eq!(session.hosts.len(), 256);
         assert_eq!(
@@ -1803,8 +1860,8 @@ mod tests {
         );
 
         let mut later = Tally::default();
-        later.bump("real.test", StatKind::Allow);
-        later.bump("made-up.test", StatKind::Deny);
+        later.bump("real.test", StatKind::Allow, 7);
+        later.bump("made-up.test", StatKind::Deny, 7);
         let mut rollup = refused();
         rollup.merge(&later);
         assert_eq!(rollup.hosts["real.test"].allow, 1);
@@ -1819,9 +1876,9 @@ mod tests {
 
         let mut full = Tally::default();
         for i in 0..256 {
-            full.bump(&format!("h{i}.test"), StatKind::Allow);
+            full.bump(&format!("h{i}.test"), StatKind::Allow, 7);
         }
-        full.bump("real.test", StatKind::Allow);
+        full.bump("real.test", StatKind::Allow, 7);
         assert!(!full.hosts.contains_key("real.test"));
         assert_eq!(full.overflow.allow, 1);
     }
@@ -1833,7 +1890,7 @@ mod tests {
         let session = |from: usize| {
             let mut t = Tally::default();
             for i in from..from + 200 {
-                t.bump(&format!("h{i}.test"), StatKind::Allow);
+                t.bump(&format!("h{i}.test"), StatKind::Allow, 7);
             }
             t
         };
@@ -1899,9 +1956,7 @@ mod tests {
     }
 
     /// The tap's count travels the format on the same terms as the fold: written only when there is
-    /// one, read back on its own line, and a malformed one skipped rather than fatal. The first
-    /// assertion is the compatibility one — a session whose tap answered nothing writes the bytes it
-    /// wrote before this line existed.
+    /// one, read back on its own line, and a malformed one skipped rather than fatal.
     #[test]
     fn the_resolution_count_round_trips_and_only_appears_when_the_tap_answered() {
         let plain = Tally {
@@ -1965,10 +2020,111 @@ mod tests {
     #[test]
     fn a_destination_named_like_the_resolution_line_is_refused_a_row() {
         let mut tally = Tally::default();
-        tally.bump("resolutions=999999", StatKind::Deny);
+        tally.bump("resolutions=999999", StatKind::Deny, 7);
         assert!(tally.hosts.is_empty(), "{:?}", tally.hosts);
         assert_eq!(tally.overflow.deny, 1);
         assert_eq!(tally.resolutions, 0);
+    }
+
+    /// The first time a destination is let out is kept, whatever was decided for it before and since,
+    /// and one that is only refused has no date.
+    #[test]
+    fn the_first_way_out_of_a_destination_is_dated() {
+        let mut tally = Tally::default();
+        tally.bump("a.test", StatKind::Deny, 10);
+        assert!(tally.first.is_empty(), "{:?}", tally.first);
+        tally.bump("a.test", StatKind::Allow, 20);
+        tally.bump("a.test", StatKind::Allow, 30);
+        tally.bump("a.test", StatKind::Blocked, 40);
+        tally.bump("b.test", StatKind::Blocked, 40);
+        assert_eq!(tally.first, dated(&[("a.test", 20)]));
+
+        let body = serialize("/p", None, &tally);
+        assert_eq!(
+            body,
+            "project=/p\na.test\t2\t1\t1\nb.test\t0\t0\t1\nfirst=a.test\t20\n"
+        );
+        assert_eq!(parse(&body).unwrap().tally, tally);
+        // A date that does not read, or that is about nothing that was let out, is damage.
+        let rows = "project=/p\na.test\t1\t0\t0\nb.test\t0\t1\t0\n";
+        for line in [
+            "a.test",
+            "a.test\tx",
+            "a.test\t1\t2",
+            "b.test\t5",
+            "c.test\t5",
+        ] {
+            let read = parse(&format!("{rows}first={line}\n")).unwrap();
+            assert!(
+                read.tally.first.is_empty(),
+                "{line}: {:?}",
+                read.tally.first
+            );
+            assert_eq!(read.tally.hosts.len(), 2, "{line}");
+        }
+    }
+
+    /// The dates in a tally, as `first` holds them.
+    fn dated(hosts: &[(&str, u64)]) -> BTreeMap<String, u64> {
+        let hosts = hosts.iter();
+        hosts.map(|(host, at)| (host.to_string(), *at)).collect()
+    }
+
+    /// Across sessions the earliest date holds. A session that let the destination out without a date
+    /// wrote its counters before they had one, and it was let out then; one that only refused it says
+    /// nothing of when it was let out.
+    #[test]
+    fn merging_keeps_the_earliest_way_out() {
+        let seen = |kind: StatKind, at: Option<u64>| {
+            let mut tally = Tally::default();
+            tally.bump("a.test", kind, at.unwrap_or_default());
+            if at.is_none() {
+                tally.first.clear();
+            }
+            tally
+        };
+        let refused = || seen(StatKind::Deny, None);
+        let undated = || seen(StatKind::Allow, None);
+        let at = |at: u64| seen(StatKind::Allow, Some(at));
+        let cases = [
+            (at(20), at(10), Some(10)),
+            (at(10), undated(), None),
+            (at(10), refused(), Some(10)),
+            (at(10), Tally::default(), Some(10)),
+            (undated(), refused(), None),
+            (refused(), refused(), None),
+        ];
+        for (one, other, kept) in cases {
+            for (one, other) in [(&one, &other), (&other, &one)] {
+                let mut both = one.clone();
+                both.merge(other);
+                let kept = kept.map(|at| ("a.test", at));
+                assert_eq!(both.first, dated(kept.as_slice()), "{one:?} and {other:?}");
+            }
+        }
+    }
+
+    /// A destination that has no row has no date either: what is kept of it is a number.
+    #[test]
+    fn a_folded_destination_has_no_date() {
+        let mut full = Tally::default();
+        for i in 0..256 {
+            full.bump(&format!("h{i}.test"), StatKind::Allow, 7);
+        }
+        full.bump("past.test", StatKind::Allow, 8);
+        assert_eq!(full.overflow.allow, 1);
+        let mut more = Tally::default();
+        more.bump("late.test", StatKind::Allow, 9);
+        full.merge(&more);
+        assert_eq!(full.overflow.allow, 2);
+        assert_eq!(full.first.len(), 256);
+        assert!(full.first.values().all(|at| *at == 7));
+
+        // Nor does one whose name would write a date of its own choosing.
+        let mut forged = Tally::default();
+        forged.bump("first=a.test", StatKind::Allow, 8);
+        assert_eq!((forged.hosts.len(), forged.first.len()), (0, 0));
+        assert_eq!(forged.overflow.allow, 1);
     }
 
     /// A counter row carries four fields exactly. One with a fifth is damage the writer cannot
@@ -1991,12 +2147,15 @@ mod tests {
         let dir = TmpDir::new();
         let path = dir.path().join("stats-1-11");
         let stats = EgressStats::new(path.clone(), std::path::Path::new("/home/u/proj"), None);
+        let before = now();
         stats.record("api.example.com", StatKind::Allow);
         stats.record_resolution();
         stats.record_resolution();
         stats.flush_final();
 
         let parsed = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let at = parsed.tally.first["api.example.com"];
+        assert!((before..=now()).contains(&at), "{at}");
         assert_eq!(parsed.tally.resolutions, 2);
         assert_eq!(
             parsed.tally.hosts.keys().collect::<Vec<_>>(),

@@ -1350,6 +1350,7 @@ function readRoute() {
   if (page === "activity") return { page, pid: Number(kind), start: name, view: section };
   if (page === "start" || page === "upgrade") return { page, app: kind };
   if (page === "terminal") return { page, id: kind };
+  if (page === "connections") return { page, view: kind };
   if (page === "checks") return { page, about: kind, app: name === "-" ? undefined : name, what: section };
   if (page !== "edit") return { page: page || "home" };
   const scope = name === "-" ? { kind } : { kind, name };
@@ -1624,22 +1625,24 @@ function drawSums(view, scope) {
   return h("div", { class: "sums" }, sums.map(([label, section, text]) => h("a", { href: linkTo(scope, section) }, h("b", {}, label), h("span", {}, text))));
 }
 
-/** What the sandboxes of the project were refused that no rule is about, for the person to decide. */
-function drawUnruled({ hosts, more }) {
+/** Addresses the sandboxes of the project asked for, for the person to decide on: `lead` says which
+ * they are, and `says` what is told of each. */
+function drawAddresses({ hosts, more }, title, lead, says, others = "#/connections") {
   if (!hosts.length) return null;
   const id = freshId();
-  const line = ({ host, app, times }) => {
+  const line = (one) => {
+    const { host, app } = one;
     const to = `https://${host.includes(":") ? `[${host}]` : host}`;
     return h("li", {},
-      h("span", {}, h("code", {}, host), h("small", {}, `Refused ${count(times, "time")}${app ? ` in ${app}` : ""}`)),
+      h("span", {}, h("code", {}, host), h("small", {}, `${says(one)}${app ? ` in ${app}` : ""}`)),
       h("a", { class: "button", "aria-label": `Check it: ${host}${app ? ` in ${app}` : ""}`, href: `#/checks/site/${enc(app || "-")}/${enc(to)}` }, "Check it"),
       h("a", { class: "button", "aria-label": `Set a rule: ${host}${app ? ` in ${app}` : ""}`, href: linkTo(app ? scopeOfApp(app) : { kind: "project" }, "network") }, "Set a rule"));
   };
   return h("section", { class: "notice named", "aria-labelledby": id },
-    h("h2", { id }, "Refused by default"),
-    h("p", {}, "No rule is about these addresses. Allow, deny or mute one, and it leaves this list."),
+    h("h2", { id }, title),
+    h("p", {}, lead),
     h("ul", {}, hosts.map(line)),
-    more > 0 && h("p", {}, h("a", { href: "#/connections" }, `See ${more} more among the connections`)));
+    more > 0 && h("p", {}, h("a", { href: others }, `See ${more} more among the connections`)));
 }
 
 /** Tell on the overview what waits for an answer in this project. What waits in another is in the
@@ -1656,10 +1659,10 @@ function drawAsked() {
 }
 
 async function drawHome() {
-  const [view, unruled] = await Promise.all([
+  const [view, unruled, fresh] = await Promise.all([
     call("effective", { project }),
-    // The page is of what a sandbox gets, and is shown without what an earlier one was refused.
-    call("unruled", { project }).catch(() => ({ hosts: [] })),
+    // The page is of what a sandbox gets, and is shown without what an earlier one asked for.
+    ...["unruled", "fresh"].map((what) => call(what, { project }).catch(() => ({ hosts: [] }))),
   ]);
   const warnings = [...new Set([...overview.warnings, ...view.warnings])];
   return [
@@ -1670,7 +1673,8 @@ async function drawHome() {
       h("p", {}, overview.trust === "changed" ? "A launch stops until you approve them again. Below is what applies without them." : "Until then sbx sets aside what they ask for. Below is what applies without them."),
       h("a", { class: "button", href: "#/trust" }, "Review them")),
     h("div", { class: "awaits" }),
-    drawUnruled(unruled),
+    drawAddresses(unruled, "Refused by default", "No rule is about these addresses. Allow, deny or mute one, and it leaves this list.", ({ times }) => `Refused ${count(times, "time")}`),
+    drawAddresses(fresh, "Reached for the first time", "No session of this project went there before, and no rule names these addresses. Each leaves this list after a day, or once a rule names it.", ({ ago: since }) => `First reached ${ago(since)}`, "#/connections/new"),
     h("div", { class: "two" },
       h("div", {},
         drawSums(view, { kind: "project" }),
@@ -3787,7 +3791,8 @@ function drawConnections() {
   const apps = h("select", { "aria-label": "Whose connections", onchange: () => { app = apps.value; read(); } });
   const words = h("input", { type: "search", placeholder: "Find an address", "aria-label": "Find an address", oninput: () => draw() });
   const refused = h("input", { type: "checkbox", onchange: () => draw() });
-  const tools = h("div", { class: "tools", hidden: true }, apps, h("label", { class: "switch" }, refused, "Refused or stopped only"), words);
+  const recent = h("input", { type: "checkbox", checked: route.view === "new", onchange: () => draw() });
+  const tools = h("div", { class: "tools", hidden: true }, apps, h("label", { class: "switch" }, refused, "Refused or stopped only"), h("label", { class: "switch" }, recent, "New only"), words);
   const again = h("button", { class: "button", type: "button", onclick: () => read() }, "Read again");
   const clear = h("button", { class: "button danger", type: "button", hidden: true, onclick: () => forget() }, "Clear the counters");
   let app = "";
@@ -3805,13 +3810,13 @@ function drawConnections() {
     [...bar.children].forEach((part) => part.style.setProperty("--of", row[part.className]));
     const to = `https://${name.includes(":") ? `[${name}]` : name}`;
     const check = row !== told.others && row.deny > 0 && h("a", { class: "check", "aria-label": `Check it: ${name}`, href: `#/checks/site/${enc(app || "-")}/${enc(to)}` }, "Check it");
-    return h("tr", {}, h("th", { scope: "row" }, name, check && " ", check), h("td", {}, bar), Object.keys(DECIDED).map((what) => h("td", { "data-of": what, "data-none": row[what] === 0 }, row[what].toLocaleString())));
+    return h("tr", {}, h("th", { scope: "row" }, name, check && " ", check, row.new != null && h("small", {}, `First reached ${ago(row.new)}`)), h("td", {}, bar), Object.keys(DECIDED).map((what) => h("td", { "data-of": what, "data-none": row[what] === 0 }, row[what].toLocaleString())));
   };
   const draw = () => {
     const text = words.value.trim().toLowerCase();
-    const rows = told.hosts.filter((row) => row.host.toLowerCase().includes(text) && (!refused.checked || row.deny + row.blocked > 0));
+    const rows = told.hosts.filter((row) => row.host.toLowerCase().includes(text) && (!refused.checked || row.deny + row.blocked > 0) && (!recent.checked || row.new != null));
     const most = Math.max(1, ...told.hosts.map(requestsOf), told.others ? requestsOf(told.others) : 0);
-    const others = told.others && !text && (!refused.checked || told.others.deny + told.others.blocked > 0);
+    const others = told.others && !text && !recent.checked && (!refused.checked || told.others.deny + told.others.blocked > 0);
     say(status, h("p", { class: "hint" }, rows.length === told.hosts.length ? count(told.hosts.length, "address", "addresses") : `${rows.length} of ${count(told.hosts.length, "address", "addresses")}`,
       `, ${count([...told.hosts, told.others].filter(Boolean).reduce((sum, row) => sum + requestsOf(row), 0), "request")} in all.`));
     shown.replaceChildren(...[

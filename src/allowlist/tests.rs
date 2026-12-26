@@ -3807,3 +3807,35 @@ fn an_encoded_hash_is_a_character_of_the_path_and_not_a_fragment() {
     }
     assert!(wrong.is_empty(), "{wrong:?}");
 }
+
+/// A host is named by a rule for it alone, whatever the rule decides and on whichever part of it, and
+/// a rule that takes it in with others speaks of it without naming it.
+#[test]
+fn a_rule_names_the_one_host_it_is_for() {
+    let rule = |entry: &str| vec![classify(entry).unwrap()];
+    let decided = |entry: &str| {
+        [
+            EgressPolicy::new(rule(entry), vec![]),
+            EgressPolicy::new(vec![], rule(entry)),
+            EgressPolicy::new(vec![], vec![]).with_mute(rule(entry)),
+        ]
+    };
+    for entry in [
+        "a.test",
+        "a.test:8443",
+        "https://a.test/only",
+        "{POST} a.test",
+    ] {
+        for policy in decided(entry) {
+            assert!(policy.names("a.test"), "{entry}");
+            assert!(policy.names("A.test"), "{entry}");
+            assert!(!policy.names("b.a.test"), "{entry}");
+        }
+    }
+    for entry in ["*.a.test", "re:^https://b\\.a\\.test/$"] {
+        for policy in decided(entry) {
+            assert!(policy.speaks_of("b.a.test"), "{entry}");
+            assert!(!policy.names("b.a.test"), "{entry}");
+        }
+    }
+}
