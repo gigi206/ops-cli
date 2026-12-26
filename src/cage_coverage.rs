@@ -499,6 +499,74 @@ fn the_catalogue_run_excuses_only_what_a_launch_that_goes_on_says() {
     assert_eq!(excused, going_on.map(String::from).into());
 }
 
+/// A shipped profile says under the name of sbx how far its own script has got. The run that builds
+/// every package takes none of those lines for what a launch stopped on, and still finds that one
+/// among them.
+#[test]
+fn the_catalogue_run_does_not_take_a_profile_for_sbx() {
+    let run = workflow("catalogue-build.yml");
+    let mut judge = String::new();
+    let mut last = false;
+    for line in run
+        .lines()
+        .skip_while(|l| !l.trim_start().starts_with("goes_on='"))
+    {
+        judge.push_str(line);
+        judge.push('\n');
+        last |= line.trim_start().starts_with("never_ran()");
+        if last && line.trim() == "}" {
+            break;
+        }
+    }
+    let tmp = crate::testutil::TmpDir::new();
+    // What a launch that exited 1 after printing `said` is taken to have stopped on.
+    let stopped_on = |said: &str| {
+        let out = std::process::Command::new("bash")
+            .args(["-euo", "pipefail", "-c"])
+            .arg(format!(
+                "{judge}\nif never_ran 1 \"$1\"; then stopped_on \"$1\"; fi"
+            ))
+            .args(["judge", said])
+            .env("RUNNER_TEMP", tmp.path())
+            .current_dir(root())
+            .output()
+            .expect("run the judge");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(err, "", "the judge complains");
+        String::from_utf8(out.stdout).expect("text")
+    };
+
+    let mut says = Vec::new();
+    for dir in ["examples/app", "examples/bundle"] {
+        for path in files_under(&root().join(dir), &["toml"]) {
+            for line in read_listed(&path).unwrap_or_default().lines() {
+                let line = line.trim();
+                let prints = line.contains("echo ") || line.contains("printf ");
+                if line.starts_with('#') || !prints {
+                    continue;
+                }
+                if let Some((_, said)) = line.split_once("sbx: ") {
+                    says.push(format!("sbx: {said}"));
+                }
+            }
+        }
+    }
+    assert!(says.len() > 5, "{} lines read", says.len());
+    let launching = "sbx: launching app `x`";
+    for said in &says {
+        assert_eq!(
+            stopped_on(&format!("{launching}\n{said}\nunknown option")),
+            "",
+            "a profile's own line"
+        );
+    }
+    let stop = "sbx: cannot provision deb package `x` (https://example.test/x.deb): refused";
+    assert_eq!(
+        stopped_on(&format!("{launching}\n{}\n{stop}", says.join("\n"))),
+        format!("{stop}\n")
+    );
+}
+
 #[test]
 fn both_cage_runs_name_every_suite_that_carries_a_cage_skip() {
     // Both lists are pinned to the same set in both directions, which is also what makes them
