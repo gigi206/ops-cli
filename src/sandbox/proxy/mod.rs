@@ -235,6 +235,8 @@ pub(crate) use events::reason_in_words;
 use forward::handle_https_forward;
 #[cfg(test)]
 pub(crate) use inject::NEEDLE_HISTORY_MAX;
+#[cfg(test)]
+pub(crate) use inject::windows_in;
 pub(crate) use inject::{
     CredentialRefresh, CredentialSet, Credentials, Form, HeaderInjection, SecretNeedle, Signed,
     Signer,
@@ -2440,7 +2442,7 @@ fn pump_redacting<R: Read, W: Write>(
         };
         window.extend_from_slice(&buf[..n]);
         masked.extend_from_slice(&buf[..n]);
-        for found in occurrences(&window, needles) {
+        for found in occurrences(&window, needles, SecretNeedle::find_in_stream) {
             masked[found].fill(b'*');
         }
         // Everything before what is held is finished with, whatever the next read brings.
@@ -2523,22 +2525,23 @@ pub(crate) fn redact_cut_record_in_place(buf: &mut [u8], needles: &[SecretNeedle
 /// The masking itself, over whichever needles the caller selected: every occurrence is found before
 /// any is masked, so that a needle which begins a longer one does not hide it.
 fn mask_each<'a>(buf: &mut [u8], needles: impl IntoIterator<Item = &'a SecretNeedle>) {
-    let found: Vec<_> = occurrences(buf, needles).collect();
+    let found: Vec<_> = occurrences(buf, needles, SecretNeedle::find_in).collect();
     for range in found {
         buf[range].fill(b'*');
     }
 }
 
-/// Where each of `needles` occurs in `buf`: for each, left to right, the search resuming past an
-/// occurrence. Those of two needles may overlap.
+/// Where each of `needles` occurs in `buf` by the search `find`: for each, left to right, the search
+/// resuming past an occurrence. Those of two needles may overlap.
 fn occurrences<'a>(
     buf: &[u8],
     needles: impl IntoIterator<Item = &'a SecretNeedle>,
+    find: inject::Search,
 ) -> impl Iterator<Item = std::ops::Range<usize>> {
     needles.into_iter().flat_map(move |needle| {
         let mut at = 0;
         std::iter::from_fn(move || {
-            let found = needle.find_in(buf, at)?;
+            let found = find(needle, buf, at)?;
             at = found + needle.as_bytes().len();
             Some(found..at)
         })

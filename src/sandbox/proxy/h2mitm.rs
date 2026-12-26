@@ -1373,12 +1373,12 @@ async fn relay_body_redacting(
         }
         // Copy only a frame that has something to change. `redact_in_place` writes into an owned
         // buffer, so a frame with no occurrence in it was copied whole — a 16 KiB memcpy per DATA
-        // frame — only to be handed back unaltered. The scan that decides is one pass of the same
-        // prebuilt finders the masking would have run anyway, and the no-match frame, which is
-        // nearly every frame (the premise of a reflection backstop is that reflection is rare), now
-        // relays exactly as the unmasked path relays it: the `Bytes` split under flow control, no
-        // copy at all.
-        let sent = if needles.iter().any(|n| n.find_in(&chunk, 0).is_some()) {
+        // frame — only to be handed back unaltered. The scan that decides is one pass of the
+        // prebuilt searchers, and the no-match frame, which is nearly every frame (the premise of a
+        // reflection backstop is that reflection is rare), relays exactly as the unmasked path
+        // relays it: the `Bytes` split under flow control, no copy at all.
+        let found = |n: &SecretNeedle| n.find_in_stream(&chunk, 0).is_some();
+        let sent = if needles.iter().any(found) {
             let mut buf = chunk.to_vec();
             redact_in_place(&mut buf, needles);
             send_granted(dst, Bytes::from(buf), bound, way).await

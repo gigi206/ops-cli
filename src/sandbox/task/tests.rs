@@ -452,6 +452,19 @@ fn a_capped_stream_leaks_no_prefix_of_a_straddling_secret() {
     );
 }
 
+/// Where a stream was cut is searched window by window: the bytes a value may lie across the cut
+/// in, then the caller's share. A command prints what the agent asks it to, and the agent can time
+/// the answer.
+#[test]
+fn a_stream_cut_short_is_searched_window_by_window() {
+    let needles = [SecretNeedle::named("test-secret", b"k7Qz9mXw2RtB".to_vec())];
+    let raw = [b'k'; 300];
+    let windows = crate::sandbox::proxy::windows_in(|| {
+        redact_capped(&raw, true, 100, &needles, &Placeholder::Plain);
+    });
+    assert_eq!(windows, (300 - 89 - 11) + (100 - 11));
+}
+
 // A caller's value is re-checked against the bound at invocation, not just at declaration.
 #[test]
 fn a_value_outside_its_bound_is_refused() {

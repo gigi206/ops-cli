@@ -471,6 +471,35 @@ pub(crate) fn pairs_for(
     Ok(out)
 }
 
+/// One of the two searches of a [`SecretNeedle`], for a caller that is told which text it is given.
+pub(super) type Search = fn(&SecretNeedle, &[u8], usize) -> Option<usize>;
+
+/// The base of [`digest`]: odd, so that a byte weighs in however far it is from the end.
+const DIGEST_BASE: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// `bytes` read as one number in base [`DIGEST_BASE`], modulo 2^64. That of the window one byte
+/// further on is had from it in one step whatever its length, which is what [`SecretNeedle::find_in`]
+/// is built on.
+fn digest(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0, |sum: u64, &byte| {
+        sum.wrapping_mul(DIGEST_BASE).wrapping_add(u64::from(byte))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many windows [`SecretNeedle::find_in`] has compared on this thread.
+    static WINDOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many windows of a text `searches` has [`SecretNeedle::find_in`] compare.
+#[cfg(test)]
+pub(crate) fn windows_in(searches: impl FnOnce()) -> usize {
+    WINDOWS.set(0);
+    searches();
+    WINDOWS.get()
+}
+
 /// The form a learned needle's destination is recorded and compared under. It is the allowlist's
 /// own [`canonical_host`](crate::allowlist::canonical_host) — the same normalization the verdict
 /// applies to the host it just authorized — so the two sides cannot drift into disagreeing about
@@ -493,15 +522,20 @@ fn host_key(host: &str) -> String {
 pub(crate) struct SecretNeedle {
     name: String,
     bytes: Vec<u8>,
-    /// The substring searcher for `bytes`, built once with the needle rather than per scan.
+    /// The substring searcher of [`Self::find_in_stream`], built once with the needle rather than
+    /// per scan.
     ///
     /// It is here rather than at the call sites because the scan is not a one-off: a response body
     /// from an injection-target host is scanned chunk by chunk for as long as it streams, so a
-    /// searcher rebuilt per chunk would pay its setup on every read. Measured on this machine, the
-    /// searcher moves ~56 GiB/s against ~470 MiB/s for a naive substring walk — two orders of
-    /// magnitude, which is the difference between the scan being invisible next to the relay's own
-    /// copy and being the thing that caps its throughput.
+    /// searcher rebuilt per chunk would pay its setup on every read. The searcher moves tens of
+    /// GiB/s where a walk of every position moves less than one, which is the difference between
+    /// the scan being invisible next to the relay's own copy and being the thing that caps its
+    /// throughput.
     finder: memchr::memmem::Finder<'static>,
+    /// The [`digest`] of `bytes`, which [`Self::find_in`] compares with that of each window.
+    digest: u64,
+    /// What a byte weighs once a whole window has passed over it, by which it leaves the digest.
+    leaving: u64,
     /// The Knuth-Morris-Pratt failure table for `bytes`: `fail[i]` is the length of the longest
     /// proper prefix of `bytes[..=i]` that is also a suffix of it.
     ///
@@ -546,6 +580,10 @@ impl SecretNeedle {
         let fail = failure_table(&bytes);
         Self {
             name: name.into(),
+            digest: digest(&bytes),
+            leaving: bytes
+                .iter()
+                .fold(1, |weight: u64, _| weight.wrapping_mul(DIGEST_BASE)),
             bytes,
             finder,
             fail,
@@ -657,7 +695,55 @@ impl SecretNeedle {
     }
 
     /// The offset of this needle's first occurrence in `haystack` at or after `from`, if any.
+    ///
+    /// **Up to the occurrence, the work depends on the lengths alone, never on what the needle
+    /// says.** The cage writes most of the text that is searched and can time the answer, and a
+    /// search that skips ahead where the bytes differ, as [`Self::find_in_stream`] does, takes the
+    /// longer the more of the needle the text spells: enough to try a value one character at a
+    /// time. Here every window of the needle's length is reached, each summed up by a [`digest`]
+    /// carried over from the one before, and that one number is all that is compared.
+    ///
+    /// A window with the needle's digest is handed to the searcher, which answers whether it is the
+    /// needle, and looks at the rest when it is not: two texts can share a digest without being the
+    /// same, but writing one of them takes knowing the other.
+    ///
+    /// A needle learned from the cage's own traffic is a value the cage sent, so there is nothing
+    /// to keep from it, and as many as [`NEEDLE_HISTORY_MAX`] of them can be searched for at once:
+    /// it is found at the pace of a stream.
     pub(crate) fn find_in(&self, haystack: &[u8], from: usize) -> Option<usize> {
+        if self.observed {
+            return self.find_in_stream(haystack, from);
+        }
+        let (text, len) = (haystack.get(from..)?, self.bytes.len());
+        if len == 0 || text.len() < len {
+            return None;
+        }
+        let (first, rest) = text.split_at(len);
+        let mut window = digest(first);
+        for (at, (&out, &next)) in text.iter().zip(rest).enumerate() {
+            #[cfg(test)]
+            WINDOWS.set(WINDOWS.get() + 1);
+            if window == self.digest {
+                return self.find_in_stream(haystack, from + at);
+            }
+            let left = u64::from(out).wrapping_mul(self.leaving);
+            window = window
+                .wrapping_mul(DIGEST_BASE)
+                .wrapping_add(u64::from(next).wrapping_sub(left));
+        }
+        #[cfg(test)]
+        WINDOWS.set(WINDOWS.get() + 1);
+        if window == self.digest {
+            return self.find_in_stream(haystack, haystack.len() - len);
+        }
+        None
+    }
+
+    /// [`Self::find_in`] at the pace of a stream, for what a host sends on its way into the cage:
+    /// the body of a response and the frames of a WebSocket. How long it takes depends on what the
+    /// needle says, so it is for a text that has come over the network, whose own time is in the
+    /// answer, and that can be of any length; every other search is [`Self::find_in`].
+    pub(crate) fn find_in_stream(&self, haystack: &[u8], from: usize) -> Option<usize> {
         if self.bytes.is_empty() || from > haystack.len() {
             return None;
         }
@@ -2510,6 +2596,141 @@ mod tests {
             None,
             "a start past the end finds nothing"
         );
+    }
+
+    /// The search compares as many windows whatever the needle says and however much of it the text
+    /// spells: a cage that writes the text and times the answer learns nothing of the value.
+    #[test]
+    fn a_search_takes_the_same_work_whatever_the_needle_says() {
+        let value = b"k7Qz9mXw2RtB4vLp8NcJ5hGd3FsY6aEu1WbK0oTi";
+        // All but the last character of the value, over and over.
+        let mut text: Vec<u8> = Vec::new();
+        while text.len() < 4096 {
+            text.extend_from_slice(&value[..value.len() - 1]);
+            text.push(b'!');
+        }
+        for spelled in [0, 1, 7, 20, 39] {
+            let mut bytes = vec![b'H'; value.len()];
+            bytes[..spelled].copy_from_slice(&value[..spelled]);
+            let needle = SecretNeedle::named("test-secret", bytes);
+            for from in [0, 1000] {
+                assert_eq!(
+                    windows_in(|| assert_eq!(needle.find_in(&text, from), None)),
+                    text.len() - from - value.len() + 1,
+                    "{spelled} characters spelled, from {from}"
+                );
+            }
+        }
+    }
+
+    /// What looks for a secret in a text of the cage, before it answers the cage or keeps a record,
+    /// searches at that pace: up to an occurrence, and past it.
+    #[test]
+    fn a_text_of_the_cage_is_searched_window_by_window() {
+        use crate::sandbox::{proxy, redact};
+        let value = b"k7Qz9mXw2RtB".to_vec();
+        let needles = [SecretNeedle::named("test-secret", value.clone())];
+        let plain = vec![b'k'; 300];
+        let holds = [value.as_slice(), &plain].concat();
+        let all = plain.len() - value.len() + 1;
+        type Site<'a> = (&'static str, usize, &'a dyn Fn());
+        let sites: [Site; 4] = [
+            ("a request's head", all, &|| {
+                assert!(!proxy::carries_secret(&plain, &needles, "host.test"));
+            }),
+            ("an answer to the cage", 1 + all, &|| {
+                proxy::redact_in_place(&mut holds.clone(), &needles);
+            }),
+            ("a record", 1 + all, &|| {
+                proxy::redact_record_in_place(&mut holds.clone(), &needles, "host.test");
+            }),
+            ("a line of text", 1 + all, &|| {
+                redact::redact_named(&holds, &needles, &redact::Placeholder::Plain);
+            }),
+        ];
+        for (site, windows, search) in sites {
+            assert_eq!(windows_in(search), windows, "{site}");
+        }
+    }
+
+    /// The search at the pace of a stream is for what a host sends, and is asked for nowhere else:
+    /// the body of a response on each plane, and the frames of a WebSocket.
+    #[test]
+    fn only_what_a_host_sends_is_searched_at_the_pace_of_a_stream() {
+        let mut asked: Vec<String> = Vec::new();
+        for path in crate::testutil::crate_sources() {
+            if path.ends_with("proxy/inject.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let code = text
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"));
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let times = code
+                .map(|line| line.matches("find_in_stream").count())
+                .sum();
+            asked.extend(std::iter::repeat_n(name, times));
+        }
+        asked.sort();
+        assert_eq!(asked, ["h2mitm.rs", "mod.rs", "wsframe.rs"]);
+    }
+
+    /// A value the cage sent itself has nothing to keep from it, and is searched for at the pace of
+    /// a stream however many of them were learned.
+    #[test]
+    fn a_learned_value_is_searched_at_the_pace_of_a_stream() {
+        let value = b"tok-0123456789abcdef".to_vec();
+        let text = [b"x".repeat(300), value.clone()].concat();
+        let learned = SecretNeedle::learned("observed:authorization", value, Vec::new());
+        let windows = windows_in(|| assert_eq!(learned.find_in(&text, 0), Some(300)));
+        assert_eq!(windows, 0);
+    }
+
+    /// Both searches answer as reading every position does, on texts of so few characters that
+    /// occurrences abound, overlap and touch both ends.
+    #[test]
+    fn both_searches_find_the_first_occurrence() {
+        let mut state = 1u64;
+        let mut bytes = |most: u64| {
+            let mut next = |below: u64| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) % below
+            };
+            let len = next(most + 1);
+            (0..len).map(|_| b'a' + next(2) as u8).collect::<Vec<u8>>()
+        };
+        for _ in 0..4000 {
+            let (value, text) = (bytes(5), bytes(24));
+            let needle = SecretNeedle::named("test-secret", value.clone());
+            for from in 0..=text.len() + 1 {
+                let read = (from..text.len())
+                    .find(|&at| !value.is_empty() && text[at..].starts_with(&value));
+                assert_eq!(needle.find_in(&text, from), read, "{value:?} in {text:?}");
+                assert_eq!(
+                    needle.find_in_stream(&text, from),
+                    read,
+                    "{value:?} in {text:?}"
+                );
+            }
+        }
+    }
+
+    /// Two texts of one digest: signs laid out as the Thue-Morse sequence weigh nothing in any odd
+    /// base once there are 2^11 of them. The one that is not the needle is not taken for it, and
+    /// the needle after it is found.
+    #[test]
+    fn a_window_of_the_same_digest_is_not_taken_for_the_needle() {
+        let signs = (0..2048u32).map(|i| i.count_ones() % 2 == 0);
+        let value: Vec<u8> = signs.map(|up| if up { b'c' } else { b'a' }).collect();
+        let level = vec![b'b'; value.len()];
+        assert_eq!(digest(&value), digest(&level));
+        let needle = SecretNeedle::named("test-secret", value.clone());
+        assert_eq!(needle.find_in(&level, 0), None);
+        let text = [level.as_slice(), b"--", value.as_slice()].concat();
+        assert_eq!(needle.find_in(&text, 0), Some(level.len() + 2));
     }
 
     /// A signer scripted to answer, so the injection path is exercised without a sandbox.

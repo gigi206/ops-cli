@@ -17,7 +17,7 @@ use miniz_oxide::inflate::core::inflate_flags::{
 use miniz_oxide::inflate::core::{DecompressorOxide, TINFL_LZ_DICT_SIZE, decompress};
 
 use super::capture::CapBuf;
-use super::inject::SecretNeedle;
+use super::inject::{Search, SecretNeedle};
 
 /// The traffic capture's decoder for one direction of an established WebSocket: it follows the frame
 /// framing as the bytes are relayed and copies each data frame's payload into a capped sink.
@@ -46,6 +46,8 @@ pub(super) struct FrameTee {
     /// The leak tripwire, when the launch has any secret configured. It never fills, so a tunnel
     /// that scans keeps following the framing after the capture stops.
     scan: Option<LeakScan>,
+    /// How the scan searches a piece ([`Self::of_a_host`]).
+    find: Search,
     /// Whether this direction is followed for a scan it does not have yet — the posture the caller
     /// passed to [`Self::new`]. It outlives construction because the two questions asked of a
     /// stopped decoder both turn on it: a direction kept alive for a needle the cage has not
@@ -159,8 +161,8 @@ impl LeakScan {
     /// request that opened it, so the shared set both grows (the cage signs in somewhere and the
     /// value is remembered) and turns over (the learned population evicts its oldest). Dropping a
     /// needle here on the second would take back a value this direction was already watching for,
-    /// on a stream where the watching is the whole control; keeping it costs one finder over
-    /// bytes that are being scanned anyway.
+    /// on a stream where the watching is the whole control; keeping it costs one search of bytes
+    /// that are being scanned anyway.
     ///
     /// What it cannot do is see backwards. A value that had already begun crossing when this ran
     /// is matched only from the piece the scan is handed next, which is the same limit any needle
@@ -191,14 +193,14 @@ impl LeakScan {
     /// The carry is set aside and put back rather than cleared, because a control frame is allowed
     /// to interleave a fragmented message: clearing it would let a ping sent between two halves of a
     /// secret hide the secret, which is the hole this exists to close wearing a different hat.
-    fn take_standalone(&mut self, piece: &[u8]) {
+    fn take_standalone(&mut self, piece: &[u8], find: Search) {
         let held = std::mem::take(&mut self.carry);
-        self.take(piece);
+        self.take(piece, find);
         self.carry = held;
     }
 
-    /// Scan one decoded piece of the current message.
-    fn take(&mut self, piece: &[u8]) {
+    /// Scan one decoded piece of the current message by the search `find`.
+    fn take(&mut self, piece: &[u8], find: Search) {
         if self.reported.iter().all(|seen| *seen) {
             // Every configured value has already been reported for this direction; there is nothing
             // left this scan could learn, so it stops costing anything.
@@ -206,7 +208,7 @@ impl LeakScan {
         }
         self.carry.extend_from_slice(piece);
         let hits: Vec<usize> = (0..self.needles.len())
-            .filter(|&i| !self.reported[i] && self.needles[i].find_in(&self.carry, 0).is_some())
+            .filter(|&i| !self.reported[i] && find(&self.needles[i], &self.carry, 0).is_some())
             .collect();
         for i in hits {
             self.reported[i] = true;
@@ -522,6 +524,7 @@ impl FrameTee {
             sink,
             sink_full: false,
             scan,
+            find: SecretNeedle::find_in,
             follow_anyway,
             header: Vec::with_capacity(14),
             payload_left: 0,
@@ -537,6 +540,15 @@ impl FrameTee {
             compressed: false,
             fin: false,
         })
+    }
+
+    /// The same, for the direction whose frames a host sends: they are of any length and come over
+    /// the network, and are searched at the pace of a stream.
+    pub(super) fn of_a_host(self) -> Self {
+        FrameTee {
+            find: SecretNeedle::find_in_stream,
+            ..self
+        }
     }
 
     /// Take on the needle set as it stands now, for a direction that is already running.
@@ -565,7 +577,7 @@ impl FrameTee {
     /// retained for a human to read and what is watched for a leak are different questions.
     fn consume(&mut self, piece: &[u8]) -> bool {
         if let Some(scan) = self.scan.as_mut() {
-            scan.take(piece);
+            scan.take(piece, self.find);
         }
         self.capture(piece)
     }
@@ -790,10 +802,10 @@ impl FrameTee {
         let Some(inflater) = self.inflater.as_mut() else {
             return Err(Stop::Undecodable);
         };
-        let (scan, plain) = (&mut self.scan, &mut self.plain);
+        let (scan, plain, find) = (&mut self.scan, &mut self.plain, self.find);
         let mut yielded = |block: &[u8]| {
             if let Some(scan) = scan.as_mut() {
-                scan.take(block);
+                scan.take(block, find);
             }
             let room = keep.saturating_sub(plain.len());
             plain.extend_from_slice(&block[..block.len().min(room)]);
@@ -827,7 +839,7 @@ impl FrameTee {
             // message it may be interleaving, which is what `take_standalone` is for.
             let payload = std::mem::take(&mut self.control_payload);
             if let Some(scan) = self.scan.as_mut() {
-                scan.take_standalone(&payload);
+                scan.take_standalone(&payload, self.find);
             }
             return false;
         }
@@ -1930,6 +1942,31 @@ mod tests {
             vec!["demo-token".to_string()],
             "the credential is named, and nothing else is"
         );
+    }
+
+    /// What the cage sends is searched window by window, and what the host sends is not: a data
+    /// frame, a control frame and a compressed message alike. Both directions see the value.
+    #[test]
+    fn each_direction_is_searched_as_its_sender_calls_for() {
+        let text = [b"x".repeat(100), b"SECRET-VALUE-0123456789".to_vec()].concat();
+        let mut compressor = miniz_oxide::deflate::core::CompressorOxide::new(raw_deflate_flags());
+        let mut squeezed = frame(0x1, &deflated(&text, &mut compressor), None);
+        squeezed[0] |= 0x40; // RSV1: the message is compressed
+        for (what, sent, deflate) in [
+            ("data", frame(0x1, &text, None), None),
+            ("control", frame(0x9, &text, None), None),
+            ("compressed", squeezed, Some(false)),
+        ] {
+            let of_the_cage = scanning_tee(&[needle()], deflate);
+            let of_the_host = scanning_tee(&[needle()], deflate).of_a_host();
+            for (mut tee, by_window) in [(of_the_cage, true), (of_the_host, false)] {
+                let windows = super::super::inject::windows_in(|| {
+                    tee.push(&sent);
+                });
+                assert_eq!(tee.sightings(), ["demo-token"], "{what}");
+                assert_eq!(windows > 0, by_window, "{what}: {windows} windows");
+            }
+        }
     }
 
     /// The same value crossing again says nothing new, so it is reported once. Without this an

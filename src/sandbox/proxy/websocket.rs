@@ -729,7 +729,8 @@ pub(super) fn relay_websocket(
     // cannot join a stream it did not start with and the set this tunnel scans against grows while
     // it is open ([`FrameTee::new`]).
     let mut tee_up = FrameTee::new(to_upstream, &needles, up_deflate, blocking);
-    let mut tee_down = FrameTee::new(to_client, &needles, down_deflate, blocking);
+    let mut tee_down =
+        FrameTee::new(to_client, &needles, down_deflate, blocking).map(FrameTee::of_a_host);
     // The transcript is filed whenever a direction reaches its cap, and once more when the tunnel
     // ends (in the capture guard's teardown). Each direction has its own trigger, and each fires at
     // most once: one side of a live stream can fill in seconds while the other trickles for hours,

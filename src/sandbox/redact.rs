@@ -80,9 +80,9 @@ impl Placeholder {
 /// Every needle handed in is substituted: the length floor is applied where a needle is built (see
 /// [`MIN_LEN_DEFAULT`]), so a set that reached here is one this sink and the wire agree on.
 ///
-/// The search is the needle's own [`SecretNeedle::find_in`], the same one the wire path masks
-/// with — so both renderings find an occurrence by the identical rule, and an empty needle (which
-/// would otherwise match at every offset while consuming nothing, and so never terminate) is
+/// The search is the needle's own [`SecretNeedle::find_in`], whose answer is the one the wire path
+/// masks by — so both renderings find an occurrence by the identical rule, and an empty needle
+/// (which would otherwise match at every offset while consuming nothing, and so never terminate) is
 /// declined there rather than by a condition each caller could forget.
 pub(crate) fn redact_named<N: Borrow<SecretNeedle>>(
     buf: &[u8],

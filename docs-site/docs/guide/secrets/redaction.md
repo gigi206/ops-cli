@@ -114,7 +114,13 @@ response back, replacing it with an **equal-length run of `*`**:
   response, never by what a secret says. The cage sees the size of every piece
   that reaches it, so holding only what looks like the beginning of a secret would
   let it test guesses at one. What the sizes can still show is the order of size
-  of the longest secret.
+  of the longest secret. The time a search takes says no more wherever the
+  cage writes the text: in a request, in what a task prints, in a capture. In what a
+  host sends, a body or a WebSocket's frames, the search goes at the pace of the
+  stream, and how long it takes, on top of the time of the network, does depend on
+  what the secret says. So does that of a value
+  [the cage obtained for itself](#credentials-the-cage-obtained-for-itself), which it
+  knows already.
 
 To keep the response readable to the scan, `sbx` asks these hosts for an uncompressed answer
 (`Accept-Encoding: identity`) in place of the client's own offer.
