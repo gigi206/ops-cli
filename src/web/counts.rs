@@ -382,11 +382,15 @@ pub(super) mod tests {
         }
         // Rules that wait for an approval decide nothing: the overview tells what applies without
         // them, and so does this.
-        desk.write_global("config.toml", "[network]\nmode = \"deny\"\n");
+        desk.write_global(
+            "sbx.toml",
+            "[network]\nmode = \"deny\"\ndeny = [\"b.test\"]\n",
+        );
         let waiting = "[network]\nmode = \"allow\"\nallow = [\"b.test\"]\n";
         std::fs::write(desk.config(), waiting).unwrap();
         assert_eq!(desk.trust_word(), "changed");
-        assert_eq!(unnamed(&desk, &machine).0, rules(""));
+        let left = ["a.test - x3", "a.test demo x1"];
+        assert_eq!(unnamed(&desk, &machine).0, left);
     }
 
     #[test]
