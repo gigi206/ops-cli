@@ -174,7 +174,8 @@ approval has nothing to compare with until you review them.
 
 The files are read again when you open a page of the console, and when you come back to its window. A
 file that changed on disk under a change of yours is not written over; the page offers to load it
-again.
+again. One that was saved and could not be read back is told as saved: **Read it again** gives it back,
+with what you changed since.
 
 A session reads its settings when it starts. When one that read the file is running, saving says that
 it keeps those it has: stop it and start it again, or give it a [rule of its own](#sessions).
@@ -374,6 +375,8 @@ program too. In another it fills the window, and those three keys stay the brows
 - The console holds 16 terminals. One whose program has ended gives its place to a new one.
 - What a program sets as its title shows above its terminal. It cannot read what you copied, nor
   what you typed elsewhere.
+- When some of what you type may not have reached the program, nothing more is sent until you press
+  **Type again**: the rest alone would be another command than the one you typed.
 - Pictures are not drawn, and a link is opened by selecting its address.
 
 ### Activity

@@ -105,6 +105,7 @@ class Draft {
 
   async load() {
     this.file = await call("document", { project, target: this.target });
+    this.saved = undefined;
     this.drop();
     this.outcome = undefined;
     this.problem = undefined;
@@ -112,7 +113,9 @@ class Draft {
     return this;
   }
 
+  /** Whether something here is in no file. What was just saved, and is not read again yet, is. */
   get touched() {
+    if (this.saved) return this.asText !== this.saved.asText || !same(this.value, this.saved.value);
     return this.asText !== undefined
       ? this.asText !== this.file.text
       : this.laidOn !== undefined || !same(this.value, this.file.value ?? {});
@@ -134,11 +137,14 @@ class Draft {
    * it held, and is told as refused when it does not. */
   async look() {
     const now = await call("document", { project, target: this.target });
-    const { file } = this;
-    if (now.base === file.base && now.trust === file.trust) return;
-    const kept = this.touched;
-    if (!kept || now.base === file.base) this.file = now;
+    const { file, saved, touched: kept } = this;
+    if (!saved && now.base === file.base && now.trust === file.trust) return;
+    this.saved = undefined;
+    // What was changed since a save was so on what it wrote.
+    const follows = now.text === saved?.text;
+    if (!kept || now.base === file.base || follows) this.file = now;
     if (!kept) this.drop();
+    else if (follows) this.laidOn = undefined;
     await this.preview();
   }
 
@@ -158,6 +164,10 @@ class Draft {
     clearTimeout(this.timer);
     const turn = (this.turn = (this.turn ?? 0) + 1);
     this.told = false;
+    if (this.saved) {
+      this.told = true;
+      return drawFile();
+    }
     if (!this.touched) {
       this.outcome = this.problem = undefined;
       this.told = true;
@@ -1027,7 +1037,11 @@ function drawPane(pane) {
 }
 
 function drawVerdict(draft) {
-  const { outcome, problem, file } = draft;
+  const { outcome, problem, file, saved } = draft;
+  if (saved) {
+    return h("div", { class: "verdict" }, told("Saved, and not read again", [saved.why]),
+      h("div", {}, h("button", { class: "button", type: "button", onclick: () => readBack(draft) }, "Read it again")));
+  }
   if (problem) {
     // What the server did not refuse, it may take at the next try: a save that failed has its button.
     const again = problem.status === 409 ? ["Load the file again", () => reload(draft)] : !outcome && !(problem.status < 500) && ["Try again", () => draft.preview()];
@@ -1105,20 +1119,25 @@ async function showTrial(draft) {
 function drawActions(draft) {
   const { outcome, problem, file } = draft;
   // While a change is looked at, saving waits for what is told of it.
-  const ready = draft.touched && (!problem || (outcome && problem.status !== 409)) && !outcome?.refused.length;
+  const ready = !draft.saved && draft.touched && (!problem || (outcome && problem.status !== 409)) && !outcome?.refused.length;
   const save = (label, trust, primary) => h("button", { class: `button${primary ? " primary" : ""}`, type: "button", disabled: !ready, onclick: (e) => write(draft, trust, e.target) }, label);
   const others = [...drafts.values()].filter((other) => other !== draft && other.touched);
   return h("footer", {},
     file.gated && outcome?.may_trust ? [save("Save and trust", true, true), save("Save only", false)] : save("Save", false, true),
-    draft.touched && h("button", { class: "button", type: "button", onclick: () => { draft.drop(); $("textarea", $(".ink-pane"))?.remove(); draft.preview(); drawPage(); } }, "Discard"),
+    draft.touched && !draft.saved && h("button", { class: "button", type: "button", onclick: () => { draft.drop(); $("textarea", $(".ink-pane"))?.remove(); draft.preview(); drawPage(); } }, "Discard"),
     file.gated && draft.touched && outcome && !outcome.may_trust && h("p", { class: "others" }, `Saved without trust: ${outcome.why_untrusted}. You can review and trust it after.`),
     others.length > 0 && h("p", { class: "others" }, "Also changed and not saved: ", others.flatMap((other, i) => [i > 0 && ", ", h("a", { href: linkTo(scopeOf(other.target), null) }, other.target.name ?? other.file.path.split("/").pop())])));
 }
 const scopeOf = (target) => (target.kind === "project" ? { kind: "project" } : target);
 
+/** Said where the forms and the text would take over from one another, on a file that was saved and
+ * could not be read since. */
+const UNREAD = "Read the file again first: it was saved, and this page does not have it yet.";
+
 /** Have the file be edited as text, with what the forms changed in it. */
 async function editText(draft) {
   await draft.settle();
+  if (draft.saved) return toast(UNREAD);
   if (draft.touched && !draft.outcome) return toast("What you changed cannot be written yet. Correct it, or discard it.");
   draft.asText = draft.outcome?.text ?? draft.file.text;
   drawFile();
@@ -1129,6 +1148,10 @@ async function editText(draft) {
 /** Go back to the forms: they are laid on the text as it was edited. */
 async function leaveText(draft) {
   await draft.settle();
+  if (draft.saved) {
+    toast(UNREAD);
+    return false;
+  }
   if (draft.asText === draft.file.text && draft.file.value !== null) {
     draft.drop();
   } else {
@@ -1144,6 +1167,20 @@ async function leaveText(draft) {
   draft.preview();
   drawPage();
   return true;
+}
+
+/** Read again a file that was saved, and draw what it holds: what was changed since stays. */
+async function readBack(draft) {
+  try {
+    await draft.look();
+    await readOverview();
+  } catch (e) {
+    if (draft.saved) draft.saved.why = e.message;
+    return drawFile();
+  }
+  $("textarea", $(".ink-pane"))?.remove();
+  drawFile();
+  drawPage();
 }
 
 async function reload(draft) {
@@ -1179,19 +1216,8 @@ async function write(draft, trust, button) {
   const shell = $(".shell");
   shell.inert = true;
   try {
-    const text = draft.asText !== undefined;
     const done = await call("apply", { project, target: draft.target, base: draft.file.base, text: outcome.text, trust });
-    await draft.load();
-    $("textarea", $(".ink-pane"))?.remove();
-    await readOverview();
-    if (text) await drawRoute();
-    else await drawSaved();
-    const said = [...done.stops.map((stop) => `A launch now stops: ${stop}`), ...done.notes.filter((note) => !outcome.notes.includes(note))];
-    const keeps = keepsFormer(draft.target);
-    const saved = done.trusted ? "Saved and trusted" : "Saved";
-    if (said.length) inform(saved, [...said, keeps].filter(Boolean));
-    else if (done.trusted || !draft.file.gated) toast(keeps ? `${saved}. ${keeps}` : saved, Boolean(keeps));
-    else toast([saved, overview.trust === "changed" ? "A launch stops until you approve it" : "Review it to trust it", keeps].filter(Boolean).join(". ").replace(/\.?$/, "."), true);
+    await tellSaved(draft, outcome, done);
   } catch (e) {
     draft.problem = e;
     drawFile();
@@ -1200,6 +1226,31 @@ async function write(draft, trust, button) {
   }
   // The button is drawn anew: the keyboard goes on from the page.
   if (document.activeElement === document.body) $(".page")?.focus({ preventScroll: true });
+}
+
+/** Draw `draft` as it was saved with this `outcome`, and tell what was `done`. It is saved whether or
+ * not the page can be read again, so nothing here fails. */
+async function tellSaved(draft, outcome, done) {
+  const { asText, value } = draft;
+  draft.saved = { text: outcome.text, asText, value };
+  let unread;
+  try {
+    await draft.load();
+    $("textarea", $(".ink-pane"))?.remove();
+    await readOverview();
+    if (asText !== undefined) await drawRoute();
+    else await drawSaved();
+  } catch (e) {
+    unread = `This page could not be read again: ${e.message}`;
+    if (draft.saved) draft.saved.why = e.message;
+    drawFile();
+  }
+  const said = [...done.stops.map((stop) => `A launch now stops: ${stop}`), ...done.notes.filter((note) => !outcome.notes.includes(note)), unread].filter(Boolean);
+  const keeps = keepsFormer(draft.target);
+  const saved = done.trusted ? "Saved and trusted" : "Saved";
+  if (said.length) inform(saved, [...said, keeps].filter(Boolean));
+  else if (done.trusted || !draft.file.gated) toast(keeps ? `${saved}. ${keeps}` : saved, Boolean(keeps));
+  else toast([saved, overview.trust === "changed" ? "A launch stops until you approve it" : "Review it to trust it", keeps].filter(Boolean).join(". ").replace(/\.?$/, "."), true);
 }
 
 /** What the sessions that run now make of a change in the file of `target`: a session reads its
@@ -3721,8 +3772,11 @@ function drawTerminal() {
   // ---- what is typed goes one call after another, in the order it was typed
   let typing = "";
   let sending = false;
+  /** Why some of it may be lost. The rest would then make another command than the one typed, so
+   * nothing more is sent until the person says so. */
+  let broken;
   const type = async (text) => {
-    if (over || !text) return;
+    if (over || broken || !text) return;
     typing += text;
     if (sending) return;
     sending = true;
@@ -3732,12 +3786,19 @@ function drawTerminal() {
       try {
         await call("type", { id, text: part });
       } catch (e) {
+        // A console that is busy has read nothing of it: it is sent again, before what came since.
+        if (e.status === 503) {
+          tell(e.message);
+          await pause(500);
+          if (!over && box.isConnected) { typing = part + typing; continue; }
+        }
         typing = "";
-        if (!over) tell(e.message);
+        if (!over) { broken = e.message; drawState(); }
       }
     }
     sending = false;
   };
+  const typeAgain = () => { broken = undefined; drawState(); field.focus({ preventScroll: true }); };
   const chosen = () => { const of = getSelection(); return !of.isCollapsed && box.contains(of.anchorNode) ? of.toString() : ""; };
   const copy = () => { navigator.clipboard.writeText(chosen()).then(() => getSelection().removeAllRanges(), () => toast("The browser did not let it be copied.")); };
 
@@ -3830,7 +3891,11 @@ function drawTerminal() {
   const toEnd = () => { box.scrollTop = box.scrollHeight; away = false; latest.hidden = true; };
   box.addEventListener("scroll", () => { away = box.scrollHeight - box.scrollTop - box.clientHeight > 4; latest.hidden = !away; });
 
-  const tell = (why) => { lost = why; say(state, unread(lost), over && ended()); };
+  const tell = (why) => { lost = why; drawState(); };
+  const drawState = () => say(state, unread(lost === broken && !over ? undefined : lost), !over && broken && h("div", { class: "notice bad" },
+    h("p", {}, "Some of what you typed may not have reached the program, and nothing more is sent. ", coded(broken)),
+    h("p", {}, "Look at what the terminal shows before you go on."),
+    h("div", {}, h("button", { class: "button", type: "button", onclick: typeAgain }, "Type again"))), over && ended());
   const line = (runs) => h("div", {}, runs.map(runOf));
   const drawPast = ({ first, from, next, lines }) => {
     const had = now.past.next;

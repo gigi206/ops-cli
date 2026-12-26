@@ -411,6 +411,150 @@ fn a_character_that_reorders_a_line_is_written_out() {
     assert_eq!(shown.matches("\\u{202e}").count(), 3, "{shown:?}");
 }
 
+/// A save is told as one whatever becomes of the page after it, and what is changed before the file
+/// is read again is laid on what was saved.
+#[test]
+fn a_save_is_told_when_the_file_cannot_be_read_after_it() {
+    let text = |ttl: u32| format!("[network]\nmode = \"deny\"\ndns_cache_ttl = {ttl}\n");
+    let Some(mut stage) = Stage::open(|desk| desk.approved(&text(15))) else {
+        return;
+    };
+    stage.browser.goes("#/edit/project/-/network");
+    answers_no_more_once_saved(&mut stage.browser);
+    let name = "Remember an address for, in seconds";
+    let button =
+        |name: &str| format!("Boolean(sbx.named({name:?}, document.querySelector('.ink-pane')))");
+    stage.browser.fills(name, "20");
+    stage.browser.presses("Save and trust");
+    stage
+        .browser
+        .until("document.querySelector('dialog')?.innerText.startsWith('Saved and trusted')");
+    stage
+        .browser
+        .reads("This page could not be read again: the console is busy");
+    assert_eq!(
+        std::fs::read_to_string(stage.desk.config()).unwrap(),
+        text(20)
+    );
+    stage.browser.presses("Close");
+    stage.browser.reads("Saved, and not read again");
+    assert_eq!(
+        stage
+            .browser
+            .tells("sbx.text('body').includes('This cannot be written')"),
+        false
+    );
+    let offers_nothing = |stage: &mut Stage| {
+        for gone in ["Discard", "Save and trust", "Save only"] {
+            let there = format!("{} && !sbx.named({gone:?}).disabled", button(gone));
+            assert_eq!(stage.browser.tells(&there), false, "{gone}");
+        }
+    };
+    offers_nothing(&mut stage);
+    // Still busy, it says so again.
+    stage.browser.presses("Read it again");
+    stage.browser.settles();
+    assert_eq!(stage.browser.tells(&button("Read it again")), true);
+
+    stage.browser.presses("Edit as text");
+    stage.browser.reads("Read the file again first");
+    let writing = "Boolean(document.querySelector('.ink-pane textarea'))";
+    assert_eq!(stage.browser.tells(writing), false);
+
+    stage.browser.fills(name, "30");
+    stage
+        .browser
+        .until("sbx.text('.ink-pane [aria-pressed=true]') === 'Changes'");
+    stage.browser.settles();
+    offers_nothing(&mut stage);
+    // What was saved is still what is shown.
+    assert_eq!(
+        stage
+            .browser
+            .tells("sbx.text('.ink-pane .toml').includes('dns_cache_ttl = 20')"),
+        true
+    );
+    stage.browser.tells("globalThis.busy = false");
+    stage.browser.presses("Read it again");
+    stage
+        .browser
+        .until("sbx.text('.ink-pane').includes('dns_cache_ttl = 30') && sbx.text('.ink-pane').includes('dns_cache_ttl = 20')");
+    assert_eq!(stage.browser.tells(&button("Read it again")), false);
+    stage.browser.presses("Save and trust");
+    stage
+        .browser
+        .until("!sbx.text('.ink-pane').includes('= 20')");
+    assert_eq!(
+        std::fs::read_to_string(stage.desk.config()).unwrap(),
+        text(30)
+    );
+}
+
+/// The same of a text, which the forms take over from once the file is read again.
+#[test]
+fn a_text_that_is_saved_is_edited_on_until_the_file_is_read_again() {
+    let text = |ttl: u32| format!("[network]\nmode = \"deny\"\ndns_cache_ttl = {ttl}\n");
+    let Some(mut stage) = Stage::open(|desk| desk.approved(&text(15))) else {
+        return;
+    };
+    let name = "Remember an address for, in seconds";
+    let is = |ttl: u32| format!("sbx.field({name:?})?.value === '{ttl}'");
+    let written = |stage: &Stage| std::fs::read_to_string(stage.desk.config()).unwrap();
+    stage.browser.goes("#/edit/project/-/network");
+    answers_no_more_once_saved(&mut stage.browser);
+    stage.browser.presses("Edit as text");
+    stage.browser.fills("Text of the file", &text(20));
+    stage.browser.presses("Save and trust");
+    stage.browser.reads("This page could not be read again");
+    stage.browser.presses("Close");
+    assert_eq!(written(&stage), text(20));
+    stage.browser.presses("Whole file");
+    stage.browser.reads("Read the file again first");
+    stage.browser.fills("Text of the file", &text(30));
+    stage.browser.tells("globalThis.busy = false");
+    stage.browser.presses("Read it again");
+    stage.browser.until("!sbx.named('Read it again')");
+    let field = "document.querySelector('.ink-pane textarea')?.value";
+    assert_eq!(stage.browser.tells(field), text(30));
+    stage.browser.tells("globalThis.kept = true");
+    stage.browser.presses("Save and trust");
+    stage.browser.until(&is(30));
+    assert_eq!(written(&stage), text(30));
+
+    // Forms laid on a text that was saved are laid on the file once it is read again.
+    stage.browser.presses("Edit as text");
+    stage.browser.fills("Text of the file", &text(40));
+    stage.browser.presses("Whole file");
+    stage.browser.until(&is(40));
+    stage.browser.tells("globalThis.kept = false");
+    stage.browser.presses("Save and trust");
+    stage.browser.reads("This page could not be read again");
+    stage.browser.presses("Close");
+    stage.browser.fills(name, "50");
+    stage.browser.tells("globalThis.busy = false");
+    stage.browser.presses("Read it again");
+    stage.browser.until("!sbx.named('Read it again')");
+    let changed = |browser: &mut Browser, is: bool| {
+        browser.until(&format!("Boolean(sbx.named('Discard')) === {is}"));
+    };
+    changed(&mut stage.browser, true);
+    stage.browser.fills(name, "40");
+    changed(&mut stage.browser, false);
+}
+
+/// Have the console answer no more for a file once it is saved, until `busy` is taken back, or not at
+/// all when `kept` is set.
+fn answers_no_more_once_saved(browser: &mut Browser) {
+    browser.tells(
+        "(() => { const real = fetch; globalThis.fetch = async (address, ...rest) => { \
+         if (address.endsWith('/document') && globalThis.busy) \
+         return new Response(JSON.stringify({ error: 'the console is busy' }), { status: 503 }); \
+         const answer = await real(address, ...rest); \
+         if (address.endsWith('/apply') && answer.ok && !globalThis.kept) globalThis.busy = true; \
+         return answer; }; })()",
+    );
+}
+
 /// A browser gives a page nothing of what is typed in a field for a number while it is none.
 #[test]
 fn a_number_that_is_not_one_yet_leaves_the_one_that_was_there() {
@@ -1496,6 +1640,61 @@ fn a_terminal_draws_what_a_program_wrote_and_finds_it_again() {
     stage.browser.presses("Close it");
     stage.browser.presses("Close it");
     stage.browser.until("location.hash === '#/sessions'");
+}
+
+/// What is typed reaches the program whole and in its order, or stops where some of it was lost: the
+/// rest alone would be another command than the one typed.
+#[test]
+fn what_is_typed_stops_where_some_of_it_was_lost() {
+    let Some(mut stage) = Stage::open(with_programs) else {
+        return;
+    };
+    stage.starts("keys");
+    stage.browser.tells(
+        "(() => { const real = fetch; globalThis.sent = 0; globalThis.fetch = async (address, ...rest) => { \
+         if (!address.endsWith('/type')) return real(address, ...rest); \
+         globalThis.sent += 1; \
+         if (globalThis.fails === 'lost') throw new TypeError('lost'); \
+         return globalThis.fails === 'busy' \
+         ? new Response(JSON.stringify({ error: 'the console is busy' }), { status: 503 }) \
+         : real(address, ...rest); }; })()",
+    );
+    let fails =
+        |stage: &mut Stage, how: &str| stage.browser.tells(&format!("globalThis.fails = {how:?}"));
+    stage.browser.types("ab");
+    stage.reads("ready ab");
+    fails(&mut stage, "busy");
+    stage.browser.types("cd");
+    stage.browser.reads("the console is busy");
+    stage.browser.types("ef");
+    fails(&mut stage, "");
+    stage.reads("ready abcdef");
+
+    fails(&mut stage, "lost");
+    stage.browser.types("g");
+    stage
+        .browser
+        .reads("Some of what you typed may not have reached the program");
+    fails(&mut stage, "");
+    stage.browser.types("hi");
+    stage.browser.settles();
+    stage.browser.presses("Type again");
+    stage.browser.types("jk");
+    stage.reads("ready abcdefjk");
+    let told = "sbx.text('body').includes('may not have reached')";
+    assert_eq!(stage.browser.tells(told), false);
+
+    // Nothing is sent for a terminal that is not on the page.
+    fails(&mut stage, "busy");
+    stage.browser.types("z");
+    stage.browser.reads("the console is busy");
+    stage.browser.goes("#/sessions");
+    let sent_after = |stage: &mut Stage| {
+        let sent = "new Promise((then) => setTimeout(() => then(sent), 800))";
+        stage.browser.tells(sent)
+    };
+    let sent = sent_after(&mut stage);
+    assert_eq!(sent_after(&mut stage), sent);
 }
 
 /// A browser opens six connections to a console at most, and a terminal at rest answers after
