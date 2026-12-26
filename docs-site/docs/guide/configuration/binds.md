@@ -64,6 +64,9 @@ bind or in the project, and that you can connect to:
 - the notice holds for the moment of the launch. A socket created there during the session is
   reachable as well, and is not announced, nor is one bound from another network namespace, such as
   from inside a container;
+- a socket a server bound by a relative path, `app.sock` for one, is found from the directory that
+  server is in. It is not announced when the server has moved to another one since, or when `sbx` may
+  not look into its process, as with a server of another user;
 - a socket that `binds` names itself is not announced: it is what the config asks for.
 
 A read-only bind is named in the generated contract the cage reads at

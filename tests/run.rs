@@ -1200,10 +1200,13 @@ fn scope_launched_by(pid: u32) -> Option<PathBuf> {
 }
 
 /// A socket of the host in a bind or in the project is one the cage can talk to, a read-only bind
-/// included, so the launch names it. One `[fs] deny` closes is not named, and is no socket in there.
+/// included, so the launch names it, by the path it is at though a server bound it by a relative
+/// one. One `[fs] deny` closes is not named, and is no socket in there.
 #[test]
 fn a_launch_names_the_host_sockets_it_shows_the_cage() {
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::net::UnixListener;
+    use std::os::unix::process::CommandExt as _;
     let [project, data, bound, state, config] =
         ["p", "d", "b", "s", "c"].map(|name| TmpDir::prefixed("r", name));
     let project = std::fs::canonicalize(project.path()).unwrap();
@@ -1220,7 +1223,21 @@ fn a_launch_names_the_host_sockets_it_shows_the_cage() {
         project.join("dev.sock"),
         project.join("shut.sock"),
     ];
-    let _listening = paths.each_ref().map(|p| UnixListener::bind(p).unwrap());
+    let _listening = [&paths[0], &paths[2]].map(|p| UnixListener::bind(p).unwrap());
+    let mut server = Command::new("sleep");
+    server.arg("300").current_dir(&project);
+    // SAFETY: the closure makes system calls and allocates nothing. The copy `dup` makes is the
+    // descriptor the program keeps, since it is not closed by the `exec`.
+    unsafe {
+        server.pre_exec(|| {
+            let socket = UnixListener::bind("dev.sock")?;
+            match libc::dup(socket.as_raw_fd()) {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        });
+    }
+    let _server = KillOnDrop(server.spawn().expect("a server in the project"));
     let out = sh_with_roots(
         &project,
         [data.path(), state.path(), config.path()],
