@@ -49,7 +49,8 @@ pub(crate) fn stage(data_dir: &Path) -> io::Result<PathBuf> {
     let dir = base.join(content_hash());
     // Before the fast path, so a crash's temps are swept even when the tree they were staging is
     // already in place; a `base` that does not exist yet lists nothing.
-    sweep_dead_temps(&base, stage_temp_pid, |name| {
+    let staged = |name: &str| super::atomicfile::temp_pid(name, STAGE_TEMP);
+    super::atomicfile::sweep_dead_temps(&base, staged, |name| {
         let _ = std::fs::remove_dir_all(base.join(name));
     });
     if holds_the_embedded_tree(&dir) {
@@ -61,13 +62,7 @@ pub(crate) fn stage(data_dir: &Path) -> io::Result<PathBuf> {
     if holds_the_embedded_tree(&dir) {
         return Ok(dir);
     }
-    let temp = || {
-        base.join(format!(
-            ".tmp-{}-{}",
-            std::process::id(),
-            super::atomicfile::unique()
-        ))
-    };
+    let temp = || base.join(super::atomicfile::temp_name(STAGE_TEMP));
     let tmp = temp();
     fresh_temp(&tmp)?;
     let placed = write_tree(&tmp).and_then(|()| {
@@ -87,6 +82,9 @@ pub(crate) fn stage(data_dir: &Path) -> io::Result<PathBuf> {
     }
     Ok(dir)
 }
+
+/// The prefix of the names a tree is staged under ([`super::atomicfile::temp_name`]).
+const STAGE_TEMP: &str = ".tmp";
 
 /// The lock, beside the staged trees, a launch holds while it stages one.
 const STAGE_LOCK: &str = "stage.lock";
@@ -146,7 +144,7 @@ fn place(plugins_dir: &OwnedFd) -> io::Result<()> {
         "/proc/self/fd/{}",
         std::os::fd::AsRawFd::as_raw_fd(plugins_dir)
     ));
-    sweep_dead_temps(&listed, register_temp_pid, |name| {
+    super::atomicfile::sweep_dead_temps(&listed, register_temp_pid, |name| {
         if let Ok(dead) = super::cagedir::entry(plugins_dir, name) {
             let _ = std::fs::remove_file(dead);
         }
@@ -187,33 +185,6 @@ fn slot_holds_a_directory(e: &io::Error) -> bool {
         e.raw_os_error(),
         Some(libc::EISDIR | libc::ENOTEMPTY | libc::EEXIST)
     )
-}
-
-/// Remove, through `remove`, each entry of `dir` that `pid_of` reads as a temp of a launch whose
-/// process is gone. A live pid's temp is left alone: it may be another launch's, mid-rename. A pid
-/// reused since the crash keeps its orphan until that process exits too, which costs one stray
-/// entry, never a live one. Pids are read in this process's namespace, which is the host's: both
-/// callers ([`stage`] and [`register`]) run in the launcher, before any cage exists.
-fn sweep_dead_temps(dir: &Path, pid_of: fn(&str) -> Option<u32>, remove: impl Fn(&OsStr)) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if let Some(pid) = name.to_str().and_then(pid_of)
-            && pid != std::process::id()
-            && !crate::session::pid_is_live(pid)
-        {
-            remove(&name);
-        }
-    }
-}
-
-/// The pid in a `stage` temp's name (`.tmp-<pid>-<seq>`).
-fn stage_temp_pid(name: &str) -> Option<u32> {
-    let (pid, seq) = name.strip_prefix(".tmp-")?.split_once('-')?;
-    seq.parse::<u64>().ok()?;
-    pid.parse().ok()
 }
 
 /// The pid in a `register` temp's name ([`register_temp_name`]).
@@ -277,14 +248,6 @@ mod tests {
         assert!(register_temp_name(4242, 7).contains("4242"));
     }
 
-    /// A pid no process holds: a child that has been waited for.
-    fn dead_pid() -> u32 {
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        pid
-    }
-
     #[test]
     fn only_a_directory_in_the_slot_lets_the_placement_clear_it() {
         for errno in [libc::EISDIR, libc::ENOTEMPTY, libc::EEXIST] {
@@ -320,7 +283,7 @@ mod tests {
     fn temps_a_dead_launch_left_are_swept_and_a_live_ones_are_kept() {
         let data = TmpDir::new();
         let base = data.path().join("mise-plugin");
-        let dead = dead_pid();
+        let dead = crate::testutil::dead_pid();
         let orphan = base.join(format!(".tmp-{dead}-0"));
         std::fs::create_dir_all(orphan.join("hooks")).unwrap();
         // The parent of this test process is alive and not this process.

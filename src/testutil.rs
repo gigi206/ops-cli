@@ -601,6 +601,14 @@ pub(crate) fn returns_within<T: Send + 'static>(
         .unwrap_or_else(|_| panic!("{what} did not return within {limit:?}"))
 }
 
+/// A pid no process holds: a child that has been waited for.
+pub(crate) fn dead_pid() -> u32 {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
+}
+
 /// Run `verb` while `held` holds a lock file with `flock`, and answer whether it waited for that
 /// lock, which is let go either way so that it ends. The kernel is asked, `/proc/locks` naming each
 /// lock a caller is blocked on: a span the verb is expected to outlast would be one a loaded machine

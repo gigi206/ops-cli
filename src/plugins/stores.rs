@@ -15,7 +15,7 @@
 //! and places nothing. Authenticity rests entirely on the signature: git moves bytes and
 //! checks their integrity, never their origin, so the transport is not a trust boundary.
 
-use super::{ensure_owner_only, unique, write_owner_only};
+use super::{ensure_owner_only, write_owner_only};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use std::path::{Path, PathBuf};
@@ -34,8 +34,8 @@ const CHECKOUT: &str = "checkout";
 /// The staging-tree name prefixes, one per fetching verb. They differ on purpose: a tree left
 /// behind under the data directory names the verb that leaked it, so an aborted fetch and an
 /// aborted probe are told apart rather than pooled under one name.
-const STAGE_PREFIX: &str = ".store-stage";
-const PROBE_PREFIX: &str = ".store-probe";
+pub(super) const STAGE_PREFIX: &str = ".store-stage";
+pub(super) const PROBE_PREFIX: &str = ".store-probe";
 
 /// The public-key file a store repository carries at its root.
 ///
@@ -164,7 +164,7 @@ fn add_inner(
     seal_stage(&stage, url, &pubkey, tofu, catalogue.rev)?;
 
     ensure_owner_only(&layout.stores_dir())?;
-    let _held = super::hold(&layout.stores_dir())?;
+    let _held = super::hold(layout, super::Tree::Stores)?;
     match std::fs::rename(&stage.0, &dest) {
         Ok(()) => {
             crate::sandbox::atomicfile::sync_dir(&layout.stores_dir());
@@ -254,7 +254,7 @@ pub(crate) fn verify_key(
 ) -> Result<Verified, String> {
     // Asked before the lock as well as under it, so a name no store has creates no lock file.
     read_configured(layout, name)?;
-    let _held = super::hold(&layout.stores_dir())?;
+    let _held = super::hold(layout, super::Tree::Stores)?;
     let cfg = read_configured(layout, name)?;
     if cfg.pubkey != supplied {
         return Err(format!(
@@ -1310,7 +1310,7 @@ fn replace_store(
     rev: u64,
 ) -> Result<(), String> {
     let name = &judged.name;
-    let _held = super::hold(&layout.stores_dir())?;
+    let _held = super::hold(layout, super::Tree::Stores)?;
     let now = read_configured(layout, name)?;
     if (&now.url, now.pubkey, now.tofu) != (&judged.url, judged.pubkey, judged.tofu) {
         return Err(format!(
@@ -1349,7 +1349,7 @@ pub(crate) fn remove(layout: &crate::store::Layout, name: &str) -> Result<(), St
     if !dir.exists() {
         return Err(format!("no store named `{name}` is configured"));
     }
-    let held = super::hold(&layout.stores_dir())?;
+    let held = super::hold(layout, super::Tree::Stores)?;
     let mut set_aside = None;
     for attempt in 0..TOMB_ATTEMPTS {
         let candidate = tomb_for(&dir, name, attempt);
@@ -1374,8 +1374,8 @@ pub(crate) fn remove(layout: &crate::store::Layout, name: &str) -> Result<(), St
         ));
     };
     // The store is already gone from its real path; a failure to delete the renamed tree leaves a
-    // directory nothing collects — no sweep reads this name — rather than a torn store. The walk
-    // that adds write on the way down is used so a read-only directory is not what stops it.
+    // directory for the next command that changes the stores to clear, rather than a torn store. The
+    // walk that adds write on the way down is used so a read-only directory is not what stops it.
     let _ = crate::sandbox::gc::force_remove_dir_all(&tomb);
     Ok(())
 }
@@ -1387,6 +1387,18 @@ const TOMB_ATTEMPTS: u32 = 64;
 /// [`list`] skips, carrying this process's pid.
 fn tomb_for(dir: &Path, name: &str, attempt: u32) -> PathBuf {
     dir.with_file_name(format!(".{name}.removing.{}.{attempt}", std::process::id()))
+}
+
+/// The pid in the name [`tomb_for`] gives, and `None` for any other. Read from its end, since a
+/// store's name may hold dots.
+pub(super) fn tomb_pid(name: &str) -> Option<u32> {
+    use crate::sandbox::atomicfile::decimal;
+    let (rest, attempt) = name.rsplit_once('.')?;
+    decimal::<u32>(attempt)?;
+    let (rest, pid) = rest.rsplit_once('.')?;
+    let store = rest.strip_suffix(".removing")?.strip_prefix('.')?;
+    super::validate_install_name(store).ok()?;
+    decimal(pid)
 }
 
 /// Atomically replace the live store directory `dest` with the freshly staged `stage` by
@@ -1750,11 +1762,8 @@ fn staged_clone(
     git: &Path,
 ) -> Result<(Stage, PathBuf), String> {
     ensure_owner_only(layout.data_dir())?;
-    let stage = fresh_stage(layout.data_dir().join(format!(
-        "{prefix}-{}-{}",
-        std::process::id(),
-        unique()
-    )))?;
+    let name = crate::sandbox::atomicfile::temp_name(prefix);
+    let stage = fresh_stage(layout.data_dir().join(name))?;
 
     let checkout = stage.0.join(CHECKOUT);
     clone(git, url, &checkout)?;
@@ -1838,9 +1847,10 @@ fn seal_stage(
 /// any error path.
 ///
 /// Through the walk that adds write on the way down, as [`remove`] does: a stage refused because
-/// its `.git` could not be dropped holds the very tree a plain recursive delete stops on, and
-/// nothing sweeps a stage left under the data directory. The asymmetry with [`seal_stage`] is the
-/// point: the seal refuses on any failure to drop `.git`, and the guard leaves nothing behind.
+/// its `.git` could not be dropped holds the very tree a plain recursive delete stops on. A process
+/// that is killed runs no guard: what it leaves goes with the next command that changes the stores.
+/// The asymmetry with [`seal_stage`] is the point: the seal refuses on any failure to drop `.git`,
+/// and the guard leaves nothing behind.
 struct Stage(PathBuf);
 
 impl Drop for Stage {
@@ -2640,7 +2650,8 @@ mod tests {
             let url = commit_repo(&git, repo.path());
             let layout = crate::store::Layout::under(data.path());
             add(&layout, "mine", &url, pubkey, &git).expect("add the store");
-            let held = super::super::hold(&layout.stores_dir()).expect("hold the stores");
+            let held =
+                super::super::hold(&layout, super::super::Tree::Stores).expect("hold the stores");
             let waited =
                 crate::testutil::waits_for_the_lock(held, || verb(&layout, &url, pubkey, &git));
             assert!(waited, "`{name}` did not wait");
@@ -3521,9 +3532,50 @@ mod tests {
         assert!(leaked.is_empty(), "a temp record leaked: {leaked:?}");
     }
 
+    /// What a command killed while it changed the stores left beside them goes with the next one: a
+    /// clone, a probe's, and a removed store set aside, whose name may hold dots. A live process's
+    /// stay, as does whatever is not named as sbx names one, and what is the plugins' to clear.
+    #[test]
+    fn what_a_dead_command_left_beside_the_stores_goes_with_the_next_one() {
+        let data = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let (dead, live) = (
+            crate::testutil::dead_pid(),
+            std::os::unix::process::parent_id(),
+        );
+        let gone = [
+            format!(".store-stage-{dead}-0"),
+            format!(".store-probe-{dead}-3"),
+            format!("stores/.mine.removing.{dead}.0"),
+            format!("stores/.my.old-hub.removing.{dead}.63"),
+        ];
+        let kept = [
+            format!(".store-stage-{live}-0"),
+            format!(".plugin-stage-{dead}-0"),
+            format!("stores/.mine.removing.{live}.0"),
+            format!("stores/.mine.removing.{}.0", std::process::id()),
+            format!("stores/.mine.removing.{dead}"),
+            format!("stores/.mine.removing.{dead}.x"),
+            format!("stores/.mine.removed.{dead}.0"),
+            format!("stores/..removing.{dead}.0"),
+            format!("stores/mine.removing.{dead}.0"),
+            "stores/mine".to_string(),
+        ];
+        for name in gone.iter().chain(&kept) {
+            let tree = data.path().join(name).join("checkout");
+            std::fs::create_dir_all(&tree).unwrap();
+            std::fs::write(tree.join("file"), "x").unwrap();
+        }
+        super::super::hold(&layout, super::super::Tree::Stores).expect("hold the stores");
+        let there = |name: &&String| data.path().join(name).exists();
+        assert_eq!(gone.iter().find(there), None, "a dead command's was kept");
+        let lost = kept.iter().find(|name| !there(name));
+        assert_eq!(lost, None, "this was not the sweep's to take");
+    }
+
     /// A confirmation leaves every other name in the store's directory as it was: a name a staging
     /// of the record could take is stepped over, never removed, whether it is one the record's own
-    /// staging takes or one the plugins tree's counter names. Fewer of the former are planted than
+    /// staging takes or one numbered by the counter every temp is. Fewer of the former are planted than
     /// a staging tries ([`crate::sandbox::atomicfile::TEMP_ATTEMPTS`]).
     #[test]
     fn a_confirmation_leaves_every_name_beside_its_record_as_it_was() {
@@ -3532,7 +3584,7 @@ mod tests {
         let key = pubkey_of(&keypair());
         pin_store(&layout, "hub", &key, true);
         let dir = layout.store_path("hub");
-        let next = unique() + 1;
+        let next = crate::sandbox::atomicfile::unique() + 1;
         let planted: Vec<std::path::PathBuf> = (next..next + 64)
             .map(|n| dir.join(format!(".store-toml-{}-{n}", std::process::id())))
             .chain(crate::testutil::next_temp_names(

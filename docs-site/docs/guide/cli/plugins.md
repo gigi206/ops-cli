@@ -256,6 +256,13 @@ The [private state](../plugins/manifest) of a plugin declaring `state = true` go
 back. A plugin whose directory was deleted by hand still has its state under its name. An install
 under that name is refused rather than handed it, and `rm` finishes the removal.
 
+A command that is killed or interrupted can leave what it was copying in, or taking out, in the data
+directory under a name no listing shows. The next command that changes the plugins deletes it, and
+the next one that changes the stores deletes what a fetch or a store's removal left. One tree is only
+named, never deleted: where the filesystem cannot exchange two directories, an upgrade cut short may
+have left the plugin it was replacing at `.plugin-old-<pid>-<n>`, the only copy there is. The warning
+says where it is and where it goes back.
+
 ### Resolve a scheme conflict
 
 Two plugins claiming one scheme disable **both**, and the scheme resolves to nothing:

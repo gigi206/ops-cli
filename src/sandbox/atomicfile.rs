@@ -269,6 +269,53 @@ pub(crate) fn unique() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A name for a temp this process stages: `<prefix>-<pid>-<n>`, with [`unique`]'s `n`. What a
+/// process that dies leaves under it is told from a live one's by the pid ([`temp_pid`]).
+pub(crate) fn temp_name(prefix: &str) -> String {
+    format!("{prefix}-{}-{}", std::process::id(), unique())
+}
+
+/// The pid in the name [`temp_name`] gives under `prefix`, and `None` for any other name, one that
+/// merely begins the same way included: what this names is what [`sweep_dead_temps`] removes.
+pub(crate) fn temp_pid(name: &str, prefix: &str) -> Option<u32> {
+    let (pid, n) = name
+        .strip_prefix(prefix)?
+        .strip_prefix('-')?
+        .split_once('-')?;
+    decimal::<u64>(n)?;
+    decimal(pid)
+}
+
+/// `digits` read as a number written in digits alone, where a parse would take a sign too.
+pub(crate) fn decimal<N: std::str::FromStr>(digits: &str) -> Option<N> {
+    let alone = digits.bytes().all(|b| b.is_ascii_digit());
+    alone.then(|| digits.parse().ok()).flatten()
+}
+
+/// Remove, through `remove`, each entry of `dir` that `pid_of` reads as a temp of a process that is
+/// gone. A live pid's temp is left alone, as this process's own are: it may be another's, mid-rename.
+/// A pid reused since the crash keeps its orphan until that process exits too, which costs one stray
+/// entry, never a live one. Pids are read in this process's namespace, so the temp of a process
+/// alive in another one reads as an orphan: `remove` is called on what a caller can lose.
+pub(crate) fn sweep_dead_temps(
+    dir: &Path,
+    pid_of: impl Fn(&str) -> Option<u32>,
+    mut remove: impl FnMut(&std::ffi::OsStr),
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(pid) = name.to_str().and_then(&pid_of)
+            && pid != std::process::id()
+            && !crate::session::pid_is_live(pid)
+        {
+            remove(&name);
+        }
+    }
+}
+
 /// [`write_atomic`], skipped when the file already holds exactly `bytes`: the ordinary case for
 /// content that changes only across sbx releases (the staged audio shim, the desktop mark).
 pub(crate) fn write_atomic_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {

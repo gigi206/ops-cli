@@ -43,6 +43,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use crate::sandbox::atomicfile::temp_name;
+
 /// The resolver schemes sbx implements itself; a plugin can never claim one of these (the
 /// built-in always wins). Kept in sync with [`crate::config`]'s `parse_secret_ref`.
 const BUILTIN_SCHEMES: &[&str] = &["env", "file", "sops"];
@@ -2108,9 +2110,7 @@ fn install_inner(
     // Created fresh rather than cleared first: the name is predictable, so whatever already sits
     // there is not this install's, and neither deleting it nor copying through it is. A refusal
     // here has created nothing, so it leaves nothing to clean up.
-    let staging = create_fresh_sibling(layout.data_dir(), || {
-        format!(".plugin-stage-{}-{}", std::process::id(), unique())
-    })?;
+    let staging = create_fresh_sibling(layout.data_dir(), || temp_name(STAGE_PREFIX))?;
     // The copy lands under the name it is placed as, so it is read below exactly as the placed
     // plugin will be: a manifest that declares no `name` is named after its directory.
     let stage = staging.join(&name);
@@ -2167,7 +2167,7 @@ fn install_inner(
 
     // From here to the record, no other command places, replaces or removes a plugin: what is
     // checked below is what is placed over. A key free before the copy may have been claimed since.
-    let placed = hold(&plugins_dir).and_then(|_held| {
+    let placed = hold(layout, Tree::Plugins).and_then(|_held| {
         refuse_a_claimed_key(layout, &probe, &dest, &exp)?;
         match placement {
             Placement::Fresh => {
@@ -2290,9 +2290,7 @@ fn replace_tree(
         Err(e) if cannot_exchange(&e) => {}
         done => return done.map_err(failed),
     }
-    let aside = layout
-        .data_dir()
-        .join(format!(".plugin-old-{}-{}", std::process::id(), unique()));
+    let aside = layout.data_dir().join(temp_name(OLD_PREFIX));
     std::fs::rename(dest, &aside).map_err(failed)?;
     if let Err(e) = std::fs::rename(stage, dest) {
         // Put the displaced plugin back before reporting: the caller asked for a newer tree, not
@@ -2445,11 +2443,7 @@ fn set_state_aside(layout: &crate::store::Layout, name: &str) -> Option<PathBuf>
     if !dir.exists() {
         return None;
     }
-    let trash = layout.data_dir().join(format!(
-        ".plugin-state-rm-{}-{}",
-        std::process::id(),
-        unique()
-    ));
+    let trash = layout.data_dir().join(temp_name(STATE_RM_PREFIX));
     Some(match std::fs::rename(&dir, &trash) {
         Ok(()) => trash,
         Err(_) => dir,
@@ -2494,22 +2488,20 @@ impl std::fmt::Display for RemoveError {
 ///
 /// What is filed under the name outside the tree goes with it, whether or not the tree is there: a
 /// removal cut short, or a tree deleted by hand, leaves the rest, and this is the verb that finishes
-/// it.
+/// it. What a removal cut short had set aside no longer carries the name: the next command that
+/// changes the plugins deletes it ([`sweep_left_behind`]).
 pub(crate) fn remove(layout: &crate::store::Layout, name: &str) -> Result<Removed, RemoveError> {
     validate_install_name(name).map_err(RemoveError::Unknown)?;
     // Asked before the lock as well as under it, so a name that names nothing creates no lock file.
     installed_or_left(layout, name)?;
-    let held = hold(&layout.plugins_dir()).map_err(RemoveError::Failed)?;
+    let held = hold(layout, Tree::Plugins).map_err(RemoveError::Failed)?;
     let installed = installed_or_left(layout, name)?;
-    let mut trash = Vec::new();
+    let mut tree = None;
     if installed {
-        let aside =
-            layout
-                .data_dir()
-                .join(format!(".plugin-rm-{}-{}", std::process::id(), unique()));
+        let aside = layout.data_dir().join(temp_name(RM_PREFIX));
         std::fs::rename(layout.plugins_dir().join(name), &aside)
             .map_err(|e| RemoveError::Failed(format!("cannot remove `{name}`: {e}")))?;
-        trash.push(aside);
+        tree = Some(aside);
     }
     // The private state directory is outside the tree and is the one thing there that holds a
     // **secret**: a `state = true` plugin persists what it resolved there, so a rotating refresh
@@ -2519,7 +2511,6 @@ pub(crate) fn remove(layout: &crate::store::Layout, name: &str) -> Result<Remove
     // cut short leaves as little of it as it can.
     let state = set_state_aside(layout, name);
     let had_state = state.is_some();
-    trash.extend(state);
     // The provenance record outlives the tree it describes (it is deliberately stored outside it),
     // so drop it here — otherwise a later install of that name would start with a stale origin
     // until it writes its own.
@@ -2534,8 +2525,7 @@ pub(crate) fn remove(layout: &crate::store::Layout, name: &str) -> Result<Remove
     // stops on one the plugin left unwritable, and the plugin is the party with an interest in its
     // state surviving. What could not be deleted is returned rather than passed over: the plugin is
     // gone either way, and what is left may hold a live credential.
-    let left = trash
-        .into_iter()
+    let left = in_deletion_order(state, tree)
         .filter(|tree| crate::sandbox::gc::force_remove_dir_all(tree).is_err())
         .collect();
     Ok(Removed {
@@ -2543,6 +2533,16 @@ pub(crate) fn remove(layout: &crate::store::Layout, name: &str) -> Result<Remove
         state: had_state,
         left,
     })
+}
+
+/// What [`remove`] set aside, in the order it deletes it: the private state, which may hold a live
+/// credential, before the plugin's own tree, whose size is the plugin's to choose. A removal cut
+/// short then leaves the credential behind only while the state itself is being deleted.
+fn in_deletion_order(
+    state: Option<PathBuf>,
+    tree: Option<PathBuf>,
+) -> impl Iterator<Item = PathBuf> {
+    state.into_iter().chain(tree)
 }
 
 /// Whether a plugin is installed under `name`, or `false` when only what one left is there: its
@@ -2652,9 +2652,10 @@ fn make_fresh_dir(dir: &Path) -> std::io::Result<()> {
 
 /// Remove a tree an install set up and no longer needs — its staging directory, a replaced plugin
 /// moved aside — or say why not. What is left sits under the data directory under a dot-name no
-/// listing shows, and nothing sweeps it, so a removal that fails names the path to remove by hand.
-/// Removed as `plugins rm` removes a plugin, through [`crate::sandbox::gc::force_remove_dir_all`],
-/// which never follows a link and makes each directory writable on the way down.
+/// listing shows, and what stopped this removal may stop the next command's
+/// ([`sweep_left_behind`]) too: one that fails names the path to remove by hand. The tree goes as
+/// `plugins rm` has a plugin go, through [`crate::sandbox::gc::force_remove_dir_all`], which never
+/// follows a link and makes each directory writable on the way down.
 fn discard(tree: &Path) -> Result<(), String> {
     crate::sandbox::gc::force_remove_dir_all(tree).map_err(|why| {
         format!(
@@ -2666,9 +2667,10 @@ fn discard(tree: &Path) -> Result<(), String> {
 
 /// A fresh directory under `parent`, named by `name`: a name already taken is passed over for the
 /// next one, a bounded number of times, as `mkdtemp` does. An operation that was interrupted leaves
-/// its tree behind under its pid, nothing sweeps it, and a later process may be given that pid and
-/// reach the same counter, so the first name alone would turn a leftover into a refusal with no way
-/// out. Whatever sits under a taken name is left as it is.
+/// its tree behind under its pid, which the next command to change the plugins sweeps only once it
+/// has staged its own, and a later process may be given that pid and reach the same counter, so the
+/// first name alone would turn a leftover into a refusal with no way out. Whatever sits under a taken
+/// name is left as it is.
 fn create_fresh_sibling(
     parent: &Path,
     mut name: impl FnMut() -> String,
@@ -2858,25 +2860,99 @@ pub(super) fn ensure_owner_only(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The prefixes of the names a tree is set up or set aside under beside the plugins directory
+/// ([`temp_name`]), one per step: a plugin being copied in, the one a replacement took out, a
+/// removed plugin's tree and its private state.
+const STAGE_PREFIX: &str = ".plugin-stage";
+const OLD_PREFIX: &str = ".plugin-old";
+const RM_PREFIX: &str = ".plugin-rm";
+const STATE_RM_PREFIX: &str = ".plugin-state-rm";
+
 /// The lock file [`hold`] takes in a directory. A dot-name, which no listing of plugins or stores
 /// reads as an entry and no install name can spell.
 const TREE_LOCK: &str = ".lock";
 
-/// Hold `dir`, the plugins directory or the stores', against every other command that changes it,
-/// until the returned file is dropped.
+/// What [`hold`] keeps to one command at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tree {
+    /// The installed plugins, and what a command changing them sets beside them.
+    Plugins,
+    /// The configured stores, and what a command changing them sets beside them.
+    Stores,
+}
+
+/// Hold `tree` against every other command that changes it, until the returned file is dropped, and
+/// clear what one that was cut short left beside it ([`sweep_left_behind`]).
 ///
-/// Taken around the step that decides and places, never around a clone, a copy or a deletion: what
-/// it orders is a few file operations and, for an install, a read of the installed manifests, so a
-/// command that waits here waits for that long.
-pub(super) fn hold(dir: &Path) -> Result<std::fs::File, String> {
-    let shown = crate::diag::visible_path(dir);
-    let waiting = |_: &Path| {
-        crate::diag::note(&format!(
-            "sbx: waiting for another sbx command to finish with {shown}"
-        ));
+/// Taken around the step that decides and places, never around a clone, a copy or a deletion of what
+/// the command itself set up: what it orders is a few file operations and, for an install, a read of
+/// the installed manifests, so a command that waits here waits for that long, or for the deletion of
+/// what an interrupted one had left.
+pub(super) fn hold(layout: &crate::store::Layout, tree: Tree) -> Result<std::fs::File, String> {
+    let dir = match tree {
+        Tree::Plugins => layout.plugins_dir(),
+        Tree::Stores => layout.stores_dir(),
     };
-    crate::sandbox::flock_at(&dir.join(TREE_LOCK), true, Some(&waiting))
-        .map_err(|e| format!("cannot lock {shown}: {e}"))
+    let waiting = |_: &Path| crate::diag::note(&waiting_for(&dir));
+    let held = crate::sandbox::flock_at(&dir.join(TREE_LOCK), true, Some(&waiting))
+        .map_err(|e| format!("cannot lock {}: {e}", crate::diag::visible_path(&dir)))?;
+    for said in sweep_left_behind(layout, tree) {
+        crate::diag::warn(&said);
+    }
+    Ok(held)
+}
+
+/// What a command waiting for the one that holds `dir` says, under the prefix a note carries.
+fn waiting_for(dir: &Path) -> String {
+    format!(
+        "waiting for another sbx command to finish with {}",
+        crate::diag::visible_path(dir)
+    )
+}
+
+/// Remove what a command changing `tree` set up and, killed or interrupted, never removed, and
+/// answer what there is to say of it. Its caller holds the tree's lock: a command alive in another
+/// pid namespace reads as gone, and this must not take a tree from under the step that places it.
+///
+/// What a dead process's pid names is disposable, a tree not placed yet or one already out of its
+/// place, but for the plugin a replacement moves aside on a filesystem that cannot exchange two
+/// directories ([`replace_tree`]): cut short there, that is the only copy of an installed plugin. It
+/// is named and left.
+fn sweep_left_behind(layout: &crate::store::Layout, tree: Tree) -> Vec<String> {
+    use crate::sandbox::atomicfile::{sweep_dead_temps, temp_pid};
+    let (data, stores) = (layout.data_dir(), layout.stores_dir());
+    let mut said = Vec::new();
+    let under = |name: &str, prefixes: &[&str]| prefixes.iter().find_map(|p| temp_pid(name, p));
+    let mut sweep = |dir: &Path, pid_of: &dyn Fn(&str) -> Option<u32>| {
+        sweep_dead_temps(dir, pid_of, |name| {
+            said.extend(discard(&dir.join(name)).err())
+        });
+    };
+    match tree {
+        Tree::Plugins => {
+            let ours = [STAGE_PREFIX, RM_PREFIX, STATE_RM_PREFIX];
+            sweep(data, &|name| under(name, &ours));
+            sweep_dead_temps(
+                data,
+                |name| temp_pid(name, OLD_PREFIX),
+                |name| {
+                    said.push(format!(
+                        "plugins: an upgrade that was cut short had moved the plugin it was \
+                         replacing aside, and {} — if that plugin is missing, move it back under \
+                         its name in {}, else remove it by hand",
+                        left_aside(&data.join(name)),
+                        crate::diag::visible_path(&layout.plugins_dir())
+                    ));
+                },
+            );
+        }
+        Tree::Stores => {
+            let ours = [stores::STAGE_PREFIX, stores::PROBE_PREFIX];
+            sweep(data, &|name| under(name, &ours));
+            sweep(&stores, &stores::tomb_pid);
+        }
+    }
+    said
 }
 
 /// Flush the staged `tree` to its device, before the rename that puts it under a name every later
@@ -2916,18 +2992,6 @@ pub(super) fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), String> 
     f.write_all(bytes)
         .and_then(|()| f.sync_all())
         .map_err(|e| format!("cannot write {shown}: {e}"))
-}
-
-/// A per-call-unique suffix for a staging directory or a temp file, so two operations in one
-/// process never collide on a name — two installs, an install and a removal, two store fetches, two
-/// key confirmations. A monotonic process-local counter — no clock or RNG.
-///
-/// One counter serves the whole plugins tree: a counter per module is safe only for as long as no
-/// two modules ever stage under the same prefix, and one counter needs no such argument.
-pub(super) fn unique() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Render a string as a TOML basic string (`"..."`), refusing any control character and escaping
@@ -5544,9 +5608,8 @@ mod tests {
         assert_eq!(fifo, Ok(true), "the FIFO is opened at once and seen as one");
     }
 
-    /// A tree an install no longer needs and cannot remove is said, naming where it is left: it
-    /// sits under a dot-name no listing shows, and nothing sweeps it. Once it can be removed, it
-    /// goes, which is the witness.
+    /// A tree an install no longer needs and cannot remove is said, naming where it is left, since it
+    /// sits under a dot-name no listing shows. Once it can be removed, it goes, which is the witness.
     #[test]
     fn a_tree_that_cannot_be_discarded_is_named() {
         use std::os::unix::fs::PermissionsExt;
@@ -6337,6 +6400,88 @@ mod tests {
         }
     }
 
+    /// What a command killed while it changed the plugins left beside them goes with the next one,
+    /// here the removal of another plugin: a copy, a removed plugin's tree, and the private state it
+    /// kept, which may hold a live credential. A link under such a name goes and its target stays. A
+    /// live process's stay, as does whatever is not named as sbx names one, and what is the stores'
+    /// to clear. One that cannot be removed is named, and so is the plugin an upgrade had moved
+    /// aside, which may be the only copy there is.
+    #[test]
+    fn what_a_dead_command_left_beside_the_plugins_goes_with_the_next_one() {
+        let data = crate::testutil::TmpDir::new();
+        let src_root = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let manifest = "type=\"resolver\"\nscheme=\"pass\"\nexec=\"resolve\"\n";
+        let source = source_plugin(src_root.path(), "pass", manifest, 0o755);
+        install(&layout, &source).expect("install");
+        let (dead, live) = (
+            crate::testutil::dead_pid(),
+            std::os::unix::process::parent_id(),
+        );
+        let gone = [
+            format!(".plugin-stage-{dead}-0"),
+            format!(".plugin-rm-{dead}-12"),
+            format!(".plugin-state-rm-{dead}-0"),
+        ];
+        let aside = format!(".plugin-old-{dead}-0");
+        let kept = [
+            aside.clone(),
+            format!(".plugin-old-{live}-0"),
+            format!(".plugin-stage-{live}-0"),
+            format!(".plugin-stage-{}-99999", std::process::id()),
+            format!(".plugin-stage-+{dead}-0"),
+            format!(".plugin-stage-{dead}"),
+            format!(".plugin-stage-{dead}-0x"),
+            format!(".plugin-stage-{dead}-0-1"),
+            format!(".plugin-stages-{dead}-0"),
+            format!(".store-stage-{dead}-0"),
+        ];
+        for name in gone.iter().chain(&kept) {
+            let tree = data.path().join(name).join("inner");
+            fs::create_dir_all(&tree).unwrap();
+            fs::write(tree.join("token"), "x").unwrap();
+        }
+        let link = data.path().join(format!(".plugin-rm-{dead}-13"));
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        let file = data.path().join(format!(".plugin-rm-{dead}-14"));
+        fs::write(&file, "no tree").unwrap();
+
+        remove(&layout, "pass").expect("remove");
+        let there = |name: &&String| data.path().join(name).exists();
+        assert_eq!(gone.iter().find(there), None, "a dead command's was kept");
+        let lost = kept.iter().find(|name| !there(name));
+        assert_eq!(lost, None, "this was not the sweep's to take");
+        assert!(fs::symlink_metadata(&link).is_err(), "the link was kept");
+        assert!(source.join("resolve").is_file(), "the link was followed");
+
+        let said = sweep_left_behind(&layout, Tree::Plugins);
+        let names = |at: &Path| {
+            let at = at.display().to_string();
+            said.iter().filter(|line| line.contains(&at)).count()
+        };
+        assert_eq!(
+            (said.len(), names(&file), names(&data.path().join(&aside))),
+            (2, 1, 1),
+            "{said:?}"
+        );
+    }
+
+    /// The private state goes before the tree, whose deletion the plugin can make last.
+    #[test]
+    fn a_removal_deletes_the_private_state_first() {
+        let (state, tree) = (PathBuf::from("state"), PathBuf::from("tree"));
+        let order: Vec<_> = in_deletion_order(Some(state.clone()), Some(tree.clone())).collect();
+        assert_eq!(order, [state, tree]);
+    }
+
+    /// The wait is said once as sbx's: a note carries that prefix already.
+    #[test]
+    fn a_wait_on_the_plugins_carries_the_prefix_once() {
+        let said = waiting_for(Path::new("/d/plugins"));
+        assert!(said.starts_with("waiting for another sbx"), "{said}");
+        assert!(said.ends_with("/d/plugins"), "{said}");
+    }
+
     /// Placing, replacing and removing a plugin each wait for the command doing one of them.
     #[test]
     fn a_verb_that_changes_the_plugins_waits_for_the_one_that_holds_them() {
@@ -6358,7 +6503,7 @@ mod tests {
             }),
         ];
         for (name, verb) in verbs {
-            let held = hold(&layout.plugins_dir()).expect("hold the plugins");
+            let held = hold(&layout, Tree::Plugins).expect("hold the plugins");
             let waited = crate::testutil::waits_for_the_lock(held, verb);
             assert!(waited, "`{name}` did not wait");
         }
@@ -6409,7 +6554,7 @@ mod tests {
 
             let mut said = None;
             let waited = crate::testutil::waits_for_the_lock_while(
-                hold(&layout.plugins_dir()).expect("hold the plugins"),
+                hold(&layout, Tree::Plugins).expect("hold the plugins"),
                 || write_plugin(&layout.plugins_dir(), "first", rival),
                 || {
                     said = Some(if upgrade {
