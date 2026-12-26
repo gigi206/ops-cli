@@ -160,6 +160,8 @@ pub(crate) use binary::{
     BinaryUpgrade, pinned_hashes as binary_pinned_hashes, upgrade_project as upgrade_binary,
     withheld as withheld_binary_packages,
 };
+pub(crate) use cagedir::is_dir_beneath;
+
 pub(crate) use binds::{
     DEFAULT_ZONE, dir_as_entered, project_id, project_identity, structural_nesting_warning,
     unestablishable_bind_warning,

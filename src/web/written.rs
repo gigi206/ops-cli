@@ -141,9 +141,22 @@ fn runs_later(path: &str) -> Option<&'static str> {
     found.map(|(by, _)| *by)
 }
 
+/// Whether `row` tells of a folder of `project`, or `None` where nothing tells. What is written is a
+/// file. What is created may be either, and a file can take the place a folder had, so the disk is
+/// asked. The way there is walked with every link refused: the tree is the cage's, and a link in it
+/// leads anywhere.
+fn is_folder(project: Option<&Path>, row: &Row) -> Option<bool> {
+    match row.token.as_str() {
+        "write" => Some(false),
+        "create" => crate::sandbox::is_dir_beneath(project?, Path::new(&row.subject)).ok(),
+        _ => None,
+    }
+}
+
 /// The files `rows` name, each with the last of its changes: those that run later first, then the
-/// latest, at most [`FILES_MAX`]; and whether some are left out.
-fn files(rows: &[Row]) -> (Vec<Json>, bool) {
+/// latest, at most [`FILES_MAX`]; and whether some are left out. A folder of `project` is among
+/// them, and told as one.
+fn files(rows: &[Row], project: Option<&Path>) -> (Vec<Json>, bool) {
     let mut last: BTreeMap<&str, &Row> = BTreeMap::new();
     for row in rows {
         let held = last.entry(&row.subject).or_insert(row);
@@ -166,6 +179,7 @@ fn files(rows: &[Row]) -> (Vec<Json>, bool) {
             "path": diag::visible(path),
             "change": row.token,
             "gone": GONE.contains(&row.token.as_str()),
+            "folder": is_folder(project, row),
             "at": json_epoch_ms(row.at_epoch_ms),
             "later": by,
         })
@@ -178,11 +192,12 @@ pub(super) fn written(data_dir: &Path, args: &Since) -> Answer {
     let Told {
         ended,
         session,
+        project,
         feeds,
         rows,
         missed,
     } = journal::read(data_dir, args, |feed| feed.name == "fs")?;
-    let (files, more) = files(&rows);
+    let (files, more) = files(&rows, project.as_deref());
     Ok(json!({
         "ended": ended,
         "session": session,
@@ -316,15 +331,18 @@ pub(super) mod tests {
 
     #[test]
     fn a_file_is_listed_once_by_the_last_of_its_changes() {
-        let (files, more) = files(&[
-            row(1, "create", "src/a.rs"),
-            row(2, "write", "src/a.rs"),
-            row(3, "write", "Makefile"),
-            row(4, "write", "src/b.rs"),
-            row(5, "write", "package.json"),
-            row(6, "remove", "package.json"),
-            row(7, "create", "x\u{202e}y"),
-        ]);
+        let (files, more) = files(
+            &[
+                row(1, "create", "src/a.rs"),
+                row(2, "write", "src/a.rs"),
+                row(3, "write", "Makefile"),
+                row(4, "write", "src/b.rs"),
+                row(5, "write", "package.json"),
+                row(6, "remove", "package.json"),
+                row(7, "create", "x\u{202e}y"),
+            ],
+            None,
+        );
         let files = Json::from(files);
         // What was deleted runs nothing.
         let listed = [
@@ -347,11 +365,43 @@ pub(super) mod tests {
         assert!(!more);
     }
 
+    /// What stands at a path is what tells a folder: a file that took the place of one is a file,
+    /// and so is a link to one. Where nothing stands there any more, or the way is not one to walk,
+    /// nothing is told.
+    #[test]
+    fn a_folder_is_told_from_a_file_that_took_its_place() {
+        let project = crate::testutil::TmpDir::new();
+        std::fs::create_dir_all(project.path().join("src/deep")).unwrap();
+        std::fs::write(project.path().join("Makefile"), "").unwrap();
+        std::os::unix::fs::symlink("src", project.path().join("link")).unwrap();
+        let here = Some(project.path());
+        for (project, kind, path, folder) in [
+            (here, "create", "src", Some(true)),
+            (here, "create", "src/deep", Some(true)),
+            (here, "create", "Makefile", Some(false)),
+            (here, "create", "link", Some(false)),
+            (here, "create", "link/deep", None),
+            (here, "create", "../src", None),
+            (here, "create", "/", None),
+            (here, "create", "/tmp", None),
+            (here, "create", "", None),
+            (here, "create", "left", None),
+            (here, "remove", "src", None),
+            (here, "rename", "src", None),
+            (here, "write", "left", Some(false)),
+            (None, "create", "src", None),
+            (None, "write", "Makefile", Some(false)),
+        ] {
+            let (files, _) = files(&[row(1, kind, path)], project);
+            assert_eq!(files[0]["folder"], json!(folder), "{kind} {path}");
+        }
+    }
+
     #[test]
     fn a_long_list_keeps_what_runs_later_and_says_it_is_cut() {
         let mut rows = vec![row(0, "write", "Makefile")];
         rows.extend((1..=FILES_MAX as u128).map(|at| row(at, "write", &format!("f{at}"))));
-        let (files, more) = files(&rows);
+        let (files, more) = files(&rows, None);
         assert_eq!((files.len(), more), (FILES_MAX, true));
         assert_eq!(files[0]["path"], "Makefile");
         assert_eq!(files[FILES_MAX - 1]["path"], "f2");
@@ -359,7 +409,9 @@ pub(super) mod tests {
 
     #[test]
     fn a_session_is_read_past_what_the_page_has_and_says_what_it_missed() {
-        let machine = Machine::new();
+        let project = crate::testutil::TmpDir::new();
+        std::fs::create_dir(project.path().join("src")).unwrap();
+        let machine = Machine::on(project.path());
         let about = |machine: &Machine, after: Json| {
             let session = machine.get("live", json!({}))["sessions"][0].clone();
             json!({ "pid": session["pid"], "start": session["start"], "after": after })
@@ -369,10 +421,12 @@ pub(super) mod tests {
         assert!(none["feed"]["why"].as_str().unwrap().contains("--observe"));
 
         let ring = writes(machine.data.path(), std::process::id());
+        ring.push(FsKind::Create, "src");
         ring.push(FsKind::Write, "Makefile");
         machine.execs.push(1, "make");
         let first = machine.get("written", about(&machine, json!({})));
-        assert_eq!(told(&first["files"]), [("Makefile", true)]);
+        assert_eq!(told(&first["files"]), [("Makefile", true), ("src", false)]);
+        assert_eq!(first["files"][1]["folder"], true);
         assert_eq!(
             (&first["ended"], &first["missed"]),
             (&json!(false), &json!(0))
@@ -401,9 +455,11 @@ pub(super) mod tests {
         };
         let record = was.record(fs_control::fs_control_dir(machine.data.path()));
         let ring = FsRing::new(4).with_record(Some(record));
-        for path in ["a", "b", "c", "d", ".envrc", "e"] {
+        for path in ["a", "b", "c", ".envrc", "d"] {
             ring.push(FsKind::Write, path);
         }
+        std::fs::create_dir(here.join("src")).unwrap();
+        ring.push(FsKind::Create, "src");
         was.execs(machine.data.path()).push(1, "sh");
         let ask = |after: Json| {
             let args = json!({ "pid": was.pid, "start": "1", "project": here, "after": after });
@@ -418,6 +474,8 @@ pub(super) mod tests {
         // The record holds more than the session did.
         assert_eq!(whole["files"].as_array().unwrap().len(), 6);
         assert_eq!(whole["files"][0]["path"], ".envrc");
+        let folders = whole["files"].as_array().unwrap().iter();
+        assert_eq!(folders.filter(|file| file["folder"] == true).count(), 1);
         // A page that was reading it is told that it ended, and what it left.
         let more = ask(json!({ "fs": 2 }));
         assert_eq!((&more["feed"], &more["files"]), (&Json::Null, &json!([])));

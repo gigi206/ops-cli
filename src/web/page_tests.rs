@@ -562,6 +562,54 @@ fn the_apps_tell_what_runs_and_lead_to_what_is_done_with_them() {
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
+/// The text of a file that does not read as TOML follows the file: what is written there from
+/// elsewhere is what the field shows, and what is typed next is added to it and not laid over it.
+/// What was typed already stays.
+#[test]
+fn the_text_of_a_file_follows_what_is_written_elsewhere() {
+    let Some(mut stage) = Stage::open(|desk| std::fs::write(desk.config(), "[network\n").unwrap())
+    else {
+        return;
+    };
+    let field = "document.querySelector('.ink-pane textarea')";
+    let looks = |stage: &mut Stage| stage.browser.tells("dispatchEvent(new Event('focus'))");
+    stage.browser.goes("#/edit/project/-/environment");
+    stage
+        .browser
+        .until(&format!("{field}?.value === '[network\\n'"));
+    std::fs::write(stage.desk.config(), "[network\n# Theirs.\n").unwrap();
+    looks(&mut stage);
+    stage
+        .browser
+        .until(&format!("{field}.value === '[network\\n# Theirs.\\n'"));
+    stage
+        .browser
+        .fills("Text of the file", "[network]\n# Theirs.\n");
+    // The text reads now, which the page has worked out before it can be saved.
+    stage.browser.reads("Saved without trust");
+    stage.browser.presses("Save");
+    stage.browser.reads("Saved. Review it to trust it.");
+    let saved = std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert_eq!(saved, "[network]\n# Theirs.\n");
+
+    std::fs::write(stage.desk.config(), "[network\n").unwrap();
+    looks(&mut stage);
+    stage
+        .browser
+        .until(&format!("{field}?.value === '[network\\n'"));
+    stage.browser.fills("Text of the file", "# Mine.");
+    stage
+        .browser
+        .tells(&format!("{field}.setSelectionRange(2, 2)"));
+    std::fs::write(stage.desk.config(), "[network\n# Theirs.\n").unwrap();
+    looks(&mut stage);
+    stage
+        .browser
+        .reads("the file changed since this page read it");
+    let typed = format!("{field}.value + {field}.selectionStart");
+    assert_eq!(stage.browser.tells(&typed), "# Mine.2");
+}
+
 /// Where the settings of the project cannot be read, the apps are still there to be opened.
 #[test]
 fn the_apps_are_listed_where_the_settings_are_broken() {
@@ -2394,6 +2442,26 @@ fn what_a_session_wrote_is_listed_with_what_runs_later_first() {
     stage
         .browser
         .reads("Run by your next install or run with npm, pnpm or yarn");
+    // A file that took the place of a folder is a file, whatever was written in the folder; and a
+    // folder with nothing in it is none.
+    std::fs::write(stage.desk.project().join("Makefile"), "").unwrap();
+    std::fs::create_dir(stage.desk.project().join("empty")).unwrap();
+    for (kind, path) in [
+        (FsKind::Write, "Makefile/x"),
+        (FsKind::Remove, "Makefile/x"),
+        (FsKind::Create, "empty"),
+        (FsKind::Create, "Makefile"),
+    ] {
+        ring.push(kind, path);
+    }
+    stage
+        .browser
+        .until(&format!("{first} === 'Makefile,web/package.json'"));
+    assert_eq!(stage.browser.tells(&others), "src/cart.rs");
+    ring.push(FsKind::Remove, "Makefile");
+    stage
+        .browser
+        .until(&format!("{first} === 'web/package.json'"));
     for path in [
         ".github/workflows/release.yml",
         "src/old.rs",
@@ -2408,7 +2476,7 @@ fn what_a_session_wrote_is_listed_with_what_runs_later_first() {
     stage
         .browser
         .until(&format!("{others} === 'src/cart.rs,src/total.rs'"));
-    stage.browser.reads("1 file is no longer there");
+    stage.browser.reads("2 files are no longer there");
     stage
         .browser
         .clicks("sbx.named('What this list does not tell')");
@@ -2444,7 +2512,7 @@ fn what_a_session_wrote_is_listed_with_what_runs_later_first() {
     stage.browser.fills("Find a file", "TOTAL");
     stage.browser.until(&format!("{others} === 'src/total.rs'"));
     assert_eq!(stage.browser.tells(&first), "");
-    stage.browser.reads("1 of 6 files");
+    stage.browser.reads("1 of 7 files");
     stage.browser.fills("Find a file", "nowhere");
     stage.browser.reads("No file matches.");
 

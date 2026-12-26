@@ -993,6 +993,8 @@ function drawPane(pane) {
   const tab = (id, label) => h("button", { type: "button", "aria-pressed": String(!writing && view === id), onclick: async () => { if (!writing || (await leaveText(draft))) { fileTab = id; drawFile(); } } }, label);
   const held = $("textarea", pane);
   if (writing && held?.dataset.of === keyOf(draft.target)) {
+    // It is another text once the file was read again: the field's own would be saved over it.
+    held.value = draft.asText;
     $(".verdict", pane).replaceWith(drawVerdict(draft));
     $("footer", pane).replaceWith(drawActions(draft));
     return;
@@ -3037,10 +3039,10 @@ function drawFiles() {
   const write = (el, text) => { if (el.textContent !== text) el.textContent = text; };
   const draw = () => {
     const text = words.value.trim().toLowerCase();
-    // A folder is told by the files in it.
+    // Where the console does not know whether it is a folder, the files in it tell.
     const folders = new Set();
     for (const path of files.keys()) for (let cut = path.lastIndexOf("/"); cut > 0 && !folders.has(path.slice(0, cut)); cut = path.lastIndexOf("/", cut - 1)) folders.add(path.slice(0, cut));
-    const all = [...files.values()].filter(({ path }) => !folders.has(path));
+    const all = [...files.values()].filter(({ path, folder }) => !(folder ?? folders.has(path)));
     const fits = all.filter(({ path }) => path.toLowerCase().includes(text)).sort((a, b) => (a.path < b.path ? -1 : 1));
     const parts = [fits.filter((file) => file.later), fits.filter((file) => !file.later && !file.gone), fits.filter((file) => file.gone)];
     [later, others, gone].forEach((table, i) => table.show(parts[i]));
