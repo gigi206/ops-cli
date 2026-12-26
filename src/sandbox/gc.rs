@@ -23,7 +23,7 @@
 //! A project's store is the project's cage's to write, so `nix-store` runs on it in a cage of its
 //! own ([`StoreAt::Project`]); the shared store, which no cage writes, is collected on the host.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -2925,8 +2925,8 @@ fn tree_usage_without(path: &Path, without: &[PathBuf]) -> TreeUsage {
     if !root.is_dir() {
         return usage;
     }
-    let mut seen = std::collections::HashSet::new();
-    accumulate_usage(path, without, &mut seen, &mut usage);
+    let skip = without.iter().map(PathBuf::as_path).collect();
+    accumulate_usage(path, &skip, &mut HashSet::new(), &mut usage);
     usage
 }
 
@@ -2967,10 +2967,11 @@ fn tree_usage_parts_without(
     };
     total.bytes += meta.blocks() * 512;
     total.inodes += 1;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
+    let mut skip: HashSet<&Path> = without.iter().map(PathBuf::as_path).collect();
     // The named subtrees first, each into its own figures, so a part reports exactly what it would
     // have on its own; the walk of the rest then skips them rather than visiting them again.
-    let mut walked = without.to_vec();
+    let mut walked: Vec<&Path> = Vec::new();
     for (usage, part) in split.iter_mut().zip(parts) {
         let part_meta = match part.symlink_metadata() {
             Ok(part_meta) => part_meta,
@@ -2984,16 +2985,17 @@ fn tree_usage_parts_without(
         // Descended into only when the part is a directory in its own right — a part that is a
         // symlink is sized as the link, for the reason [`tree_usage`] gives for its root.
         if part_meta.is_dir() {
-            accumulate_usage(part, without, &mut seen, usage);
+            accumulate_usage(part, &skip, &mut seen, usage);
         }
         total.bytes += usage.bytes;
         total.inodes += usage.inodes;
         total.unreadable += usage.unreadable;
-        walked.push(part.clone());
+        walked.push(part);
     }
+    skip.extend(walked);
     // ...and the rest of the tree, skipping the parts already accounted for above.
     if meta.is_dir() {
-        accumulate_usage(root, &walked, &mut seen, &mut total);
+        accumulate_usage(root, &skip, &mut seen, &mut total);
     }
     (total, split)
 }
@@ -3004,7 +3006,8 @@ fn unread(e: &io::Error) -> u64 {
     u64::from(e.kind() != io::ErrorKind::NotFound)
 }
 
-/// Add up everything under the directory `path` into `usage`, `skip` aside.
+/// Add up everything under the directory `path` into `usage`, `skip` aside. That is a set, looked up
+/// for each entry met: it may name every entry of a home, whose number a cage chooses.
 ///
 /// The directories still to list are held on the heap rather than in a native frame each: the walk
 /// descends into trees a cage writes, whose depth it does not choose, and one frame per level
@@ -3013,8 +3016,8 @@ fn unread(e: &io::Error) -> u64 {
 /// walk holds one descriptor whatever the depth.
 fn accumulate_usage(
     path: &Path,
-    skip: &[PathBuf],
-    seen: &mut std::collections::HashSet<(u64, u64)>,
+    skip: &HashSet<&Path>,
+    seen: &mut HashSet<(u64, u64)>,
     usage: &mut TreeUsage,
 ) {
     use std::os::unix::fs::MetadataExt;
@@ -3036,7 +3039,7 @@ fn accumulate_usage(
                 }
             };
             let child = entry.path();
-            if skip.contains(&child) {
+            if skip.contains(child.as_path()) {
                 continue;
             }
             // A directory whose own entry cannot be examined cannot be listed either, so it is

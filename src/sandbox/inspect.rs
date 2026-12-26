@@ -993,6 +993,28 @@ mod tests {
         std::fs::write(path, vec![b'x'; bytes]).unwrap();
     }
 
+    /// Sizing a home a cage filled with small files costs in proportion to their number: the walk
+    /// of the whole leaves out the entries sized already, all of them, and looks each up once. Held
+    /// against [`crate::sandbox::tree_usage`], which reads the same entries and leaves none out, so
+    /// that the machine's speed counts on both sides.
+    #[test]
+    fn a_home_of_many_entries_is_composed_in_proportion_to_their_number() {
+        const ENTRIES: usize = 20_000;
+        let tmp = crate::testutil::TmpDir::new();
+        let home = tmp.path().to_path_buf();
+        for n in 0..ENTRIES {
+            std::fs::write(home.join(format!("f{n}")), b"x").unwrap();
+        }
+        let timed = |walk: &dyn Fn()| {
+            let from = std::time::Instant::now();
+            walk();
+            from.elapsed()
+        };
+        let plain = timed(&|| assert_eq!(crate::sandbox::tree_usage(&home).inodes, 20_001));
+        let composed = timed(&|| assert_eq!(home_composition(&home).len(), ENTRIES));
+        assert!(composed < plain * 40, "{composed:?} for {plain:?}");
+    }
+
     #[test]
     fn a_home_composition_lists_its_children_largest_first() {
         let tmp = crate::testutil::TmpDir::new();
