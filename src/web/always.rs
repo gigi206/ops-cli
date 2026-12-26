@@ -24,7 +24,9 @@ use crate::diag;
 use crate::proc_policy::{ProcMode, ProcPolicy, Verdict};
 use crate::sandbox::control::Proto;
 use crate::sandbox::netlearn::{decision, settles};
-use crate::sandbox::{builtin_allow_rules, rule_destination, union_with_builtin};
+use crate::sandbox::{
+    AddrRefusal, builtin_allow_rules, ip_refusal, rule_destination, union_with_builtin,
+};
 use crate::session::Session;
 use crate::trust::{ConfigRead, TrustState};
 
@@ -254,6 +256,12 @@ impl<'a> Ground<'a> {
     fn laid(&self, at: &Under, allow: bool, asked: &Asked) -> Result<Laid, Unsaved> {
         let Launches { project, app, .. } = *self.launches;
         let file = self.found.place.file.as_path();
+        if allow && asked.never_reached() {
+            return Err(Unsaved::because(
+                "no rule opens a link-local address, which is where a cloud machine reads its \
+                 credentials, nor a multicast or unspecified one",
+            ));
+        }
         if asked.decided(&at.policy, allow) {
             return Ok(Laid::Already(asked.allowed_by(&at.policy)));
         }
@@ -335,7 +343,8 @@ impl Asked {
     /// The rules that may answer this, the narrowest first. A destination is named with its port,
     /// but for the one a bare host stands for. An allow rule with no method takes an app's
     /// `default_methods`, so one that names every method follows it, and one that names `WS` where
-    /// a WebSocket was asked for: neither of the others opens one.
+    /// a WebSocket was asked for: neither of the others opens one. No rule allows what is never
+    /// reached ([`Self::never_reached`]).
     pub(super) fn rules(&self, allow: bool) -> impl Iterator<Item = String> + use<> {
         let (rule, wider) = match self {
             Asked::Requests {
@@ -354,7 +363,22 @@ impl Asked {
             }
             Asked::Program { rule, .. } => (rule.clone(), None),
         };
-        std::iter::once(rule).chain(wider)
+        let some = !(allow && self.never_reached());
+        std::iter::once(rule).chain(wider).filter(move |_| some)
+    }
+
+    /// Whether this is for an address the proxy refuses to connect to whatever rule names it. What
+    /// a name stands for is not known here.
+    fn never_reached(&self) -> bool {
+        let Asked::Requests { host, .. } = self else {
+            return false;
+        };
+        host.parse().is_ok_and(|ip| {
+            matches!(
+                ip_refusal(ip, host, None),
+                Some(AddrRefusal::NeverReachable)
+            )
+        })
     }
 
     /// `text`, what `file` holds, with `rule` laid onto the table of `app` or the project's own.

@@ -654,6 +654,39 @@ mod tests {
         }
     }
 
+    /// The proxy connects to none of these, whatever rule names them, and to a private address that
+    /// one names. What later launches would let through already is told the same way.
+    #[test]
+    fn an_address_no_rule_opens_gets_none() {
+        for (rules, host, opens) in [
+            (REFUSES, "169.254.169.254", false),
+            (REFUSES, "fe80::1", false),
+            (REFUSES, "224.0.0.1", false),
+            (REFUSES, "0.0.0.0", false),
+            ("[network]\nmode = \"allow\"\n", "169.254.169.254", false),
+            (REFUSES, "10.0.0.5", true),
+        ] {
+            let desk = Desk::new();
+            desk.approved(rules);
+            let mut about = request(Proto::Http, 80, "GET", "denied-default", Plane::Agent);
+            about["host"] = json!(host);
+            let said = desk.refused(None, &about);
+            let sorted = &desk.several("sort", None, &[about.clone()])["items"][0];
+            for said in [&said, sorted] {
+                assert_eq!(said["rule"]["rule"].is_string(), opens, "{host}: {said}");
+                assert_eq!(said["session"].is_string(), opens, "{host}: {said}");
+                let why = said["rule"]["why"].as_str().unwrap_or_default();
+                assert_eq!(why.contains("link-local"), !opens, "{host}: {said}");
+            }
+            // One that was let through all the same is denied like any other.
+            let mut let_out = passed(host, Proto::Http, 80, "GET", Plane::Agent);
+            let_out["host"] = json!(host);
+            let denies = desk.block(None, &let_out);
+            assert!(denies["session"].is_string(), "{host}: {denies}");
+            assert_eq!(denies["rule"]["why"], Json::Null, "{host}: {denies}");
+        }
+    }
+
     /// The rule covers the whole of the address, whatever let the request through, and later launches
     /// refuse it once it is written.
     #[test]
