@@ -718,11 +718,14 @@ pub(crate) fn link_in_the_way(dest: &Path, noun: &str, name: &str) -> Option<Str
 ///
 /// A link at `<dir>/<name>.toml` is refused, `force` or not ([`link_in_the_way`]). An existing file
 /// is refused unless `force`. With `force`, the previous bytes are kept beside it as
-/// `<name>.toml.replaced` BEFORE the write, so a per-machine setting the incoming file no longer
-/// carries survives the overwrite; identical bytes keep nothing, since a re-import that changes
-/// nothing has nothing to keep. Every failure refuses before writing — including a previous file
-/// that cannot be READ, because dropping what sbx could not look at is the one outcome the copy
-/// exists to prevent.
+/// `<name>.toml.replaced` BEFORE it is replaced, so a per-machine setting the incoming file no
+/// longer carries survives the overwrite; identical bytes keep nothing, since a re-import that
+/// changes nothing has nothing to keep. Every failure refuses before writing — including a previous
+/// file that cannot be READ, because dropping what sbx could not look at is the one outcome the
+/// copy exists to prevent.
+///
+/// The incoming bytes are on the disk before the previous ones are kept. They may come from that
+/// very copy, which the user is putting back: a disk that does not take them leaves it as it was.
 ///
 /// The file name `<name>.toml` must be one plain component of `dir`, whatever each caller's own
 /// name check allows: a separator or an absolute form would make the `join` write outside it.
@@ -754,18 +757,8 @@ pub(crate) fn install_named_file(
         ));
         return Err(ExitCode::FAILURE);
     }
-    let replaced = match std::fs::read(&dest) {
-        Ok(previous) if previous != bytes => match keep_replaced(dir, name, &previous) {
-            (kept, Ok(())) => Some(ReplacedFile { previous, kept }),
-            (kept, Err(e)) => {
-                diag::error(&format!(
-                    "sbx: cannot keep the {noun} being replaced at {}: {e} — nothing was \
-                     overwritten",
-                    diag::visible_path(&kept)
-                ));
-                return Err(ExitCode::FAILURE);
-            }
-        },
+    let previous = match std::fs::read(&dest) {
+        Ok(previous) if previous != bytes => Some(previous),
         // Same bytes: a re-import that changes nothing has nothing to keep.
         Ok(_) => None,
         // No previous file: this is an import, not an overwrite.
@@ -778,11 +771,30 @@ pub(crate) fn install_named_file(
             return Err(ExitCode::FAILURE);
         }
     };
-    if let Err(e) = crate::sandbox::atomicfile::write_atomic_mode(&dest, bytes, Some(0o600)) {
-        diag::error(&format!(
-            "sbx: cannot write {}: {e}",
-            diag::visible_path(&dest)
-        ));
+    let mut replaced = None;
+    let mut unkept = None;
+    let keep = |_: &Path| {
+        let Some(previous) = previous else {
+            return Ok(());
+        };
+        let (kept, done) = keep_replaced(dir, name, &previous);
+        if done.is_err() {
+            unkept = Some(kept);
+        } else {
+            replaced = Some(ReplacedFile { previous, kept });
+        }
+        done
+    };
+    let mode = Some(0o600);
+    let written = crate::sandbox::atomicfile::write_atomic_checked(&dest, bytes, mode, keep);
+    if let Err(e) = written {
+        diag::error(&match unkept {
+            Some(kept) => format!(
+                "sbx: cannot keep the {noun} being replaced at {}: {e} — nothing was overwritten",
+                diag::visible_path(&kept)
+            ),
+            None => format!("sbx: cannot write {}: {e}", diag::visible_path(&dest)),
+        });
         return Err(ExitCode::FAILURE);
     }
     Ok(Installed { dest, replaced })
@@ -1531,6 +1543,67 @@ mod tests {
         let installed = super::install_named_file(&dir, "..", b"x", false, "bundle")
             .unwrap_or_else(|_| panic!("`..` files as `...toml`"));
         assert_eq!(installed.dest, dir.join("...toml"));
+    }
+
+    /// The test the one below runs in a process of its own.
+    const FULL_DISK: &str = concat!(module_path!(), "::put_a_copy_back_on_a_disk_that_is_full");
+
+    /// The copy an overwrite kept is put back by importing it, and that import keeps the file in
+    /// place where the copy is. One that cannot be written leaves the copy as it was. In a process
+    /// of its own, whose limit on the size of a file stands in for a disk that is full.
+    #[test]
+    fn a_copy_that_cannot_be_put_back_is_still_there() {
+        let ran = crate::testutil::run_alone(FULL_DISK);
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+    }
+
+    /// The process [`a_copy_that_cannot_be_put_back_is_still_there`] runs.
+    #[test]
+    #[ignore = "run in a process of its own by a_copy_that_cannot_be_put_back_is_still_there"]
+    fn put_a_copy_back_on_a_disk_that_is_full() {
+        crate::testutil::when_run_alone(|dir| {
+            let dir = std::path::Path::new(dir);
+            let (dest, kept) = (dir.join("demo.toml"), dir.join("demo.toml.replaced"));
+            let wanted = vec![b'#'; 4096];
+            std::fs::write(&dest, "gpu = true\n")?;
+            std::fs::write(&kept, &wanted)?;
+            let mut started = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `getrlimit` writes the one `rlimit` it is handed.
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut started) },
+                0
+            );
+            // SAFETY: a write past the limit is an error once its signal is ignored.
+            unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+            let limit = |rlim_cur| {
+                let limit = libc::rlimit {
+                    rlim_cur,
+                    ..started
+                };
+                // SAFETY: `setrlimit` reads the one `rlimit` it is handed.
+                unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) }
+            };
+            assert_eq!(limit(1024), 0, "{}", std::io::Error::last_os_error());
+            assert!(super::install_named_file(dir, "demo", &wanted, true, "bundle").is_err());
+            assert_eq!(std::fs::read(&kept)?, wanted);
+            assert_eq!(std::fs::read(&dest)?, b"gpu = true\n");
+            assert_eq!(
+                std::fs::read_dir(dir)?.count(),
+                2,
+                "no temporary file is left"
+            );
+
+            assert_eq!(limit(started.rlim_cur), 0);
+            let done = super::install_named_file(dir, "demo", &wanted, true, "bundle");
+            let done = done.unwrap_or_else(|_| panic!("the copy is put back"));
+            assert_eq!(done.replaced.map(|r| r.kept), Some(kept.clone()));
+            assert_eq!(std::fs::read(&dest)?, wanted);
+            assert_eq!(std::fs::read(&kept)?, b"gpu = true\n");
+            Ok(())
+        });
     }
 
     /// `--as=<name>` is `--as <name>` written inline and held to the same refusals, and a `--`
