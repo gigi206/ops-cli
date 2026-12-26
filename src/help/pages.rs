@@ -3301,7 +3301,9 @@ pub(super) const PAGES: &[Page] = &[
             ),
         ],
         details: "Validates the rule, then adds it. With no filtering posture yet, `allow` bootstraps a\n\
-            deny-by-default allowlist. Writing the project config re-trusts it (it must be absent or\n\
+            deny-by-default allowlist, except in an app's table that names no `mode` over a `none`\n\
+            below: the app keeps `none`, so the rule is refused until the table names one.\n\
+            Writing the project config re-trusts it (it must be absent or\n\
             already trusted first); the global config is trusted by location. A config that is a\n\
             link is refused, which a write would replace: the refusal names the\n\
             `sbx config edit -c <file>` that opens the file it leads to.\n\

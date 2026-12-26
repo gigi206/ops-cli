@@ -20,6 +20,10 @@ use toml_edit::{DocumentMut, Item};
 
 use super::apps::app_source;
 use super::load::{ConfigShape, config_shape, is_project_config_file, read_global};
+use super::schema::{NetworkField, parse_project_layer};
+use super::validate::{
+    amends_the_layer_below, inert_over_no_network_note, keys_addressed_to_the_proxy,
+};
 use super::validate::{
     deny_rules_replaced, replaced_deny_note, replaced_reserve_note, replaced_settings_note,
     reservations_replaced,
@@ -376,6 +380,9 @@ struct LeftBehind {
     deny: Vec<String>,
     /// The destinations below no longer reserved for the programs they were, as they render.
     reserve: Vec<String>,
+    /// The keys nothing reads, by name, in a table a project lays on an app that has no network:
+    /// with no `mode` of its own it leaves the app without any.
+    unread: Vec<&'static str>,
 }
 
 impl LeftBehind {
@@ -400,6 +407,7 @@ impl LeftBehind {
             table: table.is_some(),
             deny: deny_rules_replaced(below, laid),
             reserve: reservations_replaced(below, laid),
+            unread: Vec::new(),
         }
     }
 
@@ -409,6 +417,7 @@ impl LeftBehind {
         self.settings.retain(|key| !before.settings.contains(key));
         self.deny.retain(|rule| !before.deny.contains(rule));
         self.reserve.retain(|rule| !before.reserve.contains(rule));
+        self.unread.retain(|key| !before.unread.contains(key));
         self
     }
 
@@ -430,7 +439,10 @@ impl LeftBehind {
         let reserve = (!self.reserve.is_empty())
             .then(|| replaced_reserve_note(source, whose, whom, &self.reserve));
         let rules = deny.into_iter().chain(reserve);
-        mode.into_iter().chain(settings).chain(rules).collect()
+        let unread =
+            (!self.unread.is_empty()).then(|| inert_over_no_network_note(source, &self.unread));
+        let table = mode.into_iter().chain(settings).chain(unread);
+        table.chain(rules).collect()
     }
 }
 
@@ -455,7 +467,8 @@ fn left_by_project(directory: &Path, doc: &DocumentMut) -> BTreeMap<Option<Strin
     if !baseline && apps.is_empty() {
         return BTreeMap::new();
     }
-    let Some(laid) = approved(doc) else {
+    let raw = parse_project_layer(doc.to_string().as_bytes(), &mut Vec::new());
+    let (Some(laid), Ok(raw)) = (approved(doc), raw) else {
         return BTreeMap::new();
     };
     let behind = |below: &Resolved, app: Option<&str>| {
@@ -474,6 +487,13 @@ fn left_by_project(directory: &Path, doc: &DocumentMut) -> BTreeMap<Option<Strin
         let reads_rules = matches!(policy, NetworkPolicy::Allowlist(_));
         if reads_rules && !written && verbs(below).is_some_and(|had| Some(had) != verbs(&laid)) {
             left.settings.push("default_methods");
+        }
+        let table = app.and_then(|name| raw.app.get(name)?.network.as_ref());
+        if let (NetworkPolicy::Isolated, Some(field)) = (policy, table)
+            && let NetworkField::Table(table) = field
+            && amends_the_layer_below(field)
+        {
+            left.unread = keys_addressed_to_the_proxy(table);
         }
         left
     };

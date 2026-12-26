@@ -314,6 +314,9 @@ pub(crate) enum ManageError {
     /// The target's network is explicitly `shared`/`none` (a non-filtering posture); adding a rule
     /// would silently flip a deliberate choice, so refuse and let the user change it explicitly.
     NonFilteringPosture(String, PostureAt),
+    /// A rule was aimed at an app's table that names no `mode` over a layer below with no network
+    /// ([`Inherited::NoNetwork`]): the app keeps none, so the rule would decide nothing.
+    NoNetworkBelow(PostureAt),
     /// The `network` field is neither a posture string nor a table (a malformed config) — refuse
     /// rather than guess.
     MalformedNetwork(String),
@@ -931,6 +934,14 @@ impl std::fmt::Display for ManageError {
                 at.command("allow"),
                 at.then_retry(),
                 p = crate::diag::visible(p)
+            ),
+            ManageError::NoNetworkBelow(at) => write!(
+                f,
+                "the app's `[network]` table names no `mode`, so the app keeps the `none` of the \
+                 layer below, which reads no rule — set a posture in it first: {} or {}{}",
+                at.command("deny"),
+                at.command("ask"),
+                at.then_retry()
             ),
             ManageError::MalformedNetwork(s) => {
                 write!(
@@ -4325,6 +4336,11 @@ pub(crate) enum Inherited {
     /// takes `deny`, so a `deny` or a `mute` refuses: a gesture about one host would close the
     /// others. An `allow` rule is written, closing them being what an allowlist asks for.
     Denylist,
+    /// `none`, from the layer below an app's table: no network, and nothing that reads a rule. With
+    /// no table yet it is written as under [`Inherited::Nothing`], an `allow` naming the posture
+    /// that opens one. A table that stands with no `mode` keeps `none`, so every rule refuses
+    /// there: it would be in the file and decide nothing.
+    NoNetwork,
 }
 
 /// Add an egress `rule` to the `list` (allow/deny) of the target file's network policy — the
@@ -4403,7 +4419,9 @@ pub(crate) fn lay_egress_rule(
         NetCase::Absent if inherited == Inherited::Denylist && list != EgressList::Allow => {
             return Err(ManageError::RuleClosesApp(list, at(false)));
         }
-        NetCase::Absent if inherited != Inherited::Nothing => {
+        NetCase::Absent
+            if matches!(inherited, Inherited::FilteringPosture | Inherited::Denylist) =>
+        {
             // Absent *here*, declared one layer down. The rule joins that layer, so this table is
             // written mode-less: it amends rather than replaces, and every list is legitimate —
             // a `deny` tightens the inherited posture and a `mute` has denials to suppress.
@@ -4445,7 +4463,7 @@ pub(crate) fn lay_egress_rule(
             // A `[network] mode = "shared"/"none"` table ignores the allow/deny lists at
             // resolution, so appending a rule would be inert — refuse it like the bare-string path,
             // rather than report a rule "added" that never takes effect.
-            refuse_non_filtering(t.get("mode").and_then(Item::as_str), at(true))?;
+            refuse_unread(t.get("mode").and_then(Item::as_str), inherited, at(true))?;
             let arr = t
                 .entry(list.key())
                 .or_insert_with(|| value(Array::new()))
@@ -4461,7 +4479,7 @@ pub(crate) fn lay_egress_rule(
                 .and_then(Item::as_value_mut)
                 .and_then(Value::as_inline_table_mut)
                 .expect("inspected as an inline table");
-            refuse_non_filtering(it.get("mode").and_then(Value::as_str), at(true))?;
+            refuse_unread(it.get("mode").and_then(Value::as_str), inherited, at(true))?;
             let arr = it
                 .entry(list.key())
                 .or_insert_with(|| Value::Array(Array::new()))
@@ -5160,6 +5178,19 @@ fn refuse_non_filtering(mode: Option<&str>, at: PostureAt) -> Result<(), ManageE
         None => Ok(()),
         Some(mode) => Err(ManageError::NonFilteringPosture(mode.to_string(), at)),
     }
+}
+
+/// [`refuse_non_filtering`] for a rule added over what the table inherits: one that names no `mode`
+/// takes the rule unless what it keeps is no network at all.
+fn refuse_unread(
+    mode: Option<&str>,
+    inherited: Inherited,
+    at: PostureAt,
+) -> Result<(), ManageError> {
+    if mode.is_none() && inherited == Inherited::NoNetwork {
+        return Err(ManageError::NoNetworkBelow(at));
+    }
+    refuse_non_filtering(mode, at)
 }
 
 /// The non-filtering `mode` of a `[network]`, or `None` for one that takes a rule; an error for a
@@ -14647,6 +14678,54 @@ mod tests {
         );
     }
 
+    /// Over a layer with no network, an app's table that names no `mode` keeps none, so no rule is
+    /// added to it, however the table is written. A table that names a posture takes the rule, and
+    /// where there is no table yet the verbs answer as where nothing is inherited: an `allow`
+    /// names the posture it opens, and the two others have none to join.
+    #[test]
+    fn a_rule_no_network_would_read_is_refused() {
+        let dir = crate::testutil::TmpDir::new();
+        let p = dir.join("sbx.toml");
+        let add = |held: &str, list| {
+            std::fs::write(&p, held).unwrap();
+            let out = add_egress_rule(&p, Some("demo"), list, "a.test", Inherited::NoNetwork);
+            let left = std::fs::read_to_string(&p).unwrap();
+            (out.map(|written| written.outcome), left)
+        };
+        let every = [EgressList::Allow, EgressList::Deny, EgressList::Mute];
+        for held in [
+            "[app.demo.network]\ncapture = \"headers\"\n",
+            "[app.demo]\nnetwork = { capture = \"headers\" }\n",
+        ] {
+            for list in every {
+                let (out, left) = add(held, list);
+                assert!(
+                    matches!(out, Err(ManageError::NoNetworkBelow(_))),
+                    "{list:?}, {held}: {out:?}"
+                );
+                assert_eq!(left, held, "{list:?}");
+            }
+        }
+        for held in [
+            "[app.demo.network]\nmode = \"deny\"\n",
+            "[app.demo]\nnetwork = { mode = \"ask\" }\n",
+        ] {
+            for list in every {
+                let (out, _) = add(held, list);
+                let added = AddOutcome::Added { created_mode: None };
+                assert_eq!(out.unwrap(), added, "{list:?}, {held}");
+            }
+        }
+
+        let (out, left) = add("", EgressList::Allow);
+        let created_mode = Some("deny".to_string());
+        assert_eq!(out.unwrap(), AddOutcome::Added { created_mode }, "{left}");
+        let (out, _) = add("", EgressList::Deny);
+        assert!(matches!(out, Err(ManageError::DenyNeedsPosture(_))));
+        let (out, _) = add("", EgressList::Mute);
+        assert!(matches!(out, Err(ManageError::MuteNeedsPosture(_))));
+    }
+
     #[test]
     fn a_layer_inheriting_a_posture_is_written_mode_less_and_takes_every_verb() {
         let dir = crate::testutil::TmpDir::new();
@@ -16399,6 +16478,7 @@ mod tests {
             ManageError::MuteNeedsPosture(at()),
             ManageError::RuleClosesApp(EgressList::Deny, at()),
             ManageError::NonFilteringPosture(odd(), at()),
+            ManageError::NoNetworkBelow(at()),
             ManageError::MalformedNetwork(odd()),
             ManageError::ProcNonEnforcingPosture(odd()),
             ManageError::MalformedProc(odd()),

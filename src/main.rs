@@ -1658,7 +1658,9 @@ fn inherited_posture(
         return Inherited::Nothing;
     };
     // The app's own posture when a layer set one, else the baseline it runs under. A filtering
-    // posture is the one that reads rules at all: `none`/`shared` carry none.
+    // posture is the one that reads rules at all: `none`/`shared` carry none. `none` is told apart
+    // for an app: a table of the project that names no `mode` resolves to the `none` below it,
+    // where it filters over `shared`.
     match (&entry.network, &resolved.network) {
         (None, config::NetworkPolicy::Allowlist(baseline))
             if baseline.default_action() == allowlist::DefaultAction::Allow =>
@@ -1667,6 +1669,7 @@ fn inherited_posture(
         }
         (Some(config::NetworkPolicy::Allowlist(_)), _)
         | (None, config::NetworkPolicy::Allowlist(_)) => Inherited::FilteringPosture,
+        (Some(config::NetworkPolicy::Isolated), _) => Inherited::NoNetwork,
         _ => Inherited::Nothing,
     }
 }

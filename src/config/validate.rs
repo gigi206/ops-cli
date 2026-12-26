@@ -1127,29 +1127,32 @@ fn warn_inert_under_posture(
 }
 
 /// Name every `[network]` field a table leaves inert by adding to a layer that has no network, as
-/// [`warn_inert_under_posture`] does for a table that names that posture itself. This one names no
-/// `mode`, so the note says whose posture it kept, and that naming one here is what opens a
-/// network.
+/// [`warn_inert_under_posture`] does for a table that names that posture itself.
 fn warn_inert_over_no_network(
     warnings: &mut Vec<String>,
     source_label: &str,
     table: &NetworkTable,
 ) {
     let inert = keys_addressed_to_the_proxy(table);
-    if inert.is_empty() {
-        return;
+    if !inert.is_empty() {
+        warnings.push(inert_over_no_network_note(source_label, &inert));
     }
-    warnings.push(format!(
+}
+
+/// The note of [`warn_inert_over_no_network`] for `keys`. The table names no `mode`, so it says
+/// whose posture was kept, and that naming one there is what opens a network.
+pub(super) fn inert_over_no_network_note(source_label: &str, keys: &[&str]) -> String {
+    format!(
         "{source_label}: ignoring `{}` under `[network]` — this table names no `mode` and the layer \
          below is `none`, which gives the cage no network at all, so there is no egress proxy for \
          these to address. Write `mode = \"deny\"` or `\"ask\"` in it to open a filtered network.",
-        inert.join("`, `")
-    ));
+        keys.join("`, `")
+    )
 }
 
 /// The fields `table` sets that are addressed to the egress proxy, and so decide nothing where a
 /// posture stands none up: every one but `mode`, and `groups`, which is reported on its own.
-fn keys_addressed_to_the_proxy(table: &NetworkTable) -> Vec<&'static str> {
+pub(super) fn keys_addressed_to_the_proxy(table: &NetworkTable) -> Vec<&'static str> {
     let mut inert: Vec<&'static str> = Vec::new();
     let mut list = |name: &'static str, present: bool| {
         if present {

@@ -7047,6 +7047,49 @@ fn a_config_edit_names_the_values_the_load_drops_for_their_type() {
     }
 }
 
+/// A rule added to an app's table that names no `mode`, over a profile or a global config with no
+/// network, is refused: the app keeps none, so nothing would read it. So it is for an app only the
+/// project declares. The refusal names the command that sets the posture, and the rule is taken
+/// once it has run.
+#[test]
+fn a_rule_for_an_app_with_no_network_is_refused_until_its_table_names_a_mode() {
+    const TABLE: &str = "[app.my.network]\ncapture = \"headers\"\n";
+    let of_the_project = format!("[app.my]\ncmd = \"x\"\n{TABLE}");
+    for (global, profile, project) in [
+        ("", "cmd = \"x\"\nnetwork = \"none\"\n", TABLE),
+        ("network = \"none\"\n", "cmd = \"x\"\n", TABLE),
+        ("network = \"none\"\n", "", &of_the_project),
+    ] {
+        let fx = Project::new("net");
+        fx.write_global(global);
+        if !profile.is_empty() {
+            fx.write_profile("my", profile);
+        }
+        fx.write_project(project);
+        fx.run_ok(&["trust", "--yes"]);
+        let file = fx.proj.path().join(".sbx.toml");
+        for verb in ["allow", "deny", "mute"] {
+            let out = fx.run(&["net", verb, "a.test", "-a", "my", "-l"]);
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{verb}: {said}");
+            let opens = |mode| format!("`sbx config set app.my.network.mode {mode}`");
+            assert!(
+                said.contains("keeps the `none` of the layer below")
+                    && said.contains(&opens("deny"))
+                    && said.contains(&opens("ask")),
+                "{verb}: {said}"
+            );
+            assert!(!said.contains(&opens("allow")), "{verb}: {said}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), project, "{verb}");
+        }
+        fx.run_ok(&["config", "set", "app.my.network.mode", "deny", "-l"]);
+        fx.run_ok(&["trust", "--yes"]);
+        fx.run_ok(&["net", "allow", "a.test", "-a", "my", "-l"]);
+        let kept = std::fs::read_to_string(&file).unwrap();
+        assert!(kept.contains("allow = [\"a.test\"]"), "{kept}");
+    }
+}
+
 /// A write that lays a `network` over the layer below says what that leaves behind: the posture a
 /// table with no `mode` does not take up, the settings and the `deny` rules the layer below
 /// carried. Each is said once, by the write that brings it, under the path of the file that lays
@@ -7077,6 +7120,12 @@ fn a_write_says_what_the_network_it_lays_leaves_behind() {
     let posed = format!("{bare}{asks}");
     let verbs = format!("{bare}[network]\nmode = \"deny\"\ndefault_methods = [\"*\"]\n");
     let methods = "the setting it carried does not apply here: `default_methods`";
+    let closed = format!("{bare}network = \"none\"\n");
+    let watched = "[app.my.network]\nstats = false\n";
+    let unread = |keys: &str| format!("ignoring {keys} under `[network]` — this table names no");
+    let unread_one = unread("`capture`");
+    let watched_twice = format!("{watched}capture = \"headers\"\n");
+    let shut = "[app.my.network]\nmode = \"none\"\n";
     let stats = ["config", "set", "network.stats", "false", "-l"];
     let elsewhere = [
         "config",
@@ -7283,6 +7332,54 @@ fn a_write_says_what_the_network_it_lays_leaves_behind() {
             &["do not apply to this app: `https://worse.test`."],
         ),
         ("network = \"shared\"\n", "", "", &stats, PROJECT, &[mode]),
+        (
+            "",
+            &closed,
+            "gpu = false\n",
+            &["config", "set", "app.my.network.capture", "headers", "-l"],
+            OVERLAY,
+            &[&unread_one],
+        ),
+        (
+            "network = \"none\"\n",
+            &bare,
+            watched,
+            &["config", "set", "app.my.network.capture", "headers", "-l"],
+            OVERLAY,
+            &[&unread_one],
+        ),
+        (
+            "",
+            &closed,
+            watched,
+            &["config", "set", "app.my.network.stats", "true", "-l"],
+            OVERLAY,
+            &[],
+        ),
+        (
+            "",
+            &closed,
+            &watched_twice,
+            &["config", "unset", "app.my.network.capture", "-l"],
+            OVERLAY,
+            &[],
+        ),
+        (
+            "",
+            &closed,
+            shut,
+            &["config", "set", "app.my.network.capture", "headers", "-l"],
+            OVERLAY,
+            &[],
+        ),
+        (
+            "",
+            &closed,
+            watched,
+            &["config", "set", "app.my.network.mode", "deny", "-l"],
+            OVERLAY,
+            &[],
+        ),
         (
             &denies,
             &posed,
