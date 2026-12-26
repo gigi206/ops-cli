@@ -76,6 +76,7 @@ mod config;
 mod diag;
 #[cfg(test)]
 mod docs_coverage;
+mod escapes;
 mod help;
 mod notify;
 mod observe;

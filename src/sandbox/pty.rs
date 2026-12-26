@@ -3,7 +3,9 @@
 //! open-fork-relay sequence that assembles them. Pure file-descriptor and terminal machinery — no
 //! launch or config state.
 
-use std::io;
+mod modes;
+
+use std::io::{self, IsTerminal as _};
 use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -73,6 +75,8 @@ const PENDING_INPUT_MAX: usize = 64 * 1024;
 /// its input therefore stalls none of its output, its resizes or a stop. What the relay does wait
 /// on is its own standard output, shared with whatever else writes the terminal: one that stops
 /// taking output stalls it.
+///
+/// However it ends, the modes the output left changed on the terminal are put back ([`Output`]).
 pub(crate) fn pump(
     master: libc::c_int,
     child: libc::pid_t,
@@ -94,7 +98,9 @@ pub(crate) fn pump(
     // SAFETY: `pidfd_open` takes a pid and flags and returns a fresh descriptor, or -1 where the
     // kernel or a filter refuses it. `child` is unreaped, so the pid still names it.
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child, 0) } as libc::c_int;
-    let exited = pump_until_exit(master, child, pidfd, signals_fd, gui);
+    let mut output = Output::new();
+    let exited = pump_until_exit(master, child, pidfd, signals_fd, gui, &mut output);
+    output.put_back();
     if pidfd >= 0 {
         // SAFETY: the descriptor `pidfd_open` returned above, used nowhere else; this is its only
         // close.
@@ -109,6 +115,36 @@ pub(crate) fn pump(
         Err(e) => {
             let _ = terminate_and_reap(child);
             Err(e)
+        }
+    }
+}
+
+/// The relay's standard output, and what was changed there of a terminal. A program that is killed
+/// asks for no usual mode as it leaves, and the terminal is the user's again right after it.
+struct Output {
+    /// `None` when it is no terminal: a file or a pipe is given what the child wrote, and no more.
+    modes: Option<modes::Modes>,
+}
+
+impl Output {
+    fn new() -> Self {
+        let modes = io::stdout().is_terminal().then(modes::Modes::default);
+        Output { modes }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        write_all(1, bytes)?;
+        if let Some(modes) = &mut self.modes {
+            modes.read(bytes);
+        }
+        Ok(())
+    }
+
+    /// Put back the modes left changed. Done before a line of sbx's own, which would otherwise be
+    /// written on a screen about to go.
+    fn put_back(&mut self) {
+        if let Some(modes) = &mut self.modes {
+            let _ = write_all(1, &modes.put_back());
         }
     }
 }
@@ -132,6 +168,7 @@ fn pump_until_exit(
     pidfd: libc::c_int,
     signals_fd: libc::c_int,
     gui: bool,
+    output: &mut Output,
 ) -> io::Result<Option<Ended>> {
     let mut fds = [
         libc::pollfd {
@@ -204,6 +241,7 @@ fn pump_until_exit(
                 copy_winsize(0, master);
             }
             if caught.stop {
+                output.put_back();
                 let _ = write_all(2, b"\r\nsbx: this session was asked to stop.\r\n");
                 return Ok(Some(Ended::Stopped));
             }
@@ -217,7 +255,7 @@ fn pump_until_exit(
             // after `pump` returns; `buf` is a live stack array and the length passed is its own.
             let n = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
-                write_all(1, &buf[..n as usize])?;
+                output.write(&buf[..n as usize])?;
             } else if n == 0 {
                 break;
             } else {
@@ -268,6 +306,7 @@ fn pump_until_exit(
                     let now = Instant::now();
                     match classify_ctrl_c(chunk, last_ctrl_c, now) {
                         CtrlC::Escalate => {
+                            output.put_back();
                             let _ = write_all(2, b"\r\nsbx: force-quitting the session.\r\n");
                             return terminate_and_reap(child).map(|code| Some(Ended::Exited(code)));
                         }
@@ -305,7 +344,7 @@ fn pump_until_exit(
             // The child is reaped, so what follows answers with its code whatever the drain
             // meets: an error here must not reach the `Err` arm of `pump`, which would signal a
             // pid that no longer names it.
-            let _ = drain_after_exit(master, &mut buf);
+            let _ = drain_after_exit(master, &mut buf, output);
             return Ok(Some(Ended::Exited(code)));
         }
     }
@@ -332,7 +371,7 @@ fn reap_if_exited(child: libc::pid_t) -> Option<i32> {
 /// Pass on what the child left in the pty before it exited, then stop: read the master until it
 /// has been quiet for [`QUIET_AFTER_EXIT_MS`] or ends, and for no longer than [`DRAIN_AFTER_EXIT`]
 /// in all, so a process the child left behind that keeps writing cannot hold the session open.
-fn drain_after_exit(master: libc::c_int, buf: &mut [u8]) -> io::Result<()> {
+fn drain_after_exit(master: libc::c_int, buf: &mut [u8], output: &mut Output) -> io::Result<()> {
     let deadline = Instant::now() + DRAIN_AFTER_EXIT;
     while Instant::now() < deadline {
         let mut fd = libc::pollfd {
@@ -352,7 +391,7 @@ fn drain_after_exit(master: libc::c_int, buf: &mut [u8]) -> io::Result<()> {
         // live buffer, bounded by its own length.
         let n = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
         if n > 0 {
-            write_all(1, &buf[..n as usize])?;
+            output.write(&buf[..n as usize])?;
         } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             return Ok(());
         }
@@ -1106,17 +1145,17 @@ mod tests {
 
     impl OnTerminal {
         fn start(entry: &str) -> Self {
-            Self::spawn(entry, false)
+            Self::spawn(entry, "", false)
         }
 
         /// [`Self::start`] with the process's standard output on the terminal as well, as a launch
         /// from a terminal has it, and read by no thread: what the process writes waits on the
         /// master for [`Self::read_until`].
         fn start_writing_to_it(entry: &str) -> Self {
-            Self::spawn(entry, true)
+            Self::spawn(entry, "", true)
         }
 
-        fn spawn(entry: &str, writing_to_it: bool) -> Self {
+        fn spawn(entry: &str, with: &str, writing_to_it: bool) -> Self {
             use std::io::Read as _;
             use std::os::fd::FromRawFd as _;
             let (master, slave) = open_pty_pair(None).expect("a terminal for the process run");
@@ -1134,7 +1173,7 @@ mod tests {
                 }),
                 false => std::process::Stdio::piped(),
             };
-            let mut run = crate::testutil::alone(entry, "")
+            let mut run = crate::testutil::alone(entry, with)
                 .stdin(std::process::Stdio::from(stdin))
                 .stdout(stdout)
                 .stderr(std::process::Stdio::piped())
@@ -1387,6 +1426,75 @@ mod tests {
             term.given_back(&ending),
             "the terminal is given back as it was: {errors}"
         );
+    }
+
+    /// A program that drew on the other screen, hid the cursor and asked for the mouse, and did not
+    /// ask back: the terminal gets its modes back however the session ends, after all the program
+    /// wrote and before what sbx says of the end. An output that is no terminal gets none of it.
+    #[test]
+    fn the_modes_a_session_left_changed_are_put_back_on_its_terminal() {
+        const BACK: &[u8] = b"\x1b[?1049l\x1b[?25h\x1b[?1003l";
+        const ENTRY: &str = concat!(module_path!(), "::a_relay_under_a_child_that_draws");
+        for (end, says) in [
+            ("exit", &b""[..]),
+            ("stop", b"asked to stop"),
+            ("force-quit", b"force-quitting"),
+        ] {
+            let mut term = OnTerminal::spawn(ENTRY, end, true);
+            let ran = term.read_until(b"drawn", Duration::from_secs(10));
+            if end == "force-quit" {
+                let typed = term.flood(0x03, 2, Duration::from_secs(1)).join();
+                assert_eq!(typed.expect("the double Ctrl+C"), 2);
+            }
+            let signal = (ran && end == "stop").then_some(libc::SIGTERM);
+            let ending = term.end(signal, Duration::from_secs(10));
+            let put_back = term.read_until(BACK, Duration::from_secs(1));
+            let said = says.is_empty() || term.read_until(says, Duration::from_secs(1));
+            let seen = String::from_utf8_lossy(&term.seen);
+            let at = |word: &[u8]| {
+                let word = std::str::from_utf8(word).unwrap();
+                seen.find(word).unwrap_or(usize::MAX)
+            };
+            assert!(ran && ending.ended, "{end}: {seen:?}");
+            assert!(put_back && said, "{end}: {seen:?}");
+            assert!(at(b"drawn") < at(BACK), "{end}: {seen:?}");
+            assert!(says.is_empty() || at(BACK) < at(says), "{end}: {seen:?}");
+        }
+
+        let mut piped = OnTerminal::spawn(ENTRY, "exit", false);
+        assert!(piped.end(None, Duration::from_secs(10)).ended);
+        assert!(piped.hear(b"drawn", 1, Duration::from_secs(5)));
+        assert_eq!(piped.count(BACK), 0);
+    }
+
+    /// The relay run by [`the_modes_a_session_left_changed_are_put_back_on_its_terminal`], handed how
+    /// the session is to end; anywhere else it does nothing. What sbx says goes where the output
+    /// does, as on a terminal, so that the test sees which came first.
+    #[test]
+    #[ignore = "run alone by the test that ends it, on a terminal of that test's own"]
+    fn a_relay_under_a_child_that_draws() {
+        crate::testutil::when_run_alone(|end| {
+            // SAFETY: two descriptors of this process, alone in it.
+            unsafe { libc::dup2(1, 2) };
+            let seconds = if end == "exit" { 0 } else { 20 };
+            let child = move |slave: libc::c_int| -> std::convert::Infallible {
+                // SAFETY: `login_tty`, `write`, `sleep` and `_exit` are async-signal-safe, and the
+                // bytes are a constant; nothing here allocates.
+                unsafe {
+                    if libc::login_tty(slave) == 0 {
+                        let drawn = b"\x1b[?1049h\x1b[?25l\x1b[?1003hdrawn";
+                        libc::write(1, drawn.as_ptr().cast(), drawn.len());
+                        libc::sleep(seconds);
+                    }
+                    libc::_exit(0)
+                }
+            };
+            // SAFETY: the child above honours the async-signal-safe contract and never returns.
+            let result = unsafe { fork_with_pty(end == "force-quit", child) };
+            result
+                .map(drop)
+                .map_err(|e| io::Error::other(e.to_string()))
+        });
     }
 
     /// A stop gives the terminal back while the relay is parked writing to it, behind output nobody

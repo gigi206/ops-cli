@@ -1,8 +1,10 @@
 //! What a program writes to a terminal, taken apart: characters, controls, and the sequences that
 //! begin with an escape. It follows the states of the VT500 series, as every terminal of today does.
+//! The console draws a screen from it, and the relay of a session follows what it changes of the
+//! terminal it runs on.
 //!
 //! The bytes come from a sandbox. Whatever they are, they are held to a bounded room, and a sequence
-//! that is not known is passed over whole rather than shown.
+//! that is not known is passed over whole rather than told.
 
 /// The most numbers a sequence is read with; the ones past them are passed over.
 const NUMBERS_MAX: usize = 32;
@@ -11,7 +13,7 @@ const NUMBERS_MAX: usize = 32;
 const STRING_MAX: usize = 1024;
 
 /// What a terminal does with what is written to it.
-pub(super) trait Act {
+pub(crate) trait Act {
     /// Show `c` where the cursor is.
     fn print(&mut self, c: char);
     /// Obey the control `byte`: a line feed, a backspace.
@@ -26,20 +28,20 @@ pub(super) trait Act {
 
 /// A control sequence: `ESC [`, a mark, numbers, what stands between them and the last byte.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Sequence {
+pub(crate) struct Sequence {
     /// The `?`, `>`, `<` or `=` a private one begins with.
-    pub(super) mark: Option<u8>,
+    pub(crate) mark: Option<u8>,
     /// Each number, and whether a colon ties it to the one before.
-    pub(super) numbers: Vec<(u16, bool)>,
-    pub(super) between: Option<u8>,
-    pub(super) last: u8,
+    pub(crate) numbers: Vec<(u16, bool)>,
+    pub(crate) between: Option<u8>,
+    pub(crate) last: u8,
     /// Whether it holds more than is read, and so is not obeyed.
     odd: bool,
 }
 
 impl Sequence {
     /// The number at `at`, or `least` where it is missing or zero, which most take for one.
-    pub(super) fn count(&self, at: usize) -> usize {
+    pub(crate) fn count(&self, at: usize) -> usize {
         match self.numbers.get(at) {
             Some(&(n, _)) if n > 0 => n.into(),
             _ => 1,
@@ -47,7 +49,7 @@ impl Sequence {
     }
 
     /// The number at `at`, zero when it is missing.
-    pub(super) fn number(&self, at: usize) -> u16 {
+    pub(crate) fn number(&self, at: usize) -> u16 {
         self.numbers.get(at).map_or(0, |&(n, _)| n)
     }
 }
@@ -68,7 +70,7 @@ enum State {
 
 /// The reader of what is written, which comes in parts that may end anywhere.
 #[derive(Debug, Default)]
-pub(super) struct Parser {
+pub(crate) struct Parser {
     state: State,
     /// The bytes of a character that has not all come.
     partial: Vec<u8>,
@@ -78,7 +80,7 @@ pub(super) struct Parser {
 
 impl Parser {
     /// Read `bytes`, and have `on` do what they say.
-    pub(super) fn read(&mut self, bytes: &[u8], on: &mut impl Act) {
+    pub(crate) fn read(&mut self, bytes: &[u8], on: &mut impl Act) {
         for &byte in bytes {
             self.take(byte, on);
         }

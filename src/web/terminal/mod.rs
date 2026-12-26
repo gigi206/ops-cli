@@ -8,7 +8,6 @@
 //! What runs in one ends with it, as in a window that is closed: when the page closes it
 //! ([`Terminals::close`]), and when the console stops, which is the end of its terminals.
 
-mod parser;
 mod screen;
 mod width;
 

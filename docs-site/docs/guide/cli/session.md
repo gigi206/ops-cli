@@ -324,10 +324,13 @@ default delay.
 
 `--all` targets every session, interactive shells included. An interactive session stopped this
 way gives its terminal back before it ends: that terminal reads `sbx: this session was asked to
-stop.` and returns to its usual mode. While `sbx` is stuck writing the session's output to a
+stop.` and returns to its usual mode. What the program changed there and was not left the time to
+change back is put back as well, as it is when the program is killed or crashes on its own: the
+screen of a full-screen program goes, the cursor shows, and the mouse, the pasted text and the keys
+are sent as your shell expects them. While `sbx` is stuck writing the session's output to a
 terminal or pipe that stopped taking it, the terminal returns to its usual mode as soon as the stop
 arrives, and the session ends at the `SIGKILL` after the delay. With `--delay 0` the `SIGKILL`
-comes first, and that terminal then needs a `reset`.
+comes first. In both cases what the program changed stays, and that terminal needs a `reset`.
 
 ```sh
 sbx session stop 12345
