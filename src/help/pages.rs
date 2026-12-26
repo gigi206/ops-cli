@@ -2905,7 +2905,8 @@ pub(super) const PAGES: &[Page] = &[
             alias (`latest`, `2`) is resolved against the pool rather than matched as text. A tool\n\
             no activation mentions **at all** is left alone: that means the file asking for it may\n\
             simply not have been read, and a pool whose project directory is gone is skipped for\n\
-            the same reason (`sbx projects rm --dead` is the verb for those trees).\n\
+            the same reason (`sbx projects rm --dead` is the verb for those trees). A file that\n\
+            says what to keep and cannot be read leaves the pool alone too, and the sweep fails.\n\
             \n\
             For a per-project pool a third source is read: the activation record of every other app\n\
             that has run in that project, whether or not it installed anything there. Where the\n\
@@ -2924,6 +2925,11 @@ pub(super) const PAGES: &[Page] = &[
             under a command in flight. Stop it with `sbx session stop` and retry. Under `--all` such\n\
             an app is skipped and named instead, so one running agent does not hold up the rest, and\n\
             the sweep then exits non-zero. The preview deletes nothing and stays available.\n\
+            \n\
+            A tool is declared when the app or the baseline it runs over declares it, in the\n\
+            working directory or in a project the home serves: its own for a per-project home, and\n\
+            every project the app was launched in for the global one. A home whose project is gone\n\
+            is left alone and named.\n\
             \n\
             Which tools are undeclared is read from the configuration, so an app's tools are left\n\
             alone while its configuration is one a launch refuses: a config file that cannot be\n\
@@ -2949,7 +2955,10 @@ pub(super) const PAGES: &[Page] = &[
             built it; an inline `[flakes.<name>]` one by the out-link its build leaves in the home.\n\
             A place those trees are read from that cannot be read is an error naming it, not a\n\
             package reported `not installed`. A package a launch would not provision because an\n\
-            untrusted layer declared it reads `withheld`, distinct from `not installed`. Every size\n\
+            untrusted layer declared it reads `withheld`, distinct from `not installed`. A mise tool\n\
+            of a home that nothing declares is listed as `installed (undeclared)`, and as one that\n\
+            `may be declared`, with the reason, where the project of that home is gone or a\n\
+            configuration the home is launched under cannot be read. Every size\n\
             in the disk breakdown is the size of the **data** held, not the space removing it\n\
             returns: a compressing volume stored those bytes smaller, and a block shared with\n\
             another tree survives until its last reference goes; `sbx storage status` reports what\n\

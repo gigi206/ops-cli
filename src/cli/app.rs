@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::cli::confirm::{render_app_exported, render_app_imported, render_removed};
@@ -2001,7 +2001,20 @@ fn app_show(args: &[OsString]) -> ExitCode {
         diag::warn_config(w);
     }
 
-    let view = match build_app_show(name, app, &resolved.network, &homes, layout.data_dir()) {
+    let mut declared = Declared::new(&resolved, layout.data_dir());
+    let declared: Vec<_> = homes
+        .iter()
+        .map(|home| declared.in_home(name, home))
+        .collect();
+    let view = match build_app_show(
+        name,
+        app,
+        &resolved.network,
+        &homes,
+        &declared_mise_tokens(&resolved, name),
+        &declared,
+        layout.data_dir(),
+    ) {
         Ok(view) => {
             // The whole configuration's refusals and the app's: either may hide what it declares.
             let mut why = resolved.refusals.clone();
@@ -2099,6 +2112,47 @@ struct OrphanTool {
     versions: Vec<String>,
 }
 
+/// The tools of each home that what is declared for it does not name, deduplicated across the homes
+/// with their versions united.
+fn orphan_tools<'a>(
+    homes: impl Iterator<Item = (&'a [String], &'a [sandbox::inspect::InstalledTool])>,
+) -> Vec<OrphanTool> {
+    let mut versions: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for (declared, tools) in homes {
+        for tool in tools {
+            if declared.iter().any(|d| tool.is(d)) {
+                continue;
+            }
+            // Prefix the mise backend so the name reads like the `packages:` section and is the
+            // exact `[packages]` value that would adopt it (`mise:pipx:demo-agent`, not a bare
+            // `pipx:…`).
+            versions
+                .entry(format!("mise:{}", tool.label()))
+                .or_default()
+                .extend(sandbox::inspect::concrete_versions(tool));
+        }
+    }
+    versions
+        .into_iter()
+        .map(|(name, versions)| OrphanTool {
+            name,
+            versions: versions.into_iter().collect(),
+        })
+        .collect()
+}
+
+/// A home whose declared tools cannot be told, for `sbx app show`: its project is gone, or a
+/// configuration it is launched under cannot be read whole.
+#[derive(serde::Serialize)]
+struct UntoldHome {
+    /// The home, by the `location` it has among the homes on disk.
+    location: String,
+    why: String,
+    /// The tools it holds that nothing here declares, and that may be declared there.
+    tools: Vec<OrphanTool>,
+}
+
 /// The full `sbx app show` model — serialized directly for `--json`.
 #[derive(serde::Serialize)]
 struct AppShow {
@@ -2124,26 +2178,30 @@ struct AppShow {
     refused: Option<String>,
     /// Installed mise tools that no declared package accounts for.
     orphans: Vec<OrphanTool>,
+    /// The homes whose declared tools cannot be told, which `sbx app prune` leaves alone.
+    untold: Vec<UntoldHome>,
 }
 
 /// Assemble the [`AppShow`] model from the resolved app (its declared packages/posture) and the
 /// on-disk homes. `app` is `None` for a home-only app (installed, no current declaration) — then
-/// only the realized state is shown. Pure over its inputs; the disk reads happen in
+/// only the realized state is shown. `own` holds the `mise:` tokens the configuration here declares
+/// for it ([`declared_mise_tokens`]), and `declared` those of each of `homes`
+/// ([`Declared::in_home`]), in their order. Pure over its inputs; the disk reads happen in
 /// [`sandbox::inspect`].
 fn build_app_show(
     name: &str,
     app: Option<&config::ResolvedApp>,
     baseline_network: &config::NetworkPolicy,
     homes: &[sandbox::inspect::AppHome],
+    own: &[String],
+    declared: &[Result<Vec<String>, Untold>],
     data_dir: &Path,
 ) -> std::io::Result<AppShow> {
-    use crate::config::Backend;
-
     // The mise tools realized across every home of this app — the authoritative installed set for
     // `mise:` packages (which are app-home-scoped, unlike the per-project prebuilt backends).
-    let installed_tools: Vec<sandbox::inspect::InstalledTool> = homes
+    let installed: Vec<Vec<sandbox::inspect::InstalledTool>> = homes
         .iter()
-        .flat_map(|h| sandbox::inspect::mise_installed(&h.dir))
+        .map(|h| sandbox::inspect::mise_installed(&h.dir))
         .collect();
 
     let home_views: Vec<AppHomeShow> = homes
@@ -2155,11 +2213,7 @@ fn build_app_show(
             let usage = sandbox::tree_usage(app_dir);
             let entries = sandbox::inspect::home_composition(&h.dir);
             AppHomeShow {
-                location: if h.global {
-                    "global".to_string()
-                } else {
-                    format!("project {}", h.project_id.as_deref().unwrap_or("?"))
-                },
+                location: location(h),
                 bytes: usage.bytes,
                 unreadable: usage.unreadable,
                 entries,
@@ -2204,7 +2258,7 @@ fn build_app_show(
                     name: pkg.name.clone(),
                     backend: pkg.backend.label(),
                     locator: pkg.backend.locator().to_string(),
-                    installed: package_installed(pkg, &installed_tools, homes, data_dir, name)?,
+                    installed: package_installed(pkg, &installed, homes, data_dir, name)?,
                 })
             })
             .collect::<std::io::Result<Vec<_>>>()?,
@@ -2215,37 +2269,21 @@ fn build_app_show(
     // (nothing declared) surfaces its whole installed set here — the literal "everything actually
     // installed". Named by their real backend token (recovered from mise's metadata), deduped
     // across homes, versions unioned.
-    let declared_mise: Vec<&str> = app
-        .map(|a| {
-            a.packages
-                .iter()
-                .filter_map(|p| match &p.backend {
-                    Backend::Mise(token) => Some(token.as_str()),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut orphan_versions: std::collections::BTreeMap<
-        String,
-        std::collections::BTreeSet<String>,
-    > = std::collections::BTreeMap::new();
-    for tool in &installed_tools {
-        if declared_mise.iter().any(|d| tool.is(d)) {
-            continue;
-        }
-        // Prefix the mise backend so the name reads like the `packages:` section and is the exact
-        // `[packages]` value that would adopt it (`mise:pipx:demo-agent`, not a bare `pipx:…`).
-        orphan_versions
-            .entry(format!("mise:{}", tool.label()))
-            .or_default()
-            .extend(sandbox::inspect::concrete_versions(tool));
-    }
-    let orphans: Vec<OrphanTool> = orphan_versions
-        .into_iter()
-        .map(|(name, versions)| OrphanTool {
-            name,
-            versions: versions.into_iter().collect(),
+    // A home whose declarations cannot be told holds tools that may or may not be declared, so they
+    // are set apart, less those declared here.
+    let told = declared.iter().zip(&installed);
+    let orphans = orphan_tools(
+        told.filter_map(|(declared, tools)| Some((declared.as_deref().ok()?, tools.as_slice()))),
+    );
+    let untold = homes
+        .iter()
+        .zip(declared.iter().zip(&installed))
+        .filter_map(|(home, (declared, tools))| {
+            Some(UntoldHome {
+                location: location(home),
+                why: declared.as_ref().err()?.why().to_string(),
+                tools: orphan_tools(std::iter::once((own, tools.as_slice()))),
+            })
         })
         .collect();
 
@@ -2276,6 +2314,7 @@ fn build_app_show(
         packages,
         refused: None,
         orphans,
+        untold,
     })
 }
 
@@ -2290,13 +2329,12 @@ fn plural_trees(n: usize) -> String {
 
 /// Whether one declared package is realized on this host, and how to say so.
 ///
-/// `installed_tools` is passed in rather than derived here on purpose: the caller builds it once by
-/// flat-mapping `mise_installed` over every app home, and computing it inside would re-walk the
-/// filesystem once per declared package. `app` is the app's name, whose own roots say what was
-/// built for it.
+/// `installed` holds the tools of each app home, passed in rather than derived here on purpose: the
+/// caller reads them once, and computing them inside would re-walk the filesystem once per declared
+/// package. `app` is the app's name, whose own roots say what was built for it.
 fn package_installed(
     pkg: &config::Package,
-    installed_tools: &[sandbox::inspect::InstalledTool],
+    installed: &[Vec<sandbox::inspect::InstalledTool>],
     homes: &[sandbox::inspect::AppHome],
     data_dir: &Path,
     app: &str,
@@ -2305,7 +2343,7 @@ fn package_installed(
     Ok(if pkg.state != trust::TrustState::Trusted {
         PackageInstalled::Withheld
     } else if let Backend::Mise(token) = &pkg.backend {
-        match installed_tools.iter().find(|t| t.is(token)) {
+        match installed.iter().flatten().find(|t| t.is(token)) {
             Some(t) => {
                 let versions = sandbox::inspect::concrete_versions(t).join(", ");
                 PackageInstalled::Installed {
@@ -2495,14 +2533,8 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
     // dependency. Each `name` already carries the `mise:` backend prefix (see `build_app_show`), so
     // the provider reads like the `backend:locator` of a `packages:` line above
     // (`mise:pipx:demo-agent`).
-    if !v.orphans.is_empty() {
-        let which = if v.refused.is_some() {
-            ""
-        } else {
-            " (undeclared)"
-        };
-        let _ = writeln!(s, "  installed{which}:");
-        for t in &v.orphans {
+    let tools_of = |s: &mut String, tools: &[OrphanTool]| {
+        for t in tools {
             let versions = t.versions.join(", ");
             let suffix = if versions.is_empty() {
                 String::new()
@@ -2511,6 +2543,24 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
             };
             let _ = writeln!(s, "    {n}{}{r}{suffix}", t.name);
         }
+    };
+    if !v.orphans.is_empty() {
+        let which = if v.refused.is_some() {
+            ""
+        } else {
+            " (undeclared)"
+        };
+        let _ = writeln!(s, "  installed{which}:");
+        tools_of(&mut s, &v.orphans);
+    }
+    for home in v.untold.iter().filter(|home| !home.tools.is_empty()) {
+        let _ = writeln!(
+            s,
+            "  installed ({} home, may be declared): {warn}{}{r}",
+            diag::visible(&home.location),
+            diag::visible(&home.why)
+        );
+        tools_of(&mut s, &home.tools);
     }
     // A global app's per-project self-equips: the `nix:`-via-mise tools each project resolved into its
     // own `/nix`-aligned pool, listed per project. Distinct from the app-global declared tools above —
@@ -2850,13 +2900,9 @@ fn project_tool_specs(
     layout: &store::Layout,
     id: &str,
 ) -> std::io::Result<Option<sandbox::ToolSpecs>> {
-    let tree = layout.data_dir().join("projects").join(id);
-    let Ok(Some(project)) = sandbox::read_marker(&tree) else {
+    let Some(project) = project_of_tree(layout.data_dir(), id)? else {
         return Ok(None);
     };
-    if !sandbox::directory_at(&project)? {
-        return Ok(None);
-    }
     // The files the config adds are read whatever its verdict: a version kept for a file no launch
     // reads is the side a sweep that deletes errs on.
     let config = project.join(crate::config::PROJECT_CONFIG);
@@ -2876,6 +2922,19 @@ fn project_tool_specs(
         specs.extend(sandbox::project_mise_tool_specs(&file)?);
     }
     Ok(Some(specs))
+}
+
+/// The directory of the project the tree `id` belongs to, or `None` when it is gone, or when the
+/// tree does not name it. A name that is there and cannot be read is an error: the project it is
+/// may be one that launches.
+fn project_of_tree(data_dir: &Path, id: &str) -> std::io::Result<Option<PathBuf>> {
+    let tree = data_dir.join("projects").join(id);
+    let marker = sandbox::read_marker(&tree)
+        .map_err(|e| sandbox::unreadable(&tree.join(sandbox::PROJECT_MARKER), e))?;
+    match marker {
+        Some(project) => Ok(sandbox::directory_at(&project)?.then_some(project)),
+        None => Ok(None),
+    }
 }
 
 /// What activation records asked for before a prune removed anything, by their path, or why one
@@ -2961,11 +3020,16 @@ fn app_prune(args: &[OsString]) -> ExitCode {
     let (h, n, ok, dim, r) = (pal.head, pal.name, pal.ok, pal.dim, pal.reset);
     let mut totals = PruneTotals::default();
     let mut skipped: Vec<String> = Vec::new();
-    // The `--stale` sweeps left alone because a file that says what to keep was there but could
-    // not be read, each with the reason.
-    let mut unread: Vec<String> = Vec::new();
+    // The sweeps left alone because a file that says what to keep was there but could not be read,
+    // each with the reason and what it would have taken.
+    let mut unread: Vec<(String, LeftAlone)> = Vec::new();
     // Those left alone because the project whose files would say it is gone, or not named.
-    let mut unasked: Vec<String> = Vec::new();
+    let mut unasked: Vec<(String, LeftAlone)> = Vec::new();
+    // What a sweep takes, and what says of a home or a pool which of it to keep.
+    type LeftAlone = [&'static str; 2];
+    const UNDECLARED: LeftAlone = ["undeclared mise tools", "what is declared for it"];
+    const STALE: LeftAlone = ["stale versions", "what it asks to keep"];
+    let mut declared = Declared::new(&resolved, layout.data_dir());
     // The apps whose undeclared tools are left alone because the configuration that declares them
     // cannot be read whole as it stands.
     let mut held: Vec<String> = Vec::new();
@@ -3103,8 +3167,6 @@ fn app_prune(args: &[OsString]) -> ExitCode {
         if !reset && refused {
             held.push(app_name.clone());
         }
-        let declared = declared_mise_tokens(&resolved, app_name);
-        let declared: Vec<&str> = declared.iter().map(String::as_str).collect();
         if stale {
             for home in &homes {
                 let record = activation_record(&home.dir);
@@ -3116,10 +3178,28 @@ fn app_prune(args: &[OsString]) -> ExitCode {
         for (home, swept) in homes.iter().zip(&mut swept) {
             // `--reset` stands instead of the tool sweep rather than beside it: it takes the
             // directory the sweep would have worked through.
-            let pruned = if sweep {
-                sandbox::prune_app_tools(&home.dir, &declared, apply, swept)
-            } else {
-                sandbox::Taken::nothing()
+            let tokens = match sweep {
+                false => None,
+                true => match declared.in_home(app_name, home) {
+                    Ok(tokens) => Some(tokens),
+                    Err(untold) => {
+                        let line = format!("{shown} {}", home_location(home));
+                        match untold {
+                            Untold::Gone => unasked.push((line, UNDECLARED)),
+                            Untold::Unread(why) => {
+                                unread.push((format!("{line}: {why}"), UNDECLARED));
+                            }
+                        }
+                        None
+                    }
+                },
+            };
+            let pruned = match &tokens {
+                Some(tokens) => {
+                    let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+                    sandbox::prune_app_tools(&home.dir, &tokens, apply, swept)
+                }
+                None => sandbox::Taken::nothing(),
             };
             let taken = if reset {
                 sandbox::reset_home(&home.dir, apply)
@@ -3200,7 +3280,7 @@ fn app_prune(args: &[OsString]) -> ExitCode {
         {
             Ok(pools) => pools,
             Err(e) => {
-                unread.push(format!("{shown}: {e}"));
+                unread.push((format!("{shown}: {e}"), STALE));
                 continue;
             }
         };
@@ -3231,11 +3311,11 @@ fn app_prune(args: &[OsString]) -> ExitCode {
             let specs = match wanted() {
                 Ok(Some(specs)) => specs,
                 Ok(None) => {
-                    unasked.push(format!("{shown} {}", home_location(home)));
+                    unasked.push((format!("{shown} {}", home_location(home)), STALE));
                     continue;
                 }
                 Err(e) => {
-                    unread.push(format!("{shown} {}: {e}", home_location(home)));
+                    unread.push((format!("{shown} {}: {e}", home_location(home)), STALE));
                     continue;
                 }
             };
@@ -3285,11 +3365,15 @@ fn app_prune(args: &[OsString]) -> ExitCode {
             let specs = match wanted() {
                 Ok(Some(specs)) => specs,
                 Ok(None) => {
-                    unasked.push(format!("{shown} {}", pool_location(&pool.project_id)));
+                    unasked.push((
+                        format!("{shown} {}", pool_location(&pool.project_id)),
+                        STALE,
+                    ));
                     continue;
                 }
                 Err(e) => {
-                    unread.push(format!("{shown} {}: {e}", pool_location(&pool.project_id)));
+                    let pool = pool_location(&pool.project_id);
+                    unread.push((format!("{shown} {pool}: {e}"), STALE));
                     continue;
                 }
             };
@@ -3315,16 +3399,15 @@ fn app_prune(args: &[OsString]) -> ExitCode {
         had_error = true;
     }
     // Not a failure: such a tree is `sbx projects rm`'s to remove, whole.
-    for line in &unasked {
+    for (line, [what, _]) in &unasked {
         diag::note(&format!(
-            "app prune: {line}: the project it belongs to is gone or unknown, so its stale versions \
-             are left alone"
+            "app prune: {line}: the project it belongs to is gone or unknown, so its {what} are \
+             left alone"
         ));
     }
-    for line in &unread {
+    for (line, [what, says]) in &unread {
         diag::note(&format!(
-            "app prune: {line}. Its stale versions are left alone, since what it asks to \
-             keep could not be read"
+            "app prune: {line}. Its {what} are left alone, since {says} could not be read"
         ));
         had_error = true;
     }
@@ -3470,13 +3553,15 @@ fn live_app(
 /// project, named by the project's tree id. The id is a directory's name under the data directory,
 /// so a line break in it is written out.
 fn home_location(home: &sandbox::inspect::AppHome) -> String {
+    format!("{} home", diag::visible(&location(home)))
+}
+
+/// Which of an app's homes `home` is: `global`, or the project it belongs to.
+fn location(home: &sandbox::inspect::AppHome) -> String {
     if home.global {
-        "global home".to_string()
+        "global".to_string()
     } else {
-        format!(
-            "project {} home",
-            diag::visible(home.project_id.as_deref().unwrap_or("?"))
-        )
+        format!("project {}", home.project_id.as_deref().unwrap_or("?"))
     }
 }
 
@@ -3530,22 +3615,132 @@ fn report_stale(
     }
 }
 
-/// The app's declared `mise:` tokens; a tool matching none of them is undeclared. A home-only app
-/// (no config) declares nothing, so every mise tool in its home is prunable.
+/// The `mise:` tokens a launch of app `name` under `resolved` may equip: those the app declares and
+/// those of the baseline it runs over, whatever their trust. A tool matching none of them is
+/// undeclared. An app `resolved` does not declare is launched under none of it, so every mise tool
+/// in its home is prunable.
 fn declared_mise_tokens(resolved: &config::Resolved, name: &str) -> Vec<String> {
-    resolved
-        .apps
-        .get(name)
-        .map(|a| {
-            a.packages
-                .iter()
-                .filter_map(|p| match &p.backend {
-                    config::Backend::Mise(token) => Some(token.clone()),
-                    _ => None,
-                })
-                .collect()
+    let Some(app) = resolved.apps.get(name) else {
+        return Vec::new();
+    };
+    mise_tokens(app.packages.iter().chain(&resolved.packages))
+}
+
+/// The tokens of the `mise:` packages among `packages`.
+fn mise_tokens<'a>(packages: impl Iterator<Item = &'a config::Package>) -> Vec<String> {
+    packages
+        .filter_map(|p| match &p.backend {
+            config::Backend::Mise(token) => Some(token.clone()),
+            _ => None,
         })
-        .unwrap_or_default()
+        .collect()
+}
+
+/// What tells the declared mise tools of an app home from the others: the configurations the app is
+/// launched under with that home. The one of the working directory is `here`; a home of a project
+/// belongs to that project's, and the global home to those of every project the app was launched in,
+/// each of which left a pool of the app in its tree.
+struct Declared<'a> {
+    here: &'a config::Resolved,
+    data_dir: &'a Path,
+    /// What each project tree read so far says, by its id; `None` for one whose project is gone or
+    /// that names none.
+    projects: std::collections::BTreeMap<String, Option<ProjectConfigs>>,
+}
+
+/// The configurations a project is launched under.
+struct ProjectConfigs {
+    dir: PathBuf,
+    /// As its approval would have it: a bundle an app uses there is resolved in this one alone.
+    approved: config::Resolved,
+    /// As it stands, when that is not the same: what the layers below declare and its approval would
+    /// replace.
+    standing: Option<config::Resolved>,
+}
+
+/// Why the tools declared for a home cannot be told.
+enum Untold {
+    /// The home is one of a project that is gone, or that its tree does not name.
+    Gone,
+    /// What would say could not be read.
+    Unread(String),
+}
+
+impl Untold {
+    fn why(&self) -> &str {
+        match self {
+            Untold::Gone => "the project it belongs to is gone or unknown",
+            Untold::Unread(why) => why,
+        }
+    }
+}
+
+impl<'a> Declared<'a> {
+    fn new(here: &'a config::Resolved, data_dir: &'a Path) -> Self {
+        Self {
+            here,
+            data_dir,
+            projects: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// The `mise:` tokens declared for app `name` in `home`.
+    ///
+    /// A project that is gone launches nothing that would miss a tool of the global home, so it
+    /// does not hold back the home the others share.
+    fn in_home(
+        &mut self,
+        name: &str,
+        home: &sandbox::inspect::AppHome,
+    ) -> Result<Vec<String>, Untold> {
+        let unread = |e: std::io::Error| Untold::Unread(e.to_string());
+        let ids: Vec<String> = match &home.project_id {
+            Some(id) => vec![id.clone()],
+            None => sandbox::inspect::app_per_project_mise_pools(self.data_dir, name)
+                .map_err(unread)?
+                .into_iter()
+                .map(|pool| pool.project_id)
+                .collect(),
+        };
+        let mut tokens = declared_mise_tokens(self.here, name);
+        for id in &ids {
+            let Some(read) = self.project(id).map_err(unread)? else {
+                if home.project_id.is_some() {
+                    return Err(Untold::Gone);
+                }
+                continue;
+            };
+            let mut why = read.approved.refusals.clone();
+            why.extend(config::undeclarable_app(&read.approved, name));
+            if !why.is_empty() {
+                return Err(Untold::Unread(format!(
+                    "in {}, {}",
+                    diag::visible_path(&read.dir),
+                    why.join("; ")
+                )));
+            }
+            for configured in std::iter::once(&read.approved).chain(&read.standing) {
+                tokens.extend(declared_mise_tokens(configured, name));
+            }
+        }
+        Ok(tokens)
+    }
+
+    fn project(&mut self, id: &str) -> std::io::Result<Option<&ProjectConfigs>> {
+        if !self.projects.contains_key(id) {
+            let read = project_of_tree(self.data_dir, id)?.map(|dir| {
+                let (approved, verdict) = config::load_approved(&dir);
+                let stands = matches!(verdict, None | Some(crate::trust::TrustState::Trusted));
+                ProjectConfigs {
+                    standing: (!stands).then(|| config::load(&dir)),
+                    approved,
+                    dir,
+                }
+            });
+            self.projects.insert(id.to_string(), read);
+        }
+        Ok(self.projects.get(id).and_then(Option::as_ref))
+    }
 }
 
 /// `2 undeclared tool(s) and 3 cache(s)`, dropping either half when it is empty — the phrase both
@@ -4536,7 +4731,8 @@ mod tests {
         }
 
         let homes = sandbox::inspect::app_home_dirs(d, "ag").expect("read the fixture's homes");
-        let view = build_app_show("ag", None, &config::NetworkPolicy::Shared, &homes, d)
+        let shared = config::NetworkPolicy::Shared;
+        let view = build_app_show("ag", None, &shared, &homes, &[], &[Ok(Vec::new())], d)
             .expect("read the fixture's trees");
 
         // both pools captured, each holding exactly the self-equip; the pool tools are kept separate

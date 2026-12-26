@@ -180,7 +180,7 @@ pub(crate) use gc::{
     app_trees, classify_tree, directory_at, drop_home_entries, human_bytes, human_bytes_read,
     installed_app_homes, lock_app_projects, mise_tool_specs, project_mise_tool_specs,
     prune_app_tools, prune_stale_versions, purge_app_homes, read_marker, reset_home, tree_usage,
-    tree_usage_parts,
+    tree_usage_parts, unreadable,
 };
 pub(crate) use launch::{
     Brokered, CredentialProbe, Learned, OBSERVE_FEED_ABSENT, RollMode, SessionHeader,
@@ -224,7 +224,6 @@ pub(crate) use proclearn::Granularity as ProcGranularity;
 pub(crate) use projects::{
     projects_list, projects_rm, projects_show, rm_apply as projects_rm_apply,
 };
-#[cfg(test)]
 pub(crate) use projectstore::PROJECT_MARKER;
 /// The `flock` a lock file's guard is taken with, owner-only and closed on exec, saying what it
 /// waits for. Re-exported for the channel locks' writer guard
