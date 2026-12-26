@@ -233,6 +233,9 @@ pub(crate) use projectstore::PROJECT_MARKER;
 pub(crate) use projectstore::flock_at;
 #[cfg(test)]
 pub(crate) use projectstore::hold_project_store;
+/// The lock a launch still setting up, an `sbx upgrade` step or a collection holds under a data
+/// directory, for `sbx storage`, which moves the whole of it.
+pub(crate) use projectstore::lock_in_use;
 pub(crate) use projectstore::reflink_verdict;
 /// The store lock a writer of a lock in a project's tree holds, shared, and its type
 /// ([`crate::store::hold_lock_for_write`]).

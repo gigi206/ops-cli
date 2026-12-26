@@ -1230,11 +1230,33 @@ fn live_sessions_under(data_dir: &Path) -> Result<usize, String> {
         })
 }
 
-/// The refusal [`live_sessions_under`] leads to: `None` when nothing runs from `data_dir`, else
-/// the message naming what does, or why that could not be told.
+/// Why nothing may copy the data directory `data_dir` or leave it for another while an sbx run no
+/// session records works in it, or `None` when none does: it holds a lock there
+/// ([`sandbox::lock_in_use`]). Asked before [`live_sessions_under`], which finds a launch that
+/// recorded its session meanwhile.
+fn refuse_at_work(data_dir: &Path) -> Option<String> {
+    match sandbox::lock_in_use(data_dir) {
+        Ok(None) => None,
+        Ok(Some(lock)) => Some(format!(
+            "a launch still setting up, an `sbx upgrade` step or an `sbx gc` is at work in {}: it \
+             holds {} — run this again once it is done",
+            diag::visible_path(data_dir),
+            diag::visible_path(&lock)
+        )),
+        Err(e) => Some(format!(
+            "cannot tell whether a launch or an `sbx upgrade` step is at work in {} ({e}) — \
+             refusing, since one could not be ruled out",
+            diag::visible_path(data_dir)
+        )),
+    }
+}
+
+/// The refusal [`live_sessions_under`] and [`refuse_at_work`] lead to: `None` when nothing runs
+/// from `data_dir`, else the message naming what does, or why that could not be told.
 fn refuse_live(data_dir: &Path) -> Option<String> {
+    let at_work = refuse_at_work(data_dir);
     match live_sessions_under(data_dir) {
-        Ok(0) => None,
+        Ok(0) => at_work,
         Ok(live) => Some(format!(
             "{live} session(s) are still running from {} — stop them first \
              (`sbx session ls`, `sbx session stop --all`)",
@@ -1245,7 +1267,8 @@ fn refuse_live(data_dir: &Path) -> Option<String> {
 }
 
 /// Why `migrate` must not copy the data directory `dir` into the volume mounted at `mount_point`
-/// now, or `None` when it may: a sandbox running from either side, or a registry that cannot say.
+/// now, or `None` when it may: a sandbox running from either side, a launch or an `sbx upgrade` step
+/// at work in one ([`refuse_at_work`]), or a registry that cannot say.
 ///
 /// One running from `dir` writes into the source while it is copied. One running from the volume
 /// writes into the destination: it is still running after `sbx storage unuse`, which leaves
@@ -1256,10 +1279,13 @@ fn refuse_live(data_dir: &Path) -> Option<String> {
 /// The volume's sandboxes get their own way out: `sbx session` reads the registry of the data
 /// directory sbx uses, which `migrate` requires to be the plain one, so it does not see them.
 fn migrate_refusal(dir: &Path, mount_point: &Path) -> Option<String> {
-    refuse_live(dir).or_else(|| match live_sessions_under(mount_point) {
-        Ok(0) => None,
-        Ok(live) => Some(running_from_volume(live, mount_point)),
-        Err(e) => Some(e),
+    refuse_live(dir).or_else(|| {
+        let at_work = refuse_at_work(mount_point);
+        match live_sessions_under(mount_point) {
+            Ok(0) => at_work,
+            Ok(live) => Some(running_from_volume(live, mount_point)),
+            Err(e) => Some(e),
+        }
     })
 }
 
@@ -2372,6 +2398,51 @@ mod tests {
             refusal.contains("cannot tell whether a sandbox runs"),
             "{refusal}"
         );
+    }
+
+    /// A launch still setting up and an `sbx upgrade` step record no session, and hold their
+    /// project's store lock: `use` and `migrate` refuse on it as on a sandbox, `--force` or not, on
+    /// the volume's side of a migration as on the data directory's. A lock file nobody holds is what
+    /// every project launched once has.
+    #[test]
+    fn a_launch_setting_up_or_an_upgrade_step_holds_the_data_directory() {
+        let base = crate::testutil::TmpDir::new();
+        let image = Path::new("/vol/sbx-storage.btrfs");
+        let (dir, volume) = (base.path().join("sbx"), base.path().join("vol"));
+        let locks = [&dir, &volume].map(|d| d.join("projects/p/store.lock"));
+        for lock in &locks {
+            std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            std::fs::write(lock, b"").unwrap();
+        }
+        // Which of the two verbs refuses on `lock`. A question locks what it asks for a moment, which
+        // a neighbouring test's fork may copy.
+        let refuses = |lock: &Path, expected: [bool; 2]| {
+            let mut said = [None, None];
+            crate::testutil::once_forks_let_go(|| {
+                said = [
+                    use_refusal(&dir, image, true),
+                    migrate_refusal(&dir, &volume),
+                ];
+                said.each_ref().map(Option::is_some) == expected
+            });
+            let named = said.each_ref().map(|said| {
+                said.as_ref()
+                    .is_some_and(|s| s.contains(&*lock.to_string_lossy()))
+            });
+            assert_eq!(named, expected, "{said:?}");
+        };
+        for (lock, refused) in locks.iter().zip([[true, true], [false, true]]) {
+            refuses(lock, [false, false]);
+            let held = sandbox::flock_at(lock, false, None).unwrap();
+            refuses(lock, refused);
+            drop(held);
+        }
+
+        // What cannot be asked is not taken for free.
+        std::fs::remove_dir_all(dir.join("projects")).unwrap();
+        std::fs::write(dir.join("projects"), b"").unwrap();
+        let said = refuse_live(&dir).expect("the projects cannot be listed");
+        assert!(said.contains("cannot tell"), "{said}");
     }
 
     /// Mounting can wait for a password, and another command may give the directory a store

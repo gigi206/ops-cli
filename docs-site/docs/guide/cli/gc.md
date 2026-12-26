@@ -114,6 +114,9 @@ store (`--all`) holds it for the whole collection: a launch waits for a collecti
 started, the collection waits for the launches still copying, and the side that waits names
 that file too.
 
+[`sbx storage use`](storage) and `sbx storage migrate`, which switch the whole data directory, wait
+for none of these locks and keep none: they refuse while one is held.
+
 A session counts as live for as long as the process its record names runs: the sbx that
 supervises the cage, or bubblewrap itself when sbx handed the launch over to it. A cage that
 outlives that process, its launcher killed while the cage runs on, holds no session and no

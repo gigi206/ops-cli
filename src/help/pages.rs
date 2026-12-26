@@ -2421,8 +2421,8 @@ pub(super) const PAGES: &[Page] = &[
             second.\n\
             \n\
             It refuses while a sandbox is still running from the data directory or from the\n\
-            volume, and when the session registry cannot be read to tell; `--force` does not\n\
-            waive that.",
+            volume, while a launch still setting up, an `sbx upgrade` step or an `sbx gc` is at\n\
+            work in one, and when either cannot be told; `--force` does not waive that.",
     },
     Page {
         path: &["storage", "use"],
@@ -2448,8 +2448,8 @@ pub(super) const PAGES: &[Page] = &[
             volume.\n\
             \n\
             It refuses while a sandbox is still running from the data directory it would switch\n\
-            away from, and when the session registry cannot be read to tell; `--force` does not\n\
-            waive that.",
+            away from, while a launch still setting up, an `sbx upgrade` step or an `sbx gc` is\n\
+            at work there, and when either cannot be told; `--force` does not waive that.",
     },
     Page {
         path: &["storage", "status"],
