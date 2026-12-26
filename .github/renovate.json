@@ -15,8 +15,7 @@
   "vulnerabilityAlerts": {
     "description": "A RustSec or OSV advisory is not a weekly chore: it leaves the schedule and opens its own pull request as soon as it lands.",
     "labels": ["security"],
-    "schedule": ["at any time"],
-    "prPriority": 10
+    "schedule": ["at any time"]
   },
   "packageRules": [
     {
