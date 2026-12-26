@@ -2860,9 +2860,19 @@ fn project_tool_specs(
     // The files the config adds are read whatever its verdict: a version kept for a file no launch
     // reads is the side a sweep that deletes errs on.
     let config = project.join(crate::config::PROJECT_CONFIG);
-    let config_bytes = crate::config::safety::read_safe_bytes(&config).unwrap_or_default();
+    let config_bytes = crate::config::safety::read_if_present(&config)?.unwrap_or_default();
+    // One that does not parse names files all the same, which nothing here can tell.
+    let parses =
+        std::str::from_utf8(&config_bytes).is_ok_and(|text| text.parse::<toml::Table>().is_ok());
+    if !parses {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("`{}` does not parse", diag::visible_path(&config)),
+        ));
+    }
+    let (declared, _) = crate::trust::declared_mise_files(&config_bytes);
     let mut specs = sandbox::ToolSpecs::default();
-    for file in crate::trust::mise_files_for(&config, &config_bytes) {
+    for file in crate::trust::mise_files_looked_for(&config, &declared) {
         specs.extend(sandbox::project_mise_tool_specs(&file)?);
     }
     Ok(Some(specs))

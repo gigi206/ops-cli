@@ -251,6 +251,14 @@ pub(crate) fn mise_files_for(config_path: &Path, sbx_bytes: &[u8]) -> Vec<PathBu
 /// [`mise_files_for`], for a caller that holds the names the config adds rather than its bytes: the
 /// names of the files a verdict was computed over ([`declared_in`]).
 pub(crate) fn mise_files_named(config_path: &Path, declared: &[String]) -> Vec<PathBuf> {
+    let mut files = mise_files_looked_for(config_path, declared);
+    files.retain(|path| path.exists());
+    files
+}
+
+/// The files [`mise_files_named`] looks for, those that are not there included, for a caller that
+/// has to tell a file that is absent from one that cannot be looked at.
+pub(crate) fn mise_files_looked_for(config_path: &Path, declared: &[String]) -> Vec<PathBuf> {
     let Some(dir) = config_path.parent() else {
         return Vec::new();
     };
@@ -263,7 +271,6 @@ pub(crate) fn mise_files_named(config_path: &Path, declared: &[String]) -> Vec<P
         .iter()
         .map(|name| dir.join(name))
         .chain(declared)
-        .filter(|p| p.exists())
         .collect()
 }
 

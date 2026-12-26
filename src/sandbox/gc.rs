@@ -2133,11 +2133,13 @@ pub(crate) fn mise_tool_specs(path: &Path) -> io::Result<ToolSpecs> {
 
 /// [`mise_tool_specs`] for a mise file of the project, read through the gate the trust hash reads
 /// it with ([`crate::config::safety::read_safe_bytes`]): a regular file of ours, bounded, a link
-/// followed as it would be for the `.sbx.toml` beside it. The same answers otherwise.
+/// followed as it would be for the `.sbx.toml` beside it. The same answers otherwise, a file a
+/// project has where a directory on the way to `path` would be leaving it as absent.
 pub(crate) fn project_mise_tool_specs(path: &Path) -> io::Result<ToolSpecs> {
+    use io::ErrorKind::{NotADirectory, NotFound};
     match crate::config::safety::read_safe_bytes(path) {
         Ok(body) => tool_specs_of(path, &body),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ToolSpecs::default()),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(ToolSpecs::default()),
         Err(e) => Err(e),
     }
 }
@@ -4296,6 +4298,11 @@ mod tests {
                 Some(&["1.0.0".to_string()][..])
             );
         }
+        // A project with a file where a directory on the way would be has no mise file there.
+        assert_eq!(
+            project_mise_tool_specs(&at("config.toml/mise.toml")).unwrap(),
+            ToolSpecs::default()
+        );
         // The one mise file of a project that is not TOML is read in its own format.
         std::fs::write(
             at(".tool-versions"),

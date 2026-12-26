@@ -723,7 +723,9 @@ activation record must be a regular file, not a link, and the project's mise fil
 way [the trust gate](../concepts/trust) reads them; each is bounded in size, and a `.tool-versions`
 is read in its own format. A file that is there but is something else, too large, or does not
 parse is named in a note, the pool's stale versions stay, and the sweep exits non-zero. Reading it
-as empty instead would narrow what is kept and delete a version that file asks for.
+as empty instead would narrow what is kept and delete a version that file asks for. The project's
+`.sbx.toml` is held to the same, since the files it adds with
+[`mise_files`](../concepts/trust#other-mise-files-mise_files) are among them.
 
 Under `--all`, an app whose session is running is **skipped and named** rather than refusing
 the whole sweep, so one live agent does not hold up the rest; the sweep then exits non-zero

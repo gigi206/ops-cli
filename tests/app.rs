@@ -1847,6 +1847,69 @@ fn prune_stale_leaves_a_pool_alone_when_a_file_that_says_what_to_keep_is_refused
     );
 }
 
+/// The project's `.sbx.toml` says which other files mise reads there, so one that cannot be read, or
+/// does not parse, leaves the pool alone as a mise file does, and so does a file in a directory that
+/// cannot be searched. A project with no `.sbx.toml`, or where a name of the way to a mise file is
+/// a plain file, asks for nothing there and holds nothing back.
+#[test]
+fn prune_stale_leaves_a_pool_alone_when_the_config_that_names_a_mise_file_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let named = "mise_files = [\"tools/dev.toml\"]\n";
+    for (config, mode, left_alone) in [
+        (Some(named.to_string()), 0o755, None),
+        (Some(format!("{named}gpu = [")), 0o755, Some(".sbx.toml")),
+        (
+            Some(format!("{named}#{}", "#".repeat(1024 * 1024))),
+            0o755,
+            Some(".sbx.toml"),
+        ),
+        (None, 0o755, None),
+        (Some(named.to_string()), 0o000, Some("tools/dev.toml")),
+    ] {
+        let fx = fixture_with_a_leftover();
+        let project = fx.proj.path();
+        fx.write_home_mise_config("demo-app", "[tools]\n\"aqua:demo/keep\" = \"2.0.0\"\n");
+        for version in ["0.5.0", "1.0.0"] {
+            fx.install_pool_tool("demo-app", "testproj", "aqua-demo-keep", version);
+        }
+        let tree = fx.data_home.path().join("sbx/projects/testproj");
+        std::fs::write(tree.join("project"), project.as_os_str().as_bytes()).unwrap();
+        // The added file asks for 1.0.0.
+        let tools = project.join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        let asks = "[tools]\n\"aqua:demo/keep\" = \"1.0.0\"\n";
+        std::fs::write(tools.join("dev.toml"), asks).unwrap();
+        std::fs::write(project.join("mise"), "a program\n").unwrap();
+        match &config {
+            Some(config) => std::fs::write(project.join(".sbx.toml"), config).unwrap(),
+            None => _ = std::fs::remove_file(project.join(".sbx.toml")),
+        }
+        let set = |mode| std::fs::set_permissions(&tools, std::fs::Permissions::from_mode(mode));
+        set(mode).unwrap();
+        if mode == 0o000 && tools.join("dev.toml").exists() {
+            set(0o755).unwrap();
+            skip_incapable!("running as root, which searches a directory its mode refuses");
+            return;
+        }
+
+        let out = fx.run(&["app", "prune", "demo-app", "--stale", "--yes"]);
+        set(0o755).unwrap();
+        let installs = tree.join("apps/demo-app/mise/installs/aqua-demo-keep");
+        let kept = ["0.5.0", "1.0.0"].map(|version| installs.join(version).exists());
+        let expected = match (&config, left_alone) {
+            (_, Some(_)) => [true, true],
+            (Some(_), None) => [false, true],
+            (None, None) => [false, false],
+        };
+        assert_eq!(kept, expected, "{}", text(&out));
+        assert_eq!(out.status.success(), left_alone.is_none(), "{}", text(&out));
+        if let Some(file) = left_alone {
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(file) && err.contains("left alone"), "{err}");
+        }
+    }
+}
+
 /// mise names a tool's directory by its own rule, which a token with capitals does not survive as
 /// written: `github:vinhnx/VTCode` is installed as `github-vinhnx-vt-code`. With no recorded token
 /// beside it, the declared tool is still recognised, and kept.
