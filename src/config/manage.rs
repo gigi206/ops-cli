@@ -5319,12 +5319,12 @@ fn promote(parent: &mut dyn TableLike, root: bool, field: &str, mut table: Table
         .iter()
         .skip_while(|(name, _)| *name != field)
         .skip(1)
-        .find(|(_, item)| item.is_value())
+        .find(|(_, item)| written_as_a_key(item))
         .map(|(name, _)| name.to_string());
     let first = root
         && !parent
             .iter()
-            .any(|(name, item)| name != field && item.is_value());
+            .any(|(name, item)| name != field && written_as_a_key(item));
 
     if beside.contains('#')
         && let Some(mode) = table.get_mut("mode").and_then(Item::as_value_mut)
@@ -5342,11 +5342,8 @@ fn promote(parent: &mut dyn TableLike, root: bool, field: &str, mut table: Table
 
     let (apart, mut close) = above.split_at(apart);
     if apart.contains('#') {
-        match next.and_then(|next| parent.key_mut(&next)) {
-            Some(mut next) => {
-                let own = text(next.leaf_decor().prefix());
-                next.leaf_decor_mut().set_prefix(format!("{apart}{own}"));
-            }
+        match next {
+            Some(next) => put_above(parent, &next, apart),
             None => close = &above,
         }
     }
@@ -5359,6 +5356,29 @@ fn promote(parent: &mut dyn TableLike, root: bool, field: &str, mut table: Table
             "\n"
         };
         table.decor_mut().set_prefix(format!("{blank}{close}"));
+    }
+}
+
+/// Whether `item` is written under its parent as a key, and so before any header: a value, or a
+/// table whose keys are dotted (`fs.deny = […]`), one left empty being written nowhere.
+fn written_as_a_key(item: &Item) -> bool {
+    let dotted = |table: &Table| table.is_dotted() && !table.is_empty();
+    item.is_value() || item.as_table().is_some_and(dotted)
+}
+
+/// Write `text` above the key `name` of `parent`, before what is there already. A table whose keys
+/// are dotted has no line of its own, so it goes above the first of them.
+fn put_above(parent: &mut dyn TableLike, name: &str, text: &str) {
+    if let Some(Item::Table(table)) = parent.get_mut(name)
+        && table.is_dotted()
+    {
+        let first = table.iter().next().map(|(first, _)| first.to_string());
+        return first.map_or((), |first| put_above(table, &first, text));
+    }
+    if let Some(mut key) = parent.key_mut(name) {
+        let own = key.leaf_decor().prefix().and_then(RawString::as_str);
+        let above = format!("{text}{}", own.unwrap_or_default());
+        key.leaf_decor_mut().set_prefix(above);
     }
 }
 
@@ -5808,13 +5828,29 @@ fn held_to_admission(path: &Path, read: &std::io::Result<Vec<u8>>) -> Result<(),
 ///
 /// A fresh file is written owner-only (`0600`), independent of the caller's umask, so sbx's own
 /// write always passes its safety gate (a world-writable config is later refused); an existing
-/// regular file keeps its mode ([`write_text`]). The temp name carries the pid so two concurrent
+/// regular file keeps its mode ([`write_text`]), its line endings and its byte-order mark
+/// ([`written_like`]). The temp name carries the pid so two concurrent
 /// writers do not collide. Returns the exact text written, so a caller that must then attest to the
 /// file's *content* can hash what it composed instead of reading the path back — see [`Written`].
 fn write_doc(path: &Path, doc: &DocumentMut) -> Result<String, ManageError> {
-    let text = doc.to_string();
+    let held = super::safety::read_safe_bytes(path).unwrap_or_default();
+    let text = written_like(&held, doc.to_string());
     write_text(path, &text, Some(0o600))?;
     Ok(text)
+}
+
+/// `text`, which a document renders with bare line feeds outside its strings and no byte-order mark,
+/// written as `held` is: with the carriage returns of a file whose every line has one, and with its
+/// mark. An edit of one key then changes the lines of that key alone.
+fn written_like(held: &[u8], mut text: String) -> String {
+    let mut ends = memchr::memchr_iter(b'\n', held).peekable();
+    if ends.peek().is_some() && ends.all(|end| held[..end].ends_with(b"\r")) {
+        text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    if held.starts_with("\u{feff}".as_bytes()) {
+        text.insert(0, '\u{feff}');
+    }
+    text
 }
 
 /// The file `path` leads to when `path` is itself a link, followed to its end
@@ -5862,7 +5898,8 @@ fn entry_named(path: &Path) -> String {
 /// function exists to prevent for the config itself.
 ///
 /// `fresh_mode` is what a new file is given; a regular file already at `path` keeps its own mode
-/// either way. With a `fresh_mode`, sbx is writing its own config, and a link at `path` is refused
+/// and its group either way, or loses what the mode gives the group where this user may not put the
+/// file in it. With a `fresh_mode`, sbx is writing its own config, and a link at `path` is refused
 /// ([`ManageError::Link`]) with nothing written: replaced, it would leave the file a launch read
 /// through it as it was. Without one, a link, or any other entry that is not a directory, is
 /// replaced as if nothing were there: the link's target is not the file replaced, so its mode is
@@ -5880,7 +5917,7 @@ pub(crate) fn write_text(
     text: &str,
     fresh_mode: Option<u32>,
 ) -> Result<(), ManageError> {
-    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
     if fresh_mode.is_some()
         && let Some(target) = link_at(path)
     {
@@ -5903,11 +5940,14 @@ pub(crate) fn write_text(
     // The mode of the file being replaced, when there is one: a link is replaced, not written
     // through, so its target is not that file and lends the new one nothing, and neither does an
     // entry that is not a regular file.
-    let mode = std::fs::symlink_metadata(path)
+    let there = std::fs::symlink_metadata(path)
         .ok()
-        .filter(|m| m.file_type().is_file())
+        .filter(|m| m.file_type().is_file());
+    let mode = there
+        .as_ref()
         .map(|m| m.permissions().mode() & 0o777)
         .or(fresh_mode);
+    let group = there.map(|m| m.gid());
     // The temp name carries a sequence number as well as the pid. The pid separates two processes;
     // within one it separates nothing, and two threads writing different config files under the same
     // directory — a launch resolving while `sbx net allow --save` writes — would otherwise pick the
@@ -5917,7 +5957,7 @@ pub(crate) fn write_text(
         std::process::id(),
         crate::sandbox::atomicfile::unique()
     ));
-    if let Err(e) = write_restricted(&tmp, text, mode) {
+    if let Err(e) = write_restricted(&tmp, text, mode, group) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err(e));
     }
@@ -5993,12 +6033,27 @@ pub(crate) fn blank_for_editor(path: &Path) -> Option<Blank> {
 ///
 /// `mode` of `None` is the caller asking for the umask's own answer, and then there is nothing to
 /// restrict: the transient mode and the final one are the same file a shell redirect would leave.
-fn write_restricted(path: &Path, text: &str, mode: Option<u32>) -> std::io::Result<()> {
+///
+/// `group` is the group `mode` speaks of, that of the file being replaced. It is given before the
+/// mode is widened, and where it cannot be, what `mode` gives it is left out: it would go to this
+/// user's own group instead.
+fn write_restricted(
+    path: &Path,
+    text: &str,
+    mode: Option<u32>,
+    group: Option<u32>,
+) -> std::io::Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let mut file = create_restricted(path, mode)?;
     file.write_all(text.as_bytes())?;
-    if let Some(mode) = mode {
+    if let Some(mut mode) = mode {
+        if let Some(group) = group
+            && file.metadata()?.gid() != group
+            && std::os::unix::fs::fchown(&file, None, Some(group)).is_err()
+        {
+            mode &= !0o070;
+        }
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
     // Durable before the caller renames it into place. A `rename` orders itself against the data
@@ -6539,6 +6594,43 @@ mod tests {
             0o640,
             "a mode the user set is not reset by a rewrite"
         );
+    }
+
+    /// What a mode gives a group it gives the group of the file. That one is kept by a rewrite, and
+    /// where this user may not give it, the mode gives no group anything.
+    #[test]
+    fn a_rewritten_file_keeps_its_group_or_gives_none_its_rights() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = crate::testutil::TmpDir::new();
+        let config = dir.join("sbx.toml");
+        write_text(&config, "x", Some(0o600)).unwrap();
+        let own = std::fs::metadata(&config).unwrap().gid();
+        let at = |p: &Path| {
+            let meta = std::fs::metadata(p).unwrap();
+            (meta.gid(), meta.permissions().mode() & 0o777)
+        };
+
+        // The root group, which no user of a test is in.
+        let foreign = dir.join("foreign.toml");
+        write_restricted(&foreign, "x", Some(0o664), Some(0)).unwrap();
+        assert_eq!(at(&foreign), (own, 0o604));
+        write_restricted(&foreign, "x", Some(0o664), Some(own)).unwrap();
+        assert_eq!(at(&foreign), (own, 0o664));
+
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let groups = status.lines().find_map(|line| line.strip_prefix("Groups:"));
+        let mut groups = groups
+            .unwrap()
+            .split_whitespace()
+            .map(|g| g.parse().unwrap());
+        let Some(other) = groups.find(|group| *group != own) else {
+            skip_incapable!("skipping: this user is in one group alone");
+            return;
+        };
+        std::os::unix::fs::chown(&config, None, Some(other)).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o664)).unwrap();
+        write_text(&config, "y", Some(0o600)).unwrap();
+        assert_eq!(at(&config), (other, 0o664));
     }
 
     /// A link at the destination is replaced, not written through, so the file that ends up there
@@ -16204,6 +16296,37 @@ mod tests {
         ),
     ];
 
+    /// An edit leaves the lines it does not change as they are, whatever they end on, and the mark
+    /// the file opens with. What it returns, which a trust is recorded of, is what the file holds.
+    #[test]
+    fn a_write_keeps_the_line_endings_and_the_mark_of_the_file() {
+        let tmp = crate::testutil::TmpDir::new();
+        let held = "# the file\ncmd = \"\"\"\none\ntwo\"\"\"\n";
+        let windows = held.replace('\n', "\r\n");
+        let mixed = held.replacen('\n', "\r\n", 1);
+        for (held, end, mark) in [
+            (held, "\n", ""),
+            (&windows, "\r\n", ""),
+            (&format!("\u{feff}{windows}"), "\r\n", "\u{feff}"),
+            (&format!("\u{feff}{held}"), "\n", "\u{feff}"),
+            // A file of both has no form to keep, and gets the plain one.
+            (&mixed, "\n", ""),
+            ("cmd = \"x\"", "\n", ""),
+        ] {
+            let p = doc_at(tmp.path(), held);
+            let list = EgressList::Allow;
+            let written = add_egress_rule(&p, None, list, "a.example", Inherited::Nothing).unwrap();
+            let left = std::fs::read_to_string(&p).unwrap();
+            assert_eq!(written.text, left, "{held:?}");
+            let body = left.strip_prefix(mark).expect("the mark is kept");
+            assert!(!body.contains('\u{feff}'), "{left:?}");
+            let plain = body.replace(end, "\n");
+            assert!(!plain.contains('\r'), "{left:?}");
+            assert_eq!(plain.replace('\n', end), body, "{left:?}");
+            assert!(plain.contains("a.example"), "{left:?}");
+        }
+    }
+
     /// A bare posture becomes a table with the comments written about it, wherever it stood: the
     /// one beside it beside the mode, those above it above the header. What opens the file, a blank
     /// line apart from the posture, still opens it.
@@ -16227,6 +16350,16 @@ mod tests {
                     None,
                     format!("# the file\n\n{bare}gui = \"none\"\n"),
                     format!("# the file\n\ngui = \"none\"\n\n[{field}]\n{table}"),
+                ),
+                (
+                    None,
+                    format!("# the file\n\n{bare}fs.deny = [\".env\"]\n"),
+                    format!("# the file\n\nfs.deny = [\".env\"]\n\n[{field}]\n{table}"),
+                ),
+                (
+                    None,
+                    format!("# the file\n\n{bare}# its own\nfs.deny = [\".env\"]\n"),
+                    format!("# the file\n\n# its own\nfs.deny = [\".env\"]\n\n[{field}]\n{table}"),
                 ),
                 (
                     None,
