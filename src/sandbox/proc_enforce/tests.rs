@@ -4493,7 +4493,8 @@ fn a_parked_path_spelling_fields_lists_as_one_row_with_its_own_numbers() {
 }
 
 /// A program that waits for an answer is announced, with the time it has and the command that lists
-/// it. One refused at once is not, for it waits for nobody: as many already wait as may, or no
+/// it, and the announcement is taken back once it is answered, not when its time ran out. One
+/// refused at once is not announced, for it waits for nobody: as many already wait as may, or no
 /// program is there under that name.
 #[test]
 fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
@@ -4511,11 +4512,15 @@ fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
                 .lock()
                 .expect("recorder lock")
                 .push(format!("{summary}|{body}"));
-            Ok(None)
+            Ok(Some(7))
+        }
+        fn close(&mut self, ids: &[u32]) {
+            let mut said = self.0.lock().expect("recorder lock");
+            said.push(format!("closes {ids:?}"));
         }
     }
     let stand_in = std::fs::File::open("/dev/null").expect("open a stand-in descriptor");
-    let announced = |program: &str, already_waiting: usize| {
+    let announced = |program: &str, already_waiting: usize, in_time: bool| {
         let dir = TmpDir::new();
         let shim = materialized_shim(&dir);
         let sock_path = dir.join("notif.sock");
@@ -4556,7 +4561,21 @@ fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
         let rc = unsafe { libc::ioctl(notif, notif_recv_code() as libc::Ioctl, &mut req) };
         assert!(rc >= 0, "the notification must be received");
         handle_notif(notif, &req, &parts.cx(&policy));
-        let waits = parts.pending.answer(req.id, false).is_some();
+        let waits = parts.pending.list().iter().any(|row| row.0 == req.id);
+        // One answered before it is announced is not.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while waits && seen.lock().expect("recorder lock").is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if in_time {
+            parts.pending.answer(req.id, false);
+        } else {
+            for parked in locked(&parts.pending.inner).values_mut() {
+                let since = parked.since.checked_sub(ASK_TIMEOUT);
+                parked.since = since.expect("this host has been up longer than the timeout");
+            }
+            parts.pending.sweep();
+        }
         close_owned(notif);
         let _ = child.kill();
         let _ = child.wait();
@@ -4565,9 +4584,10 @@ fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
         let seen = seen.lock().expect("recorder lock").clone();
         (waits, seen)
     };
-    let (waits, said) = announced("/bin/true", 0);
+    let (waits, said) = announced("/bin/true", 0, true);
     assert!(waits, "an unmatched program waits under `ask`");
-    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(said[1], "closes [7]");
     let (summary, body) = said[0].split_once('|').expect("a summary and a body");
     // The path is the one the exec resolved to, which a merged `/usr` makes `/usr/bin/true`.
     assert!(
@@ -4579,11 +4599,15 @@ fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
         "the program waits for your answer, and is refused after 2m · answer it: sbx proc pending"
     );
 
-    let (waits, said) = announced("/bin/true", ASK_PENDING_CAP);
+    let (waits, said) = announced("/bin/true", 0, false);
+    assert!(waits, "an unmatched program waits under `ask`");
+    assert_eq!(said.len(), 1, "one whose time ran out stays: {said:?}");
+
+    let (waits, said) = announced("/bin/true", ASK_PENDING_CAP, true);
     assert!(!waits, "a full registry takes no other");
     assert!(said.is_empty(), "{said:?}");
 
-    let (waits, said) = announced("/bin/no-such-program", 0);
+    let (waits, said) = announced("/bin/no-such-program", 0, true);
     assert!(!waits, "nobody is asked about a program that is not there");
     assert!(said.is_empty(), "{said:?}");
 }

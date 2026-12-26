@@ -221,8 +221,10 @@ everything that waits, each with the id its answer takes. The **Requests** page 
   when it asks again, and `repeat_after` holds that back for its period, while the request waits all
   the same. Give the event its own mode if you want `once` for refusals alone:
   `[notify.events] ask = "always"`.
-- **It stays on screen once you have answered**, until your desktop or you dismiss it. The listing
-  says what still waits.
+- **It leaves the screen once you have answered**, wherever you did, or when the session ends. One
+  whose time ran out stays: it is what tells you, when you come back, that something was asked and
+  refused. A Windows toast and a note on a Mac stay until you dismiss them. So does what a session
+  that was killed had on screen.
 - **On stderr, a request already has its [notice](../networking/ask)**, which `ask_notice = false`
   silences, so the notification adds no line there: not on a host with no desktop, nor beside a
   Windows toast or a note on a Mac. `ask_notice` does not silence the desktop. A program has no such

@@ -1791,12 +1791,13 @@ fn handle_notif(notif_fd: libc::c_int, req: &libc::seccomp_notif, cx: &Deciding<
             // The receive loop does not block — it returns to draining the next notification.
             cx.ring.push_verdict(req.pid, by, shown, "ask");
             if cx.pending.park(notif_fd, req.id, req.pid, shown) {
-                cx.notifier.block(crate::notify::Block::waiting(
+                let asking = cx.notifier.ask(crate::notify::Block::waiting(
                     shown.to_string(),
                     "program",
                     Some(ASK_TIMEOUT),
                     "sbx proc pending",
                 ));
+                cx.pending.hold(req.id, asking);
             }
         }
     }

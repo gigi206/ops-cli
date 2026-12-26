@@ -1174,14 +1174,14 @@ fn serve_park(
         };
         // Before the stderr notice, which may block where this never does. Off stderr, since that
         // notice is the line a parked request has there.
-        if let Some(notifier) = notifier.upgrade() {
-            notifier.block_off_stderr(crate::notify::Block::waiting(
+        let asking = notifier.upgrade().map(|notifier| {
+            notifier.ask_off_stderr(crate::notify::Block::waiting(
                 format!("{}:{}", parked.host, parked.port),
                 "request",
                 timeout,
                 "sbx net pending",
-            ));
-        }
+            ))
+        });
         // Printed here rather than by the reader, which must not wait on a stderr that blocks.
         if notices {
             let (head, allow, deny) = park_notice(
@@ -1194,7 +1194,15 @@ fn serve_park(
             );
             super::print_egress_notice(&head, &[("allow", &allow), ("deny", &deny)]);
         }
+        let since = Instant::now();
         let verdict = pending.wait(parked, timeout);
+        let ran_out = timeout.is_some_and(|timeout| since.elapsed() >= timeout);
+        if let Some(asking) = asking
+            && ran_out
+            && verdict == Verdict::Deny
+        {
+            asking.ran_out();
+        }
         answer_park(&waiter, id, &destination.0, destination.1, verdict);
     });
     match started {
@@ -1572,9 +1580,10 @@ mod tests {
     }
 
     /// A request that waits is announced by the launch's notifier, with the host it goes to and the
-    /// command that lists it, and nothing of its verb or path. The setting that silences the stderr
-    /// notice has no say in it. One denied at once waits for nobody and is not announced, past the
-    /// cap or for a host no request can name; nor is any when `[notify]` turns the event off.
+    /// command that lists it, and nothing of its verb or path, and the announcement is taken back
+    /// once it is answered, not when its time ran out. The setting that silences the stderr notice
+    /// has no say in it. One denied at once waits for nobody and is not announced, past the cap or
+    /// for a host no request can name; nor is any when `[notify]` turns the event off.
     #[test]
     fn a_request_that_waits_is_announced_and_one_denied_at_once_is_not() {
         use crate::notify::{NotifyEvent, NotifyMode, NotifyPolicy};
@@ -1592,17 +1601,20 @@ mod tests {
                 _: Option<u32>,
             ) -> Result<Option<u32>, ()> {
                 self.0.lock().unwrap().push(format!("{summary}|{body}"));
-                Ok(None)
+                Ok(Some(7))
+            }
+            fn close(&mut self, ids: &[u32]) {
+                self.0.lock().unwrap().push(format!("closes {ids:?}"));
             }
         }
-        let announced = |policy: NotifyPolicy| {
+        let announced = |policy: NotifyPolicy, timeout: Option<Duration>| {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let notifier = Arc::new(Notifier::recording(
                 policy,
                 Box::new(Recorder(Arc::clone(&seen))),
             ));
             let pending = Arc::new(PendingState::new());
-            let parks = parks(&pending, 1, None).announced_by(Some(&notifier));
+            let parks = parks(&pending, 1, timeout).announced_by(Some(&notifier));
             let link = Arc::new(joined(default_judge(), Some(parks), None).0);
             let unnamed = park_on(&link, "no such.test");
             assert_eq!(unnamed.recv_timeout(ANSWER_WAIT), Ok(Verdict::Deny));
@@ -1610,8 +1622,22 @@ mod tests {
             let rows = listed(&pending, 1);
             let second = park_on(&link, "second.test");
             assert_eq!(second.recv_timeout(ANSWER_WAIT), Ok(Verdict::Deny));
-            pending.answer_like(rows[0].seq, Verdict::Allow);
-            assert_eq!(first.recv_timeout(ANSWER_WAIT), Ok(Verdict::Allow));
+            // One answered before it is announced is not.
+            let deadline = Instant::now() + ANSWER_WAIT;
+            while policy.mode_for(NotifyEvent::Ask) != NotifyMode::Off
+                && seen.lock().unwrap().is_empty()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let verdict = match timeout {
+                Some(_) => Verdict::Deny,
+                None => {
+                    pending.answer_like(rows[0].seq, Verdict::Allow);
+                    Verdict::Allow
+                }
+            };
+            assert_eq!(first.recv_timeout(ANSWER_WAIT), Ok(verdict));
             // The parks hold the notifier weakly, so this is its last owner once the thread that
             // announced has let go, and its drop waits for what is queued.
             let deadline = Instant::now() + ANSWER_WAIT;
@@ -1623,16 +1649,22 @@ mod tests {
             said.clone()
         };
         assert_eq!(
-            announced(NotifyPolicy::default()),
+            announced(NotifyPolicy::default(), None),
             [
                 "Waiting: first.test:443|the request waits for your answer · answer it: sbx net \
-              pending"
+              pending",
+                "closes [7]"
             ]
         );
-        assert!(
-            announced(NotifyPolicy::default().with_event(NotifyEvent::Ask, NotifyMode::Off))
-                .is_empty()
+        assert_eq!(
+            announced(NotifyPolicy::default(), Some(Duration::from_secs(1))),
+            [
+                "Waiting: first.test:443|the request waits for your answer, and is refused after \
+              1s · answer it: sbx net pending"
+            ]
         );
+        let off = NotifyPolicy::default().with_event(NotifyEvent::Ask, NotifyMode::Off);
+        assert!(announced(off, None).is_empty());
     }
 
     /// The cap is the supervisor's: past it, a request is denied at once and never listed.

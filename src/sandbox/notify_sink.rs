@@ -29,10 +29,10 @@
 //! — a launch must not break because a notification could not be delivered.
 
 use futures_util::FutureExt;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -220,7 +220,7 @@ pub(crate) trait Sink: Send {
     ) -> Result<Option<u32>, ()>;
 
     /// [`deliver`](Sink::deliver) an announcement that has no line of its own on standard error,
-    /// because its lens prints one there or was told not to ([`Notifier::block_off_stderr`]). The
+    /// because its lens prints one there or was told not to ([`Notifier::ask_off_stderr`]). The
     /// same thing for a sink that writes nothing there, which is what this default is for.
     fn deliver_off_stderr(
         &mut self,
@@ -230,6 +230,10 @@ pub(crate) trait Sink: Send {
     ) -> Result<Option<u32>, ()> {
         self.deliver(summary, body, replaces)
     }
+
+    /// Take back the notifications `ids`, whose questions were answered. Nothing for a transport that
+    /// gives no id, which is what this default is for.
+    fn close(&mut self, _ids: &[u32]) {}
 }
 
 /// One stderr line for an announcement: `session: summary: body`, dropping whichever part is
@@ -669,16 +673,16 @@ struct DesktopSink {
 /// reconnect-once path applies unchanged: a daemon that was restarted and one that stopped
 /// answering are the same problem from here, and the answer to both is a fresh connection before
 /// giving up on the transport.
-fn bounded_notify(call: impl std::future::Future<Output = Result<u32, ()>>) -> Result<u32, ()> {
+fn bounded_notify<T>(call: impl std::future::Future<Output = Result<T, ()>>) -> Result<T, ()> {
     bounded_notify_within(call, DELIVER_DEADLINE)
 }
 
 /// [`bounded_notify`] with the bound as an argument, so a test can drive the giving-up branch
 /// without waiting the real window out.
-fn bounded_notify_within(
-    call: impl std::future::Future<Output = Result<u32, ()>>,
+fn bounded_notify_within<T>(
+    call: impl std::future::Future<Output = Result<T, ()>>,
     deadline: Duration,
-) -> Result<u32, ()> {
+) -> Result<T, ()> {
     zbus::block_on(async {
         futures_util::select! {
             sent = call.fuse() => sent,
@@ -899,14 +903,8 @@ impl DesktopSink {
         })
     }
 
-    /// Announce once over the connection held, revising `replaces` only when it names a notification
-    /// the daemon now serving the bus gave this sink.
-    async fn announce(
-        &mut self,
-        summary: &str,
-        body: &str,
-        replaces: Option<u32>,
-    ) -> Result<u32, ()> {
+    /// Learn which daemon serves the bus now, and forget the ids of one it replaced.
+    async fn meet_daemon(&mut self) {
         let name = zbus::names::BusName::try_from("org.freedesktop.Notifications");
         let daemon = match name {
             Ok(name) => self.bus.get_name_owner(name).await.ok(),
@@ -916,6 +914,17 @@ impl DesktopSink {
             self.given.clear();
         }
         self.daemon = daemon;
+    }
+
+    /// Announce once over the connection held, revising `replaces` only when it names a notification
+    /// the daemon now serving the bus gave this sink.
+    async fn announce(
+        &mut self,
+        summary: &str,
+        body: &str,
+        replaces: Option<u32>,
+    ) -> Result<u32, ()> {
+        self.meet_daemon().await;
         let replaces = replaces.filter(|id| self.given.contains(id));
         let id = notify_over(
             &self.proxy,
@@ -959,13 +968,125 @@ impl Sink for DesktopSink {
         *self = DesktopSink::connect_to(self.address.as_deref(), self.app_name.clone()).ok_or(())?;
         bounded_notify(self.announce(summary, body, None)).map(Some)
     }
+
+    /// Ask for those this sink was given by the daemon now serving the bus, all within one window
+    /// and with no retry: one left on screen is one the person dismisses.
+    fn close(&mut self, ids: &[u32]) {
+        let _ = bounded_notify(async {
+            self.meet_daemon().await;
+            for id in ids {
+                if self.given.remove(id) {
+                    // One the person dismissed already is an error here, and is as gone.
+                    let _ = self.proxy.close_notification(*id).await;
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// How a question stopped waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// It was answered, or whoever asked it is gone.
+    Answered,
+    /// Its time ran out with nobody having answered.
+    RanOut,
+}
+
+/// How a question stands, as the lens that asked it and the delivery thread both see it: it waits
+/// until this is set. Shared rather than told through the queue, which drops what it has no room
+/// for: an answer lost that way would leave the question on screen.
+type Standing = Arc<OnceLock<Ended>>;
+
+/// A question that waits for an answer, from [`Notifier::ask`] until this is dropped. Its
+/// notification is then taken back, unless its time [ran out](Self::ran_out).
+///
+/// Holds nothing of the notifier, whose drop waits for the delivery thread.
+#[derive(Debug)]
+pub(crate) struct Asking(Standing);
+
+impl Asking {
+    /// The question was refused for want of an answer. Its notification stays: it is what tells
+    /// a person who was away that something was asked.
+    pub(crate) fn ran_out(self) {
+        let _ = self.0.set(Ended::RanOut);
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        // Set once: a question whose time ran out keeps that end.
+        let _ = self.0.set(Ended::Answered);
+    }
+}
+
+/// The questions on screen, by what the repeat memory knows them under ([`Block::key`]).
+#[derive(Default)]
+struct OnScreen(HashMap<String, Shown>);
+
+/// One notification, and the questions it stands for.
+struct Shown {
+    id: u32,
+    waiting: Vec<Standing>,
+    /// Whether one of them ran out of time since the notification was last shown.
+    ran_out: bool,
+}
+
+impl OnScreen {
+    /// The daemon gave `id` to the notification of `key`, which stands for the question `asked` when
+    /// it is one.
+    fn show(&mut self, key: String, id: u32, asked: Option<Standing>) {
+        // An id names one notification. A daemon that was restarted counts from the start again, and
+        // may have given a refusal the id a question had with the one before.
+        self.0
+            .retain(|other, shown| *other == key || shown.id != id);
+        let Some(asked) = asked else { return };
+        let shown = self.0.entry(key).or_insert(Shown {
+            id,
+            waiting: Vec::new(),
+            ran_out: false,
+        });
+        // It speaks for what waits now, whatever became of the questions it was shown for before.
+        shown.waiting.retain(|asked| asked.get().is_none());
+        (shown.id, shown.ran_out) = (id, false);
+        shown.waiting.push(asked);
+    }
+
+    /// The question `asked` waits under `key` too, and is not announced again. The notification it
+    /// would have repeated stands for it as long as it is on screen.
+    fn join(&mut self, key: &str, asked: Standing) {
+        if let Some(shown) = self.0.get_mut(key) {
+            shown.waiting.push(asked);
+        }
+    }
+
+    /// The notifications to take back: those that stand for nothing that still waits, or for
+    /// anything at all once the session is `over`. One of which a question ran out of time is
+    /// left where it is.
+    fn settled(&mut self, over: bool) -> Vec<u32> {
+        let mut back = Vec::new();
+        self.0.retain(|_, shown| {
+            let ran_out = |asked: &Standing| asked.get() == Some(&Ended::RanOut);
+            shown.ran_out |= shown.waiting.iter().any(ran_out);
+            shown.waiting.retain(|asked| asked.get().is_none());
+            let stays = !over && !shown.waiting.is_empty();
+            if !stays && !shown.ran_out {
+                back.push(shown.id);
+            }
+            stays
+        });
+        back
+    }
 }
 
 /// One announcement on its way to the delivery thread.
 struct Queued {
     block: Block,
-    /// Whether it is kept off standard error ([`Notifier::block_off_stderr`]).
+    /// Whether it is kept off standard error ([`Notifier::ask_off_stderr`]).
     off_stderr: bool,
+    /// How the question it announces stands, or `None` for a refusal.
+    asked: Option<Standing>,
 }
 
 /// The launch-held handle a refusal site announces through.
@@ -1083,6 +1204,7 @@ impl Notifier {
                 },
             };
             let mut coalescer = Coalescer::default();
+            let mut on_screen = OnScreen::default();
             // How much of the coalescer's running total has already been handed to the shared
             // counter. See [`publish_unannounced`] for why the total itself is not what is stored.
             let mut published_unannounced = 0u64;
@@ -1093,7 +1215,16 @@ impl Notifier {
             // delivered, but teardown never waits on a sender some other path is still holding,
             // nor on a drain longer than `drain`.
             loop {
-                let Queued { block, off_stderr } = match rx.recv_timeout(STOP_POLL) {
+                // Before each wait, so an answer is seen within [`STOP_POLL`] of being given.
+                let back = on_screen.settled(false);
+                if !back.is_empty() {
+                    sink.close(&back);
+                }
+                let Queued {
+                    block,
+                    off_stderr,
+                    asked,
+                } = match rx.recv_timeout(STOP_POLL) {
                     Ok(queued) => queued,
                     Err(RecvTimeoutError::Timeout) => {
                         if thread_stop.load(Ordering::Relaxed) {
@@ -1113,6 +1244,12 @@ impl Notifier {
                     thread_dropped.fetch_add(left, Ordering::Relaxed);
                     break;
                 }
+                // Answered before its turn came: there is nothing left to say, and announcing it
+                // would only show what is to be taken back at once.
+                let standing = asked.as_ref().and_then(|asked| asked.get());
+                if standing == Some(&Ended::Answered) {
+                    continue;
+                }
                 let speak = coalescer.decide(policy, &block, std::time::Instant::now());
                 publish_unannounced(
                     &thread_unannounced,
@@ -1120,6 +1257,9 @@ impl Notifier {
                     coalescer.unannounced(),
                 );
                 let Speak::Say { replaces } = speak else {
+                    if let Some(asked) = asked {
+                        on_screen.join(&block.key(), asked);
+                    }
                     continue;
                 };
                 let (summary, body) = block.render();
@@ -1152,7 +1292,10 @@ impl Notifier {
                     }
                 };
                 match send(sink.as_mut(), replaces) {
-                    Ok(Some(id)) => coalescer.record_id(&block, id),
+                    Ok(Some(id)) => {
+                        coalescer.record_id(&block, id);
+                        on_screen.show(block.key(), id, asked);
+                    }
                     Ok(None) => {}
                     // The transport is gone and could not be re-established. Fall back to stderr for
                     // the rest of the session rather than going quiet: a person who can no longer be
@@ -1169,6 +1312,11 @@ impl Notifier {
                         let _ = send(sink.as_mut(), None);
                     }
                 }
+            }
+            // What waited waits no more once the session is over.
+            let back = on_screen.settled(true);
+            if !back.is_empty() {
+                sink.close(&back);
             }
         });
         Notifier {
@@ -1191,17 +1339,33 @@ impl Notifier {
         self.queue(Queued {
             block,
             off_stderr: false,
+            asked: None,
         });
     }
 
-    /// [`block`](Notifier::block) for an announcement whose line on standard error is its lens's
-    /// own affair: one it prints there itself, or that `[network] ask_notice = false` silenced. The
+    /// Announce the question `block` puts ([`Block::waiting`]), under the terms of
+    /// [`block`](Notifier::block), for as long as what this returns is held.
+    #[must_use = "a question is over once this is dropped"]
+    pub(crate) fn ask(&self, block: Block) -> Asking {
+        self.put(block, false)
+    }
+
+    /// [`ask`](Notifier::ask) for a question whose line on standard error is its lens's own
+    /// affair: one it prints there itself, or that `[network] ask_notice = false` silenced. The
     /// desktop is told, and a host that has none is not given a second line.
-    pub(crate) fn block_off_stderr(&self, block: Block) {
+    #[must_use = "a question is over once this is dropped"]
+    pub(crate) fn ask_off_stderr(&self, block: Block) -> Asking {
+        self.put(block, true)
+    }
+
+    fn put(&self, block: Block, off_stderr: bool) -> Asking {
+        let standing = Standing::default();
         self.queue(Queued {
             block,
-            off_stderr: true,
+            off_stderr,
+            asked: Some(Arc::clone(&standing)),
         });
+        Asking(standing)
     }
 
     fn queue(&self, queued: Queued) {
@@ -1309,7 +1473,8 @@ impl Drop for Notifier {
         // Windows path costs its session check once, bounded the same way, and otherwise nothing:
         // its toast is spawned and never waited for, and its stderr half has already landed. What
         // is still queued behind that call is drained for `TEARDOWN_DRAIN`, plus the delivery under
-        // way when it runs out.
+        // way when it runs out. The questions still on screen are then taken back together, within
+        // one more window.
         self.stop.store(true, Ordering::Relaxed);
         self.tx = None;
         if let Some(h) = self.handle.take()
@@ -1597,6 +1762,191 @@ mod tests {
         }
     }
 
+    /// The question of a request to `host`.
+    fn request(host: &str) -> Block {
+        Block::waiting(host.into(), "request", None, "sbx net pending")
+    }
+
+    /// What a daemon was asked, one line a call: `7: Waiting: a.test:443` shows a notification as 7,
+    /// and `closes 7` takes it back. The first notification is 1.
+    #[derive(Clone, Default)]
+    struct Daemon {
+        said: Arc<Mutex<Vec<String>>>,
+        /// Held by a test to keep the delivery thread in a call.
+        busy: Arc<Mutex<()>>,
+    }
+
+    impl Sink for Daemon {
+        fn deliver(
+            &mut self,
+            summary: &str,
+            _: &str,
+            replaces: Option<u32>,
+        ) -> Result<Option<u32>, ()> {
+            let mut said = self.said.lock().unwrap();
+            let shown = said.iter().filter(|line| !line.starts_with("closes"));
+            let id = replaces.unwrap_or(shown.count() as u32 + 1);
+            said.push(format!("{id}: {summary}"));
+            drop(said);
+            drop(self.busy.lock().unwrap());
+            Ok(Some(id))
+        }
+        fn close(&mut self, ids: &[u32]) {
+            let ids: Vec<String> = ids.iter().map(u32::to_string).collect();
+            self.said
+                .lock()
+                .unwrap()
+                .push(format!("closes {}", ids.join(" ")));
+        }
+    }
+
+    impl Daemon {
+        /// Everything it was asked, once that is `n` lines.
+        fn told(&self, n: usize) -> Vec<String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let said = self.said.lock().unwrap().clone();
+                if said.len() >= n || Instant::now() >= deadline {
+                    return said;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// The notification of a question is taken back once nothing it stands for waits any more, and
+    /// that of a refusal never is.
+    #[test]
+    fn a_question_leaves_the_screen_once_it_is_answered() {
+        for mode in [NotifyMode::Always, NotifyMode::Once] {
+            let daemon = Daemon::default();
+            let notifier =
+                Notifier::recording(NotifyPolicy::uniform(mode), Box::new(daemon.clone()));
+            notifier.block(net_block("no.test:443", "denied-default"));
+            let first = notifier.ask(request("a.test:443"));
+            let second = notifier.ask(request("a.test:443"));
+            let other = notifier.ask(request("b.test:443"));
+            // Under `once` the second is not announced, and waits under what the first one shows.
+            let shown = match mode {
+                NotifyMode::Once => 3,
+                _ => 4,
+            };
+            let said = daemon.told(shown);
+            assert_eq!(said.len(), shown, "{said:?}");
+            drop(first);
+            drop(other);
+            let said = daemon.told(shown + 1);
+            assert!(
+                said[shown].starts_with("closes ") && !said[shown].contains('2'),
+                "{said:?}"
+            );
+            drop(second);
+            assert_eq!(daemon.told(shown + 2)[shown + 1], "closes 2");
+            // The repeat memory outlives the notification.
+            let again = notifier.ask(request("a.test:443"));
+            drop(notifier);
+            drop(again);
+            let after = daemon.told(0).split_off(shown + 2);
+            match mode {
+                NotifyMode::Once => assert!(after.is_empty(), "{after:?}"),
+                _ => assert_eq!(after, ["2: Waiting: a.test:443", "closes 2"]),
+            }
+        }
+    }
+
+    /// A question nobody answered in time stays on screen, where it tells a person who was away
+    /// that something was asked. The next one under the same subject takes its place.
+    #[test]
+    fn a_question_whose_time_ran_out_stays_on_screen() {
+        let daemon = Daemon::default();
+        let policy = NotifyPolicy::uniform(NotifyMode::Always);
+        let notifier = Notifier::recording(policy, Box::new(daemon.clone()));
+        let asking = notifier.ask(request("a.test:443"));
+        daemon.told(1);
+        asking.ran_out();
+        // One that ran out before its turn is announced all the same.
+        notifier.ask(request("late.test:443")).ran_out();
+        assert_eq!(daemon.told(2).len(), 2);
+        let again = notifier.ask(request("a.test:443"));
+        daemon.told(3);
+        drop(again);
+        daemon.told(4);
+        drop(notifier);
+        let said = daemon.told(0);
+        let wanted = [
+            "1: Waiting: a.test:443",
+            "2: Waiting: late.test:443",
+            "1: Waiting: a.test:443",
+            "closes 1",
+        ];
+        assert_eq!(said, wanted);
+    }
+
+    /// A question answered before its turn came is not announced, and what still waits when the
+    /// session ends is taken back with it.
+    #[test]
+    fn a_question_is_on_screen_for_no_longer_than_it_waits() {
+        let daemon = Daemon::default();
+        let policy = NotifyPolicy::uniform(NotifyMode::Always);
+        let notifier = Notifier::recording(policy, Box::new(daemon.clone()));
+        let busy = daemon.busy.lock().unwrap();
+        notifier.block(net_block("no.test:443", "denied-default"));
+        daemon.told(1);
+        drop(notifier.ask(request("quick.test:443")));
+        let _waiting = [
+            notifier.ask(request("a.test:443")),
+            notifier.ask(request("b.test:443")),
+        ];
+        drop(busy);
+        drop(notifier);
+        let mut said = daemon.told(0);
+        // Taken back in one call, in whichever order.
+        let last = said.pop().expect("a last call");
+        assert!(
+            ["closes 2 3", "closes 3 2"].contains(&last.as_str()),
+            "{last}"
+        );
+        let wanted = [
+            "1: Blocked: no.test:443",
+            "2: Waiting: a.test:443",
+            "3: Waiting: b.test:443",
+        ];
+        assert_eq!(said, wanted);
+    }
+
+    /// What is on screen under an id is what the daemon last showed under it: a question loses its
+    /// own when another notification is given it. And one that ran out says nothing of the next
+    /// under its subject, however soon that one comes.
+    #[test]
+    fn an_id_given_again_takes_no_other_notification_back() {
+        let ended = |how| {
+            let standing = Standing::default();
+            standing.set(how).unwrap();
+            standing
+        };
+        let mut on_screen = OnScreen::default();
+        on_screen.show("a".into(), 7, Some(ended(Ended::Answered)));
+        on_screen.show("refused".into(), 7, None);
+        assert_eq!(on_screen.settled(true), Vec::<u32>::new());
+
+        on_screen.show("a".into(), 7, Some(ended(Ended::RanOut)));
+        on_screen.show("a".into(), 8, Some(ended(Ended::Answered)));
+        assert_eq!(on_screen.settled(false), [8]);
+
+        // One of several ran out: the notification says so to whoever was away.
+        on_screen.show("a".into(), 9, Some(Standing::default()));
+        on_screen.join("a", ended(Ended::RanOut));
+        assert_eq!(on_screen.settled(false), Vec::<u32>::new());
+        assert_eq!(on_screen.settled(true), Vec::<u32>::new());
+
+        // Shown again, it speaks for what waits now, and is taken back with it.
+        on_screen.show("a".into(), 9, Some(Standing::default()));
+        on_screen.join("a", ended(Ended::RanOut));
+        assert_eq!(on_screen.settled(false), Vec::<u32>::new());
+        on_screen.show("a".into(), 10, Some(Standing::default()));
+        assert_eq!(on_screen.settled(true), [10]);
+    }
+
     /// An announcement kept off standard error is handed to the sink as one, and every other is
     /// delivered whole.
     #[test]
@@ -1627,9 +1977,10 @@ mod tests {
             NotifyPolicy::uniform(NotifyMode::Always),
             Box::new(Ways(Arc::clone(&seen))),
         );
-        let asked = |host: &str| Block::waiting(host.into(), "request", None, "sbx net pending");
-        notifier.block_off_stderr(asked("a.test:443"));
-        notifier.block(asked("b.test:443"));
+        let _waiting = [
+            notifier.ask_off_stderr(request("a.test:443")),
+            notifier.ask(request("b.test:443")),
+        ];
         drop(notifier);
         assert_eq!(
             *seen.lock().unwrap(),
@@ -1642,7 +1993,7 @@ mod tests {
             NotifyPolicy::default().with_event(NotifyEvent::Ask, NotifyMode::Off),
             Box::new(Ways(Arc::clone(&seen))),
         );
-        quiet.block_off_stderr(asked("a.test:443"));
+        let _waiting = quiet.ask_off_stderr(request("a.test:443"));
         drop(quiet);
         assert!(seen.lock().unwrap().is_empty());
     }
@@ -1889,6 +2240,7 @@ mod tests {
         let _ = held.try_send(Queued {
             block: net_block("late.example.com:443", "denied-default"),
             off_stderr: false,
+            asked: None,
         });
     }
 
@@ -2188,6 +2540,8 @@ mod tests {
     struct FakeDaemon {
         calls: Arc<AtomicU64>,
         seen: Arc<RwLock<Vec<Served>>>,
+        /// The ids it was asked to close.
+        closed: Arc<RwLock<Vec<u32>>>,
     }
 
     /// One served `Notify`, in the parts a test asserts on: the application name, the icon
@@ -2218,6 +2572,15 @@ mod tests {
                 seen.push((app_name, app_icon, keys, image_path, replaces_id));
             }
             if replaces_id != 0 { replaces_id } else { 77 }
+        }
+
+        /// Answered with an error for one it does not show, as a daemon does.
+        async fn close_notification(&self, id: u32) -> zbus::fdo::Result<()> {
+            self.closed.write().unwrap().push(id);
+            match id {
+                77 => Ok(()),
+                _ => Err(zbus::fdo::Error::Failed(String::new())),
+            }
         }
 
         async fn get_server_information(&self) -> (String, String, String, String) {
@@ -2413,6 +2776,43 @@ mod tests {
         assert_eq!(asked, [0, 77, 0, 77]);
     }
 
+    /// A daemon is asked to close what it gave this sink, once, and nothing else: not an id it never
+    /// gave, nor one of the daemon it replaced, which names another notification by then.
+    #[test]
+    fn a_daemon_is_asked_to_close_only_what_it_showed() {
+        let _lock = crate::testutil::env_lock();
+        let dir = crate::testutil::TmpDir::new();
+        let sock = dir.join("bus");
+        let Some(_bus) = crate::testutil::test_bus(&sock) else {
+            skip_incapable!("skipping: no dbus-daemon on PATH");
+            return;
+        };
+        let address = crate::testutil::bus_address(&sock);
+        let closed: Arc<RwLock<Vec<u32>>> = Arc::default();
+        let serve = || {
+            let daemon = FakeDaemon {
+                calls: Arc::default(),
+                seen: Arc::default(),
+                closed: Arc::clone(&closed),
+            };
+            serve_daemon(&address, daemon)
+        };
+        let first = serve();
+        let mut sink = DesktopSink::connect_to(Some(&address), app_name("kiro@demo-app[4242]"))
+            .expect("the fake daemon is reachable");
+        assert_eq!(sink.deliver("s", "b", None), Ok(Some(77)));
+        sink.close(&[5, 77]);
+        sink.close(&[77]);
+        assert_eq!(*closed.read().unwrap(), [77]);
+
+        assert_eq!(sink.deliver("s", "b", None), Ok(Some(77)));
+        drop(first);
+        wait_until_unowned(&address);
+        let _second = serve();
+        sink.close(&[77]);
+        assert_eq!(*closed.read().unwrap(), [77]);
+    }
+
     /// A stand-in desktop portal, answering the appearance `color-scheme` read with whatever the
     /// test currently wants. Shared and mutable so one test can change the desktop's mind between
     /// two announcements.
@@ -2540,10 +2940,23 @@ mod tests {
         calls: Arc<AtomicU64>,
         seen: Arc<RwLock<Vec<Served>>>,
     ) -> zbus::Connection {
+        let closed = Arc::default();
+        serve_daemon(
+            address,
+            FakeDaemon {
+                calls,
+                seen,
+                closed,
+            },
+        )
+    }
+
+    /// [`serve_fake`] for a daemon a test keeps more of.
+    fn serve_daemon(address: &str, daemon: FakeDaemon) -> zbus::Connection {
         zbus::block_on(async {
             zbus::connection::Builder::address(address)
                 .name("org.freedesktop.Notifications")
-                .serve_at("/org/freedesktop/Notifications", FakeDaemon { calls, seen })
+                .serve_at("/org/freedesktop/Notifications", daemon)
                 .build()
                 .await
                 .expect("the fake daemon owns the name")

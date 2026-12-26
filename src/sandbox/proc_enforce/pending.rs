@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::notify::{notif_id_valid, respond_continue, respond_errno};
 use crate::sandbox::locks::locked;
+use crate::sandbox::notify_sink::Asking;
 
 /// The most `ask`-parked `execve`s a session holds at once. Beyond this, a further undecided `execve`
 /// is denied outright (fail-closed) rather than growing the registry without bound — mirroring the
@@ -59,6 +60,8 @@ pub(super) struct Parked {
     pid: u32,
     path: String,
     pub(super) since: Instant,
+    /// Its announcement, which is taken back when the entry leaves the registry.
+    asking: Option<Asking>,
 }
 
 impl PendingExec {
@@ -110,6 +113,7 @@ impl PendingExec {
             pid,
             path,
             since: Instant::now(),
+            asking: None,
         };
         {
             let mut g = locked(&self.inner);
@@ -121,6 +125,14 @@ impl PendingExec {
         // Over the cap: `entry` was never inserted, so its `dup` is closed as it drops here.
         respond_errno(notif_fd, id, libc::EPERM);
         false
+    }
+
+    /// Keep `asking`, the announcement of the `execve` parked as `id`, for as long as it is parked. One
+    /// that was answered in between has nothing left to announce, and lets go of it here.
+    pub(super) fn hold(&self, id: u64, asking: Asking) {
+        if let Some(parked) = locked(&self.inner).get_mut(&id) {
+            parked.asking = Some(asking);
+        }
     }
 
     /// Answer one parked `execve` by its notification id: allow (`CONTINUE`) or deny (`EPERM`). Returns
@@ -165,6 +177,9 @@ impl PendingExec {
         for id in expired {
             if let Some(p) = g.remove(&id) {
                 answer_parked(&p, false);
+                if let Some(asking) = p.asking {
+                    asking.ran_out();
+                }
             }
         }
     }
