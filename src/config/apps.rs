@@ -97,7 +97,7 @@ pub(crate) struct ResolvedApp {
     /// The app's own process/exec posture, set only when a trusted source declared one. `Some`
     /// overrides the baseline; `None` leaves the baseline posture in place.
     pub(crate) proc: Option<crate::proc_policy::ProcPolicy>,
-    /// The app's own refusal-notification policy, set only when a trusted source declared one.
+    /// The app's own notification policy, set only when a trusted source declared one.
     ///
     /// `Some` overrides the baseline; `None` leaves the baseline policy in place.
     pub(crate) notify: Option<crate::notify::NotifyPolicy>,

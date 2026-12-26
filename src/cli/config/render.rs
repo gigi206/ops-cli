@@ -296,7 +296,7 @@ pub(super) fn write_proc_rules(
     }
 }
 
-/// The refusal notifications. Summarised as one mode when every event shares it (the common case,
+/// The notifications. Summarised as one mode when every event shares it (the common case,
 /// including the default), and spelled out per event only when they differ — a row that reads
 /// `notify: once` says everything there is to say, while five identical lines would be noise. `off`
 /// for everything is shown too, unlike the postures below: silence is exactly the state a reader
@@ -1221,7 +1221,7 @@ fn app_row_tasks(o: &mut String, app: &config::view::AppView, pal: &style::Palet
 }
 
 /// The scalar postures this overlay sets, each silent where it inherits the baseline: process/exec,
-/// refusal notifications, display, plaintext fetches, GPU, audio and D-Bus.
+/// notifications, display, plaintext fetches, GPU, audio and D-Bus.
 fn app_row_postures(
     o: &mut String,
     app: &config::view::AppView,

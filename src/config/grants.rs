@@ -544,7 +544,7 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
             "notify",
             "changed".into(),
             Risk::Info,
-            "which refusals are announced",
+            "which refusals and questions are announced",
         );
     }
     if gui_rank(*gui) > gui_rank(before.gui) {

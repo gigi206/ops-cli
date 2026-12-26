@@ -88,7 +88,7 @@ pub(crate) struct ConfigView {
     pub(crate) proc: ProcView,
     /// Which layer supplied the proc posture (`Default` when neither config set it).
     pub(crate) proc_origin: ProvenanceView,
-    /// The resolved refusal-notification policy.
+    /// The resolved notification policy.
     pub(crate) notify: NotifyView,
     /// Which layer supplied the notification policy (`Default` when neither config set it).
     pub(crate) notify_origin: ProvenanceView,
@@ -766,7 +766,7 @@ pub(crate) fn proc_view(p: &crate::proc_policy::ProcPolicy) -> ProcView {
     }
 }
 
-/// The resolved refusal-notification policy, for `sbx config show`: one mode per event, always all
+/// The resolved notification policy, for `sbx config show`: one mode per event, always all
 /// of them. Rendered in full rather than only where it differs from the default, because "which
 /// refusals will I actually hear about" is the question this row exists to answer, and a partial
 /// listing would leave a reader inferring the rest.
@@ -990,7 +990,7 @@ pub(crate) struct AppView {
     pub(crate) network: Option<NetworkView>,
     /// The app's own process/exec posture, when it set one; `None` inherits the baseline.
     pub(crate) proc: Option<ProcView>,
-    /// The app's own refusal-notification policy, when it set one; `None` inherits the baseline.
+    /// The app's own notification policy, when it set one; `None` inherits the baseline.
     pub(crate) notify: Option<NotifyView>,
     /// The app's own GUI posture, when it set one — the same [`GuiView`] the baseline `gui` field
     /// carries, so the overlay and the baseline render and serialize a display identically.
@@ -1085,7 +1085,7 @@ pub(crate) struct AppDetailView {
     /// The effective process/exec posture (the app's own, else the baseline's).
     pub(crate) proc: ProcView,
     pub(crate) proc_origin: ProvenanceView,
-    /// The effective refusal-notification policy (the app's own, else the baseline's).
+    /// The effective notification policy (the app's own, else the baseline's).
     pub(crate) notify: NotifyView,
     pub(crate) notify_origin: ProvenanceView,
     /// The effective GUI posture (the app's own, else the baseline's).

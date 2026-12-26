@@ -664,8 +664,7 @@ pub(super) fn validate_notify(
     let policy = match events {
         // A list is an inclusion: the named events keep speaking, everything else goes quiet. Each
         // named event takes this layer's mode, or — with no `mode` written — the one it already had,
-        // so `events = [...]` alone narrows *which* refusals are announced without also changing how
-        // often.
+        // so `events = [...]` alone narrows *what* is announced without also changing how often.
         Some(NotifyEvents::List(names)) => {
             let mut policy = NotifyPolicy::uniform(NotifyMode::Off);
             for name in names {

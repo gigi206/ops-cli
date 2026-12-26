@@ -191,7 +191,7 @@ const EMIT_DEADLINE: Duration = Duration::from_secs(5);
 /// `HashMap<String, OwnedVariant>`) so a forwarded call needs no lifetime juggling — the `a{sv}` hints
 /// dictionary serialises identically whether its values are borrowed or owned.
 ///
-/// Shared with [`super::notify_sink`], which raises sbx's *own* refusal notifications on the host
+/// Shared with [`super::notify_sink`], which raises sbx's *own* notifications on the host
 /// bus. The two have nothing else in common — this relay exists only under a private in-cage bus,
 /// the sink runs on any launch — so what is shared is the interface declaration alone, not a
 /// lifecycle.

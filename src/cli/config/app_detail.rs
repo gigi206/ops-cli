@@ -205,7 +205,7 @@ fn app_detail_postures(
         }
     }
 
-    // The effective refusal notifications — shown whenever somebody set them, even when every event
+    // The effective notifications — shown whenever somebody set them, even when every event
     // agrees, and spelled out per event only when they differ.
     if posture_shown(details, at_default(view.notify_origin), "notify", folded) {
         let notify_tag = app_provenance_tag(view.notify_origin, pal);

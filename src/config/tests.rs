@@ -16501,7 +16501,7 @@ fn an_untrusted_projects_dropped_fields_are_all_recognised() {
     }
 }
 
-// --- `[notify]` — the refusal-notification policy ---
+// --- `[notify]` — the notification policy ---
 
 /// The three TOML spellings all resolve, and the short one sets every event.
 #[test]

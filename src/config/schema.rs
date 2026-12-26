@@ -1138,7 +1138,7 @@ pub(crate) struct RawApp {
     pub(crate) network: Option<NetworkField>,
     /// The app's process/exec posture, overriding the baseline's when set. A security field.
     pub(crate) proc: Option<ProcField>,
-    /// The app's refusal-notification policy, overriding the baseline's when set. A security field,
+    /// The app's notification policy, overriding the baseline's when set. A security field,
     /// like the baseline `notify`. Carried per app because how much an app's refusals are worth
     /// hearing is a property of the app: a browser profile refused by the egress policy on every
     /// third-party asset it loads is noise, while the same refusal from a coding agent is the signal.

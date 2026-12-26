@@ -698,7 +698,7 @@ pub(crate) struct Resolved {
     pub(crate) proc: crate::proc_policy::ProcPolicy,
     /// Which layer supplied the winning `proc` posture (`Default` when neither config set it).
     pub(crate) proc_origin: Provenance,
-    /// The resolved refusal-notification policy: the default (`always` for every event) unless the
+    /// The resolved notification policy: the default (`always` for every event) unless the
     /// global config or a trusted project set one. An untrusted project's choice is dropped with a
     /// warning — it may not silence the announcement of the refusals it provokes.
     pub(crate) notify: crate::notify::NotifyPolicy,
@@ -1565,9 +1565,9 @@ impl Resolved {
             self.proc = policy;
             self.proc_origin = Provenance::Override;
         }
-        // `notify` — how loudly this launch's refusals are announced, validated above (a bad mode is
-        // fatal, like `proc`). Trusted by invocation and the final word: silencing a lens for one run
-        // is the invoker's call, and they are the person the notification is for.
+        // `notify` — how loudly this launch announces what it refused and what waits, validated above
+        // (a bad mode is fatal, like `proc`). Trusted by invocation and the final word: silencing a
+        // lens for one run is the invoker's call, and they are the person the notification is for.
         if let Some(policy) = new_notify {
             self.notify = policy;
             self.notify_origin = Provenance::Override;
