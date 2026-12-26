@@ -731,11 +731,16 @@ impl Drop for TestBus {
 /// a launch, and the test reads no configuration of the machine's own, which a `dbus-daemon` from
 /// the nix store would look for under `/etc`.
 pub(crate) fn test_bus(sock: &Path) -> Option<TestBus> {
+    test_bus_on(sock, |conf| conf)
+}
+
+/// [`test_bus`] on the document as `change` leaves it.
+pub(crate) fn test_bus_on(sock: &Path, change: impl Fn(String) -> String) -> Option<TestBus> {
     let dir = sock.parent().expect("a socket inside the test's directory");
     let conf = sock.with_extension("conf");
     let path = sock.to_str().expect("a UTF-8 test path");
-    std::fs::write(&conf, crate::sandbox::portal::session_conf(path, dir, dir))
-        .expect("the configuration is written");
+    let written = change(crate::sandbox::portal::session_conf(path, dir, dir));
+    std::fs::write(&conf, written).expect("the configuration is written");
     let mut bus = TestBus(
         std::process::Command::new("dbus-daemon")
             .arg(format!("--config-file={}", conf.display()))

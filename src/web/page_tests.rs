@@ -44,6 +44,7 @@ use crate::testutil::TmpDir;
 struct Stage {
     /// Dropped first: its page asks the console of the project for as long as it is open.
     browser: Browser,
+    console: Arc<Console>,
     desk: Desk,
     /// Where the browser keeps what it knows.
     _profile: TmpDir,
@@ -111,11 +112,12 @@ impl Stage {
         let (listener, at) = address::listen(0).unwrap();
         let state = api::State::starting_with(Some(data), "/bin/sh".into()).keeping(kept);
         let console = Arc::new(Console::new(Gate::new(at), desk.project(), state, true));
+        let served = Arc::clone(&console);
         let address = link(&console.gate).unwrap();
         // It ends with the process: a listener has no end of its own.
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                take(&console, stream);
+                take(&served, stream);
             }
         });
         let profile = TmpDir::new();
@@ -124,6 +126,7 @@ impl Stage {
         browser.settles();
         Some(Stage {
             browser,
+            console,
             desk,
             _profile: profile,
             _place: place,
@@ -1885,6 +1888,38 @@ fn the_overview_names_what_waits_and_what_no_rule_is_about() {
     stage.browser.reads("1 running elsewhere");
     stage.browser.reads("1 waiting");
     stage.browser.until(&format!("{asks} === ''"));
+}
+
+/// A click on the notification of a question opens the page of what waits, whichever project the
+/// session is of.
+#[test]
+fn a_clicked_notification_opens_the_page_of_what_waits() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let machine = machine.insert(Machine::on(&desk.config_dir()));
+        machine.data.path().into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    let _waiting = machine.request("GET", "/v1");
+    let (hand, handed) = std::sync::mpsc::channel();
+    answer_clicks(&stage.console, machine.data.path(), move |link, token| {
+        let _ = hand.send((link.to_string(), token.map(str::to_string)));
+    })
+    .unwrap();
+    let data = machine.data.path();
+    assert!(crate::sandbox::console_control::open_requests(
+        data,
+        Some("front")
+    ));
+    let (link, token) = handed.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(token.as_deref(), Some("front"));
+    // Another page of the console is open there, and the link takes its place.
+    stage.browser.opens(&link);
+    stage.browser.until("location.hash === '#/requests'");
+    stage.browser.reads("api.test:443");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
 /// The overview names the addresses a session went to for the first time, until a rule names them.

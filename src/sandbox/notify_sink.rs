@@ -28,15 +28,18 @@
 //! a headless host) falls back to stderr with one warning, never a repeated one, and never a failure
 //! — a launch must not break because a notification could not be delivered.
 
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt as _};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::notify::{Block, Coalescer, NotifyPolicy, Speak};
+use crate::sandbox::console_control;
+use crate::sandbox::locks::locked;
+use crate::sandbox::notify_relay::{HostNotificationsProxy, HostSignal, signals_of};
 use crate::sandbox::proxy::SecretNeedle;
 use crate::sandbox::redact::{Placeholder, redact_cut_string};
 
@@ -230,6 +233,26 @@ pub(crate) trait Sink: Send {
     ) -> Result<Option<u32>, ()> {
         self.deliver(summary, body, replaces)
     }
+
+    /// [`deliver`](Sink::deliver) a question, which a transport that hears clicks has lead to the
+    /// page it is answered on. `off_stderr` is for the question that has a line of its own there
+    /// ([`deliver_off_stderr`](Sink::deliver_off_stderr)).
+    fn put(
+        &mut self,
+        summary: &str,
+        body: &str,
+        replaces: Option<u32>,
+        off_stderr: bool,
+    ) -> Result<Option<u32>, ()> {
+        if off_stderr {
+            self.deliver_off_stderr(summary, body, replaces)
+        } else {
+            self.deliver(summary, body, replaces)
+        }
+    }
+
+    /// See to the click made since the last call, if any. Nothing for a transport that hears none.
+    fn attend(&mut self) {}
 
     /// Take back the notifications `ids`, whose questions were answered. Nothing for a transport that
     /// gives no id, which is what this default is for.
@@ -661,6 +684,11 @@ struct DesktopSink {
     /// names whatever the new one has shown under it, another application's notification included.
     /// The connection does not end with the daemon, so nothing else says it was replaced.
     given: HashSet<u32>,
+    /// The clicks on the notifications of questions, once one was shown that takes them.
+    clicks: Option<Clicks>,
+    /// The data directory, where the console that opens the page of what waits is found. `None`
+    /// leaves the questions with no click.
+    data_dir: Option<std::path::PathBuf>,
     /// The bus this sink is bound to, so a reconnect goes back to the **same** bus rather than to
     /// whatever the ambient environment names. `None` is the session bus, which is the production
     /// case; a test binds a private one and must not have its retry escape onto the user's desktop.
@@ -700,6 +728,80 @@ fn same_daemon<T: PartialEq>(before: Option<T>, now: Option<T>) -> bool {
     now.is_some() && before == now
 }
 
+/// The action a click on the notification itself invokes, by the name the specification gives it.
+const CLICK: &str = "default";
+
+/// The clicks on the notifications of one sink, as the daemon signals them.
+///
+/// Read on a thread of its own, for as long as this is held. A connection receives nothing more, the
+/// answer to a call included, while a stream of it holds as many messages as it has room for, and a
+/// daemon may tell every connection what became of every application's notifications. A cage that has
+/// some raised and closed in a loop would hold up the refusals of its own session.
+struct Clicks {
+    heard: Arc<Mutex<Heard>>,
+    /// Closed with this, which ends the thread.
+    _held: async_channel::Sender<()>,
+}
+
+/// What was heard of the notifications that take a click.
+#[derive(Default)]
+struct Heard {
+    /// Their ids. The daemon signals the clicks of every application it shows.
+    of: HashSet<u32>,
+    /// The activation token of the click to come, and the notification it is for.
+    token: Option<(u32, String)>,
+    /// The last click that was not seen to: the notification, and the token that came with it.
+    clicked: Option<(u32, Option<String>)>,
+}
+
+impl Heard {
+    /// Take `signal` in. A daemon sends the token of a click just before the click.
+    fn take_in(&mut self, signal: HostSignal) {
+        match signal {
+            HostSignal::Token(id, token) if self.of.contains(&id) => {
+                self.token = Some((id, token));
+            }
+            HostSignal::Action(id, key) if key == CLICK && self.of.contains(&id) => {
+                let token = self.token.take().filter(|(of, _)| *of == id);
+                self.clicked = Some((id, token.map(|(_, token)| token)));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Clicks {
+    /// Hear what the daemon behind `proxy` signals from now on, or `None` where that cannot be: the
+    /// notifications are then shown with no click.
+    async fn hear(proxy: &HostNotificationsProxy<'static>) -> Option<Clicks> {
+        let mut signals = signals_of(proxy).await.ok()?;
+        let heard = Arc::<Mutex<Heard>>::default();
+        let (held, let_go) = async_channel::bounded::<()>(1);
+        let hears = Arc::clone(&heard);
+        std::thread::Builder::new()
+            .name("sbx-notify-clicks".to_string())
+            .spawn(move || {
+                zbus::block_on(async {
+                    loop {
+                        let signal = futures_util::select! {
+                            _ = let_go.recv().fuse() => break,
+                            signal = signals.next().fuse() => signal,
+                        };
+                        match signal {
+                            Some(Some(signal)) => locked(&hears).take_in(signal),
+                            // One this has no use for, or that did not decode.
+                            Some(None) => {}
+                            // The connection is gone, and the sink will make another.
+                            None => break,
+                        }
+                    }
+                });
+            })
+            .ok()?;
+        Some(Clicks { heard, _held: held })
+    }
+}
+
 /// One notification call over already-bound proxies. Separated from [`DesktopSink::deliver`] so the
 /// retry after a reconnect runs exactly the same code as the first attempt.
 async fn notify_over(
@@ -709,6 +811,7 @@ async fn notify_over(
     summary: &str,
     body: &str,
     replaces: Option<u32>,
+    clickable: bool,
 ) -> Result<u32, ()> {
     let icon = icon_for(settings).await;
     let mut hints = std::collections::HashMap::new();
@@ -734,10 +837,14 @@ async fn notify_over(
             icon,
             summary,
             body,
-            // No action buttons: an action needs a live `ActionInvoked` subscription to mean
-            // anything, and a one-click "allow" on a security refusal is a decision that belongs at
-            // a prompt, not on a toast.
-            Vec::new(),
+            // The action of the notification itself, which a click anywhere on it invokes. No
+            // button beside it: a one-click "allow" is a decision that belongs where what is asked
+            // is read whole, not on a toast.
+            if clickable {
+                vec![CLICK.to_string(), "Answer it".to_string()]
+            } else {
+                Vec::new()
+            },
             hints,
             // Let the daemon apply its own default timeout.
             -1,
@@ -839,7 +946,11 @@ impl DesktopSink {
     /// Connect to the session bus and bind the notifications proxy, or `None` when there is no bus to
     /// reach (a headless or `ssh` session, a cron run) or no daemon serving the interface.
     fn connect(context: &str) -> Option<DesktopSink> {
-        DesktopSink::connect_to(None, app_name(context))
+        let layout = crate::store::Layout::from_env();
+        Some(DesktopSink {
+            data_dir: layout.map(|layout| layout.data_dir().to_path_buf()),
+            ..DesktopSink::connect_to(None, app_name(context))?
+        })
     }
 
     /// [`connect`](DesktopSink::connect) against a named bus address rather than the ambient session
@@ -896,6 +1007,8 @@ impl DesktopSink {
             bus: zbus::fdo::DBusProxy::new(&conn).await.ok()?,
             daemon: None,
             given: HashSet::new(),
+            clicks: None,
+            data_dir: None,
             proxy,
             settings,
             app_name,
@@ -912,19 +1025,38 @@ impl DesktopSink {
         };
         if !same_daemon(self.daemon.as_ref(), daemon.as_ref()) {
             self.given.clear();
+            if let Some(clicks) = &self.clicks {
+                *locked(&clicks.heard) = Heard::default();
+            }
         }
         self.daemon = daemon;
     }
 
+    /// Whether the daemon tells of clicks, which the specification leaves to it: one that does not
+    /// may show an action as a button that does nothing. They are heard from the first time on.
+    async fn hears_clicks(&mut self) -> bool {
+        let can = self.proxy.get_capabilities().await.unwrap_or_default();
+        if !can.iter().any(|what| what == "actions") {
+            return false;
+        }
+        if self.clicks.is_none() {
+            self.clicks = Clicks::hear(&self.proxy).await;
+        }
+        self.clicks.is_some()
+    }
+
     /// Announce once over the connection held, revising `replaces` only when it names a notification
-    /// the daemon now serving the bus gave this sink.
+    /// the daemon now serving the bus gave this sink. A `clickable` one takes a click where the
+    /// daemon tells of it.
     async fn announce(
         &mut self,
         summary: &str,
         body: &str,
         replaces: Option<u32>,
+        clickable: bool,
     ) -> Result<u32, ()> {
         self.meet_daemon().await;
+        let clickable = clickable && self.hears_clicks().await;
         let replaces = replaces.filter(|id| self.given.contains(id));
         let id = notify_over(
             &self.proxy,
@@ -933,6 +1065,7 @@ impl DesktopSink {
             summary,
             body,
             replaces,
+            clickable,
         )
         .await?;
         // A daemon that had already let go of the notification answers with a new one.
@@ -940,11 +1073,12 @@ impl DesktopSink {
             self.given.remove(&revised);
         }
         self.given.insert(id);
+        if let Some(clicks) = self.clicks.as_ref().filter(|_| clickable) {
+            locked(&clicks.heard).of.insert(id);
+        }
         Ok(id)
     }
-}
 
-impl Sink for DesktopSink {
     /// Deliver, and on failure **reconnect once** before giving up on the transport.
     ///
     /// The connection is bound once, at launch, and a session outlives a great deal: restart
@@ -952,21 +1086,69 @@ impl Sink for DesktopSink {
     /// connection fails. Without this, a sandbox would simply stop announcing refusals — silently,
     /// which is the one failure mode this whole path exists to prevent. So a failed call is retried
     /// on a fresh connection, and only a failed *reconnect* reports the transport gone.
-    fn deliver(
+    fn say(
         &mut self,
         summary: &str,
         body: &str,
         replaces: Option<u32>,
+        clickable: bool,
     ) -> Result<Option<u32>, ()> {
-        let sent = bounded_notify(self.announce(summary, body, replaces));
+        let sent = bounded_notify(self.announce(summary, body, replaces, clickable));
         if let Ok(id) = sent {
             return Ok(Some(id));
         }
         // Every proxy rides the connection that just went away, so all of them are replaced, and
         // with them what was known of the daemon behind it: the retry posts a fresh notification
         // rather than trying to revise one that may no longer exist.
-        *self = DesktopSink::connect_to(self.address.as_deref(), self.app_name.clone()).ok_or(())?;
-        bounded_notify(self.announce(summary, body, None)).map(Some)
+        let again = DesktopSink::connect_to(self.address.as_deref(), self.app_name.clone());
+        let again = again.ok_or(())?;
+        *self = DesktopSink {
+            data_dir: self.data_dir.take(),
+            ..again
+        };
+        bounded_notify(self.announce(summary, body, None, clickable)).map(Some)
+    }
+}
+
+impl Sink for DesktopSink {
+    fn deliver(
+        &mut self,
+        summary: &str,
+        body: &str,
+        replaces: Option<u32>,
+    ) -> Result<Option<u32>, ()> {
+        self.say(summary, body, replaces, false)
+    }
+
+    /// With a click only while a console runs: one that leads nowhere would be a promise.
+    fn put(
+        &mut self,
+        summary: &str,
+        body: &str,
+        replaces: Option<u32>,
+        _off_stderr: bool,
+    ) -> Result<Option<u32>, ()> {
+        let console = self.data_dir.as_deref();
+        let console = console.is_some_and(console_control::one_runs);
+        self.say(summary, body, replaces, console)
+    }
+
+    fn attend(&mut self) {
+        let Some(clicks) = &self.clicks else { return };
+        let Some((id, token)) = locked(&clicks.heard).clicked.take() else {
+            return;
+        };
+        // A daemon that replaced the one that gave the id may have shown another application's
+        // notification under it.
+        let _ = bounded_notify(async {
+            self.meet_daemon().await;
+            Ok(())
+        });
+        if self.given.contains(&id)
+            && let Some(data_dir) = &self.data_dir
+        {
+            console_control::open_requests(data_dir, token.as_deref());
+        }
     }
 
     /// Ask for those this sink was given by the daemon now serving the bus, all within one window
@@ -1215,7 +1397,8 @@ impl Notifier {
             // delivered, but teardown never waits on a sender some other path is still holding,
             // nor on a drain longer than `drain`.
             loop {
-                // Before each wait, so an answer is seen within [`STOP_POLL`] of being given.
+                // Before each wait, so a click and an answer are each seen within [`STOP_POLL`].
+                sink.attend();
                 let back = on_screen.settled(false);
                 if !back.is_empty() {
                     sink.close(&back);
@@ -1284,9 +1467,10 @@ impl Notifier {
                     crate::sandbox::sanitize(&summary),
                     crate::sandbox::sanitize(&body),
                 );
+                let question = asked.is_some();
                 let send = |sink: &mut dyn Sink, replaces| {
-                    if off_stderr {
-                        sink.deliver_off_stderr(&summary, &body, replaces)
+                    if question {
+                        sink.put(&summary, &body, replaces, off_stderr)
                     } else {
                         sink.deliver(&summary, &body, replaces)
                     }
@@ -1474,7 +1658,9 @@ impl Drop for Notifier {
         // its toast is spawned and never waited for, and its stderr half has already landed. What
         // is still queued behind that call is drained for `TEARDOWN_DRAIN`, plus the delivery under
         // way when it runs out. The questions still on screen are then taken back together, within
-        // one more window.
+        // one more window. A question asks first whether a console runs, and a click made in the
+        // last moments is seen to, each for the few seconds [`console_control`] spends on the
+        // consoles there are.
         self.stop.store(true, Ordering::Relaxed);
         self.tx = None;
         if let Some(h) = self.handle.take()
@@ -2537,11 +2723,16 @@ mod tests {
     /// It also records each call's `app_icon` and hint keys. Those are built inside `notify_over`
     /// and are invisible to a caller holding a `Sink`, so serving the call is the only place they
     /// can be observed as the daemon actually receives them.
+    #[derive(Clone, Default)]
     struct FakeDaemon {
         calls: Arc<AtomicU64>,
         seen: Arc<RwLock<Vec<Served>>>,
         /// The ids it was asked to close.
         closed: Arc<RwLock<Vec<u32>>>,
+        /// The actions each notification came with.
+        offered: Arc<RwLock<Vec<Vec<String>>>>,
+        /// Whether it says that it tells of no click.
+        deaf: bool,
     }
 
     /// One served `Notify`, in the parts a test asserts on: the application name, the icon
@@ -2558,11 +2749,12 @@ mod tests {
             app_icon: String,
             _summary: String,
             _body: String,
-            _actions: Vec<String>,
+            actions: Vec<String>,
             hints: std::collections::HashMap<String, zbus::OwnedVariant>,
             _expire_timeout: i32,
         ) -> u32 {
             self.calls.fetch_add(1, Ordering::Relaxed);
+            self.offered.write().unwrap().push(actions);
             let mut keys: Vec<String> = hints.keys().cloned().collect();
             keys.sort();
             let image_path = hints
@@ -2581,6 +2773,11 @@ mod tests {
                 77 => Ok(()),
                 _ => Err(zbus::fdo::Error::Failed(String::new())),
             }
+        }
+
+        async fn get_capabilities(&self) -> Vec<String> {
+            let can = if self.deaf { "body" } else { "actions" };
+            vec![can.to_string()]
         }
 
         async fn get_server_information(&self) -> (String, String, String, String) {
@@ -2788,16 +2985,9 @@ mod tests {
             return;
         };
         let address = crate::testutil::bus_address(&sock);
-        let closed: Arc<RwLock<Vec<u32>>> = Arc::default();
-        let serve = || {
-            let daemon = FakeDaemon {
-                calls: Arc::default(),
-                seen: Arc::default(),
-                closed: Arc::clone(&closed),
-            };
-            serve_daemon(&address, daemon)
-        };
-        let first = serve();
+        let daemon = FakeDaemon::default();
+        let closed = Arc::clone(&daemon.closed);
+        let first = serve_daemon(&address, daemon.clone());
         let mut sink = DesktopSink::connect_to(Some(&address), app_name("kiro@demo-app[4242]"))
             .expect("the fake daemon is reachable");
         assert_eq!(sink.deliver("s", "b", None), Ok(Some(77)));
@@ -2808,9 +2998,235 @@ mod tests {
         assert_eq!(sink.deliver("s", "b", None), Ok(Some(77)));
         drop(first);
         wait_until_unowned(&address);
-        let _second = serve();
+        let _second = serve_daemon(&address, daemon);
         sink.close(&[77]);
         assert_eq!(*closed.read().unwrap(), [77]);
+    }
+
+    /// A click on the notification of a question opens the page of what waits, where a console runs
+    /// to open it and the daemon tells of clicks. Nothing else leads there: a refusal, the click of
+    /// another application, nor one the daemon that was replaced had the id of.
+    #[test]
+    fn a_clicked_question_opens_what_waits() {
+        let _lock = crate::testutil::env_lock();
+        let dir = crate::testutil::TmpDir::new();
+        let sock = dir.join("bus");
+        let Some(_bus) = crate::testutil::test_bus(&sock) else {
+            skip_incapable!("skipping: no dbus-daemon on PATH");
+            return;
+        };
+        let address = crate::testutil::bus_address(&sock);
+        let data = crate::testutil::TmpDir::new();
+        let sink_on = || DesktopSink {
+            data_dir: Some(data.path().to_path_buf()),
+            ..DesktopSink::connect_to(Some(&address), app_name("kiro@demo-app[4242]"))
+                .expect("the fake daemon is reachable")
+        };
+        let daemon = FakeDaemon::default();
+        let offered = Arc::clone(&daemon.offered);
+        let first = serve_daemon(&address, daemon.clone());
+        let mut sink = sink_on();
+        assert_eq!(sink.put("s", "b", None, true), Ok(Some(77)));
+
+        let opened: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let noted = Arc::clone(&opened);
+        console_control::serve(data.path(), move |token| {
+            noted.lock().unwrap().push(token.map(str::to_string));
+        })
+        .expect("the console listens");
+        assert_eq!(sink.put("s", "b", None, true), Ok(Some(77)));
+        assert_eq!(sink.deliver("s", "b", None), Ok(Some(77)));
+        let none = Vec::<String>::new();
+        let click = vec!["default".to_string(), "Answer it".to_string()];
+        assert_eq!(
+            *offered.read().unwrap(),
+            [none.clone(), click.clone(), none.clone()]
+        );
+
+        let says = |daemon: &zbus::Connection, signal: &str, id: u32, what: &str| {
+            let to = None::<zbus::names::BusName>;
+            let at = "/org/freedesktop/Notifications";
+            let of = "org.freedesktop.Notifications";
+            zbus::block_on(daemon.emit_signal(to, at, of, signal, &(id, what))).unwrap();
+        };
+        // Until `n` pages were opened, or long enough for a click that opens one to have done it.
+        let attended = |sink: &mut DesktopSink, n: usize| {
+            let deadline = Instant::now() + Duration::from_secs(if n > 0 { 10 } else { 1 });
+            while Instant::now() < deadline {
+                sink.attend();
+                let opened = opened.lock().unwrap().clone();
+                if n > 0 && opened.len() >= n {
+                    return opened;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            opened.lock().unwrap().clone()
+        };
+        says(&first, "ActionInvoked", 77, "of a button");
+        assert_eq!(attended(&mut sink, 0), []);
+        says(&first, "ActivationToken", 77, "to the front");
+        says(&first, "ActivationToken", 5, "of another");
+        says(&first, "ActionInvoked", 77, "default");
+        says(&first, "ActionInvoked", 5, "default");
+        let front = Some("to the front".to_string());
+        assert_eq!(attended(&mut sink, 1), std::slice::from_ref(&front));
+
+        // Longer than a console waits before it opens another page.
+        assert_eq!(attended(&mut sink, 0).len(), 1);
+        drop(first);
+        wait_until_unowned(&address);
+        let second = serve_daemon(&address, daemon.clone());
+        says(&second, "ActionInvoked", 77, "default");
+        assert_eq!(attended(&mut sink, 0).len(), 1);
+        // Nor does a refusal the new one gave that id to.
+        assert_eq!(sink.deliver("s", "b", None), Ok(Some(77)));
+        says(&second, "ActionInvoked", 77, "default");
+        assert_eq!(attended(&mut sink, 0).len(), 1);
+        // The token was for the click it came with.
+        assert_eq!(sink.put("s", "b", None, true), Ok(Some(77)));
+        says(&second, "ActionInvoked", 77, "default");
+        assert_eq!(attended(&mut sink, 2), [front, None]);
+
+        // The daemon tells every connection of every application's clicks, and more of them than a
+        // connection holds unread keep back no answer to this one's calls.
+        for _ in 0..1000 {
+            says(&second, "ActionInvoked", 5, "default");
+        }
+        let started = Instant::now();
+        assert_eq!(sink.deliver("s", "b", None), Ok(Some(77)));
+        assert!(started.elapsed() < DELIVER_DEADLINE);
+        assert_eq!(attended(&mut sink, 0).len(), 2);
+
+        // Found again on a connection of its own, the daemon is still given a click to tell of.
+        zbus::block_on(sink.proxy.inner().connection().clone().close()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(sink.put("s", "b", None, true), Ok(Some(77)));
+            assert_eq!(offered.read().unwrap().last(), Some(&click));
+        }
+
+        drop(second);
+        wait_until_unowned(&address);
+        let _deaf = serve_daemon(
+            &address,
+            FakeDaemon {
+                deaf: true,
+                ..daemon
+            },
+        );
+        assert_eq!(sink_on().put("s", "b", None, true), Ok(Some(77)));
+        assert_eq!(offered.read().unwrap().last(), Some(&none));
+    }
+
+    /// A click takes the token that came with it, and no other notification's.
+    #[test]
+    fn a_click_takes_the_token_given_for_it() {
+        let mut heard = Heard {
+            of: [1, 2].into(),
+            ..Heard::default()
+        };
+        heard.take_in(HostSignal::Token(1, "one".into()));
+        heard.take_in(HostSignal::Action(2, CLICK.into()));
+        assert_eq!(heard.clicked, Some((2, None)));
+        heard.take_in(HostSignal::Token(1, "one".into()));
+        heard.take_in(HostSignal::Action(1, CLICK.into()));
+        assert_eq!(heard.clicked, Some((1, Some("one".into()))));
+        heard.take_in(HostSignal::Action(1, CLICK.into()));
+        assert_eq!(heard.clicked, Some((1, None)), "it is good for one click");
+    }
+
+    /// The delivery thread puts a question as one, tells it from a refusal, and sees to the clicks
+    /// for as long as the session runs.
+    #[test]
+    fn a_question_is_put_as_one_and_clicks_are_attended() {
+        struct Sorts(Arc<Mutex<Vec<String>>>);
+        impl Sink for Sorts {
+            fn deliver(&mut self, s: &str, _: &str, _: Option<u32>) -> Result<Option<u32>, ()> {
+                self.0.lock().unwrap().push(format!("refusal {s}"));
+                Ok(None)
+            }
+            fn put(
+                &mut self,
+                s: &str,
+                _: &str,
+                _: Option<u32>,
+                off_stderr: bool,
+            ) -> Result<Option<u32>, ()> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("question {s} {off_stderr}"));
+                Ok(None)
+            }
+            fn attend(&mut self) {
+                let mut said = self.0.lock().unwrap();
+                if said.last().is_some_and(|last| last.starts_with("question")) {
+                    said.push("attends".to_string());
+                }
+            }
+        }
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let policy = NotifyPolicy::uniform(NotifyMode::Always);
+        let notifier = Notifier::recording(policy, Box::new(Sorts(Arc::clone(&said))));
+        notifier.block(net_block("no.test:443", "denied-default"));
+        let _one = notifier.ask(request("a.test:443"));
+        let _other = notifier.ask_off_stderr(request("b.test:443"));
+        drop(notifier);
+        assert_eq!(
+            *said.lock().unwrap(),
+            [
+                "refusal Blocked: no.test:443",
+                "question Waiting: a.test:443 false",
+                "attends",
+                "question Waiting: b.test:443 true",
+                "attends",
+            ]
+        );
+    }
+
+    /// The sink of a launch finds the console in the data directory of that launch.
+    #[test]
+    fn the_console_is_looked_for_in_the_data_directory() {
+        let _lock = crate::testutil::env_lock();
+        let dir = crate::testutil::TmpDir::new();
+        let sock = dir.join("bus");
+        let Some(_bus) = crate::testutil::test_bus(&sock) else {
+            skip_incapable!("skipping: no dbus-daemon on PATH");
+            return;
+        };
+        let address = crate::testutil::bus_address(&sock);
+        let _daemon = serve_daemon(&address, FakeDaemon::default());
+        let _bus_of_the_launch = crate::testutil::EnvVar::set("DBUS_SESSION_BUS_ADDRESS", &address);
+        let _data = crate::testutil::EnvVar::set("SBX_DATA_DIR", dir.path());
+        let sink = DesktopSink::connect("kiro@demo-app[4242]").expect("the daemon is reachable");
+        assert_eq!(sink.data_dir.as_deref(), Some(dir.path()));
+    }
+
+    /// A question is shown with no click where the bus lets this hear of none.
+    #[test]
+    fn a_question_is_shown_where_no_click_can_be_heard() {
+        let _lock = crate::testutil::env_lock();
+        let dir = crate::testutil::TmpDir::new();
+        let sock = dir.join("bus");
+        let none = r#"<limit name="max_match_rules_per_connection">1</limit></busconfig>"#;
+        let Some(_bus) =
+            crate::testutil::test_bus_on(&sock, |conf| conf.replace("</busconfig>", none))
+        else {
+            skip_incapable!("skipping: no dbus-daemon on PATH");
+            return;
+        };
+        let address = crate::testutil::bus_address(&sock);
+        let daemon = FakeDaemon::default();
+        let offered = Arc::clone(&daemon.offered);
+        let _daemon = serve_daemon(&address, daemon);
+        let data = crate::testutil::TmpDir::new();
+        console_control::serve(data.path(), |_| ()).expect("the console listens");
+        let mut sink = DesktopSink {
+            data_dir: Some(data.path().to_path_buf()),
+            ..DesktopSink::connect_to(Some(&address), app_name("kiro@demo-app[4242]"))
+                .expect("the fake daemon is reachable")
+        };
+        assert_eq!(sink.put("s", "b", None, true), Ok(Some(77)));
+        assert_eq!(*offered.read().unwrap(), [Vec::<String>::new()]);
     }
 
     /// A stand-in desktop portal, answering the appearance `color-scheme` read with whatever the
@@ -2940,15 +3356,12 @@ mod tests {
         calls: Arc<AtomicU64>,
         seen: Arc<RwLock<Vec<Served>>>,
     ) -> zbus::Connection {
-        let closed = Arc::default();
-        serve_daemon(
-            address,
-            FakeDaemon {
-                calls,
-                seen,
-                closed,
-            },
-        )
+        let daemon = FakeDaemon {
+            calls,
+            seen,
+            ..FakeDaemon::default()
+        };
+        serve_daemon(address, daemon)
     }
 
     /// [`serve_fake`] for a daemon a test keeps more of.

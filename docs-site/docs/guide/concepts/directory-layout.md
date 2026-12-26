@@ -67,6 +67,7 @@ The important subtrees:
 | `broker/` | per-launch broker-plugin sockets and their record |
 | `signer/` | per-launch signer-plugin record sockets |
 | `ssh-agent/` | per-launch ssh-agent fence sockets and their record |
+| `web/` | the socket each running [`sbx web`](../cli/web) is asked to open its page through, when a [notification](../configuration/notify#what-waits-for-your-answer) is clicked |
 | `forward/` | per-launch inbound port-forward sockets |
 | `distro/` | unpacked distribution root filesystems (one per image digest) |
 | `portal/` | per-launch in-cage desktop portal state |

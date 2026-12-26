@@ -2916,6 +2916,7 @@ mod tests {
             "broker",
             "signer",
             "ssh-agent",
+            "web",
             "mise-stage",
             "flake-inline",
             "logs",

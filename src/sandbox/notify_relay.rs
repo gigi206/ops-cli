@@ -429,7 +429,7 @@ impl HostBus for WindowsToasts {
 
 /// One of the host daemon's signals the relay carries back to the cage, reduced to its arguments.
 #[derive(Debug, PartialEq, Eq)]
-enum HostSignal {
+pub(super) enum HostSignal {
     /// `ActivationToken`: the id and the token, which the specification gives an app to activate its
     /// window with. A daemon that sends one sends it before the click's `ActionInvoked`.
     Token(u32, String),
@@ -470,7 +470,15 @@ impl HostSignal {
 /// any client that waits on its notification, stops listening at the close: an action relayed after
 /// it reaches nobody. Two streams raced in one `select!` hand over whichever is ready first, which
 /// is either.
-type HostSignals = BoxStream<'static, Option<HostSignal>>;
+pub(super) type HostSignals = BoxStream<'static, Option<HostSignal>>;
+
+/// The signals of the daemon that serves `host`, each reduced to its arguments.
+pub(super) async fn signals_of(
+    host: &HostNotificationsProxy<'static>,
+) -> zbus::Result<HostSignals> {
+    let signals = host.inner().receive_all_signals().await?;
+    Ok(signals.map(|msg| HostSignal::of(&msg)).boxed())
+}
 
 /// Where the relay sends a cage's notifications.
 #[derive(Debug, PartialEq, Eq)]
@@ -1524,12 +1532,7 @@ async fn relay(
     // The daemon's signals, each reduced to its arguments. Neither the Mac nor Windows sends any
     // back, so there the stream never yields and the loop waits on the calls and the shutdown alone.
     let mut signals: HostSignals = match target {
-        RelayTarget::Daemon => host
-            .inner()
-            .receive_all_signals()
-            .await?
-            .map(|msg| HostSignal::of(&msg))
-            .boxed(),
+        RelayTarget::Daemon => signals_of(&host).await?,
         RelayTarget::Mac | RelayTarget::Windows => futures_util::stream::pending().boxed(),
     };
     loop {

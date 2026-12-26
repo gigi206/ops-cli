@@ -143,7 +143,12 @@ pub(crate) fn session_pending(
 /// pid source (the socket glob), distinct from the session registry — a launch may have a control
 /// socket before, or without, a registry record.
 pub(crate) fn session_pids(data_dir: &Path) -> Vec<u32> {
-    let Ok(entries) = std::fs::read_dir(control_dir(data_dir)) else {
+    socket_pids(&control_dir(data_dir))
+}
+
+/// The pids of the control sockets in `dir`, sorted, those of processes that ended included.
+pub(crate) fn socket_pids(dir: &Path) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut pids: Vec<u32> = entries

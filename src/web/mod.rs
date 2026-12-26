@@ -45,7 +45,7 @@ pub(crate) use live::tests::Machine;
 
 use std::io::{BufRead as _, IsTerminal as _};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -165,7 +165,7 @@ pub(crate) fn serve(port: u16, open: bool, project: PathBuf) -> ExitCode {
         }
     };
     let data = crate::store::Layout::from_env().map(|layout| layout.data_dir().to_path_buf());
-    let state = api::State::new(data).keeping(volume::Kept::here());
+    let state = api::State::new(data.clone()).keeping(volume::Kept::here());
     let asked_again = std::io::stdin().is_terminal();
     let console = Arc::new(Console::new(Gate::new(at), project, state, asked_again));
     let Some(link) = link(&console.gate) else {
@@ -182,7 +182,14 @@ pub(crate) fn serve(port: u16, open: bool, project: PathBuf) -> ExitCode {
         std::thread::spawn(move || links_on_demand(&console.gate));
     }
     if open {
-        open_in_browser(&link);
+        open_in_browser(&link, None);
+    }
+    if let Some(data) = data.filter(|_| has_desktop())
+        && let Err(e) = answer_clicks(&console, &data, open_in_browser)
+    {
+        diag::warn(&format!(
+            "web: a click on a notification will not open this console: {e}"
+        ));
     }
     for stream in listener.incoming().flatten() {
         take(&console, stream);
@@ -195,6 +202,29 @@ pub(crate) fn serve(port: u16, open: bool, project: PathBuf) -> ExitCode {
 fn link(gate: &Gate) -> Option<String> {
     let ticket = gate.ticket()?;
     Some(format!("{}/#ticket={ticket}", gate.origin()))
+}
+
+/// Open the page of what waits with `open` each time the notification of a question is clicked on the
+/// desktop, which the sessions of `data` tell this console of. `open` is given the link, and the
+/// token that lets the browser come to the front.
+fn answer_clicks(
+    console: &Arc<Console>,
+    data: &Path,
+    open: impl Fn(&str, Option<&str>) + Send + Sync + 'static,
+) -> std::io::Result<()> {
+    let console = Arc::clone(console);
+    crate::sandbox::console_control::serve(data, move |token| {
+        if let Some(link) = link(&console.gate) {
+            open(&format!("{link}&page=requests"), token);
+        }
+    })
+}
+
+/// Whether this was started on a desktop of this machine, where a notification is clicked. One
+/// started over ssh has its page read on another machine.
+fn has_desktop() -> bool {
+    let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    (set("WAYLAND_DISPLAY") || set("DISPLAY")) && !crate::storage::in_remote_session()
 }
 
 /// Print a link each time the person at the terminal presses Enter, for as long as there is one.
@@ -240,7 +270,9 @@ fn has_terminal() -> bool {
 }
 
 /// Hand `link` to the browser of the desktop. A machine with none has the link on the terminal.
-fn open_in_browser(link: &str) {
+/// `token` is the one the desktop gave for the click that asked for it, without which the browser
+/// may open the page behind the other windows.
+fn open_in_browser(link: &str, token: Option<&str>) {
     let Some(opener) = crate::store::find_trusted_on_path("xdg-open") else {
         return;
     };
@@ -250,6 +282,11 @@ fn open_in_browser(link: &str) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(token) = token {
+        // The names Wayland and X11 programs each look for it under.
+        command.env("XDG_ACTIVATION_TOKEN", token);
+        command.env("DESKTOP_STARTUP_ID", token);
+    }
     // The browser it starts may be its child, and outlives the console.
     crate::sandbox::away_from_the_terminal(&mut command);
     if let Ok(mut child) = command.spawn() {

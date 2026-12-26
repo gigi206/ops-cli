@@ -148,13 +148,11 @@ fn enter_gives_a_link_after_ctrl_d_was_typed() {
     );
 }
 
-/// The browser that opens the page may be started by this very command, and stays when Ctrl-C stops
-/// the console: it is not of the group the terminal signals.
-#[test]
-fn the_browser_is_opened_apart_from_the_terminal() {
+/// Have what opens the browser of `command` be a program in `home` that writes, in the file this
+/// returns, the group and the session it runs in, the link, and the two activation tokens.
+fn notes_what_it_opens(command: &mut std::process::Command, home: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
-    let home = TmpDir::new("w");
-    let bin = home.path().join("bin");
+    let bin = home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let opener = bin.join("xdg-open");
     // Its group and its session are the fifth and the sixth field of its record. It is also run with
@@ -162,20 +160,93 @@ fn the_browser_is_opened_apart_from_the_terminal() {
     std::fs::write(
         &opener,
         "#!/bin/sh\n[ -n \"$OPENED\" ] || exit 0\nread -r _ _ _ _ group session _ < /proc/$$/stat\n\
-         echo \"$group $session $1\" > \"$OPENED.part\"\nmv \"$OPENED.part\" \"$OPENED\"\n",
+         echo \"$group $session $1 $XDG_ACTIVATION_TOKEN $DESKTOP_STARTUP_ID\" > \"$OPENED.part\"\nmv \"$OPENED.part\" \"$OPENED\"\n",
     )
     .unwrap();
     std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
     common::settle_program(&opener);
-    let opened = home.path().join("opened");
-    let mut pty = Pty::open(None);
+    let opened = home.join("opened");
     let path = std::env::var_os("PATH").unwrap_or_default();
     let search = std::iter::once(bin).chain(std::env::split_paths(&path));
-    let mut command = in_terminal(env!("CARGO_BIN_EXE_sbx"), home.path(), &pty);
     command
-        .arg("web")
         .env("PATH", std::env::join_paths(search).unwrap())
-        .env("OPENED", &opened);
+        .env("OPENED", &opened)
+        .env_remove("XDG_ACTIVATION_TOKEN")
+        .env_remove("DESKTOP_STARTUP_ID");
+    opened
+}
+
+/// A session whose notification is clicked has the console open the page of what waits, one started
+/// with `--no-open` too, and the browser is handed the token that lets it come to the front. A
+/// console with no desktop of this machine to open it on listens for no click.
+#[test]
+fn a_click_on_a_notification_opens_the_page_of_what_waits() {
+    for (wayland, x11, remote, listens) in [
+        ("wayland-9", "", None, true),
+        ("", ":9", None, true),
+        ("", "", None, false),
+        ("wayland-9", ":9", Some("SSH_CONNECTION"), false),
+    ] {
+        let home = TmpDir::new("w");
+        let project = home.path().join("shop");
+        std::fs::create_dir(&project).unwrap();
+        let mut command = common::isolated_sbx("");
+        let opened = notes_what_it_opens(&mut command, home.path());
+        command
+            .args(["web", "--no-open"])
+            .current_dir(project)
+            .env("XDG_DATA_HOME", home.path())
+            .env("WAYLAND_DISPLAY", wayland)
+            .env("DISPLAY", x11)
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_TTY")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped());
+        if let Some(remote) = remote {
+            command.env(remote, "192.0.2.1 50000 192.0.2.2 22");
+        }
+        let mut console = Reaped(command.spawn().expect("spawn sbx"));
+        let mut link = String::new();
+        let out = console.0.stdout.take().expect("its output");
+        std::io::BufReader::new(out)
+            .read_line(&mut link)
+            .expect("a link");
+        // It answers once it has done all it does at its start.
+        assert!(page_of(link.trim()).is_ok(), "{link}");
+        let name = format!("sbx/web/control-{}.sock", console.0.id());
+        let socket = home.path().join(name);
+        assert_eq!(socket.exists(), listens, "{wayland} {x11} {remote:?}");
+        if !listens {
+            continue;
+        }
+
+        let mut asks = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        asks.write_all(b"REQUESTS token=front_TIME7\n").unwrap();
+        let mut answer = String::new();
+        asks.read_to_string(&mut answer).unwrap();
+        assert_eq!(answer, "ok\n");
+        let by = Instant::now() + Duration::from_secs(20);
+        while !opened.exists() && Instant::now() < by {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let said = std::fs::read_to_string(&opened).expect("nothing was opened");
+        let words: Vec<&str> = said.split_whitespace().collect();
+        let origin = link.split('#').next().unwrap();
+        assert!(words[2].starts_with(origin), "{said}");
+        assert!(words[2].ends_with("&page=requests"), "{said}");
+        assert_eq!(words[3..], ["front_TIME7", "front_TIME7"], "{said}");
+    }
+}
+
+/// The browser that opens the page may be started by this very command, and stays when Ctrl-C stops
+/// the console: it is not of the group the terminal signals.
+#[test]
+fn the_browser_is_opened_apart_from_the_terminal() {
+    let home = TmpDir::new("w");
+    let mut pty = Pty::open(None);
+    let mut command = in_terminal(env!("CARGO_BIN_EXE_sbx"), home.path(), &pty);
+    let opened = notes_what_it_opens(&mut command, home.path());
+    command.arg("web");
     let console = Reaped(command.spawn().expect("spawn sbx"));
     pty.release_slave();
     let mut out = Vec::new();

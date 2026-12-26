@@ -3321,6 +3321,8 @@ const RUNTIME_DIRS: &[(&str, &[&str])] = &[
     ("broker", &["control-", ""]),
     // The signer feed's socket. Nothing else is written here.
     ("signer", &["control-"]),
+    // The socket of a web console, which is killed rather than ended.
+    ("web", &["control-"]),
     ("forward", &["fwd-"]),
     ("portal", &[""]),
     ("proc", &["control-", "notif-"]),
@@ -5333,6 +5335,11 @@ mod tests {
         std::fs::create_dir_all(&signer).unwrap();
         std::fs::write(signer.join("control-1.sock"), b"x").unwrap();
         std::fs::write(signer.join("control-2.sock"), b"x").unwrap();
+        // The socket of a web console, whose launcher is the console itself.
+        let web = root.join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("control-1.sock"), b"x").unwrap();
+        std::fs::write(web.join("control-2.sock"), b"x").unwrap();
         // The filesystem lens's log socket, and the `[fs]` mask decoys — a directory holding a
         // mode-000 file, which the removal has to cope with rather than trip on.
         std::fs::write(fs.join("control-1.sock"), b"x").unwrap();
@@ -5358,9 +5365,9 @@ mod tests {
         let listed = sweep_runtime_dirs_with(root, false, &live);
         assert_eq!(
             listed.len(),
-            13,
+            14,
             "ca-2, control-2, fwd-2, portal/2, agent-2, ssh-agent/control-2, broker/2, \
-             broker/control-2, signer/control-2, fs/control-2, fs/mask-2, etc/2.0, etc/2.7: \
+             broker/control-2, signer/control-2, web/control-2, fs/control-2, fs/mask-2, etc/2.0, etc/2.7: \
              {listed:?}"
         );
         assert!(
@@ -5371,7 +5378,7 @@ mod tests {
 
         // The sweep removes exactly those — files and directories alike.
         let removed = sweep_runtime_dirs_with(root, true, &live);
-        assert_eq!(removed.len(), 13);
+        assert_eq!(removed.len(), 14);
         assert!(
             etc.join("1.0/open/xdg-open").exists(),
             "a live launch keeps the files its cage reads"
@@ -5388,6 +5395,8 @@ mod tests {
         );
         assert!(!signer.join("control-2.sock").exists());
         assert!(signer.join("control-1.sock").exists());
+        assert!(!web.join("control-2.sock").exists());
+        assert!(web.join("control-1.sock").exists());
         assert!(
             !fs.join("mask-2").exists(),
             "a dead launch's mask decoys go, mode-000 file and all"

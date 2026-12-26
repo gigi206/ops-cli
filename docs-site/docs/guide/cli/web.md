@@ -225,7 +225,8 @@ its contents are approved again.
 Under [`[network] mode = "ask"`](../networking/ask) a request the rules do not decide waits for a
 person, and so does a program under [`[proc] mode = "ask"`](../configuration/proc). The **Requests**
 page lists both, for every session of the machine. The top bar and the title of the browser tab
-count them wherever you are in the console.
+count them wherever you are in the console. While the console runs, a click on the
+[notification](../configuration/notify#what-waits-for-your-answer) of what waits opens this page.
 
 Each one says which session asks and what for, and is allowed or denied for as long as you choose:
 
@@ -816,6 +817,11 @@ A loopback port is open to every program of the machine, so the console checks e
   one published by [`forward`](../networking/forward) for instance, could open in place of the
   console and take its ticket. What the browser keeps for the console, the theme you picked, is left
   behind with the address.
+
+A session of yours can ask the console for one thing, to open its **Requests** page in your browser,
+when you click a notification. It asks through a socket in sbx's
+[data directory](../concepts/directory-layout), and is not given the link. A sandbox finds that
+directory empty, and a connection made from inside one is refused.
 
 Whoever has that session can change your configuration, approve a project, start a command in a
 sandbox, run an upgrade, install a plugin and remove what `sbx` keeps, logins included, as you can

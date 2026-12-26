@@ -471,6 +471,7 @@ pub(crate) const SUN_PATH_MAX: usize = 107;
 ///   `/egress/proxy-<pid>.sock`         (26)  egress proxy, bound into the cage
 ///   `/egress/control-<pid>.sock`       (28)  egress live control
 ///   `/fs/control-<pid>.sock`           (24)  filesystem-observation control
+///   `/web/control-<pid>.sock`          (25)  a web console's own socket
 ///   `/broker/<pid>/<name>.sock`        (33)  a broker plugin's host socket, one per declared
 ///                                            `[broker.<name>]`, in a per-launch subdir — the only
 ///                                            family whose width depends on a user-chosen name,

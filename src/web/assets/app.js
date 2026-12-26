@@ -6002,9 +6002,9 @@ function switchTheme() {
 async function start() {
   setTheme();
   dark.addEventListener("change", setTheme);
-  const ticket = location.hash.match(/^#ticket=(\w+)$/)?.[1];
+  const [, ticket, page] = location.hash.match(/^#ticket=(\w+)(?:&page=(\w+))?$/) ?? [];
   if (ticket) {
-    history.replaceState(null, "", "/");
+    history.replaceState(null, "", page ? `/#/${page}` : "/");
     const answer = await fetch("/api/session", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticket }) });
     const data = await answer.json();
     if (!answer.ok) return showSignIn(data.error);

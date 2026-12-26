@@ -186,6 +186,12 @@ const DATA_ENTRIES: &[Entry] = &[
         enumerate: Enumerate::None,
     },
     Entry {
+        label: "web/",
+        rel: "web",
+        desc: "sockets the web consoles that run are asked to open a page through",
+        enumerate: Enumerate::None,
+    },
+    Entry {
         label: "mise-stage/",
         rel: "mise-stage",
         desc: "staging area for a mise engine being provisioned",
@@ -800,6 +806,7 @@ mod tests {
             crate::sandbox::flake_inline::staging_root(data),
             crate::sandbox::fs_control::fs_control_dir(data),
             crate::sandbox::proc_control::proc_control_dir(data),
+            crate::sandbox::console_control::console_control_dir(data),
             crate::sandbox::task_control::task_dir(data, 1),
             parent_of(crate::sandbox::broker_control::broker_control_socket(
                 data, 1,

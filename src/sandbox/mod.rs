@@ -81,6 +81,7 @@ mod search;
 mod tarball;
 
 // Network egress (Model B): empty netns -> in-cage forwarder -> host MITM proxy.
+pub(crate) mod console_control;
 mod contract;
 pub(crate) mod control;
 pub(crate) mod egress;

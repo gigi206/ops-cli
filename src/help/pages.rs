@@ -1700,7 +1700,9 @@ pub(super) const PAGES: &[Page] = &[
             What a session waits for you to decide, a network request or a program under\n\
             `mode = \"ask\"`, is allowed or denied for once, for the session or for good. The last\n\
             answers for the session at once, then shows the rule that does so for later launches\n\
-            and the line it takes in the project's config, written when you save it.\n\n\
+            and the line it takes in the project's config, written when you save it. While the\n\
+            console runs, a click on the desktop's notification of what waits opens it there,\n\
+            with `--no-open` too.\n\n\
             The link opens one session, once, within two minutes; Enter in the terminal prints\n\
             another. The page answers the user who started it alone, at that address alone.",
     },
