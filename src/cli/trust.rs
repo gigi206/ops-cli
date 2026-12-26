@@ -218,8 +218,8 @@ pub(crate) fn review_and_trust(
             "{}",
             render_trust_review(
                 path,
-                shown.was.as_deref(),
-                &shown.now,
+                shown.known,
+                &shown.files,
                 shown.approval.as_ref(),
                 &epal
             )
@@ -250,10 +250,10 @@ pub(crate) struct Review {
 
 /// What a person is shown of a [`Review`] before they answer.
 pub(crate) struct ShownReview {
-    /// The contents last approved, when a copy is on record.
-    pub(crate) was: Option<Vec<Shown>>,
-    /// The contents read.
-    pub(crate) now: Vec<Shown>,
+    /// Whether a copy of the contents last approved is on record.
+    pub(crate) known: bool,
+    /// The files read, and those the approval covered that are gone.
+    pub(crate) files: Vec<ShownFile>,
     /// What approving them brings ([`approval_of`]).
     pub(crate) approval: Option<Result<Approval, String>>,
 }
@@ -277,10 +277,8 @@ impl Review {
     pub(crate) fn shown(&self, store_dir: &Path, path: &Path) -> ShownReview {
         let before = trust::approved(store_dir, path);
         ShownReview {
-            was: before
-                .as_ref()
-                .map(|(sbx, covered)| contents_of(path, sbx, covered)),
-            now: contents_of(path, &self.sbx, &self.covered),
+            known: before.is_some(),
+            files: files_of(path, before.as_ref(), (&self.sbx, &self.covered)),
             approval: approval_of(path, before.as_ref(), &self.sbx, &self.covered),
         }
     }
@@ -343,18 +341,56 @@ fn approval_of(
     }))
 }
 
-/// One file of what a trust covers: the name it is shown under, and its bytes, which are what the
-/// approval is about. Two files that differ in bytes no reader tells apart are not the same.
-pub(crate) type Shown = (String, Vec<u8>);
+/// One file of what a trust covers, as it was approved and as it is. The bytes are what the approval
+/// is about: two contents that differ in bytes no reader tells apart are not the same.
+pub(crate) struct ShownFile {
+    /// The name it is shown under.
+    pub(crate) name: String,
+    /// What was approved, or `None` for a file the approval did not cover, or when no copy of what
+    /// it covered is on record.
+    pub(crate) was: Option<Vec<u8>>,
+    /// What was read, or `None` for a file that is gone.
+    pub(crate) now: Option<Vec<u8>>,
+}
 
-/// The files a trust covers, named for display: the config as it was given, then each mise file
-/// by its path relative to the project, then each sops file the config names, under `sops:`. A
-/// sops file is shown as it is on disk, ciphertext and metadata: the metadata is what decides where
-/// the host's `sops` fetches its key, so a change to it is what the review must show.
-fn contents_of(path: &Path, sbx: &[u8], mise: &trust::TrustInputs) -> Vec<Shown> {
-    std::iter::once((path.display().to_string(), sbx.to_vec()))
-        .chain(mise.iter().cloned())
-        .collect()
+/// The files a trust covers, each beside its approved contents: the config as it was given, then
+/// each mise file by its path relative to the project, then each sops file the config names, under
+/// `sops:`, then what the approval covered and is no longer there. A sops file is shown as it is on
+/// disk, ciphertext and metadata: the metadata is what decides where the host's `sops` fetches its
+/// key, so a change to it is what the review must show.
+///
+/// The config is held to the config, and a covered file to the covered file of its name: the config
+/// is named as it was typed, from any directory, and a project may name a mise file the same way.
+fn files_of(
+    path: &Path,
+    approved: Option<&(Vec<u8>, trust::TrustInputs)>,
+    (sbx, covered): (&[u8], &trust::TrustInputs),
+) -> Vec<ShownFile> {
+    let config = path.display().to_string();
+    let named = |tag: &str| {
+        if tag == config {
+            format!("{tag} (a file its trust covers)")
+        } else {
+            tag.to_string()
+        }
+    };
+    let before = approved.map_or(&[][..], |(_, covered)| covered);
+    let of = |set: &[(String, Vec<u8>)], tag: &str| {
+        let held = set.iter().find(|(held, _)| held == tag);
+        held.map(|(_, bytes)| bytes.clone())
+    };
+    let gone = before.iter().filter(|(tag, _)| of(covered, tag).is_none());
+    let mut files = vec![ShownFile {
+        was: approved.map(|(sbx, _)| sbx.clone()),
+        now: Some(sbx.to_vec()),
+        name: config.clone(),
+    }];
+    files.extend(covered.iter().chain(gone).map(|(tag, _)| ShownFile {
+        name: named(tag),
+        was: of(before, tag),
+        now: of(covered, tag),
+    }));
+    files
 }
 
 /// The review printed before a trust is recorded: what the approval brings ([`render_approval`]),
@@ -365,41 +401,28 @@ fn contents_of(path: &Path, sbx: &[u8], mise: &trust::TrustInputs) -> Vec<Shown>
 /// test).
 fn render_trust_review(
     path: &Path,
-    approved: Option<&[Shown]>,
-    now: &[Shown],
+    known: bool,
+    files: &[ShownFile],
     approval: Option<&Result<Approval, String>>,
     pal: &style::Palette,
 ) -> String {
     let (n, dim, r) = (pal.name, pal.dim, pal.reset);
     let shown_path = visible_path(path);
-    let mut out = match approved {
-        Some(_) => {
-            format!("sbx: {n}{shown_path}{r} changed since it was trusted; trusting it grants:\n")
-        }
-        None => format!(
+    let mut out = if known {
+        format!("sbx: {n}{shown_path}{r} changed since it was trusted; trusting it grants:\n")
+    } else {
+        format!(
             "sbx: {n}{shown_path}{r} {dim}(no approved contents on record){r}; trusting it grants:\n"
-        ),
+        )
     };
     if let Some(approval) = approval {
         out.push_str(&render_approval(approval, pal));
     }
-    fn find<'a>(set: &'a [Shown], name: &str) -> Option<&'a [u8]> {
-        set.iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, bytes)| bytes.as_slice())
-    }
-    let mut names: Vec<&str> = now.iter().map(|(k, _)| k.as_str()).collect();
-    for (k, _) in approved.unwrap_or_default() {
-        if !names.contains(&k.as_str()) {
-            names.push(k);
-        }
-    }
-    for name in names {
-        let old = approved.and_then(|set| find(set, name));
-        let new = find(now, name);
-        if approved.is_some() && old == new {
+    for ShownFile { name, was, now } in files {
+        if known && was == now {
             continue;
         }
+        let (old, new) = (was.as_deref(), now.as_deref());
         out.push_str(&format!("{n}--- {}{r}\n", visible(name)));
         out.push_str(&match (old.unwrap_or_default(), new.unwrap_or_default()) {
             (b"", b"") if new.is_some() => format!("{dim}(an empty file){r}\n"),
@@ -851,21 +874,75 @@ mod tests {
         );
     }
 
-    fn shown(set: &[(&str, &str)]) -> Vec<Shown> {
-        set.iter()
-            .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
-            .collect()
+    /// The files a trust covers as a review holds them, the config first.
+    fn covered(set: &[(&str, &str)]) -> (Vec<u8>, trust::TrustInputs) {
+        let mut files = set
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()));
+        let (_, config) = files.next().expect("a config");
+        (config, files.collect())
+    }
+
+    /// The review of `now`, over `was` when it was approved, for the config typed as `path`.
+    fn review_of(
+        path: &str,
+        was: Option<&(Vec<u8>, trust::TrustInputs)>,
+        (sbx, inputs): &(Vec<u8>, trust::TrustInputs),
+        approval: Option<&Result<Approval, String>>,
+    ) -> String {
+        let path = Path::new(path);
+        let files = files_of(path, was, (sbx, inputs));
+        let plain = style::Palette::plain();
+        render_trust_review(path, was.is_some(), &files, approval, &plain)
+    }
+
+    /// A project may name a mise file by the path its config was typed under. Each is held to its
+    /// own: both are shown at a first approval, told apart by name, and the one that changes since
+    /// is the one shown, whichever it is, as one that appears or goes is.
+    #[test]
+    fn a_covered_file_named_as_the_config_was_typed_is_shown_for_itself() {
+        let typed = "demo/.sbx.toml";
+        let (before, after) = ("[tools]\nnode = \"22\"\n", "[tools]\nnode = \"24\"\n");
+        let was = covered(&[("", "gpu = true\n"), (typed, before)]);
+        let first = review_of(typed, None, &was, None);
+        assert!(
+            first.ends_with(
+                "--- demo/.sbx.toml\n@@ -1 +1 @@\n+gpu = true\n\
+                 --- demo/.sbx.toml (a file its trust covers)\n@@ -1 +1 @@\n+[tools]\n+node = \"22\"\n"
+            ),
+            "{first}"
+        );
+        let heads = |now: &(Vec<u8>, trust::TrustInputs)| -> Vec<String> {
+            let shown = review_of(typed, Some(&was), now, None);
+            shown
+                .lines()
+                .skip(1)
+                .filter(|line| !line.starts_with("@@"))
+                .map(str::to_string)
+                .collect()
+        };
+        let other = "--- demo/.sbx.toml (a file its trust covers)";
+        assert_eq!(
+            heads(&covered(&[("", "gpu = true\n"), (typed, after)])),
+            [other, "+node = \"24\"", "-node = \"22\""]
+        );
+        assert_eq!(
+            heads(&covered(&[("", "gpu = false\n"), (typed, before)])),
+            ["--- demo/.sbx.toml", "+gpu = false", "-gpu = true"]
+        );
+        assert_eq!(
+            heads(&covered(&[("", "gpu = true\n")])),
+            [other, "-[tools]", "-node = \"22\""]
+        );
     }
 
     /// The approval is about bytes, so a change its lines do not show by their text is shown: a line
     /// ending, the break at the end of the file, a byte that is no text, a file with no line.
     #[test]
     fn a_change_the_text_of_a_line_does_not_show_is_shown() {
-        let p = style::Palette::plain();
-        let one = |bytes: Option<&[u8]>| -> Vec<Shown> {
-            let config = (".sbx.toml".to_string(), b"x = 1\n".to_vec());
+        let one = |bytes: Option<&[u8]>| -> (Vec<u8>, trust::TrustInputs) {
             let other = bytes.map(|b| ("mise.toml".to_string(), b.to_vec()));
-            std::iter::once(config).chain(other).collect()
+            (b"x = 1\n".to_vec(), other.into_iter().collect())
         };
         type Bytes<'a> = Option<&'a [u8]>;
         let cases: [(Bytes, Bytes, &str); 8] = [
@@ -896,7 +973,7 @@ mod tests {
             (Some(b""), Some(b"\n"), "@@ -1 +1 @@\n+\n"),
         ];
         for (was, now, shows) in cases {
-            let review = render_trust_review(Path::new("p"), Some(&one(was)), &one(now), None, &p);
+            let review = review_of("p", Some(&one(was)), &one(now), None);
             assert_eq!(
                 review,
                 format!(
@@ -911,12 +988,11 @@ mod tests {
     fn the_review_shows_what_changed_since_the_approval_and_nothing_else() {
         // The scenario the review exists for: the cage appends a bind to a trusted config, and the
         // user is asked to re-approve. The added path is what they must see.
-        let p = style::Palette::plain();
-        let was = shown(&[
+        let was = covered(&[
             (".sbx.toml", "network = \"filter\"\nenv = { A = \"1\" }\n"),
             ("mise.toml", "[tools]\nnode = \"22\"\n"),
         ]);
-        let now = shown(&[
+        let now = covered(&[
             (
                 ".sbx.toml",
                 "network = \"filter\"\nbinds = [\"/home/u/.ssh\"]\nenv = { A = \"1\" }\n",
@@ -924,7 +1000,7 @@ mod tests {
             ("mise.toml", "[tools]\nnode = \"22\"\n"),
         ]);
         assert_eq!(
-            render_trust_review(Path::new(".sbx.toml"), Some(&was), &now, None, &p),
+            review_of(".sbx.toml", Some(&was), &now, None),
             "sbx: .sbx.toml changed since it was trusted; trusting it grants:\n\
              --- .sbx.toml\n\
              @@ -2 +2 @@\n\
@@ -971,10 +1047,10 @@ mod tests {
                 stops: stops.iter().map(ToString::to_string).collect(),
             })
         };
-        let now = shown(&[(".sbx.toml", "x = 1\n")]);
+        let now = covered(&[(".sbx.toml", "x = 1\n")]);
         let said = approval(grants, &["app `demo`: refused"]);
         assert_eq!(
-            render_trust_review(Path::new(".sbx.toml"), None, &now, Some(&said), &p),
+            review_of(".sbx.toml", None, &now, Some(&said)),
             "sbx: .sbx.toml (no approved contents on record); trusting it grants:\n  \
              !! secret: https://api.example.com (Authorization) — a credential is injected here\n  \
              !  app demo, forward: 1455 — host loopback port\n     \
@@ -1019,19 +1095,18 @@ mod tests {
 
     #[test]
     fn the_review_shows_every_line_when_nothing_was_approved_and_a_file_that_appeared() {
-        let p = style::Palette::plain();
-        let now = shown(&[(".sbx.toml", "binds = [\"/a\"]\n")]);
+        let now = covered(&[(".sbx.toml", "binds = [\"/a\"]\n")]);
         assert_eq!(
-            render_trust_review(Path::new(".sbx.toml"), None, &now, None, &p),
+            review_of(".sbx.toml", None, &now, None),
             "sbx: .sbx.toml (no approved contents on record); trusting it grants:\n\
              --- .sbx.toml\n\
              @@ -1 +1 @@\n\
              +binds = [\"/a\"]\n"
         );
         // A mise file created since the approval shows whole; one removed shows as removed.
-        let was = shown(&[(".sbx.toml", "x = 1\n"), (".tool-versions", "node 20\n")]);
-        let now = shown(&[(".sbx.toml", "x = 1\n"), ("mise.toml", "[tools]\n")]);
-        let out = render_trust_review(Path::new(".sbx.toml"), Some(&was), &now, None, &p);
+        let was = covered(&[(".sbx.toml", "x = 1\n"), (".tool-versions", "node 20\n")]);
+        let now = covered(&[(".sbx.toml", "x = 1\n"), ("mise.toml", "[tools]\n")]);
+        let out = review_of(".sbx.toml", Some(&was), &now, None);
         assert!(
             out.contains("--- mise.toml\n@@ -1 +1 @@\n+[tools]\n"),
             "{out}"
@@ -1096,15 +1171,14 @@ mod tests {
     /// as an escape instead, whichever line or name carries it, and a tab stays a tab.
     #[test]
     fn the_review_shows_a_character_that_acts_on_the_terminal_as_an_escape() {
-        let p = style::Palette::plain();
-        let now = shown(&[
+        let now = covered(&[
             (
                 ".sbx.toml",
                 "a = 1\x1b[1A\x1b[2K\nb = 2\rc = 3\nd = \"\u{202e}x\u{2028}y\"\te = 4\n",
             ),
             ("mise\x07.toml", "[tools]\n"),
         ]);
-        let out = render_trust_review(Path::new("p\x1b/.sbx.toml"), None, &now, None, &p);
+        let out = review_of("p\x1b/.sbx.toml", None, &now, None);
         assert!(
             !out.contains(['\x1b', '\r', '\x07', '\u{202e}', '\u{2028}']),
             "a raw control character reached the review: {out:?}"

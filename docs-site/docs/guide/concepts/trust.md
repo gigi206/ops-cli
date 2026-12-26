@@ -198,7 +198,9 @@ there at launch; and read by the cage's mise, under that name and no other. A fi
 `conf.d` directory ranks below the fixed names, `.tool-versions` excepted, as mise ranks such a file
 below the configuration beside it; any other ranks above them, and of two such files the later in
 the list wins. A file listed that is not there at launch is not read, even if it appears
-during the session: there was nothing to approve.
+during the session: there was nothing to approve. When `sbx trust` is given the config by a
+path that is also the name of a listed file, it shows that file as
+`<name> (a file its trust covers)`.
 
 A name is a path inside the project that only descends: no absolute path, no `.` or
 `..`, no `:` (mise's separator), no pattern, and it ends in `.toml`. A file that resolves

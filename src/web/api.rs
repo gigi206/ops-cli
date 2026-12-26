@@ -912,39 +912,21 @@ fn review(args: &OnProject) -> Answer {
     let (entry, store) = reviewed(&args.project)?;
     let review = Review::of(&store, &entry).map_err(|e| Response::refusal(422, &e.to_string()))?;
     let about = review.shown(&store, &entry);
-    let was = |name: &str| {
-        let files = about.was.iter().flatten();
-        files
-            .filter(|(held, _)| held == name)
-            .map(|(_, bytes)| bytes.as_slice())
-            .next()
-    };
-    let mut files: Vec<Json> = about
-        .now
+    // A file the approval covered and the project no longer has is a change like another.
+    let files: Vec<Json> = about
+        .files
         .iter()
-        .map(|(name, bytes)| {
-            let before = was(name);
+        .map(|file| {
+            let now = file.now.as_deref().unwrap_or_default();
             json!({
-                "name": diag::visible(name),
-                "text": diag::visible_lines(&diag::spelled_out(bytes)),
-                "known": before.is_some(),
-                "same": before == Some(bytes.as_slice()),
-                "diff": diff_json(before.unwrap_or_default(), bytes),
+                "name": diag::visible(&file.name),
+                "text": diag::visible_lines(&diag::spelled_out(now)),
+                "known": file.was.is_some(),
+                "same": file.was == file.now,
+                "diff": diff_json(file.was.as_deref().unwrap_or_default(), now),
             })
         })
         .collect();
-    // A file the approval covered and the project no longer has is a change like another.
-    let gone = about
-        .was
-        .iter()
-        .flatten()
-        .filter(|(name, _)| !about.now.iter().any(|(now, _)| now == name));
-    files.extend(gone.map(|(name, bytes)| {
-        json!({
-            "name": diag::visible(name), "text": "", "known": true, "same": false,
-            "diff": diff_json(bytes, b""),
-        })
-    }));
     let (grants, stops, fault) = match &about.approval {
         Some(Ok(approval)) => (
             grants_json(&approval.grants),
@@ -958,7 +940,7 @@ fn review(args: &OnProject) -> Answer {
         "path": shown(&entry),
         "state": state_word(review.state),
         "digest": review.digest,
-        "approved_before": about.was.is_some(),
+        "approved_before": about.known,
         "files": files,
         "grants": grants,
         "stops": stops,
