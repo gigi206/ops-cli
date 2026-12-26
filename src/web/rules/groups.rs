@@ -48,11 +48,12 @@ fn entry(text: &str) -> Json {
     row(text, &words.join(", "), false, &facts)
 }
 
-/// The ports an entry names, which a list of what is kept out of the log does not hold to.
+/// The ports an entry names, which a list of what is kept out of the log does not hold to, unless a
+/// pattern does.
 fn ports(kind: &RuleKind) -> String {
     let named = port(kind);
     match ports_of(kind) {
-        Some(Ports::Any) => named,
+        Some(Ports::Any) | None => named,
         _ => format!("{named}. A list of what is kept out of the log covers every port"),
     }
 }
@@ -144,8 +145,10 @@ mod tests {
             let kept =
                 says.strip_suffix(". A list of what is kept out of the log covers every port");
             assert_eq!(kept.unwrap_or(says), port, "{entry}");
-            // Held to a list of what is kept out of the log, which reads no port but any.
-            assert_eq!(kept.is_none(), port == "any", "{entry}");
+            // Held to a list of what is kept out of the log, which reads no port but any, or the
+            // ones of a pattern.
+            let as_named = port == "any" || entry.starts_with("re:");
+            assert_eq!(kept.is_none(), as_named, "{entry}");
             let mute = vec![config::group_rule(entry).unwrap()];
             let policy = EgressPolicy::new(vec![], vec![]).with_mute(mute);
             assert!(policy.muted("a.test", 9, Some("/"), Some("GET")), "{entry}");

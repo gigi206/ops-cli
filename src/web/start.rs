@@ -272,9 +272,9 @@ fn came_of(data_dir: &Path, project: &Path, ended: &Ended) -> Answer {
 /// the log of another, and is not read.
 fn printed(data_dir: &Path, pid: u32, launched: SystemTime) -> Json {
     let log = sandbox::detach_log_path(data_dir, pid);
-    let read = last_header_at(&log).ok().and_then(|(header, at)| {
+    let read = last_header_at(&log, pid).ok().and_then(|(header, at)| {
         let started = UNIX_EPOCH.checked_add(Duration::from_secs(header?.started))?;
-        (started <= launched).then(|| output::read_ended(&log, at).ok())?
+        (started <= launched).then(|| output::read_ended(&log, pid, at).ok())?
     });
     let (text, cut) = read.map_or((None, false), |(text, cut)| (Some(text), cut));
     json!({ "state": "over", "pid": pid, "printed": text, "cut": cut })

@@ -810,7 +810,7 @@ pub(crate) fn parse_tcp_target(target: &str) -> Result<(String, u16), String> {
 /// Written out: the canonicalization decodes the path, so a `%0a` the entry could carry past
 /// [`reject_control_bytes`] is a line break here and a `%1b` an escape, and a listing that keeps
 /// a refusal's own line breaks would let the decoded one start a line.
-fn opened_path(path: &str) -> String {
+pub(super) fn opened_path(path: &str) -> String {
     crate::diag::visible(&format!("/{}", canonical_segments(path).join("/")))
 }
 

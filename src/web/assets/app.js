@@ -453,7 +453,8 @@ const CONTROLS = {
     return h("div", {},
       h("input", {
         id, "aria-describedby": helpOf(field, id), type: "number", class: "mono", min: field.min, max: field.max, step: 1, placeholder: field.placeholder ?? rest.value, value: slot.get() ?? "",
-        oninput: (e) => slot.set(e.target.value === "" ? undefined : Math.trunc(Number(e.target.value))),
+        // What is no number yet reads as nothing: the one that was there is kept, and the field is marked.
+        oninput: (e) => e.target.validity.badInput || slot.set(e.target.value === "" ? undefined : Math.trunc(Number(e.target.value))),
       }),
       rest.value !== undefined && h("p", { class: "hint" }, `Unset: ${rest.value} (${rest.from})`));
   },
@@ -837,7 +838,7 @@ function namedEntries(field, slot, path, reserved) {
         const inside = h("div", { class: "inside" });
         const entry = h("details", { class: "entry", open: name === opened, ontoggle: () => {
           if (entry.open && !inside.firstChild) fill();
-          if (!entry.open) line.textContent = about(own.get());
+          if (!entry.open) line.textContent = visible(about(own.get()));
         } }, h("summary", {}, h("code", {}, name), line), inside);
         const fill = () => {
           const held = own.get();
@@ -923,10 +924,10 @@ function tomlLine(text) {
   else {
     let at = 0;
     for (const found of text.matchAll(/"(?:\\.|[^"\\])*"|'[^']*'|#.*$/g)) {
-      line.append(text.slice(at, found.index), h("span", { class: found[0][0] === "#" ? "comment" : "string" }, found[0]));
+      line.append(visible(text.slice(at, found.index)), h("span", { class: found[0][0] === "#" ? "comment" : "string" }, found[0]));
       at = found.index + found[0].length;
     }
-    line.append(text.slice(at));
+    line.append(visible(text.slice(at)));
   }
   return line;
 }
@@ -2590,6 +2591,8 @@ function sessionCard(session) {
 const FEEDS = { proc: "Programs", net: "Network", fs: "Files", ssh: "SSH keys", broker: "Brokers", signer: "Signatures", task: "Tasks" };
 /** The most lines kept on screen: past them, the oldest leave. */
 const LINES_MAX = 2000;
+/** The most characters drawn of one line of what a program printed: past them, they are counted. */
+const LINE_MAX = 4000;
 
 /** Words sbx wrote for a terminal, with what it puts between backticks as code. */
 const coded = (text) => text.split("`").map((part, i) => (i % 2 ? h("code", {}, part) : part));
@@ -3094,7 +3097,8 @@ function drawFiles() {
     for (const file of answer.files) files.set(file.path, file);
     if (files.size > most) {
       more = true;
-      const oldest = [...files.values()].filter((file) => !file.later).sort((a, b) => a.at - b.at);
+      // The ones that run later stay the longest.
+      const oldest = [...files.values()].sort((a, b) => Boolean(a.later) - Boolean(b.later) || a.at - b.at);
       for (const { path } of oldest.slice(0, files.size - most)) files.delete(path);
     }
     lost = undefined;
@@ -3111,19 +3115,33 @@ function drawFiles() {
 function lineWriter(log) {
   let line;
   let again = false;
+  /** How many characters of the line are drawn, and the word on the ones that are not. */
+  let drawn;
+  let rest;
+  const clear = () => { line.replaceChildren(); drawn = 0; rest = undefined; };
+  const add = (piece) => {
+    const fits = piece.slice(0, LINE_MAX - drawn);
+    drawn += fits.length;
+    if (fits) line.append(visible(fits));
+    if (fits.length === piece.length) return;
+    if (!rest) { line.append(rest = h("span", { class: "rest" })); rest.holds = 0; }
+    rest.holds += piece.length - fits.length;
+    rest.textContent = ` … ${count(rest.holds, "more character")} not shown`;
+  };
   return {
     /** The lines `text` adds, or writes on. */
     write(text) {
       const put = new Set();
-      const open = () => { if (!line) log.append(line = h("div", {})); put.add(line); };
+      const open = () => { if (!line) { log.append(line = h("div", {})); clear(); } put.add(line); };
       text.split("\n").forEach((part, i) => {
         if (i) { open(); line = undefined; again = false; }
         part.split("\r").forEach((piece, j) => {
           if (j) again = true;
           if (!piece) return;
           open();
-          line.textContent = (again ? "" : line.textContent) + visible(piece);
+          if (again) clear();
           again = false;
+          add(piece);
         });
       });
       return put;
@@ -3614,10 +3632,11 @@ function mouseSent(e, button, row, column, released) {
 }
 
 /** What a terminal sends for `text` that is pasted, which a program that asked for it is told from
- * what is typed. The end of that mark in the text itself would have the rest taken for keys. */
+ * what is typed. The end of that mark in the text itself would have the rest taken for keys, so no
+ * character that begins one, or does anything but part the text, is sent with it. */
 function pasted(text, marked) {
   const lines = text.replace(/\r?\n/g, "\r");
-  return marked ? `\x1b[200~${lines.replaceAll("\x1b[201~", "")}\x1b[201~` : lines;
+  return marked ? `\x1b[200~${lines.replace(/[^\P{Cc}\t\r]/gu, "")}\x1b[201~` : lines;
 }
 
 /** The colour `of` a character: the sixteen of the page, the cube and the greys, or one given whole. */

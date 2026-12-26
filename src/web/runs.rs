@@ -377,7 +377,8 @@ impl Run {
             Some(id) if id == self.id => args.from,
             _ => 0,
         };
-        let (text, next, cut) = output::read(&path_of(&self.said), Some(from)).map_err(|e| {
+        let since = output::Since::Offset(from);
+        let (text, next, cut) = output::read(&path_of(&self.said), since).map_err(|e| {
             let why = format!("what the command says could not be read: {e}");
             Response::refusal(500, &diag::visible(&why))
         })?;

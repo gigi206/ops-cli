@@ -51,7 +51,10 @@ pub(super) fn past(data_dir: &Path, args: &Past) -> Answer {
             Err(Response::refusal(409, why))
         }
         Some(_) => {
-            let (text, next, cut) = read(&path, args.from).map_err(unread)?;
+            let since = args
+                .from
+                .map_or(Since::Start(args.session.pid), Since::Offset);
+            let (text, next, cut) = read(&path, since).map_err(unread)?;
             Ok(json!({ "ended": false, "text": text, "next": next, "cut": cut }))
         }
         None => ended(data_dir, args, &path),
@@ -70,7 +73,7 @@ fn ended(data_dir: &Path, args: &Past, path: &Path) -> Answer {
     let mut project = args.project.as_deref().and_then(|p| project_key(p).ok());
     let mut from = args.from;
     if from.is_none() {
-        let found = each_header(path, 0, |header, lines| match header.launched {
+        let found = each_header(path, pid, 0, |header, lines| match header.launched {
             Some(launched) if launched.ticks == ticks => {
                 from = Some(lines.end);
                 project = Some(launched.project);
@@ -85,25 +88,33 @@ fn ended(data_dir: &Path, args: &Past, path: &Path) -> Answer {
             return Err(unread(e));
         }
     }
-    let read = from.map(|from| read_ended(path, from));
+    let read = from.map(|from| read_ended(path, pid, from));
     let read = read.transpose().map_err(unread)?;
     let (text, cut) = read.map_or((None, false), |(text, cut)| (Some(text), cut));
     let session = project.and_then(|project| finished::known(data_dir, &project, pid, ticks));
     Ok(json!({ "ended": true, "session": session, "text": text, "next": null, "cut": cut }))
 }
 
-/// The text of the log at `path` from the offset `from`, or of its last session; where the next
-/// read starts; and whether some of it is left out before that text.
-pub(super) fn read(path: &Path, from: Option<u64>) -> io::Result<(String, u64, bool)> {
+/// Where a log is read from.
+pub(super) enum Since {
+    /// An offset in the file.
+    Offset(u64),
+    /// The header of the last session of this pid, which the log is named by.
+    Start(u32),
+}
+
+/// The text of the log at `path` since `since`; where the next read starts; and whether some of it
+/// is left out before that text.
+pub(super) fn read(path: &Path, since: Since) -> io::Result<(String, u64, bool)> {
     let (window, whole, len) = tail_bytes(path, READ_MAX)?;
     let start = len - window.len() as u64;
-    let (body, cut) = match from {
+    let (body, cut) = match since {
         // Counted from the end, which both offsets are at most.
-        Some(from) => {
+        Since::Offset(from) => {
             let new = usize::try_from(len.saturating_sub(from)).unwrap_or(usize::MAX);
             (&window[window.len().saturating_sub(new)..], from < start)
         }
-        None => match last_session(&window) {
+        Since::Start(pid) => match last_session(&window, pid) {
             (Some(_), body) => (body, false),
             (None, body) => (body, !whole),
         },
@@ -113,16 +124,16 @@ pub(super) fn read(path: &Path, from: Option<u64>) -> io::Result<(String, u64, b
     Ok((text, len - (body.len() - read) as u64, cut))
 }
 
-/// The text a session that has ended printed to the log at `path` from the offset `from` on, and
-/// whether some of it is left out before that text.
+/// The text a session of `pid` that has ended printed to the log at `path` from the offset `from`
+/// on, and whether some of it is left out before that text.
 ///
-/// Another session may print to the same log by then: the text stops at its header. Nothing is left
+/// Another session of that pid may print to the same log by then: the text stops at its header. Nothing is left
 /// for a next read, so what ends inside a character or a sequence is read as it is.
-pub(super) fn read_ended(path: &Path, from: u64) -> io::Result<(String, bool)> {
+pub(super) fn read_ended(path: &Path, pid: u32, from: u64) -> io::Result<(String, bool)> {
     use std::os::unix::fs::FileExt as _;
     let log = std::fs::File::open(path)?;
     let mut until = log.metadata()?.len();
-    each_header(path, from, |_, lines| {
+    each_header(path, pid, from, |_, lines| {
         until = until.min(lines.start);
         false
     })?;
@@ -381,6 +392,31 @@ mod tests {
             (&other["text"], &other["ended"], &other["session"]),
             (&Json::Null, &json!(true), &Json::Null)
         );
+    }
+
+    /// A program may print the log of another session, whose header is then a line like the others.
+    #[test]
+    fn the_header_of_another_pid_is_a_line_that_was_printed() {
+        let data = TmpDir::new();
+        let (me, log) = detached(data.path(), true);
+        let start = me.start_ticks.to_string();
+        let launched = |ticks: u64| sandbox::Launched {
+            ticks,
+            app: None,
+            project: "/work/shop".to_string(),
+        };
+        let header =
+            |pid: u32, ticks: u64| sandbox::session_header(pid, 2, Some(&launched(ticks))) + "\n";
+        let other = header(me.pid + 1, 1);
+        let text = format!("one\n{other}two\n");
+        // It ran before the one that runs now, and each printed that header.
+        print(&log, &(header(me.pid, 1) + &text));
+        print(&log, &(header(me.pid, me.start_ticks) + &text));
+        for start in ["1", &start] {
+            let (status, told) = ask(data.path(), me.pid, start, &Json::Null);
+            assert_eq!(status, 200, "{told}");
+            assert_eq!((&told["text"], &told["cut"]), (&json!(text), &json!(false)));
+        }
     }
 
     /// The log outlives the session, and so does the page's way to it: the header says which of the

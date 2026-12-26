@@ -168,7 +168,7 @@ acts on it exactly as it would have in a foreground session, where the agent wri
 
 Logs are keyed by PID and appended to, so a PID the kernel later reuses writes into the same
 file. A header line separates the sessions and only the most recent one is shown; pass `--all`
-for the whole file.
+for the whole file. The header of another PID, in a log the session printed, separates nothing.
 
 ### The two lines sbx writes itself
 

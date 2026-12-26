@@ -18,7 +18,9 @@ use serde_json::{Value as Json, json};
 use super::super::api::project_dir;
 use super::super::http::Response;
 use super::{fault, row, sentence};
-use crate::allowlist::{EgressPolicy, Layer, Methods, Ports, Rule, RuleKind, Slot, classify_in};
+use crate::allowlist::{
+    EgressPolicy, Layer, Methods, Ports, Rule, RuleKind, Slot, classify_in, path_read,
+};
 use crate::config::{self, HeaderSecret, NetworkPolicy, Source, launched};
 use crate::diag;
 
@@ -221,7 +223,8 @@ impl Reading<'_> {
         let named = port(&rule.kind);
         let clear = ports_of(&rule.kind).is_none_or(|ports| ports.admits(80));
         match self.list {
-            List::Mute => "any, whichever the rule names".into(),
+            // A pattern is matched against the URL, which names the port.
+            List::Mute if ports_of(&rule.kind).is_some() => "any, whichever the rule names".into(),
             List::Deny if rule.layer == Layer::L7 && !clear => {
                 format!("{named}. HTTP in the clear takes port 80, which is not refused here")
             }
@@ -273,7 +276,7 @@ impl Reading<'_> {
     /// a `deny` stops it by its address alone, and a `mute` that names either leaves it in the log.
     fn connection(&self, rule: &Rule) -> String {
         let pathless = match &rule.kind {
-            RuleKind::Url { path, .. } => matches!(path.as_str(), "/" | "/*"),
+            RuleKind::Url { path, subtree, .. } => path_read(path, *subtree) == "/",
             _ => true,
         };
         let regex = matches!(rule.kind, RuleKind::Regex { .. });
@@ -317,7 +320,7 @@ pub(super) fn verbs_named(verbs: &[String]) -> Vec<&str> {
     verbs.collect()
 }
 
-/// Where a rule leads.
+/// Where a rule leads. A path is told as it is read, which is not always as it is written.
 pub(super) fn destination(rule: &Rule, every_host: bool) -> String {
     match &rule.kind {
         RuleKind::Host(host, _) => format!("{host}, without its subdomains"),
@@ -328,10 +331,10 @@ pub(super) fn destination(rule: &Rule, every_host: bool) -> String {
             path,
             subtree,
             ..
-        } => match (subtree, path.trim_end_matches("/*")) {
-            (true, "") => format!("{host}, at every path"),
+        } => match (subtree, path_read(path, *subtree).as_str()) {
+            (true, "/") => format!("{host}, at every path"),
             (true, base) => format!("{host}, at {base} and every path under it"),
-            (false, _) => format!("{host}, at {path} alone"),
+            (false, path) => format!("{host}, at {path} alone, with any query"),
         },
         RuleKind::Regex { .. } if every_host => "every host: the pattern matches any URL".into(),
         RuleKind::Regex { .. } => "every URL the pattern matches".into(),
@@ -621,7 +624,7 @@ mod tests {
             rule: "{POST} a.test:*/x",
             gist: "every port, POST",
             says: &[
-                ("Destination", "a.test, at /x alone"),
+                ("Destination", "a.test, at /x alone, with any query"),
                 ("Port", "any"),
                 ("Methods", "POST"),
                 (
@@ -629,7 +632,7 @@ mod tests {
                     "HTTPS and HTTP. Raw TCP has no path, and is not refused",
                 ),
             ],
-            covers: &["POST https://a.test:443/x", "POST http://a.test:80/x"],
+            covers: &["POST https://a.test:443/x?y=1", "POST http://a.test:80/x"],
             leaves: &[
                 "GET https://a.test:443/x",
                 "POST https://a.test:443/x/y",
@@ -654,6 +657,34 @@ mod tests {
             ],
             covers: &["GET https://a.test:443/x", "tcp://a.test:22"],
             leaves: &["GET https://b.test:443/x"],
+        },
+        // A path that leads back to the top names none.
+        Case {
+            list: "deny",
+            rule: "a.test/x/..",
+            gist: "port 443",
+            says: &[
+                ("Destination", "a.test, at / alone, with any query"),
+                ("Connection", "HTTPS and HTTP, and no raw TCP is passed on"),
+            ],
+            covers: &["GET https://a.test:443/", "tcp://a.test:443"],
+            leaves: &["GET https://a.test:443/x"],
+        },
+        Case {
+            list: "allow",
+            rule: "a.test/x/../*",
+            gist: "every method",
+            says: &[("Destination", "a.test, at every path")],
+            covers: &["GET https://a.test:443/y"],
+            leaves: &["GET https://b.test:443/y"],
+        },
+        Case {
+            list: "allow",
+            rule: "a.test/%73ecret",
+            gist: "every method",
+            says: &[("Destination", "a.test, at /secret alone, with any query")],
+            covers: &["GET https://a.test:443/secret?y=1"],
+            leaves: &["GET https://a.test:443/secret/y"],
         },
         Case {
             list: "deny",
@@ -765,12 +796,41 @@ mod tests {
             list: "mute",
             rule: "re:^https://a\\.test/",
             gist: "",
-            says: &[(
-                "Connection",
-                "HTTPS and HTTP, and raw TCP where the pattern matches the address alone",
-            )],
+            says: &[
+                (
+                    "Port",
+                    "any the pattern admits: the URL names it unless it is 443",
+                ),
+                (
+                    "Connection",
+                    "HTTPS and HTTP, and raw TCP where the pattern matches the address alone",
+                ),
+            ],
             covers: &["GET http://a.test:443/x", "tcp://a.test:443"],
-            leaves: &["tcp://a.test:22"],
+            leaves: &["GET https://a.test:8443/x", "tcp://a.test:22"],
+        },
+        // A refusal of raw TCP shows no path, and is taken for one at the top.
+        Case {
+            list: "mute",
+            rule: "a.test/*",
+            gist: "",
+            says: &[
+                ("Destination", "a.test, at every path"),
+                ("Connection", "HTTPS, HTTP and raw TCP"),
+            ],
+            covers: &["GET https://a.test:443/x", "tcp://a.test:443"],
+            leaves: &["tcp://b.test:443"],
+        },
+        Case {
+            list: "mute",
+            rule: "a.test/x/..",
+            gist: "",
+            says: &[
+                ("Destination", "a.test, at / alone, with any query"),
+                ("Connection", "HTTPS, HTTP and raw TCP"),
+            ],
+            covers: &["GET https://a.test:443/?y=1", "tcp://a.test:443"],
+            leaves: &["GET https://a.test:443/x"],
         },
         Case {
             list: "mute",

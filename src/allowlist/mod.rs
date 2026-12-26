@@ -727,17 +727,26 @@ impl RuleKind {
 /// but not `/secretarial` — the prefix is segment-aware). The rule path is canonicalized the
 /// same way as the request, and the trailing `/*` is stripped before comparison.
 fn path_matches(req_segs: &[String], rule_path: &str, subtree: bool) -> bool {
-    let base = if subtree {
-        rule_path.strip_suffix("/*").unwrap_or(rule_path)
-    } else {
-        rule_path
-    };
-    let rule_segs = canonical_segments(base);
+    let rule_segs = canonical_segments(named_path(rule_path, subtree));
     if subtree {
         req_segs.starts_with(&rule_segs)
     } else {
         req_segs == rule_segs.as_slice()
     }
+}
+
+/// The path a URL rule is written with, without the `/*` that marks a subtree.
+fn named_path(rule_path: &str, subtree: bool) -> &str {
+    match subtree {
+        true => rule_path.strip_suffix("/*").unwrap_or(rule_path),
+        false => rule_path,
+    }
+}
+
+/// The path a URL rule opens or closes, as [`path_matches`] reads the one it is written with: `/`
+/// where it names none.
+pub(crate) fn path_read(rule_path: &str, subtree: bool) -> String {
+    opened_path(named_path(rule_path, subtree))
 }
 
 /// Canonicalize a raw request target into path segments for matching: drop the query and the

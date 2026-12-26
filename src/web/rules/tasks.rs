@@ -181,7 +181,10 @@ fn started(text: &str, caller: Option<&str>) -> Json {
         ("Effect", effect),
         (
             "In turn",
-            "it starts nothing, unless what it may run in turn is listed".into(),
+            "it starts nothing, unless what it may run in turn is listed. One that is the same \
+             program file as the command, or as the interpreter of its script, may start what the \
+             command may"
+                .into(),
         ),
     ];
     if names_an_interpreter(basename(entry)) {
@@ -432,6 +435,12 @@ mod tests {
         );
         assert_eq!(fact(&told, "Worth a look"), None);
         let told = one("ssh", json!({ "caller": "git" }));
+        // A caller is known by its executable, so one that is the command's own has its list.
+        let turn = fact(&told, "In turn").unwrap();
+        assert!(
+            turn.contains("the same program file as the command"),
+            "{turn}"
+        );
         let effect = fact(&told, "Effect").unwrap();
         assert!(effect.starts_with("git may start it."), "{effect}");
 

@@ -377,6 +377,68 @@ fn a_change_is_shown_then_saved_and_never_over_another() {
         .until("sbx.field('Time zone').value === 'Europe/Rome'");
 }
 
+/// What a file holds is told in the order it is written in, wherever it stands in the file.
+#[test]
+fn a_character_that_reorders_a_line_is_written_out() {
+    let text = "[task.build]\ncmd = [\"make\"]\ndescription = \"\"\"\n\u{202e}one\n\u{202e}two\n\u{202e}three # four\"\"\"\n";
+    let Some(mut stage) = Stage::open(|desk| desk.approved(text)) else {
+        return;
+    };
+    stage.browser.goes("#/edit/project/-/tasks");
+    let line = "[...document.querySelectorAll('.entry > summary')].find((line) => line.innerText.includes('build'))";
+    let about = format!("{line}?.querySelector('.about').textContent");
+    let told = "\\u{202e}one";
+    stage.browser.until(&format!("{about} === {told:?}"));
+    // Opened and closed, its line is written again, as the browser tells of it.
+    for open in ["true", "false"] {
+        stage.browser.tells(&format!(
+            "(() => {{ globalThis.toggled = new Promise((then) => \
+             {line}.parentElement.addEventListener('toggle', () => then(true), {{ once: true }})); }})()"
+        ));
+        stage.browser.clicks(line);
+        assert_eq!(stage.browser.tells("toggled"), true);
+        stage
+            .browser
+            .until(&format!("{line}.parentElement.open === {open}"));
+    }
+    assert_eq!(stage.browser.tells(&about), told);
+    stage.browser.presses("Whole file");
+    let file = "document.querySelector('pre.toml').textContent";
+    stage.browser.until(&format!("{file}.includes('two')"));
+    let shown = stage.browser.tells(file);
+    let shown = shown.as_str().unwrap();
+    assert!(!shown.contains('\u{202e}'), "{shown:?}");
+    assert_eq!(shown.matches("\\u{202e}").count(), 3, "{shown:?}");
+}
+
+/// A browser gives a page nothing of what is typed in a field for a number while it is none.
+#[test]
+fn a_number_that_is_not_one_yet_leaves_the_one_that_was_there() {
+    let text = "[network]\nmode = \"deny\"\ndns_cache_ttl = 15\n";
+    let Some(mut stage) = Stage::open(|desk| desk.approved(text)) else {
+        return;
+    };
+    stage.browser.goes("#/edit/project/-/network");
+    let name = "Remember an address for, in seconds";
+    let field = format!("sbx.field({name:?})");
+    stage.browser.fills(name, "20e");
+    stage
+        .browser
+        .until("sbx.text('.ink-pane').includes('dns_cache_ttl = 20')");
+    stage.browser.settles();
+    let is_marked = format!("{field}.matches(':invalid')");
+    assert_eq!(stage.browser.tells(&is_marked), true);
+    stage.browser.types("1");
+    stage
+        .browser
+        .until("sbx.text('.ink-pane').includes('dns_cache_ttl = 200')");
+    assert_eq!(stage.browser.tells(&is_marked), false);
+    stage.browser.fills(name, "");
+    stage
+        .browser
+        .until("!sbx.text('.ink-pane').includes('+dns_cache_ttl') && !sbx.text('.ink-pane').includes('= 200')");
+}
+
 #[test]
 fn a_setting_is_found_by_its_name() {
     let Some(mut stage) = Stage::open(|_| {}) else {
@@ -1384,13 +1446,14 @@ fn a_terminal_gives_a_program_the_forms_it_asks_for() {
     );
     stage.browser.press("ArrowUp");
     stage.reads("ready ^[OA");
-    // The mark that ends what is pasted is not taken from what is pasted.
+    // The mark that ends what is pasted is not taken from what is pasted, whole or in pieces.
     stage.browser.tells(
-        "(() => { const held = new DataTransfer(); held.setData('text/plain', 'a\\nb\\x1b[201~c'); \
+        "(() => { const held = new DataTransfer(); \
+         held.setData('text/plain', 'a\\nb\\x1b[20\\x1b[201~1~\\x9b201~\\tc'); \
          document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: held, \
          bubbles: true, cancelable: true })); })()",
     );
-    stage.reads("^[OA^[[200~a^Mbc^[[201~");
+    stage.reads("^[OA^[[200~a^Mb[20[201~1~201~^Ic^[[201~");
     let place = stage.browser.tells(
         "(() => { const { x, y, width, height } = document.querySelector('.sheet').getBoundingClientRect(); \
          const { columns, rows } = sbx.size(); \
@@ -1584,6 +1647,49 @@ fn a_launch_in_the_background_leads_to_what_its_session_prints() {
     holds_back(&mut stage.browser, "leave");
     starts(&mut stage);
     stays_elsewhere(&mut stage.browser);
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+/// What a program prints with no end of line is one line, which would grow for as long as the page
+/// is open.
+#[test]
+fn a_line_that_never_ends_is_cut_and_says_so() {
+    let mut child = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let data = desk.data_dir();
+        let text = format!("short\n{}", "a".repeat(3_000));
+        child = Some(asleep(&data, desk.project(), &text));
+        data
+    }) else {
+        return;
+    };
+    let mut child = child.unwrap();
+    within(&mut stage.browser, child.id(), "Follow what it does");
+    stage.browser.presses("Output");
+    let line = "document.querySelector('.journal').lastElementChild";
+    stage
+        .browser
+        .until(&format!("{line}?.textContent.length === 3000"));
+    let log = sandbox::detach_log_path(&stage.desk.data_dir(), child.id());
+    let mut log = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+    let mut prints = |text: &str| log.write_all(text.as_bytes()).unwrap();
+    prints(&"b".repeat(1_005));
+    stage.browser.until(&format!(
+        "{line}.textContent === 'a'.repeat(3000) + 'b'.repeat(1000) + ' … 5 more characters not shown'"
+    ));
+    prints(&"c".repeat(10));
+    stage.browser.reads("15 more characters not shown");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+    // Written again, as a progress bar is, it is another text.
+    prints("\rdone");
+    stage
+        .browser
+        .until(&format!("{line}.textContent === 'done'"));
+    prints("\nnext");
+    stage
+        .browser
+        .until(&format!("{line}.textContent === 'next'"));
     child.kill().unwrap();
     child.wait().unwrap();
 }
@@ -2617,6 +2723,54 @@ fn what_a_session_wrote_is_listed_with_what_runs_later_first() {
             .tells("sbx.text('.page').includes('No file it wrote is recorded.')"),
         false
     );
+}
+
+/// The page holds what several answers named, so it keeps to the number each one keeps to.
+#[test]
+fn the_files_that_run_later_are_held_to_the_same_number() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let machine = machine.insert(Machine::on(&desk.project()));
+        machine.data.path().into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    let ring = writes(machine.data.path(), std::process::id());
+    // Three files are the most, in place of thousands.
+    stage.browser.tells(
+        "(() => { const real = fetch; globalThis.fetch = async (address, ...rest) => { \
+         const answer = await real(address, ...rest); \
+         return address.endsWith('/written') && answer.ok \
+         ? new Response(JSON.stringify({ ...await answer.json(), most: 3 })) : answer; }; })()",
+    );
+    within(
+        &mut stage.browser,
+        std::process::id(),
+        "Follow what it does",
+    );
+    stage.browser.presses("Files written");
+    stage
+        .browser
+        .reads("Nothing yet. A file shows here once it is written.");
+    let listed = "[...document.querySelectorAll('.files tbody th code')].map((cell) => cell.innerText).sort().join()";
+    let mut first = true;
+    for (path, held) in [
+        ("notes.md", "notes.md"),
+        ("a/Makefile", "a/Makefile,notes.md"),
+        ("b/Makefile", "a/Makefile,b/Makefile,notes.md"),
+        ("c/Makefile", "a/Makefile,b/Makefile,c/Makefile"),
+        ("d/Makefile", "b/Makefile,c/Makefile,d/Makefile"),
+        // One that does not run later leaves before them.
+        ("last.md", "b/Makefile,c/Makefile,d/Makefile"),
+        ("e/Makefile", "c/Makefile,d/Makefile,e/Makefile"),
+    ] {
+        ring.push(FsKind::Write, path);
+        if std::mem::take(&mut first) {
+            stage.browser.settles();
+        }
+        stage.browser.until(&format!("{listed} === {held:?}"));
+    }
 }
 
 /// Narrowed to an app, to an address and to what was refused, then forgotten.

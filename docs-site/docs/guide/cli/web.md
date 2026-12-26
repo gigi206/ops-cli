@@ -76,7 +76,10 @@ differently, and each line says what its own list does with it:
   [`default_methods`](../networking/modes#default_methods-apps-only) of the app that reads it;
 - a refused one that names no method covers them all, WebSocket included, but only on the ports it
   names;
-- one kept out of the log is so on every port.
+- one kept out of the log is so on every port, or on the ones a [pattern](../networking/rules#regex)
+  matches.
+
+A path is shown as it is [matched](../networking/rules#path-canonicalization), whatever the entry wrote.
 
 The app's `default_methods`, the groups, the credentials and the reserved destinations are the ones a
 launch takes now, from the saved files.
@@ -109,7 +112,8 @@ it:
   `default_methods` of an app. A `tcp://` one also says how the command gets to it: as it would
   outside a sandbox, through ssh alone, or by a tunnel the client has to open;
 - a [program](../tasks/execution#what-the-command-may-run-spawn) named without a path is the one the
-  task's sandbox finds, and the line says who may start it. An interpreter is pointed out;
+  task's sandbox finds, and the line says who may start it, and what it may start in turn. An
+  interpreter is pointed out;
 - a [closed file](../configuration/fs#opening-a-path-for-one-operation) it may read says which files
   the entry names. It opens only what the unreadable files of the project include.
 
