@@ -15,6 +15,7 @@ pub(crate) mod net;
 pub(crate) mod plugins;
 pub(crate) mod proc;
 pub(crate) mod projects;
+mod replaced;
 pub(crate) mod search;
 pub(crate) mod secret;
 pub(crate) mod session;
@@ -606,7 +607,7 @@ pub(crate) fn drop_replaced_copy(dir: &Path, name: &str) {
 /// One imported config file that a forced import replaced: the bytes that were there, and where
 /// they were kept.
 pub(crate) struct ReplacedFile {
-    /// What the file held before the write, for the caller to say what the new one no longer sets.
+    /// What the file held before the write, for the warning to say what the new one changes.
     pub(crate) previous: Vec<u8>,
     /// The copy beside it, `<name>.toml.replaced`.
     pub(crate) kept: PathBuf,
@@ -621,6 +622,15 @@ pub(crate) struct Installed {
 }
 
 impl Installed {
+    /// Warn of what `bytes`, the ones installed as the `noun` `name`, change of the file they
+    /// replaced ([`replaced::warning`]), when they replaced one that held others. An overwrite is
+    /// the one import that can lose something, a rule or a package added by hand on this machine.
+    pub(crate) fn warn_of_what_it_replaced(&self, noun: &str, name: &str, bytes: &[u8]) {
+        if let Some(previous) = &self.replaced {
+            diag::warn(&replaced::warning(noun, name, previous, bytes));
+        }
+    }
+
     /// Warn of what `bytes`, the ones installed, hold that a launch will not read as written
     /// ([`crate::config::manage::import_notes`]), each command the warning recommends reaching the
     /// installed file. Said by every import, of every file it installs, once all of them are there:
@@ -776,98 +786,6 @@ pub(crate) fn install_named_file(
         return Err(ExitCode::FAILURE);
     }
     Ok(Installed { dest, replaced })
-}
-
-/// The settings a replaced file carried that the incoming one does not — what a `--force` import
-/// drops, whether the file is an app profile or a bundle fragment.
-///
-/// Blank lines and comments are skipped: prose is rewritten constantly and reporting it would bury
-/// the one thing that matters, a value the new text no longer sets. A line counts as kept if it
-/// appears anywhere in the incoming text, so a setting that merely MOVED (a table reordered, a rule
-/// pulled into another slot) is not reported as lost. Comparison is on the trimmed line, so
-/// re-indentation alone is not a loss either.
-pub(crate) fn settings_dropped_by(previous: &str, incoming: &str) -> Vec<String> {
-    let kept: std::collections::HashSet<&str> = incoming.lines().map(str::trim).collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<String> = Vec::new();
-    for line in previous.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') || kept.contains(line) {
-            continue;
-        }
-        if seen.insert(line) {
-            out.push(line.to_string());
-        }
-    }
-    out
-}
-
-/// The overwrite warning for one replaced fragment: what its replacement no longer declares, what
-/// it declares on top, and where the previous one is. A few lines of each side are named in full
-/// (the point is to recognize one's own edit); beyond that the count stands in, because the kept
-/// fragment is the better place to read the rest. `noun` is what the sentence calls the entry — a
-/// `bundle`, an `egress group`.
-///
-/// Both sides are reported, because only the losing one used to be and the other is the one that
-/// WIDENS: a fragment that dropped nothing and added a `shared_credential` group — the hosts a
-/// credential the cage signed in for may travel to — was announced as differing "only in layout".
-/// Both texts come from the family's own exporter before they are compared, so a line on one side
-/// alone is a declaration gained or lost rather than the same one reflowed.
-pub(crate) fn render_replaced_fragment(
-    noun: &str,
-    name: &str,
-    dropped: &[String],
-    added: &[String],
-    kept: &Path,
-) -> String {
-    let kept = diag::visible_path(kept);
-    let back = format!(
-        "the previous fragment is kept at {kept}, so a per-machine entry can be read back and \
-         re-imported"
-    );
-    match (lines_named(dropped), lines_named(added)) {
-        (None, None) => format!(
-            "replaced {noun} `{name}`, which differed only in layout — the previous fragment is \
-             kept at {kept}"
-        ),
-        (Some((count, list)), None) => format!(
-            "replaced {noun} `{name}`, which declared {count} the new one does not: {list} — {back}"
-        ),
-        (None, Some((count, list))) => format!(
-            "replaced {noun} `{name}`, which drops nothing and declares {count} the previous one \
-             did not: {list} — {back}"
-        ),
-        (Some((lost, lost_list)), Some((gained, gained_list))) => format!(
-            "replaced {noun} `{name}`, which declared {lost} the new one does not: {lost_list}, \
-             and declares {gained} the previous one did not: {gained_list} — {back}"
-        ),
-    }
-}
-
-/// One side of that comparison, as the count of lines it holds and the first few named in full.
-/// `None` for an empty side, so the sentence above leaves it out rather than saying "0 lines".
-fn lines_named(lines: &[String]) -> Option<(String, String)> {
-    const NAMED: usize = 3;
-    if lines.is_empty() {
-        return None;
-    }
-    let named = lines
-        .iter()
-        .take(NAMED)
-        .map(|l| format!("`{l}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let rest = lines.len().saturating_sub(NAMED);
-    let more = if rest > 0 {
-        format!(" (and {rest} more)")
-    } else {
-        String::new()
-    };
-    let count = if lines.len() == 1 {
-        "1 line".to_string()
-    } else {
-        format!("{} lines", lines.len())
-    };
-    Some((count, format!("{named}{more}")))
 }
 
 /// Refuse `name` as an app `resolved` does not declare, at the exit every verb gives a name that
@@ -1655,16 +1573,6 @@ mod tests {
         .unwrap_or_else(|_| panic!("the app import line parses"));
         assert!(parsed.with_deps && parsed.force);
         assert_eq!(parsed.file, PathBuf::from("demo.toml"));
-    }
-
-    /// A line the replacement no longer sets is named once, in the order the previous file had it.
-    #[test]
-    fn a_dropped_setting_is_named_once_in_its_first_place() {
-        let previous = "a = 1\nb = 2\na = 1\n  b = 2\nc = 3\n";
-        assert_eq!(
-            super::settings_dropped_by(previous, "c = 3\n"),
-            vec!["a = 1".to_string(), "b = 2".to_string()]
-        );
     }
 
     /// The name of an unknown command is echoed from argv, so its control bytes come back

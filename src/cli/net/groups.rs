@@ -331,19 +331,7 @@ pub(super) fn net_groups_import(args: &[OsString]) -> ExitCode {
         "imported egress group `{name}` into {}",
         diag::visible_path(&installed.dest)
     );
-    // An egress group is policy, so a silent drop widens or narrows what an app may reach. Both
-    // sides of the replacement are named, for the reason `sbx bundle import` gives.
-    if let Some(replaced) = &installed.replaced {
-        let before = String::from_utf8_lossy(&replaced.previous).to_string();
-        let after = String::from_utf8_lossy(&bytes).to_string();
-        diag::warn(&crate::cli::render_replaced_fragment(
-            "egress group",
-            &name,
-            &crate::cli::settings_dropped_by(&before, &after),
-            &crate::cli::settings_dropped_by(&after, &before),
-            &replaced.kept,
-        ));
-    }
+    installed.warn_of_what_it_replaced("egress group", &name, &bytes);
     let said = installed.warn_of_faults(&bytes, &mut Vec::new());
     launches.warn_of_introduced(&said);
     ExitCode::SUCCESS
@@ -438,48 +426,6 @@ fn render_net_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The overwrite warning: a few dropped entries named in full, the rest counted, and always
-    /// the path the previous fragment went to — a group lives in a shared file, so that path is the
-    /// only way back.
-    #[test]
-    fn the_group_overwrite_warning_names_a_few_losses_and_counts_the_rest() {
-        let kept = std::path::Path::new("/config/sbx/ci.group.replaced");
-        let one = crate::cli::render_replaced_fragment(
-            "egress group",
-            "ci",
-            &["\"{GET} https://x\",".to_string()],
-            &[],
-            kept,
-        );
-        assert!(one.contains("`ci`") && one.contains("1 line"), "{one}");
-        assert!(one.contains("ci.group.replaced"), "{one}");
-        let many: Vec<String> = (0..5).map(|i| format!("\"e{i}\",")).collect();
-        let lots = crate::cli::render_replaced_fragment("egress group", "ci", &many, &[], kept);
-        assert!(
-            lots.contains("5 lines") && lots.contains("(and 2 more)"),
-            "{lots}"
-        );
-        // A group that differs only in layout still names where the previous fragment went.
-        let none = crate::cli::render_replaced_fragment("egress group", "ci", &[], &[], kept);
-        assert!(
-            none.contains("only in layout") && none.contains(".replaced"),
-            "{none}"
-        );
-        // Entries the incoming group adds are named too: a wider group is what an import of the
-        // same name most often is.
-        let gained = crate::cli::render_replaced_fragment(
-            "egress group",
-            "ci",
-            &[],
-            &["\"{GET} https://added.example\",".to_string()],
-            kept,
-        );
-        assert!(
-            !gained.contains("only in layout") && gained.contains("added.example"),
-            "{gained}"
-        );
-    }
 
     #[test]
     fn net_group_entry_issue_flags_malformed_and_nested_entries() {

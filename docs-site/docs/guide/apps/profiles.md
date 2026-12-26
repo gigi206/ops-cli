@@ -61,10 +61,10 @@ sbx app import <file> [--as <new-name>] [-f|--force] [--with-deps]
   `[app.<name>]`-wrapped file, refused with a hint).
 - `--as` renames the imported app (default: the file's stem); `--force` overwrites an
   existing profile. Without it the existing file is refused, not replaced. A forced import
-  names the settings the incoming file no longer sets, and keeps what it replaced beside
-  the profile as `<name>.toml.replaced`, so a rule or credential added by hand on this
-  machine can be read back and re-applied. That copy is not a profile (only `*.toml` is
-  read as one) and is removed with the app.
+  names the settings the incoming file no longer declares and those it declares on top, and
+  keeps what it replaced beside the profile as `<name>.toml.replaced`, so a rule or
+  credential added by hand on this machine can be read back and re-applied. That copy is
+  not a profile (only `*.toml` is read as one) and is removed with the app.
 - The bytes are copied verbatim (comments preserved).
 - **What the profile is short of is named.** A profile that references a
   [bundle](../configuration/bundles) in `use`, or an

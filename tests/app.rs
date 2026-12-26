@@ -4734,7 +4734,7 @@ fn a_config_directory_a_message_names_is_written_out() {
                 std::fs::write(apps.join("demo.toml"), "cmd = \"other\"\n").unwrap();
                 (
                     cmd(&["app", "import", "--force"]),
-                    "the previous file is kept at",
+                    "the previous one is kept at",
                 )
             }
             4 => {
@@ -4743,7 +4743,7 @@ fn a_config_directory_a_message_names_is_written_out() {
                 std::fs::write(&src, body.replace("demo =", "other =")).unwrap();
                 (
                     cmd(&["bundle", "import", "--force"]),
-                    "the previous fragment is kept at",
+                    "the previous one is kept at",
                 )
             }
             5 => {

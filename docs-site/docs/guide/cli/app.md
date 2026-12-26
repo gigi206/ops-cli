@@ -371,11 +371,12 @@ What it will and will not do:
 Importing over a profile that already exists needs `--force`; without it the existing file
 is refused, not replaced. A forced import is the one import that can lose work, since the
 profile on disk may carry a rule, a credential or a package added by hand on this machine.
-So it names the settings the incoming file no longer sets, and keeps the bytes it replaced
-beside the profile as `<name>.toml.replaced`, to read a per-machine setting back from, or to
-put the previous profile back by importing that file with `--force`. That
-copy is not itself a profile (only `*.toml` files are read as profiles) and goes away with
-`sbx app rm <name>`. A re-import of an identical file keeps no copy and reports no loss.
+So it names the settings the incoming file no longer declares and those it declares on top,
+an entry of a list with its list, and keeps the bytes it replaced beside the profile as
+`<name>.toml.replaced`, to read a per-machine setting back from, or to put the previous
+profile back by importing that file with `--force`. That copy is not itself a profile (only
+`*.toml` files are read as profiles) and goes away with `sbx app rm <name>`. A re-import of
+an identical file keeps no copy and reports no loss.
 
 A profile that is a link, into a dotfiles checkout say, is not replaced, `--force` or not:
 the file it leads to would stay as it was. The import is refused, naming the link to remove

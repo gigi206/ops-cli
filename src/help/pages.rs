@@ -2716,12 +2716,12 @@ pub(super) const PAGES: &[Page] = &[
             printed so the act is informed. The bytes are copied verbatim.\n\
             \n\
             Without --force, a profile of that name already on disk is refused rather than\n\
-            replaced. With it, the settings the incoming file no longer carries are named, and\n\
-            the bytes it replaced are kept beside it as `<name>.toml.replaced` — a per-machine\n\
-            rule or credential added by hand can be read back from there. That copy is not a\n\
-            profile (only `*.toml` is read) and is removed with `sbx app rm <name>`. A profile\n\
-            that is a link is refused, --force or not, since the file it leads to would stay as\n\
-            it was: remove the link to import there.\n\
+            replaced. With it, the settings the incoming file no longer declares are named, and\n\
+            so are those it declares on top, and the bytes it replaced are kept beside it as\n\
+            `<name>.toml.replaced` — a per-machine rule or credential added by hand can be read\n\
+            back from there. That copy is not a profile (only `*.toml` is read) and is removed\n\
+            with `sbx app rm <name>`. A profile that is a link is refused, --force or not, since\n\
+            the file it leads to would stay as it was: remove the link to import there.\n\
             \n\
             A profile is not self-contained: it names bundles in `use` and egress groups as\n\
             `@<name>`, both of which live in the global config. By default the import names\n\
