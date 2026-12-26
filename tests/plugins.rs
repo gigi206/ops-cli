@@ -555,6 +555,32 @@ fn upgrading_follows_the_digest_and_keeps_what_is_installed_when_it_cannot() {
     );
     let verified = run(&["plugins", "verify"], home.path());
     assert!(verified.contains("unchanged since install"), "{verified}");
+
+    // A plugin the store lists no more cannot be compared: a failure for the one asked about, and
+    // said in passing by an upgrade of them all. A catalogue that cannot be read is one for both,
+    // since what it lists is not known.
+    let upgrades = [
+        (&["plugins", "upgrade"][..], 0),
+        (&["plugins", "upgrade", "--dry-run"], 0),
+        (&["plugins", "upgrade", "kp"], 1),
+        (&["plugins", "upgrade", "kp", "--dry-run"], 1),
+    ];
+    versioned_plugin(&plugins, "other", "other", "1.0.0", "x");
+    std::fs::remove_dir_all(plugins.join("kp")).unwrap();
+    signed_store(home.path(), repo.path(), &key, Some("4"));
+    run(&["plugins", "store", "update", "mine"], home.path());
+    for (args, exit) in upgrades {
+        let (code, out, err) = run_both(args, home.path());
+        assert!(out.contains("no longer lists a plugin named `kp`"), "{out}");
+        assert_eq!(code, exit, "{args:?}: {out}{err}");
+    }
+    let catalogue = home.path().join("sbx/stores/mine/checkout/catalogue.toml");
+    std::fs::write(&catalogue, "not a catalogue").expect("the cached catalogue is there");
+    for (args, _) in upgrades {
+        let (code, out, err) = run_both(args, home.path());
+        assert!(out.contains("catalogue cannot be read"), "{out}");
+        assert_eq!(code, 1, "{args:?}: {out}{err}");
+    }
 }
 
 #[test]

@@ -3988,7 +3988,11 @@ pub(super) const PAGES: &[Page] = &[
             The programs `[plugin.<name>] programs` names are then built, as an install builds\n\
             them, for each plugin replaced. Given a name, they are built whether or not there was\n\
             anything to replace, whatever the plugin came from: that is how one configured after\n\
-            the install is built. `--dry-run` builds nothing.",
+            the install is built. `--dry-run` builds nothing.\n\
+            \n\
+            Exit 1 means an upgrade or a build failed, or that a plugin could not be read or\n\
+            compared: the catalogue of its store cannot be read or, for the one named, its store no\n\
+            longer lists it or no digest was recorded when it was installed.",
     },
     Page {
         path: &["plugins", "verify"],

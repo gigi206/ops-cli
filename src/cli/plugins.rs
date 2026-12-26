@@ -2526,6 +2526,9 @@ struct StoreVerdict {
     current: bool,
     /// Why no comparison was possible, when none was.
     unknown: Option<String>,
+    /// Whether that is because the store's catalogue could not be read, rather than something known
+    /// of the plugin: whether its store lists another build is then not known.
+    unread: bool,
 }
 
 /// Ask a plugin's origin store what it lists for it now.
@@ -2537,28 +2540,34 @@ fn store_verdict(
     let plugins::origin::Origin::Store { store: name, .. } = &installed.origin else {
         return None;
     };
-    let unknown = |why: String| {
+    let unknown = |why: String, unread: bool| {
         Some(StoreVerdict {
             store: name.clone(),
             rev: 0,
             listed_version: String::new(),
             current: false,
             unknown: Some(why),
+            unread,
         })
     };
     let catalogue = match stores::cached_catalogue(layout, name) {
         Ok(c) => c,
-        Err(why) => return unknown(format!("its store's catalogue cannot be read ({why})")),
+        Err(why) => {
+            return unknown(
+                format!("its store's catalogue cannot be read ({why})"),
+                true,
+            );
+        }
     };
     let Some(entry) = catalogue.plugins.get(dir_name) else {
-        return unknown(format!(
-            "store '{name}' no longer lists a plugin named `{dir_name}`"
-        ));
+        let why = format!("store '{name}' no longer lists a plugin named `{dir_name}`");
+        return unknown(why, false);
     };
     let Some(ours) = installed.digest.as_deref() else {
         return unknown(
             "no digest was recorded when it was installed — reinstall it to make it comparable"
                 .to_string(),
+            false,
         );
     };
     Some(StoreVerdict {
@@ -2567,6 +2576,7 @@ fn store_verdict(
         listed_version: entry.version.clone(),
         current: entry.sha256 == ours,
         unknown: None,
+        unread: false,
     })
 }
 
@@ -2630,8 +2640,10 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
     };
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     let (n, dim, ok, warn, r) = (pal.name, pal.dim, pal.ok, pal.warn, pal.reset);
-    let unread = name.is_none() && !index.whole;
-    if unread {
+    // Whether something asked about was not answered for: a plugin directory or a catalogue that
+    // cannot be read or, for the one asked for by name, anything else that leaves it uncompared.
+    let mut unanswered = name.is_none() && !index.whole;
+    if unanswered {
         diag::error("sbx: not every installed plugin could be read, so not every one is upgraded");
     }
 
@@ -2655,6 +2667,7 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
                 }
             }
             Some(v) if v.unknown.is_some() => {
+                unanswered |= v.unread || name.is_some();
                 outln!(
                     "  {n}{dir_name}{r}  {warn}cannot be compared{r} {dim}({}){r}",
                     v.unknown.as_deref().unwrap_or_default()
@@ -2683,7 +2696,7 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
         outln!(
             "{dim}(compared against the cached catalogues — `sbx plugins store update` re-fetches them){r}"
         );
-        return if built && !unread {
+        return if built && !unanswered {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -2735,7 +2748,7 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
     if dry_run {
         outln!("{dim}(run without --dry-run to apply; compared against the cached catalogues){r}");
     }
-    if failed > 0 || unread {
+    if failed > 0 || unanswered {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
