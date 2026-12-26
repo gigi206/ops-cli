@@ -917,6 +917,15 @@ pub(crate) struct BundleProvision {
     pub(crate) argv: Vec<String>,
 }
 
+/// What a launch of `app`, or of the project itself, runs under.
+pub(crate) fn launched(mut layers: Resolved, app: Option<&str>) -> Resolved {
+    if let Some(app) = app.and_then(|name| layers.apps.remove(name)) {
+        layers.refusals.extend(app.refusals.iter().cloned());
+        layers.merge_app(app);
+    }
+    layers
+}
+
 impl Resolved {
     /// Whether the project has mise files a launch does not honour: files with no `.sbx.toml` to
     /// anchor them, or the files of a project that is not approved as it stands. The cage's own

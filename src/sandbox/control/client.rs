@@ -874,11 +874,35 @@ pub(crate) fn answer_request(
     Ok(outcome)
 }
 
+/// A request a drain answered, as its session says it. A session launched by an older sbx says the
+/// host alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DrainedRequest {
+    pub(crate) host: String,
+    pub(crate) port: Option<u16>,
+    pub(crate) method: Option<String>,
+}
+
+/// Parse one `answered host=… [port=… method=…]` line, or `None` if it is not one.
+fn parse_answered_line(line: &str) -> Option<DrainedRequest> {
+    let mut fields = line.strip_prefix("answered host=")?.split_whitespace();
+    let host = fields.next()?.to_string();
+    let (mut port, mut method) = (None, None);
+    for (key, value) in fields.filter_map(|field| field.split_once('=')) {
+        match key {
+            "port" => port = value.parse().ok(),
+            "method" => method = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    Some(DrainedRequest { host, port, method })
+}
+
 /// The outcome of a bulk drain (`ALLOW *`/`DENY *`) of one session.
 pub(crate) enum DrainOutcome {
-    /// The session drained: the hosts it answered, oldest first. An empty vec means the session was
-    /// healthy but had nothing parked.
-    Drained(Vec<String>),
+    /// The session drained: the requests it answered, oldest first. An empty vec means the session
+    /// was healthy but had nothing parked.
+    Drained(Vec<DrainedRequest>),
     /// The session's control server did not understand the bulk-drain command (it replied `err …`) —
     /// it was launched by an `sbx` predating `--all`. Its requests are still parked; only relaunching
     /// the agent with the current binary lets `--all` reach them. (Answering by id is *not* a fallback:
@@ -891,7 +915,7 @@ pub(crate) enum DrainOutcome {
 }
 
 /// Drain *every* parked request in one session (`ALLOW *`/`DENY *`): connect, send the bulk verdict,
-/// and collect the hosts it answered (oldest first). With `remember`, the trailing `session` token
+/// and collect the requests it answered (oldest first). With `remember`, the trailing `session` token
 /// also records each as a live manual rule. An empty queue is `Drained(vec![])`; a control server too
 /// old to know `ALLOW *` (it replies `err …`) is `Unsupported` — distinct from a clean empty drain,
 /// so the caller can tell "nothing parked" from "this session predates --all". A connect error (the
@@ -915,15 +939,15 @@ pub(crate) fn drain_session(
     };
     (&stream).write_all(cmd.as_bytes())?;
     (&stream).flush()?;
-    let mut hosts = Vec::new();
+    let mut requests = Vec::new();
     // Read whole or not at all ([`crate::sandbox::reply::answer`]): an answer that ends before its
     // `ok` was cut, and some of the parked requests may have been answered by then, so the cut is
     // the error that says what was answered is not known rather than a short list read as all there
     // was. One that runs past the longest a session writes is cut at that bound, and says the same.
     for line in crate::sandbox::reply::answer(BufReader::new((&stream).take(DRAIN_MAX))) {
         let line = line?;
-        if let Some(host) = line.strip_prefix("answered host=") {
-            hosts.push(host.to_string());
+        if let Some(request) = parse_answered_line(&line) {
+            requests.push(request);
         } else if line == super::UNCONFIRMED {
             return Ok(DrainOutcome::Unconfirmed);
         } else if line.starts_with("err ") {
@@ -932,7 +956,7 @@ pub(crate) fn drain_session(
             return Ok(DrainOutcome::Unsupported);
         }
     }
-    Ok(DrainOutcome::Drained(hosts))
+    Ok(DrainOutcome::Drained(requests))
 }
 
 /// The kind of a manual (`--session`) rule reported by a live session: a verdict rule (allow/deny)
@@ -1185,6 +1209,36 @@ mod tests {
         assert_eq!(back, f);
     }
 
+    /// A drained request is read with its host first, each other field where its session gives it. A
+    /// session launched by an older sbx gives none, and a newer one may give fields unknown here.
+    #[test]
+    fn parse_answered_line_takes_a_line_that_says_the_host_alone() {
+        let request = |port, method: Option<&str>| {
+            Some(DrainedRequest {
+                host: "a.test".into(),
+                port,
+                method: method.map(str::to_string),
+            })
+        };
+        for (line, read) in [
+            ("answered host=a.test", request(None, None)),
+            (
+                "answered host=a.test port=8443 method=POST",
+                request(Some(8443), Some("POST")),
+            ),
+            (
+                "answered host=a.test port=8443 method=GET path=/x later",
+                request(Some(8443), Some("GET")),
+            ),
+            ("answered host=a.test port=no", request(None, None)),
+            ("answered host=", None),
+            ("answered", None),
+            ("ok host=a.test count=1", None),
+        ] {
+            assert_eq!(parse_answered_line(line), read, "{line}");
+        }
+    }
+
     #[test]
     fn parse_pending_line_round_trips_a_query_path() {
         let (row, incarnation) = parse_pending_line(
@@ -1300,8 +1354,9 @@ mod tests {
                 .unwrap();
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
-            let host = "\u{1d11e}".repeat(crate::sandbox::SANITIZED_CHARS);
-            let reply = format!("answered host={host}\n").repeat(ASK_PENDING_CAP + 1) + "ok\n";
+            let longest = "\u{1d11e}".repeat(crate::sandbox::SANITIZED_CHARS);
+            let line = format!("answered host={longest} port=65535 method={longest}\n");
+            let reply = line.repeat(ASK_PENDING_CAP + 1) + "ok\n";
             // The reader hangs up before the end, so the write is cut under it.
             let _ = (&stream).write_all(reply.as_bytes());
         });
@@ -1309,7 +1364,9 @@ mod tests {
         server.join().unwrap();
         match drained {
             Err(e) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e}"),
-            Ok(DrainOutcome::Drained(hosts)) => panic!("{} hosts taken as whole", hosts.len()),
+            Ok(DrainOutcome::Drained(requests)) => {
+                panic!("{} requests taken as whole", requests.len())
+            }
             Ok(_) => panic!("another outcome"),
         }
     }

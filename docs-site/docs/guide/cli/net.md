@@ -271,7 +271,9 @@ An answer by id or a drain that a session did not give in full names that sessio
 since what it answered there is not known. On an answer by id, `-a <app>` asserts the session
 belongs to that app: a session the registry records as another app is refused (exit 2), and a
 registry that could not be read is warned about, except under `--save`, where it refuses (exit 1)
-before anything is answered or saved.
+before anything is answered or saved. Without `-a`, an answer by id is given all the same, and its
+`--save` is refused after it (exit 1): the registry says the project the session runs in and the app
+whose rules it reads, which is where the rule goes. A drain that saves is refused before it answers.
 
 ## `sbx net stats`
 

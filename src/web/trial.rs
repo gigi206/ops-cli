@@ -10,12 +10,11 @@ use std::path::Path;
 
 use serde_json::{Value as Json, json};
 
-use super::always::launched;
 use super::api::{self, Answer, Edit, Target, project_key};
 use super::http::Response;
 use super::live::{SAYS_WITHIN, at_once, live_sessions, silence};
 use crate::allowlist::{Decision, L4Decision};
-use crate::config::{NetworkPolicy, Resolved};
+use crate::config::{NetworkPolicy, Resolved, launched};
 use crate::diag;
 use crate::sandbox::control::{
     LogEvent, LogVerdict, Plane, Proto, control_dir, control_socket, read_log_within, read_record,

@@ -61,6 +61,7 @@ use std::collections::BTreeSet;
 use super::control::{LogEvent, LogVerdict, Plane, Proto};
 use super::learn::Synthesis;
 use crate::allowlist::{Decision, EgressPolicy, canonical_segments, classify};
+use crate::config::NetworkPolicy;
 
 /// The refusal reasons that mean "this destination is simply not in the allowlist yet" — the only
 /// ones a candidate rule may be synthesized from.
@@ -317,6 +318,27 @@ pub(crate) fn decision<'a>(
     match proto {
         Proto::Http => policy.explain_clear(host, port, path, method),
         _ => policy.explain(host, port, path, method),
+    }
+}
+
+/// Whether a launch under `network` answers a request by itself, and with `allow`, on the inspected
+/// plane `proto`.
+pub(crate) fn settles(
+    network: &NetworkPolicy,
+    allow: bool,
+    proto: Proto,
+    to: (&str, u16),
+    path: &str,
+    method: &str,
+) -> bool {
+    match network {
+        NetworkPolicy::Shared => allow,
+        NetworkPolicy::Isolated => !allow,
+        NetworkPolicy::Allowlist(egress) => match decision(egress, proto, to, path, method) {
+            Decision::AllowedBy(_) | Decision::AllowedDefault => allow,
+            Decision::DeniedBy(_) | Decision::DeniedDefault => !allow,
+            Decision::Ask => false,
+        },
     }
 }
 

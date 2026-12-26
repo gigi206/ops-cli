@@ -1621,6 +1621,16 @@ fn report_rule_write(result: Result<String, (u8, String)>) -> ExitCode {
 const NO_TRUST_STORE_ON_ADD: &str = "cannot determine the trust store (set XDG_STATE_HOME or HOME); the rule would be written but \
      could not be trusted, so it would not take effect — use --global, or set the trust store";
 
+/// The layers a rule written to `scope` lands among: a global one is read by every project, so what
+/// one of them says is left out.
+fn layers_of(scope: &config::manage::Scope) -> config::Source {
+    use config::manage::Scope;
+    match scope {
+        Scope::Global => config::Source::Global,
+        Scope::Local | Scope::File(_) => config::Source::All,
+    }
+}
+
 /// What the layer a rule is about to be written into inherits from below.
 ///
 /// Only an app can inherit one: its profile (or the baseline under it) may declare a filtering
@@ -1628,10 +1638,10 @@ const NO_TRUST_STORE_ON_ADD: &str = "cannot determine the trust store (set XDG_S
 /// in fact inherited is the defect this exists to close — the writer then invents a `mode`, the
 /// overlay stops amending and starts replacing, and the rules the user meant to add to are gone.
 ///
-/// The layers read are the ones below the file `scope` names. An app's profile has the global
-/// config alone below it, so a `--global` write is answered without the project at `base`: what
-/// that project gives the app stands over the profile, in that project only, and the rule would
-/// otherwise be written for every project on the posture of one.
+/// The layers read are the ones below the file `scope` names ([`layers_of`]). An app's profile has
+/// the global config alone below it, so a `--global` write is answered without the project at
+/// `base`: what that project gives the app stands over the profile, in that project only, and the
+/// rule would otherwise be written for every project on the posture of one.
 ///
 /// Resolving the config costs a load per rule write. That is the price of the writer knowing what
 /// the launch will know; the alternative is guessing from one file, which is what it did before.
@@ -1640,15 +1650,11 @@ fn inherited_posture(
     app: Option<&str>,
     base: &Path,
 ) -> config::manage::Inherited {
-    use config::manage::{Inherited, Scope};
+    use config::manage::Inherited;
     let Some(name) = app else {
         return Inherited::Nothing;
     };
-    let below = match scope {
-        Scope::Global => config::Source::Global,
-        Scope::Local | Scope::File(_) => config::Source::All,
-    };
-    let resolved = config::load_scoped(base, below);
+    let resolved = config::load_scoped(base, layers_of(scope));
     let Some(entry) = resolved.apps.get(name) else {
         return Inherited::Nothing;
     };

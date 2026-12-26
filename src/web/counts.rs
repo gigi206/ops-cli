@@ -8,11 +8,10 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::always::launched;
 use super::api::{Answer, project_dir, project_key};
 use super::http::Response;
 use crate::allowlist::{DefaultAction, is_request_host};
-use crate::config::{self, NetworkPolicy};
+use crate::config::{self, NetworkPolicy, launched};
 use crate::diag;
 use crate::sandbox::egress_stats::{self, Counts, Missed};
 
