@@ -835,7 +835,8 @@ pub(crate) trait Kind {
 
     /// The download URL `locator` resolves to now, without the content hash: the half of
     /// [`Kind::resolve_source`] that needs no download. What `sbx upgrade --dry-run` compares with
-    /// the pinned URL, since the hash is only known once the artefact has been fetched.
+    /// the pinned URL, since the hash is only known once the artefact has been fetched. It records
+    /// nothing: whatever a resolve would pin beside the lock is left to [`Kind::resolve_source`].
     fn resolve_url(
         &self,
         nix: &Path,

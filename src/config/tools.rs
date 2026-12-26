@@ -1035,9 +1035,9 @@ pub(crate) fn is_valid_deb_github_locator(s: &str) -> bool {
 /// required. sbx fetches the index, selects the highest version's `.deb`, and **re-validates that
 /// derived URL through [`is_valid_deb_url`]** before it is fetched or built — so the remote index
 /// cannot inject a bad URL. The index is then checked against the repository's signed `Release`,
-/// whose signing key sbx pins the first time it verifies one, so a later index must be attested by
-/// that same key or the resolve is refused. Scope (documented, not a gap): the index must be the
-/// **uncompressed** `Packages` (no `.gz`/`.xz` decompression) and sbx expects a
+/// whose signing key a launch or a roll pins the first time it verifies one, so a later index must
+/// be attested by that same key or the resolve is refused. Scope (documented, not a gap): the index
+/// must be the **uncompressed** `Packages` (no `.gz`/`.xz` decompression) and sbx expects a
 /// **single-application** repo, not a general Debian mirror; a repository that publishes no
 /// signed `Release` keeps the TLS-plus-unpack trust level of a direct `deb:` URL, and says so.
 pub(crate) fn is_valid_deb_apt_locator(s: &str, allow_insecure_http: bool) -> bool {

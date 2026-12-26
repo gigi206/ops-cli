@@ -22,11 +22,11 @@
 //!     `Packages` index, **checks those very bytes
 //!     against the repository's signed `Release`** ([`attest_index`]), picks the newest
 //!     version, and **re-validates the derived `.deb` URL** through the same charset check a
-//!     hand-written `deb:` URL passes. The signing key is pinned on first encounter, and a
-//!     repository that is later re-keyed, or whose signature disappears once pinned, is refused
-//!     rather than downgraded. Scope, not a gap: uncompressed index only, a single-application
-//!     repo, and a first encounter that has nothing but TLS to judge the key by — which warns,
-//!     naming what is and is not attested, rather than failing.
+//!     hand-written `deb:` URL passes. The signing key is pinned on first encounter, by a launch or
+//!     a roll and never by a dry run, and a repository that is later re-keyed, or whose signature
+//!     disappears once pinned, is refused rather than downgraded. Scope, not a gap: uncompressed
+//!     index only, a single-application repo, and a first encounter that has nothing but TLS to
+//!     judge the key by — which warns, naming what is and is not attested, rather than failing.
 //!
 //! Update model: pin-on-first-use. A launch resolves the source to a concrete `.deb` URL and its
 //! content hash, records both in a per-project lock (`deb-packages.lock`), and later launches reuse
@@ -34,6 +34,7 @@
 //! declared source forward (re-querying GitHub for the `github:` form, the apt index for the `apt:`
 //! form) and rewrites the lock.
 
+use super::RollMode;
 use super::openpgp;
 use super::prebuilt;
 use crate::store::Layout;
@@ -162,7 +163,15 @@ pub(crate) fn resolve_source(
     fresh: bool,
     allow_insecure_http: bool,
 ) -> io::Result<(String, String)> {
-    let (url, expected) = locate(nix, layout, locator, system, fresh, allow_insecure_http)?;
+    let (url, expected) = locate(
+        nix,
+        layout,
+        locator,
+        system,
+        fresh,
+        allow_insecure_http,
+        RollMode::Apply,
+    )?;
     // A re-resolve (`fresh`) is an `sbx upgrade` step — capture nix's output and fold the cause
     // into the error; a first launch streams the download progress live.
     let hash = prebuilt::prefetch_hash(nix, layout, &url, fresh, expected.as_deref())?;
@@ -175,6 +184,9 @@ pub(crate) fn resolve_source(
 /// `expected` is `Some` only for an apt repository whose index a pinned key attests: that is the
 /// one source here that publishes a digest sbx did not compute itself. A plain URL and a GitHub
 /// asset pin what arrived, which is what the lock has always recorded for them.
+///
+/// `mode` reaches the one thing this step can write, the signing key an apt repository is pinned to
+/// on its first resolve ([`attest_index`]).
 fn locate(
     nix: &Path,
     layout: &Layout,
@@ -182,6 +194,7 @@ fn locate(
     system: &str,
     fresh: bool,
     allow_insecure_http: bool,
+    mode: RollMode,
 ) -> io::Result<(String, Option<String>)> {
     match parse_source(locator) {
         DebSource::Url(url) => Ok((url, None)),
@@ -190,7 +203,7 @@ fn locate(
             None,
         )),
         DebSource::Apt { packages_url } => {
-            resolve_apt_deb_url(nix, layout, &packages_url, fresh, allow_insecure_http)
+            resolve_apt_deb_url(nix, layout, &packages_url, fresh, allow_insecure_http, mode)
         }
     }
 }
@@ -207,11 +220,12 @@ fn resolve_apt_deb_url(
     packages_url: &str,
     fresh: bool,
     allow_insecure_http: bool,
+    mode: RollMode,
 ) -> io::Result<(String, Option<String>)> {
     let index = super::nixhub::fetch_url_text(nix, layout, packages_url, fresh)?;
     // Between the fetch and the selection, and over this very buffer: what the signature attests
     // and what the selection reads are the same bytes, with no second fetch to diverge from.
-    let attested = attest_index(nix, layout, packages_url, &index, fresh)?;
+    let attested = attest_index(nix, layout, packages_url, &index, fresh, mode)?;
     if let Attested::Unpinned(why) = &attested {
         crate::diag::warn(&format!(
             "the apt repository at {packages_url} is trusted on TLS alone, because {why}; the \
@@ -532,12 +546,16 @@ enum Attested {
 /// module does not read — leaves the resolve at the trust level it has always had and says so. It
 /// does not fail the launch: the repository's own availability, and a keyserver's, would otherwise
 /// decide whether a project can be provisioned. Once a key is pinned that latitude ends.
+///
+/// Under [`RollMode::DryRun`] every check is the same and the first pin is not written: which key a
+/// repository is held to from then on is decided by the roll, not by a run asked only to report.
 fn attest_index(
     nix: &Path,
     layout: &Layout,
     packages_url: &str,
     index: &str,
     fresh: bool,
+    mode: RollMode,
 ) -> io::Result<Attested> {
     let (Some(suite), Some(url)) = (suite_url(packages_url), inrelease_url(packages_url)) else {
         return Ok(Attested::Unpinned(
@@ -669,12 +687,10 @@ fn attest_index(
     if let Some(armored) = armored {
         // Pinned only now, so a key is recorded when it has actually attested an index and never
         // merely because it parsed.
-        write_pinned_key(&pin, &armored)?;
-        crate::diag::note(&format!(
-            "pinned the signing key of the apt repository at {at} ({}); every later `sbx upgrade` \
-             must present a signature by this key",
-            openpgp::hex(&key.fingerprint)
-        ));
+        if mode.applies() {
+            write_pinned_key(&pin, &armored)?;
+        }
+        crate::diag::note(&first_pin_note(mode, at, &key.fingerprint));
     }
     if let Some(until) = valid_until(&release)
         && expired(until)
@@ -689,6 +705,22 @@ fn attest_index(
         ));
     }
     Ok(Attested::Yes)
+}
+
+/// What a first pin says: the key that attested the index, by its fingerprint, and what holding the
+/// repository to it means. Under a dry run it is the key a roll would pin.
+fn first_pin_note(mode: RollMode, at: &str, key: &openpgp::Fingerprint) -> String {
+    let key = openpgp::hex(key);
+    match mode {
+        RollMode::Apply => format!(
+            "pinned the signing key of the apt repository at {at} ({key}); every later \
+             `sbx upgrade` must present a signature by this key"
+        ),
+        RollMode::DryRun => format!(
+            "the signing key of the apt repository at {at} ({key}) is not pinned yet: a roll would \
+             pin it, and every later `sbx upgrade` would have to present a signature by this key"
+        ),
+    }
 }
 
 /// Write a pinned key with the directory it lives in, owner-only, so what sbx verified cannot be
@@ -1029,7 +1061,17 @@ impl prebuilt::Kind for Deb {
         fresh: bool,
         allow_insecure_http: bool,
     ) -> io::Result<String> {
-        locate(nix, layout, locator, system, fresh, allow_insecure_http).map(|(url, _)| url)
+        let mode = RollMode::DryRun;
+        locate(
+            nix,
+            layout,
+            locator,
+            system,
+            fresh,
+            allow_insecure_http,
+            mode,
+        )
+        .map(|(url, _)| url)
     }
 
     fn derivation_expr(
@@ -1075,7 +1117,7 @@ pub(crate) fn upgrade_project(
     project: &Path,
     cfg: &crate::config::Resolved,
     only: Option<&str>,
-    mode: super::RollMode,
+    mode: RollMode,
 ) -> io::Result<Vec<DebUpgrade>> {
     prebuilt::upgrade_project(&Deb, nix, layout, project, cfg, only, mode)
 }
@@ -1636,7 +1678,8 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
         const INDEX: &str = "https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-amd64/Packages";
-        let (url, _) = match resolve_apt_deb_url(&nix, &layout, INDEX, true, false) {
+        let (url, _) = match resolve_apt_deb_url(&nix, &layout, INDEX, true, false, RollMode::Apply)
+        {
             Ok(u) => u,
             Err(e) => {
                 skip_unreachable!("skipping deb:apt live resolve (network/nix): {e}");
@@ -1799,7 +1842,8 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         let layout = Layout::under(&tmp.join("data"));
         let pin = pinned_key_path(&layout, &inrelease_url(SERVED_FROM).unwrap());
         write_pinned_key(&pin, include_str!("openpgp/key.asc")).expect("the pin is written");
-        let resolve = || resolve_apt_deb_url(&nix, &layout, SERVED_FROM, true, false);
+        let resolve =
+            || resolve_apt_deb_url(&nix, &layout, SERVED_FROM, true, false, RollMode::Apply);
         let err = match resolve() {
             Err(e) => e.to_string(),
             Ok((url, _)) => {
@@ -1814,7 +1858,14 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         assert!(!err.contains("between the two fetches"), "{err}");
 
         std::fs::remove_file(&pin).expect("the pin is removed");
-        match attest_index(&nix, &layout, SERVED_FROM, SERVED_INDEX, true) {
+        match attest_index(
+            &nix,
+            &layout,
+            SERVED_FROM,
+            SERVED_INDEX,
+            true,
+            RollMode::Apply,
+        ) {
             Ok(Attested::Yes) => {}
             Ok(Attested::Unpinned(why)) => {
                 panic!("a repository that signs with a published key must be pinned again: {why}")
@@ -1833,6 +1884,80 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         assert!(
             expected.is_some_and(|digest| SERVED_INDEX.contains(&digest)),
             "an attested index hands its digest to the fetch"
+        );
+    }
+
+    /// A dry run holds a repository to its signature as a roll does and records no key: a first pin
+    /// is a decision about every later upgrade, and it belongs to the roll. The repository
+    /// resolves, one whose signature does not hold is refused, and so is one a pinned key no longer
+    /// signs. The roll that follows pins the key, before it fetches the artifact, which is not
+    /// served here.
+    #[test]
+    fn a_dry_run_checks_a_signature_without_pinning_its_key() {
+        let tmp = TmpDir::new();
+        let dir = tmp.join("served");
+        let nix = serving(&tmp, &dir);
+        let resolve = |layout: &Layout| {
+            let locator = format!("apt:{SERVED_FROM}");
+            prebuilt::Kind::resolve_url(&Deb, &nix, layout, &locator, "x86_64-linux", true, false)
+        };
+        for files in FORMS {
+            serve_signed(&dir, files);
+            let layout = Layout::under(&tmp.join(files[0].0));
+            for _ in 0..2 {
+                let url = resolve(&layout).expect("a signature that holds resolves");
+                assert!(url.ends_with("/demo-app_1.2.3_all.deb"), "{url}");
+                assert!(!layout.apt_keys_dir().exists(), "a dry run pinned a key");
+            }
+            let locator = format!("apt:{SERVED_FROM}");
+            let system = "x86_64-linux";
+            prebuilt::Kind::resolve_source(&Deb, &nix, &layout, &locator, system, true, false)
+                .expect_err("the stand-in serves no artifact");
+            let pin = pinned_key_path(&layout, &inrelease_url(SERVED_FROM).unwrap());
+            assert_eq!(
+                std::fs::read_to_string(&pin).expect("the roll pins the key"),
+                include_str!("openpgp/release_key.asc")
+            );
+        }
+
+        let signed = FORMS[0][0].1;
+        let changed = signed.replacen("Suite: stable", "Suite: x", 1);
+        assert_ne!(changed, signed, "the fixture names its suite differently");
+        serve_signed(&dir, &[("InRelease", &changed)]);
+        let layout = Layout::under(&tmp.join("changed"));
+        let err = resolve(&layout).expect_err("a signature that does not hold");
+        assert!(err.to_string().contains(openpgp::DOES_NOT_HOLD), "{err}");
+        assert!(!layout.apt_keys_dir().exists(), "a dry run pinned a key");
+
+        serve_signed(&dir, FORMS[0]);
+        let layout = Layout::under(&tmp.join("pinned"));
+        let pin = pinned_key_path(&layout, &inrelease_url(SERVED_FROM).unwrap());
+        let other = include_str!("openpgp/key.asc");
+        write_pinned_key(&pin, other).expect("the pin is written");
+        let err = resolve(&layout).expect_err("a pinned key that signs nothing served");
+        assert!(
+            err.to_string().contains("naming the pinned issuer"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&pin).expect("the pin stays"), other);
+    }
+
+    /// The note a first pin prints names the repository and the key in either mode, and says that
+    /// the key was pinned only where it was.
+    #[test]
+    fn a_first_pin_says_whether_the_key_was_pinned() {
+        let key = openpgp::parse_public_key(include_str!("openpgp/release_key.asc")).unwrap();
+        let at = "https://vendor.test/apt/dists/stable/InRelease";
+        let [rolled, dry] =
+            [RollMode::Apply, RollMode::DryRun].map(|m| first_pin_note(m, at, &key.fingerprint));
+        for said in [&rolled, &dry] {
+            assert!(said.contains(at), "{said}");
+            assert!(said.contains(&openpgp::hex(&key.fingerprint)), "{said}");
+        }
+        assert!(rolled.starts_with("pinned the signing key"), "{rolled}");
+        assert!(
+            dry.contains("is not pinned yet: a roll would pin it"),
+            "{dry}"
         );
     }
 
@@ -1857,7 +1982,14 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
             if pinned {
                 write_pinned_key(&pin, include_str!("openpgp/release_key.asc")).unwrap();
             }
-            let verdict = attest_index(&nix, &layout, SERVED_FROM, SERVED_INDEX, false);
+            let verdict = attest_index(
+                &nix,
+                &layout,
+                SERVED_FROM,
+                SERVED_INDEX,
+                false,
+                RollMode::Apply,
+            );
             assert_eq!(pin.exists(), pinned, "nothing is pinned by {data}");
             verdict
         };
@@ -1904,7 +2036,14 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
             if pinned {
                 write_pinned_key(&pin, include_str!("openpgp/release_key.asc")).unwrap();
             }
-            match attest_index(&nix, &layout, SERVED_FROM, SERVED_INDEX, false) {
+            match attest_index(
+                &nix,
+                &layout,
+                SERVED_FROM,
+                SERVED_INDEX,
+                false,
+                RollMode::Apply,
+            ) {
                 Err(e) => {
                     let said = e.to_string();
                     assert!(said.contains(openpgp::DOES_NOT_HOLD), "{said}");
@@ -1924,7 +2063,16 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         let tmp = TmpDir::new();
         let dir = tmp.join("served");
         let nix = serving(&tmp, &dir);
-        let attest = |layout: &Layout| attest_index(&nix, layout, SERVED_FROM, SERVED_INDEX, false);
+        let attest = |layout: &Layout| {
+            attest_index(
+                &nix,
+                layout,
+                SERVED_FROM,
+                SERVED_INDEX,
+                false,
+                RollMode::Apply,
+            )
+        };
         let (pinned, fresh) = (
             Layout::under(&tmp.join("pinned")),
             Layout::under(&tmp.join("fresh")),
@@ -1964,7 +2112,7 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         let pin = pinned_key_path(&layout, &inrelease_url(INDEX).unwrap());
         std::fs::create_dir_all(&pin).expect("the obstruction is placed");
 
-        let err = match attest_index(nowhere, &layout, INDEX, "", false) {
+        let err = match attest_index(nowhere, &layout, INDEX, "", false, RollMode::Apply) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("an unreadable pin must refuse, not fall back to first use"),
         };
@@ -1976,7 +2124,7 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         // With nothing at that path the same call reaches the fetch instead — so the refusal above
         // is about the pin and not about this repository being unreachable.
         std::fs::remove_dir(&pin).expect("the obstruction is removed");
-        match attest_index(nowhere, &layout, INDEX, "", false) {
+        match attest_index(nowhere, &layout, INDEX, "", false, RollMode::Apply) {
             Ok(Attested::Unpinned(_)) => {}
             Ok(_) => panic!("a repository that publishes nothing sbx can fetch cannot be attested"),
             Err(e) => panic!("an absent pin is the ordinary first-use path, not an error: {e}"),
@@ -2007,11 +2155,11 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
 
         // A directory where the key belongs: there, so not `NotFound`, and unreadable as a file.
         std::fs::create_dir_all(&pin).expect("the obstruction is placed");
-        let unreadable = attest_index(&nix, &layout, INDEX, "", false);
+        let unreadable = attest_index(&nix, &layout, INDEX, "", false, RollMode::Apply);
         // A file there that holds no key: read, then refused when it is parsed.
         std::fs::remove_dir(&pin).expect("the obstruction is removed");
         std::fs::write(&pin, "not a key").expect("the keyless pin is written");
-        let unparsable = attest_index(&nix, &layout, INDEX, "", false);
+        let unparsable = attest_index(&nix, &layout, INDEX, "", false, RollMode::Apply);
 
         let rows = [
             (
@@ -2102,7 +2250,7 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         })
         .expect("the stand-in engine answers");
 
-        match attest_index(&nix, &layout, INDEX, "", false) {
+        match attest_index(&nix, &layout, INDEX, "", false, RollMode::Apply) {
             Ok(Attested::Unpinned(why)) => assert!(why.contains("SHA-256 or SHA-512"), "{why}"),
             Ok(Attested::Yes) => panic!("a signature that was not read attested the index"),
             Err(e) => panic!("a first pin over a form sbx does not read refused: {e}"),
@@ -2114,7 +2262,7 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         let changed =
             include_str!("openpgp/clearsigned.txt").replacen("Suite: stable", "Suite: x", 1);
         std::fs::write(&inrelease, changed).expect("the InRelease is rewritten");
-        match attest_index(&nix, &layout, INDEX, "", false) {
+        match attest_index(&nix, &layout, INDEX, "", false, RollMode::Apply) {
             Err(e) => assert!(
                 e.to_string().contains("signature verification failed"),
                 "{e}"
@@ -2126,7 +2274,7 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         std::fs::write(&inrelease, openpgp::fixture_signed_with_sha384())
             .expect("the InRelease is written back");
         write_pinned_key(&pin, KEY).expect("the pin is written");
-        match attest_index(&nix, &layout, INDEX, "", false) {
+        match attest_index(&nix, &layout, INDEX, "", false, RollMode::Apply) {
             Err(e) => assert!(e.to_string().contains("SHA-256 or SHA-512"), "{e}"),
             Ok(_) => panic!("a pinned repository resolved over a signature form sbx does not read"),
         }

@@ -2248,7 +2248,9 @@ pub(super) const PAGES: &[Page] = &[
             reported as unverified, since the bytes behind it may still have changed. A resolve\n\
             command that prints the URL already pinned is reported as unchanged, which is the roll's\n\
             own decision there. It runs with the base tools only, without the project's packages,\n\
-            which a dry run does not build.\n\
+            which a dry run does not build. An apt repository met for the first time has its\n\
+            signature checked, with the key fetched from keys.openpgp.org, and that key is named\n\
+            without being pinned: the roll pins it.\n\
             \n\
             The `mise:` packages are asked in each app's cage, with its egress and environment and\n\
             without its install steps, services or equip: `mise outdated --bump` names where\n\

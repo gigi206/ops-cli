@@ -975,6 +975,8 @@ sbx: note: pinned the signing key of the apt repository at https://example.com/a
 (A1B2C3...); every later `sbx upgrade` must present a signature by this key
 ```
 
+`sbx upgrade --dry-run` makes the same checks and pins nothing: it names the key a roll would pin.
+
 That first pin proves nothing by itself, and it is not meant to. Whoever served the index chose both
 the signature and the fingerprint in it, so a repository that was already hostile stays hostile. What
 the pin buys is everything after: each later resolve, and every `sbx upgrade`, has to present a

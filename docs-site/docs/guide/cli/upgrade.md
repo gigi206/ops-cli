@@ -144,7 +144,9 @@ unverified, since the bytes behind a fixed address may still have changed. A
 `<backend>:resolve` command that prints the URL already pinned is reported as unchanged,
 which is the roll's own decision there: it does not fetch that artefact either. The
 command runs with the base tools only, without the project's own packages, which a dry
-run does not build.
+run does not build. A `deb:apt:` repository met for the first time has its signature
+checked as a roll checks it, with the key fetched from `keys.openpgp.org`, and that key is
+named without being pinned: the roll [pins it](../configuration/packages#signed-apt-indexes).
 
 **`mise:` packages are asked in each app's cage**, with the app's egress and environment
 and without its install steps, services or equip. `mise outdated --bump` names where

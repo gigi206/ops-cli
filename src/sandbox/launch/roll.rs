@@ -20,14 +20,15 @@ use crate::sandbox::packages::mise_tool_key;
 /// Whether an `sbx upgrade` run applies what it resolves, or only reports it (`--dry-run`).
 ///
 /// One value carried through every channel rather than a flag per call site, because the two
-/// modes must select the same work and differ in exactly two places: whether a lock is written
-/// (or an install run), and the tense the report is written in. A dry run resolves with the same
-/// freshness the roll does, so what it announces is what the roll would lock at that moment.
+/// modes must select the same work and differ in exactly two places: whether a lock or a signing
+/// key is written (or an install run), and the tense the report is written in. A dry run resolves
+/// with the same freshness the roll does, so what it announces is what the roll would lock at that
+/// moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RollMode {
     /// Resolve, write the locks and run the installs.
     Apply,
-    /// Resolve and report; write no lock and install nothing.
+    /// Resolve and report; write no lock, pin no key and install nothing.
     DryRun,
 }
 
