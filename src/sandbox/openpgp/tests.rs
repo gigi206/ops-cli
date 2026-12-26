@@ -197,12 +197,13 @@ fn issuer_of_for_test(bytes: &[u8]) -> Option<Fingerprint> {
 #[test]
 fn the_canonical_form_is_what_is_hashed_and_the_plain_form_is_what_is_returned() {
     let doc = split_clearsigned(CLEARSIGNED).unwrap();
-    // A text-document signature hashes CRLF line endings; the message as read has none. Both come
-    // out of the same pass over the same lines, so they cannot describe different texts.
-    assert!(doc.signed.windows(2).any(|w| w == b"\r\n"));
+    // A text-document signature hashes CRLF line endings; the message as read has none. What is
+    // hashed is made from the message, line for line, so the two cannot describe different texts.
+    let signed = Form::Clearsigned.signed(TEXT, &doc.plain);
+    assert!(signed.windows(2).any(|w| w == b"\r\n"));
     assert!(!doc.plain.contains('\r'));
     assert_eq!(
-        doc.signed.iter().filter(|b| **b == b'\n').count(),
+        signed.iter().filter(|b| **b == b'\n').count(),
         doc.plain.matches('\n').count()
     );
     // Neither form carries the armor that frames them.
@@ -211,13 +212,17 @@ fn the_canonical_form_is_what_is_hashed_and_the_plain_form_is_what_is_returned()
 
 #[test]
 fn dash_escaped_lines_are_unescaped_before_they_are_hashed() {
-    // A signer escapes a line that would otherwise read as armor. Both forms must drop the escape:
-    // hashing it would break verification, and returning it would hand the caller a line the signer
-    // never wrote.
+    // A signer escapes a line that would otherwise read as armor. Both what is hashed and what is
+    // returned drop the escape: hashing it would break verification, and returning it would hand the
+    // caller a line the signer never wrote.
     let escaped = CLEARSIGNED.replacen("Origin: demo-repo", "- Origin: demo-repo", 1);
     let doc = split_clearsigned(&escaped).unwrap();
     assert!(doc.plain.starts_with("Origin: demo-repo"), "{}", doc.plain);
-    assert!(doc.signed.starts_with(b"Origin: demo-repo"));
+    assert!(
+        Form::Clearsigned
+            .signed(TEXT, &doc.plain)
+            .starts_with(b"Origin: demo-repo\r\n")
+    );
     // And with the escape removed the document is byte-for-byte the one that verifies.
     let key = parse_public_key(KEY).unwrap();
     assert!(verify_clearsigned(&escaped, &key, &pinned()).is_ok());
@@ -426,7 +431,8 @@ fn trailing_whitespace_is_stripped_before_hashing_so_a_padded_line_still_verifie
     // and a second consumer would need its own.
     let doc = split_clearsigned(&padded).unwrap();
     assert!(doc.plain.contains("Suite: stable \t "));
-    assert!(!doc.signed.windows(4).any(|w| w == b"le \t"));
+    let signed = Form::Clearsigned.signed(TEXT, &doc.plain);
+    assert!(!signed.windows(4).any(|w| w == b"le \t"));
 }
 
 /// The signature's armor is found at the start of a line, so a message line that reads like it —
@@ -547,11 +553,12 @@ fn a_detached_signature_holds_over_the_exact_bytes_of_its_document() {
     assert!(err.contains("naming the pinned issuer"), "{err}");
 }
 
-/// Each form takes its own signature type: the signature of a clearsigned document is refused as a
-/// detached one, and the detached one is refused inside a clearsigned document, by the verification
-/// and by the reading of the issuer alike.
+/// A text signature is read in a clearsigned document alone: detached, it is refused by its type, by
+/// the verification and by the reading of the issuer alike. A detached signature set inside a
+/// clearsigned document is of a type read there and names its issuer, and does not hold: it covers
+/// the newline that ends its document, which clearsigned framing leaves out of the message.
 #[test]
-fn a_signature_of_one_form_is_refused_in_the_other() {
+fn a_signature_of_one_form_does_not_hold_in_the_other() {
     let key = parse_public_key(RELEASE_KEY).expect("the key parses");
     let pin = key.fingerprint;
     let at = RELEASE_CLEARSIGNED
@@ -559,18 +566,78 @@ fn a_signature_of_one_form_is_refused_in_the_other() {
         .expect("the document is signed");
     let (message, inline) = RELEASE_CLEARSIGNED.split_at(at);
     assert!(verify_clearsigned(RELEASE_CLEARSIGNED, &key, &pin).is_ok());
-    let swapped = format!("{message}{RELEASE_SIGNATURE}");
     for err in [
         verify_detached(RELEASE, inline, &key, &pin).expect_err("a text signature, detached"),
         detached_issuer_fingerprint(inline).expect_err("a text signature, detached"),
     ] {
         assert!(err.contains("over a binary document"), "{err}");
     }
-    for err in [
-        verify_clearsigned(&swapped, &key, &pin).expect_err("a binary signature, inline"),
-        issuer_fingerprint(&swapped).expect_err("a binary signature, inline"),
+    let swapped = format!("{message}{RELEASE_SIGNATURE}");
+    assert_eq!(issuer_fingerprint(&swapped), Ok(pin));
+    let err = verify_clearsigned(&swapped, &key, &pin).expect_err("a detached signature, inline");
+    assert_eq!(err, DOES_NOT_HOLD);
+}
+
+/// The same `Release` in a clearsigned document whose signature is over a **binary** document, and
+/// the key that made it. GnuPG's `--clearsign` never writes that type; a repository signing its
+/// index with other tooling does.
+const RELEASE_BINARY: &str = include_str!("release_binary.txt");
+const RELEASE_BINARY_KEY: &str = include_str!("release_binary_key.asc");
+
+/// A signature of the same type by that key, over the same lines ended by CRLF.
+const RELEASE_BINARY_OVER_CRLF: &str = include_str!("release_binary_over_crlf.asc");
+
+/// The fingerprint GnuPG prints for that key.
+const RELEASE_BINARY_FINGERPRINT: &str = "1BD4E6865089D0B5A77BB5CCB3F5C48F72732972";
+
+/// A binary signature inside a clearsigned document holds over the lines as they read, ended by LF:
+/// what `apt` checks it against. The type decides which bytes are hashed, so the same key's
+/// signature over the CRLF form is refused, rather than tried against one form and then the other.
+#[test]
+fn a_binary_signature_inline_holds_over_its_lines_ended_by_lf() {
+    let key = parse_public_key(RELEASE_BINARY_KEY).expect("the key parses");
+    let pin = key.fingerprint;
+    assert_eq!(hex(&pin), RELEASE_BINARY_FINGERPRINT);
+    assert_eq!(issuer_fingerprint(RELEASE_BINARY), Ok(pin));
+    let message = verify_clearsigned(RELEASE_BINARY, &key, &pin).expect("a genuine signature");
+    assert_eq!(format!("{message}\n"), RELEASE);
+
+    // Whitespace at the end of a line is no part of what a clearsigned document's signature covers,
+    // whichever its type.
+    let padded = RELEASE_BINARY.replacen("Suite: stable\n", "Suite: stable \t\n", 1);
+    assert_ne!(padded, RELEASE_BINARY);
+    verify_clearsigned(&padded, &key, &pin).expect("padding is not signed");
+
+    let at = RELEASE_BINARY
+        .find(SIGNATURE_HEADER)
+        .expect("the document is signed");
+    let over_crlf = format!("{}{RELEASE_BINARY_OVER_CRLF}", &RELEASE_BINARY[..at]);
+    assert_eq!(issuer_fingerprint(&over_crlf), Ok(pin));
+    for changed in [
+        RELEASE_BINARY.replacen("Suite: stable", "Suite: x", 1),
+        RELEASE_BINARY.replacen("Suite: stable\n", "Suite: stable\n\n", 1),
+        over_crlf,
     ] {
-        assert!(err.contains("over a canonical text document"), "{err}");
+        assert_ne!(changed, RELEASE_BINARY);
+        let err = verify_clearsigned(&changed, &key, &pin).expect_err("not what was signed");
+        assert_eq!(err, DOES_NOT_HOLD, "{changed}");
+    }
+}
+
+/// The two types a clearsigned document's signature may carry are the only ones read there: one
+/// that certifies a key or stamps a time says nothing about the message.
+#[test]
+fn a_signature_that_is_not_over_a_document_is_refused_inline() {
+    let signature = split_clearsigned(CLEARSIGNED).unwrap().signature;
+    // The second octet of the packet's body, past its three-octet header, is the type.
+    assert_eq!(signature[..5], [0x89, 0x02, 0x33, 4, 0x01]);
+    for other in (0..=u8::MAX).filter(|t| ![0x00, 0x01].contains(t)) {
+        let mut doctored = signature.clone();
+        doctored[4] = other;
+        let err = parse_signature(&doctored, &pinned(), Form::Clearsigned)
+            .err()
+            .expect("a type that signs no document");
+        assert!(err.contains("over a text or a binary document"), "{err}");
     }
 }
 

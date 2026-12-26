@@ -11,9 +11,10 @@
 //!   rotating its key signs with the old one and the new; a second packet naming the pinned issuer
 //!   is refused rather than searched, because "accept if any signature verifies" is the bypass this
 //!   whole module exists to prevent (an attacker appends a packet of their own beside the real one);
-//! * a **version 4** signature over a **canonical text document** (type `0x01`) in a clearsigned
-//!   document, and over a **binary document** (type `0x00`) in a detached signature. Each form
-//!   takes its own type and never the other's;
+//! * a **version 4** signature over a **text** (type `0x01`) or a **binary** document (type `0x00`)
+//!   in a clearsigned document, and over a **binary document** alone in a detached signature. The
+//!   type, which the signature covers, decides which bytes are hashed: a signature is checked
+//!   against one form of its document and never tried against another;
 //! * **RSA** (public-key algorithm 1) with **SHA-512** or **SHA-256** — the two an apt vendor
 //!   signs with. MD5 and SHA-1 are refused, not merely deprecated;
 //! * a **version 4** RSA public key, as a single packet.
@@ -247,19 +248,16 @@ pub(crate) fn parse_public_key(armored: &str) -> Result<PublicKey, String> {
     })
 }
 
-/// A clearsigned document, split into the bytes that were signed and the signature over them.
+/// A clearsigned document, split into its message and the signature over it.
 struct Clearsigned {
-    /// The message in the canonical form a text-document signature hashes: dash-unescaped, trailing
-    /// whitespace removed from every line, lines joined with CRLF and no terminator after the last.
-    signed: Vec<u8>,
-    /// The message as it reads, which is what a caller consumes once the signature holds.
+    /// The message as it reads, dash-unescaped, which is what a caller consumes once the signature
+    /// holds. The bytes the signature is checked against are made from it ([`Form::signed`]), so
+    /// the text a caller reads can never be another than the one that was verified.
     plain: String,
     signature: Vec<u8>,
 }
 
-/// Split a clearsigned document per OpenPGP's rules for one. The two forms of the message are
-/// produced together, from the same lines, so the bytes a caller reads can never be a different
-/// text from the bytes that were verified.
+/// Split a clearsigned document per OpenPGP's rules for one.
 fn split_clearsigned(text: &str) -> Result<Clearsigned, String> {
     if !text.starts_with(CLEARSIGN_HEADER) {
         return Err("not a clearsigned document".to_string());
@@ -282,56 +280,77 @@ fn split_clearsigned(text: &str) -> Result<Clearsigned, String> {
     // The newline that ends the last message line belongs to the armor that follows, not to the
     // message; strip exactly one.
     let body = body.strip_suffix('\n').unwrap_or(body);
-    let mut signed = Vec::with_capacity(body.len() + 64);
     let mut plain = String::with_capacity(body.len());
     for (i, line) in body.split('\n').enumerate() {
         // Dash-escaping: a line the signer prefixed with "- " to keep it from reading as armor.
         let line = line.strip_prefix("- ").unwrap_or(line);
         if i > 0 {
-            signed.extend_from_slice(b"\r\n");
             plain.push('\n');
         }
-        signed.extend_from_slice(line.trim_end_matches([' ', '\t', '\r']).as_bytes());
         plain.push_str(line);
     }
     Ok(Clearsigned {
-        signed,
         plain,
         signature: dearmor(text.get(signature_at..).unwrap_or(""), SIGNATURE_HEADER)?,
     })
 }
 
-/// The two forms a signature is read in, each with the one signature type it may carry. The type is
-/// part of what a signature hashes, so a packet moved from one form to the other does not verify;
-/// refusing it by its type says why.
+/// The OpenPGP type of a signature over a binary document.
+const BINARY: u8 = 0x00;
+/// The OpenPGP type of a signature over a text document, whose line endings are hashed as CRLF.
+const TEXT: u8 = 0x01;
+
+/// The two forms a signature is read in, each with the signature types it may carry.
 #[derive(Clone, Copy)]
 enum Form {
-    /// In the document itself, over its text in canonical form.
+    /// In the document itself, over the lines of its message. GnuPG's `--clearsign` writes the text
+    /// type; a repository that signs its index with other tooling may write the binary one, which
+    /// `apt` reads too.
     Clearsigned,
     /// In a file beside the document, over the document's exact bytes.
     Detached,
 }
 
 impl Form {
-    /// The OpenPGP signature type this form carries.
-    fn signature_type(self) -> u8 {
+    /// Whether a signature of this form may carry `signature_type`.
+    fn reads(self, signature_type: u8) -> bool {
         match self {
-            Form::Clearsigned => 0x01,
-            Form::Detached => 0x00,
+            Form::Clearsigned => matches!(signature_type, BINARY | TEXT),
+            Form::Detached => signature_type == BINARY,
         }
     }
 
     /// What a signature of this form is over, as a refusal names it.
     fn over(self) -> &'static str {
         match self {
-            Form::Clearsigned => "a canonical text document",
+            Form::Clearsigned => "a text or a binary document",
             Form::Detached => "a binary document",
         }
+    }
+
+    /// The bytes of `document` that a signature of this form and of `signature_type` hashes.
+    ///
+    /// A clearsigned message is hashed without the whitespace that ends its lines and without a
+    /// terminator after the last one, whichever the type. The type decides how its lines are joined:
+    /// CRLF for a text document, and LF, as they read, for a binary one. That last is how `apt` reads
+    /// a repository, which is what an `InRelease` is signed for; `gpgv` hashes CRLF there as well.
+    fn signed(self, signature_type: u8, document: &str) -> Vec<u8> {
+        let line_end = match (self, signature_type) {
+            (Form::Detached, _) => return document.as_bytes().to_vec(),
+            (Form::Clearsigned, TEXT) => "\r\n",
+            (Form::Clearsigned, _) => "\n",
+        };
+        let lines: Vec<_> = document
+            .split('\n')
+            .map(|line| line.trim_end_matches([' ', '\t', '\r']))
+            .collect();
+        lines.join(line_end).into_bytes()
     }
 }
 
 /// What a signature packet carries that this module acts on.
 struct Signature {
+    signature_type: u8,
     hash_algorithm: u8,
     /// The bytes hashed after the message: the signature's own metadata, as OpenPGP prescribes.
     trailer: Vec<u8>,
@@ -379,7 +398,7 @@ fn parse_signature(bytes: &[u8], pinned: &Fingerprint, form: Form) -> Result<Sig
     if head[0] != 4 {
         return Err("only a version 4 signature is read".to_string());
     }
-    if head[1] != form.signature_type() {
+    if !form.reads(head[1]) {
         return Err(format!("only a signature over {} is read", form.over()));
     }
     if head[2] != 1 {
@@ -413,6 +432,7 @@ fn parse_signature(bytes: &[u8], pinned: &Fingerprint, form: Form) -> Result<Sig
     full.extend_from_slice(&[0x04, 0xff]);
     full.extend_from_slice(&hashed_count.to_be_bytes());
     Ok(Signature {
+        signature_type: head[1],
         hash_algorithm: head[3],
         trailer: full,
         value: value.to_vec(),
@@ -424,14 +444,14 @@ fn parse_signature(bytes: &[u8], pinned: &Fingerprint, form: Form) -> Result<Sig
 pub(crate) const DOES_NOT_HOLD: &str = "signature verification failed";
 
 /// Verify a clearsigned document against a key already bound to the fingerprint the caller pinned,
-/// returning the message **only** when the signature holds over exactly those bytes.
+/// returning the message **only** when the signature holds over it.
 pub(crate) fn verify_clearsigned(
     text: &str,
     key: &PublicKey,
     pinned: &Fingerprint,
 ) -> Result<String, String> {
     let doc = split_clearsigned(text)?;
-    verify(doc.signed, &doc.signature, Form::Clearsigned, key, pinned)?;
+    verify(&doc.plain, &doc.signature, Form::Clearsigned, key, pinned)?;
     Ok(doc.plain)
 }
 
@@ -445,19 +465,17 @@ pub(crate) fn verify_detached(
     pinned: &Fingerprint,
 ) -> Result<(), String> {
     let packets = dearmor(signature, SIGNATURE_HEADER)?;
-    let message = document.as_bytes().to_vec();
-    verify(message, &packets, Form::Detached, key, pinned)
+    verify(document, &packets, Form::Detached, key, pinned)
 }
 
-/// Verify the `message` a signature of `form` hashes against the signature packets published over
-/// it.
+/// Verify `document` against the signature packets published over it in `form`.
 ///
 /// The order here is the security property, not a style: the fingerprint is compared first, so the
 /// key never reaches the verifier unless it is the pinned one, and no observable outcome
 /// distinguishes "verified under a key you did not pin" from "refused". Fail-closed at every step,
 /// with one opaque class of error, so nothing here answers questions about a key it rejected.
 fn verify(
-    mut message: Vec<u8>,
+    document: &str,
     packets: &[u8],
     form: Form,
     key: &PublicKey,
@@ -471,6 +489,7 @@ fn verify(
         ));
     }
     let signature = parse_signature(packets, pinned, form)?;
+    let mut message = form.signed(signature.signature_type, document);
     message.extend_from_slice(&signature.trailer);
     let algorithm = if signature.hash_algorithm == 10 {
         &RSA_PKCS1_2048_8192_SHA512
