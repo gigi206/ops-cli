@@ -1873,6 +1873,84 @@ fn same_identity(source: &Plugin, staged: &Plugin) -> Result<(), String> {
     ))
 }
 
+/// Refuse to place `probe` at `dest` while another installed plugin claims one of its keys: placing
+/// it would make the registry drop *both* as ambiguous, so the install would "succeed" into a
+/// silently dead plugin. Both states are refused for each key — one claimed by another plugin, and
+/// one already ambiguous — so an install never adds a claimant to a namespace that is broken or
+/// about to be. A resolver holds two keys, its scheme and its name; a broker and a signer hold their
+/// name alone. The plugin at `dest` itself is the one an upgrade replaces, and holds nothing against
+/// it.
+fn refuse_a_claimed_key(
+    layout: &crate::store::Layout,
+    probe: &Plugin,
+    dest: &Path,
+    exp: &Expansion,
+) -> Result<(), String> {
+    let (name, plugins_dir) = (probe.name(), layout.plugins_dir());
+    // What the registry warns of is an installed plugin's, not this one's.
+    let mut warnings = Vec::new();
+    let installed = PluginRegistry::load_with(&plugins_dir, exp, &mut warnings);
+    if let Some(scheme) = probe.scheme() {
+        if let Some(claimants) = installed.conflict(scheme) {
+            return Err(format!(
+                "scheme `{scheme}://` is claimed by more than one installed plugin ({}) — \
+                 they are all disabled; {}",
+                quoted_list(claimants),
+                claimants_remedy(&plugins_dir, claimants)
+            ));
+        }
+        if let Some(other) = installed.resolver(scheme)
+            && other.dir != dest
+        {
+            // A tree placed by hand is named by whoever placed it, so the way out named is the one
+            // that works for that name ([`removal_remedy`]).
+            return Err(format!(
+                "scheme `{scheme}://` is already claimed by the installed plugin `{}` (from \
+                 {}) — {}",
+                other.name,
+                origin::read(layout, other.dir_name()).short(),
+                removal_remedy(&other.dir)
+            ));
+        }
+    }
+    // The name is one namespace across every type: `[plugin.<name>]` is applied to every plugin of
+    // that name, so the registry disables all the claimants of a shared one, a resolver among them.
+    // The holder is therefore looked for in all three indexes, whichever one the newcomer files
+    // into.
+    if let Some(claimants) = installed.name_conflict(name) {
+        return Err(format!(
+            "the plugin name `{name}` is claimed by more than one installed plugin ({}) — \
+             they are all disabled; {}",
+            quoted_list(claimants),
+            claimants_remedy(&plugins_dir, claimants)
+        ));
+    }
+    let held = installed
+        .resolvers()
+        .find(|p| p.name == name)
+        .map(|p| (p.dir.as_path(), p.dir_name()))
+        .or_else(|| {
+            installed
+                .broker(name)
+                .map(|p| (p.dir.as_path(), p.dir_name()))
+        })
+        .or_else(|| {
+            installed
+                .signer(name)
+                .map(|p| (p.dir.as_path(), p.dir_name()))
+        });
+    if let Some((dir, holder)) = held
+        && dir != dest
+    {
+        return Err(format!(
+            "the plugin name `{name}` is already taken by the installed plugin from {} — {}",
+            origin::read(layout, holder).short(),
+            removal_remedy(dir)
+        ));
+    }
+    Ok(())
+}
+
 /// The shared body of [`install`] and [`install_from_store`]. `expect` is `Some((name, scheme))`
 /// only for a store install, where the catalogue's advertised identity is reconciled against the
 /// manifest before anything is placed; a local-directory or built-in install passes `None`.
@@ -2022,71 +2100,8 @@ fn install_inner(
         return Err(why);
     }
 
-    // Refuse a key another installed plugin already claims: placing it would make the registry
-    // drop *both* as ambiguous, so the install would "succeed" into a silently dead plugin. Both
-    // states are refused for each key — one claimed by another plugin, and one already ambiguous —
-    // so an install never adds a claimant to a namespace that is broken or about to be. A resolver
-    // holds two keys, its scheme and its name; a broker and a signer hold their name alone.
-    let mut warnings = Vec::new();
-    let installed = PluginRegistry::load_with(&plugins_dir, &exp, &mut warnings);
-    if let Some(scheme) = probe.scheme() {
-        if let Some(claimants) = installed.conflict(scheme) {
-            return Err(format!(
-                "scheme `{scheme}://` is claimed by more than one installed plugin ({}) — \
-                 they are all disabled; {}",
-                quoted_list(claimants),
-                claimants_remedy(&plugins_dir, claimants)
-            ));
-        }
-        if let Some(other) = installed.resolver(scheme)
-            && other.dir != dest
-        {
-            // A tree placed by hand is named by whoever placed it, so the way out named is the one
-            // that works for that name ([`removal_remedy`]).
-            return Err(format!(
-                "scheme `{scheme}://` is already claimed by the installed plugin `{}` (from \
-                 {}) — {}",
-                other.name,
-                origin::read(layout, other.dir_name()).short(),
-                removal_remedy(&other.dir)
-            ));
-        }
-    }
-    // The name is one namespace across every type: `[plugin.<name>]` is applied to every plugin of
-    // that name, so the registry disables all the claimants of a shared one, a resolver among them.
-    // The holder is therefore looked for in all three indexes, whichever one the newcomer files
-    // into.
-    if let Some(claimants) = installed.name_conflict(&name) {
-        return Err(format!(
-            "the plugin name `{name}` is claimed by more than one installed plugin ({}) — \
-             they are all disabled; {}",
-            quoted_list(claimants),
-            claimants_remedy(&plugins_dir, claimants)
-        ));
-    }
-    let held = installed
-        .resolvers()
-        .find(|p| p.name == name)
-        .map(|p| (p.dir.as_path(), p.dir_name()))
-        .or_else(|| {
-            installed
-                .broker(&name)
-                .map(|p| (p.dir.as_path(), p.dir_name()))
-        })
-        .or_else(|| {
-            installed
-                .signer(&name)
-                .map(|p| (p.dir.as_path(), p.dir_name()))
-        });
-    if let Some((dir, holder)) = held
-        && dir != dest
-    {
-        return Err(format!(
-            "the plugin name `{name}` is already taken by the installed plugin from {} — {}",
-            origin::read(layout, holder).short(),
-            removal_remedy(dir)
-        ));
-    }
+    // Told before anything is copied, and asked again below with the plugins held.
+    refuse_a_claimed_key(layout, &probe, &dest, &exp)?;
 
     // Stage into a temp sibling *outside* the plugins directory (so a concurrent `list` never scans
     // a half-built tree), re-validate what landed, then atomically place it.
@@ -2151,8 +2166,9 @@ fn install_inner(
     }
 
     // From here to the record, no other command places, replaces or removes a plugin: what is
-    // checked below is what is placed over.
+    // checked below is what is placed over. A key free before the copy may have been claimed since.
     let placed = hold(&plugins_dir).and_then(|_held| {
+        refuse_a_claimed_key(layout, &probe, &dest, &exp)?;
         match placement {
             Placement::Fresh => {
                 refuse_a_state_left_behind(layout, &name)?;
@@ -2850,7 +2866,8 @@ const TREE_LOCK: &str = ".lock";
 /// until the returned file is dropped.
 ///
 /// Taken around the step that decides and places, never around a clone, a copy or a deletion: what
-/// it orders is a few file operations, so a command that waits here waits for that long.
+/// it orders is a few file operations and, for an install, a read of the installed manifests, so a
+/// command that waits here waits for that long.
 pub(super) fn hold(dir: &Path) -> Result<std::fs::File, String> {
     let shown = crate::diag::visible_path(dir);
     let waiting = |_: &Path| {
@@ -6344,6 +6361,88 @@ mod tests {
             let held = hold(&layout.plugins_dir()).expect("hold the plugins");
             let waited = crate::testutil::waits_for_the_lock(held, verb);
             assert!(waited, "`{name}` did not wait");
+        }
+    }
+
+    /// A key another plugin claims while the copy is made is refused, for a first install as for an
+    /// upgrade whose new build claims it: both placed, the registry would drop both. What was there
+    /// stays, the copy goes, and the refusal names the plugin that came first.
+    #[test]
+    fn a_key_claimed_while_the_copy_is_made_is_refused_under_the_lock() {
+        let old = "name=\"kp\"\ntype=\"resolver\"\nscheme=\"kp\"\nexec=\"resolve\"\n";
+        let new = "name=\"kp\"\ntype=\"resolver\"\nscheme=\"shared\"\nexec=\"resolve\"\n";
+        let scheme = "name=\"first\"\ntype=\"resolver\"\nscheme=\"shared\"\nexec=\"resolve\"\n";
+        let name = "name=\"kp\"\ntype=\"resolver\"\nscheme=\"other\"\nexec=\"resolve\"\n";
+        for (shape, upgrade, rival, reason) in [
+            (
+                "a scheme",
+                false,
+                scheme,
+                "scheme `shared://` is already claimed by",
+            ),
+            (
+                "a name",
+                false,
+                name,
+                "the plugin name `kp` is already taken by",
+            ),
+            (
+                "an upgrade",
+                true,
+                scheme,
+                "scheme `shared://` is already claimed by",
+            ),
+        ] {
+            let data = crate::testutil::TmpDir::new();
+            let src_root = crate::testutil::TmpDir::new();
+            let layout = crate::store::Layout::under(data.path());
+            let dest = layout.plugins_dir().join("kp");
+            let first = source_plugin(src_root.path(), "v1", old, 0o755);
+            let second = source_plugin(src_root.path(), "v2", new, 0o755);
+            if upgrade {
+                let claim = resolver_claim(&first, "kp", "kp");
+                install_from_store(&layout, &first, claim, store_origin()).expect("install");
+            } else {
+                ensure_owner_only(&layout.plugins_dir()).unwrap();
+            }
+            let before = origin::read(&layout, "kp");
+
+            let mut said = None;
+            let waited = crate::testutil::waits_for_the_lock_while(
+                hold(&layout.plugins_dir()).expect("hold the plugins"),
+                || write_plugin(&layout.plugins_dir(), "first", rival),
+                || {
+                    said = Some(if upgrade {
+                        let claim = resolver_claim(&second, "kp", "shared");
+                        replace_from_store(&layout, &second, claim, store_origin(), &before)
+                    } else {
+                        install(&layout, &second)
+                    })
+                },
+            );
+            assert!(waited, "{shape}: it did not wait");
+            let why = said.unwrap().map(|placed| placed.name).unwrap_err();
+            assert!(why.contains(reason), "{shape}: {why}");
+            assert!(why.contains("`sbx plugins rm first`"), "{shape}: {why}");
+
+            assert_eq!(dest.exists(), upgrade, "{shape}");
+            assert_eq!(origin::read(&layout, "kp"), before, "{shape}");
+            if upgrade {
+                assert_eq!(integrity(&layout, "kp"), Integrity::Intact, "{shape}");
+            }
+            let (reg, warnings) = load(&layout.plugins_dir());
+            let held = if rival == scheme { "shared" } else { "other" };
+            assert_eq!(
+                reg.resolver(held).map(|p| p.dir_name()),
+                Some("first"),
+                "{shape}: {warnings:?}"
+            );
+            let staged = fs::read_dir(data.path()).unwrap().flatten();
+            let staged: Vec<_> = staged
+                .map(|e| e.file_name())
+                .filter(|n| n.to_string_lossy().starts_with(".plugin-"))
+                .collect();
+            assert!(staged.is_empty(), "{shape}: {staged:?}");
         }
     }
 

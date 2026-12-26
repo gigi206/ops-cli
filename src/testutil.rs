@@ -606,6 +606,17 @@ pub(crate) fn returns_within<T: Send + 'static>(
 /// lock a caller is blocked on: a span the verb is expected to outlast would be one a loaded machine
 /// outlasts on its own.
 pub(crate) fn waits_for_the_lock(held: std::fs::File, verb: impl FnOnce() + Send) -> bool {
+    waits_for_the_lock_while(held, || (), verb)
+}
+
+/// [`waits_for_the_lock`], doing `meanwhile` once the verb waits and before the lock is let go: what
+/// the verb settled before it asked for the lock is then no longer so. Nothing is done when it did
+/// not wait.
+pub(crate) fn waits_for_the_lock_while(
+    held: std::fs::File,
+    meanwhile: impl FnOnce(),
+    verb: impl FnOnce() + Send,
+) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let inode = format!(":{} ", held.metadata().expect("the lock file").ino());
     let blocked_on_it = || {
@@ -625,6 +636,9 @@ pub(crate) fn waits_for_the_lock(held: std::fs::File, verb: impl FnOnce() + Send
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
+        if waited {
+            meanwhile();
+        }
         drop(held);
         waited
     })
