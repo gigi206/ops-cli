@@ -1786,6 +1786,28 @@ pub(crate) struct RawSecretDefaults {
     pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
+impl RawSecretDefaults {
+    /// The table with the keys sbx knows: any other is ignored where the table is read, so it is
+    /// shown nowhere as set.
+    pub(crate) fn known(&self) -> toml::Table {
+        let mut known = self.clone();
+        known.rest.clear();
+        if let Some(sops) = &mut known.sops {
+            sops.rest.clear();
+        }
+        if let Some(env) = &mut known.env {
+            env.rest.clear();
+        }
+        if let Some(file) = &mut known.file {
+            file.rest.clear();
+        }
+        for binding in known.resolver.values_mut() {
+            binding.rest.clear();
+        }
+        toml::Table::try_from(known).unwrap_or_default()
+    }
+}
+
 /// The `sops` resolver binding: a terse key `k` expands to `sops://<file>#k`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct RawSopsDefaults {

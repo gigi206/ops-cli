@@ -583,26 +583,10 @@ struct SecretDefault {
     reaches_the_app: bool,
 }
 
-/// The bundle's `[secret.defaults]`, with the keys sbx knows: any other is ignored where the table is
-/// read, so it is shown nowhere as set.
+/// The bundle's `[secret.defaults]`, with the keys sbx knows.
 fn secret_defaults_table(b: &config::RawBundle) -> toml::Table {
-    let Some(mut known) = b.secret.as_ref().and_then(|s| s.defaults.clone()) else {
-        return toml::Table::new();
-    };
-    known.rest.clear();
-    if let Some(sops) = &mut known.sops {
-        sops.rest.clear();
-    }
-    if let Some(env) = &mut known.env {
-        env.rest.clear();
-    }
-    if let Some(file) = &mut known.file {
-        file.rest.clear();
-    }
-    for binding in known.resolver.values_mut() {
-        binding.rest.clear();
-    }
-    toml::Table::try_from(known).unwrap_or_default()
+    let defaults = b.secret.as_ref().and_then(|s| s.defaults.as_ref());
+    defaults.map(|d| d.known()).unwrap_or_default()
 }
 
 /// What the bundle's `[secret.defaults]` sets, one entry per key.

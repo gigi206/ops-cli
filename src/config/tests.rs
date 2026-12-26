@@ -4901,6 +4901,36 @@ fn validating_a_profile_requires_a_command_and_summarizes_its_posture() {
     );
 }
 
+/// A profile that sets nothing about secrets but where they are read is said to, one setting after
+/// the other. A key sbx does not know sets nothing, and a table left with none has no line.
+#[test]
+fn the_import_report_names_the_secret_defaults_of_a_profile() {
+    let line = |table: &str| {
+        let text = format!("cmd = \"demo-app\"\n[secret.defaults]\n{table}\n");
+        let summary = validate_profile(text.as_bytes()).unwrap().summary;
+        summary
+            .into_iter()
+            .find(|line| line.starts_with("secret defaults"))
+    };
+    let said = |set: &str| {
+        Some(format!(
+            "secret defaults: {set} — how this app's credentials are read and sent where they do \
+             not say"
+        ))
+    };
+    for (table, set) in [
+        ("order = [\"file\"]", "order = [\"file\"]"),
+        (
+            "order = [\"sops\"]\nheader = \"X-Key\"\nsops = { file = \"s.yaml\", ordre = 1 }",
+            "header = \"X-Key\", order = [\"sops\"], sops = { file = \"s.yaml\" }",
+        ),
+        ("type = \"raw\"\nordre = [\"env\"]", "type = \"raw\""),
+    ] {
+        assert_eq!(line(table), said(set), "{table}");
+    }
+    assert_eq!(line("ordre = [\"env\"]"), None);
+}
+
 /// Every name `undescribed_sections` treats as explained is a **serialized** key, so a profile
 /// declaring all of them appends nothing.
 ///
@@ -4934,6 +4964,8 @@ fn a_profile_declaring_every_explained_section_appends_no_catch_all() {
             allow = ["userfaultfd"]
             [ssh_agent]
             allow = ["deploy@example"]
+            [secret.defaults]
+            order = ["env"]
             [secret."api.example.com"]
             from = "env:API_KEY"
             [task.deploy]

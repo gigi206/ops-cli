@@ -2238,6 +2238,21 @@ fn describe_app_posture(app: &RawApp) -> Vec<String> {
                 any = true;
             }
         }
+        // Said on its own, whatever credential the profile declares: it decides where a `key` is
+        // read, a bundle's included, and a profile may hold nothing else about secrets.
+        let defaults = section.defaults.as_ref().map(|d| d.known());
+        let set: Vec<String> = defaults
+            .iter()
+            .flatten()
+            .map(|(key, value)| format!("{key} = {value}"))
+            .collect();
+        if !set.is_empty() {
+            lines.push(format!(
+                "secret defaults: {} — how this app's credentials are read and sent where they do \
+                 not say",
+                set.join(", ")
+            ));
+        }
         // A credential is injected only under a filtering posture (`deny`/`allow`/`ask` — the proxy
         // performs the injection). If the profile declares secrets but not its own filtering
         // posture, say so — otherwise the summary reads as if they would be injected when,
