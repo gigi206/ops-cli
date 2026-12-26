@@ -4,7 +4,8 @@
 //! [`super::observe_feed`]/[`super::proc_control`]). Under `[proc] mode = enforce|ask` a launch stands
 //! up a **park-and-decide** gate on `execve`/`execveat`: the syscall traps to a host-side supervisor
 //! that decides — `deny` returns `EPERM` (the syscall never runs — TOCTOU-safe), `allow` continues, an
-//! unmatched target under `ask` is parked for a live `sbx proc allow`/`deny`.
+//! unmatched target under `ask` is parked for a live `sbx proc allow`/`deny`, unless no file is
+//! there under its name, which is answered `ENOENT`.
 //!
 //! ## Why an in-cage shim
 //!
@@ -1616,9 +1617,9 @@ fn accept_error_is_transient(errno: Option<libc::c_int>) -> bool {
 }
 
 /// The receive loop: for each notified `execve`, read the target path, decide, and respond — a `deny`
-/// with `EPERM`, an `allow`/continue, an `ask`-undecided by parking it in `pending` for the control
-/// plane (never blocking here — the single notification fd must keep draining). Ends when the cage's
-/// filter is gone (the fd hangs up) or on stop.
+/// with `EPERM`, an `allow`/continue, an `ask`-undecided whose target is there by parking it in
+/// `pending` for the control plane (never blocking here — the single notification fd must keep
+/// draining). Ends when the cage's filter is gone (the fd hangs up) or on stop.
 ///
 /// The expiry sweep runs on the loop itself, not on its idle branch. It sat on the idle branch,
 /// which reads as "there is nothing else to do, so tidy up" and is wrong for the one thing the sweep
@@ -1691,7 +1692,7 @@ fn recv_ends_supervision(e: libc::c_int) -> bool {
 /// One that could not be read while the target is still parked is refused wherever a rule could have
 /// spoken about it, and so is one that was read and is no text ([`exec_verdict`]). The mode's
 /// default is left to a target that left its call, which no answer reaches, and to a policy without
-/// a rule.
+/// a rule. An undecided target parks where the mode asks, save one established not to be there.
 fn handle_notif(notif_fd: libc::c_int, req: &libc::seccomp_notif, cx: &Deciding<'_>) {
     // A live notification, asked before any of the target's `/proc` is read. This one is an
     // early-out — it saves the work when the target is already gone. The *guard* against reading a
@@ -1775,6 +1776,15 @@ fn handle_notif(notif_fd: libc::c_int, req: &libc::seccomp_notif, cx: &Deciding<
                 });
             }
             respond_errno(notif_fd, req.id, errno);
+        }
+        // Nobody is asked about a program that is not there. Left to park, every `PATH` entry a
+        // name lookup passes through before the one that holds the program would hold the lookup
+        // for an answer of its own. The absence is answered here rather than left to the kernel,
+        // which would run a file put there since. One that could not be established parks like a
+        // program that is there ([`refusal_errno`]).
+        Verdict::Ask if refusal_errno(req.pid, probed) == libc::ENOENT => {
+            cx.ring.push_verdict(req.pid, by, shown, "absent");
+            respond_errno(notif_fd, req.id, libc::ENOENT);
         }
         Verdict::Ask => {
             // Park it: register the kernel notification id so the control plane can answer it later.

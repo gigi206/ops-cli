@@ -202,6 +202,10 @@ decision. `sbx proc pending` lists every parked `execve` across the live session
 allow <id>` lets it run (the syscall continues), `deny <id>` refuses it (the syscall returns
 `EPERM`, never running).
 
+A program that is not there is not parked: the `execve` fails as it would with no policy, and the
+feed shows it as [`absent`](#logs). Looking up a program by name therefore asks about the one file
+that holds it, and not about each `PATH` entry tried before it.
+
 | Operand | Meaning |
 |---|---|
 | *(none)* | list every parked `execve`, `<session-pid>.<notif-id>`, the cage pid, how long parked, and the exec path |

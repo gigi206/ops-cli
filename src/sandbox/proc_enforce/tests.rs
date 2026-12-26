@@ -4378,15 +4378,15 @@ fn a_program_run_past_the_answered_count_is_refused_not_waited_on() {
 /// is under test is *when the sweep is reached*, not what it decides once it is.
 #[test]
 fn a_parked_decision_times_out_while_the_cage_keeps_the_receive_loop_busy() {
-    need_host_programs!("/bin/sh", "/bin/true");
+    need_host_programs!("/bin/sh", "/bin/true", "/usr/bin/env");
     let dir = TmpDir::new();
     let shim = materialized_shim(&dir);
     let sock_path = dir.join("notif.sock");
     let listener = UnixListener::bind(&sock_path).expect("bind the handoff socket");
 
-    // `/bin/nope` is not there and never runs: a target that does not exist parks exactly as one
-    // that does, and the `&` puts it in a process of its own so the loop behind it keeps going.
-    let script = "/bin/nope & i=0; while [ $i -lt 20000 ]; do /bin/true; i=$((i+1)); done";
+    // `/usr/bin/env` is on no list, so it parks, and the `&` puts it in a process of its own so the
+    // loop behind it keeps going.
+    let script = "/usr/bin/env & i=0; while [ $i -lt 20000 ]; do /bin/true; i=$((i+1)); done";
     let mut cmd = std::process::Command::new(&shim);
     cmd.arg(&sock_path)
         .arg("--")
@@ -4493,7 +4493,8 @@ fn a_parked_path_spelling_fields_lists_as_one_row_with_its_own_numbers() {
 }
 
 /// A program that waits for an answer is announced, with the time it has and the command that lists
-/// it. One refused at once because as many already wait as may is not: it waits for nobody.
+/// it. One refused at once is not, for it waits for nobody: as many already wait as may, or no
+/// program is there under that name.
 #[test]
 fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
     use std::os::fd::AsRawFd as _;
@@ -4514,7 +4515,7 @@ fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
         }
     }
     let stand_in = std::fs::File::open("/dev/null").expect("open a stand-in descriptor");
-    let announced = |already_waiting: usize| {
+    let announced = |program: &str, already_waiting: usize| {
         let dir = TmpDir::new();
         let shim = materialized_shim(&dir);
         let sock_path = dir.join("notif.sock");
@@ -4522,7 +4523,7 @@ fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
         let mut cmd = std::process::Command::new(&shim);
         cmd.arg(&sock_path)
             .arg("--")
-            .arg("/bin/true")
+            .arg(program)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let mut child = spawn_shim(&mut cmd);
@@ -4564,7 +4565,7 @@ fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
         let seen = seen.lock().expect("recorder lock").clone();
         (waits, seen)
     };
-    let (waits, said) = announced(0);
+    let (waits, said) = announced("/bin/true", 0);
     assert!(waits, "an unmatched program waits under `ask`");
     assert_eq!(said.len(), 1, "{said:?}");
     let (summary, body) = said[0].split_once('|').expect("a summary and a body");
@@ -4578,8 +4579,12 @@ fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
         "the program waits for your answer, and is refused after 2m · answer it: sbx proc pending"
     );
 
-    let (waits, said) = announced(ASK_PENDING_CAP);
+    let (waits, said) = announced("/bin/true", ASK_PENDING_CAP);
     assert!(!waits, "a full registry takes no other");
+    assert!(said.is_empty(), "{said:?}");
+
+    let (waits, said) = announced("/bin/no-such-program", 0);
+    assert!(!waits, "nobody is asked about a program that is not there");
     assert!(said.is_empty(), "{said:?}");
 }
 
@@ -5957,6 +5962,51 @@ fn a_confined_allowlist_still_lets_a_name_lookup_find_its_program() {
             .any(|e| e.command == "/usr/bin/true" && e.verdict == "allow"),
         "and the walk reached the real one: {events:?}"
     );
+}
+
+/// Under `ask` a name lookup reaches its program without a question for each `PATH` entry it passes
+/// through: a candidate that is not there is answered as the absence it is, and the lookup goes on.
+#[test]
+fn a_name_lookup_under_ask_waits_for_no_candidate_that_is_not_there() {
+    need_host_programs!("/usr/bin/env", "/usr/bin/true");
+    let empty = TmpDir::new();
+    std::fs::create_dir_all(empty.join("a")).expect("an empty PATH entry");
+    std::fs::create_dir_all(empty.join("b")).expect("another empty PATH entry");
+    let path = format!(
+        "{}:{}:/usr/bin",
+        empty.join("a").display(),
+        empty.join("b").display()
+    );
+    let policy = ProcPolicy::new(
+        ProcMode::Ask,
+        &["/usr/bin/env".to_string(), "/usr/bin/true".to_string()],
+        &[],
+    );
+    let (code, ring) = run_under_supervisor_full(
+        &["/usr/bin/env", "true"],
+        &policy,
+        &ProcOverlay::new(),
+        4,
+        Some(&path),
+    );
+
+    let decided: Vec<(String, String)> = ring
+        .snapshot(None)
+        .events
+        .into_iter()
+        .map(|e| (e.verdict.to_string(), e.command))
+        .collect();
+    let candidate = |dir: &str| empty.join(dir).join("true").display().to_string();
+    assert_eq!(
+        decided,
+        [
+            ("allow".to_string(), "/usr/bin/env".to_string()),
+            ("absent".to_string(), candidate("a")),
+            ("absent".to_string(), candidate("b")),
+            ("allow".to_string(), "/usr/bin/true".to_string()),
+        ]
+    );
+    assert_eq!(code, Some(0), "the program is found further on");
 }
 
 /// A `PATH` entry whose name is no text does not stop the lookup that passes through it.

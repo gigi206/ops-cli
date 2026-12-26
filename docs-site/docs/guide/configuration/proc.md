@@ -115,6 +115,7 @@ to run against a **populated `allow` list** (the tools you trust it to use), wit
 ones to always refuse and the interactive prompt for the genuinely-new. A parked `execve` that is
 not decided within two minutes is **auto-denied** (fail-closed), so a process tree never hangs
 on a stalled decision. A [desktop notification](notify#what-waits-for-your-answer) says that it waits.
+A target that is not there is not parked: the `execve` fails as it would with no policy.
 
 ## Honest scope
 

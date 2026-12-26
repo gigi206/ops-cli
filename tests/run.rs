@@ -6106,7 +6106,8 @@ fn a_parked_request_waits_for_the_answer_given_to_its_own_method() {
 }
 
 /// A program no rule decides waits in the cage under `[proc] mode = "ask"`, and the person is told,
-/// here on stderr since no desktop shows a notification. It runs once the host allows it.
+/// here on stderr since no desktop shows a notification. It runs once the host allows it, on one
+/// answer although its name is looked up through a `PATH` whose first entries do not hold it.
 ///
 /// Skips (never fails) when the host cannot sandbox or the binary cache is unreachable.
 #[test]
@@ -6116,7 +6117,7 @@ fn a_parked_program_is_announced_and_runs_once_it_is_allowed() {
     let state = TmpDir::prefixed("r", "exec-ask-state");
     std::fs::write(
         project.path().join(".sbx.toml"),
-        "[proc]\nmode = \"ask\"\nallow = [\"sh\", \"bash\", \"true\"]\n",
+        "[proc]\nmode = \"ask\"\nallow = [\"sh\", \"bash\", \"env\", \"true\"]\n",
     )
     .unwrap();
     probe_or_skip!(
@@ -6141,7 +6142,8 @@ fn a_parked_program_is_announced_and_runs_once_it_is_allowed() {
     let file = |name: &str| project.path().join(name);
     let mut session = KillOnDrop(
         sbx_session_without_desktop(project.path(), data.path(), state.path())
-            .args(["run", "--", "sh", "-c", "basename /a/it-ran"])
+            // `env` looks the name up by running each candidate in turn, which a shell does not.
+            .args(["run", "--", "sh", "-c", "env basename /a/it-ran"])
             .stdin(std::process::Stdio::null())
             .stdout(std::fs::File::create(file("stdout")).unwrap())
             .stderr(std::fs::File::create(file("stderr")).unwrap())

@@ -598,7 +598,8 @@ pub(super) const PAGES: &[Page] = &[
             `allow <id>` lets one run, `deny <id>` refuses it (EPERM, never running). A parked\n\
             exec not decided within two minutes is auto-denied (fail-closed), so a process tree\n\
             never hangs on a stalled decision. A session holds at most 256 of them, and refuses the\n\
-            next one at once.",
+            next one at once. A program that is not there is not parked: the exec fails as it would\n\
+            with no policy.",
     },
     Page {
         path: &["proc", "pending", "allow"],

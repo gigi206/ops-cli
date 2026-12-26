@@ -227,7 +227,9 @@ everything that waits, each with the id its answer takes. The **Requests** page 
   silences, so the notification adds no line there: not on a host with no desktop, nor beside a
   Windows toast or a note on a Mac. `ask_notice` does not silence the desktop. A program has no such
   notice, and its announcement falls back to stderr like a refusal's.
-- **One refused because too many already wait** is not announced: it waits for nobody.
+- **One refused because too many already wait** is not announced: it waits for nobody. Neither is a
+  program that is not there, which is what a lookup by name meets in each `PATH` entry before the
+  one that holds the program.
 
 ## What is *not* notified
 
