@@ -167,11 +167,7 @@ pub(super) fn start(runs: &Runs, terminals: &Terminals, kept: &Kept, args: &Star
     let words = launch_args(args.app.as_deref(), &args.words, &flags);
     if let Some(size) = args.terminal {
         // It would run from a place the data is leaving.
-        if runs.under_way(Kind::Volume) {
-            let why = "the volume of sbx is being changed: start it once that has ended";
-            return Err(Response::refusal(409, why));
-        }
-        let id = terminals.open(terminal::Asked {
+        let asked = terminal::Asked {
             project,
             what,
             of,
@@ -180,8 +176,12 @@ pub(super) fn start(runs: &Runs, terminals: &Terminals, kept: &Kept, args: &Star
             // The first launch in a terminal adopts a volume, where this console would not find its
             // session. A directory that is named is kept.
             data_dir: kept.plain().map(Path::to_path_buf),
-        })?;
-        return Ok(json!({ "terminal": id }));
+        };
+        let Some(opened) = runs.unless(Kind::Volume, || terminals.open(asked)) else {
+            let why = "the volume of sbx is being changed: start it once that has ended";
+            return Err(Response::refusal(409, why));
+        };
+        return Ok(json!({ "terminal": opened? }));
     }
     let id = runs.run(Asked {
         kind: Kind::Launch,

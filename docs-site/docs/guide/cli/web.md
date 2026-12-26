@@ -143,7 +143,9 @@ changes in the one it would replace.
 
 Nothing is written before you press **Import**, and nothing at all while one of the files is refused.
 Each takes the name of its file, which you can change there. A file that changed here since the page
-showed it is not written over.
+showed it is not written over. The one that is replaced is kept beside it, as
+`<name>.toml.replaced`, and a file that is a link is not replaced:
+[`sbx app import --force`](app#importing-what-it-references-in-one-gesture) does the same.
 
 ## What it writes
 

@@ -26,7 +26,8 @@ const MEASURES: [(&str, &[&str]); 3] = [
     ("whole", &["store", "--json"]),
 ];
 
-/// Measure all there is again, from the project `args` name, unless that is under way.
+/// Measure all there is again, from the project `args` name, once more when that is under way: what a
+/// cleaning removed meanwhile may have been measured before it went.
 pub(super) fn measure(reports: &Reports, args: &OnProject) -> Answer {
     let measure = |(name, line): &(&'static str, &[&str])| Question {
         name,
@@ -104,6 +105,54 @@ mod tests {
             assert_eq!(made[name]["said"], json!([]));
             assert!(made[name]["age"].is_u64() && made[name]["took"].is_u64());
         }
+    }
+
+    /// What was measured first may be from before what the person asks it again for.
+    #[test]
+    fn a_measure_asked_for_during_another_is_made_after_it() {
+        let bench = Bench::new(
+            "echo x >> ran; while [ -e hold ]; do sleep 0.01; done; echo \"[$(wc -l < ran)]\"",
+        );
+        let (hold, ran) = (bench.project().join("hold"), bench.project().join("ran"));
+        let begun = |times: usize| {
+            let from = Instant::now();
+            let count = || std::fs::read_to_string(&ran).map_or(0, |ran| ran.lines().count());
+            while count() < times {
+                assert!(from.elapsed() < WITHIN, "{} of {times}", count());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        std::fs::write(&hold, "").unwrap();
+        bench.measure();
+        begun(1);
+        // Twice is once: neither had begun.
+        bench.measure();
+        bench.measure();
+        std::fs::remove_file(&hold).unwrap();
+        let made = &bench.measured()["made"];
+        let told = ["trees", "apps", "whole"].map(|name| made[name]["told"].clone());
+        assert_eq!(told, [json!([4]), json!([5]), json!([6])]);
+
+        // Stopped, it is not made again.
+        std::fs::write(&hold, "").unwrap();
+        bench.measure();
+        begun(7);
+        bench.measure();
+        bench.call("unmeasure", json!({}));
+        assert_eq!(bench.measured()["made"], *made);
+        std::fs::remove_file(&hold).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 7);
+        // Asked for again before the one that was stopped has ended, it is.
+        std::fs::write(&hold, "").unwrap();
+        bench.measure();
+        begun(8);
+        bench.call("unmeasure", json!({}));
+        bench.measure();
+        std::fs::remove_file(&hold).unwrap();
+        bench.once("measured", &json!({}), |now| {
+            now["made"]["whole"]["told"] == json!([11])
+        });
     }
 
     /// The commands say beside their answer what of it is not known, which must not spoil it.

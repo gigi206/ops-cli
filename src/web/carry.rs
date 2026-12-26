@@ -17,6 +17,7 @@ use serde_json::{Value as Json, json};
 use super::api::{self, Answer, Found, OnTarget, Target, Write, project_dir};
 use super::http::Response;
 use crate::cli::bundle::{bundle_groups, grants_of};
+use crate::cli::{keep_replaced, link_in_the_way};
 use crate::config;
 use crate::config::manage::{self, DocumentVerdict};
 use crate::diag;
@@ -52,6 +53,15 @@ impl Shape {
     fn word(self) -> &'static str {
         match self {
             Shape::Group => "group",
+            Shape::Bundle => "bundle",
+            Shape::App => "app",
+        }
+    }
+
+    /// What a sentence calls it.
+    fn noun(self) -> &'static str {
+        match self {
+            Shape::Group => "network group",
             Shape::Bundle => "bundle",
             Shape::App => "app",
         }
@@ -134,6 +144,9 @@ fn fit(
     }
     let target = read.shape.target(file.name.clone());
     let found = api::find(&target, project).map_err(|e| e.why().unwrap_or_default())?;
+    if let Some(why) = link_in_the_way(&found.place.entry, read.shape.noun(), &file.name) {
+        return Err(why);
+    }
     let at = &found.place.file;
     let verdict = manage::judge_document_beside(at, &found.text, &file.text, coming);
     Ok(Fit {
@@ -228,12 +241,31 @@ fn written(args: &Bring, fits: Vec<Result<Fit, String>>) -> Answer {
         if let Some(why) = verdict.brought.first() {
             return held(422, &file.name, why);
         }
-        order.push((read.shape, file, found.base));
+        order.push((read.shape, file, found));
     }
     order.sort_by_key(|(shape, ..)| *shape);
     let (mut done, mut stops, mut notes) = (Vec::new(), Vec::new(), Vec::new());
     let mut failed = Json::Null;
-    for (shape, file, base) in order {
+    for (shape, file, found) in order {
+        // The bytes it was shown against, which are the ones that are written over or nothing is.
+        let previous = found.read.exists().then(|| found.read.bytes());
+        let previous = previous.filter(|previous| *previous != file.text.as_bytes());
+        let mut left = None;
+        if let (Some(previous), Some(dir)) = (previous, found.place.entry.parent()) {
+            let (kept, done) = keep_replaced(dir, &file.name, previous);
+            let kept = diag::visible_path(&kept);
+            let noun = shape.noun();
+            if let Err(e) = done {
+                let why = format!("the {noun} it replaces cannot be kept at {kept}: {e}");
+                failed = json!({ "name": diag::visible(&file.name), "why": diag::visible(&why) });
+                break;
+            }
+            let name = diag::visible(&file.name);
+            left = Some(format!(
+                "the {noun} `{name}` that was here is kept at {kept}"
+            ));
+        }
+        let base = found.base;
         let write = Write {
             project: args.project.clone(),
             target: shape.target(file.name.clone()),
@@ -244,6 +276,7 @@ fn written(args: &Bring, fits: Vec<Result<Fit, String>>) -> Answer {
         match api::apply(&write) {
             Ok(said) => {
                 done.push(json!({ "kind": shape.word(), "name": file.name }));
+                notes.extend(left.map(Json::from));
                 for (all, new) in [(&mut stops, &said["stops"]), (&mut notes, &said["notes"])] {
                     all.extend(new.as_array().into_iter().flatten().cloned());
                 }
@@ -401,6 +434,72 @@ mod tests {
         }
     }
 
+    /// What is replaced is kept beside it, as `sbx app import --force` keeps it, for as long as the
+    /// file is there.
+    #[test]
+    fn what_an_import_replaces_is_kept_beside_it() {
+        let desk = Desk::new();
+        desk.write_global("net-groups/hosts.toml", GROUP);
+        let kept = desk.config_dir().join("net-groups/hosts.toml.replaced");
+        let (status, done) = desk.brings(&[("hosts", GROUP)], true);
+        assert_eq!(status, 200, "{done}");
+        assert_eq!(done["notes"], json!([]));
+        assert!(!kept.exists(), "the same bytes leave nothing to keep");
+
+        let other = "entries = [\"b.example.com\"]\n";
+        let (_, done) = desk.brings(&[("hosts", other)], true);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), GROUP);
+        let note = done["notes"][0].as_str().unwrap();
+        assert!(
+            note.starts_with("the network group `hosts` that was here is kept at "),
+            "{note}"
+        );
+        assert!(note.ends_with("/net-groups/hosts.toml.replaced"), "{note}");
+
+        // One that cannot be kept is not replaced.
+        std::fs::remove_file(&kept).unwrap();
+        std::fs::create_dir(&kept).unwrap();
+        let (status, done) = desk.brings(&[("hosts", GROUP)], true);
+        assert_eq!(
+            (status, &done["written"], &done["notes"]),
+            (200, &json!([]), &json!([]))
+        );
+        let why = done["failed"]["why"].as_str().unwrap();
+        assert!(
+            why.starts_with("the network group it replaces cannot be kept at "),
+            "{why}"
+        );
+        let file = desk.config_dir().join("net-groups/hosts.toml");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
+        std::fs::remove_dir(&kept).unwrap();
+
+        // It goes with the file.
+        std::fs::write(&kept, GROUP).unwrap();
+        let target = json!({ "kind": "group", "name": "hosts" });
+        let base = desk.get("document", json!({ "target": target }))["base"].clone();
+        desk.get("remove", json!({ "target": target, "base": base }));
+        assert!(!file.exists() && !kept.exists());
+    }
+
+    /// A file kept elsewhere and linked to is not written from here.
+    #[test]
+    fn an_import_does_not_replace_a_link() {
+        let desk = Desk::new();
+        let elsewhere = desk.project().join("hosts.toml");
+        std::fs::write(&elsewhere, GROUP).unwrap();
+        desk.write_global("net-groups/other.toml", GROUP);
+        let link = desk.config_dir().join("net-groups/hosts.toml");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let files = [("hosts", "entries = []\n")];
+        let (_, told) = desk.brings(&files, false);
+        let why = told["files"][0]["unfit"].as_str().unwrap();
+        assert!(why.contains("an import does not replace a link"), "{why}");
+        let (status, told) = desk.brings(&files, true);
+        assert_eq!(status, 422, "{told}");
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), GROUP);
+    }
+
     /// What is here is replaced only as it was shown.
     #[test]
     fn a_file_takes_the_place_of_the_one_it_was_shown_against() {
@@ -419,8 +518,18 @@ mod tests {
         files[0].as_object_mut().unwrap().remove("base");
         assert_eq!(bring(&files).0, 409);
         assert_eq!(desk.library(), ["entries = []\n"]);
+        // One that is refused holds the others back, and nothing is kept of what stays.
+        let with_odd = [("hosts", other), ("odd", "cmd = [\n")];
+        assert_eq!(desk.brings(&with_odd, true).0, 422);
+        assert_eq!(desk.library(), ["entries = []\n"]);
         assert_eq!(desk.brings(&[("hosts", other)], true).0, 200);
-        assert_eq!(desk.library(), [other]);
+        let mut held = desk.library();
+        held.sort();
+        assert_eq!(
+            held,
+            [other, "entries = []\n"],
+            "it, and the one it replaced"
+        );
     }
 
     /// Each is given out as the file it is, and an app of the project alone as the one it would have.

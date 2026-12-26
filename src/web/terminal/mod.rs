@@ -28,10 +28,8 @@ use serde_json::{Value as Json, json};
 use self::screen::{DRAWS_WITHIN, Had, Screen};
 use super::api::{Answer, shown};
 use super::http::Response;
-use super::live;
-use crate::cli::session::STOP_DEFAULT_DELAY;
+use super::runs::{self, once_given};
 use crate::sandbox::locks::locked;
-use crate::session::StopOutcome;
 use crate::{sandbox, session};
 
 /// The most terminals held at once.
@@ -169,17 +167,22 @@ impl Terminals {
             .find(|one| locked(&one.state).over)
             .map(|one| one.id);
         let mut held = locked(&self.held);
-        if held.all.len() >= TERMINALS_MAX {
+        let room = if held.all.len() >= TERMINALS_MAX {
             // Another call may have taken its room since.
             let Some(id) = ended.filter(|id| held.all.contains_key(id)) else {
                 let why = format!("{TERMINALS_MAX} terminals are open: close one first");
                 return Err(Response::refusal(409, &why));
             };
-            held.all.remove(&id);
-        }
+            Some(id)
+        } else {
+            None
+        };
         let id = held.count + 1;
         let terminal = Terminal::open(id, &self.exe, asked)
             .map_err(|e| Response::refusal(500, &format!("sbx could not be run: {e}")))?;
+        if let Some(room) = room {
+            held.all.remove(&room);
+        }
         held.count = id;
         held.all.insert(id, terminal);
         Ok(id)
@@ -281,13 +284,9 @@ impl Terminals {
     /// Close a terminal: what still runs in it is asked to end, and killed if it does not.
     pub(super) fn close(&self, args: &Named) -> Answer {
         let one = self.named(args.id)?;
-        let runs = locked(&one.state).status.is_none();
-        if let (true, (pid, Some(start))) = (runs, one.process) {
-            match session::stop_process(pid, start, STOP_DEFAULT_DELAY) {
-                StopOutcome::StillRunning => return Err(live::outlived()),
-                StopOutcome::NotSignalled(errno) => return Err(live::unsignalled(errno)),
-                StopOutcome::Terminated | StopOutcome::Killed | StopOutcome::AlreadyGone => {}
-            }
+        let goes_on = locked(&one.state).status.is_none();
+        if goes_on {
+            runs::end(one.process, || ())?;
         }
         locked(&self.held).all.remove(&args.id);
         Ok(json!({}))
@@ -327,6 +326,8 @@ impl Terminal {
             .stdout(slave.try_clone()?)
             .stderr(slave);
         sandbox::on_its_own_terminal(&mut command);
+        let waits = once_given(|(one, child): (Arc<Terminal>, Child)| one.wait(child))?;
+        let reads = once_given(|one: Arc<Terminal>| one.relay())?;
         let child = command.spawn()?;
         // The end of the program is told by its terminal, which the command must not hold open.
         drop(command);
@@ -347,9 +348,9 @@ impl Terminal {
             }),
             moved: Condvar::new(),
         });
-        let (waits, reads) = (Arc::clone(&terminal), Arc::clone(&terminal));
-        std::thread::Builder::new().spawn(move || waits.wait(child))?;
-        std::thread::Builder::new().spawn(move || reads.relay())?;
+        // Each waits for it, so it is there to take it.
+        let _ = waits.send((Arc::clone(&terminal), child));
+        let _ = reads.send(Arc::clone(&terminal));
         Ok(terminal)
     }
 
@@ -521,7 +522,7 @@ impl Terminal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::testutil::TmpDir;
 
@@ -548,6 +549,44 @@ mod tests {
             data_dir: None,
         };
         terminals.open(asked).map_err(|refusal| refusal.status())
+    }
+
+    /// A terminal whose program has ended.
+    pub(in crate::web) fn ended(terminals: &Terminals) -> u64 {
+        let id = open(terminals, "true").unwrap();
+        once(terminals, id, |told| !told["over"].is_null());
+        // The threads that followed it are done with it too.
+        let by = Instant::now() + PATIENCE;
+        while Arc::strong_count(&locked(&terminals.held).all[&id]) > 1 {
+            assert!(Instant::now() < by, "{id} is followed after its end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        id
+    }
+
+    /// What `looks` answers when a terminal is opened after it began to look at them all, and before
+    /// it was done with `busy`.
+    pub(in crate::web) fn opens_while_looked_at<T: Send>(
+        terminals: &Terminals,
+        busy: u64,
+        looks: impl FnOnce() -> T + Send,
+    ) -> T {
+        let one = locked(&terminals.held).all[&busy].clone();
+        let known = Arc::strong_count(&one);
+        std::thread::scope(|scope| {
+            let state = locked(&one.state);
+            let told = scope.spawn(looks);
+            let by = Instant::now() + PATIENCE;
+            while Arc::strong_count(&one) <= known {
+                assert!(Instant::now() < by, "it does not look at the terminals");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let id = open(terminals, "exec cat").unwrap();
+            drop(state);
+            let told = told.join().unwrap();
+            assert!(terminals.close(&Named { id }).is_ok());
+            told
+        })
     }
 
     fn whole(terminals: &Terminals, id: u64) -> Json {
@@ -767,6 +806,38 @@ mod tests {
         assert!(terminals.close(&Named { id }).is_ok());
     }
 
+    /// What runs in it would go on, with nothing left in the page to end it from.
+    #[test]
+    fn a_terminal_whose_program_cannot_be_named_stays_open() {
+        let (terminals, id) = runs("exec cat");
+        let one = terminals.named(id).unwrap_or_else(|_| panic!("closed"));
+        let (columns, rows) = locked(&one.state).screen.size();
+        let unnamed = Terminal {
+            id,
+            project: one.project.clone(),
+            what: one.what.clone(),
+            of: Json::Null,
+            began: one.began,
+            process: (one.process.0, None),
+            master: one.master.try_clone().unwrap(),
+            wake: one.wake.try_clone().unwrap(),
+            state: Mutex::new(State {
+                screen: Screen::new(columns, rows),
+                typed: VecDeque::new(),
+                status: None,
+                over: false,
+            }),
+            moved: Condvar::new(),
+        };
+        let puts = |one| locked(&terminals.held).all.insert(id, one);
+        puts(Arc::new(unnamed));
+        let refused = terminals.close(&Named { id }).err().map(|r| r.status());
+        assert_eq!(refused, Some(500));
+        assert!(terminals.named(id).is_ok());
+        puts(one);
+        assert!(terminals.close(&Named { id }).is_ok());
+    }
+
     /// The end of the console closes its terminals, which is what ends the programs in them.
     #[test]
     fn a_program_whose_terminal_goes_away_is_hung_up_on() {
@@ -802,13 +873,18 @@ mod tests {
 
     #[test]
     fn a_terminal_that_ended_gives_way_to_a_new_one_and_one_that_runs_does_not() {
-        let (terminals, first) = runs("exec cat");
+        let (mut terminals, first) = runs("exec cat");
         for _ in 1..TERMINALS_MAX {
             open(&terminals, "exec cat").unwrap();
         }
         assert_eq!(open(&terminals, "true"), Err(409));
         typed(&terminals, first, "\u{4}").unwrap();
         once(&terminals, first, |told| !told["over"].is_null());
+        // Nothing takes its place when what was asked cannot be run.
+        let exe = std::mem::replace(&mut terminals.exe, "/nowhere/sbx".into());
+        assert_eq!(open(&terminals, "true"), Err(500));
+        assert!(terminals.named(first).is_ok());
+        terminals.exe = exe;
         let last = open(&terminals, "true").unwrap();
         assert_eq!(last, TERMINALS_MAX as u64 + 1);
         let gone = json!({ "id": first });

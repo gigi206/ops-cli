@@ -19,7 +19,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Instant, SystemTime};
 
 use serde::Deserialize;
@@ -189,6 +189,16 @@ impl Runs {
 
     /// Run what is `asked`, or say why nothing was run. The answer is the number of the run.
     pub(super) fn run(&self, asked: Asked) -> Result<u64, Response> {
+        self.run_if(asked, || Ok(()))
+    }
+
+    /// [`Self::run`], unless `may` says why not. Nothing begins between the two, here or by
+    /// [`Self::unless`], and every page waits meanwhile: `may` looks at nothing that takes time.
+    pub(super) fn run_if(
+        &self,
+        asked: Asked,
+        may: impl FnOnce() -> Result<(), Response>,
+    ) -> Result<u64, Response> {
         let mut held = locked(&self.held);
         if let Some(last) = held.last.values().find(|last| last.ended().is_none()) {
             let still = match last.kind {
@@ -200,11 +210,14 @@ impl Runs {
                 &format!("`{}` is {still}: one at a time", last.what),
             ));
         }
+        may()?;
         let not_run = |e: std::io::Error| {
             let why = format!("sbx could not be run: {e}");
             Response::refusal(500, &diag::visible(&why))
         };
         let said = sandbox::memfd::empty(c"sbx-run").map_err(not_run)?;
+        let follows = once_given(|(run, command): (Arc<Run>, Child)| run.wait(command));
+        let follows = follows.map_err(not_run)?;
         let command = self
             .command(&asked, &said)
             .and_then(|mut command| command.spawn())
@@ -223,16 +236,22 @@ impl Runs {
             said,
             ended: OnceLock::new(),
         });
-        let own = Arc::clone(&run);
-        std::thread::Builder::new()
-            .spawn(move || own.wait(command))
-            .map_err(|e| {
-                let why = format!("the command goes on, and this console cannot follow it: {e}");
-                Response::refusal(500, &why)
-            })?;
+        // It waits for it, so it is there to take it.
+        let _ = follows.send((Arc::clone(&run), command));
         let id = run.id;
         held.last.insert(asked.kind, run);
         Ok(id)
+    }
+
+    /// Do `act` unless something of `kind` is under way, which then does not begin before it is done.
+    /// Every page waits meanwhile.
+    pub(super) fn unless<T>(&self, kind: Kind, act: impl FnOnce() -> T) -> Option<T> {
+        let held = locked(&self.held);
+        let under_way = held
+            .last
+            .get(&kind)
+            .is_some_and(|run| run.ended().is_none());
+        (!under_way).then(act)
     }
 
     /// The last run of `kind`, unless the page is done with it.
@@ -261,17 +280,8 @@ impl Runs {
             let why = format!("`{}` goes on to its end once it is started", run.what);
             return Err(Response::refusal(422, &why));
         }
-        let (pid, Some(start)) = run.process else {
-            return Err(Response::refusal(500, "its process could not be named"));
-        };
-        run.stopped.store(true, Ordering::SeqCst);
-        match session::stop_process(pid, start, STOP_DEFAULT_DELAY) {
-            StopOutcome::StillRunning => Err(live::outlived()),
-            StopOutcome::NotSignalled(errno) => Err(live::unsignalled(errno)),
-            StopOutcome::Terminated | StopOutcome::Killed | StopOutcome::AlreadyGone => {
-                Ok(json!({}))
-            }
-        }
+        end(run.process, || run.stopped.store(true, Ordering::SeqCst))?;
+        Ok(json!({}))
     }
 
     /// How the last run of `kind` goes, for one whose work is the command: what it said past what
@@ -291,11 +301,6 @@ impl Runs {
                 "why": status.map_or_else(Clone::clone, ToString::to_string),
             }))
         })
-    }
-
-    /// Whether something of `kind` is under way.
-    pub(super) fn under_way(&self, kind: Kind) -> bool {
-        self.last(kind).is_some_and(|run| run.ended().is_none())
     }
 
     /// The last run of `kind` in a word, for the other pages: what it is, and whether it is under
@@ -399,6 +404,31 @@ impl Run {
     }
 }
 
+/// A thread that does `work` on what it is given, and ends when it is given nothing. It is made
+/// before the command it is for, which would run with nobody to follow it if the system refused the
+/// thread after that.
+pub(super) fn once_given<T: Send + 'static>(
+    work: impl FnOnce(T) + Send + 'static,
+) -> std::io::Result<mpsc::Sender<T>> {
+    let (gives, given) = mpsc::channel();
+    std::thread::Builder::new().spawn(move || given.recv().map(work))?;
+    Ok(gives)
+}
+
+/// End a process this console started, by its pid and its start time, as a session is stopped, or
+/// say why it goes on. `asked` is called once it is known which process that is.
+pub(super) fn end(process: (u32, Option<u64>), asked: impl FnOnce()) -> Result<(), Response> {
+    let (pid, Some(start)) = process else {
+        return Err(Response::refusal(500, "its process could not be named"));
+    };
+    asked();
+    match session::stop_process(pid, start, STOP_DEFAULT_DELAY) {
+        StopOutcome::StillRunning => Err(live::outlived()),
+        StopOutcome::NotSignalled(errno) => Err(live::unsignalled(errno)),
+        StopOutcome::Terminated | StopOutcome::Killed | StopOutcome::AlreadyGone => Ok(()),
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use std::time::Duration;
@@ -431,6 +461,50 @@ pub(super) mod tests {
         // A line read in parts begins once.
         let part = "x".repeat(LINE_MAX as usize);
         assert!(warnings_in(format!("{part}sbx: warning: no\n").as_bytes()).is_empty());
+    }
+
+    /// What the start of a run was allowed on still holds once it has begun.
+    #[test]
+    fn nothing_begins_between_the_look_at_what_a_run_needs_and_the_run() {
+        let dir = TmpDir::new();
+        let runs = Runs::with("/bin/sh".into());
+        let asked = Asked {
+            kind: Kind::Volume,
+            project: dir.path().to_path_buf(),
+            what: "a test".into(),
+            of: Json::Null,
+            args: ["-c", "until [ -e go ]; do sleep 0.01; done"]
+                .map(OsString::from)
+                .into(),
+            may_stop: false,
+        };
+        let ((asks, looking), (lets, may)) = (mpsc::channel(), mpsc::channel());
+        assert_eq!(runs.unless(Kind::Volume, || 1), Some(1));
+        std::thread::scope(|scope| {
+            let runs = &runs;
+            let begins = scope.spawn(move || {
+                let looks = || {
+                    asks.send(()).unwrap();
+                    may.recv_timeout(WITHIN).unwrap();
+                    Ok(())
+                };
+                runs.run_if(asked, looks).is_ok()
+            });
+            looking.recv_timeout(WITHIN).unwrap();
+            let other = scope.spawn(move || runs.unless(Kind::Volume, || 1));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!other.is_finished(), "it did not wait for the look to end");
+            lets.send(()).unwrap();
+            assert!(begins.join().unwrap());
+            assert_eq!(other.join().unwrap(), None);
+        });
+        assert_eq!(runs.unless(Kind::Clean, || 1), Some(1));
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        let from = Instant::now();
+        while runs.unless(Kind::Volume, || ()).is_none() {
+            assert!(from.elapsed() < WITHIN, "it goes on");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// How long a test waits for what is bound to come.

@@ -56,7 +56,7 @@ pub(super) enum Target {
 /// A [`Target`] found on disk.
 pub(super) struct Place {
     /// The entry the target names.
-    entry: PathBuf,
+    pub(super) entry: PathBuf,
     /// The file it is written in: the entry, or the file an entry trusted by location links to,
     /// which is what `-c` names to a verb that refuses the link.
     pub(super) file: PathBuf,
@@ -847,6 +847,11 @@ fn remove(args: &Removal) -> Answer {
         ManageError::ChangedSinceChecked(_) => changed_since(),
         e => Response::refusal(422, &e.to_string()),
     })?;
+    if let (Some(dir), Target::App { name } | Target::Bundle { name } | Target::Group { name }) =
+        (found.place.entry.parent(), &args.target)
+    {
+        crate::cli::drop_replaced_copy(dir, name);
+    }
     let notes: Vec<String> = stays.into_iter().chain(unread).collect();
     Ok(json!({ "notes": visible(&notes) }))
 }

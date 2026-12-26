@@ -251,16 +251,22 @@ pub(super) fn act(
     {
         return Err(moved.refusal());
     }
-    if !matches!(args.of, What::Create { .. } | What::Up) {
+    let moves = !matches!(args.of, What::Create { .. } | What::Up);
+    if moves {
         idle(data_dir, terminals)?;
     }
-    let id = runs.run(Asked {
+    let asked = Asked {
         kind: Kind::Volume,
         project,
         what: as_typed(&line),
         of: json!(args.of),
         args: line,
         may_stop: false,
+    };
+    // One may have been opened since they were looked at.
+    let id = runs.run_if(asked, || match moves && terminals.any_open() {
+        true => Err(in_use()),
+        false => Ok(()),
     })?;
     Ok(json!({ "id": id }))
 }
@@ -269,20 +275,28 @@ pub(super) fn act(
 /// open, which may be starting one: `sbx storage unuse` asks nothing of the sessions, and one left in
 /// the former place is in the list of no command.
 fn idle(data_dir: Option<&Path>, terminals: &Terminals) -> Result<(), Response> {
-    let live = data_dir.map_or_else(|| Ok(Vec::new()), live::live_sessions)?;
-    if live.is_empty() && !terminals.any_open() {
-        return Ok(());
+    // The terminals first: one that ends as they are looked at has left its session to be found.
+    if terminals.any_open() {
+        return Err(in_use());
     }
-    Err(Response::refusal(
-        409,
-        "a session is running: stop every session, and close the terminals, first",
-    ))
+    let live = data_dir.map_or_else(|| Ok(Vec::new()), live::live_sessions)?;
+    match live.is_empty() {
+        true => Ok(()),
+        false => Err(in_use()),
+    }
+}
+
+/// The answer to a page that would have the data go from under what uses it.
+fn in_use() -> Response {
+    let why = "a session is running: stop every session, and close the terminals, first";
+    Response::refusal(409, why)
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::live::tests::registered;
     use super::super::runs::tests::Bench;
+    use super::super::terminal::tests as terminals;
     use super::*;
 
     /// The state of a volume as a test writes it in its file: the directory it is mounted on, or
@@ -564,6 +578,25 @@ pub(super) mod tests {
         changes(&bench, true);
         registered(&base, &bench.project());
         changes(&bench, false);
+    }
+
+    /// The sessions and the terminals are looked at one after the other, and one may be opened before
+    /// that ends.
+    #[test]
+    fn a_terminal_opened_while_the_others_are_looked_at_holds_the_data_where_it_is() {
+        let dir = crate::testutil::TmpDir::new();
+        let base = dir.path().join("sbx");
+        std::fs::create_dir_all(&base).unwrap();
+        let kept = Kept::under(base.clone(), written, able);
+        let runs = Runs::with("/bin/true".into());
+        let terminals = Terminals::with("/bin/sh".into());
+        let ended = terminals::ended(&terminals);
+        let args = json!({ "project": dir.path(), "of": { "what": "down" } });
+        let args: Act = serde_json::from_value(args).unwrap();
+        let down =
+            || super::act(Some(&base), &kept, &runs, &terminals, &args).map_err(|e| e.status());
+        let refused = terminals::opens_while_looked_at(&terminals, ended, down);
+        assert_eq!(refused, Err(409));
     }
 
     /// Without this, the first launch in a terminal adopts a volume, and its session runs where this

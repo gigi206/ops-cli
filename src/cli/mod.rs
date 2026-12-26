@@ -579,6 +579,18 @@ pub(crate) fn keep_replaced_file(dest: &Path, bytes: &[u8]) -> std::io::Result<(
     crate::sandbox::atomicfile::write_atomic_mode(dest, bytes, Some(0o600))
 }
 
+/// Keep `previous`, what the file `name` of `dir` held, beside it ([`keep_replaced_file`]): the copy
+/// an import leaves of the file it replaces. The answer is where it is.
+pub(crate) fn keep_replaced(
+    dir: &Path,
+    name: &str,
+    previous: &[u8],
+) -> (PathBuf, std::io::Result<()>) {
+    let kept = dir.join(format!("{name}{KEPT_SUFFIX}"));
+    let done = keep_replaced_file(&kept, previous);
+    (kept, done)
+}
+
 /// What follows the name of an imported config file in the name of the copy that a forced import
 /// keeps of it, beside it. Only a `*.toml` file is read as configuration, so the copy never is.
 const KEPT_SUFFIX: &str = ".toml.replaced";
@@ -733,20 +745,17 @@ pub(crate) fn install_named_file(
         return Err(ExitCode::FAILURE);
     }
     let replaced = match std::fs::read(&dest) {
-        Ok(previous) if previous != bytes => {
-            let kept = dir.join(format!("{name}{KEPT_SUFFIX}"));
-            match keep_replaced_file(&kept, &previous) {
-                Ok(()) => Some(ReplacedFile { previous, kept }),
-                Err(e) => {
-                    diag::error(&format!(
-                        "sbx: cannot keep the {noun} being replaced at {}: {e} — nothing was \
-                         overwritten",
-                        diag::visible_path(&kept)
-                    ));
-                    return Err(ExitCode::FAILURE);
-                }
+        Ok(previous) if previous != bytes => match keep_replaced(dir, name, &previous) {
+            (kept, Ok(())) => Some(ReplacedFile { previous, kept }),
+            (kept, Err(e)) => {
+                diag::error(&format!(
+                    "sbx: cannot keep the {noun} being replaced at {}: {e} — nothing was \
+                     overwritten",
+                    diag::visible_path(&kept)
+                ));
+                return Err(ExitCode::FAILURE);
             }
-        }
+        },
         // Same bytes: a re-import that changes nothing has nothing to keep.
         Ok(_) => None,
         // No previous file: this is an import, not an overwrite.

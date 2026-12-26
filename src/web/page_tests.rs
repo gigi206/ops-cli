@@ -2064,7 +2064,12 @@ fn files_are_brought_in_and_given_out_from_the_page() {
         .browser
         .until("sbx.text('.page .diff').includes('nix:yq')");
     stage.browser.presses("Import it");
-    stage.browser.reads("tools is imported.");
+    // Where the one it replaces is kept has to be read, so it stays until it is closed.
+    stage
+        .browser
+        .reads("the bundle `tools` that was here is kept at ");
+    stage.browser.presses("Close");
+    stage.browser.until("!document.querySelector('dialog')");
     assert_eq!(held(&stage, "bundles/tools.toml"), newer);
 }
 
