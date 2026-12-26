@@ -65,8 +65,10 @@ names no scope keeps the default rather than the project's word for it. See
 
 ## What is per-app vs per-project
 
-Only the **home** (with its sibling synthetic `/etc`) and the app's own
-[nixpkgs lock](../configuration/nixpkgs) are app-scoped. The per-project **store** (`/nix`), the
+Only the **home** and the app's own [nixpkgs lock](../configuration/nixpkgs) are app-scoped.
+The synthetic `/etc` belongs to neither: each launch writes its own, so two sessions of one app,
+from two projects or from one whose configuration changed in between, each keep the files they
+started with. The per-project **store** (`/nix`), the
 tools lock, and the mise-config staging stay **project-scoped** (shared across an app and the
 project shell), and so does the nixpkgs lock of a trusted project that pins its own channel. So
 per-app *home*

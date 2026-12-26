@@ -786,7 +786,7 @@ fn write_mark(path: &std::path::Path, bytes: &[u8]) -> Option<String> {
     // Both properties are [`super::atomicfile::write_atomic_if_changed`]'s: the temp sibling it renames
     // is named by pid, so two launches writing the mark at once cannot interleave into one file
     // (whichever renames last wins, and both wrote the same bytes).
-    super::atomicfile::write_atomic_if_changed(path, bytes, None).ok()?;
+    super::atomicfile::write_atomic_if_changed(path, bytes).ok()?;
     Some(named)
 }
 

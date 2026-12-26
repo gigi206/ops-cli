@@ -1,4 +1,4 @@
-use super::synthetic::{Identity, group_contents, passwd_contents};
+use super::synthetic::{Identity, group_contents, launch_etc_numbered, passwd_contents};
 use super::*;
 use crate::testutil::TmpDir;
 use std::os::unix::fs::PermissionsExt;
@@ -1996,15 +1996,9 @@ fn the_staged_router_carries_the_cages_final_path() {
     );
 }
 
-/// A launch leaves alone every file an earlier launch of the same project staged with the same
-/// content. bubblewrap finds a bind's source by its path and mounts it a moment later, and a source
-/// replaced in between is refused as missing: two launches that start together would each take the
-/// other's files away. What does change is staged anew, its mode included.
-#[test]
-fn a_launch_replaces_no_staged_file_that_already_says_the_same() {
-    use std::os::unix::fs::MetadataExt as _;
-    let data = TmpDir::new();
-    let project = TmpDir::new();
+/// The spec of a launch from `project`, as `runtime`, whose `[open]` declares `schemes`, with every
+/// file a launch stages only on a condition among those it writes.
+fn staged_launch(data: &Path, project: &Path, runtime: Runtime, schemes: &[&str]) -> SandboxSpec {
     let tcp = crate::sandbox::egress::TcpPlan {
         connect_only: vec![crate::sandbox::egress::ConnectOnly {
             host: "git.example.com".to_string(),
@@ -2024,41 +2018,55 @@ fn a_launch_replaces_no_staged_file_that_already_says_the_same() {
         share_project_pool: false,
         git_config_read_only: false,
     };
-    let launch = |scheme: &str| -> PathBuf {
-        let handler = crate::config::OpenHandler {
-            argv: vec!["chromium".to_string()],
-            mode: crate::config::OpenMode::Exec,
-        };
-        let spec = build_spec(
-            data.path(),
-            project.path(),
-            Runtime::ProjectDefault,
-            &userland(),
-            &nix_mount(),
-            &overlay,
-            &[],
-            NetPolicy::Shared,
-            &Default::default(),
-            &tcp,
-            crate::sandbox::seccomp::SeccompPolicy::default(),
-            &[],
-            &std::collections::BTreeMap::from([(scheme.to_string(), handler)]),
-            true,
-            vec![OsString::from("/bin/sh")],
-        )
-        .expect("build spec");
-        spec.mounts
-            .iter()
-            .find_map(|m| match m {
-                Mount::RoBind { src, dest } if dest == Path::new(OPEN_ROUTER_DIR) => {
-                    src.parent().map(Path::to_path_buf)
-                }
-                _ => None,
-            })
-            .expect("the router's directory is bound")
+    let handler = || crate::config::OpenHandler {
+        argv: vec!["chromium".to_string()],
+        mode: crate::config::OpenMode::Exec,
     };
-    // Every name below the directory, with its mode and what a replacement changes: the inode, and
-    // the time of its last change for a directory made again under the inode it had.
+    build_spec(
+        data,
+        project,
+        runtime,
+        &userland(),
+        &nix_mount(),
+        &overlay,
+        &[],
+        NetPolicy::Shared,
+        &Default::default(),
+        &tcp,
+        crate::sandbox::seccomp::SeccompPolicy::default(),
+        &[],
+        &schemes
+            .iter()
+            .map(|scheme| (scheme.to_string(), handler()))
+            .collect(),
+        true,
+        vec![OsString::from("/bin/sh")],
+    )
+    .expect("build spec")
+}
+
+/// The directory `spec`'s launch staged its cage's files in, read off the bind of the URL router's.
+fn staged_etc(spec: &SandboxSpec) -> PathBuf {
+    spec.mounts
+        .iter()
+        .find_map(|m| match m {
+            Mount::RoBind { src, dest } if dest == Path::new(OPEN_ROUTER_DIR) => {
+                src.parent().map(Path::to_path_buf)
+            }
+            _ => None,
+        })
+        .expect("the router's directory is bound")
+}
+
+/// What a cage reads in its `/etc` and through its URL router is what its own launch wrote, for as
+/// long as it runs: a later launch of the same project, or of the same app from another project,
+/// changes none of it, whatever its own configuration declares. Two of the sources are bound as
+/// directories, where a file replaced or removed would be replaced or removed in the cage too.
+#[test]
+fn a_launch_changes_nothing_another_cage_has_mounted() {
+    use std::os::unix::fs::MetadataExt as _;
+    // Every name below the directory, with its mode and what a replacement or a write changes: the
+    // inode, and the time of its last change.
     let staged = |etc: &Path| {
         let mut found = std::collections::BTreeMap::new();
         let mut dirs = vec![etc.to_path_buf()];
@@ -2076,46 +2084,55 @@ fn a_launch_replaces_no_staged_file_that_already_says_the_same() {
         }
         found
     };
-
-    let etc = launch("https");
-    let first = staged(&etc);
-    for name in [
-        "applications",
-        "applications/mimeinfo.cache",
-        "contract.md",
-        "machine-id",
-        "mimeapps.list",
-        "open/xdg-open",
-        "resolv.conf",
-        "ssh_config",
+    let data = TmpDir::new();
+    let (here, elsewhere) = (TmpDir::new(), TmpDir::new());
+    for (runtime, second) in [
+        (Runtime::ProjectDefault, &here),
+        (Runtime::GlobalApp("demo"), &elsewhere),
+        (Runtime::ProjectApp("demo"), &here),
     ] {
-        assert!(first.contains_key(name), "{name} is staged: {first:?}");
-    }
-    launch("https");
-    assert_eq!(staged(&etc), first, "the same launch, made twice");
+        for schemes in [&["mailto"][..], &[]] {
+            let etc = staged_etc(&staged_launch(
+                data.path(),
+                here.path(),
+                runtime,
+                &["https"],
+            ));
+            let first = staged(&etc);
+            for name in [
+                "applications/mimeinfo.cache",
+                "bashrc",
+                "contract-summary.md",
+                "contract.md",
+                "group",
+                "hosts",
+                "machine-id",
+                "mimeapps.list",
+                "open/xdg-open",
+                "passwd",
+                "resolv.conf",
+                "ssh_config",
+            ] {
+                assert!(first.contains_key(name), "{name} is staged: {first:?}");
+            }
+            let later = staged_etc(&staged_launch(data.path(), second.path(), runtime, schemes));
+            assert_eq!(staged(&etc), first, "{runtime:?}, then {schemes:?}");
 
-    let router = etc.join("open/xdg-open");
-    std::fs::set_permissions(&router, std::fs::Permissions::from_mode(0o644)).unwrap();
-    launch("mailto");
-    let changed = staged(&etc);
-    assert_eq!(changed["open/xdg-open"].1, 0o755, "the router runs again");
-    for name in ["applications/mimeinfo.cache", "mimeapps.list"] {
-        let text = std::fs::read_to_string(etc.join(name)).unwrap();
-        assert!(
-            text.contains("x-scheme-handler/mailto") && !text.contains("x-scheme-handler/https"),
-            "{name} claims the scheme now declared and no other:\n{text}"
-        );
+            assert_eq!(staged(&later)["open/xdg-open"].1, 0o755, "the router runs");
+            assert_eq!(
+                later.join("applications").exists(),
+                !schemes.is_empty(),
+                "the entries are there for a launch that declares a handler, and for no other"
+            );
+            for scheme in schemes {
+                let text = std::fs::read_to_string(later.join("mimeapps.list")).unwrap();
+                assert!(
+                    text.contains(scheme) && !text.contains("https"),
+                    "it claims the scheme this launch declares and no other:\n{text}"
+                );
+            }
+        }
     }
-    launch("mailto");
-    assert_eq!(staged(&etc), changed);
-
-    std::fs::set_permissions(&router, std::fs::Permissions::from_mode(0o644)).unwrap();
-    launch("mailto");
-    assert_eq!(
-        staged(&etc)["open/xdg-open"].1,
-        0o755,
-        "a router that says the same without its mode is staged again"
-    );
 }
 
 #[test]
@@ -2548,26 +2565,38 @@ fn a_writable_nix_mount_is_a_read_write_bind_of_the_per_project_store() {
     assert_eq!(argv[nix_pos - 2], "--bind");
 }
 
+/// The read-only identity files have no read-write alias inside the cage, under every runtime scope:
+/// nothing it mounts writable holds the directory they are staged in.
 #[test]
-fn synthetic_etc_lives_outside_the_writable_home() {
-    // The core integrity property holds for every runtime scope: the read-only identity
-    // files have no read-write alias inside the sandbox.
-    let data = Path::new("/data/sbx");
-    let project = Path::new("/home/u/proj");
+fn synthetic_etc_lives_outside_every_writable_mount() {
+    let (data, project) = (TmpDir::new(), TmpDir::new());
     for runtime in [
         Runtime::ProjectDefault,
         Runtime::GlobalApp("demo-app"),
         Runtime::ProjectApp("demo-app"),
     ] {
-        let pr = project_runtime(data, project, runtime);
+        let spec = staged_launch(data.path(), project.path(), runtime, &["https"]);
+        let etc = staged_etc(&spec);
+        let writable: Vec<&PathBuf> = spec
+            .mounts
+            .iter()
+            .filter_map(|m| match m {
+                Mount::Bind { src, .. } => Some(src),
+                _ => None,
+            })
+            .collect();
         assert!(
-            !pr.etc_dir.starts_with(&pr.home_src),
-            "synthetic /etc ({}) must not sit under the rw home ({})",
-            pr.etc_dir.display(),
-            pr.home_src.display(),
+            writable.iter().any(|src| src.ends_with("home")),
+            "the home is one of them: {writable:?}"
         );
-        assert!(pr.home_src.ends_with("home"));
-        assert!(pr.etc_dir.ends_with("etc"));
+        for src in writable {
+            assert!(
+                !etc.starts_with(src),
+                "synthetic /etc ({}) must not sit under a writable mount ({})",
+                etc.display(),
+                src.display(),
+            );
+        }
     }
 }
 
@@ -2633,85 +2662,42 @@ fn synthetic_passwd_carries_the_identity_and_no_host_account() {
     );
 }
 
+/// A launch's directory is its own and starts empty: whatever a process that had this pid left at
+/// the name is gone, and a name already taken in it is refused rather than written over.
 #[test]
-fn materialize_etc_writes_owner_only_files_with_the_synthetic_content() {
-    let base = TmpDir::new();
-    let etc = base.join("etc");
+fn a_launch_stages_its_files_in_an_empty_directory_only_its_owner_reads() {
+    let data = TmpDir::new();
+    let etc = launch_etc_numbered(data.path(), 7).unwrap();
+    assert_eq!(
+        etc,
+        data.join("etc").join(format!("{}.7", std::process::id())),
+        "the sweep reads the pid off the name"
+    );
+    for dir in [data.join("etc"), etc.clone()] {
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+    }
+    std::fs::create_dir(etc.join("applications")).unwrap();
+    std::fs::write(etc.join("applications/left"), b"").unwrap();
+    std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(launch_etc_numbered(data.path(), 7).unwrap(), etc);
+    assert_eq!(std::fs::read_dir(&etc).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::metadata(&etc).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
     let id = Identity {
         uid: 4321,
         gid: 4321,
         user: "sandbox".to_string(),
     };
-
     let (passwd, group) = materialize_etc(&etc, &id).unwrap();
-    assert_eq!(
-        std::fs::metadata(&etc).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
     assert!(std::fs::read_to_string(&passwd).unwrap().contains("4321"));
     assert!(std::fs::read_to_string(&group).unwrap().contains("nogroup"));
-}
-
-#[test]
-fn re_materializing_the_identity_installs_a_new_inode_instead_of_rewriting_in_place() {
-    // The finding: `passwd`/`group` were the only files staged in this directory written with a
-    // plain `fs::write`, while the directory is shared by concurrent cages of one project and
-    // both files are bound read-only into each of them. An in-place write truncates the file
-    // the running cage is reading through that bind, so every `getpwuid` in it fails for the
-    // width of the window; and even after the write it swaps the identity under a cage that
-    // already resolved it. A temp-and-rename leaves the running cage on the inode it bound.
-    use std::io::Read as _;
-    use std::os::unix::fs::MetadataExt as _;
-    let base = TmpDir::new();
-    let etc = base.join("etc");
-    let first = Identity {
-        uid: 4321,
-        gid: 4321,
-        user: "sandbox".to_string(),
-    };
-    let (passwd, group) = materialize_etc(&etc, &first).unwrap();
-    let (passwd_ino, group_ino) = (
-        std::fs::metadata(&passwd).unwrap().ino(),
-        std::fs::metadata(&group).unwrap().ino(),
-    );
-    // The handle a running cage holds on the file it bound.
-    let mut bound = std::fs::File::open(&passwd).unwrap();
-
-    let second = Identity {
-        uid: 5555,
-        gid: 5555,
-        user: "sandbox".to_string(),
-    };
-    let (passwd_again, group_again) = materialize_etc(&etc, &second).unwrap();
-    assert_eq!((&passwd, &group), (&passwd_again, &group_again));
-
-    let mut held = String::new();
-    bound.read_to_string(&mut held).unwrap();
-    assert!(
-        held.contains("4321") && !held.contains("5555"),
-        "a cage already bound to the file keeps its own complete view: {held}"
-    );
-    assert_ne!(
-        std::fs::metadata(&passwd).unwrap().ino(),
-        passwd_ino,
-        "passwd is replaced by rename, not rewritten in place"
-    );
-    assert_ne!(
-        std::fs::metadata(&group).unwrap().ino(),
-        group_ino,
-        "group is replaced by rename, not rewritten in place"
-    );
-    // The next launch does get the new identity — and no temp sibling is left behind, which
-    // would be a second name in a directory the cage reads.
-    assert!(
-        std::fs::read_to_string(&passwd).unwrap().contains("5555"),
-        "the new identity is what the path now names"
-    );
-    let staged: Vec<String> = std::fs::read_dir(&etc)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(staged.len(), 2, "no leftover temp file: {staged:?}");
+    let taken = materialize_etc(&etc, &id).expect_err("a name taken in the directory");
+    assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
 }
 
 #[test]
@@ -4008,11 +3994,8 @@ fn the_capture_tap_replaces_the_cages_resolver_with_exactly_one_mount() {
         other => panic!("expected the host's resolver, tried: {other:?}"),
     }
     assert!(
-        matches!(
-            src.symlink_metadata(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound
-        ),
-        "the synthetic file is removed when no tap is wired, so a later launch cannot read a stale one"
+        !staged_etc(&without).join("resolv.conf").exists() && src.exists(),
+        "no synthetic resolver is staged without a tap, and the first cage keeps its own"
     );
 }
 

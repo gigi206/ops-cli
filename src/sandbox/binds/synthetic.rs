@@ -1,4 +1,4 @@
-//! The bytes of the synthetic files the cage is handed read-only, and the two helpers that stage
+//! The bytes of the synthetic files the cage is handed read-only, and the helpers that stage
 //! them.
 //!
 //! Each producer is a pure function of the launch's own inputs, so what the cage reads as its
@@ -7,11 +7,12 @@
 //! account, name or address appears in what they return. Staging is kept beside the bytes because
 //! the parent's integrity note constrains both halves together: these files are bound read-only, a
 //! read-only bind freezes the mountpoint rather than the inode, and only writing them outside every
-//! read-write bind — through a rename, never in place — keeps a running cage from observing a
-//! partial rewrite of its own `/etc`.
+//! read-write bind, in a directory no other launch writes, keeps them what this launch made them
+//! for as long as its cage runs.
 
 use super::{SANDBOX_HOME, SANDBOX_SHELL};
-use std::io;
+use std::io::{self, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 /// The synthetic sandbox identity. Same uid/gid as the host (the same-uid model),
@@ -132,21 +133,41 @@ pub(super) fn current_identity() -> Identity {
     }
 }
 
-/// Materialise the synthetic `passwd`/`group` into `etc_dir` (created owner-only)
-/// and return their paths, ready to bind read-only. The shell field matches the
-/// in-sandbox `/bin/sh`, and `$HOME` matches the writable home bind.
+/// Make the directory one launch stages its cage's own files in, empty and owner-only, and return
+/// its path: `<data>/etc/<pid>.<n>`, for this process and a number no other launch it makes has.
 ///
-/// Written through [`stage`], like every other file in this directory.
-pub(super) fn materialize_etc(etc_dir: &Path, id: &Identity) -> io::Result<(PathBuf, PathBuf)> {
-    use std::fs::{DirBuilder, Permissions};
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+/// One directory per launch, because a cage goes on reading it for as long as it runs. The URL
+/// router's directory and the desktop entries' are bound as directories, so a file replaced or
+/// removed in one is replaced or removed in every cage it is bound in. And bubblewrap finds a
+/// bind's source by its path and mounts it a moment later, so a source another launch replaced in
+/// between is refused as missing. Launches of one project, or of one app from several projects,
+/// differ in what they write there as soon as their configuration does.
+///
+/// Nothing removes it as the launch ends: `sbx gc` and every later launch read the pid off its name
+/// and remove those of processes that are gone ([`crate::sandbox::gc::sweep_runtime_dirs`]). That
+/// pid is the cage's own `bwrap` where the launch replaces itself with it, and otherwise a
+/// supervisor the cage does not outlive.
+pub(super) fn launch_etc(data_dir: &Path) -> io::Result<PathBuf> {
+    launch_etc_numbered(data_dir, crate::sandbox::atomicfile::unique())
+}
 
-    DirBuilder::new()
+/// [`launch_etc`], for the launch numbered `n`. A directory already at the name was left by a
+/// process that had this pid and is gone.
+pub(super) fn launch_etc_numbered(data_dir: &Path, n: u64) -> io::Result<PathBuf> {
+    let every = data_dir.join("etc");
+    std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(etc_dir)?;
-    std::fs::set_permissions(etc_dir, Permissions::from_mode(0o700))?;
+        .create(&every)?;
+    let own = every.join(format!("{}.{n}", std::process::id()));
+    crate::sandbox::launchdir::fresh_dir(&own)?;
+    Ok(own)
+}
 
+/// Write the synthetic `passwd`/`group` in `etc_dir` and return their paths, ready to bind
+/// read-only. The shell field matches the in-sandbox `/bin/sh`, and `$HOME` matches the writable
+/// home bind.
+pub(super) fn materialize_etc(etc_dir: &Path, id: &Identity) -> io::Result<(PathBuf, PathBuf)> {
     let passwd = etc_dir.join("passwd");
     let group = etc_dir.join("group");
     stage(&passwd, passwd_contents(id, SANDBOX_HOME, SANDBOX_SHELL))?;
@@ -154,13 +175,20 @@ pub(super) fn materialize_etc(etc_dir: &Path, id: &Identity) -> io::Result<(Path
     Ok((passwd, group))
 }
 
-/// Write one of the files a launch stages for its cage to bind, leaving alone one that already says
-/// the same.
+/// Write one of the files a launch stages for its cage to bind, in the launch's own directory
+/// ([`launch_etc`]).
 ///
-/// The launches of one project share these files, and each cage binds them read-only. A file that
-/// changes is replaced by a rename, so a running cage keeps the one it bound, whole. A file that
-/// does not is not replaced at all, because bubblewrap finds a bind's source by its path and mounts
-/// it a moment later: a source replaced in between is refused as missing, and the launch fails.
+/// In place and unflushed, unlike the files several launches share
+/// ([`crate::sandbox::atomicfile`]): the cage that reads it is not started yet and no other one
+/// does, so there is no reader to see half of it, and no launch reads it after a power cut. A name
+/// already taken in that directory is an error rather than a file to write over.
 pub(super) fn stage(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
-    crate::sandbox::atomicfile::write_atomic_if_changed(path, contents.as_ref(), None).map(|_| ())
+    std::fs::File::create_new(path)?.write_all(contents.as_ref())
+}
+
+/// [`stage`], for a file the cage runs.
+pub(super) fn stage_executable(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    let mut file = std::fs::File::create_new(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    file.write_all(contents.as_ref())
 }

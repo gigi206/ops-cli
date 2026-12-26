@@ -5,21 +5,18 @@
 //! depends on most — the per-project id keys the runtime tree that the store, the pin locks and
 //! housekeeping all address, so a module with no interest in binds still reaches through this one.
 //!
-//! The home and the synthetic `/etc` are always allocated as siblings, which is what the parent's
-//! integrity note rests on: the identity files must sit outside every read-write bind.
+//! The files a cage reads its identity from are not here: each launch writes its own
+//! ([`super::synthetic::launch_etc`]), outside every directory named below, which is what the
+//! parent's integrity note rests on.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Host-side paths backing one project's sandbox. The writable home and the
-/// read-only synthetic `/etc` are deliberately *siblings*: nothing read-write
-/// contains the identity files (see the module integrity note).
+/// Host-side paths backing one project's sandbox, each of them bound read-write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProjectRuntime {
     /// The sandbox `$HOME` on the host, bound read-write.
     pub(crate) home_src: PathBuf,
-    /// Directory holding the synthetic `passwd`/`group`, bound read-only.
-    pub(crate) etc_dir: PathBuf,
     /// For a **global app** only: the host path of the per-project mise data pool, bound writable
     /// as mise's primary [`super::MISE_PROJECT_INCAGE`] so a `nix:` self-equip's install aligns
     /// with the per-project `/nix` store. `None` for `sbx run` and a per-project app, whose home —
@@ -27,11 +24,11 @@ pub(crate) struct ProjectRuntime {
     pub(crate) mise_project_src: Option<PathBuf>,
 }
 
-/// Which persistent runtime a launch uses — the writable `$HOME` and its sibling synthetic
-/// `/etc`. `sbx run` use the project's shared default; an app gets a dedicated,
-/// persistent home so its config, login state, and history never bleed into the project shell
-/// or another app. An app's home is either shared across projects (`GlobalApp`, one identity
-/// everywhere) or keyed per-project (`ProjectApp`, isolated per project).
+/// Which persistent runtime a launch uses: the writable `$HOME`, and what is kept beside it. `sbx
+/// run` uses the project's shared default; an app gets a dedicated, persistent home so its config,
+/// login state, and history never bleed into the project shell or another app. An app's home is
+/// either shared across projects (`GlobalApp`, one identity everywhere) or keyed per-project
+/// (`ProjectApp`, isolated per project).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Runtime<'a> {
     /// The project's default shared home — `sbx run`.
@@ -55,10 +52,8 @@ impl<'a> Runtime<'a> {
 }
 
 /// Host-side runtime paths for `project` under sbx's data directory, for the given
-/// [`Runtime`]. The home and the synthetic `/etc` are always siblings so the latter sits
-/// outside every read-write bind (module integrity note). An app name is a validated single
-/// path component (the config app-name check), so joining it cannot traverse out of the data
-/// directory.
+/// [`Runtime`]. An app name is a validated single path component (the config app-name check), so
+/// joining it cannot traverse out of the data directory.
 pub(super) fn project_runtime(data_dir: &Path, project: &Path, runtime: Runtime) -> ProjectRuntime {
     let project_base = || data_dir.join("projects").join(project_id(project));
     let (base, mise_project_src) = match runtime {
@@ -80,7 +75,6 @@ pub(super) fn project_runtime(data_dir: &Path, project: &Path, runtime: Runtime)
     };
     ProjectRuntime {
         home_src: base.join("home"),
-        etc_dir: base.join("etc"),
         mise_project_src,
     }
 }

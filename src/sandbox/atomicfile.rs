@@ -8,8 +8,7 @@
 //! A leaf on purpose. Every file sbx stages this way answers the same three questions — where the
 //! temp goes, what happens to it on failure, and whether an unchanged file is rewritten — and the
 //! answers were once given eight times over, at which point they had already diverged. The callers
-//! are the cage's synthetic identity and in-cage contract ([`super::binds`]), the per-project pin
-//! locks ([`super::flake`], [`super::nixhub`], [`super::prebuilt`]), the staged audio shim
+//! are the per-project pin locks ([`super::flake`], [`super::nixhub`], [`super::prebuilt`]), the staged audio shim
 //! ([`super::audio`]), the desktop mark ([`super::notify_sink`]), the record of where a plugin came
 //! from ([`crate::plugins::origin`]), the mise config `sbx app prune` rewrites in a cage's home,
 //! through the descriptor of its directory ([`super::gc`](mod@super::gc)), the snapshot an
@@ -36,11 +35,8 @@ use std::path::{Path, PathBuf};
 /// that is present, is the right name, and is not the TOML it promises to be. With the temps
 /// separate, the loser of the race is a whole body that a later rename replaces.
 ///
-/// The temp is a **hidden** sibling, and that is not cosmetic: the router directory bound at
-/// `/opt/sbx/open` leads the cage's `PATH`, so a temp named after the file it replaces would put a
-/// second resolvable name in front of the project's tools for as long as the write lasts. (Named
-/// rather than linked: [`super::binds`] holds that path in a private constant, so a link from here
-/// would resolve to nothing.)
+/// The temp is a **hidden** sibling, so a glob or a plain `ls` of the directory does not show it as
+/// one more file of the kind it replaces for as long as the write lasts.
 ///
 /// The owner-only parent is created if it is missing, and **on either failure — the write (ENOSPC)
 /// or the rename — the temp is removed**, so a failed write leaves nothing behind. A name something
@@ -55,9 +51,8 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// The mode belongs on the temp name, not on the published one. A caller that writes atomically and
 /// *then* calls `set_permissions` has already put the file at its final path with whatever mode the
 /// write gave it, and only afterwards makes it what it has to be — so between the two there is a
-/// file that is there and is not right. For the cage's `xdg-open` router that meant a router
-/// visible at the head of the cage's `PATH` without its executable bit: a launch of the same home
-/// racing that window resolves it and cannot run it. Setting the mode before the rename closes the
+/// file that is there and is not right: an engine's binary without its executable bit, which a
+/// launch racing that window finds and cannot run. Setting the mode before the rename closes the
 /// window by construction, because the rename is the only thing that appears at the final path and
 /// it appears finished.
 pub(crate) fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
@@ -117,7 +112,7 @@ fn publish(
         // costs most.
         //
         // The `set_permissions` after the open is not redundant with the mode the open carries:
-        // `open` masks its mode with the umask, so a `0755` router under a strict umask still has
+        // `open` masks its mode with the umask, so a `0755` binary under a strict umask still has
         // to be made what it must be, and doing it before the rename keeps the published path
         // finished from its first instant.
         {
@@ -274,24 +269,13 @@ pub(crate) fn unique() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-/// [`write_atomic_mode`], skipped when the file already holds exactly `bytes` and, when `mode`
-/// names one, has it: the ordinary case for content that changes only across sbx releases (the
-/// staged audio shim, the desktop mark) or with the configuration (the files a cage binds in its
-/// `/etc`). Answers whether the file was written.
-pub(crate) fn write_atomic_if_changed(
-    path: &Path,
-    bytes: &[u8],
-    mode: Option<u32>,
-) -> io::Result<bool> {
-    use std::os::unix::fs::PermissionsExt;
-    let has_mode = |wanted: u32| {
-        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o7777 == wanted)
-    };
-    if std::fs::read(path).is_ok_and(|on_disk| on_disk == bytes) && mode.is_none_or(has_mode) {
-        return Ok(false);
+/// [`write_atomic`], skipped when the file already holds exactly `bytes`: the ordinary case for
+/// content that changes only across sbx releases (the staged audio shim, the desktop mark).
+pub(crate) fn write_atomic_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if std::fs::read(path).is_ok_and(|on_disk| on_disk == bytes) {
+        return Ok(());
     }
-    write_atomic_mode(path, bytes, mode)?;
-    Ok(true)
+    write_atomic(path, bytes)
 }
 
 #[cfg(test)]
@@ -588,18 +572,16 @@ mod tests {
 
     /// No caller in `binds` publishes a file and *then* makes it what it has to be.
     ///
-    /// The cage's `xdg-open` router was written atomically and chmod-ed afterwards, so between the
-    /// two there was a router at the head of the cage's `PATH` without its executable bit — a
-    /// launch of the same home racing that window resolves it and cannot run it. The window closes
-    /// by construction when the mode rides the temp file, and this counts the shape that reopened
-    /// it rather than trusting the one call site to stay converted.
+    /// The cage's `xdg-open` router leads the cage's `PATH`, and without its executable bit it is a
+    /// name that resolves and does not run. The one function that stages it gives it its mode, and
+    /// this counts a mode set anywhere else.
     #[test]
     fn binds_publishes_no_file_it_has_to_chmod_afterwards() {
         let source = include_str!("binds.rs");
         assert_eq!(
             source.matches("set_permissions").count(),
             0,
-            "a mode belongs on the temp file `write_atomic_mode` renames, not on the published one"
+            "a file's mode is given by what stages it, not set on its path afterwards"
         );
     }
 }

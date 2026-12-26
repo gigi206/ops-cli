@@ -4059,7 +4059,7 @@ fn mise_env(prep: &Prepared) -> Result<Vec<(String, String)>, ExitCode> {
         )?;
     let mise_bin = crate::sandbox::mise::bin(&mise_root);
     // Stage the authorized files in a per-project directory that sits outside every
-    // writable mount (a sibling of the writable home, like the synthetic identity).
+    // writable mount (a sibling of the writable home).
     let id = binds::project_runtime_id(&prep.cwd).map_err(|e| {
         crate::diag::error(&format!("sbx: cannot identify the project: {e}"));
         ExitCode::FAILURE

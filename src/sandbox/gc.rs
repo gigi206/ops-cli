@@ -1125,7 +1125,7 @@ pub(crate) struct PurgedHome {
     pub(crate) path: PathBuf,
     pub(crate) bytes: u64,
     /// Whether this tree actually carried a `home/`. A per-app tree holds more than a home — the
-    /// synthetic `/etc`, the app's channel lock — so an app that has only ever been pinned has a
+    /// app's channel lock — so an app that has only ever been pinned has a
     /// tree to remove and no home in it. Reported apart, or the purge would name mise tools and
     /// login state that were never there.
     pub(crate) carried_home: bool,
@@ -1681,7 +1681,7 @@ fn pool_holds_a_tool(pool: &Path) -> bool {
 /// point (it drives the purge decision).
 ///
 /// The `home/` test applies to the global tree for the same reason it applies to a per-project one:
-/// `<data>/apps/<name>/` holds more than a home (the synthetic `/etc`, the app's channel lock), so
+/// `<data>/apps/<name>/` holds more than a home (the app's channel lock), so
 /// its mere existence does not mean the app has installed anything. An app that has only ever had
 /// its revision pinned would otherwise be listed as carrying isolated state, and its size offered
 /// as disk a purge would reclaim.
@@ -3281,6 +3281,9 @@ const RUNTIME_DIRS: &[(&str, &[&str])] = &[
     // decoys in (two entries, whatever the size of the policy).
     ("fs", &["control-", "mask-"]),
     ("tasks", &[""]),
+    // The files a cage reads its identity, its hosts table and its URL router from, one directory
+    // per cage: `<pid>.<n>`.
+    ("etc", &[""]),
 ];
 
 /// The launcher pid a runtime entry is keyed by, given the `prefixes` of its directory — or `None`
@@ -5224,6 +5227,8 @@ mod tests {
         );
         // A bare-pid directory name (the portal's) matches the empty prefix.
         assert_eq!(runtime_entry_pid("4242", &[""]), Some(4242));
+        // So does the directory a cage's own files are staged in, whatever its number.
+        assert_eq!(runtime_entry_pid("1234.7", &[""]), Some(1234));
 
         // Anything not positively identified is left alone — the sweep never guesses.
         assert_eq!(runtime_entry_pid("ca-notapid.pem", egress), None);
@@ -5293,15 +5298,23 @@ mod tests {
                 .unwrap();
         }
 
+        // The files each cage reads in its `/etc`, one directory per cage a launch has made.
+        let etc = root.join("etc");
+        for cage in ["1.0", "2.0", "2.7"] {
+            std::fs::create_dir_all(etc.join(cage).join("open")).unwrap();
+            std::fs::write(etc.join(cage).join("open/xdg-open"), b"x").unwrap();
+        }
+
         let live = |pid: u32| pid == 1;
 
         // A dry run identifies the dead entries and changes nothing.
         let listed = sweep_runtime_dirs_with(root, false, &live);
         assert_eq!(
             listed.len(),
-            11,
+            13,
             "ca-2, control-2, fwd-2, portal/2, agent-2, ssh-agent/control-2, broker/2, \
-             broker/control-2, signer/control-2, fs/control-2, fs/mask-2: {listed:?}"
+             broker/control-2, signer/control-2, fs/control-2, fs/mask-2, etc/2.0, etc/2.7: \
+             {listed:?}"
         );
         assert!(
             egress.join("ca-2.pem").exists(),
@@ -5309,9 +5322,14 @@ mod tests {
         );
         assert!(forward.join("fwd-2").exists());
 
-        // The sweep removes exactly those four — files and directories alike.
+        // The sweep removes exactly those — files and directories alike.
         let removed = sweep_runtime_dirs_with(root, true, &live);
-        assert_eq!(removed.len(), 11);
+        assert_eq!(removed.len(), 13);
+        assert!(
+            etc.join("1.0/open/xdg-open").exists(),
+            "a live launch keeps the files its cage reads"
+        );
+        assert!(!etc.join("2.0").exists() && !etc.join("2.7").exists());
         assert!(
             !broker.join("2").exists() && !broker.join("control-2.sock").exists(),
             "a dead launch's broker sockets and their shared record go together"
@@ -6628,7 +6646,7 @@ done"#,
         let base = TmpDir::new();
         let projects = base.path().join("projects");
         let tree = projects.join("aaaaaaaaaaaaaaaa");
-        for dir in ["store/nix", "home", "apps/demo", "etc", "mise-config"] {
+        for dir in ["store/nix", "home", "apps/demo", "mise-config"] {
             std::fs::create_dir_all(tree.join(dir)).unwrap();
         }
         for name in [
@@ -6654,7 +6672,7 @@ done"#,
         });
         assert_eq!(
             unlinked.len(),
-            9,
+            8,
             "every entry of the tree is reported: {unlinked:?}"
         );
         assert_eq!(
@@ -7680,8 +7698,7 @@ done"#,
 
     #[test]
     fn installed_app_homes_does_not_list_an_app_that_only_has_a_channel_lock() {
-        // `<data>/apps/<name>/` holds more than a home: the synthetic `/etc`, and the app's own
-        // `nixpkgs.lock`. A per-project app that never had a global home still gets that lock the
+        // `<data>/apps/<name>/` holds more than a home: the app's own `nixpkgs.lock`. A per-project app that never had a global home still gets that lock the
         // first time it launches, so counting any directory here would report isolated state the
         // app does not have — and offer its size as disk a purge would free.
         let data = TmpDir::new();

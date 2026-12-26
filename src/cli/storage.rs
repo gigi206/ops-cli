@@ -2746,6 +2746,7 @@ mod tests {
             "proc",
             "fs",
             "tasks",
+            "etc",
             "broker",
             "signer",
             "ssh-agent",
