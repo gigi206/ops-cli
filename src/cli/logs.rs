@@ -1043,8 +1043,12 @@ fn read_net_rows(socket: &Path, after: Option<u64>, within: Duration) -> std::io
     // One request is opened up with `sbx net logs --all --with-body`, or from its line in the
     // console. Asking for neither keeps the read cheap and the column honest about what the default
     // egress view shows.
+    //
+    // A first read asks from the start rather than for the tail: the session counts what it evicted
+    // against a cursor alone, and a tail read would pass what is left of the log for all of it.
+    let from = Some(after.unwrap_or(0));
     let snap =
-        crate::sandbox::control::read_log_within(socket, after, None, false, false, None, within)?;
+        crate::sandbox::control::read_log_within(socket, from, None, false, false, None, within)?;
     Ok(FeedRows {
         rows: snap.events.into_iter().flat_map(net_rows).collect(),
         head: Some(snap.head),

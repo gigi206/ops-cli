@@ -312,6 +312,27 @@ mod tests {
         // A page that opens on the session is told what its ring no longer holds.
         let whole = machine.get("journal", after(session, &json!({ "feeds": [] })));
         assert_eq!(whole["missed"], 3, "{whole}");
+        // The connections are kept in a log of another kind, which counts the same way. One that was
+        // muted is shown nowhere, so nothing is missing of it.
+        let muted = |host: &str| {
+            let (deny, h1, agent) = (LogVerdict::Deny, HttpVer::H1, Plane::Agent);
+            let (get, path, reason) = (Some("GET"), Some("/"), "denied-default");
+            let (tls, rpc) = (Proto::Https, RpcKind::None);
+            let log = &machine.log;
+            log.push(
+                true, host, 443, get, path, deny, reason, tls, h1, rpc, agent,
+            );
+        };
+        for n in 0..6 {
+            muted(&format!("muted{n}.test"));
+        }
+        let quiet = machine.get("journal", after(session, &json!({ "feeds": [] })));
+        assert_eq!(quiet["missed"], 3, "{quiet}");
+        for n in 0..6 {
+            refused(&machine, &format!("host{n}.test"));
+        }
+        let whole = machine.get("journal", after(session, &json!({ "feeds": [] })));
+        assert_eq!(whole["missed"], 3 + 2, "{whole}");
     }
 
     /// Each plane has a client of its own, so one of each is left without an answer.

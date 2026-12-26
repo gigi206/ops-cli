@@ -1385,7 +1385,7 @@ fn the_time_line_of_a_session_goes_to_a_time() {
             &sandbox::control::control_socket(&data, me.pid),
             move |command| {
                 Some(match command {
-                    of if of.starts_with("LOG after=") => "head=61\namended=0\nok\n".into(),
+                    of if of.starts_with("LOG after=61") => "head=61\namended=0\nok\n".into(),
                     of if of.starts_with("LOG") => all.clone(),
                     _ => "ok\n".into(),
                 })
