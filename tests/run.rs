@@ -1122,6 +1122,45 @@ fn missing_lines<'a>(stdout: &str, want: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
+/// A socket of the host in a bind or in the project is one the cage can talk to, a read-only bind
+/// included, so the launch names it. One `[fs] deny` closes is not named, and is no socket in there.
+#[test]
+fn a_launch_names_the_host_sockets_it_shows_the_cage() {
+    use std::os::unix::net::UnixListener;
+    let [project, data, bound, state, config] =
+        ["p", "d", "b", "s", "c"].map(|name| TmpDir::prefixed("r", name));
+    let project = std::fs::canonicalize(project.path()).unwrap();
+    let dir = std::fs::canonicalize(bound.path()).unwrap();
+    probe_or_skip!(
+        "host sockets in a bind",
+        probe_without_pins(&project, data.path())
+    );
+
+    global_binds(config.path(), &[(&dir, "ro")]);
+    std::fs::write(project.join(".sbx.toml"), "[fs]\ndeny = [\"shut.sock\"]\n").unwrap();
+    let paths = [
+        dir.join("engine.sock"),
+        project.join("dev.sock"),
+        project.join("shut.sock"),
+    ];
+    let _listening = paths.each_ref().map(|p| UnixListener::bind(p).unwrap());
+    let out = sh_with_roots(
+        &project,
+        [data.path(), state.path(), config.path()],
+        "for p; do [ -S \"$p\" ] && echo open || echo shut; done",
+        &paths.each_ref().map(PathBuf::as_path),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let seen = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(seen, "open\nopen\nshut\n", "{stderr}");
+    let named = format!("`{}`, `{}`. ", paths[1].display(), paths[0].display());
+    let warning = "the cage can reach sockets of this machine: ";
+    assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+    assert!(stderr.contains(&format!("{warning}{named}")), "{stderr}");
+    assert!(!stderr.contains("shut.sock"), "{stderr}");
+}
+
 #[test]
 fn a_read_write_home_bind_keeps_the_control_plane_pinned_in_place() {
     // The security teeth of the mountpoint-chain protection. A whole-home read-write bind that

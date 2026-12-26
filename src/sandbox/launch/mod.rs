@@ -75,6 +75,7 @@ use std::time::Duration;
 mod build;
 mod cage;
 mod equip;
+mod hostsock;
 mod startup;
 // The verbs that borrow the machinery above without being a launch: `sbx secret check`, the detached
 // daemon and its log, the two session verbs, `sbx gc`, and the two `sbx upgrade` rolls.

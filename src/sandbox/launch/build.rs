@@ -3353,6 +3353,22 @@ pub(super) fn build(
     // read-write mount. The root is canonical because the bind paths are.
     let project_root = std::fs::canonicalize(&prep.cwd).ok();
     let visible_binds = visible_binds(&config_binds, project_root.as_deref(), &launch_dests);
+    // The sockets of this machine those mounts show the cage: read-only or not, what listens on one
+    // answers it. A denied path shows an empty file or directory there. What lies in sbx's data
+    // directory is left out: the pins show that directory empty, or read-only to a config that binds
+    // it on purpose, whose sockets are those of sbx's sessions.
+    let shown: Vec<&Path> = visible_binds.iter().map(|b| b.path.as_path()).collect();
+    let own = std::fs::canonicalize(prep.layout.data_dir()).ok();
+    let sockets = super::hostsock::reached(project_root.as_deref(), &shown, |path| {
+        own.as_ref().is_some_and(|own| path.starts_with(own))
+            || matches!(
+                fs.masks.covering(path),
+                Some(crate::sandbox::fsmask::Cover::Denied(_))
+            )
+    });
+    if let Some(warning) = sockets.warning() {
+        crate::diag::warn(&warning);
+    }
     // Generate the in-cage contract from the resolved (post-`merge_app`) config, so a process
     // inside the cage can see which hosts it can reach and which it is authenticated to, which
     // services of the host answer it through a socket of sbx's, why a direct connection or `ping`
