@@ -80,3 +80,5 @@
       [2mnetwork:[0m none [2m(isolated — no network)[0m
       [2mgui:[0m offscreen [2m(fonts + proxy CA, no display)[0m
       [2mlimits:[0m MemoryHigh=2G, MemoryMax=3G
+    [1;36mepsilon[0m: bash -c 'set -e\x0aagent --serve\x0a'
+      [2mhome:[0m global (shared across projects)

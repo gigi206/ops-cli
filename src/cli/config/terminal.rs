@@ -12,6 +12,13 @@
 //! where they print them: an environment variable's key and value, and
 //! the three `[fs]` lists.
 //!
+//! One field is laid out rather than flattened: the command `config show --app` prints, which is
+//! often a program carrying an inline script. Its line breaks are kept — each line is still
+//! written the way [`crate::diag::visible`] writes it — because the renderer indents every
+//! continuation under the first, so no line of the value can begin a line of the document. The
+//! roster keeps the flattened form: it names such a command by its shape ([`AppView::cmd_summary`])
+//! and prints the display whole only under `--details`.
+//!
 //! Every struct is taken apart field by field with no `..`, so a field added to a view does not
 //! compile until this module says how it is shown.
 
@@ -229,7 +236,7 @@ pub(super) fn app_detail_view(view: &AppDetailView) -> AppDetailView {
     AppDetailView {
         name: text(name),
         cwd: text(cwd),
-        cmd: optional(cmd),
+        cmd: optional_command(cmd),
         cmd_origin: *cmd_origin,
         contract: optional(contract),
         provisions: provisions.iter().map(provision).collect(),
@@ -299,6 +306,22 @@ fn optional(value: &Option<String>) -> Option<String> {
 /// [`text`] over every string of a list.
 fn texts(values: &[String]) -> Vec<String> {
     values.iter().map(|v| text(v)).collect()
+}
+
+/// One command as the per-app document lays it out: each line escaped by
+/// [`crate::diag::visible_lines`], the line breaks kept.
+///
+/// This is the one string whose own line breaks are its layout rather than a forged row of the
+/// document, and it is safe because [`super::app_detail`] indents every continuation under the
+/// first line. Every other showing of a command — the roster's `--details` display included —
+/// goes through [`text`], which flattens it.
+fn command(value: &str) -> String {
+    crate::diag::visible_lines(value)
+}
+
+/// [`command`] over a value the view may not carry.
+fn optional_command(value: &Option<String>) -> Option<String> {
+    value.as_deref().map(command)
 }
 
 /// A baseline environment variable, left as it is: the renderer folds its key and value where it
@@ -686,6 +709,7 @@ fn app(app: &AppView) -> AppView {
     let AppView {
         name,
         cmd,
+        cmd_summary,
         contract,
         provisions,
         home_scope,
@@ -721,6 +745,7 @@ fn app(app: &AppView) -> AppView {
     AppView {
         name: text(name),
         cmd: optional(cmd),
+        cmd_summary: optional(cmd_summary),
         contract: optional(contract),
         provisions: provisions.iter().map(provision).collect(),
         home_scope: text(home_scope),

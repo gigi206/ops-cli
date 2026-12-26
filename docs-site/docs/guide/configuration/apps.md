@@ -61,7 +61,7 @@ tasks_max = 4096
 | `cmd` | integrity-gated | a bare string (one-element argv, never whitespace-split) or an argv array |
 | `contract` | integrity-gated | `{ arg = "<option>" }`: the option `cmd` takes the cage's summary with, appended with the summary's path, or with `toml_key = "<key>"` its text as `<key>=<text>`; bound to the `cmd` of the same declaration (see [below](#the-contract-field-handing-the-agent-its-sandbox)) |
 | `use` | security | tool [bundles](bundles) folded into this app, in the order written (a later one wins on a key, the app always wins); must sit above the first `[table]` header |
-| `env` | free | overlaid on the baseline `env`, app wins on collision |
+| `env` | security | overlaid on the baseline `env`, app wins on collision |
 | `binds` | security | added to the baseline binds; one on a path the baseline already binds replaces it, mode included |
 | `packages` | security | overrides a baseline tool of the same name |
 | `flakes`, `tarball`, `deb`, `appimage`, `binary` | security | the resolver tables pairing with this app's packages, `[app.<name>.flakes.<tool>]` etc. (see [packages](packages)) |
@@ -333,6 +333,11 @@ sbx config show --details       # each app's env, binds, packages, rules, creden
 sbx config show --app review    # each field tagged default, inherited, or set by the app
 sbx config show --app review --details  # plus every posture no layer set (folded by default)
 ```
+
+A profile's `cmd` is often an inline script (`["bash", "-c", …]`). The roster names it by its
+shape, `bash -c (62 lines)`, because the text is a page of shell that would swallow the fields
+that follow it; `--details` prints the display whole on one line. `sbx config show --app <name>`
+lays the script out under `cmd:`, one indented line per script line, which is where to read it.
 
 ## Examples by posture
 

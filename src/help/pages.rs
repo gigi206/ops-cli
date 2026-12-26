@@ -2002,7 +2002,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--details",
-                "expand what each app overlay's entries are (env values, package backend lines, credential shapes), plus the postures left at their default and the allowlist machinery (mute, http2, built-ins)",
+                "expand what each app overlay's entries are (env values, package backend lines, credential shapes, the full text of a command carrying an inline script), plus the postures left at their default and the allowlist machinery (mute, http2, built-ins)",
             ),
             (
                 "-a, --app <name>",
@@ -2044,6 +2044,13 @@ pub(super) const PAGES: &[Page] = &[
             posture, such as a bundle's deny entries with no table to land in, is weighed over\n\
             the built-in defaults there: the full view is the one a launch follows.\n\
             \n\
+            Each app in the roster shows the command it runs. A command carrying an inline\n\
+            script — a `[\"bash\", \"-c\", …]` profile, which most shipped profiles are — is named\n\
+            by its shape, `bash -c (62 lines)`, rather than printed: the text is a page of\n\
+            shell, and shown whole it would swallow the fields that follow. --details prints\n\
+            the display whole on one line, and --app <name> lays the script out under the\n\
+            `cmd:` label, one indented line per script line.\n\
+            \n\
             With --app <name>, the view is one app's effective configuration — the baseline\n\
             folded with the app's overlay — each field tagged (app:global)/(app:project) when the\n\
             app set it, (inherited) when a config layer set it and the app takes that value, or\n\
@@ -2061,7 +2068,7 @@ pub(super) const PAGES: &[Page] = &[
             inherits. Its allow and deny rules are listed there too — which hosts an app may reach\n\
             is the answer this view is opened for, and a count sends the reader to a second\n\
             command. With --details each entry is expanded to what it *is*: an env value (the\n\
-            in-cage placeholder, a free field — an injected credential's value is never shown, sbx\n\
+            in-cage placeholder — an injected credential's value is never shown, sbx\n\
             reads it host-side at launch), a package's full backend line, a credential's shape and\n\
             sources. --details also carries the allowlist machinery the compact view counts\n\
             instead: the muted hosts, the HTTP/2 designations and the always-allowed built-in set,\n\
