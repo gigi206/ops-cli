@@ -414,6 +414,22 @@ it:
   it. Nor is one for a request of an image build, or for a line that does not say who asked, which
   is what a session started by an earlier sbx records.
 
+**Deny**, on a line that says a request or a program was let through, refuses it from then on. It shows
+on the line you point at, or reach with the keyboard. The page shows the rule before anything is
+written:
+
+- **Deny in this session** gives the rule to the session, while it runs. Its next request there is
+  refused, and what is already open goes on. The rule is [taken back](#sessions) on the Sessions page.
+- **Save the rule** writes it to the project's config for the later launches, and trusts the result. It
+  is there unless they would refuse the address already.
+- The rule of a request covers the whole address on its port, whatever the method or the path. The rule
+  of a program names that file alone, so a copy of it elsewhere still starts. To close less, or more,
+  write the [rule](../networking/rules) in the settings.
+- The addresses sbx [opens by itself](../networking/modes#the-built-in-self-equip-set) can be
+  denied the same way. The page says so, because what comes from there can no longer be installed.
+- A raw tunnel (`tcp://`) has no such button, nor has what a [task](../tasks/) or an image build asked
+  for, nor a program of a session that does not control the ones it starts.
+
 **Open**, on a request that was let through, shows what it carried: the headers it sent, the ones it
 got back and, when they are kept, the start of the two contents. It is there in a session launched
 with [`[network] capture`](../networking/observability#seeing-the-traffic-network-capture), and shows

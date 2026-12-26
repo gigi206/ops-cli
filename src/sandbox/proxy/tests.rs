@@ -8983,6 +8983,46 @@ fn a_config_deny_is_not_overridable_by_a_session_overlay_allow() {
     );
 }
 
+/// A session that was given an allow and a deny for one address refuses it, whichever came last: both
+/// are held, and the deny wins as it does between two rules of the config.
+#[test]
+fn a_session_deny_wins_over_a_session_allow_of_the_same_address() {
+    use crate::sandbox::control::{ManualRules, Verdict};
+    for given in [
+        [Verdict::Allow, Verdict::Deny],
+        [Verdict::Deny, Verdict::Allow],
+    ] {
+        let ca = Arc::new(Ca::ephemeral().unwrap());
+        let der = ca.ca_cert_der();
+        let manual = Arc::new(ManualRules::new());
+        for verdict in given {
+            let held = manual
+                .remember_rule(verdict, classify("held.test").unwrap(), Held::Session)
+                .unwrap();
+            assert_eq!(held, Held::Session);
+        }
+        let ctx = ProxyCtx::new(ca, EgressPolicy::default().with_default(DefaultAction::Ask))
+            .unwrap()
+            .with_manual(manual)
+            .with_resolver(Box::new(|_| {
+                panic!("a denied host refuses before resolving")
+            }));
+        let resp = through_proxy(
+            Arc::new(ctx),
+            der,
+            "held.test",
+            "held.test",
+            443,
+            b"GET / HTTP/1.1\r\nHost: held.test\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        assert!(
+            resp.contains("403") && resp.contains("denied-by-rule"),
+            "{given:?}: {resp:?}"
+        );
+    }
+}
+
 /// The security delta of proactive `--session` rules: an overlay allow carries the rule that
 /// *matched* to the SSRF guard, so a **broad** rule does not silently unlock a private address the
 /// way an exact-host approval deliberately does. Both resolve to the same loopback IP — the

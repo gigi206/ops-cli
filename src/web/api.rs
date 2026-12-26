@@ -515,6 +515,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
             })
         }
         "refused" => read(body).and_then(|args| refused::about(&args)),
+        "block" => read(body).and_then(|args| refused::block(&args)),
         "inside" => on_data(body, data_dir, live::inside),
         "journal" => on_data(body, data_dir, journal::since),
         "written" => on_data(body, data_dir, written::written),

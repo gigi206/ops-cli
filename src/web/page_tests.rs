@@ -1057,11 +1057,7 @@ fn what_was_refused_is_explained_and_let_through_from_its_line() {
     );
     stage.browser.reads("example.com");
     let asks = "document.querySelectorAll('.journal .why').length";
-    assert_eq!(
-        stage.browser.tells(asks),
-        3,
-        "one for each that was not let through"
-    );
+    assert_eq!(stage.browser.tells(asks), 4, "one for each line");
     let why = |host: &str| {
         format!(
             "[...document.querySelectorAll('.journal .why')].find((el) => el.closest('.what').textContent.includes({host:?}))"
@@ -1135,6 +1131,88 @@ fn what_was_refused_is_explained_and_let_through_from_its_line() {
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
+/// What was let through is denied from its line: in the session at once, and in later launches by the
+/// rule that is shown before it is saved.
+#[test]
+fn what_was_let_through_is_denied_from_its_line() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.approved(
+            "[network]\nmode = \"deny\"\nallow = [\"api.test\"]\n[proc]\nmode = \"ask\"\nallow = [\"jq\"]\n",
+        );
+        let machine = machine.insert(Machine::on(&desk.project()));
+        machine.data.path().into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    request(&machine, LogVerdict::Allow, Proto::Https);
+    machine.execs.push_verdict(1, "", "/usr/bin/jq", "allow");
+    within(
+        &mut stage.browser,
+        std::process::id(),
+        "Follow what it does",
+    );
+    stage.browser.reads("/usr/bin/jq");
+
+    // It takes no eye off the lines until one is pointed at, by the mouse or by the keyboard.
+    let button = "[...document.querySelectorAll('.journal .aside')].find((el) => el.closest('.what').textContent.includes('api.test'))";
+    let seen = format!("getComputedStyle({button}).opacity");
+    assert_eq!(stage.browser.tells(&seen), "0");
+    stage.browser.tells(&format!("{button}.focus()"));
+    assert_eq!(stage.browser.tells(&seen), "1");
+
+    for (width, dark) in [(1280, false), (375, true)] {
+        stage.browser.sized(width, 820, dark);
+        stage.browser.clicks(button);
+        stage.browser.reads("Deny api.test:443?");
+        stage.browser.reads("whatever the method or the path");
+        stage.browser.reads("what is already open goes on");
+        stage.browser.until("sbx.named('Save the rule')");
+        assert_eq!(stage.browser.wrong(), Vec::<String>::new(), "at {width}");
+        stage.browser.presses("Close");
+        stage.browser.until("!document.querySelector('dialog')");
+    }
+    stage.browser.sized(1280, 820, false);
+
+    stage.browser.clicks(button);
+    stage.browser.presses("Deny in this session");
+    stage.browser.until("!document.querySelector('dialog')");
+    stage
+        .browser
+        .reads("This session denies api.test:443 from now on.");
+    let me = machine.get("live", serde_json::json!({}))["sessions"][0].clone();
+    let about = serde_json::json!({ "pid": me["pid"], "start": me["start"] });
+    let given = machine.get("inside", about)["rules"].clone();
+    assert_eq!(given[0]["verdict"], "deny", "{given}");
+    assert_eq!(given[0]["rule"], "https://api.test", "{given}");
+    let before = std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert!(!before.contains("deny = ["), "{before}");
+
+    stage.browser.clicks(button);
+    stage.browser.presses("Save the rule");
+    stage.browser.until("!document.querySelector('dialog')");
+    stage.browser.reads("Later launches deny api.test:443.");
+    let kept = std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert!(kept.contains("deny = [\"api.test\"]"), "{kept}");
+    assert_eq!(stage.desk.trust_word(), "trusted");
+    stage.browser.clicks(button);
+    stage.browser.reads("The settings deny it as they are.");
+    stage.browser.presses("Close");
+
+    // A program goes on, and its next start is refused.
+    stage
+        .browser
+        .clicks("document.querySelector('.journal [aria-label=\"Deny /usr/bin/jq\"]')");
+    stage.browser.reads("names this file alone");
+    stage.browser.presses("Deny in this session");
+    stage.browser.until("!document.querySelector('dialog')");
+    let held = machine.overlay.snapshot();
+    assert_eq!(held, [("deny", "/usr/bin/jq".to_string(), None)]);
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
 /// A request that was let through opens on what it carried, where its session keeps it. One still
 /// under way says so, and is read again from there.
 #[test]
@@ -1178,7 +1256,7 @@ fn what_a_request_carried_is_read_from_its_line() {
         "[...document.querySelectorAll('.journal .why')].map((el) => el.innerText).join()";
     stage
         .browser
-        .until(&format!("{buttons} === 'Open,Open,Why?'"));
+        .until(&format!("{buttons} === 'Open,Deny,Open,Deny,Why?'"));
     let nth = |at: usize| format!("document.querySelectorAll('.journal .why')[{at}]");
     for (width, dark) in [(1280, false), (375, true)] {
         stage.browser.sized(width, 820, dark);
@@ -1199,7 +1277,7 @@ fn what_a_request_carried_is_read_from_its_line() {
     }
     stage.browser.sized(1280, 820, false);
 
-    stage.browser.clicks(&nth(1));
+    stage.browser.clicks(&nth(2));
     stage.browser.reads("is kept once it is over");
     filed(
         &ring,
@@ -1502,12 +1580,9 @@ fn a_session_that_keeps_no_traffic_leads_to_the_setting() {
         "Follow what it does",
     );
     stage.browser.reads("api.test");
-    assert_eq!(
-        stage
-            .browser
-            .tells("document.querySelectorAll('.journal .why').length"),
-        0
-    );
+    let buttons =
+        "[...document.querySelectorAll('.journal .why')].map((el) => el.innerText).join()";
+    assert_eq!(stage.browser.tells(buttons), "Deny", "nothing to open");
     stage
         .browser
         .clicks("document.querySelector('.activity .more summary')");
@@ -3319,6 +3394,7 @@ fn a_session_that_ended_is_found_again_and_read_whole() {
         let did = gone.execs(data);
         did.push(1, "git status");
         did.push_verdict(1, "", "/usr/bin/curl", "deny");
+        did.push_verdict(1, "", "/usr/bin/jq", "allow");
         let unread = record_path(&fs_control_dir(data), gone.pid, gone.ticks);
         std::fs::create_dir_all(unread).unwrap();
         // The ones that run keep a record too.
@@ -3355,6 +3431,20 @@ fn a_session_that_ended_is_found_again_and_read_whole() {
     // A line of it is asked about for the app it ran.
     stage.browser.presses("Why? /usr/bin/curl");
     stage.browser.reads("no app is named agent any more");
+    stage.browser.presses("Close");
+    // There is no session left to give a rule to.
+    stage
+        .browser
+        .clicks("document.querySelector('.journal [aria-label=\"Deny /usr/bin/jq\"]')");
+    stage
+        .browser
+        .reads("No rule is offered for later launches: no app is named agent any more.");
+    assert_eq!(
+        stage.browser.tells(
+            "[...document.querySelectorAll('dialog button')].map((el) => el.innerText).join()"
+        ),
+        "Close"
+    );
     stage.browser.presses("Close");
     let before = stage.browser.tells(asked);
     stage

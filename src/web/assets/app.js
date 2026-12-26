@@ -2291,39 +2291,56 @@ async function showTraffic(row, about, of) {
 /** What became of what a line of the activity tells of, by its word. */
 const ENDINGS = { deny: "was refused", blocked: "was stopped", error: "failed" };
 
-/** Why `row` of the activity was refused, and what lets the same thing through: in its session
- * `about`, while it runs, and in the launches to come. `of` is the project and the app it ran. */
-async function showRefused(row, about, of) {
-  const { host, port, method, path } = row.about;
-  const to = host === undefined ? path : host ? `${host.includes(":") ? `[${host}]` : host}:${port}` : "A connection";
+/** What decides of the thing `row` of the activity tells of, and the rule that has it decided the
+ * other way: in its session `about`, while it runs, and in the launches to come. `of` is the project
+ * and the app it ran. `asks` is the call that finds the rule, `title` makes the heading out of what
+ * the line is about, and `says` tells its answer in paragraphs. */
+async function showDecided(row, about, of, { asks, allow, title, says }) {
+  const { kind, host, port, method, path } = row.about;
+  const program = kind === "program";
+  const to = program ? path : host ? `${host.includes(":") ? `[${host}]` : host}:${port}` : "A connection";
   const id = freshId();
   const { body, button, fill, close, open } = laterDialog(id, [
-    h("h2", { id }, `${to} ${ENDINGS[row.token] ?? "was refused"}`),
-    host !== undefined && method && h("p", { class: "mono" }, `${method === "WS" ? "WebSocket" : method} ${path ?? ""}`),
+    h("h2", { id }, title(to)),
+    !program && method && h("p", { class: "mono" }, `${method === "WS" ? "WebSocket" : method} ${path ?? ""}`),
   ]);
   fill(h("p", { class: "help" }, "Looking at the rules…"), h("div", { class: "row" }, close()));
   open();
 
   let said;
   try {
-    said = await call("refused", { ...row.about, project: of.project, app: of.app ?? null });
+    said = await call(asks, { ...row.about, project: of.project, app: of.app ?? null });
   } catch (e) {
     fill(unread(e.message), h("div", { class: "row" }, close()));
     return;
   }
-  const { why, rule, session } = said;
+  const { rule, session } = said;
   const running = sessionOf(about.pid, about.start);
+  const here = session && running;
   const give = async () => {
     $(".notice", body)?.remove();
     try {
-      const { note } = await call("give", { ...about, about: "network", verdict: "allow", rule: session });
-      toast(note ?? `This session allows ${to} from now on.`, Boolean(note));
+      const { note } = await call("give", { ...about, about: program ? "programs" : "network", verdict: allow ? "allow" : "deny", rule: session });
+      toast(note ?? `This session ${allow ? "allows" : "denies"} ${to} from now on.`, Boolean(note));
     } catch (e) {
       $(".row", body).before(unread(e.message));
       return false;
     }
   };
-  const says = () => {
+  fill(
+    says({ ...said, running, program }),
+    rule?.text !== undefined && ruleShown(rule),
+    here && (rule?.text === undefined || session !== rule.rule) && h("p", { class: "help" }, "The rule its session would be given is ", h("code", {}, session), "."),
+    h("div", { class: "row" }, close(),
+      here && button(allow ? "Allow in this session" : "Deny in this session", give),
+      rule?.at && button(goLabel(rule.at), () => goAbout(rule.at, of.project), true),
+      rule?.text !== undefined && button("Save the rule", () => saveRule(rule, { to, allow }), true)),
+  );
+}
+
+/** Why `row` was refused, and what lets the same thing through. */
+const showRefused = (row, about, of) => {
+  const lets = (rule) => {
     if (!rule) {
       return { blocked: "A guard of sbx stopped it, whatever the rules allow. No rule lets it through.", error: "The rules let it through: it failed on its way." }[row.token] ?? "No rule of the network settings changes that.";
     }
@@ -2331,17 +2348,33 @@ async function showRefused(row, about, of) {
     if (rule.why) return coded(`No rule is offered: ${rule.why}.`);
     return `This rule has the later launches of ${of.name} let it through.`;
   };
-  fill(
-    h("p", {}, coded(`${why[0].toUpperCase()}${why.slice(1).replace(/\.$/, "")}.`)),
-    h("p", {}, says()),
-    rule?.text !== undefined && ruleShown(rule),
-    session && running && (rule?.text === undefined || session !== rule.rule) && h("p", { class: "help" }, "The rule its session would be given is ", h("code", {}, session), "."),
-    h("div", { class: "row" }, close(),
-      session && running && button("Allow in this session", give),
-      rule?.at && button(goLabel(rule.at), () => goAbout(rule.at, of.project), true),
-      rule?.text !== undefined && button("Save the rule", () => saveRule(rule, { to, allow: true }), true)),
-  );
-}
+  return showDecided(row, about, of, {
+    asks: "refused", allow: true,
+    title: (to) => `${to} ${ENDINGS[row.token] ?? "was refused"}`,
+    says: ({ why, rule }) => [
+      h("p", {}, coded(`${why[0].toUpperCase()}${why.slice(1).replace(/\.$/, "")}.`)),
+      h("p", {}, lets(rule)),
+    ],
+  });
+};
+
+/** What denies from now on what `row` tells was let through. */
+const showAllowed = (row, about, of) => {
+  const later = (rule) => {
+    if (rule.already) return "The settings deny it as they are. Its session was started with others, or was given a rule of its own.";
+    if (rule.why) return coded(`No rule is offered for later launches: ${rule.why}.`);
+    return `The rule below has the later launches of ${of.name} deny it.`;
+  };
+  return showDecided(row, about, of, {
+    asks: "block", allow: false,
+    title: (to) => `Deny ${to}?`,
+    says: ({ rule, session, running, program }) => [
+      h("p", {}, program ? "A rule for it names this file alone: a copy of it elsewhere still starts." : "A rule for it covers the whole address on this port, whatever the method or the path."),
+      session && running && h("p", {}, `Its session denies the next ${program ? "start" : "request"}, and what is already ${program ? "running" : "open"} goes on. The rule can be taken back on the Sessions page.`),
+      h("p", {}, later(rule)),
+    ],
+  });
+};
 
 function parkedCard(first) {
   let parked = first;
@@ -3029,11 +3062,13 @@ function drawActivity() {
     const line = h("div", { "data-feed": row.feed, "data-tone": row.tone },
       h("time", { datetime: at.toISOString() }, h("i", {}, at.toLocaleDateString([], { day: "numeric", month: "short" }), " "), at.toLocaleTimeString([], { hourCycle: "h23" })),
       h("span", {}, FEEDS[row.feed] ?? row.feed), h("b", {}, row.token), h("span", { class: "what" }, row.subject));
-    // The button is no part of what the line says.
+    // The buttons are no part of what the line says.
     const says = line.textContent;
-    const button = (label, does) => $(".what", line).append(" ", h("button", { class: "why", type: "button", "aria-label": `${label} ${row.subject}`, onclick: does }, label));
-    if (row.about) button("Why?", () => showRefused(row, { pid, start }, whose()));
-    const open = () => button("Open", () => showTraffic(row, { pid, start }, whose()));
+    const acts = h("span", {});
+    const button = (label, shows, kind) => [" ", h("button", { class: kind ?? "why", type: "button", "aria-label": `${label} ${row.subject}`, onclick: () => shows(row, { pid, start }, whose()) }, label)];
+    if (row.about) acts.append(...(row.tone === "refused" ? button("Why?", showRefused) : button("Deny", showAllowed, "why aside")));
+    $(".what", line).append(acts);
+    const open = () => acts.prepend(...button("Open", showTraffic));
     if (row.opens && keeps) open();
     else if (row.opens && keeps === undefined) unopened.push(open);
     return Object.assign(line, { at: row.at, says });

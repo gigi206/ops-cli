@@ -24,7 +24,7 @@ use crate::diag;
 use crate::proc_policy::{ProcMode, ProcPolicy, Verdict};
 use crate::sandbox::control::Proto;
 use crate::sandbox::netlearn::{decision, settles};
-use crate::sandbox::rule_destination;
+use crate::sandbox::{builtin_allow_rules, rule_destination, union_with_builtin};
 use crate::session::Session;
 use crate::trust::{ConfigRead, TrustState};
 
@@ -139,7 +139,7 @@ fn planned(launches: &Launches, allow: bool, asked: &Asked) -> Result<Json, Unsa
             diag::visible(name)
         )));
     }
-    let now = launched(layers.clone(), app);
+    let now = at_launch(layers.clone(), app);
     if let Some(stop) = now.refusals.first() {
         return Err(Unsaved::because(format!("a launch there stops: {stop}")));
     }
@@ -163,7 +163,7 @@ fn planned(launches: &Launches, allow: bool, asked: &Asked) -> Result<Json, Unsa
                 continue;
             }
         };
-        let after = launched(over(&text)?, app);
+        let after = at_launch(over(&text)?, app);
         if !asked.decided(&after, allow) || !asked.keeps(&now, &after) {
             continue;
         }
@@ -184,6 +184,16 @@ fn planned(launches: &Launches, allow: bool, asked: &Asked) -> Result<Json, Unsa
         return Ok(plan);
     }
     Err(asked.unsaved(&layers, &now, app, allow, refused))
+}
+
+/// What a launch of `app` runs under, with the addresses sbx opens by itself, which only a `deny`
+/// closes.
+fn at_launch(layers: Resolved, app: Option<&str>) -> Resolved {
+    let mut policy = launched(layers, app);
+    if let NetworkPolicy::Allowlist(egress) = &mut policy.network {
+        **egress = union_with_builtin((**egress).clone());
+    }
+    policy
 }
 
 impl Asked {
@@ -310,6 +320,18 @@ impl Asked {
                  of its own, or the configuration changed since. A launch started with `{flag}` \
                  does not read this rule."
             ));
+        }
+        let own = |by: String| {
+            builtin_allow_rules()
+                .iter()
+                .any(|own| own.to_string() == by)
+        };
+        if self.allowed_by(now).is_some_and(own) {
+            notes.push(
+                "sbx opens this address by itself, for the tools it installs. What it gets there \
+                 can no longer be installed."
+                    .into(),
+            );
         }
         if rule.starts_with("{*} ") {
             notes.push(
@@ -569,6 +591,34 @@ mod tests {
         }
         let text = std::fs::read_to_string(desk.config()).unwrap();
         assert!(text.contains("# kept"), "{text}");
+    }
+
+    /// The addresses sbx opens by itself are open to a launch whatever its config lists, until a `deny`
+    /// closes one, which costs what is installed from there.
+    #[test]
+    fn an_address_sbx_opens_by_itself_is_let_through_until_it_is_denied() {
+        let desk = Desk::new();
+        desk.approved("network = \"deny\"\n");
+        let to = |host: &str| Asked::Requests {
+            proto: Proto::Https,
+            host: host.into(),
+            port: 443,
+            each: vec![("GET".into(), "/".into())],
+        };
+        let open = desk.plan(None, true, &to("github.com"));
+        assert_eq!(open["already"], true, "{open}");
+        let shut = desk.plan(None, true, &to("api.test"));
+        assert_eq!(shut["rule"], "api.test", "{shut}");
+
+        let plan = desk.plan(None, false, &to("github.com"));
+        assert_eq!(plan["rule"], "github.com", "{plan}");
+        assert!(
+            plan["notes"].to_string().contains("no longer be installed"),
+            "{plan}"
+        );
+        assert_eq!(desk.save(&plan).0, 200);
+        let closed = desk.plan(None, false, &to("github.com"));
+        assert_eq!(closed, json!({ "already": true }));
     }
 
     #[test]

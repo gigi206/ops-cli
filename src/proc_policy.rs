@@ -1780,6 +1780,11 @@ mod tests {
             base.decide_chain(&[], "/bin/curl", &one("curl"), &[]),
             Verdict::Deny
         );
+        // A deny given to the session wins over an allow it was given too.
+        assert_eq!(
+            base.decide_chain(&[], "/bin/wget", &one("wget"), &one("wget")),
+            Verdict::Deny
+        );
         // Under ask, an overlay allow un-parks an otherwise-unmatched target.
         let ask = policy(ProcMode::Ask, &[], &[]);
         assert_eq!(ask.decide(&[], "/bin/node"), Verdict::Ask);

@@ -1,15 +1,18 @@
-//! Why a session was refused something, and the rule that would let it through.
+//! Why a session was refused something, and the rule that would let it through; or, of something
+//! it was let do, the rule that would refuse it.
 //!
 //! A line of the activity that says so comes with what a rule is made of ([`told`]), and the page
-//! gives that back when the person asks about the line ([`about`]). Nothing is written, and the
-//! session is not asked: the rule is laid as the one of an answer is ([`always`]), for the person to
-//! read before it is saved.
+//! gives that back when the person asks about the line ([`about`], [`block`]). Nothing is written,
+//! and the session is not asked: the rule is laid as the one of an answer is ([`always`]), for the
+//! person to read before it is saved.
 //!
 //! A rule is offered for what the rules of the project decide, and for nothing else. No rule lets
 //! through what a guard stopped. What a task or a build asked for is declared with it, and a rule of
 //! the project would open to the sandbox what nobody asked about the sandbox. The programs a task
 //! runs are never among the lines: each run of one keeps a log of its own, which its session does
 //! not serve or record.
+
+use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
@@ -39,10 +42,15 @@ const BY_RULE: &str = "denied-by-rule";
 /// since, and asks about the next one otherwise.
 const ASKED: &str = "asked-denied";
 
-/// What the page gives back to ask about `row`, for a request or a program that was refused.
+/// What the page gives back to ask about `row`, for a request or a program that was refused, or
+/// that was let through and that a rule can refuse.
 pub(super) fn told(row: &Row) -> Json {
     match &row.about {
-        _ if row.tone() != Tone::Refused => Json::Null,
+        Some(of) if row.tone() == Tone::Let && deniable(of) => {}
+        _ if row.tone() == Tone::Refused => {}
+        _ => return Json::Null,
+    }
+    match &row.about {
         Some(About::Request(of)) => json!({
             "kind": "request",
             "host": of.host,
@@ -60,13 +68,36 @@ pub(super) fn told(row: &Row) -> Json {
     }
 }
 
-/// What a session was refused, as [`told`] gave it, and the launches a rule for it is for.
+/// Whether a rule of the project can refuse what the sandbox was let do.
+fn deniable(of: &About) -> bool {
+    match of {
+        About::Request(of) => {
+            matches!(of.proto, Proto::Https | Proto::Http)
+                && of.plane == Plane::Agent
+                && is_request_host(&of.host)
+        }
+        About::Program(of) => rule_for(&of.command, ProcGranularity::Path).is_ok(),
+    }
+}
+
+/// What a session was refused or let do, as [`told`] gave it, and the launches a rule for it is for.
 #[derive(Deserialize)]
-pub(super) struct Refused {
+pub(super) struct Decided {
     project: String,
     app: Option<String>,
     #[serde(flatten)]
     what: What,
+}
+
+impl Decided {
+    /// The launches a rule for it is for, those of `project`.
+    fn launches<'a>(&'a self, project: &'a Path) -> Launches<'a> {
+        Launches {
+            project,
+            app: self.app.as_deref(),
+            asked: false,
+        }
+    }
 }
 
 /// The request or the program a line is about.
@@ -87,86 +118,118 @@ enum What {
     },
 }
 
+impl What {
+    /// What a rule for this is made of, or, where the rules of the project have none for it, what the
+    /// page is told in its place.
+    fn asked(&self) -> Result<Asked, Json> {
+        let (host, port, proto, method, path, plane) = match self {
+            What::Request {
+                host,
+                port,
+                proto,
+                method,
+                path,
+                plane,
+                ..
+            } => (host, *port, proto, method, path, plane),
+            What::Program { path } => {
+                let rule = rule_for(path, ProcGranularity::Path).map_err(|no| always::none(&no))?;
+                return Ok(Asked::Program {
+                    path: path.clone(),
+                    rule: rule.to_string(),
+                });
+            }
+        };
+        let proto = Proto::parse(proto);
+        if !matches!(proto, Proto::Https | Proto::Http) {
+            return Err(Json::Null);
+        }
+        let (not_its_own, section) = match Plane::parse(plane.as_deref().unwrap_or_default()) {
+            Plane::Agent => ("", ""),
+            Plane::Task => (
+                "one of its tasks asked for it, and what a task reaches is set with the task",
+                "tasks",
+            ),
+            Plane::Build => (
+                "it was asked for while its image was built, and a rule would apply to the sandbox \
+                 as well",
+                "network",
+            ),
+            Plane::Unknown => (
+                "its session does not say whether the sandbox asked for it, or one of its tasks",
+                "network",
+            ),
+        };
+        if !not_its_own.is_empty() {
+            return Err(always::none_but_at(not_its_own, section));
+        }
+        if !is_request_host(host) {
+            return Err(always::none("no rule can name its host"));
+        }
+        let each = vec![(
+            method.clone().unwrap_or_default(),
+            path.clone().unwrap_or_else(|| "/".into()),
+        )];
+        Ok(Asked::Requests {
+            proto,
+            host: host.clone(),
+            port,
+            each,
+        })
+    }
+}
+
 /// Why it was refused, the rule that has later launches let it through, and the one that has its
 /// session do so, where there are any.
-pub(super) fn about(args: &Refused) -> Answer {
+pub(super) fn about(args: &Decided) -> Answer {
     let project = project_dir(&args.project)?;
-    let launches = Launches {
-        project: &project,
-        app: args.app.as_deref(),
-        asked: false,
-    };
-    let (why, asked, given) = match &args.what {
-        What::Request {
-            host,
-            port,
-            proto,
-            method,
-            path,
-            reason,
-            plane,
-        } => {
-            let why = reason_in_words(reason);
-            let alone = |rule| Ok(json!({ "why": why, "rule": rule, "session": null }));
-            let proto = Proto::parse(proto);
-            if !RULED.contains(&reason.as_str()) || !matches!(proto, Proto::Https | Proto::Http) {
-                return alone(Json::Null);
-            }
-            let (not_its_own, section) = match Plane::parse(plane.as_deref().unwrap_or_default()) {
-                Plane::Agent => ("", ""),
-                Plane::Task => (
-                    "one of its tasks asked for it, and what a task reaches is set with the task",
-                    "tasks",
-                ),
-                Plane::Build => (
-                    "it was asked for while its image was built, and a rule would open it to the \
-                     sandbox as well",
-                    "network",
-                ),
-                Plane::Unknown => (
-                    "its session does not say whether the sandbox asked for it, or one of its tasks",
-                    "network",
-                ),
-            };
-            if !not_its_own.is_empty() {
-                return alone(always::none_but_at(not_its_own, section));
-            }
-            if !is_request_host(host) {
-                return alone(always::none("no rule can name its host"));
-            }
-            let each = vec![(
-                method.clone().unwrap_or_default(),
-                path.clone().unwrap_or_else(|| "/".into()),
-            )];
-            let asked = Asked::Requests {
-                proto,
-                host: host.clone(),
-                port: *port,
-                each,
-            };
-            (why, asked, reason != BY_RULE && reason != ASKED)
-        }
+    let (why, ruled, given) = match &args.what {
+        What::Request { reason, .. } => (
+            reason_in_words(reason),
+            RULED.contains(&reason.as_str()),
+            reason != BY_RULE && reason != ASKED,
+        ),
         // One is refused by a `deny` rule alone, which no rule given to the session beats.
-        What::Program { path } => {
+        What::Program { .. } => {
             let why = "the program rules of its session do not let it start";
-            let rule = match rule_for(path, ProcGranularity::Path) {
-                Ok(rule) => rule.to_string(),
-                Err(no) => {
-                    let rule = always::none(&no);
-                    return Ok(json!({ "why": why, "rule": rule, "session": null }));
-                }
-            };
-            let path = path.clone();
-            (why, Asked::Program { path, rule }, false)
+            (why, true, false)
         }
     };
-    let rule = always::plan(&launches, true, &asked);
+    let asked = match ruled {
+        true => args.what.asked(),
+        false => Err(Json::Null),
+    };
+    let asked = match asked {
+        Ok(asked) => asked,
+        Err(rule) => return Ok(json!({ "why": why, "rule": rule, "session": null })),
+    };
+    let rule = always::plan(&args.launches(&project), true, &asked);
     // The one that is written reads the methods the same way in the session, and so does the one
     // that lets the later launches through already.
     let given = (given && rule["by"].is_null())
         .then(|| rule["rule"].as_str().map(str::to_string))
         .map(|written| written.or_else(|| asked.rules(true).last()));
     Ok(json!({ "why": why, "rule": rule, "session": given }))
+}
+
+/// The rule that has later launches refuse what the session was let do, and the one that has its
+/// session refuse it from then on: a `deny` wins over whatever let it through.
+pub(super) fn block(args: &Decided) -> Answer {
+    let project = project_dir(&args.project)?;
+    let mut asked = match args.what.asked() {
+        Ok(asked) => asked,
+        Err(rule) => return Ok(json!({ "rule": rule, "session": null })),
+    };
+    // The rule is for the address: launches that would refuse this method alone, and still read
+    // there, are not told to refuse it already.
+    if let Asked::Requests { each, .. } = &mut asked {
+        let read = each.iter().map(|(_, path)| ("GET".into(), path.clone()));
+        each.extend(read.collect::<Vec<_>>());
+    }
+    Ok(json!({
+        "rule": always::plan(&args.launches(&project), false, &asked),
+        "session": asked.rules(false).last(),
+    }))
 }
 
 #[cfg(test)]
@@ -176,16 +239,34 @@ mod tests {
     use super::*;
     use crate::sandbox::control::{HttpVer, LogVerdict, RpcKind};
 
-    /// The line of a request of `method` to `api.test`, as the page has it.
+    /// The line of a request of `method` to `api.test` that was refused, as the page has it.
     fn request(proto: Proto, port: u16, method: &str, reason: &str, plane: Plane) -> Json {
-        let machine = Machine::new();
         let verdict = match RULED.contains(&reason) {
             true => LogVerdict::Deny,
             false => LogVerdict::Blocked,
         };
+        logged("api.test", verdict, proto, port, method, reason, plane)
+    }
+
+    /// The line of one to `host` that was let through.
+    fn passed(host: &str, proto: Proto, port: u16, method: &str, plane: Plane) -> Json {
+        let allow = LogVerdict::Allow;
+        logged(host, allow, proto, port, method, "allowed", plane)
+    }
+
+    fn logged(
+        host: &str,
+        verdict: LogVerdict,
+        proto: Proto,
+        port: u16,
+        method: &str,
+        reason: &str,
+        plane: Plane,
+    ) -> Json {
+        let machine = Machine::new();
         machine.log.push(
             false,
-            "api.test",
+            host,
             port,
             Some(method),
             Some("/v1"),
@@ -213,6 +294,22 @@ mod tests {
             let mut args = about.clone();
             args["app"] = json!(app);
             self.get("refused", args)
+        }
+
+        /// What refuses `about`, which was let through.
+        fn block(&self, app: Option<&str>, about: &Json) -> Json {
+            let mut args = about.clone();
+            args["app"] = json!(app);
+            self.get("block", args)
+        }
+
+        /// Save the rule that was `said`, as the page does.
+        fn saves(&self, said: &Json) {
+            let write = json!({
+                "target": { "kind": "project" }, "base": said["rule"]["base"],
+                "text": said["rule"]["text"], "trust": true,
+            });
+            assert_eq!(self.call("apply", write).0, 200, "{said}");
         }
     }
 
@@ -275,11 +372,7 @@ mod tests {
                 !said["rule"]["notes"].to_string().contains("does not ask"),
                 "the rules refuse, and are not said to have to ask: {said}"
             );
-            let write = json!({
-                "target": { "kind": "project" }, "base": said["rule"]["base"],
-                "text": said["rule"]["text"], "trust": true,
-            });
-            assert_eq!(desk.call("apply", write).0, 200);
+            desk.saves(&said);
             let now = desk.refused(None, &about);
             let written = crate::allowlist::classify(rule).unwrap().to_string();
             let already = json!({ "already": true, "rule": written });
@@ -422,12 +515,140 @@ mod tests {
         }
     }
 
+    /// The rule covers the whole of the address, whatever let the request through, and later launches
+    /// refuse it once it is written.
     #[test]
-    fn only_a_line_that_says_something_was_refused_can_be_asked_about() {
+    fn what_was_let_through_comes_with_the_rule_that_refuses_it() {
+        let lets = |rule: &str| format!("[network]\nmode = \"deny\"\nallow = [\"{rule}\"]\n");
+        let any = "[network]\nmode = \"allow\"\ndeny = [\"evil.test\"]\n".to_string();
+        let (https, http) = (Proto::Https, Proto::Http);
+        for (host, proto, port, method, under, rule) in [
+            ("api.test", https, 443, "GET", lets("api.test"), "api.test"),
+            (
+                "api.test",
+                https,
+                8443,
+                "POST",
+                lets("*.test:*"),
+                "api.test:8443",
+            ),
+            (
+                "api.test",
+                http,
+                80,
+                "GET",
+                lets("http://api.test"),
+                "http://api.test",
+            ),
+            (
+                "api.test",
+                https,
+                443,
+                "WS",
+                lets("{WS} api.test"),
+                "api.test",
+            ),
+            ("api.test", https, 443, "GET", any, "api.test"),
+            // One sbx opens by itself, which no `allow` names.
+            (
+                "github.com",
+                https,
+                443,
+                "GET",
+                lets("api.test"),
+                "github.com",
+            ),
+        ] {
+            let desk = Desk::new();
+            desk.approved(&under);
+            let about = passed(host, proto, port, method, Plane::Agent);
+            let said = desk.block(None, &about);
+            assert_eq!(said["rule"]["rule"], rule, "{under}: {said}");
+            assert_eq!(said["session"], rule, "{said}");
+            assert_eq!(said["rule"]["stops"], json!([]), "{said}");
+            desk.saves(&said);
+            let now = desk.block(None, &about);
+            assert_eq!(now["rule"], json!({ "already": true }), "{under}: {now}");
+            // Its session keeps the rules it was started with.
+            assert_eq!(now["session"], rule, "{now}");
+        }
+    }
+
+    #[test]
+    fn a_program_that_was_let_start_comes_with_the_rule_that_refuses_it() {
         let machine = Machine::new();
         machine.execs.push_verdict(1, "", "/usr/bin/jq", "allow");
-        assert_eq!(line(&machine)["about"], Json::Null);
-        machine.execs.push(1, "jq .");
-        assert_eq!(line(&machine)["about"], Json::Null);
+        let about = line(&machine)["about"].clone();
+        let desk = Desk::new();
+        desk.approved("[proc]\nmode = \"ask\"\nallow = [\"jq\"]\n");
+        let said = desk.block(None, &about);
+        assert_eq!(said["rule"]["rule"], "/usr/bin/jq", "{said}");
+        assert_eq!(said["session"], "/usr/bin/jq", "{said}");
+        desk.saves(&said);
+        let now = desk.block(None, &about);
+        assert_eq!(now["rule"], json!({ "already": true }), "{now}");
+    }
+
+    /// The rule is written for the app alone, which keeps the ones of its own file. Without a rule for
+    /// later launches there is still the one for the session.
+    #[test]
+    fn what_an_app_was_let_do_is_refused_to_that_app() {
+        let desk = Desk::new();
+        desk.write_global(
+            "apps/demo.toml",
+            "cmd = \"demo\"\n[network]\nmode = \"deny\"\nallow = [\"api.test\"]\n",
+        );
+        desk.approved("[network]\nmode = \"deny\"\n");
+        // Its rule opens the address to `GET` and `HEAD` alone, and the session had one of its own.
+        let about = passed("api.test", Proto::Https, 443, "POST", Plane::Agent);
+        let said = desk.block(Some("demo"), &about);
+        let table = json!({ "demo": { "network": { "deny": ["api.test"] } } });
+        assert_eq!(said["rule"]["value"]["app"], table, "{said}");
+        desk.saves(&said);
+        let now = desk.block(Some("demo"), &about);
+        assert_eq!(now["rule"], json!({ "already": true }), "{now}");
+
+        let gone = desk.block(Some("gone"), &about);
+        let why = gone["rule"]["why"].as_str().unwrap();
+        assert!(why.contains("no app is named `gone`"), "{why}");
+        assert_eq!(gone["session"], "api.test", "{gone}");
+    }
+
+    /// A line is asked about when a rule of the project decides of what it tells.
+    #[test]
+    fn only_what_a_rule_decides_of_can_be_asked_about() {
+        for (command, verdict, asked) in [
+            ("/usr/bin/jq", "allow", true),
+            // A loader is listed with the program it was to run, which is the name of no file.
+            ("/lib/ld.so /usr/bin/jq", "allow", false),
+            ("/usr/bin/jq", "observe", false),
+            ("/lib/ld.so /usr/bin/jq", "deny", true),
+        ] {
+            let machine = Machine::new();
+            machine.execs.push_verdict(1, "", command, verdict);
+            let about = &line(&machine)["about"];
+            assert_eq!(!about.is_null(), asked, "{command} {verdict}: {about}");
+        }
+        for (host, proto, plane, asked) in [
+            ("api.test", Proto::Https, Plane::Agent, true),
+            ("api.test", Proto::Http, Plane::Agent, true),
+            ("api.test", Proto::Tcp, Plane::Agent, false),
+            ("api.test", Proto::Https, Plane::Task, false),
+            ("api.test", Proto::Https, Plane::Build, false),
+            ("api.test", Proto::Https, Plane::Unknown, false),
+            ("*.test", Proto::Https, Plane::Agent, false),
+        ] {
+            let about = passed(host, proto, 443, "GET", plane);
+            let of = (host, proto.as_str(), plane.as_wire());
+            assert_eq!(!about.is_null(), asked, "{of:?}: {about}");
+        }
+        // The page has none of these to send, and one that is sent gets no rule.
+        let desk = Desk::new();
+        desk.approved(REFUSES);
+        let mut about = passed("api.test", Proto::Https, 443, "GET", Plane::Agent);
+        about["plane"] = json!(Plane::Task.as_wire());
+        let said = desk.block(None, &about);
+        assert!(said["rule"]["text"].is_null(), "{said}");
+        assert_eq!(said["session"], Json::Null, "{said}");
     }
 }

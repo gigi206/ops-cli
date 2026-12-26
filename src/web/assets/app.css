@@ -592,6 +592,11 @@ textarea.grows { min-height: 0; field-sizing: content; max-height: 16rem; }
 .journal > .gap, .journal .rest { color: var(--stone-string); }
 .journal .why { border: 0; margin: 0 0 0 0.3rem; padding: 0 0.2rem; background: none; color: var(--stone-ink); font: inherit; text-decoration: underline; text-underline-offset: 0.2em; cursor: pointer; }
 .journal .why:hover { text-decoration-thickness: 2px; }
+/* What can be done about a line that calls for nothing shows on the line under the pointer or the keyboard. */
+@media not (pointer: coarse) {
+  .journal .aside { opacity: 0; }
+  .journal > :is(:hover, :focus-within) .aside { opacity: 1; }
+}
 .journal:not([data-empty=""])::after { content: attr(data-empty); display: block; padding: 0 1.1rem; color: var(--stone-muted); }
 .journal.printed { width: 100%; max-height: 16rem; }
 .journal > [data-here] { background: var(--stone-raised); box-shadow: inset 3px 0 var(--stone-ink); }
