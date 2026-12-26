@@ -1845,8 +1845,8 @@ mod fixture_root_tests {
             ("session_logs.rs", 1, NEITHER),
             (
                 "web.rs",
-                2,
-                "both run through the suite's `in_terminal`, which sets the global config and the \
+                3,
+                "each runs through the suite's `in_terminal`, which sets the global config and the \
                  trust store, one of them handed to `bash` with that environment",
             ),
         ];

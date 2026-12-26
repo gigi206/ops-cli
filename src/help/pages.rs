@@ -1628,11 +1628,11 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "--port <port>",
-                "the port to listen on, 1 to 65535 (default: one that is free)",
+                "the port to listen on, 1 to 65535, but for the few no browser opens (default: one that is free)",
             ),
             ("--no-open", "print the link without opening a browser"),
         ],
-        details: "Serves a page on 127.0.0.1 for as long as the command runs, prints the link to it\n\
+        details: "Serves a page on this machine for as long as the command runs, prints the link to it\n\
             and opens it in the desktop's browser; Ctrl-C stops it, and nothing listens\n\
             otherwise. It opens on the project of the current directory.\n\n\
             Every setting of the project, of the global config, of the apps, the bundles and\n\

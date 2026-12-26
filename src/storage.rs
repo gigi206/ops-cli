@@ -2446,6 +2446,14 @@ fn is_remote_session(
     ssh_connection.is_some() || ssh_tty.is_some()
 }
 
+/// [`is_remote_session`], of the session this process was started in.
+pub(crate) fn in_remote_session() -> bool {
+    is_remote_session(
+        std::env::var_os("SSH_CONNECTION").as_deref(),
+        std::env::var_os("SSH_TTY").as_deref(),
+    )
+}
+
 /// Whether the kernel offers loop devices, which a volume is attached to.
 fn has_loop_control() -> bool {
     Path::new("/dev/loop-control").exists()
@@ -2495,10 +2503,7 @@ impl Preflight {
             shares_blocks: matches!(host_fs, Some(FsKind::Other(_)))
                 .then(|| base.and_then(crate::sandbox::reflink_verdict))
                 .flatten(),
-            remote_session: is_remote_session(
-                std::env::var_os("SSH_CONNECTION").as_deref(),
-                std::env::var_os("SSH_TTY").as_deref(),
-            ),
+            remote_session: in_remote_session(),
         }
     }
 

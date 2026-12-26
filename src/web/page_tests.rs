@@ -107,14 +107,9 @@ impl Stage {
             _ => desk.data_dir(),
         };
         let kept = Kept::under(base, written, lacks);
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let console = Arc::new(Console {
-            gate: Gate::new(listener.local_addr().unwrap().port()),
-            project: desk.project(),
-            state: api::State::starting_with(Some(data), "/bin/sh".into()).keeping(kept),
-            answering: AtomicUsize::new(0),
-            stranger_told: AtomicBool::new(false),
-        });
+        let (listener, at) = address::listen(0).unwrap();
+        let state = api::State::starting_with(Some(data), "/bin/sh".into()).keeping(kept);
+        let console = Arc::new(Console::new(Gate::new(at), desk.project(), state, true));
         let address = link(&console.gate).unwrap();
         // It ends with the process: a listener has no end of its own.
         std::thread::spawn(move || {
@@ -123,7 +118,7 @@ impl Stage {
             }
         });
         let profile = TmpDir::new();
-        let mut browser = Browser::start(&exe, profile.path());
+        let mut browser = Browser::start(&exe, profile.path(), &address);
         browser.opens(&address);
         browser.settles();
         Some(Stage {
@@ -1374,6 +1369,13 @@ fn a_terminal_gives_a_program_the_forms_it_asks_for() {
         return;
     };
     stage.starts("modes");
+    // A browser lets a page copy where it takes the address for one of this machine.
+    assert_eq!(
+        stage
+            .browser
+            .tells("isSecureContext && 'clipboard' in navigator"),
+        true
+    );
     stage.browser.press("ArrowUp");
     stage.reads("ready ^[OA");
     // The mark that ends what is pasted is not taken from what is pasted.

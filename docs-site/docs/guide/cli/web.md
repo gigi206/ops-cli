@@ -8,19 +8,19 @@ description: "The configuration, the checks, the upgrades, the storage, the plug
 sbx web [--port <port>] [--no-open]
 ```
 
-Start the web console: a page served on `127.0.0.1` for as long as the command runs. It prints the
+Start the web console: a page served on this machine for as long as the command runs. It prints the
 link to the page and opens it in the desktop's browser. Ctrl-C stops it, and nothing listens the
 rest of the time. Put in the background of its terminal, it goes on answering, and reads Enter again
 once it is back in the foreground.
 
 | Option | Meaning |
 |---|---|
-| `--port <port>` | the port to listen on, 1 to 65535 (default: one that is free) |
+| `--port <port>` | the port to listen on, 1 to 65535, but for the [few no browser opens](https://fetch.spec.whatwg.org/#port-blocking) (default: one that is free) |
 | `--no-open` | print the link without opening a browser |
 
 ```console
 $ cd ~/code/shop && sbx web
-http://127.0.0.1:40613/#ticket=5b0e…
+http://127.92.140.7:40613/#ticket=5b0e…
 The link opens one session, and is good for two minutes. Ctrl-C stops the console.
 Press Enter for another link.
 ```
@@ -740,6 +740,11 @@ A loopback port is open to every program of the machine, so the console checks e
   terminal for another. The session lasts as long as the command and belongs to that browser tab.
 - The console answers at the exact address it printed, and to calls made by its own page, so a site
   open in the same browser cannot use it.
+- That address is drawn at random for each run, among those of this machine that start with `127`. A
+  browser keeps what a server left it by address and port, so a page another server had left there,
+  one published by [`forward`](../networking/forward) for instance, could open in place of the
+  console and take its ticket. What the browser keeps for the console, the theme you picked, is left
+  behind with the address.
 
 Whoever has that session can change your configuration, approve a project, start a command in a
 sandbox, run an upgrade, install a plugin and remove what `sbx` keeps, logins included, as you can
@@ -751,6 +756,12 @@ against it.
 
 The connection has to be made on this machine and by your user. A relay that opens it as another
 user, root included, is refused.
+
+Run in an ssh session, the console answers at `127.0.0.1`, where the browser of the other machine
+reaches it through a tunnel to the same port, such as `ssh -L 4711:127.0.0.1:4711` for
+`sbx web --port 4711`. The address is then the same at each run: give the console a port that
+nothing else was opened at in that browser. Where it says that the request head is too large, clear
+the cookies the browser keeps for `127.0.0.1`.
 
 ## See also
 

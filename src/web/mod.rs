@@ -5,6 +5,7 @@
 //! It is served by the command a person runs, for as long as it runs, on a loopback port, to that
 //! person alone ([`auth`]). Its page is built in, and loads nothing from anywhere else.
 
+mod address;
 mod always;
 mod api;
 mod auth;
@@ -34,10 +35,11 @@ mod told;
 mod traffic;
 mod trial;
 mod volume;
+mod waiting;
 mod written;
 
 use std::io::{BufRead as _, IsTerminal as _};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
@@ -45,19 +47,24 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use auth::{Client, Gate};
-use http::{Request, Response};
+use http::Response;
+use waiting::Waiting;
 
 use crate::diag;
+use crate::sandbox::ServedRequest;
 
-/// How many connections are answered at once. A browser opens a handful; what is past them is told
-/// to come back rather than given a thread.
-const CONNECTIONS_MAX: usize = 32;
+/// How many calls of a session are answered at once. A browser makes a handful; what is past them
+/// is told to come back.
+const CALLS_MAX: usize = 32;
 
 /// The stack of a thread that answers: it resolves a whole configuration, as the main thread does.
 const ANSWER_STACK: usize = 8 * 1024 * 1024;
 
 /// The call that exchanges a link's ticket for a session, made by a page that has none yet.
 const SIGN_IN: &str = "session";
+
+/// The most bytes its body holds, which anybody may send: a ticket, and its name.
+const SIGN_IN_MAX: u64 = 1024;
 
 /// The files the page is made of, by the path each is asked for at.
 const ASSETS: &[(&str, &str, &[u8])] = &[
@@ -104,38 +111,53 @@ struct Console {
     /// The directory the command was run from: the project the page opens on.
     project: PathBuf,
     state: api::State,
+    /// Whether Enter gives another link, which takes a terminal to press it in.
+    asked_again: bool,
+    /// The connections that no session has been shown on.
+    waiting: Waiting,
+    /// How many calls of a session are being answered.
     answering: AtomicUsize,
     /// Whether a connection of another user was already reported.
     stranger_told: AtomicBool,
 }
 
+impl Console {
+    fn new(gate: Gate, project: PathBuf, state: api::State, asked_again: bool) -> Self {
+        Console {
+            gate,
+            project,
+            state,
+            asked_again,
+            waiting: Waiting::default(),
+            answering: AtomicUsize::new(0),
+            stranger_told: AtomicBool::new(false),
+        }
+    }
+
+    /// What a person does for another link.
+    fn another_link(&self) -> &'static str {
+        if self.asked_again {
+            "press Enter in the terminal running `sbx web` for a new link"
+        } else {
+            "run `sbx web` again for a new link"
+        }
+    }
+}
+
 /// Serve the console on `port`, or on a free one for `0`, until the command is interrupted. The
 /// page opens on `project`, in a browser when `open` asks for one.
 pub(crate) fn serve(port: u16, open: bool, project: PathBuf) -> ExitCode {
-    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
-        Ok(listener) => listener,
-        Err(e) => {
-            diag::error(&format!("sbx: web: cannot listen on 127.0.0.1:{port}: {e}"));
+    let (listener, at) = match address::listen(port) {
+        Ok(listening) => listening,
+        Err((at, e)) => {
+            diag::error(&format!("sbx: web: cannot listen on {at}: {e}"));
             return ExitCode::FAILURE;
         }
     };
-    let port = match listener.local_addr() {
-        Ok(at) => at.port(),
-        Err(e) => {
-            diag::error(&format!("sbx: web: cannot tell the port: {e}"));
-            return ExitCode::FAILURE;
-        }
-    };
-    let console = Arc::new(Console {
-        gate: Gate::new(port),
-        project,
-        state: api::State::new(
-            crate::store::Layout::from_env().map(|layout| layout.data_dir().to_path_buf()),
-        )
-        .keeping(volume::Kept::here()),
-        answering: AtomicUsize::new(0),
-        stranger_told: AtomicBool::new(false),
-    });
+    let data = crate::store::Layout::from_env().map(|layout| layout.data_dir().to_path_buf());
+    let state = api::State::new(data).keeping(volume::Kept::here());
+    let asked_again = std::io::stdin().is_terminal();
+    let console = Arc::new(Console::new(Gate::new(at), project, state, asked_again));
     let Some(link) = link(&console.gate) else {
         diag::error("sbx: web: the system has no randomness to make a link from");
         return ExitCode::FAILURE;
@@ -144,7 +166,7 @@ pub(crate) fn serve(port: u16, open: bool, project: PathBuf) -> ExitCode {
     diag::hint(
         "The link opens one session, and is good for two minutes. Ctrl-C stops the console.",
     );
-    if std::io::stdin().is_terminal() {
+    if asked_again {
         diag::hint("Press Enter for another link.");
         let console = Arc::clone(&console);
         std::thread::spawn(move || links_on_demand(&console.gate));
@@ -165,11 +187,12 @@ fn link(gate: &Gate) -> Option<String> {
     Some(format!("{}/#ticket={ticket}", gate.origin()))
 }
 
-/// Print a link each time the person at the terminal presses Enter.
+/// Print a link each time the person at the terminal presses Enter, for as long as there is one.
 ///
 /// A job in the background of a terminal that reads it is stopped whole by `SIGTTIN`. Blocked in
 /// this thread, which alone reads, the signal has the read fail instead: the console goes on
-/// answering, and the terminal is read again once the job is in the foreground.
+/// answering, and the terminal is read again once the job is in the foreground. So is it once
+/// Ctrl-D was typed, which ends a read and not the terminal.
 fn links_on_demand(gate: &Gate) {
     // SAFETY: plain operations on a local signal set, and the mask changed is this thread's alone.
     unsafe {
@@ -178,17 +201,24 @@ fn links_on_demand(gate: &Gate) {
         libc::sigaddset(&mut set, libc::SIGTTIN);
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
     }
-    for line in std::io::stdin().lock().lines() {
-        match line {
-            Ok(_) => match link(gate) {
-                Some(link) => outln!("{link}"),
-                None => return,
-            },
-            Err(e) if e.raw_os_error() == Some(libc::EIO) && has_terminal() => {
-                std::thread::sleep(Duration::from_secs(1));
-            }
+    let mut typed = std::io::stdin().lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let ended = match typed.read_until(b'\n', &mut line) {
+            Ok(read) => read == 0,
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => true,
             Err(_) => return,
+        };
+        if ended {
+            if !has_terminal() {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
         }
+        let Some(link) = link(gate) else { return };
+        outln!("{link}");
     }
 }
 
@@ -217,30 +247,32 @@ fn open_in_browser(link: &str) {
     }
 }
 
-/// Answer `stream` on a thread of its own, or tell it to come back.
-fn take(console: &Arc<Console>, mut stream: TcpStream) {
-    if console.answering.fetch_add(1, Ordering::SeqCst) >= CONNECTIONS_MAX {
-        console.answering.fetch_sub(1, Ordering::SeqCst);
-        http::send(
-            &mut stream,
-            &Response::refusal(503, "the console is busy; try again"),
-        );
-        return;
-    }
+/// Answer `stream` on a thread of its own. It waits among the others until it shows a session.
+fn take(console: &Arc<Console>, stream: TcpStream) {
+    let stream = Arc::new(stream);
+    let turn = console.waiting.enter(&stream);
     let own = Arc::clone(console);
     let answering = std::thread::Builder::new()
         .stack_size(ANSWER_STACK)
         .spawn(move || {
-            let _place = Place(&own.answering);
-            answer(&own, &mut stream);
+            let mut turn = Some(own.waiting.held(turn));
+            answer(&own, &stream, &mut turn);
         });
     if answering.is_err() {
-        console.answering.fetch_sub(1, Ordering::SeqCst);
+        console.waiting.leave(turn);
     }
 }
 
-/// One of the [`CONNECTIONS_MAX`] places, given back when its thread ends, however it ends.
+/// One of the [`CALLS_MAX`] places, given back when its call is answered, however that ends.
 struct Place<'a>(&'a AtomicUsize);
+
+impl<'a> Place<'a> {
+    /// One of the places `answering` counts the taken ones of, or `None` when all are.
+    fn take(answering: &'a AtomicUsize) -> Option<Self> {
+        let place = Place(answering);
+        (answering.fetch_add(1, Ordering::SeqCst) < CALLS_MAX).then_some(place)
+    }
+}
 
 impl Drop for Place<'_> {
     fn drop(&mut self) {
@@ -248,65 +280,104 @@ impl Drop for Place<'_> {
     }
 }
 
-/// Answer the one request `stream` carries.
-fn answer(console: &Console, stream: &mut TcpStream) {
+/// What a request asks for, told from its head alone.
+enum Asked {
+    /// One of the files of the page.
+    Page(Response),
+    /// A session, for the ticket in its body.
+    Session,
+    /// The call of this name, which a session makes.
+    Call(String),
+}
+
+/// Answer the one request `stream` carries. It gives its `turn` among those that wait back once it
+/// is known to be made by a session, and holds it to the end otherwise.
+fn answer(console: &Console, stream: &TcpStream, turn: &mut Option<waiting::Turn<'_>>) {
     let client = Gate::client_of(stream);
     if !client.is_served() {
         if client == Client::Stranger && !console.stranger_told.swap(true, Ordering::SeqCst) {
             diag::warn("web: refused a connection that this user did not open");
         }
-        http::send(
-            stream,
-            &Response::refusal(403, "this console answers the user who started it"),
-        );
-        return;
+        let refusal = Response::refusal(403, "this console answers the user who started it");
+        return http::refuse(stream, &refusal);
     }
-    let response = match http::read_request(stream) {
-        Ok(Some(request)) => route(console, &request),
+    let arriving = match http::read_head(stream) {
+        Ok(Some(arriving)) => arriving,
         Ok(None) => return,
-        Err(refused) => refused,
+        Err(refusal) => return http::refuse(stream, &refusal),
     };
-    http::send(stream, &response);
+    let asked = match asked(console, &arriving.head) {
+        Ok(asked) => asked,
+        Err(refusal) => return http::refuse(stream, &refusal),
+    };
+    let (most, _place) = match asked {
+        Asked::Page(_) => (0, None),
+        Asked::Session => (SIGN_IN_MAX, None),
+        Asked::Call(_) => {
+            let Some(place) = Place::take(&console.answering) else {
+                let refusal = Response::refusal(503, "the console is busy; try again");
+                return http::refuse(stream, &refusal);
+            };
+            *turn = None;
+            (http::BODY_MAX, Some(place))
+        }
+    };
+    match http::read_body(stream, arriving, most) {
+        Ok(body) => http::send(stream, &answered(console, asked, &body)),
+        Err(refusal) => http::refuse(stream, &refusal),
+    }
 }
 
-/// The answer to `request`, once it is known to come from this user.
-fn route(console: &Console, request: &Request) -> Response {
-    let head = &request.head;
+/// What the request of `head` asks for, once it is known to come from this user, or why it is not
+/// answered. None of its body is read for it.
+fn asked(console: &Console, head: &ServedRequest) -> Result<Asked, Response> {
     if !console.gate.is_addressed(head) {
-        return Response::refusal(
+        return Err(Response::refusal(
             403,
             &format!("this console answers at {} only", console.gate.origin()),
-        );
+        ));
     }
     let Some(call) = head.target.strip_prefix("/api/") else {
         let Some((_, kind, body)) = ASSETS.iter().find(|(path, ..)| *path == head.target) else {
-            return Response::refusal(404, "there is nothing at this address");
+            return Err(Response::refusal(404, "there is nothing at this address"));
         };
         return match head.method.as_str() {
-            "GET" => Response::of(200, kind, *body),
-            _ => Response::refusal(405, "a page is read with GET"),
+            "GET" => Ok(Asked::Page(Response::of(200, kind, *body))),
+            _ => Err(Response::refusal(405, "a page is read with GET")),
         };
     };
     if head.method != "POST" {
-        return Response::refusal(405, "a call is made with POST");
+        return Err(Response::refusal(405, "a call is made with POST"));
     }
     let from_here = head
         .header("sec-fetch-site")
         .is_none_or(|site| site == "same-origin");
     if !console.gate.is_own_page(head) || !from_here {
-        return Response::refusal(403, "a call is made from the console's own page");
+        return Err(Response::refusal(
+            403,
+            "a call is made from the console's own page",
+        ));
     }
     if call == SIGN_IN {
-        return open_session(console, &request.body);
+        return Ok(Asked::Session);
     }
     if !console.gate.is_signed_in(head) {
-        return Response::refusal(
+        return Err(Response::refusal(
             401,
-            "this session has ended: press Enter in the terminal running `sbx web` for a new link",
-        );
+            &format!("this session has ended: {}", console.another_link()),
+        ));
     }
-    api::call(call, &request.body, &console.state)
-        .unwrap_or_else(|| Response::refusal(404, "there is no such call"))
+    Ok(Asked::Call(call.to_string()))
+}
+
+/// The answer to what a request asks for, given its body.
+fn answered(console: &Console, asked: Asked, body: &[u8]) -> Response {
+    match asked {
+        Asked::Page(page) => page,
+        Asked::Session => open_session(console, body),
+        Asked::Call(call) => api::call(&call, body, &console.state)
+            .unwrap_or_else(|| Response::refusal(404, "there is no such call")),
+    }
 }
 
 /// Exchange the ticket of a link for a session, and name the project the page opens on.
@@ -322,8 +393,10 @@ fn open_session(console: &Console, body: &[u8]) -> Response {
         ),
         None => Response::refusal(
             401,
-            "this link was used already, or is too old: press Enter in the terminal running \
-             `sbx web` for a new one",
+            &format!(
+                "this link was used already, or is too old: {}",
+                console.another_link()
+            ),
         ),
     }
 }
@@ -334,12 +407,20 @@ mod tests {
     use crate::sandbox::ServedRequest;
 
     fn console(project: PathBuf) -> Console {
-        Console {
-            gate: Gate::new(4711),
-            project,
-            state: api::State::new(None),
-            answering: AtomicUsize::new(0),
-            stranger_told: AtomicBool::new(false),
+        let gate = Gate::new("127.1.2.3:4711".parse().unwrap());
+        Console::new(gate, project, api::State::new(None), true)
+    }
+
+    /// A request, and its body.
+    struct Request {
+        head: ServedRequest,
+        body: Vec<u8>,
+    }
+
+    fn route(console: &Console, request: &Request) -> Response {
+        match asked(console, &request.head) {
+            Ok(asked) => answered(console, asked, &request.body),
+            Err(refusal) => refusal,
         }
     }
 
@@ -347,8 +428,8 @@ mod tests {
     /// given no value is left out.
     fn sent(method: &str, target: &str, body: &str, changed: &[(&str, &str)]) -> Request {
         let mut headers = vec![
-            ("Host".to_string(), "127.0.0.1:4711".to_string()),
-            ("Origin".to_string(), "http://127.0.0.1:4711".to_string()),
+            ("Host".to_string(), "127.1.2.3:4711".to_string()),
+            ("Origin".to_string(), "http://127.1.2.3:4711".to_string()),
             ("Sec-Fetch-Site".to_string(), "same-origin".to_string()),
         ];
         for (name, value) in changed {
@@ -380,7 +461,13 @@ mod tests {
             assert_eq!(page.status(), 200, "{path}");
             assert!(!page.body().is_empty(), "{path}");
         }
-        for host in ["localhost:4711", "127.0.0.1:80", "sbx.example", ""] {
+        for host in [
+            "localhost:4711",
+            "127.0.0.1:4711",
+            "127.1.2.3:80",
+            "sbx.example",
+            "",
+        ] {
             let refused = route(&console, &sent("GET", "/", "", &[("Host", host)]));
             assert_eq!(refused.status(), 403, "{host:?}");
         }
@@ -397,7 +484,7 @@ mod tests {
         let console = console(tmp.path().to_path_buf());
         let ticket = console.gate.ticket().expect("a ticket");
         let sign_in = serde_json::json!({ "ticket": ticket }).to_string();
-        let elsewhere = [("Origin", "http://127.0.0.1:3000")];
+        let elsewhere = [("Origin", "http://127.1.2.3:3000")];
         let refused = route(
             &console,
             &sent("POST", "/api/session", &sign_in, &elsewhere),
@@ -441,6 +528,115 @@ mod tests {
             status("POST", "/api/document", &[("Authorization", "Bearer x")]),
             401
         );
+    }
+
+    /// A console served at an address of this machine, as [`serve`] does it, and the address.
+    fn served() -> (Arc<Console>, std::net::SocketAddrV4) {
+        let (listener, at) = address::listen(0).unwrap();
+        let console = Console::new(Gate::new(at), "/".into(), api::State::new(None), false);
+        let console = Arc::new(console);
+        let answers = Arc::clone(&console);
+        // It ends with the process: a listener has no end of its own.
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                take(&answers, stream);
+            }
+        });
+        (console, at)
+    }
+
+    /// The whole answer to `request`, sent with the headers of the console's own page and `more`.
+    fn told(at: std::net::SocketAddrV4, request: &str, more: &str) -> String {
+        use std::io::{Read as _, Write as _};
+        let mut stream = TcpStream::connect(at).unwrap();
+        let headers = format!("Host: {at}\r\nOrigin: http://{at}\r\n{more}");
+        write!(stream, "{request} HTTP/1.1\r\n{headers}\r\n").unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    }
+
+    /// Any program of the user reaches the port, one of a cage on the machine's network among them.
+    /// One that opens connections and says nothing takes no place from the page.
+    #[test]
+    fn connections_that_say_nothing_keep_nobody_out() {
+        use std::io::Read as _;
+        let (console, at) = served();
+        let mut silent: Vec<TcpStream> = (0..waiting::WAITING_MAX + 10)
+            .map(|_| TcpStream::connect(at).unwrap())
+            .collect();
+        let begun = std::time::Instant::now();
+        assert!(told(at, "GET /", "").starts_with("HTTP/1.1 200 "));
+        // Before the time each of them has to say something is up.
+        assert!(begun.elapsed() < Duration::from_secs(5));
+        // The ones that came first were closed for it, and the last ones still wait.
+        let ended = |stream: &mut TcpStream| {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            stream.read(&mut [0u8; 1]).is_ok()
+        };
+        assert!(ended(&mut silent[0]) && ended(&mut silent[10]));
+        assert!(!ended(silent.last_mut().unwrap()));
+        assert_eq!(console.answering.load(Ordering::SeqCst), 0);
+    }
+
+    /// Calls of a session take the places, and what anybody may ask for takes none.
+    #[test]
+    fn a_console_whose_places_are_taken_says_so_to_a_session_and_still_opens() {
+        let (console, at) = served();
+        let token = console
+            .gate
+            .exchange(&console.gate.ticket().unwrap())
+            .unwrap();
+        let bearer = format!("Authorization: Bearer {token}\r\nContent-Length: 2\r\n");
+        // The body does not come, so the call is one that is still being read.
+        let call = |more: &str| {
+            use std::io::Write as _;
+            let mut stream = TcpStream::connect(at).unwrap();
+            let host = format!("Host: {at}\r\nOrigin: http://{at}\r\n");
+            write!(stream, "POST /api/nope HTTP/1.1\r\n{host}{more}\r\n").unwrap();
+            stream
+        };
+        let calls: Vec<TcpStream> = (0..CALLS_MAX).map(|_| call(&bearer)).collect();
+        let by = std::time::Instant::now() + Duration::from_secs(5);
+        // Each takes a place, and none of those that anybody can fill.
+        while console.answering.load(Ordering::SeqCst) < CALLS_MAX || console.waiting.count() > 0 {
+            assert!(
+                std::time::Instant::now() < by,
+                "a call of a session still waits"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let signed = format!("Authorization: Bearer {token}\r\n");
+        let busy = told(at, "POST /api/nope", &signed);
+        assert!(busy.starts_with("HTTP/1.1 503 "), "{busy}");
+        assert!(told(at, "GET /", "").starts_with("HTTP/1.1 200 "));
+        // Who shows no session is told so before a byte of its body has come.
+        let refused = told(at, "POST /api/nope", "Content-Length: 9999999\r\n");
+        assert!(refused.starts_with("HTTP/1.1 401 "), "{refused}");
+        assert!(refused.contains("run `sbx web` again"), "{refused}");
+        // Until it leaves, it is one of those that make room for another.
+        let left = || console.waiting.count() == 0;
+        while !left() {
+            assert!(std::time::Instant::now() < by, "a refused call still waits");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut stays = call("Content-Length: 9999999\r\n");
+        let mut answer = String::new();
+        std::io::Read::read_to_string(&mut stays, &mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 401 ") && !left(), "{answer}");
+        drop(stays);
+        let long = format!("Content-Length: {}\r\n", SIGN_IN_MAX + 1);
+        let long = told(at, "POST /api/session", &long);
+        assert!(long.starts_with("HTTP/1.1 413 "), "{long}");
+        // A place is given back when its call ends.
+        drop(calls);
+        while console.answering.load(Ordering::SeqCst) > 0 {
+            assert!(std::time::Instant::now() < by, "a place is kept");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(told(at, "POST /api/nope", &signed).starts_with("HTTP/1.1 404 "));
     }
 
     /// The sign-in is answered first, so another call by its name would never be reached: the page

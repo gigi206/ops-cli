@@ -75,7 +75,7 @@ function showSignIn(why) {
       h("img", { src: "/mark.svg", alt: "" }),
       h("h1", {}, "Open the console from your terminal"),
       h("p", {}, why ?? "The console is opened by the link `sbx web` prints."),
-      h("p", { class: "help" }, "In the terminal where ", h("code", {}, "sbx web"), " runs, press Enter to print a new link, then open it here."),
+      h("p", { class: "help" }, "In the terminal where ", h("code", {}, "sbx web"), " runs, press Enter to print a new link, or run it again, then open the link."),
     ),
   );
 }
