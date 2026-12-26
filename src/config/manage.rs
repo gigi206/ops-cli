@@ -1495,10 +1495,7 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
     let shape = super::load::config_shape(path);
     let list =
         list_at(&mut doc, key).map_err(|refused| list_refusal(refused, &before, key, shape))?;
-    if list
-        .iter()
-        .any(|v| v.as_str().is_some_and(|s| s == entry) || render_value(v) == entry)
-    {
+    if list.iter().any(|v| is_entry(v, entry)) {
         return Ok(Written {
             writing,
             outcome: false,
@@ -1566,8 +1563,7 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
     let shape = super::load::config_shape(path);
     let list =
         list_at(&mut doc, key).map_err(|refused| list_refusal(refused, &before, key, shape))?;
-    let named = |v: &Value| v.as_str().is_some_and(|s| s == entry) || render_value(v) == entry;
-    if !remove_entries(list, named) {
+    if !remove_entries(list, |v| is_entry(v, entry)) {
         // `before`, not the document: `list_at` may have materialized an empty list that was never
         // written, and what is attested to must be the file as it stands.
         return Ok(Written {
@@ -1751,10 +1747,30 @@ fn rule_list_verb(key: &str) -> Option<String> {
     })
 }
 
-/// Render a TOML value the way it is written, so `add`/`rm` can match a non-string entry (a port in
-/// `forward`, an inline table in `binds`) by the text the user would type.
+/// Whether `v`, in a list, is what `entry` names on a command line: a string by its text, any other
+/// value (a port in `forward`, an inline table in `binds`) by the way it is written.
+fn is_entry(v: &Value, entry: &str) -> bool {
+    v.as_str() == Some(entry) || render_value(v) == entry
+}
+
+/// Whether `held` and `meant` say the same thing, however each is written: a string in other quotes,
+/// a list laid out over several lines or with comments in it.
+fn same_value(held: &Value, meant: &Value) -> bool {
+    match (held, meant) {
+        (Value::Array(held), Value::Array(meant)) => {
+            held.len() == meant.len() && held.iter().zip(meant).all(|(h, m)| same_value(h, m))
+        }
+        (Value::String(held), Value::String(meant)) => held.value() == meant.value(),
+        _ => render_value(held) == render_value(meant),
+    }
+}
+
+/// Render a TOML value the way it is written, without what stands around it: in a list, the comment
+/// above an entry, or beside the one before it, is held by the entry.
 fn render_value(v: &Value) -> String {
-    v.to_string().trim().to_string()
+    let mut bare = v.clone();
+    bare.decor_mut().clear();
+    bare.to_string()
 }
 
 /// A list of a config file as a person reads it: each entry with what is written about it.
@@ -1955,6 +1971,8 @@ fn put_value(doc: &mut DocumentMut, key: &str, v: Value) -> Result<bool, ManageE
             table.insert(leaf[0].as_str(), Item::Value(v));
             Ok(true)
         }
+        // What the file says already stays as its author wrote it.
+        Some(Item::Value(existing)) if same_value(existing, &v) => Ok(false),
         // An existing leaf we can replace: a scalar always, and a list only by another list.
         // Replacing only the content keeps what is written around it, which a plain `insert` drops.
         Some(Item::Value(existing))
@@ -15687,6 +15705,67 @@ mod tests {
         assert!(body.contains("deny = [\"ssh\"]"), "{body}");
         // The `[app]` / `[app.demo-app]` parents are implicit — no bare empty header.
         assert!(!body.contains("[app]\n"), "no empty [app] header:\n{body}");
+    }
+
+    /// An entry is known by its value, not by the comments written about it: `add` answers that one
+    /// a list holds is there and writes nothing, where a comment stands above it or beside the one
+    /// before it, and `rm` takes the same one out. So for a string, for a port, and for a table.
+    #[test]
+    fn an_entry_is_known_whatever_is_written_about_it() {
+        let dir = crate::testutil::TmpDir::new();
+        let p = dir.join("sbx.toml");
+        let ports = "forward = [\n  3000, # web\n  8080, # api\n]\n";
+        let binds = "binds = [\n  \"/srv/a\",\n  # shared\n  { path = \"/srv/b\", rw = true },\n  \
+                     # read\n  \"/srv/c\",\n]\n";
+        for (held, key, entry) in [
+            (ports, "forward", "3000"),
+            (ports, "forward", "8080"),
+            (binds, "binds", "/srv/a"),
+            (binds, "binds", "{ path = \"/srv/b\", rw = true }"),
+            (binds, "binds", "/srv/c"),
+        ] {
+            std::fs::write(&p, held).unwrap();
+            let added = add(&p, key, entry).unwrap();
+            assert!(!added.outcome, "{entry} is added again");
+            assert_eq!(added.text, held, "{entry}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), held, "{entry}");
+            drop(added);
+            let removed = remove(&p, key, entry).unwrap();
+            assert!(removed.outcome, "{entry} is not found");
+            assert!(!removed.text.contains(entry), "{entry}: {}", removed.text);
+        }
+    }
+
+    /// A `set` of what the file says already writes nothing, however the file writes it: a list over
+    /// several lines with comments in it, a string in other quotes. One that says something else is
+    /// written, an entry more, one less, or the same ones in another order.
+    #[test]
+    fn setting_what_the_file_says_already_leaves_it_as_it_is_written() {
+        let dir = crate::testutil::TmpDir::new();
+        let p = dir.join("sbx.toml");
+        let deny = "[fs]\ndeny = [\n  \".env\", # secrets\n  # keys\n  '*.pem',\n]\n";
+        let ports = "forward = [\n  3000, # web\n  8080, # api\n]\n";
+        for (held, key, val, says_so) in [
+            (deny, "fs.deny", "[\".env\", \"*.pem\"]", true),
+            (ports, "forward", "[3000, 8080]", true),
+            (
+                "nixpkgs = 'nixos-unstable' # rolls\n",
+                "nixpkgs",
+                "nixos-unstable",
+                true,
+            ),
+            (deny, "fs.deny", "[\".env\"]", false),
+            (deny, "fs.deny", "[\"*.pem\", \".env\"]", false),
+            (deny, "fs.deny", "[\".env\", \"*.pem\", \"*.key\"]", false),
+            (ports, "forward", "[3000, 8081]", false),
+        ] {
+            std::fs::write(&p, held).unwrap();
+            let written = set(&p, key, val).unwrap();
+            let unchanged = written.outcome == SetOutcome::Unchanged;
+            assert_eq!(unchanged, says_so, "{key} {val}: {:?}", written.outcome);
+            let left = std::fs::read_to_string(&p).unwrap();
+            assert_eq!(left == held, says_so, "{key} {val}: {left}");
+        }
     }
 
     /// A config file is written by a person, and the reason a path is masked is written beside it.
