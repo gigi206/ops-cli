@@ -3297,6 +3297,9 @@ pub(super) const PAGES: &[Page] = &[
             link is refused, which a write would replace: the refusal names the\n\
             `sbx config edit -c <file>` that opens the file it leads to.\n\
             \n\
+            A `deny` wins over an `allow`: when one covers the rule whole, the write says that it opens\n\
+            nothing, and which `deny` that is.\n\
+            \n\
             `--session` instead loads the rule into the **live overlay** of the running session(s), which\n\
             the proxy folds into its effective policy — so it takes effect immediately, on an allowlist\n\
             or denylist session as well as `ask` (a `--session allow` opens an otherwise-denied host, a\n\

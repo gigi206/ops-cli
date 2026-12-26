@@ -6672,6 +6672,123 @@ fn a_config_edit_names_the_values_the_load_drops_for_their_type() {
     }
 }
 
+/// An `allow` written under a `deny` that covers it opens nothing, and the write says so, naming that
+/// `deny` and, where the file written holds it, the command that takes it out. Once it is out, the
+/// same write says nothing of it. A `deny` that covers only part of the rule is not named, and
+/// neither is one of a policy the rule is not read in.
+#[test]
+fn an_allow_a_deny_keeps_closed_says_which() {
+    let wide = "[network]\nmode = \"deny\"\ndeny = [\"*.held.test\"]\n";
+    let bare = "cmd = \"x\"\n";
+    let posed = format!("{bare}{wide}");
+    let overlay = "[app.my.network]\ndeny = [\"a.held.test\"]\n";
+    let elsewhere = "not written in this file: `sbx config show -a my` says";
+    // The global config, the profile, the project, the rule and the scope of the write, and what it
+    // says: the flags of the command that opens it, or that the `deny` is another file's.
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+        Option<&'a str>,
+    );
+    let cases: &[Case] = &[
+        (
+            wide,
+            "",
+            "",
+            "a.held.test",
+            &["-g"],
+            Some("'*.held.test' -g"),
+        ),
+        ("", "", wide, "a.held.test", &[], Some("'*.held.test'")),
+        (
+            "",
+            &posed,
+            "",
+            "a.held.test",
+            &["-a", "my", "-g"],
+            Some("'*.held.test' -a my -g"),
+        ),
+        (wide, bare, "", "a.held.test", &["-a", "my", "-g"], None),
+        (
+            "",
+            bare,
+            overlay,
+            "a.held.test",
+            &["-a", "my"],
+            Some("a.held.test -a my"),
+        ),
+        (
+            "",
+            &posed,
+            "gpu = false\n",
+            "a.held.test",
+            &["-a", "my"],
+            Some(elsewhere),
+        ),
+        (wide, "", "", "*.test", &["-g"], None),
+        (wide, "", "", "tcp://a.held.test:22", &["-g"], None),
+        (wide, "", "gpu = false\n", "a.held.test", &[], None),
+    ];
+    for (global, profile, project, rule, scope, said) in cases {
+        let at = format!("{rule} {scope:?} over {global:?}, {profile:?}, {project:?}");
+        let fx = Project::new("net");
+        let config = fx.config_home.path().join("sbx");
+        std::fs::create_dir_all(config.join("apps")).unwrap();
+        std::fs::write(config.join("sbx.toml"), global).unwrap();
+        if !profile.is_empty() {
+            std::fs::write(config.join("apps/my.toml"), profile).unwrap();
+        }
+        if !project.is_empty() {
+            std::fs::write(fx.proj.path().join(".sbx.toml"), project).unwrap();
+            fx.run_ok(&["trust", "--yes"]);
+        }
+        let write = [&["net", "allow", rule], *scope].concat();
+        let told = || {
+            let out = fx.run_ok(&write);
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let mut notes = stderr.lines().filter(|line| line.contains("opens nothing"));
+            let note = notes.next().map(str::to_string);
+            assert_eq!(notes.next(), None, "{at}: {stderr}");
+            note
+        };
+        let Some(said) = said else {
+            assert_eq!(told(), None, "{at}");
+            continue;
+        };
+        let note = told().unwrap_or_else(|| panic!("{at}: the write says nothing of the `deny`"));
+        assert!(
+            note.contains(&format!("`{rule}` opens nothing")),
+            "{at}: {note}"
+        );
+        assert_eq!(
+            told().as_ref(),
+            Some(&note),
+            "{at}: a rule already there is as closed"
+        );
+        if *said == elsewhere {
+            assert!(
+                note.contains(said) && !note.contains("undeny"),
+                "{at}: {note}"
+            );
+            continue;
+        }
+        assert!(
+            note.ends_with(&format!("`sbx net undeny {said}`")),
+            "{at}: {note}"
+        );
+        let undeny = said.replace('\'', "");
+        let undeny: Vec<&str> = ["net", "undeny"]
+            .into_iter()
+            .chain(undeny.split(' '))
+            .collect();
+        fx.run_ok(&undeny);
+        assert_eq!(told(), None, "{at}: nothing closes it any more");
+    }
+}
+
 /// A write that lays a `network` over the layer below says what that leaves behind: the posture a
 /// table with no `mode` does not take up, the settings and the `deny` rules the layer below
 /// carried. Each is said once, by the write that brings it, under the path of the file that lays
