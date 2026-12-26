@@ -641,6 +641,7 @@ dialog > input:focus { outline: none; border-color: var(--line-strong); }
 .results button small { color: var(--muted); }
 .results [aria-selected="true"], .results [aria-current], .results button:hover { background: var(--chosen); }
 .ask { padding: 1.3rem 1.4rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.8rem; overflow-wrap: anywhere; }
+.ask > .segments { justify-self: start; }
 .rule { width: min(46rem, calc(100vw - 2rem)); }
 .rule .diff { margin: 0; max-height: 16rem; padding: 0.4rem 0 0.8rem; }
 .ticks { max-height: 22rem; overflow-y: auto; }

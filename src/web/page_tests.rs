@@ -1585,11 +1585,60 @@ fn what_was_let_through_is_denied_from_its_line() {
     stage
         .browser
         .clicks("document.querySelector('.journal [aria-label=\"Deny /usr/bin/jq\"]')");
+    stage.browser.reads("names every program called jq");
+    stage.browser.presses("This file");
     stage.browser.reads("names this file alone");
+    let on = "document.activeElement.textContent + document.activeElement.ariaPressed";
+    assert_eq!(stage.browser.tells(on), "This filetrue");
     stage.browser.presses("Deny in this session");
     stage.browser.until("!document.querySelector('dialog')");
+    stage
+        .browser
+        .reads("This session denies /usr/bin/jq from now on.");
+    stage
+        .browser
+        .clicks("document.querySelector('.journal [aria-label=\"Deny /usr/bin/jq\"]')");
+    stage.browser.presses("Deny in this session");
+    stage.browser.until("!document.querySelector('dialog')");
+    stage
+        .browser
+        .reads("This session denies any jq from now on.");
     let held = machine.overlay.snapshot();
-    assert_eq!(held, [("deny", "/usr/bin/jq".to_string(), None)]);
+    let denies = |rule: &str| ("deny", rule.to_string(), None);
+    assert_eq!(held, [denies("/usr/bin/jq"), denies("jq")]);
+
+    stage
+        .browser
+        .clicks("document.querySelector('.journal [aria-label=\"Deny /usr/bin/jq\"]')");
+    for (width, dark) in [(1280, false), (375, true)] {
+        stage.browser.sized(width, 820, dark);
+        assert_eq!(stage.browser.wrong(), Vec::<String>::new(), "at {width}");
+    }
+    stage.browser.presses("Save the rule");
+    stage.browser.until("!document.querySelector('dialog')");
+    stage.browser.reads("Later launches deny any jq.");
+    let kept = std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert!(kept.contains("deny = [\"jq\"]"), "{kept}");
+
+    // The choice is there while a rule can still be given, or saved.
+    let offers = "[...document.querySelectorAll('dialog button')].map((el) => el.innerText).join()";
+    let program = "document.querySelector('.journal [aria-label=\"Deny /usr/bin/jq\"]')";
+    stage.browser.clicks(program);
+    stage.browser.reads("The settings deny it as they are.");
+    assert_eq!(
+        stage.browser.tells(offers),
+        "Any jq,This file,Close,Deny in this session"
+    );
+    stage.browser.presses("Close");
+    stage.desk.approved(&before);
+    std::fs::remove_dir_all(machine.data.path().join("sessions")).unwrap();
+    stage.browser.reads("This session has ended.");
+    stage.browser.clicks(program);
+    stage.browser.until("sbx.named('Save the rule')");
+    assert_eq!(
+        stage.browser.tells(offers),
+        "Any jq,This file,Close,Save the rule"
+    );
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 

@@ -460,13 +460,19 @@ written:
   refused, and what is already open goes on. The rule is [taken back](#sessions) on the Sessions page.
 - **Save the rule** writes it to the project's config for the later launches, and trusts the result. It
   is there unless they would refuse the address already.
-- The rule of a request covers the whole address on its port, whatever the method or the path. The rule
-  of a program names that file alone, so a copy of it elsewhere still starts. To close less, or more,
-  write the [rule](../networking/rules) in the settings.
+- The rule of a request covers the whole address on its port, whatever the method or the path. To close
+  less, or more, write the [rule](../networking/rules) in the settings.
+- The rule of a program covers **Any *name***, every program called that wherever its file is, or
+  **This file**, the one at that path alone. A program is looked for in one folder of the `PATH` after
+  the other, with a line for each, so a line may be about a file that is not there: the rule for that
+  file alone closes nothing. A copy under another name is refused by
+  [neither](../configuration/proc#prefer-a-basename-and-what-a-path-rule-costs).
 - The addresses sbx [opens by itself](../networking/modes#the-built-in-self-equip-set) can be
   denied the same way. The page says so, because what comes from there can no longer be installed.
 - A raw tunnel (`tcp://`) has no such button, nor has what a [task](../tasks/) or an image build asked
-  for, nor a program of a session that does not control the ones it starts.
+  for, nor a program of a session that does not control the ones it starts. Nor has a line that does not
+  give the full path of one program: a script started from its own folder, or a program handed to a
+  loader.
 
 **Open**, on a request that was let through, shows what it carried: the headers it sent, the ones it
 got back and, when they are kept, the start of the two contents. It is there in a session launched

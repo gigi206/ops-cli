@@ -2306,7 +2306,8 @@ const sentence = (why) => coded(`${why[0].toUpperCase()}${why.slice(1).replace(/
 /** What decides of the thing `row` of the activity tells of, and the rule that has it decided the
  * other way: in its session `about`, while it runs, and in the launches to come. `of` is the project
  * and the app it ran. `asks` is the call that finds the rule, `title` makes the heading out of what
- * the line is about, and `says` tells its answer in paragraphs. */
+ * the line is about, and `says` tells its answer in paragraphs. A program that is denied is so by its
+ * name, or by its file alone where the answer holds a rule for that as well. */
 async function showDecided(row, about, of, { asks, allow, title, says }) {
   const { kind, method, path } = row.about;
   const program = kind === "program";
@@ -2326,28 +2327,39 @@ async function showDecided(row, about, of, { asks, allow, title, says }) {
     fill(unread(e.message), h("div", { class: "row" }, close()));
     return;
   }
-  const { rule, session } = said;
   const running = sessionOf(about.pid, about.start);
-  const here = session && running;
-  const give = async () => {
-    $(".notice", body)?.remove();
-    try {
-      const { note } = await call("give", { ...about, about: program ? "programs" : "network", verdict: allow ? "allow" : "deny", rule: session });
-      toast(note ?? `This session ${allow ? "allows" : "denies"} ${to} from now on.`, Boolean(note));
-    } catch (e) {
-      $(".row", body).before(unread(e.message));
-      return false;
-    }
+  const names = program && !allow && said.session;
+  const serves = ({ rule, session }) => (session && running) || rule?.text !== undefined;
+  const either = names && said.file && [said, said.file].some(serves);
+  const draw = (alone) => {
+    const { rule, session } = alone ? said.file : said;
+    const whom = names && !alone ? `any ${names}` : to;
+    const here = session && running;
+    const give = async () => {
+      $(".notice", body)?.remove();
+      try {
+        const { note } = await call("give", { ...about, about: program ? "programs" : "network", verdict: allow ? "allow" : "deny", rule: session });
+        toast(note ?? `This session ${allow ? "allows" : "denies"} ${whom} from now on.`, Boolean(note));
+      } catch (e) {
+        $(".row", body).before(unread(e.message));
+        return false;
+      }
+    };
+    fill(
+      either && segments("What the rule covers", [[false, `Any ${names}`], [true, "This file"]], alone, (id) => {
+        draw(id);
+        $('.segments [aria-pressed="true"]', body).focus();
+      }),
+      says({ ...said, rule, session, running, program, alone }),
+      rule?.text !== undefined && ruleShown(rule),
+      here && (rule?.text === undefined || session !== rule.rule) && h("p", { class: "help" }, "The rule its session would be given is ", h("code", {}, session), "."),
+      h("div", { class: "row" }, close(),
+        here && button(allow ? "Allow in this session" : "Deny in this session", give),
+        rule?.at && button(goLabel(rule.at), () => goAbout(rule.at, of.project), true),
+        rule?.text !== undefined && button("Save the rule", () => saveRule(rule, { to: whom, allow }), true)),
+    );
   };
-  fill(
-    says({ ...said, running, program }),
-    rule?.text !== undefined && ruleShown(rule),
-    here && (rule?.text === undefined || session !== rule.rule) && h("p", { class: "help" }, "The rule its session would be given is ", h("code", {}, session), "."),
-    h("div", { class: "row" }, close(),
-      here && button(allow ? "Allow in this session" : "Deny in this session", give),
-      rule?.at && button(goLabel(rule.at), () => goAbout(rule.at, of.project), true),
-      rule?.text !== undefined && button("Save the rule", () => saveRule(rule, { to, allow }), true)),
-  );
+  draw(false);
 }
 
 /** Why `row` was refused, and what lets the same thing through. */
@@ -2380,8 +2392,10 @@ const showAllowed = (row, about, of) => {
   return showDecided(row, about, of, {
     asks: "block", allow: false,
     title: (to) => `Deny ${to}?`,
-    says: ({ rule, session, running, program }) => [
-      h("p", {}, program ? "A rule for it names this file alone: a copy of it elsewhere still starts." : "A rule for it covers the whole address on this port, whatever the method or the path."),
+    says: ({ rule, session, running, program, alone }) => [
+      h("p", {}, alone ? "The rule names this file alone: the same program in another folder still starts. A program is looked for in one folder after the other, with a line for each: where it was not found, this rule closes nothing."
+        : program ? session && coded(`The rule names every program called \`${session}\`, wherever its file is. A copy under another name still starts.`)
+        : "A rule for it covers the whole address on this port, whatever the method or the path."),
       session && running && h("p", {}, `Its session denies the next ${program ? "start" : "request"}, and what is already ${program ? "running" : "open"} goes on. The rule can be taken back on the Sessions page.`),
       h("p", {}, later(rule)),
     ],
@@ -2509,6 +2523,18 @@ async function sortRefusals(refusals, about, of, partial) {
   list();
 }
 
+/** A row of buttons of which one is pressed: the one of `options`, each an id and its label, that has
+ * the id `picked`, then the last one clicked, whose id `pick` is given. */
+function segments(label, options, picked, pick) {
+  const group = h("div", { class: "segments", role: "group", "aria-label": label }, options.map(([id, text]) =>
+    h("button", { type: "button", "aria-pressed": String(id === picked), onclick: (e) => {
+      for (const button of group.children) button.setAttribute("aria-pressed", String(button === e.currentTarget));
+      pick(id);
+    } }, text)));
+  return group;
+}
+
+/** What waits for an answer, as a card to give it on. */
 function parkedCard(first) {
   let parked = first;
   let hold = "once";
@@ -2531,16 +2557,11 @@ function parkedCard(first) {
   };
   const asked = h("ul", { class: "asked" });
   const means = h("p", { class: "hint" });
-  const choice = (label, options, picked, pick) => {
-    const group = h("div", { class: "segments", role: "group", "aria-label": label }, options.map(([id, text]) =>
-      h("button", { type: "button", "aria-pressed": String(id === picked), onclick: (e) => {
-        for (const button of group.children) button.setAttribute("aria-pressed", String(button === e.currentTarget));
-        pick(id);
-        which.hidden = hold === "once";
-        means.textContent = visible(meaning());
-      } }, text)));
-    return group;
-  };
+  const choice = (label, options, picked, pick) => segments(label, options, picked, (id) => {
+    pick(id);
+    which.hidden = hold === "once";
+    means.textContent = visible(meaning());
+  });
   const which = h("div", { class: "which", hidden: true }, widths.length > 1 && choice("What the answer is for", widths, width, (id) => { width = id; }));
   const session = sessionOf(first.session);
   const answer = (allow) => decide([parked], allow, hold, el.querySelectorAll(".row button"), width);

@@ -81,7 +81,7 @@ fn deniable(of: &About) -> bool {
                 && of.plane == Plane::Agent
                 && is_request_host(&of.host)
         }
-        About::Program(of) => rule_for(&of.command, ProcGranularity::Path).is_ok(),
+        About::Program(of) => rule_for(&of.command, ProcGranularity::Name).is_ok(),
     }
 }
 
@@ -353,22 +353,46 @@ pub(super) fn laid(args: &Refusals) -> Answer {
 
 /// The rule that has later launches refuse what the session was let do, and the one that has its
 /// session refuse it from then on: a `deny` wins over whatever let it through.
+///
+/// A program is refused by its name, which holds wherever its file is. A name is looked for in one
+/// folder after the other, and the session logs each try alike: the line may be about a file that is
+/// not there, which a rule for that path alone would refuse to no effect. That narrower rule comes
+/// as `file`, where there is one.
 pub(super) fn block(args: &Decided) -> Answer {
     let project = project_dir(&args.project)?;
-    let mut asked = match args.what.asked() {
-        Ok(asked) => asked,
-        Err(rule) => return Ok(json!({ "rule": rule, "session": null })),
+    let refusing = |asked: Result<Asked, Json>| match asked {
+        Ok(asked) => json!({
+            "rule": always::plan(&args.launches(&project), false, &asked),
+            "session": asked.rules(false).last(),
+        }),
+        Err(rule) => json!({ "rule": rule, "session": null }),
     };
+    if let What::Program { path } = &args.what {
+        let mut said = refusing(any_named(path));
+        said["file"] = args
+            .what
+            .asked()
+            .map_or(Json::Null, |one| refusing(Ok(one)));
+        return Ok(said);
+    }
+    let mut asked = args.what.asked();
     // The rule is for the address: launches that would refuse this method alone, and still read
     // there, are not told to refuse it already.
-    if let Asked::Requests { each, .. } = &mut asked {
+    if let Ok(Asked::Requests { each, .. }) = &mut asked {
         let read = each.iter().map(|(_, path)| ("GET".into(), path.clone()));
         each.extend(read.collect::<Vec<_>>());
     }
-    Ok(json!({
-        "rule": always::plan(&args.launches(&project), false, &asked),
-        "session": asked.rules(false).last(),
-    }))
+    Ok(refusing(asked))
+}
+
+/// What a rule for every program that has the name of `path` is made of. The rules in force are
+/// asked about the name alone: one for a single file does not speak for the others.
+fn any_named(path: &str) -> Result<Asked, Json> {
+    let name = rule_for(path, ProcGranularity::Name).map_err(|no| always::none(&no))?;
+    Ok(Asked::Program {
+        path: name.to_string(),
+        rule: name.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -754,11 +778,40 @@ mod tests {
         let desk = Desk::new();
         desk.approved("[proc]\nmode = \"ask\"\nallow = [\"jq\"]\n");
         let said = desk.block(None, &about);
-        assert_eq!(said["rule"]["rule"], "/usr/bin/jq", "{said}");
-        assert_eq!(said["session"], "/usr/bin/jq", "{said}");
-        desk.saves(&said);
-        let now = desk.block(None, &about);
-        assert_eq!(now["rule"], json!({ "already": true }), "{now}");
+        for (said, rule) in [(&said, "jq"), (&said["file"], "/usr/bin/jq")] {
+            assert_eq!(said["rule"]["rule"], rule, "{said}");
+            assert_eq!(said["session"], rule, "{said}");
+        }
+        let already = json!({ "already": true });
+        // The rule for one file leaves the others of that name, and the one for the name none.
+        desk.saves(&said["file"]);
+        let one = desk.block(None, &about);
+        assert_eq!(one["file"]["rule"], already, "{one}");
+        assert_eq!(one["rule"]["rule"], "jq", "{one}");
+        desk.saves(&one);
+        let all = desk.block(None, &about);
+        assert_eq!(all["file"]["rule"], already, "{all}");
+        assert_eq!(all["rule"], already, "{all}");
+    }
+
+    /// The grammar of the rules has no way to write a `*` of a path. The name is refused all the
+    /// same, and what has neither has no button.
+    #[test]
+    fn a_program_whose_path_no_rule_can_name_is_refused_by_its_name() {
+        let machine = Machine::new();
+        machine.execs.push_verdict(1, "", "/opt/*/jq", "allow");
+        let about = line(&machine)["about"].clone();
+        let desk = Desk::new();
+        desk.approved("[proc]\nmode = \"enforce\"\n");
+        let said = desk.block(None, &about);
+        assert_eq!(said["rule"]["rule"], "jq", "{said}");
+        assert_eq!(said["session"], "jq", "{said}");
+        assert_eq!(said["file"], Json::Null, "{said}");
+        machine.execs.push_verdict(1, "", "/opt/bin/j*", "allow");
+        assert_eq!(line(&machine)["about"], Json::Null);
+        let said = desk.block(None, &started("/opt/bin/j*"));
+        assert!(said["rule"]["why"].is_string(), "{said}");
+        assert_eq!(said["session"], Json::Null, "{said}");
     }
 
     /// The rule is written for the app alone, which keeps the ones of its own file. Without a rule for
