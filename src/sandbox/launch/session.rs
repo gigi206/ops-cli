@@ -126,8 +126,8 @@ pub(crate) fn attach(id: &str, cmd: &[OsString]) -> ExitCode {
     // sandboxed children — the broker and signer plugin fences — since only the payload cage mounts
     // it. A `None` here means the cage has no in-namespace process left — it exited between
     // `sbx session ls` and now, or the host has no user namespaces (then it never had a cage).
-    let cage_pid = match crate::sandbox::attach::find_cage_target(target.pid, &target.project) {
-        Some(crate::sandbox::attach::CageTarget::Agent(pid)) => pid,
+    let pids = match crate::sandbox::attach::find_cage_target(target.pid, &target.project) {
+        Some(crate::sandbox::attach::CageTarget::Agent(pids)) => pids,
         // The cage is up but holds only its own bubblewrap, which stands in for the payload in
         // neither of the things this path reads off it: its `environ` is the launching one, and
         // it sits in the parent's pid namespace rather than the one it made for its child. A
@@ -150,30 +150,13 @@ pub(crate) fn attach(id: &str, cmd: &[OsString]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let cage = match crate::sandbox::attach::open_cage_handle(cage_pid, &target.project) {
-        Ok(h) => h,
-        Err(e) => {
-            crate::diag::error(&format!(
-                "sbx session attach: cannot open a handle to the cage of session '{id}': {e}"
-            ));
+    let entry = match crate::sandbox::attach::enter_as_agent(pids, &target.project) {
+        Ok(entry) => entry,
+        Err(why) => {
+            crate::diag::error(&render_no_entry(id, &why));
             return ExitCode::FAILURE;
         }
     };
-    let environ = crate::sandbox::attach::read_environ(cage_pid);
-    // An in-cage payload is exec'd with the cage's own environment, so an empty read is never that
-    // environment: it is a process caught between its fork and its exec, or an `environ` this uid
-    // is not allowed to read. A shell started from nothing does not start from nothing — it falls
-    // back to the home `/etc/passwd` names and keeps the launching directory, so the operator gets
-    // the cage's filesystem under the host's `HOME` and cwd, which is the outcome choosing an agent
-    // over the monitor exists to prevent. It is the same "not yet", and it takes the same answer.
-    if environ.is_empty() {
-        crate::diag::error(&format!(
-            "sbx session attach: session '{id}' has no live process to enter — its agent's \
-             environment cannot be read yet (a launch still starting), or the agent has exited \
-             (run `sbx session ls`)."
-        ));
-        return ExitCode::FAILURE;
-    }
 
     // The in-cage argv: the interactive rc shell for a bare attach, or the command run through
     // `bash -c 'exec -- "$@"'` so bash resolves it on the cage PATH and execs it in place.
@@ -185,7 +168,7 @@ pub(crate) fn attach(id: &str, cmd: &[OsString]) -> ExitCode {
         }
     };
 
-    if crate::sandbox::attach::under_a_filter(cage_pid) {
+    if crate::sandbox::attach::under_a_filter(entry.pid) {
         crate::diag::warn(OUTSIDE_THE_FILTER);
     }
 
@@ -207,9 +190,9 @@ pub(crate) fn attach(id: &str, cmd: &[OsString]) -> ExitCode {
         }
     };
     let result = if stdin_tty {
-        supervise_attach(cage, &environ, &argv_owned, report.write_end())
+        supervise_attach(entry.cage, &entry.environ, &argv_owned, report.write_end())
     } else {
-        run_attach_direct(cage, &environ, &argv_owned, report.write_end())
+        run_attach_direct(entry.cage, &entry.environ, &argv_owned, report.write_end())
     };
     if let Some(why) = report.failure() {
         crate::diag::error(&format!(
@@ -222,6 +205,26 @@ pub(crate) fn attach(id: &str, cmd: &[OsString]) -> ExitCode {
             crate::diag::error(&format!("sbx: attach session failed: {e}"));
             ExitCode::FAILURE
         }
+    }
+}
+
+/// What `sbx session attach` says when the agent of session `id` cannot be entered: a cage that is
+/// starting or ending, which answers by itself, apart from one whose processes cannot be read.
+fn render_no_entry(id: &str, why: &crate::sandbox::attach::NoEntry) -> String {
+    use crate::sandbox::attach::NoEntry;
+    match why {
+        NoEntry::Handle(e) => {
+            format!("sbx session attach: cannot open a handle to the cage of session '{id}': {e}")
+        }
+        NoEntry::Environ { pid, error } => format!(
+            "sbx session attach: session '{id}' cannot be entered — the environment of its agent \
+             (pid {pid}) cannot be read ({error}), and no other process of its cage has one that \
+             can. Only root reads that of a program that forbids its own inspection."
+        ),
+        NoEntry::Empty => format!(
+            "sbx session attach: session '{id}' has no live process to enter — its agent has no \
+             environment yet (a launch still starting), or it has exited (run `sbx session ls`)."
+        ),
     }
 }
 

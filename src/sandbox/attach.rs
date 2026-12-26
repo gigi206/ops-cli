@@ -62,7 +62,7 @@
 //!   above bounds what the entered process can do, and the operation is host-initiated by the
 //!   trusted user — the caged agent cannot trigger it.
 //! - **the environment the shell starts from is the agent's too.** It is read out of a live in-cage
-//!   process ([`read_environ`]), which that process owns — an agent, never the cage's own `bwrap`,
+//!   process ([`enter_as_agent`]), which that process owns — an agent, never the cage's own `bwrap`,
 //!   whose `environ` is the *launching* one ([`CageTarget`]): `PATH`, the proxy variables and the CA
 //!   path are whatever the agent left there, not whatever bubblewrap originally set. It is passed
 //!   through unfiltered on purpose — those variables are what let the entered shell resolve
@@ -187,6 +187,86 @@ fn join_mask(
     mask
 }
 
+/// A process of a cage's agent to join it through, and the environment that process gives the
+/// command that joins.
+pub(super) struct Entry {
+    pub(super) pid: u32,
+    pub(super) cage: CageHandle,
+    pub(super) environ: Vec<u8>,
+}
+
+/// Why no process of a cage's agent can be joined through ([`enter_as_agent`]).
+#[derive(Debug)]
+pub(super) enum NoEntry {
+    /// The process cannot be held ([`open_cage_handle`]).
+    Handle(io::Error),
+    /// Its environment is not one the user running sbx may read.
+    Environ { pid: u32, error: io::Error },
+    /// Its environment is empty, as one still starting has it, or it has exited.
+    Empty,
+}
+
+/// Open the first of the agent's processes `pids` that can be held and whose environment is read
+/// and holds something, the oldest first.
+///
+/// The oldest is the session's command, which bubblewrap starts before anything that command can
+/// start, and with which the cage ends: its environment is the one the cage was launched with. It is
+/// told by when it started, since a pid says nothing of an order once the numbers have wrapped.
+///
+/// The others are asked because a process may be impossible to read for as long as it lives. One
+/// that forbids its own inspection, as `ssh-agent` and `gpg-agent` do, has an `environ` root alone
+/// reads. When none can be entered, the answer is what stopped the oldest.
+pub(super) fn enter_as_agent(pids: Vec<u32>, project: &Path) -> Result<Entry, NoEntry> {
+    first_entered(
+        oldest_first(pids, crate::session::read_start_ticks),
+        |pid| {
+            let cage = open_cage_handle(pid, project).map_err(NoEntry::Handle)?;
+            let environ = environ_to_give(pid, read_environ(pid))?;
+            Ok(Entry { pid, cage, environ })
+        },
+    )
+}
+
+/// `pids` from the oldest process to the newest, by the start time `started` gives; one that gives
+/// none has exited, and comes last.
+fn oldest_first(mut pids: Vec<u32>, started: impl Fn(u32) -> Option<u64>) -> Vec<u32> {
+    pids.sort_by_cached_key(|&pid| (started(pid).unwrap_or(u64::MAX), pid));
+    pids
+}
+
+/// The first of `pids` that `enter` opens, or what stopped the first of them. Pure core of
+/// [`enter_as_agent`].
+fn first_entered<T>(
+    pids: Vec<u32>,
+    mut enter: impl FnMut(u32) -> Result<T, NoEntry>,
+) -> Result<T, NoEntry> {
+    let mut stopped = None;
+    for pid in pids {
+        match enter(pid) {
+            Ok(entry) => return Ok(entry),
+            Err(why) => {
+                stopped.get_or_insert(why);
+            }
+        }
+    }
+    Err(stopped.unwrap_or(NoEntry::Empty))
+}
+
+/// What the `environ` of `pid`, as `read`, gives a command that joins: its content, or why there is
+/// none. A process that has exited says no more of its session than one that holds nothing.
+fn environ_to_give(pid: u32, read: io::Result<Vec<u8>>) -> Result<Vec<u8>, NoEntry> {
+    match read {
+        Ok(environ) if !environ.is_empty() => Ok(environ),
+        Err(error)
+            if error.kind() != io::ErrorKind::NotFound
+                && error.raw_os_error() != Some(libc::ESRCH) =>
+        {
+            Err(NoEntry::Environ { pid, error })
+        }
+        _ => Err(NoEntry::Empty),
+    }
+}
+
 /// Read the cage environment from a live in-cage process's `/proc/<pid>/environ`
 /// (NUL-separated `KEY=VALUE`) — ordinarily what bubblewrap set for the agent, its
 /// PATH, proxy and CA settings. Ordinarily, not necessarily: the process it is read
@@ -194,10 +274,15 @@ fn join_mask(
 /// with any environment it likes, or rewrite its own `environ` region in place. That is
 /// the third residual this module names above, and it is bounded the same way: the
 /// entered process is confined regardless of what it is told, and by the
-/// never-in-the-cage secrets invariant no plaintext credential is there to leak. The
-/// read itself is best-effort: an empty one yields an empty env.
-pub(super) fn read_environ(pid: u32) -> Vec<u8> {
-    std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default()
+/// never-in-the-cage secrets invariant no plaintext credential is there to leak.
+///
+/// An in-cage payload is exec'd with the cage's own environment, so an empty read is never that
+/// environment: it is a process caught in its `execve`, or one started with none. A shell
+/// started from nothing does not start from nothing: it falls back to the home `/etc/passwd` names
+/// and keeps the launching directory, so the operator would get the cage's filesystem under the
+/// host's `HOME` and cwd, which is the outcome choosing an agent over the monitor exists to prevent.
+fn read_environ(pid: u32) -> io::Result<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/environ"))
 }
 
 /// Build the attached shell's environment from the agent's `environ`: keep every entry
@@ -217,7 +302,7 @@ pub(super) fn build_env(environ: &[u8], term: Option<&str>) -> Vec<CString> {
     out
 }
 
-/// One descendant of the session pid, with everything [`choose_cage_pid`] judges it on.
+/// One descendant of the session pid, with everything [`choose_cage_pids`] judges it on.
 struct Candidate {
     pid: u32,
     /// The `user:[<inode>]` link of `/proc/<pid>/ns/user`; `None` once the process is gone.
@@ -228,10 +313,10 @@ struct Candidate {
     /// see [`in_session_cage`].
     in_session_cage: bool,
     /// Whether this process shares the host's mount namespace, which no process of a cage does —
-    /// see [`choose_cage_pid`].
+    /// see [`choose_cage_pids`].
     host_mounts: bool,
     /// Whether this process is in the host's pid namespace, which no command of a cage is — see
-    /// [`choose_cage_pid`].
+    /// [`choose_cage_pids`].
     host_pids: bool,
 }
 
@@ -257,8 +342,9 @@ struct Candidate {
 /// to, and the caller says so rather than entering something that is only partly the cage.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CageTarget {
-    /// The cage's payload: the process whose `environ` is the cage's.
-    Agent(u32),
+    /// The cage's payload: the session's command and what it started, whose `environ` is the
+    /// cage's or made from it. Never empty, in the order [`descendants`] meets them.
+    Agent(Vec<u32>),
     /// The cage's own `bwrap`, or the launch's process that is still to become it, with no payload
     /// beside it — the launch is still provisioning, or the agent has exited. Still distinguished from a plugin fence, so the caller reports *this*
     /// session rather than mistaking a fence for it.
@@ -289,7 +375,7 @@ pub(super) fn find_cage_target(session_pid: u32, project: &Path) -> Option<CageT
             host_pids: host_pids.is_some() && ns_link(pid, "pid") == host_pids,
         })
         .collect();
-    choose_cage_pid(&candidates, &host)
+    choose_cage_pids(&candidates, &host)
 }
 
 /// The mount namespace of the cage started as the process `launched`, and the file that tells when
@@ -302,7 +388,11 @@ pub(super) fn cage_mounts(
     launched: u32,
     project: &Path,
 ) -> io::Result<Option<(std::fs::File, std::fs::File)>> {
-    let Some(CageTarget::Agent(pid)) = find_cage_target(launched, project) else {
+    let Some(CageTarget::Agent(pids)) = find_cage_target(launched, project) else {
+        return Ok(None);
+    };
+    // One is enough: what is asked is the cage's, not a process's.
+    let Some(&pid) = pids.first() else {
         return Ok(None);
     };
     let open = |name: &str| std::fs::File::open(format!("/proc/{pid}/{name}"));
@@ -568,9 +658,9 @@ fn walk_without_links(root: OwnedFd, components: &[&std::ffi::OsStr]) -> Option<
     Some(dir)
 }
 
-/// Pick the cage process from the candidates: skip any in the host user namespace (`host_userns`)
-/// and any that is not in this session's own cage ([`in_session_cage`]), take the first process
-/// left that is neither `bwrap`, nor on the host's mounts, nor in the host's pid namespace as the
+/// Pick the cage processes from the candidates: skip any in the host user namespace (`host_userns`)
+/// and any that is not in this session's own cage ([`in_session_cage`]), take the processes left
+/// that are neither `bwrap`, nor on the host's mounts, nor in the host's pid namespace as the
 /// payload, and report one of those as a monitor — never as a payload — if that is all there is.
 /// Pure.
 ///
@@ -584,7 +674,8 @@ fn walk_without_links(root: OwnedFd, components: &[&std::ffi::OsStr]) -> Option<
 /// One in the host's pid namespace is part of the launch too, on the cage's mounts or not: every
 /// command of a cage runs in the pid namespace bubblewrap makes for it. The keeper of the `[fs]`
 /// masks ([`super::maskkeeper`]) joins the cage's user and mount namespaces and stays in the host's.
-fn choose_cage_pid(candidates: &[Candidate], host_userns: &str) -> Option<CageTarget> {
+fn choose_cage_pids(candidates: &[Candidate], host_userns: &str) -> Option<CageTarget> {
+    let mut agent = Vec::new();
     let mut monitor = None;
     for candidate in candidates {
         let Some(userns) = &candidate.userns else {
@@ -597,11 +688,15 @@ fn choose_cage_pid(candidates: &[Candidate], host_userns: &str) -> Option<CageTa
             && !candidate.host_mounts
             && !candidate.host_pids
         {
-            return Some(CageTarget::Agent(candidate.pid));
+            agent.push(candidate.pid);
+        } else {
+            monitor.get_or_insert(candidate.pid);
         }
-        monitor.get_or_insert(candidate.pid);
     }
-    monitor.map(CageTarget::MonitorOnly)
+    match agent.is_empty() {
+        false => Some(CageTarget::Agent(agent)),
+        true => monitor.map(CageTarget::MonitorOnly),
+    }
 }
 
 /// The `<kind>:[<inode>]` link string of `/proc/<pid>/ns/<kind>`, used to tell a cage's child
@@ -1241,9 +1336,62 @@ mod tests {
             candidate(103, Some(child), Some("socat"), true),
         ];
         assert_eq!(
-            choose_cage_pid(&candidates, host),
-            Some(CageTarget::Agent(102))
+            choose_cage_pids(&candidates, host),
+            Some(CageTarget::Agent(vec![102, 103]))
         );
+    }
+
+    /// The process entered is the oldest that lets its environment be read, whatever its number and
+    /// wherever the walk met it: one that refuses, or has none, does not stand in the way of the
+    /// others. When none does, the oldest says why, since it is the session's command.
+    #[test]
+    fn the_oldest_process_that_can_be_read_is_the_one_entered() {
+        let started = |pid: u32| match pid {
+            240 => Some(9),
+            103 => Some(5),
+            90 => Some(7),
+            _ => None,
+        };
+        let pids = oldest_first(vec![240, 300, 90, 103], started);
+        assert_eq!(pids, [103, 90, 240, 300]);
+
+        let refused = |pid| NoEntry::Environ {
+            pid,
+            error: io::Error::from_raw_os_error(libc::EACCES),
+        };
+        let entered = |answers: fn(u32) -> bool| {
+            first_entered(pids.clone(), |pid| match answers(pid) {
+                true => Ok(pid),
+                false if pid == 90 => Err(NoEntry::Empty),
+                false => Err(refused(pid)),
+            })
+        };
+        assert!(matches!(entered(|_| true), Ok(103)));
+        assert!(matches!(entered(|pid| pid == 240), Ok(240)));
+        assert!(matches!(
+            entered(|_| false),
+            Err(NoEntry::Environ { pid: 103, .. })
+        ));
+        assert!(matches!(
+            first_entered(vec![], |_| Ok(())),
+            Err(NoEntry::Empty)
+        ));
+    }
+
+    /// An environment that may not be read is told apart from one that is not there: the first lasts
+    /// as long as its process, and the second is a launch starting or a process that has exited.
+    #[test]
+    fn an_environment_that_is_refused_is_told_from_one_that_is_not_there() {
+        let given = |read| environ_to_give(7, read);
+        let failed = |errno| given(Err(io::Error::from_raw_os_error(errno)));
+        assert!(matches!(given(Ok(b"A=1".to_vec())), Ok(environ) if environ == b"A=1"));
+        assert!(matches!(given(Ok(vec![])), Err(NoEntry::Empty)));
+        assert!(matches!(failed(libc::ENOENT), Err(NoEntry::Empty)));
+        assert!(matches!(failed(libc::ESRCH), Err(NoEntry::Empty)));
+        assert!(matches!(
+            failed(libc::EACCES),
+            Err(NoEntry::Environ { pid: 7, error }) if error.raw_os_error() == Some(libc::EACCES)
+        ));
     }
 
     /// The cage's own `bwrap` is reported as a monitor, never as something to enter.
@@ -1263,11 +1411,11 @@ mod tests {
             candidate(100, Some(host), Some("bwrap"), true),
             candidate(101, Some(child), Some("bwrap"), true),
         ];
-        let chosen = choose_cage_pid(&candidates, host);
+        let chosen = choose_cage_pids(&candidates, host);
         assert_eq!(chosen, Some(CageTarget::MonitorOnly(101)));
         assert_ne!(
             chosen,
-            Some(CageTarget::Agent(101)),
+            Some(CageTarget::Agent(vec![101])),
             "the monitor's environ is the host's; entering it is what this distinction prevents"
         );
     }
@@ -1282,7 +1430,7 @@ mod tests {
             candidate(200, Some(host), Some("sbx"), true),
             candidate(300, None, None, false),
         ];
-        assert_eq!(choose_cage_pid(&candidates, host), None);
+        assert_eq!(choose_cage_pids(&candidates, host), None);
     }
 
     /// The mark is the project itself. Of three processes with roots of their own, only the one the
@@ -1403,8 +1551,8 @@ mod tests {
             candidate(102, Some(cage), Some("claude"), true),
         ];
         assert_eq!(
-            choose_cage_pid(&candidates, host),
-            Some(CageTarget::Agent(102)),
+            choose_cage_pids(&candidates, host),
+            Some(CageTarget::Agent(vec![102])),
             "the agent's payload must win over a fence's plugin process that comes first"
         );
 
@@ -1417,7 +1565,7 @@ mod tests {
             candidate(101, Some(cage), Some("bwrap"), true),
         ];
         assert_eq!(
-            choose_cage_pid(&candidates, host),
+            choose_cage_pids(&candidates, host),
             Some(CageTarget::MonitorOnly(101))
         );
 
@@ -1427,7 +1575,7 @@ mod tests {
             candidate(200, Some(fence), Some("bwrap"), false),
             candidate(201, Some(fence), Some("sbx-broker-ssh"), false),
         ];
-        assert_eq!(choose_cage_pid(&candidates, host), None);
+        assert_eq!(choose_cage_pids(&candidates, host), None);
     }
 
     /// The launch's network-namespace configurer is never entered as the agent.
@@ -1445,7 +1593,7 @@ mod tests {
             ..candidate(100, Some(holder), Some("sbx"), true)
         };
         assert_eq!(
-            choose_cage_pid(&[holding()], host),
+            choose_cage_pids(&[holding()], host),
             Some(CageTarget::MonitorOnly(100)),
             "the configurer is part of the launch, never a payload"
         );
@@ -1456,8 +1604,8 @@ mod tests {
             candidate(102, Some("user:[4026533809]"), Some("sleep"), true),
         ];
         assert_eq!(
-            choose_cage_pid(&candidates, host),
-            Some(CageTarget::Agent(102))
+            choose_cage_pids(&candidates, host),
+            Some(CageTarget::Agent(vec![102]))
         );
     }
 
@@ -1475,15 +1623,15 @@ mod tests {
             ..candidate(200, Some(cage), Some("sbx"), true)
         };
         assert_eq!(
-            choose_cage_pid(
+            choose_cage_pids(
                 &[keeper(), candidate(102, Some(cage), Some("sleep"), true)],
                 host
             ),
-            Some(CageTarget::Agent(102)),
+            Some(CageTarget::Agent(vec![102])),
             "the walk meets the keeper first, started after the agent or before it"
         );
         assert_eq!(
-            choose_cage_pid(&[keeper()], host),
+            choose_cage_pids(&[keeper()], host),
             Some(CageTarget::MonitorOnly(200)),
             "alone, it is no agent to enter"
         );

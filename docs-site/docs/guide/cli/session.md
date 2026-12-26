@@ -249,6 +249,10 @@ and CA settings, read from the live agent process, the same path the interactive
 in-cage rc, so it does not re-run `mise activate`; declared tools and the base toolset are on the
 launch `PATH` and resolve, but a tool the agent activated purely at runtime may not be.
 
+What the agent left running does not stand in the way. An environment that only root may read, as
+that of `ssh-agent` or `gpg-agent`, is passed over; if the agent's own is one, the oldest process
+that can be read gives its environment instead, and `attach` refuses, saying so, when there is none.
+
 `attach` provisions nothing and reads no config: it enters namespaces the cage already built.
 The joined shell or command **re-applies the cage's confinement**: the full seccomp denylist,
 `no_new_privs`, and dropped capabilities (none of that is inherited across `setns`). A syscall the

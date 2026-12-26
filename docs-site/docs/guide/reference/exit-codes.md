@@ -196,8 +196,8 @@ differs:
 | `127` | the join worked, the shell did not start | the cage has no such program: its `/bin/bash` is absent, or the command passed after `--` is not in the cage's `PATH` |
 
 A session with no live process left to enter (it ended between `sbx session ls` and the join,
-or its launch is still starting), or a shell that could not be reaped, exits `1`; an id that
-names no live session exits `2`.
+or its launch is still starting), one whose processes all have an environment only root may read, or
+a shell that could not be reaped, exits `1`; an id that names no live session exits `2`.
 
 ## `sbx config check` exits 1 on what a launch would refuse
 
