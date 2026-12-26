@@ -761,13 +761,14 @@ A loopback port is open to every program of the machine, so the console checks e
 
 Whoever has that session can change your configuration, approve a project, start a command in a
 sandbox, run an upgrade, install a plugin and remove what `sbx` keeps, logins included, as you can
-from a terminal. They can read what your sessions do, and the traffic of one that keeps it. They can have your credentials read, and are told whether each is found, not its value.
+from a terminal. They can read what your sessions do, and the traffic of one that keeps it. They can
+have your credentials read, and are told whether each is found, not its value.
 
 The page checks the console too. Once `sbx web` ends, another program can listen at the address the
-page was opened at. So when a connection fails, and each time you come back to the tab, the page sends
-neither what you type nor its session before the console has proved that it is the one that opened it.
-Where something else answers, the session ends there. A session that ends shows what you had not
-saved, for you to copy.
+page was opened at. So when a connection fails, each time you come back to the tab, and before each
+call it makes while the tab is hidden, the page sends neither what you type nor its session before
+the console has proved that it is the one that opened it. Where something else answers, the session
+ends there. A session that ends shows what you had not saved, for you to copy.
 
 The page loads nothing from the network. A program that already runs as you, outside a sandbox, can
 write your configuration or answer a request without the console, and the console does not protect
