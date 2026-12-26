@@ -488,7 +488,9 @@ The copy needs room in two places, and is refused before it starts when either i
 size, or cannot be read: in the volume, and on the disk its image is on. The image is
 [sparse](#choosing-the-size), so the room the volume shows says nothing of what that disk has left,
 and the original stays there beside the copy. Compression makes the copy smaller than the data, about
-half for a typical store, so `--force` waives the second check.
+half for a typical store, so `--force` waives the second check. The data's size is the one its files
+declare, since a copy may write out what a sparse file leaves empty: when that is what is missing, the
+refusal says so and names the file that declares the most, which a sandbox may have left in its home.
 
 Once copied, everything is written to the disk and counted again in the volume, against the original,
 before anything is switched. A disk that filled up on the way, or an entry that did not land, stops

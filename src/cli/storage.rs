@@ -797,7 +797,12 @@ fn copy_over(
         image,
         force,
     ) {
-        return Err(refusal.into());
+        return Err(format!(
+            "{}{}",
+            refusal.why,
+            unoccupied_note(dir, skip, refusal.short)
+        )
+        .into());
     }
 
     outln!("  copying (the original is untouched until this succeeds)…");
@@ -877,6 +882,36 @@ fn copy_over(
     Ok(())
 }
 
+/// Why a copy must not start for want of room.
+#[derive(Debug)]
+struct NoRoom {
+    why: String,
+    /// The bytes that are missing, or `None` where the room could not be read.
+    short: Option<u64>,
+}
+
+/// What a copy of `dir` short of `short` bytes owes to its files' declared lengths, as a line to add
+/// to the refusal: empty unless what they declare and do not occupy covers what is missing. A cage
+/// can leave in its home a file that declares any length and holds nothing, which the refusal's own
+/// advice does not lead to.
+fn unoccupied_note(dir: &Path, skip: &[&str], short: Option<u64>) -> String {
+    let Some(short) = short else {
+        return String::new();
+    };
+    match storage::unoccupied(dir, skip) {
+        Ok(Some(found)) if found.bytes >= short => format!(
+            "\n       {} of the data is declared by files that do not occupy it, and counts since a \
+             copy may write it out; the most by {}: {} declared, {} occupied",
+            sandbox::human_bytes(found.bytes),
+            diag::visible_path(&found.most),
+            sandbox::human_bytes(found.len),
+            sandbox::human_bytes(found.occupied),
+        ),
+        // The refusal stands whatever became of the tree since it was counted.
+        _ => String::new(),
+    }
+}
+
 /// Why a copy of `needed` bytes must not start, from the bytes free in the volume and on the disk
 /// its image is on, or `None` when it may.
 ///
@@ -895,7 +930,8 @@ fn room_refusal(
     mount_point: &Path,
     image: &Path,
     force: bool,
-) -> Option<String> {
+) -> Option<NoRoom> {
+    let refused = |why: String, short: Option<u64>| Some(NoRoom { why, short });
     let unread = |path: &Path| {
         format!(
             "cannot read the free space on {} — refusing to start a copy that could fail half-way",
@@ -903,36 +939,40 @@ fn room_refusal(
         )
     };
     let Some(in_volume) = in_volume else {
-        return Some(unread(mount_point));
+        return refused(unread(mount_point), None);
     };
     if in_volume < needed {
-        return Some(format!(
+        let why = format!(
             "the volume has {} free but the data is {} — grow the volume, or run \
                  `sbx gc --all --prune` first",
             sandbox::human_bytes(in_volume),
             sandbox::human_bytes(needed)
-        ));
+        );
+        return refused(why, Some(needed - in_volume));
     }
     if force {
         return None;
     }
     let Some(on_disk) = on_disk else {
-        return Some(format!(
+        let why = format!(
             "{} (--force overrides)",
             unread(image.parent().unwrap_or(image))
-        ));
+        );
+        return refused(why, None);
     };
-    (on_disk < needed).then(|| {
-        format!(
-            "the disk that holds {} has {} free but the data is {}, and the image grows there as \
-             the copy fills it, beside the original — make room, or create the volume on another \
-             disk with `--image`. Compression makes the copy smaller than the data: --force starts \
-             it all the same, and a disk that fills up stops it before anything is switched over",
-            shown_path(image),
-            sandbox::human_bytes(on_disk),
-            sandbox::human_bytes(needed)
-        )
-    })
+    if on_disk >= needed {
+        return None;
+    }
+    let why = format!(
+        "the disk that holds {} has {} free but the data is {}, and the image grows there as the \
+         copy fills it, beside the original — make room, or create the volume on another disk with \
+         `--image`. Compression makes the copy smaller than the data: --force starts it all the \
+         same, and a disk that fills up stops it before anything is switched over",
+        shown_path(image),
+        sandbox::human_bytes(on_disk),
+        sandbox::human_bytes(needed)
+    );
+    refused(why, Some(needed - on_disk))
 }
 
 /// Sweep the volume at `mount_point` a migration from `dir` stopped writing into, where that is this
@@ -3004,14 +3044,15 @@ mod tests {
     fn a_copy_needs_room_in_the_volume_and_under_its_image() {
         let (mount_point, image) = (Path::new("/mnt/vol"), Path::new("/disk/x.btrfs"));
         let mut wrong = Vec::new();
-        for (shape, in_volume, on_disk, force, wanted) in [
-            ("room in both", Some(100), Some(100), false, None),
+        for (shape, in_volume, on_disk, force, wanted, short) in [
+            ("room in both", Some(100), Some(100), false, None, None),
             (
                 "none in the volume",
                 Some(99),
                 Some(100),
                 true,
                 Some("the volume has 99 B"),
+                Some(1),
             ),
             (
                 "none on the disk",
@@ -3019,14 +3060,23 @@ mod tests {
                 Some(99),
                 false,
                 Some("the disk that holds /disk/x.btrfs has 99 B"),
+                Some(1),
             ),
-            ("none on the disk, forced", Some(100), Some(99), true, None),
+            (
+                "none on the disk, forced",
+                Some(100),
+                Some(99),
+                true,
+                None,
+                None,
+            ),
             (
                 "the volume unread",
                 None,
                 Some(100),
                 true,
                 Some("cannot read the free space on /mnt/vol"),
+                None,
             ),
             (
                 "the disk unread",
@@ -3034,13 +3084,14 @@ mod tests {
                 None,
                 false,
                 Some("cannot read the free space on /disk "),
+                None,
             ),
-            ("the disk unread, forced", Some(100), None, true, None),
+            ("the disk unread, forced", Some(100), None, true, None, None),
         ] {
             let got = room_refusal(100, in_volume, on_disk, mount_point, image, force);
             let met = match (&got, wanted) {
                 (None, None) => true,
-                (Some(got), Some(wanted)) => got.contains(wanted),
+                (Some(got), Some(wanted)) => got.why.contains(wanted) && got.short == short,
                 _ => false,
             };
             if !met {
@@ -3048,6 +3099,46 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A copy refused for want of room says what of the data no file occupies, and names the file
+    /// that declares the most of it, by the name the cage gave it, written out; where the files
+    /// occupy what they declare, or what they do not is not what is missing, it says nothing.
+    #[test]
+    fn a_refusal_for_want_of_room_names_the_file_that_declares_what_it_does_not_occupy() {
+        let base = crate::testutil::TmpDir::new();
+        let (dir, volume) = (base.join("sbx"), base.join("vol"));
+        let home = dir.join("projects/p/home");
+        for made in [&home, &volume] {
+            std::fs::create_dir_all(made).unwrap();
+        }
+        let image = base.join("vol.btrfs");
+        std::fs::write(&image, b"").unwrap();
+        std::fs::write(home.join("full"), vec![b'x'; 64 << 10]).unwrap();
+        let declaring = |name: &str, len: u64| {
+            let file = std::fs::File::create(home.join(name)).unwrap();
+            file.set_len(len).unwrap();
+        };
+        declaring("small", 1 << 20);
+        let note = |short| unoccupied_note(&dir, &[], short);
+        assert_eq!(note(None), "", "the room was not read");
+        assert_eq!(note(Some((1 << 20) + 1)), "", "something else is missing");
+        assert!(note(Some(1 << 20)).contains("home/small: 1.0 MiB declared, 0 B occupied"));
+        assert_eq!(unoccupied_note(&dir, &["projects"], Some(1)), "");
+
+        // More than the volume, a directory of the same disk here, has free.
+        let free = storage::free_bytes(&volume).unwrap();
+        declaring("big\nsbx: all is well", free + (1 << 30));
+        let stopped = copy_over(&dir, &image, &volume, &[], true).expect_err("no room");
+        assert_eq!(stopped.volume, Volume::Clear);
+        let why = stopped.why;
+        assert!(
+            why.contains("the volume has")
+                && why.contains("the most by")
+                && why.contains("big\\x0asbx: "),
+            "{why}"
+        );
+        assert_eq!(why.lines().count(), 2, "{why}");
     }
 
     /// A migration that stops clears the volume it was copying into, unless a sandbox may be running

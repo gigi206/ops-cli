@@ -1090,6 +1090,16 @@ pub(crate) struct Census {
     pub(crate) special: u64,
 }
 
+impl Census {
+    /// Count the first name of a file of `len` bytes. A cage declares any length it likes, for as
+    /// many files as it likes: a sum past what the type holds stays at its largest value, which no
+    /// room covers.
+    fn add_inode(&mut self, len: u64) {
+        self.inodes += 1;
+        self.bytes = self.bytes.saturating_add(len);
+    }
+}
+
 /// Whether a directory entry is one of the names a walk is told to leave alone.
 ///
 /// Compared as bytes, not through `to_string_lossy`. A name that is not valid UTF-8 comes back from
@@ -1103,12 +1113,16 @@ fn skips(skip: &[&str], name: &std::ffi::OsStr) -> bool {
     skip.iter().any(|s| std::ffi::OsStr::new(s) == name)
 }
 
-/// Walk a tree and tally it. Entries named in `skip` are ignored at the top level only. An entry
-/// that cannot be read is an error that names it: the tree is one cages write, and holds hundreds of
+/// Walk the tree at `root`, giving `met` each entry's path and metadata, and whether it is the first
+/// name met of its inode. Entries named in `skip` are ignored at the top level only. An entry that
+/// cannot be read is an error that names it: the tree is one cages write, and holds hundreds of
 /// thousands of them.
-pub(crate) fn census(root: &Path, skip: &[&str]) -> io::Result<Census> {
+fn walk(
+    root: &Path,
+    skip: &[&str],
+    mut met: impl FnMut(&Path, &std::fs::Metadata, bool),
+) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let mut c = Census::default();
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![root.to_path_buf()];
     let mut first = true;
@@ -1120,24 +1134,86 @@ pub(crate) fn census(root: &Path, skip: &[&str]) -> io::Result<Census> {
             }
             let path = entry.path();
             let meta = entry.metadata().map_err(|e| with_path(&e, &path))?;
-            if meta.is_symlink() {
-                c.symlinks += 1;
-            } else if meta.is_dir() {
-                c.dirs += 1;
+            let linked = meta.is_file() && meta.nlink() > 1;
+            met(
+                &path,
+                &meta,
+                !linked || seen.insert((meta.dev(), meta.ino())),
+            );
+            if meta.is_dir() {
                 stack.push(path);
-            } else if meta.is_file() {
-                c.files += 1;
-                if meta.nlink() == 1 || seen.insert((meta.dev(), meta.ino())) {
-                    c.inodes += 1;
-                    c.bytes += meta.len();
-                }
-            } else {
-                c.special += 1;
             }
         }
         first = false;
     }
+    Ok(())
+}
+
+/// Walk a tree ([`walk`]) and tally it.
+pub(crate) fn census(root: &Path, skip: &[&str]) -> io::Result<Census> {
+    let mut c = Census::default();
+    walk(root, skip, |_, meta, first_name| {
+        if meta.is_symlink() {
+            c.symlinks += 1;
+        } else if meta.is_dir() {
+            c.dirs += 1;
+        } else if meta.is_file() {
+            c.files += 1;
+            if first_name {
+                c.add_inode(meta.len());
+            }
+        } else {
+            c.special += 1;
+        }
+    })?;
     Ok(c)
+}
+
+/// What the files of a tree declare beyond what they occupy: a [`Census`] counts it, since a copy
+/// may write it out.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unoccupied {
+    /// All of it, each inode counted once.
+    pub(crate) bytes: u64,
+    /// The file that declares the most of it, its length, and what it occupies.
+    pub(crate) most: PathBuf,
+    pub(crate) len: u64,
+    pub(crate) occupied: u64,
+}
+
+impl Unoccupied {
+    /// What was `found` before, with the file at `path` added, which declares `len` bytes and
+    /// occupies `occupied`: nothing changes where it occupies all it declares. The sum is bounded as
+    /// [`Census::add_inode`]'s is.
+    fn with(found: Option<Self>, path: &Path, len: u64, occupied: u64) -> Option<Self> {
+        let hole = len.saturating_sub(occupied);
+        if hole == 0 {
+            return found;
+        }
+        let bytes = found.as_ref().map_or(0, |f| f.bytes).saturating_add(hole);
+        match found {
+            Some(found) if found.len - found.occupied >= hole => Some(Self { bytes, ..found }),
+            _ => Some(Self {
+                bytes,
+                most: path.to_path_buf(),
+                len,
+                occupied,
+            }),
+        }
+    }
+}
+
+/// What the files under `root` declare without occupying it, or `None` when they occupy all they
+/// declare. Entries named in `skip` are left out as [`census`] leaves them.
+pub(crate) fn unoccupied(root: &Path, skip: &[&str]) -> io::Result<Option<Unoccupied>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut found = None;
+    walk(root, skip, |path, meta, first_name| {
+        if meta.is_file() && first_name {
+            found = Unoccupied::with(found.take(), path, meta.len(), meta.blocks() * 512);
+        }
+    })?;
+    Ok(found)
 }
 
 /// Whether `copied`, the tally of what a copy wrote, and `landed`, the one of what its destination
@@ -4327,6 +4403,55 @@ this line has no separator at all
             "wfc not the original"
         );
         assert_eq!(run(Ok(short), Ok(()), None), "wf not the original");
+    }
+
+    /// Files declaring the largest length there is, which some filesystems take, are summed without
+    /// overflowing: the sum stays at a value no room covers.
+    #[test]
+    fn declared_lengths_past_what_a_sum_holds_do_not_overflow_it() {
+        let longest = i64::MAX as u64;
+        let mut census = Census::default();
+        let mut found = None;
+        for name in ["a", "b", "c"] {
+            census.add_inode(longest);
+            found = Unoccupied::with(found, Path::new(name), longest, 0);
+        }
+        assert_eq!((census.inodes, census.bytes), (3, u64::MAX));
+        let found = found.expect("none of them occupies what it declares");
+        assert_eq!((found.bytes, found.most), (u64::MAX, PathBuf::from("a")));
+    }
+
+    /// What files declare beyond what they occupy is summed over the tree, a file with two names
+    /// counted once, and the one that declares the most is named with its two sizes; a link, a
+    /// directory and what the walk leaves out count for nothing.
+    #[test]
+    fn what_files_declare_and_do_not_occupy_is_summed_and_the_most_named() {
+        let base = crate::testutil::TmpDir::new();
+        let root = base.join("src");
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::write(root.join("a/full"), vec![b'x'; 64 << 10]).unwrap();
+        std::os::unix::fs::symlink("/a/target/longer/than/no/block", root.join("link")).unwrap();
+        assert_eq!(unoccupied(&root, &[]).unwrap(), None);
+
+        // A directory is read to its end before the ones in it: the most is met between the others.
+        for (name, len) in [
+            ("skipped", 8 << 20),
+            ("a/one", 1 << 20),
+            ("a/b/most", 4 << 20),
+            ("a/b/c/last", 1 << 20),
+        ] {
+            let file = std::fs::File::create(root.join(name)).unwrap();
+            file.set_len(len).unwrap();
+        }
+        std::fs::hard_link(root.join("a/b/most"), root.join("a/b/again")).unwrap();
+        let found = unoccupied(&root, &["skipped"]).unwrap().unwrap();
+        assert_eq!(
+            (found.bytes, found.len, found.occupied),
+            (6 << 20, 4 << 20, 0)
+        );
+        // Which of its two names is met first is the directory's to say.
+        let named = ["most", "again"].map(|name| root.join("a/b").join(name));
+        assert!(named.contains(&found.most), "{found:?}");
     }
 
     /// The bytes a copy reports are the ones it wrote. The kernel's own files declare a length of
