@@ -4278,17 +4278,7 @@ pub(crate) fn unset(path: &Path, key: &str) -> Result<Written<bool>, ManageError
     let segments = split_key(key)?;
     let (parents, leaf) = segments.split_at(segments.len() - 1);
 
-    let Some(table) = existing_parent_mut(&mut doc, parents) else {
-        return Ok(Written {
-            writing,
-            outcome: false,
-            text: doc.to_string(),
-            notes: Vec::new(),
-            ignored: false,
-        });
-    };
-    let existed = table.remove(leaf[0].as_str()).is_some();
-    if !existed {
+    if !take_out(&mut doc, parents, &leaf[0]) {
         return Ok(Written {
             writing,
             outcome: false,
@@ -5051,20 +5041,17 @@ fn remove_rule_from(
     let Some(parent) = parent else {
         return Ok(RemoveOutcome::NotPresent);
     };
+    let mut emptied = false;
     let removed = match parent.get_mut(table) {
         Some(Item::Table(t)) => {
             let hit = t
                 .get_mut(key)
                 .and_then(Item::as_array_mut)
                 .is_some_and(|arr| remove_entries(arr, |v| v.as_str() == Some(rule)));
-            // Drop a now-empty list so no `mute = []` residue is left behind.
-            if hit
-                && t.get(key)
-                    .and_then(Item::as_array)
-                    .is_some_and(Array::is_empty)
-            {
-                t.remove(key);
-            }
+            emptied = t
+                .get(key)
+                .and_then(Item::as_array)
+                .is_some_and(Array::is_empty);
             hit
         }
         Some(Item::Value(v)) if v.is_inline_table() => {
@@ -5075,14 +5062,10 @@ fn remove_rule_from(
                 .get_mut(key)
                 .and_then(Value::as_array_mut)
                 .is_some_and(|arr| remove_entries(arr, |v| v.as_str() == Some(rule)));
-            if hit
-                && it
-                    .get(key)
-                    .and_then(Value::as_array)
-                    .is_some_and(Array::is_empty)
-            {
-                it.remove(key);
-            }
+            emptied = it
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(Array::is_empty);
             hit
         }
         // Absent, a bare-string posture (no lists), or a malformed field: nothing to remove.
@@ -5090,6 +5073,12 @@ fn remove_rule_from(
     };
     if !removed {
         return Ok(RemoveOutcome::NotPresent);
+    }
+    // Drop a now-empty list so no `mute = []` residue is left behind.
+    if emptied {
+        let app = app.into_iter().flat_map(|name| ["app", name]);
+        let parents: Vec<String> = app.chain([table]).map(str::to_string).collect();
+        take_out(&mut doc, &parents, key);
     }
     let text = write_doc(path, &doc)?;
     Ok(RemoveOutcome::Removed { text, writing })
@@ -5263,14 +5252,7 @@ fn promote(parent: &mut dyn TableLike, root: bool, field: &str, mut table: Table
 
     let above = text(key.prefix());
     let beside = text(posture.suffix());
-    let mut apart = 0;
-    let mut end = 0;
-    for line in above.split_inclusive('\n') {
-        end += line.len();
-        if line.trim().is_empty() {
-            apart = end;
-        }
-    }
+    let apart = set_apart(&above);
     let next = parent
         .iter()
         .skip_while(|(name, _)| *name != field)
@@ -5315,6 +5297,71 @@ fn promote(parent: &mut dyn TableLike, root: bool, field: &str, mut table: Table
             "\n"
         };
         table.decor_mut().set_prefix(format!("{blank}{close}"));
+    }
+}
+
+/// How much of `above`, what stands before a key, a blank line sets apart from it. The spaces the
+/// key is indented by end it, and are no line.
+fn set_apart(above: &str) -> usize {
+    let mut apart = 0;
+    let mut end = 0;
+    for line in above.split_inclusive('\n') {
+        end += line.len();
+        if line.ends_with('\n') && line.trim().is_empty() {
+            apart = end;
+        }
+    }
+    apart
+}
+
+/// Take `leaf` out of the table at `parents`, with the comments that touch it. Returns whether it
+/// was there.
+///
+/// Comments a blank line sets apart from it, as those that open a file, speak of the file and not
+/// of the key ([`promote`]): they stay in place, above what follows. The document keeps them on the
+/// key they stand before, wherever the next one is, so they are put back in the text the removal
+/// leaves, which is the same up to where they stood.
+fn take_out(doc: &mut DocumentMut, parents: &[String], leaf: &str) -> bool {
+    let was = doc.to_string();
+    let table = existing_parent_mut(doc, parents);
+    if table.and_then(|table| table.remove(leaf)).is_none() {
+        return false;
+    }
+    let kept = toml_edit::Document::parse(was.as_str())
+        .ok()
+        .and_then(|read| {
+            let table = existing_parent(&read, parents)?;
+            let above = written_above(table.key(leaf)?, table.get(leaf)?)?;
+            let apart = above.start..above.start + set_apart(was.get(above)?);
+            was.get(apart.clone())?.contains('#').then_some(apart)
+        });
+    if let Some(kept) = kept
+        && let Some(rest) = doc.to_string().strip_prefix(&was[..kept.start])
+    {
+        let rest = rest.trim_start_matches(['\n', '\r']);
+        let kept = match rest.is_empty() {
+            true => was[..kept.end].trim_end().to_string() + "\n",
+            false => was[..kept.end].to_string(),
+        };
+        if let Ok(with) = (kept + rest).parse() {
+            *doc = with;
+        }
+    }
+    true
+}
+
+/// Where what stands before the `item` at `key` is in the text they were read from: before the key
+/// of a value, before the header of a table, and before the first of what it holds for a table
+/// that has no header of its own.
+fn written_above(key: &toml_edit::Key, item: &Item) -> Option<std::ops::Range<usize>> {
+    match item {
+        Item::Table(table) if table.is_implicit() || table.is_dotted() => table
+            .iter()
+            .filter_map(|(name, item)| written_above(table.key(name)?, item))
+            .min_by_key(|above| above.start),
+        Item::Table(table) => table.decor().prefix()?.span(),
+        Item::ArrayOfTables(tables) => tables.iter().next()?.decor().prefix()?.span(),
+        _ => key.leaf_decor().prefix()?.span(),
     }
 }
 
@@ -5438,8 +5485,8 @@ fn parent_table_mut<'d>(
 ///
 /// This is the descent the verbs that only *read* the leaf make — `get`, so a missing parent is
 /// "no such key" rather than a materialized table in a file the caller never asked to write.
-fn existing_parent<'d>(doc: &'d DocumentMut, parents: &[String]) -> Option<&'d dyn TableLike> {
-    let mut table: &dyn TableLike = doc.as_table();
+fn existing_parent<'d>(doc: &'d Table, parents: &[String]) -> Option<&'d dyn TableLike> {
+    let mut table: &dyn TableLike = doc;
     for seg in parents.iter().map(String::as_str) {
         table = table.get(seg).and_then(Item::as_table_like)?;
     }
@@ -6056,6 +6103,103 @@ pub(crate) fn remove_document(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a file says of itself outlives the first key of it: a removal takes the comments that
+    /// touch the key and leaves in place those a blank line sets apart, whatever the key is and
+    /// whatever follows it.
+    #[test]
+    fn a_removal_leaves_the_comments_set_apart_from_the_key() {
+        let dir = crate::testutil::TmpDir::new();
+        let path = dir.join(".sbx.toml");
+        let head = "# Réglages du projet.\n# Voir le wiki.\n\n";
+        for (key, before, after) in [
+            // The comment that touches the key goes with it, and the next key takes its place.
+            (
+                "gpu",
+                "{head}# carte graphique\ngpu = true\naudio = true\n",
+                "{head}audio = true\n",
+            ),
+            (
+                "gpu",
+                "{head}gpu = true\n\n# son\naudio = true\n",
+                "{head}# son\naudio = true\n",
+            ),
+            // What follows is a table, or nothing.
+            (
+                "gpu",
+                "{head}gpu = true\n\n[network]\nmode = \"deny\"\n",
+                "{head}[network]\nmode = \"deny\"\n",
+            ),
+            (
+                "gpu",
+                "{head}gpu = true\n",
+                "# Réglages du projet.\n# Voir le wiki.\n",
+            ),
+            // A table, by its header, by the one of a table under it, and by dotted keys.
+            (
+                "network",
+                "{head}# réseau\n[network]\nmode = \"deny\"\n\n[limits]\ntasks_max = 64\n",
+                "{head}[limits]\ntasks_max = 64\n",
+            ),
+            (
+                "app",
+                "{head}[app.a]\ncmd = [\"x\"]\n\n[limits]\ntasks_max = 64\n",
+                "{head}[limits]\ntasks_max = 64\n",
+            ),
+            (
+                "fs",
+                "{head}fs.deny = [\"a\"]\nfs.scan = [\"b\"]\ngpu = true\n",
+                "{head}gpu = true\n",
+            ),
+            // Below the first key, and inside a table.
+            (
+                "audio",
+                "gpu = true\n\n# -- son --\n\n# le micro\naudio = true\ndbus = true\n",
+                "gpu = true\n\n# -- son --\n\ndbus = true\n",
+            ),
+            (
+                "network.mute",
+                "[network]\nmode = \"deny\"\n\n# -- bruit --\n\nmute = [\"a.test\"]\n\n[limits]\ntasks_max = 64\n",
+                "[network]\nmode = \"deny\"\n\n# -- bruit --\n\n[limits]\ntasks_max = 64\n",
+            ),
+            // Indented, where what comes before the key on its line is no blank line.
+            (
+                "network.mute",
+                "[network]\n  # bruit\n  mute = [\"a.test\"]\n  mode = \"deny\"\n",
+                "[network]\n  mode = \"deny\"\n",
+            ),
+            (
+                "network.mute",
+                "[network]\n  # -- bruit --\n\n  # le CI\n  mute = [\"a.test\"]\n  mode = \"deny\"\n",
+                "[network]\n  # -- bruit --\n\n  mode = \"deny\"\n",
+            ),
+            // Nothing is set apart: the comment is the key's.
+            (
+                "gpu",
+                "# carte graphique\ngpu = true\naudio = true\n",
+                "audio = true\n",
+            ),
+        ] {
+            let [before, after] = [before, after].map(|text| text.replace("{head}", head));
+            std::fs::write(&path, &before).unwrap();
+            assert!(unset(&path, key).expect(&before).outcome, "{before}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after, "{before}");
+        }
+        // The last rule of a list takes the list with it, by the same rule.
+        for (app, at) in [(None, "network"), (Some("a"), "app.a.network")] {
+            let header = format!("[{at}]\nmode = \"deny\"\n{head}# le CI\n");
+            std::fs::write(
+                &path,
+                format!("{header}allow = [\"x.test\"]\ndeny = [\"y.test\"]\n"),
+            )
+            .unwrap();
+            let removed = remove_egress_rule(&path, app, EgressList::Allow, "x.test").unwrap();
+            assert!(matches!(removed, RemoveOutcome::Removed { .. }));
+            let left = std::fs::read_to_string(&path).unwrap();
+            let expected = format!("[{at}]\nmode = \"deny\"\n{head}deny = [\"y.test\"]\n");
+            assert_eq!(left, expected);
+        }
+    }
 
     /// [`super::add_proc_rule`] with no posture below the file.
     fn add_proc_rule(

@@ -230,6 +230,10 @@ the project's `.sbx.toml`, trusted or not.
 | `rm` | one entry of a list |
 | `unset` | the key itself, list or not |
 
+A key that `unset` removes goes with the comment written right above it. One that a blank line sets
+apart, such as the header of the file, stays in place. The same holds for a list that loses its last
+entry to `sbx net unallow`, `sbx proc unallow` or their siblings, and goes with it.
+
 ```sh
 sbx config set gpu true                        # boolean, written as one
 sbx config set limits.tasks_max 4096           # integer
