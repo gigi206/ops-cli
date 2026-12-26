@@ -12213,6 +12213,35 @@ fn only_a_tail_that_begins_a_needle_is_what_a_cut_left_of_it() {
     );
 }
 
+/// A response cut by a failing connection gives the client all that was read of it, masked, whether
+/// or not a secret is scanned for.
+#[test]
+fn a_response_cut_by_an_error_is_delivered_up_to_it_masked() {
+    struct Reset(ChunkReader);
+    impl Read for Reset {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => Err(io::ErrorKind::ConnectionReset.into()),
+                n => Ok(n),
+            }
+        }
+    }
+    let cut = || {
+        Reset(ChunkReader {
+            data: b"one line\nand SECRET, unended".to_vec(),
+            pos: 0,
+            chunk: 5,
+        })
+    };
+    let needles = [SecretNeedle::named("test-secret", b"SECRET".to_vec())];
+    let (mut masked, mut plain) = (Vec::new(), Vec::new());
+    let ended = pump_redacting(&mut cut(), &mut masked, &needles).map_err(|e| e.kind());
+    assert_eq!(ended, Err(io::ErrorKind::ConnectionReset));
+    assert_eq!(masked, b"one line\nand ******, unended");
+    pump_to_eof(&mut cut(), &mut plain).expect_err("the same error");
+    assert_eq!(plain.len(), masked.len());
+}
+
 #[test]
 fn pump_redacting_passes_clean_bytes_through_unchanged() {
     let needles = vec![SecretNeedle::named("test-secret", b"SECRET".to_vec())];

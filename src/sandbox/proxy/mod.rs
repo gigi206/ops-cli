@@ -2438,7 +2438,13 @@ fn pump_redacting<R: Read, W: Write>(
             Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
             // Retried, for the reason `pump_to_eof` gives.
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+            // What was read before the connection failed is the client's, as it is of a response
+            // that scans for nothing: no next read brings what is held an end.
+            Err(e) => {
+                w.write_all(&masked)?;
+                w.flush().ok();
+                return Err(e);
+            }
         };
         window.extend_from_slice(&buf[..n]);
         masked.extend_from_slice(&buf[..n]);
