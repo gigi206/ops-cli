@@ -270,10 +270,11 @@ impl Terminals {
             return Ok(json!({}));
         }
         let (columns, rows) = state.screen.resize(args.size.columns, args.size.rows);
-        one.moved.notify_all();
-        drop(state);
-        // One whose program has ended has nobody to tell.
+        // Before the screen is let go of, so that two pages leave both at the same size. One whose
+        // program has ended has nobody to tell.
         let _ = sandbox::resize_terminal(one.master.as_fd(), columns as u16, rows as u16);
+        drop(state);
+        one.moved.notify_all();
         Ok(json!({}))
     }
 
@@ -715,6 +716,55 @@ mod tests {
             let id = one["id"].as_u64().unwrap();
             assert!(terminals.close(&Named { id }).is_ok());
         }
+    }
+
+    /// Two tabs of different sizes can show one terminal.
+    #[test]
+    fn the_program_has_the_size_of_the_screen_whoever_gave_it_last() {
+        let (terminals, id) = runs("exec cat");
+        let one = terminals.named(id).unwrap_or_else(|_| panic!("closed"));
+        let meet = std::sync::Barrier::new(3);
+        // The two are on one processor: the one that waits often runs as soon as the other lets it
+        // in, before that one goes on.
+        // SAFETY: the set is of the type and the size the calls expect, and this thread's to fill.
+        let alone = unsafe {
+            let mut alone: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(libc::sched_getcpu().unsigned_abs() as usize, &mut alone);
+            alone
+        };
+        std::thread::scope(|scope| {
+            for columns in [60, 80] {
+                let (terminals, meet) = (&terminals, &meet);
+                scope.spawn(move || {
+                    // SAFETY: as above, for the thread that calls it alone.
+                    unsafe { libc::sched_setaffinity(0, size_of_val(&alone), &raw const alone) };
+                    for turn in 0..300 {
+                        let rows = 5 + turn % 2;
+                        let size = Size { columns, rows };
+                        meet.wait();
+                        let _ = terminals.fit(&Fit { id, size });
+                        meet.wait();
+                    }
+                });
+            }
+            let mut apart = 0;
+            for _ in 0..300 {
+                let held = locked(&one.state);
+                meet.wait();
+                std::thread::sleep(Duration::from_millis(1));
+                drop(held);
+                meet.wait();
+                // SAFETY: the call fills the structure it is given, of the type it expects.
+                let given = unsafe {
+                    let mut size: libc::winsize = std::mem::zeroed();
+                    libc::ioctl(one.master.as_raw_fd(), libc::TIOCGWINSZ, &raw mut size);
+                    (usize::from(size.ws_col), usize::from(size.ws_row))
+                };
+                apart += usize::from(given != locked(&one.state).screen.size());
+            }
+            assert_eq!(apart, 0, "times the two were not at one size");
+        });
+        assert!(terminals.close(&Named { id }).is_ok());
     }
 
     /// The end of the console closes its terminals, which is what ends the programs in them.

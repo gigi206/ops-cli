@@ -394,7 +394,8 @@ it:
 - When the [rules](../networking/rules) refuse a request, the page shows the rule that has the later
   launches let it through, and what writing it does to the project's config. **Save the rule** writes
   it and trusts the result, as the [answer **Always**](#always) does. **Allow in this session** gives
-  the rule to the session alone, while it runs.
+  the rule to the session alone, while it runs. When there is no rule to write, the one the session
+  would be given is shown on its own.
 - When a `deny` rule names it, no rule beats that one: the page names it, and leads to the settings
   that hold it.
 - When one of the [guards](../networking/observability#sbx-net-stats) stopped it, whatever the rules

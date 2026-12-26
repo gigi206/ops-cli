@@ -223,9 +223,7 @@ pub(super) fn progress(data_dir: &Path, runs: &Runs, args: &Seen) -> Answer {
     };
     launch.progress(args, |ended| match ended {
         None => Ok(json!({ "state": "starting" })),
-        Some(Ended { session: None, .. }) if launch.is_stopped() => {
-            Ok(json!({ "state": "cancelled" }))
-        }
+        Some(ended) if launch.was_stopped(ended) => Ok(json!({ "state": "cancelled" })),
         Some(ended) => came_of(data_dir, &launch.project, ended),
     })
 }
@@ -236,7 +234,7 @@ pub(super) fn last(runs: &Runs) -> Json {
     runs.last(Kind::Launch).map_or(Json::Null, |launch| {
         let state = match launch.ended() {
             None => "starting",
-            Some(Ended { session: None, .. }) if launch.is_stopped() => "cancelled",
+            Some(ended) if launch.was_stopped(ended) => "cancelled",
             Some(Ended { session: None, .. }) => "failed",
             Some(_) => "started",
         };
@@ -395,6 +393,19 @@ mod tests {
         assert!(!bench.project().join("ran").exists(), "its daemon went on");
         bench.call("leave", json!({ "id": id }));
         assert_eq!(bench.start(None, &["true"]).0, 200);
+    }
+
+    /// The page has the button until it learns that the launch failed, which says why.
+    #[test]
+    fn a_launch_that_failed_before_it_was_cancelled_is_told_as_it_ended() {
+        let bench = Bench::new("exit 1");
+        let (_, begun) = bench.start(Some("claude"), &[]);
+        bench.came(&begun["id"], "failed");
+        bench.call("interrupt", json!({ "id": begun["id"] }));
+        let failed = bench.came(&begun["id"], "failed");
+        assert_eq!(failed["run"]["came"]["why"], "exit status: 1");
+        let listed = &bench.call("live", json!({})).1["starting"];
+        assert_eq!(listed["state"], "failed");
     }
 
     /// The command is over when it ends, and not when all it started has let go of its output.

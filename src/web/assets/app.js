@@ -49,15 +49,21 @@ function say(box, ...kids) {
 
 let token = sessionStorage.getItem("sbx-session");
 
-async function call(name, body) {
+/** Aborted when the page is replaced by another, for what it waits for then. */
+let left = new AbortController();
+
+/** Ask the console `name`, until `signal` is aborted. */
+async function call(name, body, signal) {
   let answer;
   try {
     answer = await fetch(`/api/${name}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
       body: JSON.stringify(body),
+      signal,
     });
-  } catch {
+  } catch (e) {
+    if (signal?.aborted) throw e;
     throw new Error("The console has stopped. Run `sbx web` again and open its link.");
   }
   const data = await answer.json();
@@ -1404,6 +1410,9 @@ async function drawPage(stays = false) {
   if (turn !== drawing) return;
   const { scrollTop } = page;
   page.replaceChildren(...[content].flat(Infinity).filter(Boolean));
+  // A browser asks a console a few things at once, and one it waits for in vain would hold its turn.
+  left.abort();
+  left = new AbortController();
   drawMarks();
   drawLive();
   // What the keyboard was on went with the page before: it goes on from this one.
@@ -1632,7 +1641,7 @@ async function removeEntry(scope) {
   }
   try {
     if (whole) {
-      await clean(project, false, { what: "app", app: scope.name });
+      await clean(project, false, { what: "app", app: scope.name, file: draft.file.base });
       drafts.delete(keyOf(draft.target));
       return;
     }
@@ -2211,6 +2220,7 @@ async function showRefused(row, about, of) {
     h("p", {}, coded(`${why[0].toUpperCase()}${why.slice(1).replace(/\.$/, "")}.`)),
     h("p", {}, says()),
     rule?.text !== undefined && ruleShown(rule),
+    session && running && (rule?.text === undefined || session !== rule.rule) && h("p", { class: "help" }, "The rule its session would be given is ", h("code", {}, session), "."),
     h("div", { class: "row" }, close(),
       session && running && button("Allow in this session", give),
       rule?.at && button(goLabel(rule.at), () => goAbout(rule.at, of.project), true),
@@ -3877,7 +3887,7 @@ function drawTerminal() {
     let waits = false;
     while (box.isConnected || !waits) {
       try {
-        const next = await call("screen", { id, seen: now.seen, past: now.past.next, waits: waits && !document.hidden });
+        const next = await call("screen", { id, seen: now.seen, past: now.past.next, waits: waits && !document.hidden }, waits ? left.signal : undefined);
         if (waits && !box.isConnected) return;
         waits = true;
         over = Boolean(next.over);
@@ -4987,7 +4997,7 @@ function drawHomes({ apps, total_bytes: total }) {
           h("button", { class: "button danger", type: "button", onclick: (e) => cleanAsked(e.currentTarget, whole, [
             `${app.profile ? "The file that describes it goes, and every home it has with" : "Every home it has goes, with"} its tools, its settings, its history and its logins, in every project. It cannot be undone.`,
             "What the file of a project says of the app stays there.",
-          ], "Delete", { what: "app", app: name }) }, app.profile ? "Delete the app and its home…" : "Delete its home…"))));
+          ], "Delete", { what: "app", app: name, file: Boolean(app.profile) }) }, app.profile ? "Delete the app and its home…" : "Delete its home…"))));
   };
   return [
     h("h2", { class: "section-title" }, "Apps"),

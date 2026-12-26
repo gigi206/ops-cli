@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::Value as Json;
 
@@ -913,6 +914,11 @@ fn what_was_refused_is_explained_and_let_through_from_its_line() {
     stage
         .browser
         .reads("The settings let it through as they are.");
+    // There is no rule to show, but for the one the button gives: the one that was saved, with the
+    // methods it is read with.
+    stage
+        .browser
+        .reads("The rule its session would be given is {GET,HEAD} https://api.test.");
     stage.browser.presses("Close");
 
     // What the search looks for is what a line says, and not the button beside it.
@@ -1427,6 +1433,35 @@ fn a_terminal_draws_what_a_program_wrote_and_finds_it_again() {
     stage.browser.presses("Close it");
     stage.browser.presses("Close it");
     stage.browser.until("location.hash === '#/sessions'");
+}
+
+/// A browser opens six connections to a console at most, and a terminal at rest answers after
+/// twenty seconds.
+#[test]
+fn a_terminal_that_was_left_holds_up_nothing() {
+    let Some(mut stage) = Stage::open(with_programs) else {
+        return;
+    };
+    stage.starts("keys");
+    let at = stage.browser.tells("location.hash");
+    let from = Instant::now();
+    for _ in 0..7 {
+        stage.browser.goes("#/sessions");
+        stage.browser.goes(at.as_str().unwrap());
+        stage.reads("ready");
+        // It is asked for whole, and then waited for.
+        stage
+            .browser
+            .tells("new Promise((then) => setTimeout(then, 100))");
+    }
+    stage.browser.press("x");
+    stage.reads("ready x");
+    assert!(
+        from.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        from.elapsed()
+    );
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
 #[test]

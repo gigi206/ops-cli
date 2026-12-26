@@ -12,6 +12,8 @@
 //! review showed, so that a file rewritten from inside a cage in between is not approved with them.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
@@ -211,7 +213,7 @@ pub(super) fn find(target: &Target, project: &Path) -> Result<Found, Response> {
 }
 
 /// The refusal of a call made from contents the file no longer holds.
-fn changed_since() -> Response {
+pub(super) fn changed_since() -> Response {
     Response::refusal(
         409,
         "the file changed since this page read it: load it again and redo the change",
@@ -611,6 +613,16 @@ fn overview(args: &OnProject, data_dir: Option<&Path>) -> Answer {
     }))
 }
 
+/// How long the directories of the projects are looked for. One of them can be on a share whose
+/// server does not answer, where a look never ends.
+const LOOKS_WITHIN: Duration = Duration::from_secs(1);
+
+/// The most looks at once, those that do not end included: past them, none is begun.
+const LOOKS_AT_ONCE: usize = 4;
+
+/// The looks that have not ended.
+static LOOKS: AtomicUsize = AtomicUsize::new(0);
+
 /// The projects sbx has launched whose directory is still there, and `current`, in path order. A
 /// tree that names none, or one that is not text, is left out: the page could not ask for it.
 fn launched_projects(data_dir: Option<&Path>, current: &Path) -> Vec<String> {
@@ -619,13 +631,53 @@ fn launched_projects(data_dir: Option<&Path>, current: &Path) -> Vec<String> {
         .into_iter()
         .flatten()
         .flatten();
-    let mut projects: std::collections::BTreeSet<String> = trees
-        .filter_map(|tree| crate::sandbox::read_marker(&tree.path()).ok().flatten())
-        .filter(|dir| dir.is_dir())
+    let named = trees.filter_map(|tree| crate::sandbox::read_marker(&tree.path()).ok().flatten());
+    let there = not_gone(&LOOKS, named.collect(), Path::is_dir);
+    let mut projects: std::collections::BTreeSet<String> = (there.into_iter())
         .filter_map(|dir| dir.into_os_string().into_string().ok())
         .collect();
     projects.extend(current.to_str().map(str::to_string));
     projects.into_iter().collect()
+}
+
+/// `dirs` without the ones `is_there` says are not, of those it told of within [`LOOKS_WITHIN`]. A
+/// look that does not end is left behind with its thread, and counted in `looks`: when
+/// [`LOOKS_AT_ONCE`] have not ended, `dirs` are all kept.
+fn not_gone(
+    looks: &'static AtomicUsize,
+    mut dirs: Vec<PathBuf>,
+    is_there: impl Fn(&Path) -> bool + Send + 'static,
+) -> Vec<PathBuf> {
+    if looks.fetch_add(1, Ordering::SeqCst) >= LOOKS_AT_ONCE {
+        looks.fetch_sub(1, Ordering::SeqCst);
+        return dirs;
+    }
+    let (tells, told) = std::sync::mpsc::channel();
+    let asked = dirs.clone();
+    let look = move || {
+        for dir in asked {
+            let there = is_there(&dir);
+            if tells.send((dir, there)).is_err() {
+                break;
+            }
+        }
+        // Before the channel closes, which is what the answer waits for.
+        looks.fetch_sub(1, Ordering::SeqCst);
+        drop(tells);
+    };
+    if std::thread::Builder::new().spawn(look).is_err() {
+        looks.fetch_sub(1, Ordering::SeqCst);
+        return dirs;
+    }
+    let by = Instant::now() + LOOKS_WITHIN;
+    let mut gone = std::collections::BTreeSet::new();
+    while let Ok((dir, there)) = told.recv_timeout(by.saturating_duration_since(Instant::now())) {
+        if !there {
+            gone.insert(dir);
+        }
+    }
+    dirs.retain(|dir| !gone.contains(dir));
+    dirs
 }
 
 /// One config file: its text, and its values for the forms.
@@ -1055,6 +1107,50 @@ pub(super) mod tests {
 
     fn project_file() -> Json {
         json!({ "kind": "project" })
+    }
+
+    /// A look at a share whose server is gone does not end, and says nothing of what is there. The
+    /// pages ask again and again, and each would leave one more behind.
+    #[test]
+    fn a_directory_that_is_not_told_of_is_kept() {
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        let begun = std::sync::Arc::new(AtomicUsize::new(0));
+        let named = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(PathBuf::from).collect() };
+        let looks = || {
+            let begun = begun.clone();
+            not_gone(
+                &LOOKS,
+                named(&["/a", "/gone", "/hangs", "/after"]),
+                move |dir| {
+                    if dir.ends_with("hangs") {
+                        begun.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_secs(60));
+                    }
+                    !dir.ends_with("gone")
+                },
+            )
+        };
+        for _ in 0..LOOKS_AT_ONCE {
+            let from = Instant::now();
+            assert_eq!(looks(), named(&["/a", "/hangs", "/after"]));
+            assert!(from.elapsed() < LOOKS_WITHIN * 10);
+        }
+        // No other is begun, and nothing is said to be gone.
+        assert_eq!(looks(), named(&["/a", "/gone", "/hangs", "/after"]));
+        assert_eq!(begun.load(Ordering::SeqCst), LOOKS_AT_ONCE);
+    }
+
+    /// One that ends leaves its place.
+    #[test]
+    fn looks_that_end_are_not_counted() {
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        for _ in 0..LOOKS_AT_ONCE * 3 {
+            let left = not_gone(&LOOKS, vec!["/a".into(), "/gone".into()], |dir| {
+                !dir.ends_with("gone")
+            });
+            assert_eq!(left, [PathBuf::from("/a")]);
+            assert_eq!(LOOKS.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]

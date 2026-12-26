@@ -285,10 +285,8 @@ impl Runs {
                 return Ok(json!({ "state": "under way" }));
             };
             let status = ended.status.as_ref();
-            // It may have ended by itself as it was asked to stop, and is told as it ended.
-            let stopped = run.is_stopped() && status.is_ok_and(|s| s.signal().is_some());
             Ok(json!({
-                "state": if stopped { "stopped" } else { "ended" },
+                "state": if run.was_stopped(ended) { "stopped" } else { "ended" },
                 "code": status.ok().and_then(|s| s.code()),
                 "why": status.map_or_else(Clone::clone, ToString::to_string),
             }))
@@ -327,9 +325,11 @@ impl Run {
         self.ended.get()
     }
 
-    /// Whether the page asked for the end of this run.
-    pub(super) fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+    /// Whether this run `ended` because the page asked for it. It may have ended by itself as it was
+    /// asked to stop, and is then told as it ended.
+    pub(super) fn was_stopped(&self, ended: &Ended) -> bool {
+        let signalled = |status: &ExitStatus| status.signal().is_some();
+        self.stopped.load(Ordering::SeqCst) && ended.status.as_ref().is_ok_and(signalled)
     }
 
     /// Wait for the command to end, and note how it did.
