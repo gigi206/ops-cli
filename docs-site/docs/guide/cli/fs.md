@@ -194,9 +194,15 @@ Only the **project tree** is watched: the writes you care about. Deliberately ex
 Honest limits:
 
 - inotify reports a completed write-and-close, so a file still being written does not show yet.
-- Two losses are surfaced with a one-time warning rather than hidden: the kernel's watch limit
-  (`fs.inotify.max_user_watches`), which a very large project tree can reach, and an event queue
-  that overflowed because the agent wrote faster than `sbx` could read.
+- What the observer knows it missed is said once on the launch's terminal, and kept in the feed: a
+  `!` line under the header, with the time it was found, at every read of this verb and of
+  [`sbx logs`](logs), whatever was evicted since, and in the [record](../configuration/observe) of
+  the session. Under `--json`, whose objects are events, it is a warning on standard error. The
+  console says it above the list of files. The losses told are the ones below, by the warning each
+  names.
+- Two of them are the kernel's watch limit (`fs.inotify.max_user_watches`), which a very large
+  project tree can reach, and an event queue that overflowed because the agent wrote faster than
+  `sbx` could read.
 - inotify needs read access to a directory to watch it, and the directory's owner, the agent
   included, can take that away and still write in it. Such a directory is not watched, and that is
   surfaced with a one-time warning naming the first one met. So is an observer that stops for good

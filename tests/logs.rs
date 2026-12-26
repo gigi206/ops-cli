@@ -1076,6 +1076,73 @@ fn what_a_record_lacks_is_said_beside_its_json() {
     }
 }
 
+/// What a feed did not see by its own account is said by every view of it: the feed's own and the
+/// merged one, of a running session and of a record, and under `--json`, whose objects are events, on
+/// standard error. A session gives all of it at every read, so a follow says each once.
+#[test]
+fn what_a_feed_did_not_see_is_said_by_every_view() {
+    let (data, project) = (TmpDir::new("l"), TmpDir::new("p"));
+    let canon = std::fs::canonicalize(project.path()).unwrap();
+    let lens_dir = data.path().join("sbx").join("fs");
+    std::fs::create_dir_all(&lens_dir).unwrap();
+    const EVENT: &str = "event seq=1 at=1700000000100 kind=write path=kept.rs";
+    const FULL: &str = "gap=1700000000200 the queue overflowed \u{1b}[31m";
+    const SAID: &str = "the queue overflowed \\x1b[31m";
+    let record = format!("project={}\n{EVENT}\n{FULL}\n", canon.display());
+    std::fs::write(lens_dir.join("record-7-100.log"), record).unwrap();
+    let live = Standin::new();
+    common::write_session_record(data.path(), live.pid(), "project", &canon);
+    let reply = format!("head=1\n{FULL}\n{EVENT}\nok\n");
+    serve_reply(data.path(), "fs", live.pid(), reply);
+
+    let running = live.pid().to_string();
+    for id in ["7", &running] {
+        for view in [&["fs", "logs", id][..], &["logs", id, "--feed", "fs"]] {
+            for json in [false, true] {
+                let mut cmd = common::isolated_sbx("");
+                cmd.args(view).current_dir(&canon);
+                cmd.args(json.then_some("--json"));
+                let out = run_view(cmd.env("XDG_DATA_HOME", data.path()));
+                let of = |bytes: &[u8]| String::from_utf8_lossy(bytes).matches(SAID).count();
+                let at = format!("{view:?}, json: {json}: {out:?}");
+                assert!(out.status.success(), "{at}");
+                let said = (of(&out.stdout), of(&out.stderr));
+                assert_eq!(said, (usize::from(!json), usize::from(json)), "{at}");
+                let rows = String::from_utf8_lossy(&out.stdout)
+                    .matches("kept.rs")
+                    .count();
+                assert_eq!(rows, 1, "{at}");
+            }
+        }
+    }
+
+    let later = "gap=1700000000300 the observation stopped";
+    for view in ["fs", "merged"] {
+        let session = Standin::new();
+        common::write_session_record(data.path(), session.pid(), "project", &canon);
+        serve_script(
+            data.path(),
+            "fs",
+            session.pid(),
+            vec![
+                format!("head=1\n{FULL}\n{EVENT}\nok\n"),
+                format!("head=1\n{FULL}\nok\n"),
+                format!("head=1\n{FULL}\n{later}\nok\n"),
+                format!("head=1\n{FULL}\n{later}\nok\n"),
+            ],
+        );
+        let pid = session.pid().to_string();
+        let args = match view {
+            "fs" => &["fs", "logs", &pid, "--follow"][..],
+            _ => &["logs", &pid, "--feed", "fs", "--follow"],
+        };
+        let feed = read_feed(data.path(), args);
+        for said in [SAID, "the observation stopped"] {
+            assert_eq!(feed.matches(said).count(), 1, "{view}: {said}: {feed}");
+        }
+    }
+}
+
 /// An answer that stops before its `ok` is a session that is there and said only part of what it
 /// holds. The merged view names that feed and shows none of its rows beside the ones that came
 /// whole; with no feed answering in full it refuses, and so does the feed's own view, rather than

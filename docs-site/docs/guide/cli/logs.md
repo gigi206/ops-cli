@@ -105,8 +105,9 @@ The lines above the events are the point of this view. A feed nothing stood up a
 nothing to say both come back empty, and only that line tells them apart. `--json` does not write
 these lines. What would make its rows read as more than they are is said on standard error instead:
 a finished session's record that stopped at its size cap, a PID that names more than one recorded
-session, and a feed `--feed` asked for that is not recording. Any other feed that is not recording
-is not named there; read the view once without `--json` to know which feeds answered.
+session, what a feed [could not see](fs#scope) of the session, and a feed `--feed` asked for that is
+not recording. Any other feed that is not recording is not named there; read the view once without
+`--json` to know which feeds answered.
 
 Most sessions record two or three. Each feed needs something to have been decided at launch:
 

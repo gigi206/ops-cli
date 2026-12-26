@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::sandbox::lens::Snapshot;
+use crate::sandbox::lens::{Gap, Snapshot};
 use crate::{diag, help, layout_or_fail, live_sessions, style};
 
 /// How often a `--follow` view asks the session for what is new. Short enough to read as live,
@@ -398,6 +398,7 @@ fn live_view<E>(
                         first.dropped
                     )?;
                 }
+                write_gaps(&mut out, "", &first.gaps, pal)?;
             }
             for e in &first.events {
                 (view.write_event)(&mut out, pid, e, json, pal)?;
@@ -413,6 +414,7 @@ fn live_view<E>(
     }
     if json {
         warn_evicted(view.verb, pid, first.dropped);
+        warn_gaps(view.verb, pid, &first.gaps);
     }
 
     if !follow {
@@ -427,6 +429,7 @@ fn live_view<E>(
     // gone fails that poll's connect. It is named on standard error when the session stops
     // answering, once for each run of such polls rather than on every one.
     let mut cursor = first.head;
+    let mut gaps = first.gaps;
     let mut unanswering = crate::cli::Unanswering::new();
     loop {
         std::thread::sleep(FOLLOW_INTERVAL);
@@ -458,6 +461,7 @@ fn live_view<E>(
                 return ExitCode::SUCCESS;
             }
         };
+        let found = new_gaps(&mut gaps, snap.gaps);
         let mut out = std::io::stdout().lock();
         let wrote = (|| -> std::io::Result<()> {
             if snap.dropped > 0 && !json {
@@ -467,6 +471,9 @@ fn live_view<E>(
                     "  {dim}({} earlier event(s) evicted from the ring before this poll){r}",
                     snap.dropped
                 )?;
+            }
+            if !json {
+                write_gaps(&mut out, "", &found, pal)?;
             }
             for e in &snap.events {
                 (view.write_event)(&mut out, pid, e, json, pal)?;
@@ -482,6 +489,7 @@ fn live_view<E>(
         }
         if json {
             warn_evicted(view.verb, pid, snap.dropped);
+            warn_gaps(view.verb, pid, &found);
         }
         cursor = snap.head;
     }
@@ -514,6 +522,38 @@ fn warn_evicted(verb: &str, pid: u32, n: u64) {
              read, so they are not shown"
         ));
     }
+}
+
+/// Write a line for each gap of a feed ([`crate::sandbox::lens::Gap`]), the time it was found and
+/// what is missing, led by `feed` where a view shows several.
+fn write_gaps(
+    out: &mut dyn Write,
+    feed: &str,
+    gaps: &[Gap],
+    pal: &style::Palette,
+) -> std::io::Result<()> {
+    let (warn, r) = (pal.warn, pal.reset);
+    gaps.iter().try_for_each(|gap| {
+        let at = crate::format_log_time(gap.at_epoch_ms);
+        writeln!(out, "  {warn}{feed}! {at}  {}{r}", diag::visible(&gap.said))
+    })
+}
+
+/// [`write_gaps`] for a read under `--json`, whose objects are events: on standard error.
+fn warn_gaps(verb: &str, pid: u32, gaps: &[Gap]) {
+    for gap in gaps {
+        let at = crate::format_log_time(gap.at_epoch_ms);
+        let said = diag::visible(&gap.said);
+        diag::warn(&format!("{verb}: session {pid}, at {at}: {said}"));
+    }
+}
+
+/// The gaps of `now` that `held` does not have, which it then has. A session gives all of its gaps
+/// at every read, so a follow says each of them once.
+fn new_gaps(held: &mut Vec<Gap>, now: Vec<Gap>) -> Vec<Gap> {
+    let new: Vec<Gap> = now.into_iter().filter(|gap| !held.contains(gap)).collect();
+    held.extend(new.iter().cloned());
+    new
 }
 
 /// A finished session: its record, read once.
@@ -564,6 +604,7 @@ fn record_view<E: crate::sandbox::lens::Event>(
                      missing){r}"
                 )?;
             }
+            write_gaps(&mut out, "", &record.gaps, pal)?;
             if follow {
                 writeln!(
                     out,
@@ -585,6 +626,7 @@ fn record_view<E: crate::sandbox::lens::Event>(
     }
     if json {
         warn_of_record(view.verb, pid, reused, record.truncated);
+        warn_gaps(view.verb, pid, &record.gaps);
     }
     ExitCode::SUCCESS
 }
@@ -656,27 +698,58 @@ impl Row {
     }
 }
 
-/// Read one feed past a cursor, its session given a time to answer: its new rows, the head to come
-/// back with, and how many events it evicted before this read could see them.
-///
-/// The head is `None` when this feed cannot be followed — it answered, and its rows are good, but it
-/// handed back no cursor to come back with. Reading that as zero would re-ask for everything on
-/// every poll and print the same rows again; declining to follow shows them once and stops polling
-/// it, which is the honest reading of a source that cannot tell us what is new. It is not the feed
-/// ending, and the view says so: see [`FollowEnd`].
+/// Read one feed past a cursor, its session given a time to answer.
 type FeedRead = fn(&Path, Option<u64>, Duration) -> std::io::Result<FeedRows>;
 
-/// What a feed that answered hands back: its rows, the head and the evicted count of [`FeedRead`].
-type FeedRows = (Vec<Row>, Option<u64>, u64);
+/// What a feed that answered hands back.
+#[derive(Default)]
+pub(crate) struct FeedRows {
+    /// Its rows past the cursor.
+    pub(crate) rows: Vec<Row>,
+    /// The cursor to come back with, `None` when this feed cannot be followed: it answered, and its
+    /// rows are good, but it handed back no cursor. Reading that as zero would re-ask for everything
+    /// on every poll and print the same rows again; declining to follow shows them once and stops
+    /// polling it, which is the honest reading of a source that cannot tell us what is new. It is not
+    /// the feed ending, and the view says so: see [`FollowEnd`].
+    pub(crate) head: Option<u64>,
+    /// How many events it evicted before this read could see them.
+    pub(crate) evicted: u64,
+    /// What it did not see, all of it whatever the cursor.
+    pub(crate) gaps: Vec<Gap>,
+}
+
+/// What a feed left on disk of a session that has ended.
+pub(crate) struct RecordRows {
+    pub(crate) rows: Vec<Row>,
+    /// Whether the record was cut short by the size cap, which a view states rather than letting a
+    /// reader infer it from a tail that stops.
+    pub(crate) cut: bool,
+    /// What the feed did not see while the session ran.
+    pub(crate) gaps: Vec<Gap>,
+}
+
+impl RecordRows {
+    /// The rows `map` makes of each event of `record`.
+    fn of<E, R: IntoIterator<Item = Row>>(
+        record: crate::sandbox::lens::Record<E>,
+        map: impl Fn(E) -> R,
+    ) -> Self {
+        RecordRows {
+            rows: record.events.into_iter().flat_map(map).collect(),
+            cut: record.truncated,
+            gaps: record.gaps,
+        }
+    }
+}
 
 /// How long a feed is given to answer the command line, which a person can interrupt.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
 
 /// How a feed answers for a session that has ended: where its records live, and how to turn one into
-/// merged rows plus whether it was cut short by the size cap.
+/// merged rows.
 type RecordRead = (
     fn(&Path) -> PathBuf,
-    fn(&Path) -> std::io::Result<(Vec<Row>, bool)>,
+    fn(&Path) -> std::io::Result<RecordRows>,
 );
 
 /// One feed of the merged view, and where it stands.
@@ -698,6 +771,8 @@ pub(crate) struct Feed {
     /// The cursor to read past, or `None` once this feed is gone: either it was never stood up, or
     /// it ended while the others ran on. A gone feed is never polled again.
     cursor: Option<u64>,
+    /// The gaps this view has said already ([`new_gaps`]).
+    gaps: Vec<Gap>,
 }
 
 /// What one feed of a running session answered.
@@ -712,8 +787,8 @@ pub(crate) enum Answered {
 
 /// What one feed left on disk of a session that has ended.
 pub(crate) enum Recorded {
-    /// Its rows, and whether the record was cut short by the size cap.
-    Rows(Vec<Row>, bool),
+    /// It left a record, and this is what it holds.
+    Rows(RecordRows),
     /// It left none, for the reason [`Feed::no_record`] gives.
     Nothing,
     /// Its record is there and cannot be read, which is not the same as one the lens never wrote:
@@ -744,7 +819,7 @@ impl Feed {
             None => Err(crate::sandbox::lens::unreadable_record(&dir, pid, ticks)),
         };
         match opened {
-            Ok((rows, cut)) => Recorded::Rows(rows, cut),
+            Ok(held) => Recorded::Rows(held),
             // One gone since it was found is absent like any other.
             Err(Some((path, e))) if e.kind() != std::io::ErrorKind::NotFound => {
                 Recorded::Unreadable(format!(
@@ -777,22 +852,22 @@ fn lens_rows<E: crate::sandbox::lens::Event>(
     map: fn(E) -> Row,
 ) -> std::io::Result<FeedRows> {
     let snap = crate::sandbox::lens::read_log_within::<E>(socket, after, within)?;
-    let rows = snap.events.into_iter().map(map).collect();
-    Ok((rows, Some(snap.head), snap.dropped))
+    Ok(FeedRows {
+        rows: snap.events.into_iter().map(map).collect(),
+        head: Some(snap.head),
+        evicted: snap.dropped,
+        gaps: snap.gaps,
+    })
 }
 
 /// One feed's session record read into merged rows: the same mapping its socket read makes, over
-/// the file instead of the ring. Also hands back whether the record was cut short, which the view
-/// states rather than letting a reader infer it from a tail that stops.
+/// the file instead of the ring.
 fn record_rows<E: crate::sandbox::lens::Event>(
     path: &Path,
     map: fn(E) -> Row,
-) -> std::io::Result<(Vec<Row>, bool)> {
+) -> std::io::Result<RecordRows> {
     let record = crate::sandbox::lens::read_record::<E>(path)?;
-    Ok((
-        record.events.into_iter().map(map).collect(),
-        record.truncated,
-    ))
+    Ok(RecordRows::of(record, |e| [map(e)]))
 }
 
 /// One `fs` event as a merged row. Named rather than inlined because the socket read and the
@@ -809,7 +884,7 @@ fn fs_row(e: crate::sandbox::fs_control::FsEvent) -> Row {
 }
 
 /// The `fs` feed of a session that has ended, read from the record it left behind.
-fn record_fs_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
+fn record_fs_rows(path: &Path) -> std::io::Result<RecordRows> {
     record_rows(path, fs_row)
 }
 
@@ -827,7 +902,7 @@ fn proc_row(e: crate::sandbox::proc_control::ExecEvent) -> Row {
 }
 
 /// The `proc` feed of a session that has ended, read from the record it left behind.
-fn record_proc_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
+fn record_proc_rows(path: &Path) -> std::io::Result<RecordRows> {
     record_rows(path, proc_row)
 }
 
@@ -845,7 +920,7 @@ fn ssh_row(e: crate::sandbox::sshagent_control::AgentEvent) -> Row {
 }
 
 /// The `ssh` feed of a session that has ended, read from the record it left behind.
-fn record_ssh_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
+fn record_ssh_rows(path: &Path) -> std::io::Result<RecordRows> {
     record_rows(path, ssh_row)
 }
 
@@ -863,7 +938,7 @@ fn broker_row(e: crate::sandbox::broker_control::BrokerEvent) -> Row {
 }
 
 /// The `broker` feed of a session that has ended, read from the record it left behind.
-fn record_broker_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
+fn record_broker_rows(path: &Path) -> std::io::Result<RecordRows> {
     record_rows(path, broker_row)
 }
 
@@ -881,7 +956,7 @@ fn signer_row(e: crate::sandbox::signer_control::SignerEvent) -> Row {
 }
 
 /// The `signer` feed of a session that has ended, read from the record it left behind.
-fn record_signer_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
+fn record_signer_rows(path: &Path) -> std::io::Result<RecordRows> {
     record_rows(path, signer_row)
 }
 
@@ -958,12 +1033,9 @@ pub(crate) fn secret_crossing(seen: &crate::sandbox::control::SecretSighting) ->
 
 /// A finished session's egress decisions, read from the record the proxy left behind. Muted refusals
 /// are absent by construction: `mute` is `dontaudit`, so they are counted and never written.
-fn record_net_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
+fn record_net_rows(path: &Path) -> std::io::Result<RecordRows> {
     let record = crate::sandbox::control::read_record(path)?;
-    Ok((
-        record.events.into_iter().flat_map(net_rows).collect(),
-        record.truncated,
-    ))
+    Ok(RecordRows::of(record, net_rows))
 }
 
 fn read_net_rows(socket: &Path, after: Option<u64>, within: Duration) -> std::io::Result<FeedRows> {
@@ -973,8 +1045,12 @@ fn read_net_rows(socket: &Path, after: Option<u64>, within: Duration) -> std::io
     // egress view shows.
     let snap =
         crate::sandbox::control::read_log_within(socket, after, None, false, false, None, within)?;
-    let rows = snap.events.into_iter().flat_map(net_rows).collect();
-    Ok((rows, Some(snap.head), snap.dropped))
+    Ok(FeedRows {
+        rows: snap.events.into_iter().flat_map(net_rows).collect(),
+        head: Some(snap.head),
+        evicted: snap.dropped,
+        gaps: Vec::new(),
+    })
 }
 
 /// One task invocation as a merged row, shared by the socket read and the record read.
@@ -995,12 +1071,9 @@ fn task_row(e: crate::sandbox::task_control::LogEntry) -> Row {
 }
 
 /// A finished session's task invocations, read from the record the plane left behind.
-fn record_task_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
+fn record_task_rows(path: &Path) -> std::io::Result<RecordRows> {
     let record = crate::sandbox::task_control::read_record(path)?;
-    Ok((
-        record.events.into_iter().map(task_row).collect(),
-        record.truncated,
-    ))
+    Ok(RecordRows::of(record, |e| [task_row(e)]))
 }
 
 fn read_task_rows(
@@ -1008,7 +1081,7 @@ fn read_task_rows(
     after: Option<u64>,
     within: Duration,
 ) -> std::io::Result<FeedRows> {
-    let (entries, head, dropped) =
+    let (entries, head, evicted) =
         crate::sandbox::task_control::read_entries_within(socket, after, within)?;
     let rows: Vec<Row> = entries.into_iter().map(task_row).collect();
     // A plane that predates the append cursor answers with no `head=`, and rows all the same. Zero
@@ -1018,7 +1091,12 @@ fn read_task_rows(
         true => None,
         false => Some(head),
     };
-    Ok((rows, head, dropped))
+    Ok(FeedRows {
+        rows,
+        head,
+        evicted,
+        gaps: Vec::new(),
+    })
 }
 
 /// The feed names `--feed` selects from, in the order [`feeds_for`] builds them.
@@ -1050,6 +1128,7 @@ pub(crate) fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
                 record_proc_rows,
             )),
             cursor: Some(0),
+            gaps: Vec::new(),
         },
         Feed {
             name: "signer",
@@ -1062,6 +1141,7 @@ pub(crate) fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
                 record_signer_rows,
             )),
             cursor: Some(0),
+            gaps: Vec::new(),
         },
         Feed {
             name: "net",
@@ -1072,6 +1152,7 @@ pub(crate) fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
                         had no `[observe] record`",
             record: Some((crate::sandbox::control::control_dir, record_net_rows)),
             cursor: Some(0),
+            gaps: Vec::new(),
         },
         Feed {
             name: "fs",
@@ -1081,6 +1162,7 @@ pub(crate) fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
             no_record: "no record — the file lens did not run (`--observe`), or the launch had no `[observe] record`",
             record: Some((crate::sandbox::fs_control::fs_control_dir, record_fs_rows)),
             cursor: Some(0),
+            gaps: Vec::new(),
         },
         Feed {
             name: "ssh",
@@ -1093,6 +1175,7 @@ pub(crate) fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
                 record_ssh_rows,
             )),
             cursor: Some(0),
+            gaps: Vec::new(),
         },
         Feed {
             name: "broker",
@@ -1105,6 +1188,7 @@ pub(crate) fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
                 record_broker_rows,
             )),
             cursor: Some(0),
+            gaps: Vec::new(),
         },
         Feed {
             name: "task",
@@ -1115,6 +1199,7 @@ pub(crate) fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
                         `[observe] record`",
             record: Some((crate::sandbox::task_control::tasks_dir, record_task_rows)),
             cursor: Some(0),
+            gaps: Vec::new(),
         },
     ]
 }
@@ -1298,6 +1383,8 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
     let mut unfollowable: Vec<&str> = Vec::new();
     // Feeds whose ring no longer holds all of the session, each with how many events are missing.
     let mut evicted: Vec<(&str, u64)> = Vec::new();
+    // What each feed did not see, by its own account.
+    let mut gaps: Vec<(&str, Vec<Gap>)> = Vec::new();
     // Records that were cut short: named once, beside the feeds that are missing entirely.
     let mut truncated: Vec<&str> = Vec::new();
     // Feeds that were reached and did not answer in full: there, but nothing of theirs is shown,
@@ -1312,14 +1399,15 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
         // not reached the disk yet; a finished one only exists as a file.
         let read = if live {
             match feed.ask(None, ANSWERS_WITHIN) {
-                Answered::Whole((batch, head, dropped)) => {
-                    if dropped > 0 {
-                        evicted.push((feed.name, dropped));
+                Answered::Whole(told) => {
+                    if told.evicted > 0 {
+                        evicted.push((feed.name, told.evicted));
                     }
-                    if head.is_none() {
+                    if told.head.is_none() {
                         unfollowable.push(feed.name);
                     }
-                    Some((batch, head))
+                    gaps.push((feed.name, new_gaps(&mut feed.gaps, told.gaps)));
+                    Some((told.rows, told.head))
                 }
                 Answered::Gone => None,
                 Answered::Cut(e) => {
@@ -1334,12 +1422,13 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                 None => Recorded::Nothing,
             };
             match recorded {
-                Recorded::Rows(batch, cut) => {
-                    if cut {
+                Recorded::Rows(held) => {
+                    if held.cut {
                         truncated.push(feed.name);
                     }
+                    gaps.push((feed.name, held.gaps));
                     // No cursor: a record nobody is writing has nothing to poll for.
-                    Some((batch, None))
+                    Some((held.rows, None))
                 }
                 Recorded::Unreadable(why) => {
                     unreadable.push((feed.name, why));
@@ -1479,6 +1568,9 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                          read{r}"
                     )?;
                 }
+                for (name, gaps) in &gaps {
+                    write_gaps(&mut out, &format!("{name}: "), gaps, &pal)?;
+                }
                 for (name, _) in &unreadable {
                     writeln!(
                         out,
@@ -1542,6 +1634,9 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
         }
         for (name, n) in &evicted {
             warn_evicted(&format!("logs: {name}"), pid, *n);
+        }
+        for (name, gaps) in &gaps {
+            warn_gaps(&format!("logs: {name}"), pid, gaps);
         }
         for (name, e) in &cut {
             crate::cli::warn_unanswered(
@@ -1640,6 +1735,9 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                     "  {dim}({evicted} earlier event(s) evicted from a ring before this poll){r}"
                 )?;
             }
+            for (name, gaps) in round.gaps.iter().filter(|_| !json) {
+                write_gaps(&mut out, &format!("{name}: "), gaps, &pal)?;
+            }
             for row in &round.rows {
                 write_row(&mut out, pid, row, json, &pal)?;
             }
@@ -1654,6 +1752,9 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
         }
         if json {
             warn_evicted("logs", pid, round.evicted);
+            for (name, gaps) in &round.gaps {
+                warn_gaps(&format!("logs: {name}"), pid, gaps);
+            }
         }
         if let Some(end) = round.end {
             if !json {
@@ -1714,6 +1815,8 @@ struct FollowRound {
     rows: Vec<Row>,
     /// Events a ring evicted before this poll could see them, summed across the feeds.
     evicted: u64,
+    /// What each feed said for the first time that it did not see.
+    gaps: Vec<(&'static str, Vec<Gap>)>,
     /// Set when no feed is left to poll, with the reason.
     end: Option<FollowEnd>,
     /// The feeds that stopped answering in full this round after answering whole, each with why:
@@ -1736,17 +1839,19 @@ fn follow_round(
 ) -> FollowRound {
     let mut rows = Vec::new();
     let mut evicted = 0;
+    let mut gaps = Vec::new();
     let mut lost_cursor = false;
     let mut stalled = Vec::new();
     for feed in feeds.iter_mut() {
         let Some(cursor) = feed.cursor else { continue };
         match feed.ask(Some(cursor), ANSWERS_WITHIN) {
-            Answered::Whole((batch, head, dropped)) => {
+            Answered::Whole(told) => {
                 unanswering.answered(&feed.name);
-                rows.extend(batch);
-                evicted += dropped;
-                lost_cursor |= head.is_none();
-                feed.cursor = head;
+                rows.extend(told.rows);
+                evicted += told.evicted;
+                gaps.push((feed.name, new_gaps(&mut feed.gaps, told.gaps)));
+                lost_cursor |= told.head.is_none();
+                feed.cursor = told.head;
             }
             // Asked again from the same cursor next round.
             Answered::Cut(e) => {
@@ -1762,6 +1867,7 @@ fn follow_round(
     FollowRound {
         rows,
         evicted,
+        gaps,
         end,
         stalled,
     }
@@ -1809,7 +1915,8 @@ mod tests {
         push("b.test", "GET", "/x", LogVerdict::Deny, "no-rule");
 
         let record = crate::sandbox::lens::records_in(dir.path());
-        let (rows, truncated) = record_net_rows(&record[0].path).expect("the record reads back");
+        let read = record_net_rows(&record[0].path).expect("the record reads back");
+        let (rows, truncated) = (read.rows, read.cut);
         let told: Vec<_> = rows
             .iter()
             .map(|r| (r.token.as_str(), r.tone(), r.subject.as_str()))
@@ -1889,17 +1996,16 @@ mod tests {
             _after: Option<u64>,
             _within: Duration,
         ) -> std::io::Result<FeedRows> {
-            Ok((
-                vec![Row {
+            Ok(FeedRows {
+                rows: vec![Row {
                     at_epoch_ms: 7,
                     feed: "task",
                     token: "exit=0".to_string(),
                     subject: "sync".to_string(),
                     about: None,
                 }],
-                None,
-                0,
-            ))
+                ..FeedRows::default()
+            })
         }
 
         let mut feeds = vec![Feed {
@@ -1910,6 +2016,7 @@ mod tests {
             no_record: "no session record",
             record: None,
             cursor: Some(0),
+            gaps: Vec::new(),
         }];
         let round = follow_round(&mut feeds, &mut crate::cli::Unanswering::new());
         assert_eq!(round.rows.len(), 1, "the rows this round read are carried");
@@ -1940,6 +2047,7 @@ mod tests {
             no_record: "no session record",
             record: None,
             cursor: Some(0),
+            gaps: Vec::new(),
         }];
         let round = follow_round(&mut feeds, &mut crate::cli::Unanswering::new());
         assert!(round.rows.is_empty());
@@ -1952,7 +2060,10 @@ mod tests {
             _after: Option<u64>,
             _within: Duration,
         ) -> std::io::Result<FeedRows> {
-            Ok((Vec::new(), Some(3), 0))
+            Ok(FeedRows {
+                head: Some(3),
+                ..FeedRows::default()
+            })
         }
         let mut feeds = vec![
             Feed {
@@ -1963,6 +2074,7 @@ mod tests {
                 no_record: "no session record",
                 record: None,
                 cursor: Some(0),
+                gaps: Vec::new(),
             },
             Feed {
                 name: "net",
@@ -1972,6 +2084,7 @@ mod tests {
                 no_record: "no session record",
                 record: None,
                 cursor: Some(0),
+                gaps: Vec::new(),
             },
         ];
         let round = follow_round(&mut feeds, &mut crate::cli::Unanswering::new());
@@ -1995,6 +2108,7 @@ mod tests {
                 no_record: "no session record",
                 record: None,
                 cursor: Some(5),
+                gaps: Vec::new(),
             }];
             let mut unanswering = crate::cli::Unanswering::new();
             let round = follow_round(&mut feeds, &mut unanswering);
@@ -2028,7 +2142,10 @@ mod tests {
         static READS: AtomicUsize = AtomicUsize::new(0);
         fn read(_: &Path, after: Option<u64>, _: Duration) -> std::io::Result<FeedRows> {
             match READS.fetch_add(1, Ordering::SeqCst) {
-                1 => Ok((Vec::new(), after, 0)),
+                1 => Ok(FeedRows {
+                    head: after,
+                    ..FeedRows::default()
+                }),
                 _ => Err(std::io::ErrorKind::ConnectionReset.into()),
             }
         }
@@ -2040,6 +2157,7 @@ mod tests {
             no_record: "no session record",
             record: None,
             cursor: Some(5),
+            gaps: Vec::new(),
         }];
         let mut unanswering = crate::cli::Unanswering::new();
         let named: Vec<usize> = (0..4)
@@ -2069,6 +2187,7 @@ mod tests {
                     events: Vec::new(),
                     dropped: 0,
                     head: 5,
+                    gaps: Vec::new(),
                 }),
                 2 => Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
                 3 => Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),

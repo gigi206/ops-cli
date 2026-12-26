@@ -21,7 +21,9 @@
 //!   is caught by rescanning the new directory's contents (emitting synthetic creates); a race a plain
 //!   `IN_CREATE`-then-`add_watch` would miss. A watch-descriptor exhaustion or a kernel queue overflow
 //!   is surfaced with a one-time warning rather than hidden, and so is a directory that cannot be
-//!   watched at all (inotify needs read access, which the directory's owner can take away).
+//!   watched at all (inotify needs read access, which the directory's owner can take away). Each such
+//!   warning is kept in the feed too ([`super::lens::Gap`]), where a reader who did not see the
+//!   launch finds it.
 //! - The filtered trees are an **exploitable blind spot**, not just noise: since the cage runs an
 //!   untrusted agent, anything it writes under `./.git`, `./node_modules`, `./target`, or `./.venv`
 //!   is not reported at all. This is a deliberate cost/coverage trade for v1 (those trees would flood
@@ -176,7 +178,8 @@ impl Drop for FsWatcher {
 /// could not be watched or listed (its subtree left unobserved), and one too deep to be watched
 /// ([`too_deep`]). Each is surfaced exactly
 /// once, so a persistent condition does not spam the terminal or the detached session log — but is
-/// never hidden (silent truncation would read as "recorded everything").
+/// never hidden (silent truncation would read as "recorded everything"): the feed keeps it, so
+/// `sbx fs logs` and the console say it to a reader who never saw the launch's terminal.
 struct Warned {
     limit: AtomicBool,
     overflow: AtomicBool,
@@ -194,47 +197,67 @@ impl Warned {
         }
     }
 
-    fn warn_limit_once(&self) {
-        if !self.limit.swap(true, Ordering::Relaxed) {
-            crate::diag::warn(
-                "filesystem watch limit reached — part of the project tree is not being watched, so \
-                 `sbx fs logs` may miss writes there (raise `fs.inotify.max_user_watches` to watch a \
-                 larger tree)",
-            );
+    /// Say `said` the first time `latch` is tried: on the supervisor's terminal, or the log of a
+    /// detached launch, and in `ring`, which keeps it for whoever reads the feed, then or later.
+    fn once(latch: &AtomicBool, ring: &FsRing, said: &str) {
+        if !latch.swap(true, Ordering::Relaxed) {
+            say(ring, said);
         }
+    }
+
+    fn warn_limit_once(&self, ring: &FsRing) {
+        Self::once(
+            &self.limit,
+            ring,
+            "filesystem watch limit reached — part of the project tree is not being watched, so \
+             writes there may be missing from the file feed (raise `fs.inotify.max_user_watches` to \
+             watch a larger tree)",
+        );
     }
 
     /// A directory left unwatched, or unlisted, for a reason other than the two the walk passes over
     /// in silence (see [`Watcher::add_tree`]): typically one whose owner took away the read access
     /// inotify needs, which the agent can do to a directory of its own and then write under it.
-    fn warn_unwatched_once(&self, rel: &Path, e: &io::Error) {
-        if !self.unwatched.swap(true, Ordering::Relaxed) {
-            crate::diag::warn(&format!(
-                "a directory of the project tree could not be watched (`{}`: {e}) — `sbx fs logs` \
-                 misses writes under it, and under any other directory this warning is not repeated \
-                 for",
+    ///
+    /// The path comes last: it can be longer than the feed keeps of a sentence.
+    fn warn_unwatched_once(&self, ring: &FsRing, rel: &Path, e: &io::Error) {
+        Self::once(
+            &self.unwatched,
+            ring,
+            &format!(
+                "a directory of the project tree could not be watched, so writes under it are \
+                 missing from the file feed, and under any other directory this is not repeated for \
+                 ({e}): `{}`",
                 crate::diag::visible(&rel.to_string_lossy())
-            ));
-        }
+            ),
+        );
     }
 
-    fn warn_deep_once(&self) {
-        if !self.deep.swap(true, Ordering::Relaxed) {
-            crate::diag::warn(&format!(
+    fn warn_deep_once(&self, ring: &FsRing) {
+        Self::once(
+            &self.deep,
+            ring,
+            &format!(
                 "the project tree goes more than {DEPTH_MAX} directories deep, or to a path longer \
-                 than {PATH_LEN_MAX} bytes — `sbx fs logs` misses writes below that"
-            ));
-        }
+                 than {PATH_LEN_MAX} bytes — writes below that are missing from the file feed"
+            ),
+        );
     }
 
-    fn warn_overflow_once(&self) {
-        if !self.overflow.swap(true, Ordering::Relaxed) {
-            crate::diag::warn(
-                "filesystem event queue overflowed — some writes were not recorded by `sbx fs logs` \
-                 (the agent wrote faster than the observer could drain)",
-            );
-        }
+    fn warn_overflow_once(&self, ring: &FsRing) {
+        Self::once(
+            &self.overflow,
+            ring,
+            "filesystem event queue overflowed — some writes are missing from the file feed (the \
+             agent wrote faster than the observer could drain)",
+        );
     }
+}
+
+/// Warn of what the observer did not see, and keep it in `ring` for the readers of the feed.
+fn say(ring: &FsRing, said: &str) {
+    crate::diag::warn(said);
+    ring.gap(said);
 }
 
 /// Whether a single path component names an ignored directory (e.g. `.git`).
@@ -328,7 +351,7 @@ impl Watcher {
                 continue;
             };
             if too_deep(rel) {
-                self.warned.warn_deep_once();
+                self.warned.warn_deep_once(&self.ring);
                 continue;
             }
             let silent = |e: &io::Error| {
@@ -341,7 +364,7 @@ impl Watcher {
                 Ok(held) => held,
                 Err(e) if silent(&e) => continue,
                 Err(e) => {
-                    self.warned.warn_unwatched_once(rel, &e);
+                    self.warned.warn_unwatched_once(&self.ring, rel, &e);
                     continue;
                 }
             };
@@ -350,12 +373,12 @@ impl Watcher {
                     self.wd_paths.insert(wd, dir.clone());
                 }
                 Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
-                    self.warned.warn_limit_once();
+                    self.warned.warn_limit_once(&self.ring);
                     return;
                 }
                 Err(e) if silent(&e) => continue,
                 Err(e) => {
-                    self.warned.warn_unwatched_once(rel, &e);
+                    self.warned.warn_unwatched_once(&self.ring, rel, &e);
                     continue;
                 }
             }
@@ -365,7 +388,7 @@ impl Watcher {
                 Ok(entries) => entries,
                 Err(e) if silent(&e) => continue,
                 Err(e) => {
-                    self.warned.warn_unwatched_once(rel, &e);
+                    self.warned.warn_unwatched_once(&self.ring, rel, &e);
                     continue;
                 }
             };
@@ -373,7 +396,7 @@ impl Watcher {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(e) => {
-                        self.warned.warn_unwatched_once(rel, &e);
+                        self.warned.warn_unwatched_once(&self.ring, rel, &e);
                         break;
                     }
                 };
@@ -388,7 +411,8 @@ impl Watcher {
                     Ok(t) => t.is_dir(),
                     Err(e) => {
                         if !silent(&e) {
-                            self.warned.warn_unwatched_once(&rel.join(&name), &e);
+                            self.warned
+                                .warn_unwatched_once(&self.ring, &rel.join(&name), &e);
                         }
                         false
                     }
@@ -409,7 +433,7 @@ impl Watcher {
     /// path.
     fn handle_event(&mut self, wd: i32, mask: u32, name: &OsStr) {
         if mask & libc::IN_Q_OVERFLOW != 0 {
-            self.warned.warn_overflow_once();
+            self.warned.warn_overflow_once(&self.ring);
             return;
         }
         // The kernel removed this watch (its directory was deleted, moved, or unmounted): forget it.
@@ -475,8 +499,8 @@ impl Watcher {
     /// promptly), drain and handle every pending event, and repeat until stopped. The fd closes with
     /// the watcher (which removes all watches), on a panic as on a return.
     ///
-    /// A failure that ends the loop is warned about: the session goes on, and `sbx fs logs` would
-    /// otherwise read as a record of everything written after it.
+    /// A failure that ends the loop is said, there and in the feed: the session goes on, and the feed
+    /// would otherwise read as a record of everything written after it.
     fn event_loop(&mut self, stop: &AtomicBool) {
         let mut buf = vec![0u8; 16 * 1024];
         let stopped = 'watch: loop {
@@ -514,10 +538,13 @@ impl Watcher {
                 }
             }
         };
-        crate::diag::warn(&format!(
-            "filesystem observation stopped ({stopped}) — `sbx fs logs` records no write made after \
-             this"
-        ));
+        say(
+            &self.ring,
+            &format!(
+                "filesystem observation stopped ({stopped}) — no write made after this is in the \
+                 file feed"
+            ),
+        );
     }
 }
 
@@ -920,6 +947,70 @@ mod tests {
             watcher.warned.unwatched.load(Ordering::Relaxed),
             "the directory left unwatched is warned about"
         );
+    }
+
+    /// What the observer did not see is told by the feed itself, for as long as the session runs and
+    /// in the record it leaves: a reader who comes after more writes than the ring holds, or once the
+    /// session has ended, was not there for the warning on the launch's terminal. Each kind of loss is
+    /// told once, whatever the number of times it is met, and by a sentence of its own.
+    #[test]
+    fn what_the_observer_missed_is_told_by_the_feed_however_late_it_is_read() {
+        use crate::sandbox::{fs_control, lens};
+        let project = TmpDir::new();
+        let root = project.path().canonicalize().unwrap();
+        let records = TmpDir::new();
+        let wiring = lens::RecordWiring::new(&root, None, Default::default()).unwrap();
+        let cap = fs_control::FS_RING_CAP;
+        let ring = Arc::new(FsRing::new(cap).with_record(wiring.open(records.path())));
+
+        let mut watcher = bare_watcher(&root, &ring);
+        for _ in 0..2 {
+            watcher.handle_event(-1, libc::IN_Q_OVERFLOW, OsStr::new(""));
+            watcher.warned.warn_limit_once(&ring);
+            watcher.warned.warn_deep_once(&ring);
+            let denied = io::Error::from_raw_os_error(libc::EACCES);
+            let named = Path::new("shut\nevent seq=9");
+            watcher.warned.warn_unwatched_once(&ring, named, &denied);
+        }
+        // A descriptor whose other end is gone ends the loop, as an inotify one gone bad would.
+        let (end, other) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(other);
+        watcher.fd = end.into();
+        watcher.event_loop(&AtomicBool::new(false));
+        for n in 0..=cap {
+            ring.push(FsKind::Write, &format!("f{n}"));
+        }
+
+        let kinds = [
+            "event queue overflowed",
+            "watch limit reached",
+            "directories deep",
+            "could not be watched",
+            "observation stopped",
+        ];
+        let tells = |gaps: &[lens::Gap], by: &str| {
+            assert_eq!(gaps.len(), kinds.len(), "{by}: {gaps:?}");
+            for (gap, kind) in gaps.iter().zip(kinds) {
+                assert!(gap.said.contains(kind), "{by}: {kind}: {gap:?}");
+                assert!(gap.at_epoch_ms > 0, "{by}: {gap:?}");
+            }
+        };
+        let sockets = TmpDir::new();
+        let socket = sockets.path().join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let served = ring.clone();
+        std::thread::spawn(move || fs_control::serve(listener, served));
+        let first = fs_control::read_fs_log(&socket, None).unwrap();
+        assert_eq!((first.dropped, first.events.len()), (1, cap));
+        tells(&first.gaps, "a first read");
+        let next = fs_control::read_fs_log(&socket, Some(first.head)).unwrap();
+        assert!(next.events.is_empty());
+        tells(&next.gaps, "a read of what is new");
+
+        let kept = &lens::records_in(records.path())[0].path;
+        let kept = lens::read_record::<FsEvent>(kept).unwrap();
+        assert_eq!(kept.events.len(), cap + 1);
+        tells(&kept.gaps, "the record");
     }
 
     /// An observer with no root to watch is refused rather than started watching nothing.

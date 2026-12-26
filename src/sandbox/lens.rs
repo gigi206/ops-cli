@@ -40,8 +40,9 @@
 //! for such a bind.
 //!
 //! The wire is line-based and minimal, one command per connection: `LOG` returns the retained events
-//! (a `dropped=` line when the ring evicted some the reader has not seen, a `head=` cursor, then one
-//! `event …` line each) then `ok`; `LOG after=<seq>` returns only events past that cursor. Every
+//! (a `dropped=` line when the ring evicted some the reader has not seen, a `head=` cursor, a `gap=`
+//! line for each [`Gap`], then one `event …` line each) then `ok`; `LOG after=<seq>` returns only
+//! events past that cursor, and every gap whatever the cursor. Every
 //! lens has one field that carries arbitrary text — a path, a command line, a key comment — and it
 //! is always emitted **last** and taken verbatim, so the spaces and `=` inside it can never be read
 //! as a field separator. Each lens sanitises that field of control characters before it ever reaches
@@ -175,6 +176,43 @@ pub(crate) trait Event: Clone {
         Self: Sized;
 }
 
+/// Something the lens did not see, said by whatever feeds it: a part of what it watches that it could
+/// not watch, a burst it could not keep up with, or its own end.
+///
+/// Kept beside the events rather than among them. A ring evicts, and what is evicted is counted; a
+/// gap is told once by its producer, so pushed as an event it would be the first thing a busy session
+/// makes the ring forget, and a reader arriving after that would take what is left for all there was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Gap {
+    /// When it was found, in epoch milliseconds.
+    pub(crate) at_epoch_ms: u128,
+    /// What is missing, as a sentence a person reads.
+    pub(crate) said: String,
+}
+
+/// What opens the line of a [`Gap`], on the wire and in a record.
+const GAP: &str = "gap=";
+
+/// The most gaps one ring keeps. A producer says each kind of loss once, so this bounds a producer
+/// that does not rather than one that does.
+const GAPS_MAX: usize = 16;
+
+impl Gap {
+    /// This gap as one line, newline-terminated.
+    fn format_line(&self) -> String {
+        format!("{GAP}{} {}\n", self.at_epoch_ms, self.said)
+    }
+
+    /// One line back into a gap, or `None` when it is not one.
+    fn parse_line(line: &str) -> Option<Self> {
+        let (at, said) = line.strip_prefix(GAP)?.split_once(' ')?;
+        Some(Gap {
+            at_epoch_ms: at.parse().ok()?,
+            said: said.to_string(),
+        })
+    }
+}
+
 /// The result of a `LOG` query: the events past the caller's cursor, how many past it the ring no
 /// longer holds (surfaced, not silently dropped: a bursty agent between `--follow` polls, or a
 /// session older than its ring at the first read), and the newest sequence number (the cursor to
@@ -184,6 +222,8 @@ pub(crate) struct Snapshot<E> {
     pub(crate) events: Vec<E>,
     pub(crate) dropped: u64,
     pub(crate) head: u64,
+    /// What the lens did not see, all of it whatever the cursor.
+    pub(crate) gaps: Vec<Gap>,
 }
 
 /// A bounded ring of recent events, newest appended, oldest evicted past `cap`. Shared (via `Arc`)
@@ -205,6 +245,15 @@ pub(crate) struct Ring<E> {
 struct Inner<E> {
     next_seq: u64,
     events: VecDeque<E>,
+    gaps: Vec<Gap>,
+}
+
+/// The time, in epoch milliseconds, `0` for a clock set before the epoch.
+fn now_epoch_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 impl<E: Event> Ring<E> {
@@ -213,6 +262,7 @@ impl<E: Event> Ring<E> {
             inner: Mutex::new(Inner {
                 next_seq: 1,
                 events: VecDeque::new(),
+                gaps: Vec::new(),
             }),
             cap: cap.max(1),
             crowd: None,
@@ -265,10 +315,7 @@ impl<E: Event> Ring<E> {
     pub(crate) fn push_with(&self, make: impl FnOnce(u64, u128) -> E) -> u64 {
         // Stamped before the lock, so a contended ring times events by when they happened rather
         // than by when they got their turn.
-        let at_epoch_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
+        let at_epoch_ms = now_epoch_ms();
         let (seq, recorded) = {
             let mut g = locked(&self.inner);
             let seq = g.next_seq;
@@ -289,6 +336,26 @@ impl<E: Event> Ring<E> {
             record.record(&event.format_line());
         }
         seq
+    }
+
+    /// Keep for good that the lens did not see something ([`Gap`]), in the session record too. `said`
+    /// is one line, already clean, as a pushed event's detail is. The same thing said twice is kept
+    /// once.
+    pub(crate) fn gap(&self, said: String) {
+        let gap = Gap {
+            at_epoch_ms: now_epoch_ms(),
+            said,
+        };
+        {
+            let mut g = locked(&self.inner);
+            if g.gaps.len() >= GAPS_MAX || g.gaps.iter().any(|held| held.said == gap.said) {
+                return;
+            }
+            g.gaps.push(gap.clone());
+        }
+        if let Some(record) = &self.record {
+            record.gap(&gap);
+        }
     }
 
     /// The events past `after`, how many past it were evicted, and the newest sequence number. With
@@ -314,6 +381,7 @@ impl<E: Event> Ring<E> {
             events,
             dropped,
             head,
+            gaps: g.gaps.clone(),
         }
     }
 }
@@ -363,6 +431,9 @@ pub(crate) fn dispatch_log<E: Event>(cmd: &str, ring: &Ring<E>) -> String {
                 out.push_str(&format!("dropped={}\n", snap.dropped));
             }
             out.push_str(&format!("head={}\n", snap.head));
+            for gap in &snap.gaps {
+                out.push_str(&gap.format_line());
+            }
             for ev in &snap.events {
                 out.push_str(&ev.format_line());
             }
@@ -438,9 +509,9 @@ fn handle(stream: UnixStream, dispatch: &dyn Fn(&str) -> String) -> io::Result<(
 // ── The record (what outlives the session) ────────────────────────────────────────────────────
 
 /// The line prefixes a record file reserves for its own lines: the two identity headers a reader
-/// attributes the file by, and the note a capped record ends with. No event line can collide with
-/// one, because every [`Event::format_line`] opens with `event `.
-pub(crate) const RECORD_RESERVED: [&str; 3] = ["project=", "app=", "truncated="];
+/// attributes the file by, a [`Gap`] of the lens, and the note a capped record ends with. No event
+/// line can collide with one, because every [`Event::format_line`] opens with `event `.
+pub(crate) const RECORD_RESERVED: [&str; 4] = ["project=", "app=", GAP, "truncated="];
 
 /// The line an egress record uses to say that an event already written was completed later: the
 /// status arrives after the decision, and a file cannot go back and rewrite the line it landed on.
@@ -624,21 +695,32 @@ impl Recorder {
     /// The redaction happens **before** the file lock is taken, so a slow credential set is never
     /// held against another lens thread pushing into the same record.
     pub(crate) fn record(&self, line: &str) {
-        let line = {
-            let needles = crate::sandbox::locks::read_locked(&self.needles);
-            crate::sandbox::redact::redact_cut_string(
-                line,
-                &needles,
-                &crate::sandbox::redact::Placeholder::Plain,
-            )
-            .0
-        };
+        let line = self.redacted(line);
         // A line that could be read back as one of this file's own is not written at all. Nothing
         // produces one today — every `format_line` opens with `event ` — which is exactly why the
         // rule belongs here rather than in each lens: it stays true for the sixth lens too.
         if RECORD_RESERVED.iter().any(|p| line.starts_with(p)) {
             return;
         }
+        self.append(line);
+    }
+
+    /// Append what the lens did not see, on the line reserved for it, redacted and bounded as an
+    /// event is.
+    fn gap(&self, gap: &Gap) {
+        self.append(self.redacted(&gap.format_line()));
+    }
+
+    /// `line` with every credential the launch knows of masked.
+    fn redacted(&self, line: &str) -> String {
+        let needles = crate::sandbox::locks::read_locked(&self.needles);
+        let plain = crate::sandbox::redact::Placeholder::Plain;
+        crate::sandbox::redact::redact_cut_string(line, &needles, &plain).0
+    }
+
+    /// Write one line, or close the record when it would outgrow [`RECORD_MAX_BYTES`] or the write
+    /// fails.
+    fn append(&self, line: String) {
         // Newline-terminated here rather than by each producer. Every writer formats a line, and
         // one of them formats it without the terminator (the task plane's, whose wire adds it at the
         // serve site) — which spliced two entries into one and made the first entry's last field
@@ -681,6 +763,8 @@ pub(crate) struct Record<E> {
     /// Whether the record ends on a `truncated=` line, meaning the session outran the cap and the
     /// tail is missing. Surfaced by the reader the way an eviction gap is, never swallowed.
     pub(crate) truncated: bool,
+    /// What the lens did not see while the session ran.
+    pub(crate) gaps: Vec<Gap>,
     pub(crate) events: Vec<E>,
 }
 
@@ -763,6 +847,7 @@ pub(crate) fn read_record_with<T>(
         project: String::new(),
         app: None,
         truncated: over,
+        gaps: Vec::new(),
         events: Vec::new(),
     };
     let mut named = false;
@@ -778,6 +863,8 @@ pub(crate) fn read_record_with<T>(
             }
         } else if line.starts_with("truncated=") {
             record.truncated = true;
+        } else if line.starts_with(GAP) {
+            record.gaps.extend(Gap::parse_line(line));
         } else if let Some(event) = parse(line) {
             record.events.push(event);
         }
@@ -1148,6 +1235,7 @@ pub(crate) fn read_log_within<E: Event>(
     let mut events = Vec::new();
     let mut dropped = 0;
     let mut head = 0;
+    let mut gaps = Vec::new();
     for line in super::reply::answer(BufReader::new(&stream)) {
         let line = line?;
         // A refusal is the session's whole answer, and an error: read as lines with nothing to
@@ -1160,6 +1248,8 @@ pub(crate) fn read_log_within<E: Event>(
             dropped = v.parse().unwrap_or(0);
         } else if let Some(v) = line.strip_prefix("head=") {
             head = v.parse().unwrap_or(0);
+        } else if line.starts_with(GAP) {
+            gaps.extend(Gap::parse_line(&line));
         } else if let Some(ev) = E::parse_line(&line) {
             events.push(ev);
         }
@@ -1168,6 +1258,7 @@ pub(crate) fn read_log_within<E: Event>(
         events,
         dropped,
         head,
+        gaps,
     })
 }
 

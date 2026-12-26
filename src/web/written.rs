@@ -422,6 +422,17 @@ pub(super) mod tests {
         let next = machine.get("written", about(&machine, after));
         assert_eq!(next["files"].as_array().unwrap().len(), 4, "{next}");
         assert_eq!(next["missed"], 2);
+        assert_eq!(next["feed"]["gaps"], json!([]));
+
+        // What it could not see is told at every read, whatever went by since.
+        ring.gap("the watch stopped");
+        for after in [json!({}), json!({ "fs": next["feed"]["cursor"] })] {
+            let told = machine.get("written", about(&machine, after));
+            assert_eq!(
+                told["feed"]["gaps"][0]["said"], "the watch stopped",
+                "{told}"
+            );
+        }
     }
 
     #[test]
@@ -440,6 +451,7 @@ pub(super) mod tests {
         for path in ["a", "b", "c", "d", ".envrc", "e"] {
             ring.push(FsKind::Write, path);
         }
+        ring.gap("the watch stopped");
         was.execs(machine.data.path()).push(1, "sh");
         let ask = |after: Json| {
             let args = json!({ "pid": was.pid, "start": "1", "project": here, "after": after });
@@ -451,6 +463,7 @@ pub(super) mod tests {
             (&json!(true), &json!(false))
         );
         assert_eq!(whole["session"]["name"], "sbx-agent");
+        assert_eq!(whole["feed"]["gaps"][0]["said"], "the watch stopped");
         // The record holds more than the session did.
         assert_eq!(whole["files"].as_array().unwrap().len(), 6);
         assert_eq!(whole["files"][0]["path"], ".envrc");

@@ -450,7 +450,8 @@ what runs it: a `package.json`, a `Makefile`, a CI workflow, a git hook kept in 
   record what it does, nothing is told of `.git`, `node_modules`, `target` and `.venv`, and what your
   editor writes in the project is listed too.
 - At most 2000 files are listed, those that run later and then the latest ones. Changes the session no
-  longer held when the page read it are counted.
+  longer held when the page read it are counted, and what the session itself could not see, such as a
+  folder it could not watch, is written above the list.
 - A session that has ended is read from its [record](../configuration/observe), when it kept one.
 
 ### Output

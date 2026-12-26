@@ -633,6 +633,7 @@ pub(crate) fn read_record(path: &Path) -> io::Result<crate::sandbox::lens::Recor
         project: parsed.project,
         app: parsed.app,
         truncated: parsed.truncated,
+        gaps: parsed.gaps,
         events: Vec::new(),
     };
     for line in parsed.events {

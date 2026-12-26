@@ -2781,6 +2781,9 @@ function timeLine(box) {
 /** A line that says some are missing where it is: `holds` of them. */
 const gap = (words, holds) => Object.assign(h("div", { class: "gap" }, words), { holds });
 const unread = (why) => why && h("div", { class: "notice bad" }, h("p", {}, coded(why)));
+/** What a session could not see of what it did, by its own account: `gaps`, each with its time. */
+const unseen = (gaps) => gaps?.length > 0 && h("div", { class: "notice" }, h("p", {}, "Not everything was seen:"),
+  h("ul", {}, gaps.map(({ at, said }) => h("li", {}, h("time", { datetime: new Date(at).toISOString() }, new Date(at).toLocaleTimeString([], { hourCycle: "h23" })), " ", coded(said)))));
 
 /** Wait for `ms`, or until the person looks at the page again. */
 function pause(ms) {
@@ -2829,6 +2832,8 @@ function drawActivity() {
    * it stops too soon. */
   const spoilt = {};
   const short = [];
+  /** What each feed could not see, which it tells whole each time. */
+  const gaps = {};
   let only = "all";
   let refused = false;
   let ended = false;
@@ -2907,6 +2912,7 @@ function drawActivity() {
     const mute = Object.entries(silent).map(([feed, reason]) => `${FEEDS[feed]} (${reason})`);
     tally.replaceChildren(box.count());
     say(state,
+      unseen(Object.values(gaps).flat()),
       mute.length > 0 && !ended && h("div", { class: "notice bad" }, h("p", {}, `It did not answer for: ${mute.join(", ")}. It may be stopped or stuck, and is asked again.`)),
       unread(lost),
       ended && theEnd(lines));
@@ -2939,6 +2945,7 @@ function drawActivity() {
       else if (feed.state === "silent") silent[feed.name] = feed.why;
       else if (feed.state === "unreadable") spoilt[feed.name] = feed.why;
       if (feed.cut) short.push(feed.name);
+      if (feed.gaps) gaps[feed.name] = feed.gaps;
     }
     if (answer.traffic) {
       if (answer.traffic === "off") absent.traffic = "not kept — `[network] capture` says how much of each request a session keeps";
@@ -3032,6 +3039,8 @@ function drawFiles() {
   let most;
   let more = false;
   let missed = 0;
+  /** What it could not see, which it tells whole each time. */
+  let gaps;
   let lost;
 
   const write = (el, text) => { if (el.textContent !== text) el.textContent = text; };
@@ -3051,7 +3060,8 @@ function drawFiles() {
     const read = "fs" in after || feed?.state === "read";
     tools.hidden = !all.length;
     limits.hidden = !read;
-    redraw(notes, [missed, feed?.cut, feed?.state, more, all.length > 0, fits.length > 0, ended, whole], () => [
+    redraw(notes, [missed, gaps, feed?.cut, feed?.state, more, all.length > 0, fits.length > 0, ended, whole], () => [
+      unseen(gaps),
       missed > 0 && h("div", { class: "notice" }, h("p", {}, `${count(missed, "change")} went by before this page could read ${missed === 1 ? "it" : "them"}: a file may be missing here.`)),
       feed?.cut && h("div", { class: "notice" }, h("p", {}, "The record is full before the end: what was written after that is not listed.")),
       more && h("div", { class: "notice" }, h("p", {}, `Only ${count(most, "file")} are listed: those something runs later, then the latest ones.`)),
@@ -3076,6 +3086,7 @@ function drawFiles() {
     if (answer.feed?.state === "read" && !ended) after.fs = answer.feed.cursor;
     // The cursor is not for the person.
     feed = answer.feed && { ...answer.feed, cursor: undefined };
+    gaps = feed?.gaps ?? gaps;
     missed += answer.missed;
     more ||= answer.more;
     redraw(unwatched, answer.unwatched, () => ["Nothing is told of what is written under ", ...answer.unwatched.flatMap((name, i, all) => [i > 0 && (i === all.length - 1 ? " and " : ", "), h("code", {}, name)]), "."]);
