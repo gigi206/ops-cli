@@ -535,8 +535,8 @@ fn declared_zone<'a>(env: &'a [(String, String)], field: Option<&'a str>) -> Opt
 /// The shape check is [`crate::config::is_zone_name`], the same rule the config validator applies,
 /// called again rather than assumed: the name is about to be joined onto the database path and
 /// written as a link target, and this is the join site.
-fn cage_timezone(declared: Option<&str>, zoneinfo_src: &Path) -> String {
-    let (zone, warning) = zone_and_warning(declared, zoneinfo_src);
+fn cage_timezone(declared: Option<&str>, userland: &Userland) -> String {
+    let (zone, warning) = zone_and_warning(declared, userland);
     if let Some(warning) = warning {
         crate::diag::warn_config(&warning);
     }
@@ -549,8 +549,12 @@ fn cage_timezone(declared: Option<&str>, zoneinfo_src: &Path) -> String {
 /// that name, and an empty one is `UTC` there too. A rule (`CET-1CEST,M3.5.0,M10.5.0/3`) or the path
 /// of a file moves the clock of what reads `TZ` and names nothing the link could point at, so the
 /// two answer differently, which is said.
-fn zone_and_warning(declared: Option<&str>, zoneinfo_src: &Path) -> (String, Option<String>) {
+///
+/// Under a declared `distro` there is nothing to check or to say: the cage reads the image's own
+/// `/etc/localtime`, and the zone answered here reaches neither that file nor `TZ`.
+fn zone_and_warning(declared: Option<&str>, userland: &Userland) -> (String, Option<String>) {
     let default = binds::DEFAULT_ZONE;
+    let declared = declared.filter(|_| userland.distro.is_none());
     let zone = declared.map_or("", |zone| zone.strip_prefix(':').unwrap_or(zone));
     if zone.is_empty() {
         return (default.to_string(), None);
@@ -562,7 +566,7 @@ fn zone_and_warning(declared: Option<&str>, zoneinfo_src: &Path) -> (String, Opt
         );
         return (default.to_string(), Some(warning));
     }
-    if zoneinfo_src.join(zone).is_file() {
+    if userland.zoneinfo_src.join(zone).is_file() {
         return (zone.to_string(), None);
     }
     let warning =
@@ -3304,7 +3308,7 @@ pub(super) fn build(
     // environment, not off the field alone: see `declared_zone`.
     let timezone = cage_timezone(
         declared_zone(&extra_env, prep.cfg.timezone.as_deref()),
-        &prep.userland.zoneinfo_src,
+        &prep.userland,
     );
     // Resolved from the post-`merge_app` config, so the app's names and its bundles' are already
     // unioned onto the baseline's and each is held against the package set this cage actually
