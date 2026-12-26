@@ -487,9 +487,8 @@ pub(super) fn validate_proc(
             mode.as_str()
         ));
     }
-    let dropped = proc_deny_rules_replaced(parent, &policy);
+    let (dropped, mode) = proc_deny_rules_replaced(parent, &policy);
     if !dropped.is_empty() {
-        let mode = (!policy.enforcing()).then_some(parent.mode);
         warnings.push(replaced_proc_deny_note(source_label, &dropped, mode));
     }
     Some(policy)
@@ -498,27 +497,28 @@ pub(super) fn validate_proc(
 /// The `deny` rules of `below` that `laid`, the `[proc]` laid over it, no longer enforces, as they
 /// were written. A `[proc]` replaces the one under it, lists included, so each names a program the
 /// layer below blocked and this posture lets run. None when `below` enforced nothing. A rule a
-/// `deny` of `laid` covers is kept, where the mode of `laid` enforces one.
-fn proc_deny_rules_replaced(
+/// `deny` of `laid` covers is kept, where the mode of `laid` enforces one. With them, the mode they
+/// were enforced under where that of `laid` enforces none, for [`replaced_proc_deny_note`].
+pub(super) fn proc_deny_rules_replaced(
     below: &crate::proc_policy::ProcPolicy,
     laid: &crate::proc_policy::ProcPolicy,
-) -> Vec<String> {
-    if !below.enforcing() {
-        return Vec::new();
-    }
-    below
-        .deny
-        .iter()
+) -> (Vec<String>, Option<crate::proc_policy::ProcMode>) {
+    let mode = (!laid.enforcing()).then_some(below.mode);
+    let rules = below.enforcing().then_some(&below.deny);
+    let dropped = rules
+        .into_iter()
+        .flatten()
         .filter(|rule| !(laid.enforcing() && laid.still_denies(rule)))
         .map(|rule| rule.as_str().to_string())
-        .collect()
+        .collect();
+    (dropped, mode)
 }
 
 /// Said where a `[proc]` replaces the one below it, for the `deny` rules it leaves behind: the
 /// exec counterpart of [`replaced_deny_note`]. `mode` is the one they were enforced under, named
 /// when the posture laid over it enforces none: under one that does, a `deny` applies as it is, and
 /// the mode below may be the looser of the two.
-fn replaced_proc_deny_note(
+pub(super) fn replaced_proc_deny_note(
     source_label: &str,
     entries: &[String],
     mode: Option<crate::proc_policy::ProcMode>,

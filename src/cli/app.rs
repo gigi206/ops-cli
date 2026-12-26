@@ -4371,6 +4371,61 @@ mod tests {
         );
     }
 
+    /// The posture those commands write for the exec rules replaces the one below, so each `deny`
+    /// rule the write would have taken over is among them, between the posture and the rules it was
+    /// learned with. So where the file holds no `proc`, holds one that is no posture, or cannot be
+    /// read. A file that holds a posture of its own has replaced them already, and none is named.
+    #[test]
+    fn the_commands_a_learning_run_leaves_keep_what_the_layer_below_denies() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        use config::manage::Scope;
+        let _env = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.join("config"));
+        let _state = EnvVar::set("XDG_STATE_HOME", home.join("state"));
+        let project = home.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let profile = config::manage::scope_app_path(&Scope::Global, &project, "demo-app").unwrap();
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        let global = home.join("config/sbx/sbx.toml");
+        let below = "[proc]\nmode = \"enforce\"\ndeny = [\"curl\", \"a b\"]\n";
+        std::fs::write(&global, below).unwrap();
+
+        let programs = ["git".to_string()];
+        let there = format!("cd {} && ", project.display());
+        let own = "[app.demo-app.proc]\nmode = \"enforce\"\ndeny = [\"ssh\"]\n";
+        for (scope, held, kept) in [
+            (Scope::Local, "gpu = false\n", true),
+            (Scope::Local, own, false),
+            (Scope::Local, "[app.demo-app]\nproc = \"enforce\"\n", false),
+            (Scope::Global, "proc = 1\n", true),
+            (Scope::Global, "[proc\n", true),
+        ] {
+            let local = matches!(scope, Scope::Local);
+            let (path, at, flags, trust) = match local {
+                true => (
+                    project.join(config::PROJECT_CONFIG),
+                    &there[..],
+                    "",
+                    " --trust",
+                ),
+                false => (profile.clone(), "", " -g", ""),
+            };
+            std::fs::write(&path, held).unwrap();
+            let written = write_learned_execs(&programs, &scope, "demo-app", &project);
+            let said = written.failure.expect("the file takes no rule");
+            let command = |words: &str| format!("`{at}sbx {words} -a demo-app{flags}{trust}`");
+            let rule = |words: &str| format!("`{at}sbx proc {words} -a demo-app{flags}`");
+            let mut commands = vec![command("config set proc.mode ask")];
+            if kept {
+                commands.extend([rule("deny curl"), rule("deny 'a b'")]);
+            }
+            commands.push(rule("allow git"));
+            assert!(said.ends_with(&commands.join(", ")), "{held:?}: {said}");
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
     /// A learned rule refused because the profile it lands in is a link names the editor that opens
     /// the file the link leads to, and no rule verb as left to write: a rule verb would be refused
     /// the same way. So for the egress rules and for the exec rules.

@@ -4828,6 +4828,19 @@ pub(crate) fn learned_proc_carries(
     }
 }
 
+/// The `deny` rules of `below` to write by hand beside the rules [`add_learned_proc_rules`] could
+/// not write in the file at `path`: those it would have taken over. So too where the file cannot be
+/// read, or holds a `proc` that is no posture: nothing of it stands for them once it is repaired,
+/// and a rule it turns out to hold is not written twice.
+pub(crate) fn learned_proc_left(path: &Path, app: Option<&str>, below: &ProcPolicy) -> Vec<String> {
+    let doc = read_or_empty(path).unwrap_or_default();
+    let posture = |held: &Item| held.is_str() || held.is_table_like();
+    match held_field(&doc, app, "proc") {
+        Some(held) if posture(held) => Vec::new(),
+        _ => enforced_deny(below),
+    }
+}
+
 /// What a denylist of its own laid over `below` would lift, as a refusal names it: the parking of
 /// an exec no rule names, and the `deny` rules. `None` where `below` refuses and parks nothing, its
 /// lists included under a mode that reads none.

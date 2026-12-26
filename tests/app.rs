@@ -3314,9 +3314,10 @@ fn an_import_names_the_credential_the_load_leaves_out() {
 
 /// An import says what the profile's `network` leaves behind of the global config, in the words
 /// `sbx config show -a` gives it: the settings and the `deny` rules a posture laid over it
-/// replaces, and the posture a table with no `mode` does not take up. It is said of the app as it
-/// now stands, so again by `--force` over the same file, and once the bundles `--with-deps` brings
-/// are there, whose `deny` may close the same hosts. Nothing is said where nothing is left behind.
+/// replaces, and the posture a table with no `mode` does not take up. So for the exec `deny` rules
+/// its `proc` replaces. It is said of the app as it now stands, so again by `--force` over the same
+/// file, and once the bundles `--with-deps` brings are there, whose `deny` may close the same hosts.
+/// Nothing is said where nothing is left behind.
 #[test]
 fn an_import_says_what_its_network_leaves_behind() {
     let open = "[network]\nmode = \"allow\"\ndeny = [\"bad.test\"]\ncapture = \"headers\"\n";
@@ -3326,6 +3327,7 @@ fn an_import_says_what_its_network_leaves_behind() {
     let deny = "`https://bad.test`";
     let closes = "use = [\"b\"]\n[network]\nmode = \"allow\"\ncapture = \"headers\"\n";
     let deps = &["--with-deps"][..];
+    let execs = "[proc]\nmode = \"enforce\"\ndeny = [\"curl\"]\n";
     for (global, profile, flags, says) in [
         (open, no_mode, &[][..], &[mode, setting, deny][..]),
         (open, "network = \"shared\"\n", &[], &[deny]),
@@ -3336,6 +3338,8 @@ fn an_import_says_what_its_network_leaves_behind() {
         ("network = \"shared\"\n", no_mode, &[], &[mode]),
         ("network = \"ask\"\n", no_mode, &[], &[]),
         ("", no_mode, &[], &[]),
+        (execs, "[proc]\nmode = \"ask\"\n", &[], &["`curl`"]),
+        (execs, execs, &[], &[]),
     ] {
         let fx = Project::new("app");
         fx.write_global(global);

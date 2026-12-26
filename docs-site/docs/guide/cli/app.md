@@ -146,7 +146,8 @@ into an allow: the rule would be inert beside it, and writing one would read as 
 a refusal that was meant. In a file that has no `[proc]` yet, the table written
 [replaces](../configuration/proc#layering) the posture of the layer below, so it takes
 over the `deny` rules that layer enforces: a program it refuses is still refused. The
-summary names them, and so does `--dry-run`.
+summary names them, and so does `--dry-run`. When the write is refused after the run, the
+commands the refusal names include an `sbx proc deny` for each of them.
 
 A program whose name a rule cannot spell literally is reported rather than learned. The
 rule grammar has no escape, so a name carrying `*` or `?` would be written as a wildcard
@@ -322,7 +323,8 @@ named again for the launch it stops.
 
 It names as well what the profile's `network` leaves behind of the global config: the settings and
 the `deny` rules it replaces, and the posture a table with no `mode` does not take up
-([what a table does not inherit](../configuration/network#what-a-table-does-not-inherit)).
+([what a table does not inherit](../configuration/network#what-a-table-does-not-inherit)). So for
+the `deny` rules its `proc` replaces ([layering](../configuration/proc#layering)).
 
 And it names each credential of the profile, and each task that uses one, that the load leaves out
 for what another file or a plugin does not answer: a `header` or a `type` no `[secret.defaults]`

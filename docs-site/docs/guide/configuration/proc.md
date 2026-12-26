@@ -42,6 +42,10 @@ Under a mode that enforces none of them, `off` or `observe`, the message adds th
 beside them. Nothing is said for a rule the new table keeps, or covers with a wider one (`cur*`
 covers `curl`).
 
+The command that brings it says so at once, as a note: `sbx config set`, `rm`, `unset` and `edit`,
+and [`sbx proc undeny`](../cli/proc#unallow--undeny) where the rule it takes out restated one of
+the layer below. `sbx app import` says it of the profile it installs, as a warning.
+
 ## Why observe or enforce exec
 
 Egress controls where an agent may connect; `[proc]` controls what it may run. An agent that may execute anything can pipe a secret into `curl`, open an `ssh` session, or run a compiler as a download proxy, all without touching a blocked host. `observe` answers the audit question (`sbx proc logs`: what did it spawn), `enforce` blocks the named programs before the syscall runs, and `ask` parks anything undecided for a live decision. Reach for it when the risk is the program, not the destination.

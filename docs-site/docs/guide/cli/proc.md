@@ -345,7 +345,9 @@ Under `mode = "enforce"` the deny list is the whole blocklist: anything unmatche
 runs, so removing the last deny leaves enforcement switched on and blocking nothing. There
 is no allowlist behind it to keep constraining, the way an egress policy still has one. The
 mode is left as it was, so this does not turn enforcement off; it empties what enforcement
-acts on.
+acts on. A `deny` of the layer below does not stand in for the one you take out: the table
+[replaces it](../configuration/proc#layering), and the command says so in a note where the two
+denied the same program.
 
 An emptied list is **dropped** rather than left as `deny = []`, which is the one visible
 difference from `sbx config rm proc.deny <rule>`, whose empty list is a deliberate statement

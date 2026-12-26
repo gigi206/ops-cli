@@ -8,21 +8,26 @@
 //! binds to a socket, and is left out whole where it binds none. The load names all of it but the
 //! posture at the next launch; this module names it where the table is written.
 //!
+//! A `[proc]` is rebuilt the same way, so one that names a `mode` or a rule of its own lets run what
+//! a `deny` of the layer below blocked. The load names each, and so does the write.
+//!
 //! Every answer is read off resolutions made by the load: the file as written against the file
-//! without that `network`, or the notes of the file as written. Which table replaces, which amends
-//! and which broker is bound is therefore the loader's own decision, never one restated here.
+//! without that `network` or `proc`, or the notes of the file as written. Which table replaces,
+//! which amends and which broker is bound is therefore the loader's own decision, never one restated
+//! here.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{DocumentMut, Item};
+use toml_edit::{DocumentMut, Item, TableLike};
 
 use super::apps::app_source;
 use super::load::{ConfigShape, config_shape, is_project_config_file, read_global};
 use super::schema::{NetworkField, parse_project_layer};
 use super::validate::{
     amends_the_layer_below, inert_over_no_network_note, keys_addressed_to_the_proxy,
+    proc_deny_rules_replaced, replaced_proc_deny_note,
 };
 use super::validate::{
     deny_rules_replaced, replaced_deny_note, replaced_reserve_note, replaced_settings_note,
@@ -34,6 +39,7 @@ use super::{
     unbound_broker_ignored,
 };
 use crate::allowlist::DefaultAction;
+use crate::proc_policy::{ProcMode, ProcPolicy};
 use crate::trust::TrustState;
 
 /// How many apps a note of a write names before it counts the others.
@@ -86,20 +92,23 @@ impl LayersBelow {
         }
     }
 
-    /// A note for each thing a `network` of the file, now holding `written`, leaves behind that it
-    /// did not before the write, labelled with the file's path as the other notes of a write are,
+    /// A note for each thing a `network` or a `proc` of the file, now holding `written`, leaves
+    /// behind that it did not before the write, labelled with the file's path as the other notes of
+    /// a write are,
     /// and with the app's table when it is one. It may be of a table the write left as it was: a
     /// `deny` added to a project's baseline is left behind by an app of the same file with a
     /// posture of its own. Then one for the `deny` rules the write added that a posture laid over
-    /// the file leaves behind ([`Self::not_reaching`]). None for a write that changed no `network`
-    /// of the file, nor for a file whose rules no posture is laid over or under: a bundle, an
-    /// egress group.
+    /// the file leaves behind ([`Self::not_reaching`]). None for a write that changed neither in
+    /// the file, nor for a file whose rules no posture is laid over or under: a bundle, an egress
+    /// group.
     pub(crate) fn replaced(&self, written: &str) -> Vec<String> {
         let (Some(before), Ok(now)) = (&self.before, written.parse::<DocumentMut>()) else {
             return Vec::new();
         };
         let was = before.parse::<DocumentMut>().unwrap_or_default();
-        if networks_of(&was) == networks_of(&now) {
+        let rewritten = |key| written_at(&was, key) != written_at(&now, key);
+        let networks = rewritten("network");
+        if !networks && !rewritten("proc") {
             return Vec::new();
         }
         let directory = directory_of(&self.path);
@@ -109,6 +118,7 @@ impl LayersBelow {
             let left = |doc, resolved: &Resolved| {
                 let laid = policy_of(resolved, Some(&name));
                 LeftBehind::by(network_of(doc, None), &resolved.network, laid)
+                    .and_execs(&resolved.proc, execs_of(resolved, Some(&name)))
             };
             let after = load_scoped(directory, Source::Global);
             (
@@ -123,6 +133,10 @@ impl LayersBelow {
         } else {
             (BTreeMap::new(), BTreeMap::new())
         };
+        let not_reaching = match networks {
+            true => self.not_reaching(&was, &now),
+            false => Vec::new(),
+        };
         let nothing = LeftBehind::default();
         left.into_iter()
             .flat_map(|(app, left)| {
@@ -133,7 +147,7 @@ impl LayersBelow {
                     None => left.notes(&file, "this project"),
                 }
             })
-            .chain(self.not_reaching(&was, &now))
+            .chain(not_reaching)
             .map(|note| crate::diag::visible(&note))
             .collect()
     }
@@ -367,7 +381,7 @@ impl Added {
     }
 }
 
-/// What one `network` leaves behind of the layer below it.
+/// What the `network` and the `proc` of one table leave behind of the layer below them.
 #[derive(Default)]
 struct LeftBehind {
     /// The posture below and the one in force, when a table with no `mode` did not take it up.
@@ -383,6 +397,9 @@ struct LeftBehind {
     /// The keys nothing reads, by name, in a table a project lays on an app that has no network:
     /// with no `mode` of its own it leaves the app without any.
     unread: Vec<&'static str>,
+    /// The exec `deny` rules below that no longer apply, as they were written, and the mode they
+    /// were enforced under where the one in force enforces none.
+    execs: (Vec<String>, Option<ProcMode>),
 }
 
 impl LeftBehind {
@@ -408,7 +425,15 @@ impl LeftBehind {
             deny: deny_rules_replaced(below, laid),
             reserve: reservations_replaced(below, laid),
             unread: Vec::new(),
+            execs: Default::default(),
         }
+    }
+
+    /// With what the `proc` beside it leaves behind, `below` being the policy without it and `laid`
+    /// the one with it: nothing where the file writes none, the two being the same.
+    fn and_execs(mut self, below: &ProcPolicy, laid: &ProcPolicy) -> Self {
+        self.execs = proc_deny_rules_replaced(below, laid);
+        self
     }
 
     /// What of it `before` did not already leave behind.
@@ -418,6 +443,7 @@ impl LeftBehind {
         self.deny.retain(|rule| !before.deny.contains(rule));
         self.reserve.retain(|rule| !before.reserve.contains(rule));
         self.unread.retain(|key| !before.unread.contains(key));
+        self.execs.0.retain(|rule| !before.execs.0.contains(rule));
         self
     }
 
@@ -441,27 +467,30 @@ impl LeftBehind {
         let rules = deny.into_iter().chain(reserve);
         let unread =
             (!self.unread.is_empty()).then(|| inert_over_no_network_note(source, &self.unread));
+        let (execs, under) = &self.execs;
+        let execs = (!execs.is_empty()).then(|| replaced_proc_deny_note(source, execs, *under));
         let table = mode.into_iter().chain(settings).chain(unread);
-        table.chain(rules).collect()
+        table.chain(rules).chain(execs).collect()
     }
 }
 
-/// What each `network` of the project config `doc` leaves behind, its baseline's under `None` and
-/// an app's under its name. The file is resolved as approved: its trust decides when a table
-/// applies, not what it replaces.
+/// What each `network` and `proc` of the project config `doc` leaves behind, its baseline's under
+/// `None` and an app's under its name. The file is resolved as approved: its trust decides when a
+/// table applies, not what it replaces.
 fn left_by_project(directory: &Path, doc: &DocumentMut) -> BTreeMap<Option<String>, LeftBehind> {
     let approved = |doc: &DocumentMut| approved(directory, doc);
     let (mut unposed, mut apps_unposed) = (doc.clone(), doc.clone());
-    let baseline = unposed.remove("network").is_some();
+    let strip = |table: &mut dyn TableLike| {
+        ["network", "proc"].map(|key| table.remove(key).is_some()) != [false; 2]
+    };
+    let baseline = strip(unposed.as_table_mut());
     let apps: Vec<String> = apps_of(doc)
         .into_iter()
         .filter(|name| {
             let app = apps_unposed
                 .get_mut("app")
                 .and_then(|apps| apps.get_mut(name));
-            app.and_then(Item::as_table_like_mut)
-                .and_then(|app| app.remove("network"))
-                .is_some()
+            app.and_then(Item::as_table_like_mut).is_some_and(strip)
         })
         .collect();
     if !baseline && apps.is_empty() {
@@ -495,7 +524,7 @@ fn left_by_project(directory: &Path, doc: &DocumentMut) -> BTreeMap<Option<Strin
         {
             left.unread = keys_addressed_to_the_proxy(table);
         }
-        left
+        left.and_execs(execs_of(below, app), execs_of(&laid, app))
     };
     let mut left = BTreeMap::new();
     if let Some(below) = baseline.then(|| approved(&unposed)).flatten() {
@@ -518,13 +547,13 @@ fn approved(directory: &Path, doc: &DocumentMut) -> Option<Resolved> {
     load_as(directory, doc.to_string().as_bytes(), TrustState::Trusted).ok()
 }
 
-/// Every `network` the file `doc` writes, as text: its own, then each app's.
-fn networks_of(doc: &DocumentMut) -> Vec<(Option<String>, String)> {
+/// Every `key` the file `doc` writes, `network` or `proc`, as text: its own, then each app's.
+fn written_at(doc: &DocumentMut, key: &str) -> Vec<(Option<String>, String)> {
     let apps = apps_of(doc).into_iter().map(Some);
     std::iter::once(None)
         .chain(apps)
         .filter_map(|app| {
-            let text = network_of(doc, app.as_deref())?.to_string();
+            let text = field_of(doc, app.as_deref(), key)?.to_string();
             Some((app, text))
         })
         .collect()
@@ -532,9 +561,14 @@ fn networks_of(doc: &DocumentMut) -> Vec<(Option<String>, String)> {
 
 /// The `network` the file `doc` writes at its top, or in the table of `app`.
 fn network_of<'d>(doc: &'d DocumentMut, app: Option<&str>) -> Option<&'d Item> {
+    field_of(doc, app, "network")
+}
+
+/// The `key` the file `doc` writes at its top, or in the table of `app`.
+fn field_of<'d>(doc: &'d DocumentMut, app: Option<&str>, key: &str) -> Option<&'d Item> {
     match app {
-        None => doc.get("network"),
-        Some(name) => doc.get("app")?.get(name)?.get("network"),
+        None => doc.get(key),
+        Some(name) => doc.get("app")?.get(name)?.get(key),
     }
 }
 
@@ -552,6 +586,12 @@ fn apps_of(doc: &DocumentMut) -> Vec<String> {
 fn policy_of<'r>(resolved: &'r Resolved, app: Option<&str>) -> &'r NetworkPolicy {
     app.and_then(|name| resolved.apps.get(name)?.network.as_ref())
         .unwrap_or(&resolved.network)
+}
+
+/// The exec policy a launch of `app` runs under, as [`policy_of`] gives the network's.
+fn execs_of<'r>(resolved: &'r Resolved, app: Option<&str>) -> &'r ProcPolicy {
+    app.and_then(|name| resolved.apps.get(name)?.proc.as_ref())
+        .unwrap_or(&resolved.proc)
 }
 
 /// A policy's posture, as `mode` spells it.
