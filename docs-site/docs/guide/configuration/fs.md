@@ -86,10 +86,12 @@ the cage, along with the file it was on. It does so for whatever you replace, re
 outside the cage, a directory included.
 
 `sbx` watches for this for as long as the cage runs, and puts the mask back on what the path names
-now, usually well under a millisecond later. A file you remove is masked again when one of that name
-returns. So what you write to a masked path during a session is masked as well, with one limit: a
-program in the cage that tries the path over and over can open it in between, and keeps what it
-opened. Once the cage has exited, `sbx` names each file that was replaced, so that you can decide:
+now, usually well under a millisecond later. For what you replace as the session starts, that is
+once the watch has reached the cage, a moment after its command begins. A file you remove is masked
+again when one of that name returns. So what you write to a masked path during a session is masked
+as well, with one limit: a program in the cage that tries the path over and over can open it in
+between, and keeps what it opened. Once the cage has exited, `sbx` names each file that was
+replaced, so that you can decide:
 
 - for `deny`, whether what it holds may have been read;
 - for `readonly`, and for the files `sbx` [holds without an

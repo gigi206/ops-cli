@@ -461,8 +461,21 @@ impl SandboxSpec {
     }
 
     /// Name the `[fs]` mounts to look after while the cage runs (see [`SandboxSpec::kept_masks`]).
+    /// Applied once the plan is complete.
+    ///
+    /// A directory held in place is named only where the plan shows it bound writable over itself,
+    /// with nothing laid over it since. One laid again takes writes, so where the launch laid none
+    /// it would open what another mount closes.
     pub(crate) fn with_kept_masks(mut self, masks: Vec<super::maskkeeper::KeptMask>) -> Self {
-        self.kept_masks = masks;
+        let held = |path: &Path| {
+            let on = self.mounts.iter().rfind(|m| path.starts_with(m.dest()));
+            matches!(on, Some(Mount::Bind { src, dest }) if src == dest && dest == path)
+        };
+        let kept = masks
+            .into_iter()
+            .filter(|mask| mask.keeps != super::maskkeeper::Keeps::Held || held(&mask.path))
+            .collect();
+        self.kept_masks = kept;
         self
     }
 
@@ -719,5 +732,51 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, SpecError::EmptyCommand);
+    }
+
+    /// Of the directories held in place, only those the plan shows writable are looked after: laid
+    /// again, one takes writes. One the plan never laid, one bound from elsewhere and one covered
+    /// since, at its path or above it, are left out, and every other mask is kept in its order.
+    #[test]
+    fn a_directory_the_plan_does_not_hold_is_not_looked_after() {
+        use crate::sandbox::maskkeeper::{Keeps, KeptMask};
+        let rw = |src: &str, dest: &str| Mount::Bind {
+            src: src.into(),
+            dest: dest.into(),
+        };
+        let ro = |at: &str| Mount::RoBind {
+            src: at.into(),
+            dest: at.into(),
+        };
+        let mask = |path: &str, keeps| KeptMask {
+            path: path.into(),
+            keeps,
+        };
+        let mut spec = minimal();
+        spec.mounts = vec![
+            rw("/p", "/p"),
+            rw("/p/held", "/p/held"),
+            rw("/elsewhere", "/p/from"),
+            rw("/p/closed", "/p/closed"),
+            ro("/p/closed"),
+            rw("/p/above/below", "/p/above/below"),
+            ro("/p/above"),
+            ro("/p/held/file"),
+        ];
+        let read_only = mask("/p/held/file", Keeps::ReadOnly);
+        let denied = mask("/p/unlaid/file", Keeps::Denied);
+        let spec = spec.with_kept_masks(vec![
+            mask("/p/unlaid", Keeps::Held),
+            mask("/p/from", Keeps::Held),
+            mask("/p/closed", Keeps::Held),
+            mask("/p/held", Keeps::Held),
+            mask("/p/above/below", Keeps::Held),
+            read_only.clone(),
+            denied.clone(),
+        ]);
+        assert_eq!(
+            spec.kept_masks,
+            [mask("/p/held", Keeps::Held), read_only, denied]
+        );
     }
 }

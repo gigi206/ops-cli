@@ -1776,18 +1776,25 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
     /// index that names it.
     ///
     /// Both hold in either form, and over one pin: the key is found where an `InRelease` would have
-    /// pinned it, so a repository that moves to the other form is not met as a new one.
+    /// pinned it, so a repository that moves to the other form is not met as a new one. They hold
+    /// for an `InRelease` whose signature is over a binary document as for one over a text.
     #[test]
     fn a_pin_that_no_longer_signs_the_repository_refuses_instead_of_resolving() {
         for files in FORMS {
-            a_pin_holds_over(files);
+            a_pin_holds_over(files, include_str!("openpgp/release_key.asc"));
         }
+        a_pin_holds_over(
+            &[("InRelease", include_str!("openpgp/release_binary.txt"))],
+            include_str!("openpgp/release_binary_key.asc"),
+        );
     }
 
-    fn a_pin_holds_over(files: &[(&str, &str)]) {
+    /// The test above over one repository, which serves `files`, signed by `key`.
+    fn a_pin_holds_over(files: &[(&str, &str)], key: &str) {
         let tmp = TmpDir::new();
         let dir = tmp.join("served");
         let nix = serving(&tmp, &dir);
+        std::fs::write(dir.join("key.asc"), key).expect("the key is served");
         serve_signed(&dir, files);
         let layout = Layout::under(&tmp.join("data"));
         let pin = pinned_key_path(&layout, &inrelease_url(SERVED_FROM).unwrap());
@@ -1816,7 +1823,7 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         }
         assert_eq!(
             std::fs::read_to_string(&pin).expect("the first pin records its key"),
-            include_str!("openpgp/release_key.asc")
+            key
         );
         let (url, expected) = resolve().expect("the pinned key signs the repository");
         assert_eq!(
