@@ -858,19 +858,22 @@ fn exec_verdict(
         // reaching around is the one about *that* program. Read only for a loader: an ordinary exec
         // pays nothing for this.
         if crate::proc_policy::is_dynamic_loader(basename_of(&path)) {
-            let Some(named) = loader_programs(pid, argv_addr, notif) else {
-                // The one place this gate refuses a target it could not establish. Everywhere else
-                // an unreadable read takes the mode's default, because refusing every one would
-                // brick a cage on a process reaped mid-decision; here the population is a single
-                // exec of a program interpreter, and what could not be established is exactly the
-                // name a rule would have spoken about. A refusal is also the safe direction: the
-                // syscall never runs on one.
-                return Decided {
-                    verdict: Verdict::Deny,
-                    shown: path.clone(),
-                    probed: written.clone(),
-                    because: Because::UnreadableLoaderArgv,
-                };
+            let named = match loader_programs(pid, argv_addr, notif) {
+                Some(named) => named,
+                // No rule could have spoken about the program, like a name that was not read.
+                None if !cx.governs() => Vec::new(),
+                // What could not be established is exactly the name a rule would have spoken about,
+                // whether its words were not read or run past what is read of them. A target that
+                // goes while it is decided is refused with it, which costs nothing: its call never
+                // runs.
+                None => {
+                    return Decided {
+                        verdict: Verdict::Deny,
+                        shown: path.clone(),
+                        probed: written.clone(),
+                        because: Because::UnreadableLoaderArgv,
+                    };
+                }
             };
             for program in &named {
                 verdict = verdict.stricter(decide_target(cx, caller, pid, program));
@@ -1684,11 +1687,11 @@ fn recv_ends_supervision(e: libc::c_int) -> bool {
     !matches!(e, libc::EINTR | libc::ENOENT)
 }
 
-/// Decide one notified `execve` and answer it. The path is read from the parked target's memory; a
-/// path this supervisor may not read (an anomaly under the ancestor invariant) is treated as
-/// unmatched — never a silent deny that could brick the whole cage, and never a silent allow of a
-/// named `deny` — while one in memory it opened and could not read is refused, and so is one it
-/// read that is no text ([`exec_verdict`]).
+/// Decide one notified `execve` and answer it. The path is read from the parked target's memory.
+/// One that could not be read while the target is still parked is refused wherever a rule could have
+/// spoken about it, and so is one that was read and is no text ([`exec_verdict`]). The mode's
+/// default is left to a target that left its call, which no answer reaches, and to a policy without
+/// a rule.
 fn handle_notif(notif_fd: libc::c_int, req: &libc::seccomp_notif, cx: &Deciding<'_>) {
     // A live notification, asked before any of the target's `/proc` is read. This one is an
     // early-out — it saves the work when the target is already gone. The *guard* against reading a

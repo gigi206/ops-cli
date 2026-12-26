@@ -5659,6 +5659,31 @@ fn a_target_that_can_be_reached_and_not_read_is_refused() {
     }
 }
 
+/// A loader whose arguments run past what is read of them names no program to decide. That refuses
+/// it where a rule could have named one, and stops nothing where no rule exists.
+#[test]
+fn a_loader_whose_program_was_not_established_runs_where_no_rule_exists() {
+    need_host_programs!("/usr/bin/sh");
+    let Some(loader) = own_dynamic_loader() else {
+        skip_incapable!("skipping: this test binary maps no dynamic loader to name");
+        return;
+    };
+    let loader = loader.to_str().expect("utf-8 loader path").to_string();
+    let dir = TmpDir::new();
+    let program = dir.join("asked-for");
+    std::fs::copy("/usr/bin/sh", &program).expect("copy the shell");
+    let mut payload = vec![loader.as_str()];
+    payload.extend(["--inhibit-cache"; ARGV_WORDS_READ]);
+    payload.extend([program.to_str().expect("a utf-8 fixture path"), "-c", ":"]);
+    let elsewhere = ["/bin/nonexistent".to_string()];
+    for (deny, code) in [(&elsewhere[..], Some(126)), (&[], Some(0))] {
+        let policy = ProcPolicy::new(ProcMode::Enforce, &[], deny);
+        let (ended, ring) = run_under_supervisor(&payload, &policy, &ProcOverlay::new());
+        let events = ring.snapshot(None).events;
+        assert_eq!(ended, code, "{deny:?}: {events:?}");
+    }
+}
+
 /// A program a rule denies does not run because a dynamic loader was named in front of it.
 ///
 /// `ld.so /usr/bin/curl` is a single `execve`, and the path it carries is the loader's. The kernel
