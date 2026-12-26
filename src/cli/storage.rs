@@ -784,7 +784,8 @@ fn copy_over(
     );
     if before.special > 0 {
         outln!(
-            "  {} runtime socket(s) are not carried across — a stopped launch's socket is dead",
+            "  {} special file(s) are not carried across — sockets, pipes and devices, which hold \
+             nothing once what opened them has stopped",
             before.special
         );
     }
@@ -1102,32 +1103,17 @@ fn volume_after_failed_copy(swept: bool) -> &'static str {
     "\n       the partial copy is still in the volume — clear it before re-running"
 }
 
-/// Empty a directory of everything it contains, leaving the directory itself.
-///
-/// A store's directories are read-only, so they are made writable on the way down — otherwise
-/// most of the tree would silently survive the removal.
+/// Empty a directory of everything it contains, leaving the directory itself. What a cage wrote is
+/// in there, as deep as it liked ([`sandbox::gc::force_remove_dir_all`]).
 fn clear_tree(root: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let mut dirs = vec![root.to_path_buf()];
-    let mut seen = 0;
-    while seen < dirs.len() {
-        let dir = dirs[seen].clone();
-        seen += 1;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                dirs.push(entry.path());
-            }
-        }
-    }
+    let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
-        let path = entry.path();
         if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(&path)?;
+            sandbox::gc::force_remove_dir_all(&entry.path())?;
         } else {
-            std::fs::remove_file(&path)?;
+            std::fs::remove_file(entry.path())?;
         }
     }
     Ok(())
@@ -3202,6 +3188,50 @@ mod tests {
         assert!(volume.join("store").exists());
         let gone = base.path().join("gone");
         assert_eq!(after_stopped_copy(base.path(), &gone, true, true), spent);
+    }
+
+    /// The test the one below runs in a process of its own.
+    const DEEP_COPY: &str = concat!(
+        module_path!(),
+        "::clear_a_copy_deeper_than_the_files_it_may_open"
+    );
+
+    /// A copy deeper than a process may have files open is cleared whole, its directories read-only
+    /// as a store's are. In a process of its own, whose limit no other test shares.
+    #[test]
+    fn a_stopped_migration_clears_a_copy_deeper_than_the_files_it_may_open() {
+        let ran = crate::testutil::run_alone(DEEP_COPY);
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+    }
+
+    /// The process [`a_stopped_migration_clears_a_copy_deeper_than_the_files_it_may_open`] runs.
+    #[test]
+    #[ignore = "run in a process of its own by a_stopped_migration_clears_a_copy_deeper_than_the_files_it_may_open"]
+    fn clear_a_copy_deeper_than_the_files_it_may_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+        crate::testutil::when_run_alone(|dir| {
+            let volume = Path::new(dir).join("volume");
+            let deep = volume.join("store").join("d/".repeat(600));
+            std::fs::create_dir_all(&deep)?;
+            std::fs::write(deep.join("file"), b"x")?;
+            std::fs::write(volume.join("beside"), b"x")?;
+            std::os::unix::fs::symlink(&deep, volume.join("link"))?;
+            for dir in deep.ancestors().take_while(|dir| *dir != volume) {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500))?;
+            }
+            let limit = libc::rlimit {
+                rlim_cur: 256,
+                rlim_max: 256,
+            };
+            // SAFETY: `limit` is a live, initialised `rlimit` for the duration of the call, which
+            // reads it.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            clear_tree(&volume)?;
+            assert_eq!(std::fs::read_dir(&volume)?.count(), 0);
+            Ok(())
+        });
     }
 
     /// A volume that takes no more writes is made again, and the message gives the steps left to the

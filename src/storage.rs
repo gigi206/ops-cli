@@ -1084,9 +1084,10 @@ pub(crate) struct Census {
     pub(crate) inodes: u64,
     /// Apparent bytes of regular files, each inode counted once.
     pub(crate) bytes: u64,
-    /// Entries that are neither a directory, a symlink nor a regular file — the Unix sockets
-    /// a launch leaves under the data directory, and anything else of that kind. Counted so
-    /// the two sides still tally, and reported so their absence is stated rather than hidden.
+    /// Entries that are neither a directory, a symlink nor a regular file: the Unix sockets a
+    /// launch leaves under the data directory, and the sockets, pipes and devices a cage left in its
+    /// home. Counted so the two sides still tally, and reported so their absence is stated rather
+    /// than hidden.
     pub(crate) special: u64,
 }
 
@@ -1339,8 +1340,8 @@ pub(crate) fn copy_tree(src: &Path, dst: &Path, skip: &[&str]) -> io::Result<Cen
                 c.dirs += 1;
                 stack.push((s, d, false));
             } else if !meta.is_file() {
-                // A socket or a fifo cannot be copied — `std::fs::copy` fails outright on
-                // one — and a dead launch's socket is worthless anyway. Counted, not carried.
+                // A socket, a fifo or a device cannot be copied — `std::fs::copy` fails outright on
+                // one — and holds nothing once what opened it has stopped. Counted, not carried.
                 c.special += 1;
             } else {
                 let key = (meta.dev(), meta.ino());

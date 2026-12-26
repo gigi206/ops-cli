@@ -2796,13 +2796,13 @@ pub(crate) fn force_remove_dir_all_ending_with(
 /// unlinked. The walk is a loop over a stack of levels on the heap, not a recursion: a cage can
 /// make a tree as deep as it likes in a directory it writes, and one native stack frame per level
 /// aborts the process on a stack overflow, which nothing can report. Each level holds its handle
-/// open, and its entries are read before the walk goes down, so a tree deeper than the process's
-/// descriptor limit stops with `EMFILE` and is left in place.
+/// open, so a directory met [`LEVELS_HELD`] levels down is moved up to `dir` and emptied from there
+/// ([`move_up`]). One that cannot be moved is gone down into where it is, as far as the process may
+/// open files.
 ///
 /// `last`, when given, names an entry of `dir` itself that is removed after every other one.
 fn empty_dir(dir: &OwnedFd, last: Option<&std::ffi::OsStr>) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A directory being emptied: its handle, the entries still to remove from it, and the name it
     /// has in the level above, which the root does not have (its caller removes it).
@@ -2812,11 +2812,7 @@ fn empty_dir(dir: &OwnedFd, last: Option<&std::ffi::OsStr>) -> io::Result<()> {
         name: Option<std::ffi::CString>,
     }
     let read = |handle: OwnedFd, name: Option<std::ffi::CString>| -> io::Result<Level> {
-        let held = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
-        // `chmod` through the descriptor's own entry acts on the inode it holds, where `fchmod`
-        // refuses an `O_PATH` handle.
-        let _ = std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o700));
-        let pending = std::fs::read_dir(&held)?
+        let pending = std::fs::read_dir(made_writable(&handle))?
             .map(|entry| entry.map(|e| e.file_name()))
             .collect::<io::Result<_>>()?;
         Ok(Level {
@@ -2846,6 +2842,15 @@ fn empty_dir(dir: &OwnedFd, last: Option<&std::ffi::OsStr>) -> io::Result<()> {
         if is_dir_at(&level.handle, &name)? {
             // A link swapped in since the `fstatat` fails this open rather than being followed.
             let handle = open_dir_handle(Some(&level.handle), &name)?;
+            if stack.len() >= LEVELS_HELD {
+                // Moving a directory writes the `..` it holds, which its own mode must allow.
+                made_writable(&handle);
+                if let Some(name) = move_up(&level.handle, &name, dir) {
+                    stack[0].pending.push(name);
+                    stack.push(level);
+                    continue;
+                }
+            }
             let below = read(handle, Some(name))?;
             stack.push(level);
             stack.push(below);
@@ -2855,6 +2860,45 @@ fn empty_dir(dir: &OwnedFd, last: Option<&std::ffi::OsStr>) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The levels [`empty_dir`] holds open at once, a descriptor each: more than the trees people and
+/// programs make have, and far fewer than the files any process may open.
+const LEVELS_HELD: usize = 128;
+
+/// Make the directory `handle` holds writable by its owner, as far as this user may, and return the
+/// path that names it by that handle.
+fn made_writable(handle: &OwnedFd) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let held = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+    // `chmod` through the descriptor's own entry acts on the inode it holds, where `fchmod` refuses
+    // an `O_PATH` handle.
+    let _ = std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o700));
+    held
+}
+
+/// Move the entry `name` of the directory `from` into `to` and return the name it has there, or
+/// `None` when it stays where it is, on another filesystem for one. Both ends are resolved from a
+/// handle and no link is followed, so what a cage swaps in meanwhile is moved as the entry it is.
+/// The name is drawn at random and tried once: one that could be told beforehand would be taken by a
+/// cage that still writes there.
+fn move_up(from: &OwnedFd, name: &std::ffi::CStr, to: &OwnedFd) -> Option<std::ffi::OsString> {
+    use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
+    let mut drawn = [0; 16];
+    SystemRandom::new().fill(&mut drawn).ok()?;
+    let up = format!(".sbx-removing-{:032x}", u128::from_ne_bytes(drawn));
+    let target = std::ffi::CString::new(up.as_str()).ok()?;
+    // SAFETY: both descriptors are live directories and both names are NUL-terminated and valid for
+    // the call.
+    let done = unsafe {
+        libc::renameat(
+            from.as_raw_fd(),
+            name.as_ptr(),
+            to.as_raw_fd(),
+            target.as_ptr(),
+        )
+    };
+    (done == 0).then(|| up.into())
 }
 
 /// What a tree occupies on disk: its allocated bytes and the number of distinct inodes it holds.
@@ -5396,7 +5440,6 @@ mod tests {
     /// on a path longer than `PATH_MAX` fails it for a test running nix at the same time.
     #[test]
     fn a_tree_deeper_than_its_stack_is_removed() {
-        crate::testutil::hold_a_descriptor_a_level();
         let tmp = TmpDir::new();
         let root = tmp.path().join("deep");
         let mut dir = root.clone();
@@ -5415,6 +5458,29 @@ mod tests {
             .unwrap();
         removed.expect("the deep tree is removed");
         assert!(!root.exists());
+    }
+
+    /// A directory is moved up whole, under another name each time, and one that is no longer there
+    /// is not said to be.
+    #[test]
+    fn a_directory_moved_up_is_found_under_the_name_it_was_given() {
+        let tmp = TmpDir::new();
+        let open = |path: &Path| {
+            use std::os::unix::ffi::OsStrExt as _;
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            open_dir_handle(None, &path).unwrap()
+        };
+        let mut names = HashSet::new();
+        for _ in 0..2 {
+            std::fs::create_dir_all(tmp.path().join("below/dir/in")).unwrap();
+            let (from, to) = (open(&tmp.path().join("below")), open(tmp.path()));
+            let up = move_up(&from, c"dir", &to).expect("it is moved");
+            assert!(tmp.path().join(&up).join("in").is_dir());
+            assert!(!tmp.path().join("below/dir").exists());
+            assert_eq!(move_up(&from, c"dir", &to), None);
+            names.insert(up);
+        }
+        assert_eq!(names.len(), 2);
     }
 
     /// An entry the sweep cannot remove stays, and is not counted among those removed: the count
