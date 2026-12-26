@@ -74,7 +74,7 @@ node                            = "26"
 # builds nothing.
 "aqua:BurntSushi/ripgrep" = "latest"
 # Call-graph navigation for agents and editors (`cargo callgraph`, MCP server
-# wired in opencode.json / .mcp.json). Floats like rust-analyzer: it reads the
+# wired in opencode.json). Floats like rust-analyzer: it reads the
 # crate rather than building it, so no version of it can change what CI accepts.
 # First run indexes the workspace (minutes), then disk-cached. Exact, for the reason given at
 # `npm:typescript` above.

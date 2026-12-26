@@ -1,10 +1,18 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "cargo-callgraph": {
-      "type": "local",
-      "command": ["cargo", "callgraph", "mcp"],
-      "enabled": true
+    "servers": {
+      "cargo-callgraph": {
+        "type": "local",
+        "command": ["cargo", "callgraph", "mcp"]
+      }
+    }
+  },
+  "lsp": {
+    "servers": {
+      "rust": {
+        "command": ["/home/sandbox/.cargo/bin/rust-analyzer"]
+      }
     }
   }
 }
