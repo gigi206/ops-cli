@@ -2205,7 +2205,8 @@ const RELEASE_PAUSE: std::time::Duration = std::time::Duration::from_millis(100)
 fn release_loop(udisks: &Path, loop_dev: &str) -> Result<(), String> {
     let name = loop_dev.strip_prefix("/dev/").unwrap_or(loop_dev);
     let sysfs = Path::new("/sys/block").join(name).join("loop");
-    if goes_by_itself(&sysfs, RELEASE_CHECKS, RELEASE_PAUSE) {
+    let read = |name: &str| std::fs::read(sysfs.join(name)).ok();
+    if goes_by_itself(read, RELEASE_CHECKS, RELEASE_PAUSE) {
         return Ok(());
     }
     run(Command::new(udisks)
@@ -2215,17 +2216,22 @@ fn release_loop(udisks: &Path, loop_dev: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
-/// Whether the loop device described under `sysfs` lets go of its file without being asked, which is
-/// waited for: `checks` reads of it, `pause` apart. One that is not there has gone already, which
-/// holds only of a device that was read there before.
+/// Whether a loop device lets go of its file without being asked, which is waited for: `checks`
+/// reads of it, `pause` apart. `read` answers what the kernel says of the device under a name, or
+/// `None` once it is not there. One that is not there has gone already, which holds only of a device
+/// that was read there before.
 ///
 /// A desktop that mounts a loop device by itself sets autoclear on it, and the kernel then detaches
 /// it once it is unmounted. Asked to release one that has just gone, udisks no longer knows whose it
 /// was, and has the user authenticate as an administrator to release another's: a dialog over
 /// nothing. A device without autoclear is answered for at once, and one that stays attached all the
-/// same is left to be released.
-fn goes_by_itself(sysfs: &Path, checks: u32, pause: std::time::Duration) -> bool {
-    let read = |name: &str| std::fs::read(sysfs.join(name)).ok();
+/// same is left to be released. The two names are read one after the other, and a device can go in
+/// between: one with no autoclear to read is asked for its file again before it is said to have none.
+fn goes_by_itself(
+    mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+    checks: u32,
+    pause: std::time::Duration,
+) -> bool {
     let carried = read("backing_file");
     for _ in 0..checks {
         // Another file there is another attachment, made since.
@@ -2233,7 +2239,7 @@ fn goes_by_itself(sysfs: &Path, checks: u32, pause: std::time::Duration) -> bool
             return true;
         }
         if read("autoclear").is_none_or(|flag| flag.trim_ascii() != b"1") {
-            return false;
+            return read("backing_file") != carried;
         }
         std::thread::sleep(pause);
     }
@@ -3854,9 +3860,12 @@ this line has no separator at all
             std::fs::write(dir.join("autoclear"), autoclear).unwrap();
             dir
         };
-        assert!(goes_by_itself(&base.path().join("none"), 3, ms(0)));
-        assert!(!goes_by_itself(&device("kept", "0\n"), 1000, ms(1000)));
-        assert!(!goes_by_itself(&device("held", "1\n"), 3, ms(0)));
+        let goes = |dir: &Path, checks: u32, pause| {
+            goes_by_itself(|name| std::fs::read(dir.join(name)).ok(), checks, pause)
+        };
+        assert!(goes(&base.path().join("none"), 3, ms(0)));
+        assert!(!goes(&device("kept", "0\n"), 1000, ms(1000)));
+        assert!(!goes(&device("held", "1\n"), 3, ms(0)));
 
         for (name, taken) in [("going", false), ("taken", true)] {
             let dir = device(name, "1\n");
@@ -3870,9 +3879,36 @@ this line has no separator at all
                         std::fs::rename(&dir, base.path().join("gone")).unwrap();
                     }
                 });
-                goes_by_itself(&dir, 1000, ms(10))
+                goes(&dir, 1000, ms(10))
             });
             assert!(gone, "{name}");
+        }
+    }
+
+    /// A device that goes between the read of its file and the read of its autoclear has gone, as has
+    /// one another file was attached to in between: neither is one without autoclear.
+    #[test]
+    fn a_device_that_goes_between_two_reads_of_it_has_gone() {
+        let (file, other) = (Some("/vol/a.btrfs\n"), Some("/vol/b.btrfs\n"));
+        for (shape, answers, gone) in [
+            ("gone", [file, file, None, None], true),
+            ("taken", [file, file, Some("0\n"), other], true),
+            ("kept", [file, file, Some("0\n"), file], false),
+            ("unread", [file, file, None, file], false),
+        ] {
+            let mut left = answers.into_iter();
+            let mut asked = Vec::new();
+            let read = |name: &str| {
+                asked.push(name.to_string());
+                left.next()?.map(|said| said.as_bytes().to_vec())
+            };
+            let got = goes_by_itself(read, 3, std::time::Duration::ZERO);
+            assert_eq!(got, gone, "{shape}, after {asked:?}");
+            assert_eq!(
+                asked,
+                ["backing_file", "backing_file", "autoclear", "backing_file"],
+                "{shape}"
+            );
         }
     }
 
