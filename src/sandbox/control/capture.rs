@@ -519,6 +519,19 @@ struct CaptureInner {
     /// How many captures were dropped to stay inside the budget or the ring cap, so a reader can be
     /// told its view is partial instead of inferring completeness.
     evicted: u64,
+    /// The last exchanges that took a new number once their capture was dropped
+    /// ([`CaptureRing::follow`]), at most [`CAPTURE_RING_CAP`] of them. Their number is later than
+    /// that of captures still held, so its age does not tell that theirs is gone.
+    gone: VecDeque<u64>,
+}
+
+impl CaptureInner {
+    /// Whether the capture of `seq` was dropped, as far as can be told: the oldest leave first, so
+    /// what is older than all that are left may have left with them.
+    fn let_go(&self, seq: u64) -> bool {
+        let oldest = self.entries.front().map(|e| e.seq);
+        self.gone.contains(&seq) || (self.evicted > 0 && oldest.is_some_and(|oldest| seq < oldest))
+    }
 }
 
 impl CaptureRing {
@@ -529,6 +542,7 @@ impl CaptureRing {
                 entries: VecDeque::new(),
                 bytes: 0,
                 evicted: 0,
+                gone: VecDeque::new(),
             }),
             caps,
         }
@@ -549,12 +563,27 @@ impl CaptureRing {
         if let Some(capture) = g.entries.iter().find(|e| e.seq == seq) {
             return Kept::Whole(Box::new(capture.clone()));
         }
-        // The oldest leave first, so what is older than all that are left may have left with them.
-        let oldest = g.entries.front().map(|e| e.seq);
         match awaited {
             true => Kept::Awaited,
-            false if g.evicted > 0 && oldest.is_some_and(|oldest| seq < oldest) => Kept::Dropped,
+            false if g.let_go(seq) => Kept::Dropped,
             false => Kept::Nothing,
+        }
+    }
+
+    /// Follow an exchange the log took back in under a new number ([`super::LogRing::secret_seen`]):
+    /// what is kept under `was` goes to `now`, the latest number there is, and what was dropped is
+    /// told as dropped there too.
+    pub(crate) fn follow(&self, was: u64, now: u64) {
+        let mut g = locked(&self.inner);
+        let at = g.entries.iter().position(|e| e.seq == was);
+        if let Some(mut capture) = at.and_then(|at| g.entries.remove(at)) {
+            capture.seq = now;
+            g.entries.push_back(capture);
+        } else if g.let_go(was) {
+            g.gone.push_back(now);
+            if g.gone.len() > CAPTURE_RING_CAP {
+                g.gone.pop_front();
+            }
         }
     }
 
@@ -750,6 +779,43 @@ mod tests {
         assert_eq!(ring.kept(5, true), Kept::Awaited);
         assert_eq!(ring.kept(8, false), Kept::Nothing);
         assert!(matches!(ring.kept(7, false), Kept::Whole(cap) if cap.seq == 7));
+    }
+
+    /// What an exchange has kept follows it to the number the log gives it later, and stays the
+    /// newest there: the next to go is another. What it had lost is told as lost under each number
+    /// it takes, and what never was as never kept.
+    #[test]
+    fn what_is_kept_of_an_exchange_follows_its_new_number() {
+        let ring = CaptureRing::new(CaptureCaps::new(CaptureLevel::Headers, 8));
+        let filed = |seq| {
+            let mut cap = Capture::new(seq);
+            cap.req_head = bytes(b"GET / HTTP/1.1");
+            ring.insert(cap.mask(&[], "api.example.com"));
+        };
+        let whole = |seq| matches!(ring.kept(seq, false), Kept::Whole(cap) if cap.seq == seq);
+        let cap = CAPTURE_RING_CAP as u64;
+        ring.follow(1, 2);
+        assert_eq!(ring.kept(2, false), Kept::Nothing, "nothing was let go");
+        for seq in 1..=cap {
+            filed(seq);
+        }
+        ring.follow(1, cap + 1);
+        assert!(whole(cap + 1));
+        assert_eq!(ring.kept(1, false), Kept::Nothing);
+        filed(cap + 2);
+        assert!(whole(cap + 1) && whole(3));
+        assert_eq!(ring.kept(2, false), Kept::Dropped);
+
+        ring.follow(2, cap + 4);
+        assert_eq!(ring.kept(cap + 4, false), Kept::Dropped);
+        ring.follow(cap + 4, cap + 5);
+        assert_eq!(ring.kept(cap + 5, false), Kept::Dropped);
+        assert_eq!(ring.kept(cap + 6, false), Kept::Nothing);
+        // What is remembered of those is bounded.
+        for n in 0..2 * cap {
+            ring.follow(cap + 5, cap + 6 + n);
+        }
+        assert_eq!(locked(&ring.inner).gone.len(), CAPTURE_RING_CAP);
     }
 
     #[test]

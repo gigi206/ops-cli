@@ -694,7 +694,16 @@ impl Applier {
         let shown = [&mut self.ids, &mut self.tunnels]
             .into_iter()
             .find_map(|held| position(held, id).map(|at| &mut held[at].filed))
-            .is_some_and(|filed| log.secret_seen(filed, name, way));
+            .is_some_and(|filed| {
+                let was = filed.seq;
+                let shown = log.secret_seen(filed, name, way);
+                if let Some(ring) = &self.sinks.capture
+                    && filed.seq != was
+                {
+                    ring.follow(was, filed.seq);
+                }
+                shown
+            });
         if !shown && !std::mem::replace(&mut self.said_unlisted, true) {
             crate::diag::warn(&unlisted_sighting(name));
         }
@@ -1067,7 +1076,7 @@ impl Drop for Settle {
 mod tests {
     use super::*;
     use crate::sandbox::control::{
-        Amended, CAPTURE_PARTS, CaptureBytes, CaptureLevel, LOG_RING_CAP,
+        Amended, CAPTURE_PARTS, Capture, CaptureBytes, CaptureLevel, Kept, LOG_RING_CAP,
     };
     use crate::sandbox::signer_control::SIGNER_RING_CAP;
     use crate::testutil::{TmpDir, Trickle};
@@ -1500,6 +1509,51 @@ mod tests {
                 ("ws.example.com", vec![SecretWay::Out, SecretWay::Back]),
             ]
         );
+    }
+
+    /// A tunnel put back in the log keeps its traffic: what was captured of it before is found under
+    /// its new line, and what is captured of it later joins it there.
+    #[test]
+    fn a_tunnel_put_back_in_the_log_keeps_its_traffic() {
+        let ring = Arc::new(LogRing::new(2));
+        let store = Arc::new(CaptureRing::new(CaptureCaps::new(CaptureLevel::Bodies, 64)));
+        let events = for_capture(Arc::clone(&ring), Arc::clone(&store));
+        let mut opening = entry("ws.example.com", LogVerdict::Allow, false);
+        opening.method = Some("WS".into());
+        let tunnel = events.log(opening);
+        let part = |text: &str| CaptureBytes {
+            bytes: text.into(),
+            ..CaptureBytes::default()
+        };
+        let mut handshake = Capture::new(tunnel);
+        handshake.req_head = part("GET /live HTTP/1.1");
+        events.send(ProxyEvent::CaptureFiled {
+            id: tunnel,
+            capture: handshake.mask(&[], "ws.example.com"),
+        });
+        for host in ["a.example.com", "b.example.com", "c.example.com"] {
+            events.log(entry(host, LogVerdict::Allow, false));
+        }
+        events.send(ProxyEvent::SecretSeen {
+            id: tunnel,
+            name: "API_TOKEN".into(),
+            way: SecretWay::Out,
+        });
+        let mut frames = Capture::new(tunnel);
+        frames.ws_up = part("hello");
+        events.send(ProxyEvent::CaptureGrew {
+            id: tunnel,
+            capture: frames.mask(&[], "ws.example.com"),
+        });
+        events.flush();
+        let line = ring.snapshot(None, None, false).events.pop().unwrap();
+        assert_eq!((line.host.as_str(), line.seq), ("ws.example.com", 5));
+        let Kept::Whole(kept) = store.kept(line.seq, false) else {
+            panic!("nothing under the new line");
+        };
+        assert_eq!(kept.req_head.bytes, b"GET /live HTTP/1.1");
+        assert_eq!(kept.ws_up.bytes, b"hello");
+        assert_eq!(store.kept(1, false), Kept::Nothing);
     }
 
     /// A sighting the log cannot show, its tunnel forgotten or a number the proxy never gave, is
