@@ -120,7 +120,7 @@ fn a_captured_run_keeps_the_head_of_each_stream_and_says_what_it_cut() {
                     &bwrap,
                     &spec,
                     &crate::sandbox::cgroup::Limits::default(),
-                    None,
+                    &mut Beside::default(),
                 )
             });
         let case = format!("{out} and {err} bytes");
@@ -325,20 +325,32 @@ fn a_cage_that_could_not_be_spawned_is_not_a_cage_that_exited_1() {
     let limits = crate::sandbox::cgroup::Limits::default();
     let missing = crate::testutil::TmpDir::new().path().join("no-bwrap-here");
     assert_eq!(
-        try_run_status(&missing, &spec, &limits, None, None),
+        try_run_status(&missing, &spec, &limits, None, &mut Beside::default()),
         Err(NotStarted),
         "a program that is not there never started"
     );
     assert_eq!(
-        try_run_status(Path::new("/bin/false"), &spec, &limits, None, None),
+        try_run_status(
+            Path::new("/bin/false"),
+            &spec,
+            &limits,
+            None,
+            &mut Beside::default()
+        ),
         Ok(1)
     );
     assert_eq!(
-        try_run_status(Path::new("/bin/true"), &spec, &limits, None, None),
+        try_run_status(
+            Path::new("/bin/true"),
+            &spec,
+            &limits,
+            None,
+            &mut Beside::default()
+        ),
         Ok(0)
     );
     assert_eq!(
-        run_status(&missing, &spec, &limits, None),
+        run_status(&missing, &spec, &limits, &mut Beside::default()),
         1,
         "the other callers keep their 1"
     );
@@ -457,7 +469,7 @@ fn bubblewraps_report_tells_a_refused_setup_from_a_command_that_failed() {
             &spec,
             &crate::sandbox::cgroup::Limits::default(),
             Some(report.write_end()),
-            None,
+            &mut Beside::default(),
         );
         (code, report.finished_setup())
     };
