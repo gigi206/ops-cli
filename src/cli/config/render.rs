@@ -1118,6 +1118,8 @@ fn app_row_network(
                 ask_notice,
                 allow,
                 deny,
+                mute,
+                http2,
                 reserve,
                 builtin,
                 ..
@@ -1139,6 +1141,12 @@ fn app_row_network(
                 for rule in deny {
                     let _ = writeln!(o, "        {warn}deny{r}  {n}{rule}{r}");
                 }
+                for rule in mute {
+                    let _ = writeln!(o, "        {dim}mute{r}  {n}{rule}{r}");
+                }
+                for host in http2 {
+                    let _ = writeln!(o, "        http2 {n}{host}{r}");
+                }
                 write_reserve(o, reserve, "        ", pal);
                 let _ = writeln!(
                     o,
@@ -1153,14 +1161,22 @@ fn app_row_network(
                 default_action,
                 allow,
                 deny,
+                mute,
+                http2,
                 ..
             } => {
+                let mut counts = format!("{} allow, {} deny", allow.len(), deny.len());
+                // Named only where there are some: refusals an app keeps out of the log are never
+                // left for `--details` to show.
+                for (rules, kind) in [(mute, "mute"), (http2, "http2")] {
+                    if !rules.is_empty() {
+                        let _ = write!(counts, ", {} {kind}", rules.len());
+                    }
+                }
                 let _ = writeln!(
                     o,
-                    "      {dim}network:{r} {} {dim}({} allow, {} deny){r}",
-                    net_mode_word(*default_action),
-                    allow.len(),
-                    deny.len()
+                    "      {dim}network:{r} {} {dim}({counts}){r}",
+                    net_mode_word(*default_action)
                 );
             }
         }
@@ -2942,6 +2958,39 @@ mod tests {
             expanded.contains("        (deny wins over allow)"),
             "--details must explain that deny wins, as the baseline allowlist does:\n{expanded}"
         );
+    }
+
+    /// The refusals an app keeps out of the log are counted in its row, as the hosts it speaks
+    /// HTTP/2 to are, and listed under `--details`.
+    #[test]
+    fn an_app_overlays_mute_and_http2_rules_are_counted_then_listed() {
+        use config::view::*;
+        let mut network =
+            NetworkView::test_allowlist(NetDefaultView::Deny, &["api.example.com"], &[], &[]);
+        if let NetworkView::Allowlist { mute, http2, .. } = &mut network {
+            *mute = vec!["logs.example.com".into(), "beacon.example.com".into()];
+            *http2 = vec!["grpc.example.com".into()];
+        }
+        let view = ConfigView {
+            apps: vec![AppView {
+                network: Some(network),
+                ..blank_app_view("demo-app")
+            }],
+            ..blank_config_view()
+        };
+        let compact = render_config(&view, &style::Palette::plain(), false);
+        assert!(
+            compact.contains("      network: deny (1 allow, 0 deny, 2 mute, 1 http2)"),
+            "{compact}"
+        );
+        let expanded = render_config(&view, &style::Palette::plain(), true);
+        for line in [
+            "        mute  logs.example.com",
+            "        mute  beacon.example.com",
+            "        http2 grpc.example.com",
+        ] {
+            assert!(expanded.contains(line), "{line}: {expanded}");
+        }
     }
 
     /// An app overlay that captures traffic, or closes a tunnel carrying a secret, says so in the
