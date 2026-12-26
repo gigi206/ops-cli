@@ -69,7 +69,7 @@ tasks_max = 4096
 | `allow_insecure_http` | security | plaintext-fetch posture for this app, overriding the baseline when set |
 | `network` | security | overrides the baseline posture when set; a baseline `deny` rule it drops is named (see [network](network#what-a-table-does-not-inherit)) |
 | `proc` | security | overrides the baseline exec posture when set (see [proc](proc)) |
-| `notify` | security | overrides the baseline refusal-notification policy when set (see [notify](notify)) |
+| `notify` | security | overrides the baseline notification policy when set (see [notify](notify)) |
 | `gui` | security | overrides the baseline when set |
 | `gpu`, `audio`, `dbus` | security | override the baseline when set (see [gpu](gpu), [audio](audio), [dbus](dbus)) |
 | `forward` | security | host loopback forwards folded onto the baseline's **by cage port**: an app adds a forward, or moves one to another host port, but never closes one (see [forward](../networking/forward)) |

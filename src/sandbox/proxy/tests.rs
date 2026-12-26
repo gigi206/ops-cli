@@ -354,8 +354,9 @@ fn through_proxy(
     )
 }
 
-/// [`through_proxy`] to a proxy already serving on `path`, for a test that sends it many tunnels.
-fn through_listening_proxy(
+/// [`through_proxy`] to a proxy already serving on `path`, for a test that sends it many tunnels, or
+/// one of a proxy a launch started.
+pub(in crate::sandbox) fn through_listening_proxy(
     path: &std::path::Path,
     proxy_ca: CertificateDer<'static>,
     connect_host: &str,

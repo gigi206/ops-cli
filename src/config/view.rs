@@ -1692,7 +1692,7 @@ fn ask_timeout_view(a: &crate::allowlist::EgressPolicy) -> Option<String> {
 
 /// Format a whole-second duration compactly: `2h`/`5m` when it divides evenly into hours/minutes,
 /// else plain seconds (`90s`). Used only for display, so the coarse forms are fine.
-fn fmt_secs(secs: u64) -> String {
+pub(crate) fn fmt_secs(secs: u64) -> String {
     if secs != 0 && secs.is_multiple_of(3600) {
         format!("{}h", secs / 3600)
     } else if secs != 0 && secs.is_multiple_of(60) {

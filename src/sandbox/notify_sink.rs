@@ -1,4 +1,5 @@
-//! Where a refusal notification actually goes: the host desktop, or stderr.
+//! Where a notification, of a refusal or of a question waiting for an answer, actually goes: the host
+//! desktop, or stderr.
 //!
 //! The policy half lives in [`crate::notify`] and is pure. This is the I/O half — the piece that
 //! carries an announcement out of the process — and it is built around three constraints.
@@ -217,6 +218,18 @@ pub(crate) trait Sink: Send {
         body: &str,
         replaces: Option<u32>,
     ) -> Result<Option<u32>, ()>;
+
+    /// [`deliver`](Sink::deliver) an announcement that has no line of its own on standard error,
+    /// because its lens prints one there or was told not to ([`Notifier::block_off_stderr`]). The
+    /// same thing for a sink that writes nothing there, which is what this default is for.
+    fn deliver_off_stderr(
+        &mut self,
+        summary: &str,
+        body: &str,
+        replaces: Option<u32>,
+    ) -> Result<Option<u32>, ()> {
+        self.deliver(summary, body, replaces)
+    }
 }
 
 /// One stderr line for an announcement: `session: summary: body`, dropping whichever part is
@@ -272,6 +285,16 @@ impl Sink for StderrSink {
         crate::diag::warn(&stderr_line(&self.context, summary, body));
         // stderr cannot go away, so this sink never asks to be replaced — it is what replacement
         // falls back *to*.
+        Ok(None)
+    }
+
+    /// Nothing: a line is all this sink has to give.
+    fn deliver_off_stderr(
+        &mut self,
+        _summary: &str,
+        _body: &str,
+        _replaces: Option<u32>,
+    ) -> Result<Option<u32>, ()> {
         Ok(None)
     }
 }
@@ -497,18 +520,27 @@ impl Sink for WslToastSink {
         &mut self,
         summary: &str,
         body: &str,
-        _replaces: Option<u32>,
+        replaces: Option<u32>,
     ) -> Result<Option<u32>, ()> {
         crate::diag::warn(&stderr_line(&self.context, summary, body));
+        self.deliver_off_stderr(summary, body, replaces)
+    }
+
+    fn deliver_off_stderr(
+        &mut self,
+        summary: &str,
+        body: &str,
+        _replaces: Option<u32>,
+    ) -> Result<Option<u32>, ()> {
         // Detached and not waited for: a toast is an announcement, and a launch must not spend an
         // interop round-trip of its own time on one. A failure to spawn is not a transport that is
-        // gone either — the stderr half above is the delivery that always lands — so this sink
-        // never asks to be replaced. That half is also all a refusal gets while Windows is still
-        // raising the toasts of the ones before it.
+        // gone either — the stderr half is the delivery that always lands — so this sink never
+        // asks to be replaced. That half is also all a refusal gets while Windows is still raising
+        // the toasts of the ones before it.
         let _ = self.toaster.raise(&[summary, body]);
         if !self.diagnosed {
             self.diagnosed = true;
-            // Last, so neither the line above nor the toast waits on it. What it explains is a
+            // Last, so neither the stderr line nor the toast waits on it. What it explains is a
             // toast that was raised and not seen, which is only worth explaining once the first
             // one has been raised.
             match toast_is_visible() {
@@ -572,10 +604,19 @@ impl Sink for MacNoteSink {
         &mut self,
         summary: &str,
         body: &str,
-        _replaces: Option<u32>,
+        replaces: Option<u32>,
     ) -> Result<Option<u32>, ()> {
         crate::diag::warn(&stderr_line(&self.context, summary, body));
-        // A note that cannot be written is not a transport that is gone: the line above landed.
+        self.deliver_off_stderr(summary, body, replaces)
+    }
+
+    fn deliver_off_stderr(
+        &mut self,
+        summary: &str,
+        body: &str,
+        _replaces: Option<u32>,
+    ) -> Result<Option<u32>, ()> {
+        // A note that cannot be written is not a transport that is gone: the stderr line landed.
         // The summary is the title, and the line a Linux desktop gives the sending application
         // rides as the subtitle, so the note says which session refused.
         let _ = crate::sandbox::lima_mac::queue_note(
@@ -920,6 +961,13 @@ impl Sink for DesktopSink {
     }
 }
 
+/// One announcement on its way to the delivery thread.
+struct Queued {
+    block: Block,
+    /// Whether it is kept off standard error ([`Notifier::block_off_stderr`]).
+    off_stderr: bool,
+}
+
 /// The launch-held handle a refusal site announces through.
 ///
 /// Cheap to hold and cheap to call: an event whose mode is `off` is dropped in the caller without
@@ -932,7 +980,7 @@ impl Sink for DesktopSink {
 pub(crate) struct Notifier {
     policy: NotifyPolicy,
     /// `None` when nothing is enabled — [`Notifier::block`] then returns immediately.
-    tx: Option<SyncSender<Block>>,
+    tx: Option<SyncSender<Queued>>,
     /// Announcements dropped because the queue was full, reported once at teardown.
     dropped: Arc<AtomicU64>,
     /// Distinct problems the repeat memory had no room for, and so did not announce. Reported once
@@ -997,7 +1045,7 @@ impl Notifier {
     ) -> Notifier {
         // The label belongs to the delivery thread alone — it is only ever read while composing a
         // summary, which happens nowhere else.
-        let (tx, rx) = sync_channel::<Block>(QUEUE_CAP);
+        let (tx, rx) = sync_channel::<Queued>(QUEUE_CAP);
         let dropped = Arc::new(AtomicU64::new(0));
         // Filled by the delivery thread, which is where the repeat memory lives, and read by
         // teardown on whichever thread calls it.
@@ -1024,8 +1072,8 @@ impl Notifier {
                         }),
                         DaemonlessDesktop::None => {
                             crate::diag::note(
-                                "no desktop notification daemon reachable — reporting blocked \
-                                 requests on stderr instead",
+                                "no desktop notification daemon reachable — reporting on stderr \
+                                 instead",
                             );
                             Box::new(StderrSink {
                                 context: context.clone(),
@@ -1045,8 +1093,8 @@ impl Notifier {
             // delivered, but teardown never waits on a sender some other path is still holding,
             // nor on a drain longer than `drain`.
             loop {
-                let block = match rx.recv_timeout(STOP_POLL) {
-                    Ok(b) => b,
+                let Queued { block, off_stderr } = match rx.recv_timeout(STOP_POLL) {
+                    Ok(queued) => queued,
                     Err(RecvTimeoutError::Timeout) => {
                         if thread_stop.load(Ordering::Relaxed) {
                             break;
@@ -1096,7 +1144,14 @@ impl Notifier {
                     crate::sandbox::sanitize(&summary),
                     crate::sandbox::sanitize(&body),
                 );
-                match sink.deliver(&summary, &body, replaces) {
+                let send = |sink: &mut dyn Sink, replaces| {
+                    if off_stderr {
+                        sink.deliver_off_stderr(&summary, &body, replaces)
+                    } else {
+                        sink.deliver(&summary, &body, replaces)
+                    }
+                };
+                match send(sink.as_mut(), replaces) {
                     Ok(Some(id)) => coalescer.record_id(&block, id),
                     Ok(None) => {}
                     // The transport is gone and could not be re-established. Fall back to stderr for
@@ -1105,13 +1160,13 @@ impl Notifier {
                     // sandbox that refused nothing.
                     Err(()) => {
                         crate::diag::warn(
-                            "the desktop notification daemon went away — reporting blocked \
-                             requests on stderr for the rest of this session",
+                            "the desktop notification daemon went away — reporting on stderr for \
+                             the rest of this session",
                         );
                         sink = Box::new(StderrSink {
                             context: context.clone(),
                         });
-                        let _ = sink.deliver(&summary, &body, None);
+                        let _ = send(sink.as_mut(), None);
                     }
                 }
             }
@@ -1133,11 +1188,28 @@ impl Notifier {
     /// daemon. Among its callers are the exec supervisor's receive loop and the thread that applies
     /// the proxy's reports, so both properties are load-bearing rather than merely tidy.
     pub(crate) fn block(&self, block: Block) {
-        if self.policy.mode_for(block.event) == crate::notify::NotifyMode::Off {
+        self.queue(Queued {
+            block,
+            off_stderr: false,
+        });
+    }
+
+    /// [`block`](Notifier::block) for an announcement whose line on standard error is its lens's
+    /// own affair: one it prints there itself, or that `[network] ask_notice = false` silenced. The
+    /// desktop is told, and a host that has none is not given a second line.
+    pub(crate) fn block_off_stderr(&self, block: Block) {
+        self.queue(Queued {
+            block,
+            off_stderr: true,
+        });
+    }
+
+    fn queue(&self, queued: Queued) {
+        if self.policy.mode_for(queued.block.event) == crate::notify::NotifyMode::Off {
             return;
         }
         let Some(tx) = &self.tx else { return };
-        match tx.try_send(block) {
+        match tx.try_send(queued) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -1160,7 +1232,7 @@ const WHERE_TO_READ: &str = "`[observe] record = true` keeps a session's refusal
 fn drop_report(n: u64) -> Option<String> {
     (n > 0).then(|| {
         format!(
-            "{n} blocked-request notification(s) were dropped: they arrived faster than the \
+            "{n} notification(s) were dropped: they arrived faster than the \
              desktop could show them ({})",
             WHERE_TO_READ
         )
@@ -1189,7 +1261,7 @@ fn publish_unannounced(counter: &AtomicU64, published: &mut u64, total: u64) {
 fn forget_report(n: u64) -> Option<String> {
     (n > 0).then(|| {
         format!(
-            "{n} further distinct blocked-request notification(s) were not announced: this \
+            "{n} further distinct notification(s) were not announced: this \
              session had already announced {} different problems, which is as many as it \
              remembers ({})",
             crate::notify::SEEN_MAX,
@@ -1395,13 +1467,22 @@ mod tests {
             sink.deliver("Blocked: evil.com:443", "allow it", None),
             Ok(None)
         );
-        let notes: Vec<String> = std::fs::read_dir(dir.join("queue"))
+        // One kept off standard error is a note all the same.
+        assert_eq!(
+            sink.deliver_off_stderr("Waiting: api.test:443", "answer it", None),
+            Ok(None)
+        );
+        let mut notes: Vec<String> = std::fs::read_dir(dir.join("queue"))
             .unwrap()
             .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
             .collect();
+        notes.sort();
         assert_eq!(
             notes,
-            vec!["Blocked: evil.com:443\nsbx · demo\nallow it\n".to_string()]
+            vec![
+                "Blocked: evil.com:443\nsbx · demo\nallow it\n".to_string(),
+                "Waiting: api.test:443\nsbx · demo\nanswer it\n".to_string(),
+            ]
         );
     }
 
@@ -1514,6 +1595,56 @@ mod tests {
             detail: String::new(),
             fix: String::new(),
         }
+    }
+
+    /// An announcement kept off standard error is handed to the sink as one, and every other is
+    /// delivered whole.
+    #[test]
+    fn an_announcement_kept_off_stderr_is_delivered_as_one() {
+        struct Ways(Arc<Mutex<Vec<String>>>);
+        impl Sink for Ways {
+            fn deliver(
+                &mut self,
+                summary: &str,
+                _: &str,
+                _: Option<u32>,
+            ) -> Result<Option<u32>, ()> {
+                self.0.lock().unwrap().push(format!("whole {summary}"));
+                Ok(None)
+            }
+            fn deliver_off_stderr(
+                &mut self,
+                summary: &str,
+                _: &str,
+                _: Option<u32>,
+            ) -> Result<Option<u32>, ()> {
+                self.0.lock().unwrap().push(format!("off {summary}"));
+                Ok(None)
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let notifier = Notifier::recording(
+            NotifyPolicy::uniform(NotifyMode::Always),
+            Box::new(Ways(Arc::clone(&seen))),
+        );
+        let asked = |host: &str| Block::waiting(host.into(), "request", None, "sbx net pending");
+        notifier.block_off_stderr(asked("a.test:443"));
+        notifier.block(asked("b.test:443"));
+        drop(notifier);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["off Waiting: a.test:443", "whole Waiting: b.test:443"]
+        );
+
+        // An event that is off is as silent this way as the other.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let quiet = Notifier::recording(
+            NotifyPolicy::default().with_event(NotifyEvent::Ask, NotifyMode::Off),
+            Box::new(Ways(Arc::clone(&seen))),
+        );
+        quiet.block_off_stderr(asked("a.test:443"));
+        drop(quiet);
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1755,7 +1886,10 @@ mod tests {
             "the queued block was delivered"
         );
         // The sender outlived the notifier; sending on it now simply finds no reader.
-        let _ = held.try_send(net_block("late.example.com:443", "denied-default"));
+        let _ = held.try_send(Queued {
+            block: net_block("late.example.com:443", "denied-default"),
+            off_stderr: false,
+        });
     }
 
     /// A sink whose transport is gone: every delivery reports the transport lost.
@@ -1809,7 +1943,7 @@ mod tests {
         );
         assert_eq!(drop_report(0), None, "nothing dropped, nothing said");
         let msg = drop_report(7).expect("a drop is reported");
-        assert!(msg.starts_with("7 blocked-request notification(s) were dropped"));
+        assert!(msg.starts_with("7 notification(s) were dropped"));
         assert!(msg.contains(WHERE_TO_READ), "{msg}");
     }
 

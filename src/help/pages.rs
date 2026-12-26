@@ -131,7 +131,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--notify <off|once|always>",
-                "one-shot refusal-notification mode, applied to every event (--config sets the \
+                "one-shot notification mode, applied to every event (--config sets the \
                  per-event table)",
             ),
             ("--nixpkgs <ref>", "one-shot nixpkgs channel or revision"),
@@ -337,7 +337,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--notify <off|once|always>",
-                "one-shot refusal-notification mode, applied to every event",
+                "one-shot notification mode, applied to every event",
             ),
             ("--nixpkgs <ref>", "one-shot nixpkgs channel or revision"),
             (

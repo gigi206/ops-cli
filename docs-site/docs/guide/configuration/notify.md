@@ -1,9 +1,9 @@
 ---
 sidebar_label: "[notify]"
-description: "Being told when something was blocked, since a refusal is invisible by design."
+description: "Being told when something was blocked, or waits for your answer: neither shows by itself."
 ---
 
-# `[notify]`: being told when something was blocked
+# `[notify]`: being told when something was blocked, or waits for you
 
 ```toml
 notify = "always"        # off | once | always: the short form, one mode for everything
@@ -26,7 +26,11 @@ simply fails. The boundary did its job and **you** heard nothing: which reads ex
 boundary that never bit, right up until you spend an afternoon debugging an agent that "just does
 not work".
 
-`[notify]` is what closes that gap: sbx tells you, on your desktop, what it refused and why.
+A question is as quiet. Under `mode = "ask"` a request or a program
+[waits for your answer](#what-waits-for-your-answer), and the agent stands still until you give it.
+
+`[notify]` is what closes that gap: sbx tells you, on your desktop, what it refused and why, and what
+waits for you.
 
 ## Where the notification goes
 
@@ -103,7 +107,7 @@ sbx: warning: kiro@ops-cli[48213]: Blocked: api.example.com:443: no rule in the 
 
 | Mode | What you get |
 |---|---|
-| `off` | nothing. The refusal still happens and is still recorded: `sbx net logs`, `sbx proc logs` |
+| `off` | nothing. The refusal still happens and is still recorded: `sbx net logs`, `sbx proc logs`. What waits still waits: `sbx net pending`, `sbx proc pending` |
 | `once` | the **first** occurrence of each distinct problem, then silence for that one |
 | `always` (default) | every occurrence, a repeat **revises** the notification already on screen rather than adding one |
 
@@ -157,8 +161,8 @@ loop is announced a single time and then never mentioned again, even while it co
 
 ## Events
 
-Each event is named after **the config section that governs the refusal**, so the name also tells
-you where to go and change it.
+Each event but the last is named after **the config section that governs the refusal**, so the name
+also tells you where to go and change it. `ask` is named after the mode that makes something wait.
 
 | Event | Section | Fires when |
 |---|---|---|
@@ -167,6 +171,7 @@ you where to go and change it.
 | `ssh_agent` | [`[ssh_agent]`](ssh-agent) | a request for a key is refused |
 | `task` | [`[task]`](task) | an invocation is refused |
 | `trust` | [trust gate](../concepts/trust) | a security field is dropped because the config declaring it is not trusted |
+| `ask` | [`[network]`](../networking/ask) and [`[proc]`](proc), under `mode = "ask"` | a request or a program [waits for your answer](#what-waits-for-your-answer) |
 
 An `events` **list** narrows which events speak at all: everything unnamed goes quiet:
 
@@ -189,6 +194,41 @@ trust   = "off"          # never this one
 A misspelled event name is **named in a warning**, not passed over: otherwise a typo would silently
 mean "never told about this", which is the exact failure this field exists to prevent.
 
+## What waits for your answer
+
+Under [`[network] mode = "ask"`](../networking/ask) a request no rule decides waits for you, and so
+does a program under [`[proc] mode = "ask"`](proc). The notification names what waits, how long it has,
+and the command that lists it:
+
+```
+sbx · kiro@ops-cli[48213]
+  Waiting: api.example.com:443
+  the request waits for your answer · answer it: sbx net pending
+```
+
+```
+sbx · kiro@ops-cli[48213]
+  Waiting: /usr/bin/curl
+  the program waits for your answer, and is refused after 2m · answer it: sbx proc pending
+```
+
+[`sbx net pending`](../cli/net#sbx-net-pending) and [`sbx proc pending`](../cli/proc#pending) list
+everything that waits, each with the id its answer takes. The **Requests** page of
+[`sbx web`](../cli/web#requests) answers both.
+
+- **One notification stands for one host or one program**, however many requests wait on it: under
+  `always` the next one brings it back. Under `once` a host you have answered for is not announced
+  when it asks again, and `repeat_after` holds that back for its period, while the request waits all
+  the same. Give the event its own mode if you want `once` for refusals alone:
+  `[notify.events] ask = "always"`.
+- **It stays on screen once you have answered**, until your desktop or you dismiss it. The listing
+  says what still waits.
+- **On stderr, a request already has its [notice](../networking/ask)**, which `ask_notice = false`
+  silences, so the notification adds no line there: not on a host with no desktop, nor beside a
+  Windows toast or a note on a Mac. `ask_notice` does not silence the desktop. A program has no such
+  notice, and its announcement falls back to stderr like a refusal's.
+- **One refused because too many already wait** is not announced: it waits for nobody.
+
 ## What is *not* notified
 
 - **A file the cage cannot reach.** The sandbox blocks files structurally: an unbound path simply
@@ -198,8 +238,8 @@ mean "never told about this", which is the exact failure this field exists to pr
   What sbx can announce is what sbx itself decided.
 - **A `mute`d request.** A [`mute`](network) (`dontaudit`) rule says "stop telling me about this
   one"; honouring that for the log while still raising a toast would defeat the point.
-- **An `ask` that ended in a refusal.** You refused it, or it timed out with nobody answering: the
-  notice printed on stderr when the request parked stands for the announcement. A request refused
+- **An `ask` that ended in a refusal.** You refused it, or it timed out with nobody answering: what
+  was said when the request parked stands for the announcement. A request refused
   because too many were already parked is not announced either, and prints no notice:
   `sbx net logs` shows it. With [`ask_notice = false`](../networking/ask) there is no notice, and a
   refused network `ask` is announced like any other refusal. A refused [`[proc]`](proc) `ask` never

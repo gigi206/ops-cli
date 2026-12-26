@@ -20,7 +20,7 @@ beats the environment; a security field set from the environment prints a stderr
 | `SBX_NET` | `--net` | the network posture (`none`/`shared`/`ask`/`allow`/`deny`, or the `allow=…`/`deny=…` list forms) |
 | `SBX_GUI` | `--gui` | the display posture (`none`/`offscreen`/`wayland`) |
 | `SBX_PROC` | `--proc` | the [process/exec](../configuration/proc) posture (`off`/`observe`/`enforce`/`ask`) |
-| `SBX_NOTIFY` | `--notify` | how loudly a refusal is [announced](../configuration/notify) (`off`/`once`/`always`) |
+| `SBX_NOTIFY` | `--notify` | how loudly a refusal, or what waits for an answer, is [announced](../configuration/notify) (`off`/`once`/`always`) |
 | `SBX_NIXPKGS` | `--nixpkgs` | the nixpkgs channel or revision |
 | `SBX_BIND` | `--bind` | a host bind (`/path[:ro\|:rw]`) |
 | `SBX_FORWARD` | `--forward` | host loopback TCP forward(s) into the cage, a comma-list of ports or `host:cage` remaps (`SBX_FORWARD=1455,9200:9119`) |

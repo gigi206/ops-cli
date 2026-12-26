@@ -69,7 +69,8 @@ impl PendingExec {
     }
 
     /// Register a parked `execve` (non-blocking). Over the flood cap, deny it outright (fail-closed)
-    /// rather than growing the registry without bound.
+    /// rather than growing the registry without bound. Whether it was registered: one that was not
+    /// is already refused, and waits for nobody.
     ///
     /// The path is sanitised on the way in, for the reason
     /// [`crate::sandbox::proc_control::ExecRing::push_verdict`] states about the ring beside it: this
@@ -81,7 +82,7 @@ impl PendingExec {
     /// another. A cage could hide a park behind a forged one, or paint rows the operator never had.
     /// Sanitising is idempotent, so the ring's copy of the same string is unaffected; the verdict
     /// itself was reached on the raw path, above.
-    pub(crate) fn park(&self, notif_fd: libc::c_int, id: u64, pid: u32, path: &str) {
+    pub(crate) fn park(&self, notif_fd: libc::c_int, id: u64, pid: u32, path: &str) -> bool {
         use std::os::unix::io::FromRawFd;
         let path = crate::sandbox::sanitize(path);
         // SAFETY: notif_fd is the supervisor's live notification descriptor; the copy belongs to the
@@ -99,7 +100,7 @@ impl PendingExec {
             // A park that cannot be answered later is not a park. Refused now, fail-closed, rather
             // than registered against a descriptor nobody can respond through.
             respond_errno(notif_fd, id, libc::EPERM);
-            return;
+            return false;
         }
         // SAFETY: own_fd is a fresh owned descriptor; the OwnedFd takes sole ownership of it.
         let own_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(own_fd) };
@@ -114,11 +115,12 @@ impl PendingExec {
             let mut g = locked(&self.inner);
             if g.len() < ASK_PENDING_CAP {
                 g.insert(id, entry);
-                return;
+                return true;
             }
         }
         // Over the cap: `entry` was never inserted, so its `dup` is closed as it drops here.
         respond_errno(notif_fd, id, libc::EPERM);
+        false
     }
 
     /// Answer one parked `execve` by its notification id: allow (`CONTINUE`) or deny (`EPERM`). Returns

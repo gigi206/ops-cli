@@ -80,7 +80,7 @@ Ergonomic shorthands for a single field, each with an `SBX_*` environment equiva
 | `--net <posture>` | `SBX_NET` | the network posture (below) |
 | `--gui <none\|offscreen\|wayland>` | `SBX_GUI` | the display posture |
 | `--proc <off\|observe\|enforce\|ask>` | `SBX_PROC` | the [process/exec](proc) posture (a bare mode) |
-| `--notify <off\|once\|always>` | `SBX_NOTIFY` | how loudly a refusal is [announced](notify) (a bare mode) |
+| `--notify <off\|once\|always>` | `SBX_NOTIFY` | how loudly a refusal, or what waits for an answer, is [announced](notify) (a bare mode) |
 | `--nixpkgs <ref>` | `SBX_NIXPKGS` | the nixpkgs channel or revision |
 | `--bind <path[:ro\|:rw]>` | `SBX_BIND` | a host bind (read-only by default); repeatable |
 | `--forward <port\|host:cage[,…]>` | `SBX_FORWARD` | host loopback TCP forward(s) into the cage: a port, or a `host:cage` remap; repeatable |

@@ -32,7 +32,8 @@ blocks inside the cage while it waits for your live decision.
 
 1. **A request parks.** The in-cage tool's connection blocks. By default a stderr
    **park notice** is printed announcing the parked request and its id (silence
-   it with `ask_notice = false`).
+   it with `ask_notice = false`), and a [desktop notification](../configuration/notify#what-waits-for-your-answer)
+   says which host waits.
 
 2. **List what is parked**: from any other terminal:
 
@@ -253,7 +254,9 @@ ask_notice   = false    # silence the inline stderr park alert
 - **`ask_notice`**, `true` by default. When a request parks, a notice is printed to
   the launch's stderr. Set `false` to silence that inline alert; the request still
   parks (answer it with `sbx net pending`): you have just chosen to watch via
-  `sbx net pending watch` instead of inline notices.
+  `sbx net pending watch` instead of inline notices. The desktop notification is not its
+  concern: the lever for that one is
+  [`[notify.events] ask`](../configuration/notify#what-waits-for-your-answer).
 
 Both are [trusted-only](modes#security-gated), and neither is inherited by a `[network]` table that
 replaces the layer below: restate them there, or they go back to their defaults (see [what a table

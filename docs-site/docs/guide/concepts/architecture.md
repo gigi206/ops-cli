@@ -450,7 +450,8 @@ connection from one should a mount show it there. None is a fence: where an even
 decision, the decision was made elsewhere. See [Observability](observability).
 
 A feed answers a question you thought to ask. The [`[notify]`](../configuration/notify)
-policy is the other direction: it tells you, unprompted, that a restriction just bit. That
+policy is the other direction: it tells you, unprompted, that a restriction just bit, or that
+something waits for your answer. That
 is why it is a security field rather than a cosmetic one. A refusal notice is the one
 signal that the boundary is working, so a project config able to silence it could hide
 exactly what the boundary exists to surface, and it would do so from the side the boundary
@@ -596,7 +597,7 @@ still start a line of plain text.
 | where a secret's value comes from | a scheme, built-in or plugin | the sbx process for `env`, `file` and `sops`, a host-side cage for a plugin |
 | what a plugin may touch | its signed manifest, plus your own answer | the resolver's cage |
 | what a task may run | the declared command | an ephemeral sibling cage |
-| whether you hear about a refusal | the [`[notify]`](../configuration/notify) policy | the host desktop, or stderr |
+| whether you hear about a refusal, or a question that waits | the [`[notify]`](../configuration/notify) policy | the host desktop, or stderr |
 
 Read next: the [security model](security-model) for the threat framing, or the
 [enforcement stack](enforcement) for the layers that hold it.

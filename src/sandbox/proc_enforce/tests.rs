@@ -4295,6 +4295,97 @@ fn a_parked_path_spelling_fields_lists_as_one_row_with_its_own_numbers() {
     assert_eq!(rows[0].path, crate::sandbox::sanitize(path));
 }
 
+/// A program that waits for an answer is announced, with the time it has and the command that lists
+/// it. One refused at once because as many already wait as may is not: it waits for nobody.
+#[test]
+fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
+    use std::os::fd::AsRawFd as _;
+    need_host_programs!("/bin/true");
+    struct Recorder(Arc<Mutex<Vec<String>>>);
+    impl crate::sandbox::notify_sink::Sink for Recorder {
+        fn deliver(
+            &mut self,
+            summary: &str,
+            body: &str,
+            _: Option<u32>,
+        ) -> Result<Option<u32>, ()> {
+            self.0
+                .lock()
+                .expect("recorder lock")
+                .push(format!("{summary}|{body}"));
+            Ok(None)
+        }
+    }
+    let stand_in = std::fs::File::open("/dev/null").expect("open a stand-in descriptor");
+    let announced = |already_waiting: usize| {
+        let dir = TmpDir::new();
+        let shim = materialized_shim(&dir);
+        let sock_path = dir.join("notif.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind the handoff socket");
+        let mut cmd = std::process::Command::new(&shim);
+        cmd.arg(&sock_path)
+            .arg("--")
+            .arg("/bin/true")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = spawn_shim(&mut cmd);
+        let notif = handed_over(&mut child, &listener).unwrap_or_else(|why| panic!("{why}"));
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let policy = ProcPolicy::new(ProcMode::Ask, &[], &[]);
+        let parts = DecidingParts {
+            notifier: crate::sandbox::notify_sink::Notifier::recording(
+                crate::notify::NotifyPolicy::default(),
+                Box::new(Recorder(Arc::clone(&seen))),
+            ),
+            ..DecidingParts::new()
+        };
+        for n in 0..already_waiting {
+            // Ids no kernel notification has: nothing here answers them.
+            let id = u64::MAX - n as u64;
+            assert!(
+                parts
+                    .pending
+                    .park(stand_in.as_raw_fd(), id, 1, "/bin/false")
+            );
+        }
+        assert!(
+            poll_readable(notif, 5000),
+            "the payload's `execve` must reach the supervisor"
+        );
+        let mut req: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+        // SAFETY: req is a live, correctly-sized seccomp_notif for the RECV ioctl to fill.
+        let rc = unsafe { libc::ioctl(notif, notif_recv_code() as libc::Ioctl, &mut req) };
+        assert!(rc >= 0, "the notification must be received");
+        handle_notif(notif, &req, &parts.cx(&policy));
+        let waits = parts.pending.answer(req.id, false).is_some();
+        close_owned(notif);
+        let _ = child.kill();
+        let _ = child.wait();
+        // Its drop waits for what is queued.
+        drop(parts);
+        let seen = seen.lock().expect("recorder lock").clone();
+        (waits, seen)
+    };
+    let (waits, said) = announced(0);
+    assert!(waits, "an unmatched program waits under `ask`");
+    assert_eq!(said.len(), 1, "{said:?}");
+    let (summary, body) = said[0].split_once('|').expect("a summary and a body");
+    // The path is the one the exec resolved to, which a merged `/usr` makes `/usr/bin/true`.
+    assert!(
+        summary.starts_with("Waiting: ") && summary.ends_with("/bin/true"),
+        "{said:?}"
+    );
+    assert_eq!(
+        body,
+        "the program waits for your answer, and is refused after 2m · answer it: sbx proc pending"
+    );
+
+    let (waits, said) = announced(ASK_PENDING_CAP);
+    assert!(!waits, "a full registry takes no other");
+    assert!(said.is_empty(), "{said:?}");
+}
+
 /// A parked `execve` answers through a descriptor of its own, not through the supervisor's.
 ///
 /// [`PendingExec::answer`] takes an entry out of the registry and answers it after releasing the

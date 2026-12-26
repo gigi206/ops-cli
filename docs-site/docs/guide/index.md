@@ -150,7 +150,8 @@ navbar entry: they are for looking things up, not reading through.
 - [`[service]`](configuration/service): what else runs in the cage alongside the command.
 - [`[open]`](configuration/open): what a link opens with, inside the cage.
 - [`[broker.<name>]`](configuration/broker): putting a plugin in front of a host resource.
-- [`[notify]`](configuration/notify): be told when something was blocked (trusted-only).
+- [`[notify]`](configuration/notify): be told when something was blocked, or waits for your answer
+  (trusted-only).
 - [`[secret]`](configuration/secret): credential injection (links to [Secrets](secrets/)).
 - [`[task.<name>]`](configuration/task): the field reference for a declared operation,
   trusted-only (links to [Declared operations](tasks/)).

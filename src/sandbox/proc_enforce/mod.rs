@@ -1777,7 +1777,14 @@ fn handle_notif(notif_fd: libc::c_int, req: &libc::seccomp_notif, cx: &Deciding<
             // Park it: register the kernel notification id so the control plane can answer it later.
             // The receive loop does not block — it returns to draining the next notification.
             cx.ring.push_verdict(req.pid, by, shown, "ask");
-            cx.pending.park(notif_fd, req.id, req.pid, shown);
+            if cx.pending.park(notif_fd, req.id, req.pid, shown) {
+                cx.notifier.block(crate::notify::Block::waiting(
+                    shown.to_string(),
+                    "program",
+                    Some(ASK_TIMEOUT),
+                    "sbx proc pending",
+                ));
+            }
         }
     }
 }

@@ -1192,8 +1192,9 @@ pub(crate) fn start(
     // into the queue served here, held to the cap and timeout this end sets, and so do its requests
     // to re-resolve the credentials, held to the bounds the refresher sets. The requests the proxy
     // parks are held to the cap, timeout and notice of the supervisor's own copy of the policy, the
-    // one the proxy's copy is decoded beside.
-    let parks = super::proxy::link::Parks::for_policy(judge.policy(), pending.clone());
+    // one the proxy's copy is decoded beside, and announced by the session's notifier.
+    let parks = super::proxy::link::Parks::for_policy(judge.policy(), pending.clone())
+        .announced_by(notify.map(|wiring| &wiring.notifier));
     // The proxy's copy of the policy and of the credentials cross in the form they are encoded to,
     // so a field that form drops is dropped on every launch. See [`EgressPolicy::encode`] and
     // [`super::proxy::Credentials::encode`].
@@ -2672,6 +2673,82 @@ mod tests {
         assert!(answered.contains(command), "{answered}");
         assert_eq!(announced.len(), 1, "{announced:?}");
         assert!(announced[0].ends_with(command), "{announced:?}");
+    }
+
+    /// A launch announces a request that waits through its own notifier: the parks its proxy is
+    /// served by are given it. With the stderr notice silenced, the refusal that ends the wait is
+    /// announced too, and it is another notification.
+    #[test]
+    fn a_launch_announces_a_request_that_waits() {
+        use crate::allowlist::DefaultAction;
+        use crate::notify::{NotifyMode, NotifyPolicy};
+        use crate::sandbox::notify_sink::{Notifier, NotifyWiring, Sink};
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        use std::sync::Mutex;
+        struct Summaries(Arc<Mutex<Vec<String>>>);
+        impl Sink for Summaries {
+            fn deliver(
+                &mut self,
+                summary: &str,
+                _: &str,
+                _: Option<u32>,
+            ) -> Result<Option<u32>, ()> {
+                self.0.lock().unwrap().push(summary.to_string());
+                Ok(None)
+            }
+        }
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let policy = EgressPolicy::default()
+            .with_default(DefaultAction::Ask)
+            .with_ask_timeout(Some(std::time::Duration::from_millis(50)))
+            .with_ask_notice(false);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let notify = NotifyWiring {
+            notifier: Arc::new(Notifier::recording(
+                NotifyPolicy::uniform(NotifyMode::Always),
+                Box::new(Summaries(Arc::clone(&seen))),
+            )),
+            needles: Arc::new(std::sync::RwLock::new(Vec::new())),
+        };
+        let (guard, _wiring) = start(
+            &layout,
+            policy,
+            &[],
+            Path::new("/"),
+            Path::new(UNUSED_BWRAP),
+            None,
+            false,
+            None,
+            "-waits",
+            Some(&notify),
+            crate::sandbox::redact::MIN_LEN_DEFAULT,
+            &[],
+            None,
+            Plane::Agent,
+            None,
+            Unresolved::Abort,
+            None,
+            None,
+        )
+        .expect("start the egress proxy");
+        let answered = crate::sandbox::proxy::tests::through_listening_proxy(
+            &guard.host_uds,
+            CertificateDer::from_pem_file(&guard.ca_file).unwrap(),
+            "api.test",
+            "api.test",
+            443,
+            b"GET / HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        assert!(answered.contains("asked-denied"), "{answered}");
+        drop(guard);
+        drop(notify);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["Waiting: api.test:443", "Blocked: api.test:443"]
+        );
     }
 
     /// Either of the launch's own egress servers left without a thread fails the start with an error

@@ -109,8 +109,8 @@ denylist lets you block the specific things you don't want an agent reaching for
 `ask` is stricter: an unmatched target parks. Because a coding agent spawns so much, `ask` is meant
 to run against a **populated `allow` list** (the tools you trust it to use), with `deny` for the
 ones to always refuse and the interactive prompt for the genuinely-new. A parked `execve` that is
-not decided within the ask timeout is **auto-denied** (fail-closed), so a process tree never hangs
-on a stalled decision.
+not decided within two minutes is **auto-denied** (fail-closed), so a process tree never hangs
+on a stalled decision. A [desktop notification](notify#what-waits-for-your-answer) says that it waits.
 
 ## Honest scope
 

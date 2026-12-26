@@ -3093,6 +3093,7 @@ mod tests {
                 cap: ASK_PENDING_CAP,
                 timeout: None,
                 notices: false,
+                notifier: std::sync::Weak::new(),
             }),
             None,
         );

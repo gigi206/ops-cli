@@ -314,8 +314,8 @@
       {"key": "description", "kind": "text", "label": "Description"}
     ]},
     "NotifyTable": { "shorthand": "mode", "fields": [
-      {"key": "mode", "kind": "choice", "label": "When something is refused, notify me", "options": [{"value": "off", "label": "Never", "help": "The refusal still happens and is still recorded."}, {"value": "once", "label": "The first time", "help": "Then nothing for the same problem."}, {"value": "always", "label": "Every time", "help": "A repeat updates the notification already shown."}], "default": "always"},
-      {"key": "events", "kind": "events", "label": "For each kind of refusal", "options": [{"value": "network", "label": "Network requests"}, {"value": "proc", "label": "Programs"}, {"value": "ssh_agent", "label": "SSH keys"}, {"value": "task", "label": "Tasks"}, {"value": "trust", "label": "Settings held back by trust"}], "modes": [{"value": "off", "label": "Never"}, {"value": "once", "label": "The first time"}, {"value": "always", "label": "Every time"}]},
+      {"key": "mode", "kind": "choice", "label": "When something is refused or waits for my answer, notify me", "options": [{"value": "off", "label": "Never", "help": "What is refused is still refused and recorded, and what waits still waits."}, {"value": "once", "label": "The first time", "help": "Then nothing for the same problem."}, {"value": "always", "label": "Every time", "help": "A repeat updates the notification already shown."}], "default": "always"},
+      {"key": "events", "kind": "events", "label": "For each kind of notification", "options": [{"value": "network", "label": "Network requests"}, {"value": "proc", "label": "Programs"}, {"value": "ssh_agent", "label": "SSH keys"}, {"value": "task", "label": "Tasks"}, {"value": "trust", "label": "Settings held back by trust"}, {"value": "ask", "label": "Requests and programs waiting for an answer"}], "modes": [{"value": "off", "label": "Never"}, {"value": "once", "label": "The first time"}, {"value": "always", "label": "Every time"}]},
       {"key": "repeat_after", "kind": "text", "label": "Repeat the same one after", "help": "With every time only.", "placeholder": "5m"}
     ]}
   }

@@ -119,6 +119,13 @@ pub(crate) struct Parks {
     pub(crate) timeout: Option<Duration>,
     /// Whether a parked request is announced on stderr (`[network] ask_notice`).
     pub(crate) notices: bool,
+    /// The launch's notifier, which announces a parked request on the desktop under `[notify]`,
+    /// whatever `notices` says; empty when the launch has none.
+    ///
+    /// Weak, because the threads that wait for an answer keep these parks, and a request nobody
+    /// answers waits for as long as the process lives: a notifier they held would never be dropped,
+    /// and it is its drop that waits for the last announcements to be delivered.
+    pub(crate) notifier: std::sync::Weak<crate::sandbox::notify_sink::Notifier>,
 }
 
 impl Parks {
@@ -131,7 +138,17 @@ impl Parks {
             cap: crate::sandbox::control::ASK_PENDING_CAP,
             timeout: policy.ask_timeout(),
             notices: policy.ask_notice(),
+            notifier: std::sync::Weak::new(),
         }
+    }
+
+    /// These parks, announced by `notifier` too.
+    pub(crate) fn announced_by(
+        mut self,
+        notifier: Option<&Arc<crate::sandbox::notify_sink::Notifier>>,
+    ) -> Self {
+        self.notifier = notifier.map(Arc::downgrade).unwrap_or_default();
+        self
     }
 }
 
@@ -1145,6 +1162,7 @@ fn serve_park(
         return answer(side, id, Verdict::Deny);
     };
     let (pending, timeout, notices) = (Arc::clone(&parks.pending), parks.timeout, parks.notices);
+    let notifier = parks.notifier.clone();
     let waiter = Arc::clone(side);
     let destination = (host.to_string(), port);
     // Handed over once the thread exists: a thread that cannot be started leaves the request here,
@@ -1154,6 +1172,16 @@ fn serve_park(
         let Ok(parked) = handed.recv() else {
             return;
         };
+        // Before the stderr notice, which may block where this never does. Off stderr, since that
+        // notice is the line a parked request has there.
+        if let Some(notifier) = notifier.upgrade() {
+            notifier.block_off_stderr(crate::notify::Block::waiting(
+                format!("{}:{}", parked.host, parked.port),
+                "request",
+                timeout,
+                "sbx net pending",
+            ));
+        }
         // Printed here rather than by the reader, which must not wait on a stderr that blocks.
         if notices {
             let (head, allow, deny) = park_notice(
@@ -1458,13 +1486,14 @@ mod tests {
     /// comes, and a defect that sends none fails here instead of hanging the suite.
     const ANSWER_WAIT: Duration = Duration::from_secs(10);
 
-    /// Parks served into `pending`, with no notice.
+    /// Parks served into `pending`, with no notice and no notifier.
     fn parks(pending: &Arc<PendingState>, cap: usize, timeout: Option<Duration>) -> Parks {
         Parks {
             pending: Arc::clone(pending),
             cap,
             timeout,
             notices: false,
+            notifier: std::sync::Weak::new(),
         }
     }
 
@@ -1539,6 +1568,70 @@ mod tests {
         assert!(
             pending.list().is_empty(),
             "a timed-out request leaves the queue"
+        );
+    }
+
+    /// A request that waits is announced by the launch's notifier, with the host it goes to and the
+    /// command that lists it, and nothing of its verb or path. The setting that silences the stderr
+    /// notice has no say in it. One denied at once waits for nobody and is not announced, past the
+    /// cap or for a host no request can name; nor is any when `[notify]` turns the event off.
+    #[test]
+    fn a_request_that_waits_is_announced_and_one_denied_at_once_is_not() {
+        use crate::notify::{NotifyEvent, NotifyMode, NotifyPolicy};
+        use crate::sandbox::notify_sink::{Notifier, Sink};
+        use std::sync::Mutex;
+        struct Recorder(Arc<Mutex<Vec<String>>>);
+        impl Sink for Recorder {
+            fn deliver(&mut self, _: &str, _: &str, _: Option<u32>) -> Result<Option<u32>, ()> {
+                panic!("the stderr notice is the line a parked request has there")
+            }
+            fn deliver_off_stderr(
+                &mut self,
+                summary: &str,
+                body: &str,
+                _: Option<u32>,
+            ) -> Result<Option<u32>, ()> {
+                self.0.lock().unwrap().push(format!("{summary}|{body}"));
+                Ok(None)
+            }
+        }
+        let announced = |policy: NotifyPolicy| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let notifier = Arc::new(Notifier::recording(
+                policy,
+                Box::new(Recorder(Arc::clone(&seen))),
+            ));
+            let pending = Arc::new(PendingState::new());
+            let parks = parks(&pending, 1, None).announced_by(Some(&notifier));
+            let link = Arc::new(joined(default_judge(), Some(parks), None).0);
+            let unnamed = park_on(&link, "no such.test");
+            assert_eq!(unnamed.recv_timeout(ANSWER_WAIT), Ok(Verdict::Deny));
+            let first = park_on(&link, "first.test");
+            let rows = listed(&pending, 1);
+            let second = park_on(&link, "second.test");
+            assert_eq!(second.recv_timeout(ANSWER_WAIT), Ok(Verdict::Deny));
+            pending.answer_like(rows[0].seq, Verdict::Allow);
+            assert_eq!(first.recv_timeout(ANSWER_WAIT), Ok(Verdict::Allow));
+            // The parks hold the notifier weakly, so this is its last owner once the thread that
+            // announced has let go, and its drop waits for what is queued.
+            let deadline = Instant::now() + ANSWER_WAIT;
+            while Arc::strong_count(&notifier) > 1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(Arc::into_inner(notifier).expect("nothing that waits keeps the notifier"));
+            let said = seen.lock().unwrap();
+            said.clone()
+        };
+        assert_eq!(
+            announced(NotifyPolicy::default()),
+            [
+                "Waiting: first.test:443|the request waits for your answer · answer it: sbx net \
+              pending"
+            ]
+        );
+        assert!(
+            announced(NotifyPolicy::default().with_event(NotifyEvent::Ask, NotifyMode::Off))
+                .is_empty()
         );
     }
 

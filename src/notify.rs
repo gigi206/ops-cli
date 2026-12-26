@@ -1,5 +1,5 @@
-//! The block-notification policy: which refusals sbx says out loud to the person running it, and how
-//! often it repeats itself.
+//! The notification policy: which refusals, and which questions waiting for an answer, sbx says out
+//! loud to the person running it, and how often it repeats itself.
 //!
 //! A refusal is structurally invisible. The cage's own boundary is enforced by the kernel — an absent
 //! bind answers `ENOENT`, a read-only one `EROFS`, the mandatory seccomp filter an errno — and none of
@@ -9,6 +9,9 @@
 //! task refused at admission, a security field dropped because its source is not trusted. Each of those
 //! already passes through sbx's own code, so announcing it costs nothing — and each is otherwise seen
 //! only by the agent (in a `403` body it may well swallow) or by a log nobody thinks to read.
+//!
+//! A request or a program that `mode = "ask"` holds is as quiet, and costs more: the agent stands
+//! still until the person answers, and nothing in the cage says that it waits for one.
 //!
 //! This module is the pure half: the policy resolved from `[notify]`, the identity a repeat is measured
 //! against, and the decision to speak or stay quiet. It performs no I/O — the desktop/stderr sink is
@@ -35,8 +38,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// A refusal sbx can announce. One variant per **config section that governs the refusal**, so the
-/// name in `[notify.events]` is also the name of the setting to go and change.
+/// What sbx can announce: a refusal, one variant per **config section that governs it**, so the name
+/// in `[notify.events]` is also the name of the setting to go and change; and [`NotifyEvent::Ask`],
+/// a question, named after the `mode = "ask"` that puts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) enum NotifyEvent {
     /// An egress request the network policy turned down — governed by `[network]`.
@@ -51,17 +55,22 @@ pub(crate) enum NotifyEvent {
     /// gate. Distinct from the others: nothing was blocked at runtime, a *declaration* was, and the
     /// symptom shows up later as a cage that is not shaped the way its config reads.
     Trust,
+    /// A request or a program waiting for the person to allow or deny it, under `[network] mode =
+    /// "ask"` or `[proc] mode = "ask"`. One event for both: what is announced is that an answer is
+    /// owed, and the subject says to what.
+    Ask,
 }
 
 impl NotifyEvent {
     /// Every event, in declaration order — the iteration order of `sbx config show` and the order a
     /// bare `events` list is folded in.
-    pub(crate) const ALL: [NotifyEvent; 5] = [
+    pub(crate) const ALL: [NotifyEvent; 6] = [
         NotifyEvent::Network,
         NotifyEvent::Proc,
         NotifyEvent::SshAgent,
         NotifyEvent::Task,
         NotifyEvent::Trust,
+        NotifyEvent::Ask,
     ];
 
     /// Parse an event name as written in `[notify.events]`. `None` for anything unrecognized, so the
@@ -74,11 +83,13 @@ impl NotifyEvent {
             "ssh_agent" => Some(NotifyEvent::SshAgent),
             "task" => Some(NotifyEvent::Task),
             "trust" => Some(NotifyEvent::Trust),
+            "ask" => Some(NotifyEvent::Ask),
             _ => None,
         }
     }
 
-    /// The canonical name, identical to the config section it names.
+    /// The canonical name, identical to the config section, or for [`NotifyEvent::Ask`] the mode, it
+    /// names.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             NotifyEvent::Network => "network",
@@ -86,15 +97,17 @@ impl NotifyEvent {
             NotifyEvent::SshAgent => "ssh_agent",
             NotifyEvent::Task => "task",
             NotifyEvent::Trust => "trust",
+            NotifyEvent::Ask => "ask",
         }
     }
 
     /// The word a summary opens on, before the subject.
     ///
-    /// Four of the five share it, because they are the same act seen in four places: something was
-    /// attempted and sbx stopped it. `Trust` keeps its own, and the difference is not cosmetic —
-    /// nothing was attempted there, so calling it a block would describe an agent halted mid-action
-    /// when what happened is that a file was not taken at its word.
+    /// Four share it, because they are the same act seen in four places: something was attempted and
+    /// sbx stopped it. `Trust` keeps its own, and the difference is not cosmetic — nothing was
+    /// attempted there, so calling it a block would describe an agent halted mid-action when what
+    /// happened is that a file was not taken at its word. So does `Ask`: nothing is refused yet, and
+    /// what happens next is the reader's to say.
     ///
     /// One word rather than a sentence because a desktop **truncates the summary**, and what a
     /// sentence pushes past the cut is the subject: the host, the path, the task. Which of the four
@@ -107,6 +120,19 @@ impl NotifyEvent {
             | NotifyEvent::SshAgent
             | NotifyEvent::Task => "Blocked",
             NotifyEvent::Trust => "Dropped",
+            NotifyEvent::Ask => "Waiting",
+        }
+    }
+
+    /// What the command of an announcement does, as the words that introduce it.
+    fn offers(self) -> &'static str {
+        match self {
+            NotifyEvent::Network
+            | NotifyEvent::Proc
+            | NotifyEvent::SshAgent
+            | NotifyEvent::Task
+            | NotifyEvent::Trust => "allow it",
+            NotifyEvent::Ask => "answer it",
         }
     }
 
@@ -118,6 +144,7 @@ impl NotifyEvent {
             NotifyEvent::SshAgent => 2,
             NotifyEvent::Task => 3,
             NotifyEvent::Trust => 4,
+            NotifyEvent::Ask => 5,
         }
     }
 }
@@ -228,7 +255,7 @@ impl NotifyPolicy {
     }
 }
 
-/// One refusal to announce.
+/// One refusal to announce, or one question ([`Block::waiting`]).
 ///
 /// `subject` and `reason` are what identity is measured on, so both must be **stable** across repeats
 /// of the same problem: the host and port rather than the full URL (which carries a per-request path),
@@ -267,10 +294,40 @@ pub(crate) struct Block {
     pub(crate) detail: String,
     /// The command that would allow it, or empty. Offered only where allowing is a sound suggestion —
     /// never for a refusal that fired on a security ground (a leaked credential, an SSRF target).
+    /// For a question, the command that lists what waits, each with the id its answer takes.
     pub(crate) fix: String,
 }
 
 impl Block {
+    /// The announcement that `subject` waits for an answer, `asked` being what kind of thing asks (a
+    /// request, a program), and `listing` the command that lists what waits. `timeout` is how long
+    /// it waits before it is refused, `None` when it waits until it is answered.
+    ///
+    /// The command names no id. One notification stands for everything waiting under one subject,
+    /// so an id written in it is spent at the first answer while the others still wait, and a
+    /// desktop gives no way to copy one out of a notification.
+    pub(crate) fn waiting(
+        subject: String,
+        asked: &str,
+        timeout: Option<Duration>,
+        listing: &str,
+    ) -> Block {
+        let detail = match timeout {
+            None => format!("the {asked} waits for your answer"),
+            Some(t) => format!(
+                "the {asked} waits for your answer, and is refused after {}",
+                crate::config::view::fmt_secs(t.as_secs())
+            ),
+        };
+        Block {
+            event: NotifyEvent::Ask,
+            subject,
+            reason: asked.to_string(),
+            detail,
+            fix: listing.to_string(),
+        }
+    }
+
     /// The identity a repeat is measured against: the event, and the subject and the reason cut and
     /// cleaned by [`crate::sandbox::sanitize`], as a toast shows them. Two refusals share a key
     /// when they are the same problem as far as a toast can tell.
@@ -316,8 +373,7 @@ impl Block {
             // A visible separator rather than a newline: a notification daemon is free to flatten
             // `\n` into a space (GNOME Shell does), and the sentence then runs into the suggestion —
             // "…allows this host allow it: sbx net allow …". A mid-dot survives either rendering.
-            body.push_str(" · allow it: ");
-            body.push_str(&self.fix);
+            body.push_str(&format!(" · {}: {}", self.event.offers(), self.fix));
         }
         (summary, body)
     }
@@ -525,6 +581,54 @@ mod tests {
         // taken at its word when the config was read. Calling that a block would have the reader
         // looking for an agent that was halted, and there was none.
         assert_eq!(NotifyEvent::Trust.verb(), "Dropped");
+        // Nothing is refused while a question waits.
+        assert_eq!(NotifyEvent::Ask.verb(), "Waiting");
+    }
+
+    /// A question says what waits, how long it has, and the command that lists what can be
+    /// answered: never `allow it`, which is one answer of two.
+    #[test]
+    fn a_question_says_what_waits_and_how_to_answer_it() {
+        let request = Block::waiting(
+            "api.example.com:443".to_string(),
+            "request",
+            None,
+            "sbx net pending",
+        );
+        assert_eq!(
+            request.render(),
+            (
+                "Waiting: api.example.com:443".to_string(),
+                "the request waits for your answer · answer it: sbx net pending".to_string()
+            )
+        );
+        let program = Block::waiting(
+            "/usr/bin/curl".to_string(),
+            "program",
+            Some(Duration::from_secs(120)),
+            "sbx proc pending",
+        );
+        assert_eq!(
+            program.render().1,
+            "the program waits for your answer, and is refused after 2m · answer it: sbx proc pending"
+        );
+    }
+
+    /// Everything waiting under one subject is one notification, whatever its timeout; a refusal of
+    /// the same subject is another.
+    #[test]
+    fn a_question_and_a_refusal_of_one_host_are_two_notifications() {
+        let host = || "api.example.com:443".to_string();
+        let first = Block::waiting(host(), "request", None, "sbx net pending");
+        let again = Block::waiting(
+            host(),
+            "request",
+            Some(Duration::from_secs(5)),
+            "sbx net pending",
+        );
+        assert_eq!(first.key(), again.key());
+        let refused = block(NotifyEvent::Network, &host(), "request");
+        assert_ne!(first.key(), refused.key());
     }
 
     #[test]
@@ -532,11 +636,11 @@ mod tests {
         for e in NotifyEvent::ALL {
             assert_eq!(NotifyEvent::parse(e.as_str()), Some(e));
         }
-        // The names are the config sections that govern each refusal — the property that makes an
-        // event name tell its reader where to go and change it.
+        // The names are the config sections that govern each refusal, and the mode that puts a
+        // question — the property that makes an event name tell its reader where to go and change it.
         assert_eq!(
             NotifyEvent::ALL.map(|e| e.as_str()),
-            ["network", "proc", "ssh_agent", "task", "trust"]
+            ["network", "proc", "ssh_agent", "task", "trust", "ask"]
         );
         assert_eq!(NotifyEvent::parse("egress"), None, "no second vocabulary");
         assert_eq!(
@@ -931,6 +1035,35 @@ mod tests {
         let a = block(NotifyEvent::Network, "a", "b\u{1f}c");
         let b = block(NotifyEvent::Network, "a\u{1f}b", "c");
         assert_ne!(a.key(), b.key(), "distinct triples must not share a key");
+    }
+
+    /// What is quiet about a repeated refusal is quiet about a question put again: `once` says a
+    /// host waits the first time, and a quiet period holds the next one back until it is over.
+    #[test]
+    fn a_question_put_again_follows_the_mode_like_any_repeat() {
+        let asked = Block::waiting("a.test:443".into(), "request", None, "sbx net pending");
+        let start = Instant::now();
+        let later = start + Duration::from_secs(60);
+
+        let once = NotifyPolicy::uniform(NotifyMode::Once);
+        let mut c = Coalescer::default();
+        assert_eq!(c.decide(once, &asked, start), Speak::Say { replaces: None });
+        assert_eq!(c.decide(once, &asked, later), Speak::Stay);
+
+        let always = NotifyPolicy::uniform(NotifyMode::Always);
+        let mut c = Coalescer::default();
+        c.decide(always, &asked, start);
+        c.record_id(&asked, 7);
+        assert_eq!(
+            c.decide(always, &asked, later),
+            Speak::Say { replaces: Some(7) },
+            "one notification per host, brought back rather than added"
+        );
+
+        let spaced = always.with_repeat_after(Some(Duration::from_secs(300)));
+        let mut c = Coalescer::default();
+        c.decide(spaced, &asked, start);
+        assert_eq!(c.decide(spaced, &asked, later), Speak::Stay);
     }
 
     /// A key holds the subject and the reason as a toast shows them, not as long as the agent

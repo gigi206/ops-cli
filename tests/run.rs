@@ -92,6 +92,15 @@ fn sbx_session_in(project: &Path, data: &Path, state: &Path) -> Command {
     cmd
 }
 
+/// [`sbx_session_in`] with no desktop to notify, whatever host this runs on: what the session
+/// announces is on its stderr, where a test reads it, and nothing is raised on a real desktop.
+fn sbx_session_without_desktop(project: &Path, data: &Path, state: &Path) -> Command {
+    let mut cmd = sbx_session_in(project, data, state);
+    let nobody = format!("unix:path={}", state.join("no-bus").display());
+    cmd.env("DBUS_SESSION_BUS_ADDRESS", nobody);
+    cmd
+}
+
 /// `sbx <args>` from `project` with both the data dir and the trust-store dir
 /// redirected, so a test can trust a project and launch it without touching the
 /// real `$HOME` or the user's trust store.
@@ -5992,7 +6001,7 @@ fn a_parked_request_waits_for_the_answer_given_to_its_own_method() {
     let said = std::fs::File::create(answer("stderr")).unwrap();
     // The agent's side: each code is written once its request was answered.
     let mut session = KillOnDrop(
-        sbx_session_in(project.path(), data.path(), state.path())
+        sbx_session_without_desktop(project.path(), data.path(), state.path())
             .args(["run", "--", "sh", "-c"])
             .arg(
                 "ask() { curl -s --http1.1 -o /dev/null -w '%{http_code}' -X \"$1\" \
@@ -6087,6 +6096,101 @@ fn a_parked_request_waits_for_the_answer_given_to_its_own_method() {
         stderr().contains("] DELETE asked.test:443/v1/item"),
         "the notice names the method: {}",
         stderr()
+    );
+    // With no desktop to tell, the notice above is the one line the request has.
+    assert!(
+        !stderr().contains("Waiting: asked.test:443"),
+        "the terminal is told once: {}",
+        stderr()
+    );
+}
+
+/// A program no rule decides waits in the cage under `[proc] mode = "ask"`, and the person is told,
+/// here on stderr since no desktop shows a notification. It runs once the host allows it.
+///
+/// Skips (never fails) when the host cannot sandbox or the binary cache is unreachable.
+#[test]
+fn a_parked_program_is_announced_and_runs_once_it_is_allowed() {
+    let project = TmpDir::prefixed("r", "exec-ask-proj");
+    let data = TmpDir::prefixed("r", "exec-ask-data");
+    let state = TmpDir::prefixed("r", "exec-ask-state");
+    std::fs::write(
+        project.path().join(".sbx.toml"),
+        "[proc]\nmode = \"ask\"\nallow = [\"sh\", \"bash\", \"true\"]\n",
+    )
+    .unwrap();
+    probe_or_skip!(
+        "exec ask e2e",
+        run_in(project.path(), data.path(), &["true"])
+    );
+    need_reachable!(
+        cache_reachable(),
+        "skipping exec ask e2e: the binary cache is unreachable"
+    );
+    let sbx_here = |args: &[&str]| sbx_in(project.path(), data.path(), state.path(), args);
+    let trusted = sbx_here(&["trust", "--yes", ".sbx.toml"]);
+    assert!(
+        trusted.status.success(),
+        "trust: {}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+    if trusted_launch("exec ask e2e", || sbx_here(&["run", "--", "true"])).is_none() {
+        return;
+    }
+
+    let file = |name: &str| project.path().join(name);
+    let mut session = KillOnDrop(
+        sbx_session_without_desktop(project.path(), data.path(), state.path())
+            .args(["run", "--", "sh", "-c", "basename /a/it-ran"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create(file("stdout")).unwrap())
+            .stderr(std::fs::File::create(file("stderr")).unwrap())
+            .spawn()
+            .expect("spawn sbx run"),
+    );
+    let read = |name: &str| std::fs::read_to_string(file(name)).unwrap_or_default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let id = loop {
+        let listed = common::json_of(&sbx_here(&["proc", "pending", "--json"]));
+        if let Some(row) = listed["parked"].as_array().and_then(|rows| rows.first()) {
+            assert!(
+                row["path"].as_str().unwrap().ends_with("/basename"),
+                "{listed}"
+            );
+            break row["id"].as_str().unwrap().to_string();
+        }
+        assert!(
+            session.0.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline,
+            "the program never waited: {listed}\n{}",
+            read("stderr")
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert_eq!(read("stdout"), "", "it ran before it was allowed");
+    let allowed = sbx_here(&["proc", "pending", "allow", &id]);
+    assert!(
+        allowed.status.success(),
+        "allow {id}: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    while session.0.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "an allowed program still holds the cage: {}",
+            read("stderr")
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(read("stdout"), "it-ran\n", "{}", read("stderr"));
+    let said = read("stderr");
+    let line = said
+        .lines()
+        .find(|line| line.contains("Waiting: "))
+        .unwrap_or_else(|| panic!("nobody was told that a program waits: {said}"));
+    assert!(
+        line.contains("/basename: the program waits for your answer")
+            && line.ends_with("answer it: sbx proc pending"),
+        "{line}"
     );
 }
 
