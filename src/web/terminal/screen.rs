@@ -28,7 +28,7 @@ const MARKS_MAX: usize = 8;
 const TITLE_MAX: usize = 200;
 
 /// How long a program may have what it draws held back until it is whole.
-const DRAWS_WITHIN: Duration = Duration::from_millis(150);
+pub(super) const DRAWS_WITHIN: Duration = Duration::from_millis(150);
 
 /// The colours of the screen, told to a program that asks so that it writes in ones that show. They
 /// are the ones of the page (`--stone-ink` and `--stone` of its light theme).
@@ -696,7 +696,8 @@ impl Sheet {
             1004 => modes.focus = on,
             1006 => modes.mouse_decimal = on,
             2004 => modes.paste = on,
-            2026 => self.draws_since = on.then(Instant::now),
+            // Asked again before it is whole, it is still the same drawing.
+            2026 => self.draws_since = on.then(|| self.draws_since.unwrap_or_else(Instant::now)),
             47 | 1047 => self.turn(on),
             1048 if on => self.saved = self.cursor,
             1048 => self.take_back(),
@@ -1007,8 +1008,10 @@ impl Act for Sheet {
             (None, None, b'S') => self.delete_rows(self.region.clone(), count),
             (None, None, b'T') => self.scroll_down(self.region.clone(), count),
             (None, None, b'b') => {
+                // To the end of the line at most, which is what it is asked for.
                 if let Some(c) = last {
-                    for _ in 0..count.min(self.columns * height) {
+                    let fit = (self.columns - from) / columns(c).max(1);
+                    for _ in 0..count.min(fit) {
                         self.print(c);
                     }
                 }
@@ -1172,6 +1175,13 @@ mod tests {
         assert_eq!(screen(6, 1, "abcdef\x1b[3G\x1b[2@").text(), ["ab  cd"]);
         assert_eq!(screen(6, 1, "abcdef\x1b[3G\x1b[2X").text(), ["ab  ef"]);
         assert_eq!(screen(6, 1, "ab\x1b[3b").text(), ["abbbb"]);
+        // A repeated character ends with its line.
+        assert_eq!(screen(4, 2, "ab\x1b[9b").text(), ["abbb", ""]);
+        assert_eq!(screen(4, 2, "abcd\x1b[9b").text(), ["abcd", ""]);
+        assert_eq!(
+            screen(5, 2, "\u{4e2d}\x1b[9b").text(),
+            ["\u{4e2d}\u{4e2d}", ""]
+        );
         assert_eq!(screen(20, 1, "a\tb\x1b[Zc").text(), ["a       c"]);
         // The set that draws frames, which `tput` asks for.
         assert_eq!(screen(6, 1, "\x1b(0lqk\x1b(Bq").text(), ["┌─┐q"]);
@@ -1367,6 +1377,11 @@ mod tests {
         of.write(b"\x1b[?2026h");
         of.sheet.draws_since = Instant::now().checked_sub(DRAWS_WITHIN);
         assert!(of.held_for().is_none());
+        // Nor does it hold the page back by saying again that it begins.
+        of.write(b"\x1b[?2026h");
+        assert!(of.held_for().is_none());
+        of.write(b"\x1b[?2026l\x1b[?2026h");
+        assert!(of.held_for().is_some());
     }
 
     #[test]
@@ -1455,6 +1470,13 @@ mod tests {
                 }
             }
             of.since(Had::default());
+
+            // The parts it comes in change nothing.
+            let (mut whole, mut parts) = (Screen::new(columns, rows), Screen::new(columns, rows));
+            whole.write(&first);
+            first.iter().for_each(|byte| parts.write(&[*byte]));
+            prop_assert_eq!(whole.text(), parts.text());
+            prop_assert_eq!(whole.replies(), parts.replies());
         }
     }
 }

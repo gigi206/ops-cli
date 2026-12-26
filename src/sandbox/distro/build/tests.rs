@@ -319,6 +319,35 @@ fn busybox_image(bwrap: &Path, rootfs: &Path, checking: &str) -> Option<()> {
     Some(())
 }
 
+/// A package's script can start a service and leave it running, with the output of the command in
+/// its hands. The command is over all the same.
+#[test]
+fn a_command_that_leaves_a_program_running_is_over() {
+    let Some(bwrap) = bwrap() else {
+        skip_incapable!("skipping the check of what outlives a command: need bwrap");
+        return;
+    };
+    let tmp = crate::testutil::TmpDir::new();
+    let rootfs = tmp.join("rootfs");
+    if busybox_image(&bwrap, &rootfs, "what outlives a command").is_none() {
+        return;
+    }
+    let ca = tmp.join("ca.crt");
+    std::fs::write(&ca, b"").unwrap();
+    let root = tmp.path().to_path_buf();
+    let ran = crate::testutil::returns_within(Duration::from_secs(60), "the build", move || {
+        let layout = crate::store::Layout::under(&root);
+        let network = crate::config::NetworkPolicy::Isolated;
+        let commands = ["while :; do :; done & echo $! > /left".to_string()];
+        run(
+            &rootfs,
+            &inert(&commands, &bwrap, &ca, &layout, &root, &network),
+        )
+        .map(|_| std::fs::read_to_string(rootfs.join("left")).unwrap())
+    });
+    assert!(ran.unwrap().trim().parse::<u32>().is_ok());
+}
+
 /// A distribution's `ca-certificates` package renames the bundle it assembled onto the standard
 /// name, which nothing may be mounted on for that to succeed. Before it does, a command has roots
 /// there to check a server against.
@@ -623,6 +652,9 @@ fn what_a_build_command_prints_stays_off_the_standard_output() {
     assert!(ran.status.success(), "{out}\n{err}");
     assert!(err.contains("unpacking libfoo"), "{err}");
     assert!(!out.contains("unpacking libfoo"), "{out}");
+    // Neither stream is the launch's own, which a command could then drive.
+    assert!(err.contains("to one") && err.contains("to two"), "{err}");
+    assert!(!err.contains('\x1b'), "{err:?}");
 }
 
 #[test]
@@ -633,7 +665,10 @@ fn a_build_command_that_prints() {
         let rootfs = dir.join("rootfs");
         std::fs::create_dir_all(rootfs.join("bin"))?;
         std::fs::write(rootfs.join("bin/sh"), b"")?;
-        let fake = stand_in(dir, "echo unpacking libfoo");
+        let fake = stand_in(
+            dir,
+            "echo unpacking libfoo; printf '\\033[2Jto one\\n'; printf '\\033[2Jto two\\n' >&2",
+        );
         let ca = dir.join("ca.crt");
         std::fs::write(&ca, b"")?;
         let layout = crate::store::Layout::under(dir);

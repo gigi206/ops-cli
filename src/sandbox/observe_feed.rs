@@ -115,9 +115,9 @@ pub(crate) fn blanked(c: char) -> bool {
 ///   `sbx proc ls` tree;
 /// - `netns::stopped_said`, for what the capture tap's cage or a throwaway bwrap wrote to its
 ///   standard error, quoted in the warning that the tap did not come up and in the probe's answer;
-/// - and [`relay_lines`], for the caged egress proxy's standard error (`proxy::child`) and the task
-///   tool pool's install cage (`taskpool`), which write to the supervisor's terminal or session log
-///   without a parser in between.
+/// - and [`relay_lines`], for the caged egress proxy's standard error (`proxy::child`), the task
+///   tool pool's install cage (`taskpool`) and the cages that build an image (`distro::build`), which
+///   write to the supervisor's terminal or session log without a parser in between.
 ///
 /// Each of those was, at some point, a place a caged process could write a line of its own. Narrowing
 /// what this replaces, or moving it somewhere a caller stops finding it, reopens all of them at once
@@ -146,14 +146,15 @@ pub(crate) const RELAY_LINE_MAX: u64 = SANITIZED_CHARS as u64;
 /// Copy `input` to `out` a line at a time until `input` ends, each line through [`sanitize`].
 ///
 /// For a process less trusted than the one reading it, whose output reaches a terminal or a session
-/// log with no parser in between: the caged egress proxy's standard error (`proxy::child`), and the
-/// task tool pool's install cage (`taskpool`), where mise and the registries it fetches from write.
-/// What such a process writes is treated as a value the cage chose: control characters and the
-/// characters that reorder a line cannot reach a terminal, and a line is read in pieces of at most
-/// [`RELAY_LINE_MAX`] bytes, so a writer that never ends one holds no more than that in the reader.
-/// Each piece is written whole, as a line of its own; a character whose bytes a piece boundary
-/// splits is written as U+FFFD. A write that fails (the invoker gone) is dropped and reading goes
-/// on: a relay that stopped reading would fill the pipe and stall the writer on its next line.
+/// log with no parser in between: the caged egress proxy's standard error (`proxy::child`), the task
+/// tool pool's install cage (`taskpool`), where mise and the registries it fetches from write, and the
+/// cages that build an image (`distro::build`), where package managers do. What such a process writes
+/// is treated as a value the cage chose: control characters and the characters that reorder a line
+/// cannot reach a terminal, and a line is read in pieces of at most [`RELAY_LINE_MAX`] bytes, so a
+/// writer that never ends one holds no more than that in the reader. Each piece is written whole, as
+/// a line of its own; a character whose bytes a piece boundary splits is written as U+FFFD. A write
+/// that fails (the invoker gone) is dropped and reading goes on: a relay that stopped reading would
+/// fill the pipe and stall the writer on its next line.
 pub(crate) fn relay_lines(input: impl std::io::Read, mut out: impl std::io::Write) {
     use std::io::{BufRead as _, Read as _};
     let mut reader = std::io::BufReader::new(input);

@@ -572,7 +572,8 @@ foreground session, through a terminal or in `sbx session logs`. Your terminal r
 bytes, not sbx. What the egress proxy writes to its standard error is not among them: the
 supervisor relays it a line at a time, with control characters, the characters that reorder a
 line and the Unicode line and paragraph separators replaced, to the terminal of a foreground
-session or to the log of a detached one. The capture tap's standard error is a pipe of its own
+session or to the log of a detached one. What the commands of a `[distro] run` list print while
+the image is built is relayed the same way. The capture tap's standard error is a pipe of its own
 rather than the session's terminal; when the tap does not come up, what it wrote there is
 quoted, cleaned the same way, in the warning that says so. sbx's own diagnostics (the `sbx: …`
 lines on standard error) quote values sbx did not write, such as a path the cage chose, a

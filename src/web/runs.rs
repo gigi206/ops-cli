@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
@@ -56,6 +56,11 @@ pub(super) struct Seen {
 pub(super) struct Named {
     id: u64,
 }
+
+/// How far into what a command says its warnings are looked for, and the most bytes read of a line.
+/// What a command runs may write there too, without end.
+const WARNED_WITHIN: u64 = 64 * 1024 * 1024;
+const LINE_MAX: u64 = 16 * 1024;
 
 /// What a command is run for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -120,6 +125,27 @@ pub(super) struct Run {
     /// All that is said until the command ends, by sbx and by what it runs.
     said: File,
     ended: OnceLock<Ended>,
+}
+
+/// The warnings among the lines of `said`, but for the one about `--observe` ([`Run::warnings`]).
+fn warnings_in(said: impl Read) -> Vec<String> {
+    let mut said = BufReader::new(said.take(WARNED_WITHIN));
+    let (mut warned, mut line, mut begins) = (Vec::new(), Vec::new(), true);
+    while warned.len() < WARNINGS_MAX {
+        line.clear();
+        match said.by_ref().take(LINE_MAX).read_until(b'\n', &mut line) {
+            Ok(n) if n > 0 => {}
+            _ => break,
+        }
+        let whole = line.pop_if(|last| *last == b'\n').is_some();
+        if std::mem::replace(&mut begins, whole)
+            && let Some(warning) = diag::warning_in(&String::from_utf8_lossy(&line))
+            && !warning.starts_with(sandbox::OBSERVE_FEED_ABSENT)
+        {
+            warned.push(diag::visible(warning));
+        }
+    }
+    warned
 }
 
 /// How a command ended.
@@ -335,15 +361,7 @@ impl Run {
         let Ok(said) = File::open(path_of(&self.said)) else {
             return Vec::new();
         };
-        let lines = BufReader::new(said).split(b'\n').map_while(Result::ok);
-        lines
-            .filter_map(|line| {
-                let line = String::from_utf8_lossy(&line);
-                diag::warning_in(&line).map(diag::visible)
-            })
-            .filter(|warning| !warning.starts_with(sandbox::OBSERVE_FEED_ABSENT))
-            .take(WARNINGS_MAX)
-            .collect()
+        warnings_in(said)
     }
 
     /// How the command goes: what it said past what the page has, and `came`, which tells what came
@@ -388,6 +406,31 @@ pub(super) mod tests {
     use super::super::volume::Kept;
     use super::*;
     use crate::testutil::TmpDir;
+
+    /// What a command runs writes among its lines, as much as it wants.
+    #[test]
+    fn warnings_are_looked_for_in_a_bounded_part_of_what_is_said() {
+        struct Endless(u64);
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(self.0 <= WARNED_WITHIN, "it is read without end");
+                buf.fill(b'x');
+                self.0 += buf.len() as u64;
+                Ok(buf.len())
+            }
+        }
+        let long = "x".repeat(LINE_MAX as usize * 2);
+        let said = format!(
+            "sbx: warning: one\n{long}sbx: warning: no\nsbx: warning: {long}\nsbx: warning: two\n"
+        );
+        let warned = warnings_in(said.as_bytes().chain(Endless(0)));
+        assert_eq!((warned.len(), &*warned[0], &*warned[2]), (3, "one", "two"));
+        assert!(warned[1].len() < LINE_MAX as usize, "{}", warned[1].len());
+
+        // A line read in parts begins once.
+        let part = "x".repeat(LINE_MAX as usize);
+        assert!(warnings_in(format!("{part}sbx: warning: no\n").as_bytes()).is_empty());
+    }
 
     /// How long a test waits for what is bound to come.
     pub(in crate::web) const WITHIN: Duration = Duration::from_secs(30);

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use self::screen::{Had, Screen};
+use self::screen::{DRAWS_WITHIN, Had, Screen};
 use super::api::{Answer, shown};
 use super::http::Response;
 use super::live;
@@ -43,6 +43,13 @@ const WAITS: Duration = Duration::from_secs(20);
 
 /// How long what comes after a first change is waited for, so that the two are drawn as one.
 const GATHERS: Duration = Duration::from_millis(8);
+
+/// How long what a program writes is drawn before the pages may look, for how long they then may,
+/// and how many bytes are drawn between two looks at the time. A few bytes can ask for the whole
+/// screen, and a lock is not given in turn to who waits for it.
+const DRAWS_FOR: Duration = Duration::from_millis(5);
+const LETS_LOOK: Duration = Duration::from_millis(1);
+const DRAWN_AT_ONCE: usize = 16;
 
 /// The most bytes typed that the program has not read.
 const TYPED_MAX: usize = 4 * 1024 * 1024;
@@ -156,10 +163,15 @@ impl Terminals {
 
     /// Run what is `asked` in a new terminal, or say why nothing was run. The answer is its number.
     pub(super) fn open(&self, asked: Asked) -> Result<u64, Response> {
+        // One that has ended makes room, looked for before the table is held for good.
+        let full = locked(&self.held).all.len() >= TERMINALS_MAX;
+        let ended = (full.then(|| self.all()).into_iter().flatten())
+            .find(|one| locked(&one.state).over)
+            .map(|one| one.id);
         let mut held = locked(&self.held);
         if held.all.len() >= TERMINALS_MAX {
-            let ended = held.all.iter().find(|(_, one)| locked(&one.state).over);
-            let Some(id) = ended.map(|(id, _)| *id) else {
+            // Another call may have taken its room since.
+            let Some(id) = ended.filter(|id| held.all.contains_key(id)) else {
                 let why = format!("{TERMINALS_MAX} terminals are open: close one first");
                 return Err(Response::refusal(409, &why));
             };
@@ -178,16 +190,21 @@ impl Terminals {
             .ok_or_else(|| Response::refusal(404, "this terminal is closed"))
     }
 
+    /// Every terminal. They are looked into once the table is let go of: one that is busy is waited
+    /// for, and the others are not to wait with it.
+    fn all(&self) -> Vec<Arc<Terminal>> {
+        locked(&self.held).all.values().cloned().collect()
+    }
+
     /// Whether what one of them runs has not ended.
     pub(super) fn any_open(&self) -> bool {
-        let held = locked(&self.held);
-        held.all.values().any(|one| !locked(&one.state).over)
+        self.all().iter().any(|one| !locked(&one.state).over)
     }
 
     /// The terminals, for the pages that list what runs.
     pub(super) fn listed(&self) -> Json {
-        let held = locked(&self.held);
-        let all = held.all.values().map(|one| {
+        let all = self.all();
+        let all = all.iter().map(|one| {
             let state = locked(&one.state);
             json!({
                 "id": one.id,
@@ -365,9 +382,15 @@ impl Terminal {
         drop(state);
         std::thread::sleep(GATHERS);
         state = locked(&self.state);
+        // A program that begins one drawing after another is waited for as long as for one.
+        let by = Instant::now() + DRAWS_WITHIN;
         while let Some(left) = state.screen.held_for()
             && !state.over
         {
+            let left = left.min(by.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                break;
+            }
             state = self.woken(state, left);
         }
         state
@@ -452,14 +475,31 @@ impl Terminal {
             let kind = io::Error::last_os_error().kind();
             return matches!(kind, io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock);
         };
-        let mut state = locked(&self.state);
-        state.screen.write(&bytes[..n]);
-        let replies = state.screen.replies();
-        if state.typed.len() + replies.len() <= TYPED_MAX {
-            state.typed.extend(replies);
-        }
-        self.moved.notify_all();
+        self.draw(&bytes[..n]);
         n > 0
+    }
+
+    /// Put `bytes` on the screen, and let the pages look at it on the way when that is long.
+    fn draw(&self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let mut state = locked(&self.state);
+            let from = Instant::now();
+            while !bytes.is_empty() && from.elapsed() < DRAWS_FOR {
+                let (next, rest) = bytes.split_at(bytes.len().min(DRAWN_AT_ONCE));
+                state.screen.write(next);
+                bytes = rest;
+            }
+            let replies = state.screen.replies();
+            if state.typed.len() + replies.len() <= TYPED_MAX {
+                state.typed.extend(replies);
+            }
+            drop(state);
+            self.moved.notify_all();
+            // After the last part too: the next read would otherwise take the lock again at once.
+            if from.elapsed() >= LETS_LOOK {
+                std::thread::sleep(LETS_LOOK);
+            }
+        }
     }
 
     /// Write some of what was typed to the terminal.
@@ -607,6 +647,74 @@ mod tests {
         );
         once(&terminals, id, shows("got hello"));
         assert!(terminals.close(&Named { id }).is_ok());
+    }
+
+    /// The page would be left without an answer, and one that left would keep its place.
+    #[test]
+    fn a_program_that_begins_drawing_again_and_again_is_not_waited_for() {
+        let script = "for i in $(seq 100); do printf '\\033[?2026l\\033[?2026h'; sleep 0.05; done";
+        let (terminals, id) = runs(script);
+        let told = once(&terminals, id, |told| told["seen"] != 0);
+        let args = json!({ "id": id, "seen": told["seen"], "past": 0, "waits": true });
+        let from = Instant::now();
+        assert!(
+            terminals
+                .told(&serde_json::from_value(args).unwrap())
+                .is_ok()
+        );
+        assert!(
+            from.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            from.elapsed()
+        );
+        assert!(terminals.close(&Named { id }).is_ok());
+    }
+
+    /// A few bytes can clear the whole screen, and a block of them takes seconds.
+    #[test]
+    fn a_page_looks_at_a_terminal_while_it_is_drawn() {
+        let (terminals, id) = runs("exec cat");
+        let size = Size {
+            columns: 500,
+            rows: 300,
+        };
+        assert!(terminals.fit(&Fit { id, size }).is_ok());
+        let one = terminals.named(id).unwrap_or_else(|_| panic!("closed"));
+        let from = locked(&one.state).screen.clock();
+        let block = ["\x1bc".repeat(1000), "the end".into()].concat();
+        std::thread::scope(|scope| {
+            scope.spawn(|| one.draw(block.as_bytes()));
+            let told = once(&terminals, id, |told| told["seen"].as_u64().unwrap() > from);
+            assert!(!shows("the end")(&told), "it was drawn whole first");
+        });
+        assert!(shows("the end")(&whole(&terminals, id)));
+        assert!(terminals.close(&Named { id }).is_ok());
+    }
+
+    #[test]
+    fn a_terminal_that_is_busy_holds_up_no_other() {
+        let (terminals, busy) = runs("exec cat");
+        for _ in 1..TERMINALS_MAX {
+            open(&terminals, "exec cat").unwrap();
+        }
+        let one = terminals.named(busy).unwrap_or_else(|_| panic!("closed"));
+        let lists = || drop(terminals.listed());
+        let looks = || assert!(terminals.any_open());
+        let opens = || assert_eq!(open(&terminals, "true"), Err(409));
+        let asks: [&(dyn Fn() + Sync); 3] = [&lists, &looks, &opens];
+        std::thread::scope(|scope| {
+            let held = locked(&one.state);
+            for ask in asks {
+                scope.spawn(ask);
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(terminals.held.try_lock().is_ok(), "the others wait");
+            }
+            drop(held);
+        });
+        for one in terminals.listed().as_array().unwrap() {
+            let id = one["id"].as_u64().unwrap();
+            assert!(terminals.close(&Named { id }).is_ok());
+        }
     }
 
     /// The end of the console closes its terminals, which is what ends the programs in them.
