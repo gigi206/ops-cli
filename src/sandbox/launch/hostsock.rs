@@ -7,13 +7,17 @@
 //!
 //! They are read from the kernel's table of sockets rather than looked for in the trees the cage is
 //! shown, which can be of any size. That table is of this network namespace and of this moment: a
-//! socket another namespace bound, or one bound after the launch, is not told.
+//! socket another namespace bound, or one bound after the launch, is not told. It gives the path the
+//! socket was bound by, and one that is relative says where the socket is only with the directory of
+//! the process that holds it ([`placed`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
+
+use crate::sandbox::caller::{processes, socket_inodes};
 
 /// How many sockets the warning names before it counts the others.
 const NAMED: usize = 3;
@@ -40,9 +44,14 @@ pub(super) fn reached(
 ) -> Reached {
     let table = std::fs::read("/proc/self/net/unix").unwrap_or_default();
     let mut found = Reached::default();
-    let paths: BTreeSet<PathBuf> = table
+    let (absolute, relative): (Vec<_>, Vec<_>) = table
         .split(|b| *b == b'\n')
         .filter_map(takes_messages)
+        .partition(|(_, path)| path.is_absolute());
+    let paths: BTreeSet<PathBuf> = absolute
+        .into_iter()
+        .map(|(_, path)| path.to_path_buf())
+        .chain(placed(&relative.into_iter().collect()))
         .filter_map(|path| std::fs::canonicalize(path).ok())
         .collect();
     for path in paths {
@@ -59,10 +68,37 @@ pub(super) fn reached(
     found
 }
 
-/// The path a line of the table names, for a socket something can be sent to from outside: one that
-/// listens, or one of datagrams. An accepted connection carries the path of the socket it came by,
-/// and one bound to no absolute path has none a mount could show.
-fn takes_messages(line: &[u8]) -> Option<&Path> {
+/// Where the sockets of `relative` are, which gives by inode the relative path each was bound by.
+///
+/// That path was read from the directory the process was in when it bound the socket, which nothing
+/// records. It is read here from the one each process that holds the socket is in now, so a socket
+/// whose process has moved since is not found, nor is one held by a process whose descriptors the
+/// user may not read.
+fn placed(relative: &BTreeMap<u64, &Path>) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    if relative.is_empty() {
+        return found;
+    }
+    for pid in processes() {
+        let mut held = socket_inodes(pid);
+        held.retain(|inode| relative.contains_key(inode));
+        if held.is_empty() {
+            continue;
+        }
+        if let Ok(directory) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
+            found.extend(held.iter().map(|inode| directory.join(relative[inode])));
+        }
+    }
+    found
+}
+
+/// The inode and the path a line of the table gives, for a socket something can be sent to from
+/// outside: one that listens, or one of datagrams. An accepted connection carries the path of the
+/// socket it came by.
+///
+/// An abstract socket is no file a mount could show. The table writes its name after an `@`, as it
+/// writes a relative path that begins with one, which is taken for such a name.
+fn takes_messages(line: &[u8]) -> Option<(u64, &Path)> {
     // `Num RefCount Protocol Flags Type St Inode Path`, the path taken to the end of the line.
     let mut fields: [&[u8]; 7] = [b""; 7];
     let mut rest = line;
@@ -72,10 +108,12 @@ fn takes_messages(line: &[u8]) -> Option<&Path> {
         (*field, rest) = rest.split_at(end);
     }
     let path = rest.strip_prefix(b" ")?;
-    let number = |field: &[u8]| u64::from_str_radix(std::str::from_utf8(field).ok()?, 16).ok();
-    let (flags, kind) = (number(fields[3])?, number(fields[4])?);
+    let number =
+        |field: &[u8], radix| u64::from_str_radix(std::str::from_utf8(field).ok()?, radix).ok();
+    let (flags, kind) = (number(fields[3], 16)?, number(fields[4], 16)?);
     let takes = flags & LISTENS != 0 || kind == libc::SOCK_DGRAM as u64;
-    (takes && path.starts_with(b"/")).then(|| Path::new(OsStr::from_bytes(path)))
+    let named = takes && !path.starts_with(b"@");
+    named.then_some((number(fields[6], 10)?, Path::new(OsStr::from_bytes(path))))
 }
 
 /// Whether `path` is a socket the user may connect to, which takes the right to write it.
@@ -121,8 +159,10 @@ impl Reached {
 mod tests {
     use super::*;
     use crate::testutil::TmpDir;
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+    use std::os::unix::process::CommandExt as _;
 
     /// Told: a socket that listens and one of datagrams, in the project or below a bind, by the path
     /// they are at whatever link they were bound through. Not told: a socket bound as such, one a
@@ -165,6 +205,79 @@ mod tests {
         };
         assert_eq!(found, expected);
         assert_eq!(reached(None, &[&one], |_| false), Reached::default());
+    }
+
+    /// A process of its own, killed with the value, that holds a socket it bound to `name` from the
+    /// directory `from`, and is in `now`.
+    struct Holder(std::process::Child);
+
+    impl Holder {
+        fn new(from: &Path, name: &'static str, now: &Path) -> Self {
+            let dir = |path: &Path| CString::new(path.as_os_str().as_bytes()).unwrap();
+            let (from, now) = (dir(from), dir(now));
+            let enter = |dir: &CString| {
+                // SAFETY: a NUL-terminated path the call only reads.
+                match unsafe { libc::chdir(dir.as_ptr()) } {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            };
+            let mut sleep = std::process::Command::new("sleep");
+            sleep.arg("120");
+            // SAFETY: the closure makes system calls and allocates nothing. The copy `dup` makes is
+            // the descriptor the program keeps, since it is not closed by the `exec`.
+            unsafe {
+                sleep.pre_exec(move || {
+                    enter(&from)?;
+                    let socket = UnixListener::bind(name)?;
+                    if libc::dup(socket.as_raw_fd()) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    enter(&now)
+                });
+            }
+            Self(sleep.spawn().expect("a process that holds a socket"))
+        }
+    }
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A socket bound by a relative path is told by the path it is at, found from the directory of
+    /// the process that holds it, which is not the one this process is in. Not told: one that lies
+    /// elsewhere, though the project has a socket of that name nothing listens on, one whose process
+    /// has left the directory it bound it from, and one the table writes as an abstract name.
+    #[test]
+    fn a_socket_bound_by_a_relative_path_is_told_by_where_it_is() {
+        let tmp = TmpDir::new();
+        let root = tmp.path().canonicalize().unwrap();
+        for dir in ["p", "p/sub", "b", "elsewhere"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        let at = |dir: &str| root.join(dir);
+        let holds = |from: &str, name| Holder::new(&at(from), name, &at(from));
+        let _held = [
+            holds("p", "dev.sock"),
+            holds("p", "sub/deep.sock"),
+            holds("p/sub", "../up.sock"),
+            holds("elsewhere", "../b/engine.sock"),
+            holds("elsewhere", "same.sock"),
+            holds("p", "@named.sock"),
+            Holder::new(&at("p"), "left.sock", &at("elsewhere")),
+        ];
+        crate::testutil::leave_stale_socket(&at("p").join("same.sock"));
+
+        let expected = Reached {
+            project: ["dev.sock", "sub/deep.sock", "up.sock"]
+                .map(|name| at("p").join(name))
+                .into(),
+            binds: vec![at("b").join("engine.sock")],
+        };
+        assert_eq!(reached(Some(&at("p")), &[&at("b")], |_| false), expected);
     }
 
     /// The warning names the first of them, counts the rest, and offers what closes each kind.

@@ -436,8 +436,8 @@ fn descriptors(pid: u32) -> Vec<(u32, Option<Held>, String)> {
     .collect()
 }
 
-/// The inodes of the sockets `pid` holds.
-fn socket_inodes(pid: u32) -> BTreeSet<u64> {
+/// The inodes of the sockets `pid` holds, none when its descriptors are not the user's to read.
+pub(super) fn socket_inodes(pid: u32) -> BTreeSet<u64> {
     descriptors(pid)
         .into_iter()
         .filter_map(|(_, held, _)| match held {
@@ -624,13 +624,15 @@ fn parent_pid(pid: u32) -> Option<u32> {
         .filter(|&ppid| ppid != 0)
 }
 
+/// The processes there are, as `/proc` lists them.
+pub(super) fn processes() -> impl Iterator<Item = u32> {
+    let entries = std::fs::read_dir("/proc").into_iter().flatten();
+    entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+}
+
 /// The processes running in the network namespace `net` that hold `object`.
 fn holders_of(object: Held, net: &Path) -> Vec<u32> {
-    let Ok(procs) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    procs
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+    processes()
         .filter(|&pid| net_ns(pid).as_deref() == Some(net))
         .filter(|&pid| {
             descriptors(pid)
