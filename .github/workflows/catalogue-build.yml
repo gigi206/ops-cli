@@ -116,6 +116,20 @@ jobs:
           # What it says is no promise: a runner leaves by more than one address, each with a quota
           # of its own, and a neighbor may spend the rest before the launch asks. So the launch is
           # read as well (`refused_for_quota`).
+
+          # The seconds every wait of this run shares. Each app waiting on its own would outlast the
+          # job, whose end cuts the apps not reached yet and the count of those that failed.
+          waits_left=5400
+          wait_for_quota() {
+            if [ "$1" -gt "$waits_left" ]; then
+              echo "waiting ${1}s would outlast what this run may wait: going on"
+              return 1
+            fi
+            waits_left=$((waits_left - $1))
+            echo "waiting ${1}s"
+            sleep "$1"
+          }
+
           await_github_quota() {
             local left reset pause
             read -r left reset < <(curl -fsS --max-time 20 https://api.github.com/rate_limit \
@@ -123,20 +137,34 @@ jobs:
             if [ "$left" -lt 10 ]; then
               pause=$((reset - $(date +%s) + 5))
               if [ "$pause" -gt 0 ]; then
-                echo "GitHub's anonymous quota is down to $left: waiting ${pause}s for the next hour"
-                sleep "$pause"
+                echo "GitHub's anonymous quota is down to $left until the next hour"
+                wait_for_quota "$pause" || true
               fi
             fi
           }
 
-          # What a launch that never reached the app's command prints.
-          unprovisioned='cannot provision|the sandbox cannot run'
+          # What sbx says of a launch that goes on. Any other line of its own, from one that failed,
+          # is what it stopped on, however it is worded.
+          goes_on='^sbx: (launching app |note: |warning: |equipping |building inline flakes |netns holder unavailable |service |flake |.dbus = true. |egress reports: |.*: (accept error|could not start a connection thread|the Python its environment ))'
+          stopped_on() {
+            grep '^sbx: ' <<<"$1" | grep -vE "$goes_on" | head -n 1
+          }
 
-          # Whether the launch that printed `$1` stopped on a refusal a spent quota gives, in curl's
-          # words or in nix's.
+          # Whether the launch that exited `$1` and printed `$2` never reached the app's command.
+          never_ran() {
+            [ "$1" -ne 0 ] && [ -n "$(stopped_on "$2")" ]
+          }
+
+          # Whether it stopped on a refusal a spent quota gives, in curl's words or in nix's.
           refused_for_quota() {
-            grep -qE "$unprovisioned" <<<"$1" \
-              && grep -qE '(returned error:|HTTP error) (403|429)' <<<"$1"
+            never_ran "$1" "$2" && grep -qE '(returned error:|HTTP error) (403|429)' <<<"$2"
+          }
+
+          # Said as soon as it is known, so that a run cut short has said it.
+          failed=0
+          fail() {
+            failed=$((failed + 1))
+            echo "::error::$1"
           }
 
           sbx="$PWD/target/debug/sbx"
@@ -149,7 +177,6 @@ jobs:
           for f in examples/app/*.toml; do "$sbx" app import "$f" >/dev/null; done
 
           cd "$root/project"
-          failed=()
           checked=0
           for f in "$GITHUB_WORKSPACE"/examples/app/*.toml; do
             app="$(basename "$f" .toml)"
@@ -167,22 +194,24 @@ jobs:
               out="$(timeout 1800 "$sbx" app run "$app" --gui none -- --version 2>&1)" || rc=$?
               echo "$out" | grep -vE '^copying path|^  /nix/store/' | tail -n 40
               echo "::endgroup::"
-              if [ "$attempt" -eq 4 ] || ! refused_for_quota "$out"; then
+              if [ "$attempt" -eq 4 ] || ! refused_for_quota "$rc" "$out"; then
                 break
               fi
               # Long enough for another of the runner's addresses, or a new hour, to answer.
-              echo "$app: refused as a spent quota is, asking again in ten minutes"
-              sleep 600
+              echo "$app: refused as a spent quota is"
+              wait_for_quota 600 || break
             done
-            # A launch that never reached provisioning judges nothing, and is a failure of its own
-            # rather than a package that built.
-            if grep -qE "$unprovisioned" <<<"$out"; then
-              failed+=("$app: $(grep -E "$unprovisioned" <<<"$out" | head -n 1)")
+            # A launch that stopped before the app's command judges nothing, and is a failure of its
+            # own rather than a package that built.
+            if never_ran "$rc" "$out"; then
+              fail "$app: $(stopped_on "$out")"
+            # `timeout`'s own expiry: nothing says how far the launch had gone.
+            elif [ "$rc" -eq 124 ]; then
+              fail "$app: still running after 30 minutes"
             # A command-line agent (no `gui: wayland` in its resolved posture: an `offscreen` app opens
-            # no window either) whose `--version` died on a signal ran a broken binary. `timeout`
-            # reports its own expiry as 124, below this range.
+            # no window either) whose `--version` died on a signal ran a broken binary.
             elif [ "$rc" -ge 128 ] && ! "$sbx" config show --app "$app" 2>/dev/null | grep -qE '^ *gui: *wayland'; then
-              failed+=("$app: \`--version\` died on signal $((rc - 128)) (exit $rc) — the built binary does not start")
+              fail "$app: \`--version\` died on signal $((rc - 128)) (exit $rc) — the built binary does not start"
             fi
             "$sbx" app rm "$app" --purge >/dev/null 2>&1 || true
             "$sbx" gc --all --prune >/dev/null 2>&1 || true
@@ -194,7 +223,7 @@ jobs:
             echo "::error::no shipped app carries a prebuilt package: the selection is broken"
             exit 1
           fi
-          if [ "${#failed[@]}" -gt 0 ]; then
-            printf '::error::%s\n' "${failed[@]}"
+          if [ "$failed" -gt 0 ]; then
+            echo "$failed of them failed, each named above"
             exit 1
           fi
