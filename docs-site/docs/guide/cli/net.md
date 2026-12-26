@@ -288,8 +288,9 @@ Per destination host, how many requests this project's launches **allowed**, **d
 outbound-secret tripwire, a host mismatch). Persist after the session (owner-only);
 recording is on by default (a trusted `[network] stats = false` disables it). A project
 whose path is not UTF-8 text records none, and the command run there says so and exits 1.
-A stat file that cannot be read, or that `--reset` cannot remove, is named on standard error beside
-the answer the others give, and the command exits 1. `--reset` does not combine with `--json`
+A stat file that cannot be read, that does not say which project it counts for, or that `--reset`
+cannot remove, is named on standard error beside the answer the others give, and the command exits
+1. sbx leaves such a file as it is: delete it to do without what it counted. `--reset` does not combine with `--json`
 (exit 2). See [Egress observability](../networking/observability).
 
 ## `sbx net logs`
