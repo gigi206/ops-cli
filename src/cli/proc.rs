@@ -375,9 +375,9 @@ fn proc_rules(args: &[OsString]) -> ExitCode {
     });
     let app_pids: ScopeFilter = parsed.app.as_deref().map(|n| pids_of_app(&sessions, n));
     let mut rows: Vec<LiveRule> = Vec::new();
-    // A session with no exec supervisor has no socket to connect to and holds no rule; one that was
-    // reached and did not answer in full may hold some, so it is named rather than left out.
-    let mut unanswered = false;
+    // A session that decides no exec holds no rule; one that could not be read may hold some, so it
+    // is named rather than left out.
+    let mut unread = false;
     for s in sessions {
         let pid = s.pid;
         if !in_scope(pid, &project_pids, &app_pids) {
@@ -388,14 +388,14 @@ fn proc_rules(args: &[OsString]) -> ExitCode {
             Ok(overlay) => {
                 rows.extend(overlay.into_iter().map(|rule| (pid, rule)));
             }
-            Err(e) if sandbox::lens::unanswered(&e) => {
-                crate::cli::warn_unanswered("proc rules", pid, &e, "its rules are not listed");
-                unanswered = true;
+            Err(e) if sandbox::proc_control::decides_nothing(&e) => {}
+            Err(e) => {
+                crate::cli::warn_unread("proc rules", pid, &e, "its rules are not listed");
+                unread = true;
             }
-            Err(_) => {}
         }
     }
-    let listed = if unanswered {
+    let listed = if unread {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -408,7 +408,7 @@ fn proc_rules(args: &[OsString]) -> ExitCode {
         return listed;
     }
     if rows.is_empty() {
-        if !unanswered {
+        if !unread {
             outln!("no live session rules");
         }
         return listed;
@@ -476,28 +476,23 @@ fn proc_pending_list(args: &[OsString]) -> ExitCode {
         Ok(s) => s,
         Err(code) => return code,
     };
-    // Read once, for both renderings. A session with no exec supervisor has no socket to connect
-    // to and parks nothing; one that was reached and did not answer in full may hold parked execs,
-    // so it is named rather than read as holding none.
+    // Read once, for both renderings. A session that decides no exec parks nothing; one that could
+    // not be read may hold parked execs, so it is named rather than read as holding none.
     let mut parked: Vec<(u32, sandbox::proc_control::ParkedView)> = Vec::new();
-    let mut unanswered = false;
+    let mut unread = false;
     for s in &sessions {
         let socket = sandbox::proc_control::proc_control_socket(layout.data_dir(), s.pid);
         match sandbox::proc_control::read_pending(&socket) {
             Ok(rows) => parked.extend(rows.into_iter().map(|p| (s.pid, p))),
-            Err(e) if sandbox::lens::unanswered(&e) => {
-                crate::cli::warn_unanswered(
-                    "proc pending",
-                    s.pid,
-                    &e,
-                    "what it has parked is not listed",
-                );
-                unanswered = true;
+            Err(e) if sandbox::proc_control::decides_nothing(&e) => {}
+            Err(e) => {
+                let missing = "what it has parked is not listed";
+                crate::cli::warn_unread("proc pending", s.pid, &e, missing);
+                unread = true;
             }
-            Err(_) => {}
         }
     }
-    let listed = if unanswered {
+    let listed = if unread {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -530,7 +525,7 @@ fn proc_pending_list(args: &[OsString]) -> ExitCode {
     if parked.is_empty() {
         // Said only when every session in reach answered: with one unread, "nothing is parked" is
         // a claim this listing cannot make, and the warning above says why.
-        if !unanswered {
+        if !unread {
             outln!("{dim}no exec is parked awaiting a decision.{r}");
         }
         return listed;

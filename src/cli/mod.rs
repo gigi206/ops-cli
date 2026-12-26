@@ -160,6 +160,19 @@ pub(crate) fn warn_unanswered(verb: &str, pid: u32, e: &std::io::Error, missing:
     ));
 }
 
+/// Say that a listing across sessions could not read what `pid` holds, whether the session was
+/// reached and did not answer in full ([`warn_unanswered`]) or could not be asked at all. The rest is
+/// that function's.
+pub(crate) fn warn_unread(verb: &str, pid: u32, e: &std::io::Error, missing: &str) {
+    if crate::sandbox::lens::unanswered(e) {
+        warn_unanswered(verb, pid, e, missing);
+    } else {
+        crate::diag::warn(&format!(
+            "{verb}: session {pid} could not be read ({e}), so {missing}"
+        ));
+    }
+}
+
 /// What a `--follow` has already said about the reads that did not answer in full, so it names one
 /// each time it stops answering and stays quiet while it goes on not answering.
 ///

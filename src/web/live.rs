@@ -27,7 +27,7 @@ use crate::sandbox::given::Held;
 use crate::sandbox::proc_control::{self, proc_control_socket};
 use crate::sandbox::proc_enforce::ASK_TIMEOUT;
 use crate::sandbox::proclearn::rule_naming;
-use crate::sandbox::{self, ProcGranularity, control, lens, task_control};
+use crate::sandbox::{self, ProcGranularity, control, task_control};
 use crate::session::{Registry, Session, StopOutcome};
 use crate::{diag, observe};
 
@@ -178,7 +178,7 @@ pub(super) fn now(data_dir: Option<&Path>) -> Answer {
                 })
             })),
             // No program is ever parked there: the session decides none, or has ended.
-            (Err(e), Some(_)) if !lens::unanswered(&e) => {}
+            (Err(e), Some(_)) if proc_control::decides_nothing(&e) => {}
             (Err(e), None) if control::session_gone(&e) => {}
             (Err(e), _) => {
                 unread.insert(*pid, silence(&e));
@@ -256,7 +256,7 @@ pub(super) fn inside(data_dir: &Path, args: &OnSession) -> Answer {
     let mut rules = Vec::new();
     let mut unread = Vec::new();
     let mut missing = |e: io::Error| {
-        if lens::unanswered(&e) {
+        if !proc_control::decides_nothing(&e) {
             unread.push(silence(&e));
         }
     };
@@ -1620,6 +1620,29 @@ pub(super) mod tests {
         assert_eq!(now["unread"].as_array().unwrap().len(), 1);
         assert_eq!(now["unread"][0]["session"], silent);
         assert_eq!(now["unread"][0]["why"], "no answer in time");
+    }
+
+    /// A session that cannot be asked is not one with nothing parked and no rule. A socket of
+    /// another kind stands in for one that is refused before anything is sent.
+    #[test]
+    fn a_session_that_cannot_be_asked_is_named() {
+        let data = TmpDir::new();
+        let me = registered(data.path(), Path::new("/work/shop"));
+        let socket = proc_control_socket(data.path(), me.pid);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let _other = std::os::unix::net::UnixDatagram::bind(&socket).unwrap();
+        let Ok(now) = now(Some(data.path())) else {
+            panic!("the sessions are listed");
+        };
+        assert_eq!(now["unread"][0]["session"], me.pid, "{now}");
+        let session = OnSession {
+            pid: me.pid,
+            start: me.start_ticks.to_string(),
+        };
+        let Ok(found) = inside(data.path(), &session) else {
+            panic!("a live session is looked into");
+        };
+        assert_eq!(found["unread"].as_array().unwrap().len(), 1, "{found}");
     }
 
     /// What is known of a session without asking it is what shows that it is stuck, and is not

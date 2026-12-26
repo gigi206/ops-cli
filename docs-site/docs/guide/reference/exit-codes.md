@@ -80,8 +80,10 @@ pending`, `sbx proc rules`, `sbx net pending`, `sbx net rules --source session` 
 The answer was cut short, the session closed the connection without reading the request (what it
 does to a reader it refuses, at its connection ceiling or its peer check), or it did not answer in
 time. Such a listing never says there is nothing to show, since that would read as a session
-holding nothing. A session that cannot be connected to at all has gone, or never ran that plane,
-and is not named.
+holding nothing. A session with no control socket, or with one nothing serves any more, has gone or
+never ran that plane, and is not named. `sbx proc pending`, `sbx proc rules` and
+`sbx net rules --source session` also name, and exit 1 for, one whose socket is there and refuses
+them for another reason.
 
 A listing narrowed to the current project or to an app with `-a` learns which sessions those are
 from the session registry, and one that cannot read the registry says so and exits 1 rather than

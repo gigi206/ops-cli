@@ -360,6 +360,17 @@ pub(crate) fn read_pending_within(socket: &Path, timeout: Duration) -> io::Resul
     Ok(out)
 }
 
+/// Whether a read of one session's plane failed because no exec is decided there, so nothing is
+/// parked and no rule is loaded: the session stood no plane up or has ended
+/// ([`super::control::session_gone`]), or it only observes and refused the verb
+/// ([`super::reply::refused`]).
+///
+/// Any other error leaves what the session holds unknown, and a listing that passed over it would
+/// show a session it could not read as one holding nothing.
+pub(crate) fn decides_nothing(e: &io::Error) -> bool {
+    super::control::session_gone(e) || e.kind() == io::ErrorKind::InvalidData
+}
+
 /// Decide one parked `execve` by its notification id (`ALLOW <id>` / `DENY <id>`). Returns the exec
 /// path that was decided, or `None` if the session holds no such id (already answered / timed out).
 ///
@@ -983,7 +994,7 @@ mod tests {
             match read(&socket) {
                 Ok(()) => panic!("{verb}: an observing session's refusal read as an answer"),
                 Err(e) => {
-                    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{verb}: {e}");
+                    assert!(decides_nothing(&e), "{verb}: {e}");
                     assert!(
                         !crate::sandbox::reply::unanswered(&e),
                         "{verb}: a refusal is not a cut"

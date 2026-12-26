@@ -287,6 +287,48 @@ fn proc_live_ends_with_its_session_though_the_pid_lingers() {
     );
 }
 
+/// The two listings across sessions name one they could not ask and exit 1, as `sbx net rules`
+/// does: passed over, it reads as one that parks nothing and holds no rule. A socket of another kind
+/// stands in for a session refused before anything is sent. One that has none, or left it behind,
+/// decides no exec and is passed over.
+#[test]
+fn the_listings_name_a_session_they_could_not_ask() {
+    let (data, proj) = (TmpDir::new("p"), TmpDir::new("p"));
+    let pid = std::process::id();
+    common::write_session_record(data.path(), pid, "project", proj.path());
+    let dir = data.path().join("sbx").join("proc");
+    std::fs::create_dir_all(&dir).expect("the control directory");
+    let socket = dir.join(format!("control-{pid}.sock"));
+    let listings = [
+        (["proc", "rules"], "its rules are not listed"),
+        (["proc", "pending"], "what it has parked is not listed"),
+    ];
+    let quiet = |shape: &str| {
+        for (args, _) in listings {
+            let out = sbx(&args, data.path(), proj.path());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{shape}, {args:?}: {stderr}");
+            assert!(!stderr.contains("could not"), "{shape}, {args:?}: {stderr}");
+        }
+    };
+    quiet("no socket");
+    drop(std::os::unix::net::UnixListener::bind(&socket).expect("a session's socket"));
+    quiet("a socket left behind");
+    std::fs::remove_file(&socket).expect("the socket left behind");
+
+    let _other = std::os::unix::net::UnixDatagram::bind(&socket).expect("a socket of another kind");
+    for (args, missing) in listings {
+        let out = sbx(&args, data.path(), proj.path());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("session {pid} could not be read"))
+                && stderr.contains(missing),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 /// `sbx proc deny --session` passes over a session that only observes: it applies no `[proc]`
 /// rule, so there is nothing to load the rule into, and it is not named as having refused it. The
 /// session is a stand-in answering the load as an observing session does.
