@@ -145,6 +145,89 @@ fn run_detach_without_a_command_is_a_usage_error() {
     assert!(stderr.contains("needs a command"), "got: {stderr}");
 }
 
+/// Nothing a cage can read shows the environment `sbx` was started with, where a person keeps the
+/// credentials an `env://` source names.
+///
+/// `--clearenv` empties what the command inherits, and no more: bubblewrap stays the first process
+/// of the cage's pid namespace, and `/proc/1/environ` keeps what bubblewrap itself was started
+/// with. So every process of the cage is read, not the command's own variables alone. One launch
+/// per way the cage's program is started: behind the holder of a filtered network, straight on the
+/// host's network, and under the pty supervisor. Each is made twice: in its resource scope, where
+/// not even what the scope's launcher is handed is left, and as on a host with no service manager,
+/// where no step stands between `sbx` and what it starts.
+///
+/// A failure prints names and never a value: the environment under test is whoever runs the suite's.
+#[test]
+fn no_process_of_a_cage_shows_the_environment_sbx_was_started_with() {
+    const READ: &str = "cat /proc/1/comm; echo '<first>'; cat /proc/1/environ && echo '</first>'; \
+                        cat /proc/[0-9]*/environ";
+    let names = |environ: &str| -> Vec<String> {
+        environ
+            .split('\0')
+            .filter_map(|entry| Some(entry.trim().split_once('=')?.0.to_string()))
+            .collect()
+    };
+    let project = TmpDir::prefixed("r", "environ-proj");
+    let data = TmpDir::prefixed("r", "environ-data");
+    probe_or_skip!(
+        "the launcher's environment",
+        run_in(project.path(), data.path(), &["true"])
+    );
+
+    let shapes: [(&str, &[&str], bool); 3] = [
+        ("a filtered network", &[], false),
+        (
+            "the host's network",
+            &["--config", "network=\"shared\""],
+            false,
+        ),
+        ("a terminal", &[], true),
+    ];
+    for (shape, options, terminal, scoped) in shapes
+        .iter()
+        .flat_map(|&(s, o, t)| [(s, o, t, true), (s, o, t, false)])
+    {
+        let shape = format!("{shape}, {}", if scoped { "scoped" } else { "no manager" });
+        let mut launch = sbx();
+        launch
+            .arg("run")
+            .args(options)
+            .args(["--env", "SBX_TEST_IN_CAGE=1", "--", "sh", "-c", READ])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .env("SBX_TEST_ON_HOST", "1");
+        if !scoped {
+            launch.env_remove("XDG_RUNTIME_DIR");
+        }
+        let (code, out) = if terminal {
+            on_a_terminal(launch, std::time::Duration::from_secs(120))
+        } else {
+            let out = launch.output().expect("spawn sbx run");
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        };
+        assert_eq!(code, Some(0), "{shape}: every environment is read");
+        let (comm, rest) = out.split_once("<first>").expect("the first marker");
+        let (first, all) = rest.split_once("</first>").expect("the second marker");
+        assert!(comm.contains("bwrap"), "{shape}: the first process: {comm}");
+        assert!(
+            names(all).iter().any(|name| name == "SBX_TEST_IN_CAGE"),
+            "{shape}: the read shows what a process of the cage does hold"
+        );
+        assert!(
+            !names(all).iter().any(|name| name == "SBX_TEST_ON_HOST"),
+            "{shape}: a variable of the host is read in the cage"
+        );
+        assert_eq!(
+            names(first),
+            Vec::<String>::new(),
+            "{shape}: bubblewrap was started with variables of the host"
+        );
+    }
+}
+
 #[test]
 fn run_executes_commands_in_a_hermetic_sandbox() {
     let project = TmpDir::prefixed("r", "proj");

@@ -247,6 +247,12 @@ credential `sbx` resolved for a [declared operation](../cli/task), a plugin's
 hard-coded there has exactly the same exposure as a resolved one, so it gets exactly
 the same treatment.
 
+Your own shell's variables stay out of the cage too, the tokens exported there included: no
+process of the cage is started with them, bubblewrap itself among them, so the agent does not
+find them in `/proc/<pid>/environ` either. The
+[enforcement stack](enforcement#the-environment-is-loaded-off-the-argument-list) says how, and
+names the few harmless variables a launcher can leave there.
+
 What remains in the argument list is the mount layout and the command itself. A
 command's own text is unavoidably an argument: it is what the cage is asked to run, so **do not put a secret in a command line**; declare it as a credential and read it
 from the environment.

@@ -1417,7 +1417,7 @@ fn caged_command(
     held: fs::File,
     spec: &super::spec::SandboxSpec,
 ) -> io::Result<std::process::Command> {
-    let mut cage = super::argv::compose(engine.bwrap, spec)?.wrapped(|bwrap, argv| {
+    let mut cage = super::argv::compose(engine.bwrap, spec)?.limited(|bwrap, argv| {
         super::cgroup::wrap(
             bwrap,
             argv,

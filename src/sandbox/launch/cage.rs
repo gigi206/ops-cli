@@ -22,6 +22,7 @@
 
 use super::equip::{MISE_BEFORE_MARKER, MISE_STATE_MARKER};
 use super::*;
+use crate::sandbox::argv::ForkParts;
 use crate::sandbox::cagewait::drain_capped;
 use crate::sandbox::cgroup::MemoryWatch;
 use crate::sandbox::maskkeeper::MaskKeeper;
@@ -545,8 +546,8 @@ fn cage_command_with(
     // The launch's own decision when it took one, so the cage carries the limits its contract
     // names; otherwise the one `wrap` takes here.
     Ok(match &spec.limit_scope {
-        Some(scope) => cage.wrapped(|program, args| scope.wrap(program, args, &spec.cage_slug)),
-        None => cage.wrapped(|program, args| {
+        Some(scope) => cage.limited(|program, args| scope.wrap(program, args, &spec.cage_slug)),
+        None => cage.limited(|program, args| {
             crate::sandbox::cgroup::wrap(program, args, limits, &spec.cage_slug)
         }),
     })
@@ -575,7 +576,7 @@ pub(in crate::sandbox) fn bwrap_binds_descriptors(bwrap: &Path) -> bool {
 }
 
 /// What the pty child exits with when the cage could not be entered at all — the descriptors could
-/// not be made inheritable, the terminal could not be taken, or the `execv` failed.
+/// not be made inheritable, the terminal could not be taken, or the `execve` failed.
 ///
 /// Deliberately **not** `126` or `127`. Those two are the shell convention for answers the cage
 /// itself gives about the program it was asked to run ("found but not executable", "not found"),
@@ -637,20 +638,32 @@ pub(super) fn supervise(
     // here so the child inherits their descriptors. `cage` holds them through `pump`, so bwrap can
     // still read them after the exec.
     let cage = cage_command_with(bwrap, spec, limits, status).map_err(PtyFailure::BeforeFork)?;
-    // `inherit` is recorded before the fork, for the child to clear between `fork` and `execv`. The
+    // `inherit` is recorded before the fork, for the child to clear between `fork` and `execve`. The
     // parent keeps its copies close-on-exec, so nothing else this process launches inherits them —
     // see [`crate::sandbox::memfd::write`] for what that window cost.
-    let (program, full_argv, inherit) = cage.fork_parts();
+    let ForkParts {
+        program,
+        args,
+        inherit,
+        environment,
+    } = cage.fork_parts();
     let program_c = cstring(program.as_os_str().as_bytes()).map_err(PtyFailure::BeforeFork)?;
     let mut argv_owned = vec![program_c.clone()];
-    for arg in full_argv {
+    for arg in args {
         argv_owned.push(cstring(arg.as_bytes()).map_err(PtyFailure::BeforeFork)?);
     }
     let mut argv: Vec<*const libc::c_char> = argv_owned.iter().map(|c| c.as_ptr()).collect();
     argv.push(std::ptr::null());
+    let mut envp_owned = Vec::with_capacity(environment.len());
+    for (name, value) in environment {
+        let entry = [name.as_bytes(), b"=", value.as_bytes()].concat();
+        envp_owned.push(cstring(&entry).map_err(PtyFailure::BeforeFork)?);
+    }
+    let mut envp: Vec<*const libc::c_char> = envp_owned.iter().map(|c| c.as_ptr()).collect();
+    envp.push(std::ptr::null());
 
-    // The child of the fork below: it calls only async-signal-safe functions (`login_tty`, `execv`,
-    // `_exit`) on the prebuilt argv, and never returns.
+    // The child of the fork below: it calls only async-signal-safe functions (`login_tty`,
+    // `execve`, `_exit`) on the prebuilt argv and environment, and never returns.
     //
     // What it exits with when it cannot get there is [`CAGE_NEVER_STARTED`] rather than the `127`
     // this used: `supervise` carries the child's status out as the launch's own, so `127` reached
@@ -666,18 +679,19 @@ pub(super) fn supervise(
             unsafe { libc::_exit(CAGE_NEVER_STARTED) };
         }
         // SAFETY: this runs between `fork` and `exec` in `fork_with_pty`'s child, so it may call
-        // only async-signal-safe code: `login_tty`, `execv` and `_exit` are raw syscalls, and
-        // `program_c` and `argv` were built before the fork and moved into the closure, so nothing
-        // here allocates.
+        // only async-signal-safe code: `login_tty`, `execve` and `_exit` are raw syscalls, and
+        // `program_c`, `argv` and `envp` were built before the fork and moved into the closure, so
+        // nothing here allocates. `argv_owned` and `envp_owned` own what the two lists point at,
+        // and live until this function returns.
         unsafe {
             // login_tty: setsid + make the slave our controlling terminal + dup it onto
             // stdin/out/err. This is what gives the sandbox a controlling terminal (and thus job
             // control).
             if libc::login_tty(slave) == 0 {
                 crate::sandbox::memfd::default_signals_across_exec();
-                libc::execv(program_c.as_ptr(), argv.as_ptr());
+                libc::execve(program_c.as_ptr(), argv.as_ptr(), envp.as_ptr());
             }
-            // only reached if login_tty or execv failed
+            // only reached if login_tty or execve failed
             libc::_exit(CAGE_NEVER_STARTED)
         }
     };

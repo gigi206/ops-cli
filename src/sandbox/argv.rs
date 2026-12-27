@@ -139,8 +139,17 @@ pub(crate) fn compose_with(
         program: bwrap.to_path_buf(),
         args: full,
         files: held,
+        scoped: false,
     })
 }
+
+/// The variables of this process the launcher of a cage's resource scope is started with, and the
+/// only ones: what `systemd-run --user` finds the person's service manager by.
+///
+/// Neither is a credential. A session's cage is started through a step that hands neither on (the
+/// module header of `proc-shim/src/cgroup_leaf.rs`). A cage beside it (a task's, a plugin's, an
+/// install's) has no such step, and its bubblewrap receives both.
+const SCOPE_LAUNCHER_ENV: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 
 /// A cage's launch command before it is a process: the program, its argument list, and the
 /// descriptors that list names by number (the compiled seccomp filters, the cage's environment,
@@ -161,6 +170,11 @@ pub(crate) fn compose_with(
 ///   written by hand. The value it borrows from holds the descriptors, so that caller keeps it
 ///   until its child has exec'd.
 ///
+/// Each of the three also starts the program without this process's environment
+/// ([`CageCommand::environment`]). bubblewrap is the first process of the cage it builds, so
+/// `/proc/1/environ` shows the cage whatever bubblewrap was started with, and `--clearenv` does not
+/// change that: it empties what the cage's command inherits, never what bubblewrap received.
+///
 /// What this does **not** check: that the list carries the filters and the resource scope its
 /// launch owes, which the guard in this module's tests does, and that a number a caller wrote into
 /// an argument list is among the descriptors held here. Four such numbers exist: the proxy's
@@ -171,13 +185,25 @@ pub(crate) struct CageCommand {
     program: PathBuf,
     args: Vec<OsString>,
     files: Vec<File>,
+    /// Whether the program is the launcher of a resource scope ([`CageCommand::limited`]).
+    scoped: bool,
+}
+
+/// What the pty supervisor's fork starts a cage from: see [`CageCommand::fork_parts`].
+pub(in crate::sandbox) struct ForkParts<'a> {
+    pub(in crate::sandbox) program: &'a Path,
+    pub(in crate::sandbox) args: &'a [OsString],
+    /// The numbers the child clears close-on-exec on.
+    pub(in crate::sandbox) inherit: Vec<libc::c_int>,
+    /// The whole environment the program is started with, as [`CageCommand::environment`] gives it.
+    pub(in crate::sandbox) environment: Vec<(&'static str, OsString)>,
 }
 
 impl CageCommand {
-    /// The same command behind a wrapper that rewrites what is executed first: the netns holder,
-    /// the resource scope. `wrap` is handed the program and its arguments and never sees the
-    /// descriptors, which are the same after it, since a wrapper changes what runs bwrap and never
-    /// what bwrap reads.
+    /// The same command behind a wrapper that rewrites what is executed first: the netns holder, or
+    /// the resource scope through [`Self::limited`]. `wrap` is handed the program and its arguments
+    /// and never sees the descriptors, which are the same after it, since a wrapper changes what
+    /// runs bwrap and never what bwrap reads.
     pub(crate) fn wrapped(
         self,
         wrap: impl FnOnce(&Path, Vec<OsString>) -> (PathBuf, Vec<OsString>),
@@ -187,7 +213,41 @@ impl CageCommand {
             program,
             args,
             files: self.files,
+            scoped: self.scoped,
         }
+    }
+
+    /// [`Self::wrapped`] in a resource scope, whose launcher is started with
+    /// [`SCOPE_LAUNCHER_ENV`]. A host that can place no scope has `wrap` hand the program back as it
+    /// was, and the command stays as it was too.
+    pub(crate) fn limited(
+        self,
+        wrap: impl FnOnce(&Path, Vec<OsString>) -> (PathBuf, Vec<OsString>),
+    ) -> Self {
+        let unlimited = self.program.clone();
+        let mut cage = self.wrapped(wrap);
+        cage.scoped |= cage.program != unlimited;
+        cage
+    }
+
+    /// The whole environment the program is started with: [`SCOPE_LAUNCHER_ENV`] for the launcher
+    /// of a resource scope, and nothing for any other.
+    fn environment(&self) -> Vec<(&'static str, OsString)> {
+        if !self.scoped {
+            return Vec::new();
+        }
+        SCOPE_LAUNCHER_ENV
+            .into_iter()
+            .filter_map(|name| Some((name, std::env::var_os(name)?)))
+            .collect()
+    }
+
+    /// The program and its arguments, started with [`Self::environment`] and nothing else, and the
+    /// descriptors its exec is still to be handed.
+    fn started_alone(self) -> (std::process::Command, Vec<File>) {
+        let mut command = std::process::Command::new(&self.program);
+        command.env_clear().envs(self.environment()).args(self.args);
+        (command, self.files)
     }
 
     /// Hand the cage one more descriptor, one its argument list already names by number: the
@@ -201,9 +261,8 @@ impl CageCommand {
     /// and its exec inherits them while no other does ([`super::memfd::inherit_across_exec`]). Once
     /// it has spawned, dropping it closes this process's copies.
     pub(crate) fn into_command(self) -> std::process::Command {
-        let mut command = std::process::Command::new(self.program);
-        command.args(self.args);
-        super::memfd::inherit_across_exec(&mut command, self.files);
+        let (mut command, files) = self.started_alone();
+        super::memfd::inherit_across_exec(&mut command, files);
         command
     }
 
@@ -211,18 +270,20 @@ impl CageCommand {
     /// netns holder does: every descriptor past the standard three is marked close-on-exec in the
     /// child before these are cleared ([`super::memfd::inherit_only`]).
     pub(crate) fn into_command_alone(self) -> std::process::Command {
-        let mut command = std::process::Command::new(self.program);
-        command.args(self.args);
-        super::memfd::inherit_only(&mut command, self.files);
+        let (mut command, files) = self.started_alone();
+        super::memfd::inherit_only(&mut command, files);
         command
     }
 
-    /// The program, its arguments, and the numbers its child clears close-on-exec on, for a fork
-    /// that cannot go through `Command`: the pty supervisor's. Borrowed, so the descriptors stay
-    /// open for as long as the caller holds this command.
-    pub(in crate::sandbox) fn fork_parts(&self) -> (&Path, &[OsString], Vec<libc::c_int>) {
-        let fds = self.files.iter().map(AsRawFd::as_raw_fd).collect();
-        (&self.program, &self.args, fds)
+    /// What a fork that cannot go through `Command`, the pty supervisor's, starts the cage from.
+    /// Borrowed, so the descriptors stay open for as long as the caller holds this command.
+    pub(in crate::sandbox) fn fork_parts(&self) -> ForkParts<'_> {
+        ForkParts {
+            program: &self.program,
+            args: &self.args,
+            inherit: self.files.iter().map(AsRawFd::as_raw_fd).collect(),
+            environment: self.environment(),
+        }
     }
 
     /// The argument list, for a test that asserts on it.
@@ -1091,6 +1152,92 @@ mod tests {
         assert!(token < path, "{carried:?}");
     }
 
+    /// Whichever way out a cage takes, what starts it holds none of this process's variables, and
+    /// at most the two the launcher of its resource scope needs. The first process of the cage
+    /// shows the cage its own `environ`, so a way out that hands this process's on publishes it to
+    /// the agent.
+    ///
+    /// Names are compared and never values: the environment is whoever runs the suite's.
+    #[test]
+    fn every_way_out_leaves_this_process_s_environment_behind() {
+        let Some(cat) = crate::pathfind::find_on_path("cat") else {
+            skip_incapable!("skipping the ways out of a cage command: no cat on PATH");
+            return;
+        };
+        // The same program under another spelling, for a wrapper laid over one that is `cat` already.
+        let env_cat = Path::new("/proc/self/root").join(cat.strip_prefix("/").unwrap_or(&cat));
+        let here = |name: &str| std::env::var_os(name).is_some();
+        assert!(
+            std::env::vars_os()
+                .any(|(name, _)| !SCOPE_LAUNCHER_ENV.iter().any(|kept| name == *kept)),
+            "this process holds a variable a cage must not be shown"
+        );
+        let kept: Vec<String> = SCOPE_LAUNCHER_ENV
+            .into_iter()
+            .filter(|name| here(name))
+            .map(String::from)
+            .collect();
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names
+        };
+        // What the started program reads as its own environment.
+        let ran = |mut command: std::process::Command| -> Vec<String> {
+            let out = command.output().expect("run cat");
+            assert!(out.status.success(), "cat read its own environment");
+            String::from_utf8_lossy(&out.stdout)
+                .split('\0')
+                .filter_map(|entry| Some(entry.split_once('=')?.0.to_string()))
+                .collect()
+        };
+        let cage = |program: &Path| CageCommand {
+            program: program.to_path_buf(),
+            args: vec![lit("/proc/self/environ")],
+            files: Vec::new(),
+            scoped: false,
+        };
+        let bwrap = Path::new("/nonexistent/bwrap");
+        let straight = || cage(&cat);
+        let held = || cage(bwrap).wrapped(|_, args| (cat.clone(), args));
+        let scoped = || cage(bwrap).limited(|_, args| (cat.clone(), args));
+        let held_and_scoped = || held().limited(|_, args| (env_cat.clone(), args));
+        let unlimited = || cage(&cat).limited(|program, args| (program.to_path_buf(), args));
+
+        for (what, made, expected) in [
+            (
+                "bubblewrap itself",
+                &straight as &dyn Fn() -> CageCommand,
+                Vec::new(),
+            ),
+            ("the netns holder", &held, Vec::new()),
+            ("a resource scope", &scoped, sorted(kept.clone())),
+            ("a scope around the holder", &held_and_scoped, sorted(kept)),
+            ("a host that places no scope", &unlimited, Vec::new()),
+        ] {
+            assert_eq!(
+                sorted(ran(made().into_command())),
+                expected,
+                "{what}: a spawn"
+            );
+            assert_eq!(
+                sorted(ran(made().into_command_alone())),
+                expected,
+                "{what}: a spawn that passes no other descriptor on"
+            );
+            let forked = made()
+                .fork_parts()
+                .environment
+                .into_iter()
+                .map(|(name, _)| name.to_string())
+                .collect();
+            assert_eq!(
+                sorted(forked),
+                expected,
+                "{what}: the pty supervisor's fork"
+            );
+        }
+    }
+
     /// A cage that sets nothing needs no descriptor, and says nothing about one.
     #[test]
     fn a_cage_with_no_environment_names_no_descriptor() {
@@ -1697,7 +1844,10 @@ mod tests {
             let honoured = if RUNS_THE_SHARED_LAUNCH_COMMAND.contains(&relative.as_str()) {
                 calls("cage_command(")
             } else if SPAWNS_THE_COMPOSED_LIST_IN_A_SCOPE.contains(&relative.as_str()) {
-                composes && calls("cgroup::wrap(")
+                // The scope is entered through `limited`, which hands its launcher the variables it
+                // finds the service manager by. Entered through `wrapped`, the launcher is started
+                // with none of them and refuses, so the cage never starts.
+                composes && calls("cgroup::wrap(") && calls("limited(") && !calls("wrapped(")
             } else if SPAWNS_THE_COMPOSED_LIST.contains(&relative.as_str()) {
                 composes
             } else if HANDS_THE_PATH_ON.contains(&relative.as_str()) {
@@ -1740,7 +1890,7 @@ mod tests {
         assert!(
             owes.is_empty(),
             "these start a cage without the mandatory seccomp filters, without the resource scope \
-             their kind owes, or read the list and spawn from it: {owes:?}"
+             their kind owes entered through `limited`, or read the list and spawn from it: {owes:?}"
         );
     }
 

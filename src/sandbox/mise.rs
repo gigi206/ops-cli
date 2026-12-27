@@ -152,7 +152,7 @@ fn command(
     // Then the resource scope. The launcher exec-chains into bwrap, so the descriptors the command
     // holds still reach it.
     Ok(super::argv::compose(bwrap, &spec)?
-        .wrapped(|bwrap, argv| super::cgroup::wrap(bwrap, argv, limits, slug)))
+        .limited(|bwrap, argv| super::cgroup::wrap(bwrap, argv, limits, slug)))
 }
 
 /// Resolve a trusted project's mise `[env]` into sandbox environment variables.

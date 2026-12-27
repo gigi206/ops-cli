@@ -14,6 +14,12 @@
 //! enabled, so its own view carries no limit file at all, while the scope above it — outside every
 //! view the cage can mount — still bounds it, its processes included.
 //!
+//! ## Why the command starts with no environment
+//!
+//! This step is started with the variables `systemd-run` finds the user's service manager by, and
+//! with those it adds. bubblewrap reads none of them, and stays the first process of the cage, whose
+//! `/proc/1/environ` shows the cage what bubblewrap was started with. So nothing is handed on.
+//!
 //! ## Best-effort
 //!
 //! Resource limits never decide whether a cage starts. A move that fails is reported and the
@@ -109,7 +115,7 @@ fn enter_leaf(cgroup_file: &Path, cgroupfs: &Path) -> io::Result<()> {
     std::fs::write(leaf.join("cgroup.procs"), std::process::id().to_string())
 }
 
-/// `execv` the command, replacing this process. Returns only on failure.
+/// `execve` the command with an empty environment, replacing this process. Returns only on failure.
 fn exec(command: &[OsString]) -> ! {
     let args: Vec<CString> = command
         .iter()
@@ -121,10 +127,11 @@ fn exec(command: &[OsString]) -> ! {
     }
     let mut ptrs: Vec<*const libc::c_char> = args.iter().map(|c| c.as_ptr()).collect();
     ptrs.push(std::ptr::null());
+    let nothing: [*const libc::c_char; 1] = [std::ptr::null()];
     // SAFETY: `args` holds `args.len() >= 1` NUL-terminated strings (the usage check requires a
-    // program), `ptrs` points into them and ends with a null pointer, and both outlive the call,
-    // which returns only on failure.
-    unsafe { libc::execv(args[0].as_ptr(), ptrs.as_ptr()) };
+    // program), `ptrs` points into them and ends with a null pointer as the empty environment does,
+    // and all three outlive the call, which returns only on failure.
+    unsafe { libc::execve(args[0].as_ptr(), ptrs.as_ptr(), nothing.as_ptr()) };
     say(&format!(
         "cannot execute {}: {}",
         command[0].to_string_lossy(),

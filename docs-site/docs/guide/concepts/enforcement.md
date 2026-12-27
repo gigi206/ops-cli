@@ -70,7 +70,9 @@ there is no setuid binary to attack. The hardening flags below are emitted
   the namespace.
 - **`--die-with-parent`**: the cage cannot outlive its supervisor (see the note
   below for the one launch that has no supervisor to outlive).
-- **`--clearenv`**: the environment is rebuilt from empty, not inherited.
+- **`--clearenv`**: the environment is rebuilt from empty, not inherited. bubblewrap itself is
+  started without yours as well (see
+  [below](#the-environment-is-loaded-off-the-argument-list)).
 - **`--new-session`**: a fresh session, which blocks terminal-input injection
   (`TIOCSTI`) at the source.
 
@@ -272,6 +274,18 @@ a name or a value containing a NUL byte is **refused** at the descriptor-write s
 argument and turn what follows it into further bwrap arguments: `--bind /home /home`
 written by whoever supplied the value). Removing the byte would change the secret;
 not launching is the correct outcome.
+
+**bubblewrap is started without your environment.** It stays the first process of the cage, so
+the agent can read `/proc/1/environ`, and that file keeps what bubblewrap was started with
+whatever `--clearenv` does: the flag empties what the *command* inherits. `sbx` therefore starts
+every cage from an empty environment. The launcher of the [resource
+scope](#cgroup-v2-resource-limits-anti-dos) is handed two names, `XDG_RUNTIME_DIR` and
+`DBUS_SESSION_BUS_ADDRESS`, which is how it finds your service manager, and the step between it
+and a session's bubblewrap drops them. That step is absent from the cages beside the session's
+(a [declared task](../tasks/), a plugin's resolver, a package install), and from a session whose
+data directory is mounted `noexec`: there bubblewrap keeps those two and the unit's
+`INVOCATION_ID`, none of them a credential. A test reads the environment of every process of a
+session's cage and finds nothing of the host in it.
 
 This is the only documented mode: `--clearenv` is always emitted, the cage's
 environment is rebuilt from nothing on the descriptor, and the credentials, when

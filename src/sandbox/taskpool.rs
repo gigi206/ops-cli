@@ -836,7 +836,7 @@ fn run(
     slug: &str,
 ) -> io::Result<InstallRun> {
     let mut command = super::argv::compose(bwrap, spec)?
-        .wrapped(|bwrap, argv| super::cgroup::wrap(bwrap, argv, limits, slug))
+        .limited(|bwrap, argv| super::cgroup::wrap(bwrap, argv, limits, slug))
         .into_command();
     command
         .stdin(Stdio::null())
