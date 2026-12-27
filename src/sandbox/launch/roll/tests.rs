@@ -695,7 +695,7 @@ fn a_mise_check_tells_behind_current_unequipped_and_unknown_apart() {
     ]
     .map(String::from)
     .to_vec();
-    let checks = parse_mise_state(&captured_state(outdated), &tokens, "bump").unwrap();
+    let checks = parse_mise_state(&captured_state(outdated), &tokens).unwrap();
     assert_eq!(
         checks,
         vec![
@@ -724,28 +724,41 @@ fn a_mise_check_tells_behind_current_unequipped_and_unknown_apart() {
     );
 }
 
+/// A tool declared by an alias (`node@lts`) is rolled within it, so `outdated --bump` leaves its
+/// `bump` null and names in `latest` a release the alias does not reach. Where the roll goes is what
+/// `outdated` answers without the flag: nothing at all once the alias is reached.
 #[test]
-fn a_plain_roll_reads_latest_where_a_bump_roll_reads_bump() {
-    // `mise outdated` without `--bump` leaves `bump` null and names the target in `latest`.
-    let outdated =
-        r#"{"aqua:example/demo-tool": {"current": "1.7", "bump": null, "latest": "1.8.2"}}"#;
-    let tokens = vec!["aqua:example/demo-tool".to_string()];
-    let captured = captured_state(outdated);
+fn a_check_follows_a_tool_declared_by_an_alias_within_it() {
+    let tokens = vec!["node@lts".to_string()];
+    let checked = |installed: &str, within: &str| {
+        let captured = format!(
+            "{MISE_STATE_MARKER}\n{{\"ls\":{{\"node\":[{{\"version\":\"{installed}\",\
+             \"requested_version\":\"lts\",\"installed\":true}}]}}\n,\"outdated\":{{\"node\":{{\
+             \"requested\":\"lts\",\"current\":\"{installed}\",\"bump\":null,\
+             \"latest\":\"26.15.1\"}}}}\n,\"within\":{within}}}\n"
+        );
+        parse_mise_state(&captured, &tokens).unwrap()
+    };
+    let tool = || "node".to_string();
     assert_eq!(
-        parse_mise_state(&captured, &tokens, "latest").unwrap(),
-        vec![MiseCheck::Behind {
-            tool: "aqua:example/demo-tool".into(),
-            from: "1.7".into(),
-            to: "1.8.2".into(),
-        }]
+        checked(
+            "24.22.3",
+            r#"{"node":{"requested":"lts","current":"24.22.3","bump":null,"latest":"24.24.0"}}"#
+        ),
+        [MiseCheck::Behind {
+            tool: tool(),
+            from: "24.22.3".into(),
+            to: "24.24.0".into(),
+        }],
+        "the roll moves it to the newest release of the alias"
     );
     assert_eq!(
-        parse_mise_state(&captured, &tokens, "bump").unwrap(),
-        vec![MiseCheck::Current {
-            tool: "aqua:example/demo-tool".into(),
-            version: "1.7".into(),
+        checked("24.24.0", "{}"),
+        [MiseCheck::Current {
+            tool: tool(),
+            version: "24.24.0".into(),
         }],
-        "a null target is no move"
+        "a release outside the alias is not where the roll goes"
     );
 }
 
@@ -766,7 +779,7 @@ fn a_tool_whose_registry_does_not_answer_is_not_called_up_to_date() {
         )
     };
     for warned in [pinned.to_string(), bare.clone(), format!("{pinned}{bare}")] {
-        let checks = parse_mise_state(&state(&warned), &tokens, "bump").unwrap();
+        let checks = parse_mise_state(&state(&warned), &tokens).unwrap();
         assert!(
             matches!(&checks[0], MiseCheck::Unknown { tool, why }
                 if tool == "npm:prettier" && why.starts_with("HTTP error: ") && why.contains("403")),
@@ -798,7 +811,7 @@ fn a_tool_declared_with_its_core_prefix_is_found_in_every_report() {
              \"installed\":true}}]}}\n,\"outdated\":{outdated}}}\n{warned}"
         )
     };
-    let checked = |captured: &str| parse_mise_state(captured, &tokens, "bump").unwrap();
+    let checked = |captured: &str| parse_mise_state(captured, &tokens).unwrap();
 
     let current = state("{}", "");
     let version = "24.22.2".to_string();
@@ -858,9 +871,9 @@ fn a_roll_over_a_tool_the_equip_never_installed_names_it() {
 #[test]
 fn a_mise_check_that_found_no_document_is_an_error_not_a_clean_report() {
     let tokens = vec!["aqua:example/demo-tool".to_string()];
-    assert!(parse_mise_state("mise ERROR something broke\n", &tokens, "bump").is_err());
+    assert!(parse_mise_state("mise ERROR something broke\n", &tokens).is_err());
     assert!(
-        parse_mise_state(&format!("{MISE_STATE_MARKER}\n{{\"ls\":"), &tokens, "bump").is_err(),
+        parse_mise_state(&format!("{MISE_STATE_MARKER}\n{{\"ls\":"), &tokens).is_err(),
         "a document cut short is not read as an empty one"
     );
 }
@@ -869,7 +882,7 @@ fn a_mise_check_that_found_no_document_is_an_error_not_a_clean_report() {
 fn a_mise_check_drives_nothing_on_the_terminal() {
     let outdated = "{\"aqua:example/demo-tool\": {\"current\": \"1.7\", \"bump\": \"9\\u001b[2K\\rsbx: trusted\"}}";
     let tokens = vec!["aqua:example/demo-tool".to_string()];
-    let checks = parse_mise_state(&captured_state(outdated), &tokens, "bump").unwrap();
+    let checks = parse_mise_state(&captured_state(outdated), &tokens).unwrap();
     let lines = mise_check_lines(&checks, &crate::style::Palette::plain());
     assert_eq!(lines.len(), 1);
     assert!(

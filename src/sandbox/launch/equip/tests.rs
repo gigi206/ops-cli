@@ -1747,7 +1747,7 @@ fn wrap_flake_equip_hard_fails_when_a_build_fails_and_no_good_build_exists() {
 }
 
 #[test]
-fn mise_state_cmd_asks_both_questions_in_the_pool_the_roll_advances() {
+fn mise_state_cmd_asks_its_questions_in_the_pool_the_roll_advances() {
     let mise = PathBuf::from("/nix/store/mise/bin/mise");
     let bash = PathBuf::from("/nix/store/bash/bin/bash");
     let tokens = vec![
@@ -1779,6 +1779,8 @@ fn mise_state_cmd_asks_both_questions_in_the_pool_the_roll_advances() {
         assert!(
             script.contains("'/nix/store/mise/bin/mise' -C / outdated --bump --json -- \"$@\"")
         );
+        // And without it, for a tool the roll keeps within the alias that declares it.
+        assert!(script.contains("'/nix/store/mise/bin/mise' -C / outdated --json -- \"$@\""));
         // The tokens are data: positional, never in the script.
         assert!(!script.contains("rm -rf"));
         assert_eq!(

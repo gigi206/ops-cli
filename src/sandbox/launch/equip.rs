@@ -239,11 +239,13 @@ pub(super) const MISE_STATE_MARKER: &str = "@@sbx-mise-state@@";
 
 /// The command a dry run asks a group's home with: what that home's global mise config holds
 /// (`mise ls --global --json`) and what `mise upgrade --bump` would move it to
-/// (`mise outdated --bump --json <tokens>`), printed as one JSON document `{"ls": …, "outdated": …}`
-/// after [`MISE_STATE_MARKER`].
+/// (`mise outdated --bump --json <tokens>`, then the same without `--bump`), printed as one JSON
+/// document `{"ls": …, "outdated": …, "within": …}` after [`MISE_STATE_MARKER`].
 ///
-/// Both questions are needed. `outdated` lists only what is behind: a tool that is current and one
-/// that was never installed are both absent from it, and only `ls` tells them apart.
+/// Each question is needed. `outdated` lists only what is behind: a tool that is current and one
+/// that was never installed are both absent from it, and only `ls` tells them apart. With `--bump`
+/// it names no target for a tool declared by an alias (`node@lts`), which the roll keeps within the
+/// alias, and only the answer without it says what the newest release there is.
 ///
 /// Run through bash in every runtime, with the same `MISE_DATA_DIR` pin and the same
 /// [`MISE_OUTSIDE_PROJECT`] [`mise_upgrade_cmd`] takes, so `ls` reads the installs the roll would
@@ -258,7 +260,8 @@ pub(super) fn mise_state_cmd(
 ) -> Vec<OsString> {
     let mise = mise_outside_project(mise);
     let script = format!(
-        "set -e; {pin}{report}; {mise} outdated {MISE_ROLL_FLAG} --json -- \"$@\"; printf '}}\\n'",
+        "set -e; {pin}{report}; {mise} outdated {MISE_ROLL_FLAG} --json -- \"$@\"; \
+         printf ',\"within\":'; {mise} outdated --json -- \"$@\"; printf '}}\\n'",
         pin = mise_pool_pin(runtime),
         report = mise_ls_report(&mise),
     );

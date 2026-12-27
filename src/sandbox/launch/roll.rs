@@ -678,7 +678,7 @@ fn check_mise_packages(
             }
         };
         let (code, out) = run_rolled(&prep, &spec, guard);
-        let checks = match (code, parse_mise_state(&out, &tokens, "bump")) {
+        let checks = match (code, parse_mise_state(&out, &tokens)) {
             (0, Ok(checks)) => checks,
             (code, parsed) => {
                 let why = match parsed {
@@ -784,18 +784,16 @@ enum MiseCheck {
 
 /// Read what [`mise_state_cmd`] printed into one [`MiseCheck`] per declared tool.
 ///
-/// `target` is the field of `mise outdated` that names where a roll would go: `bump` for a roll
-/// that runs `mise upgrade --bump`, `latest` for a plain one, which leaves `bump` null.
+/// Where the roll goes is the `bump` of `outdated`, what `mise upgrade --bump` writes. It is null
+/// for a tool the roll keeps within what declares it, an alias (`node@lts`) for one, whose `latest`
+/// there may be a release the alias does not reach: the target is then the `latest` of `within`,
+/// the answer mise gives without `--bump`.
 ///
-/// A tool absent from `outdated` is current only when mise did not say it failed to look it up:
+/// A tool absent from both is current only when mise did not say it failed to look it up:
 /// mise reports that failure as a warning on stderr, exits 0, and leaves the tool out, which would
 /// otherwise read exactly like a tool with nothing newer. Every string here was chosen by a remote
 /// registry, so each is sanitised before it reaches a terminal.
-fn parse_mise_state(
-    captured: &str,
-    tokens: &[String],
-    target: &str,
-) -> Result<Vec<MiseCheck>, String> {
+fn parse_mise_state(captured: &str, tokens: &[String]) -> Result<Vec<MiseCheck>, String> {
     let (_, after) = captured
         .split_once(MISE_STATE_MARKER)
         .ok_or_else(|| "mise printed no report".to_string())?;
@@ -833,11 +831,15 @@ fn parse_mise_state(
             checks.push(MiseCheck::NotEquipped { tool });
             continue;
         };
-        let entry = doc.get("outdated").and_then(|o| o.get(&key));
-        let to = text(entry.and_then(|e| e.get(target)));
-        let from = text(entry.and_then(|e| e.get("current"))).unwrap_or_else(|| version.clone());
-        match to {
-            Some(to) if to != from => checks.push(MiseCheck::Behind { tool, from, to }),
+        let target = [("outdated", "bump"), ("within", "latest")]
+            .into_iter()
+            .find_map(|(answer, field)| {
+                let entry = doc.get(answer)?.get(&key)?;
+                Some((text(entry.get("current")), text(entry.get(field))?))
+            })
+            .map(|(from, to)| (from.unwrap_or_else(|| version.clone()), to));
+        match target {
+            Some((from, to)) if to != from => checks.push(MiseCheck::Behind { tool, from, to }),
             _ => {
                 checks.push(match lookup_failure(captured, &key) {
                     Some(why) => MiseCheck::Unknown { tool, why },
@@ -1444,7 +1446,7 @@ fn token_names_app(token: &str, name: &str) -> bool {
 /// cannot be installed, or one nobody asked about.
 fn shortfall(captured: &str, tokens: &[String]) -> Result<Option<String>, String> {
     let (mut absent, mut unchecked) = (Vec::new(), Vec::new());
-    for check in parse_mise_state(captured, tokens, "bump")? {
+    for check in parse_mise_state(captured, tokens)? {
         match check {
             MiseCheck::NotEquipped { tool } => absent.push(tool),
             MiseCheck::Unknown { tool, why } => unchecked.push((tool, why)),
