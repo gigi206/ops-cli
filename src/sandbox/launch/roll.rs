@@ -1340,10 +1340,10 @@ fn pool_upgrade_failure(run: &crate::sandbox::taskpool::InstallRun) -> String {
 }
 
 /// The version-transition lines mise prints for a successful roll — `<token> <from> → <to>`, one per
-/// upgraded tool — extracted from captured (non-TTY) output. The ` → ` (U+2192, space-padded) marker
-/// is unique to these lines; mise's install/download progress and the `mise use -g` equip preamble
-/// carry no arrow. Empty when nothing rolled (see [`mise_up_to_date`]). Pure — unit-tested against
-/// real mise output.
+/// upgraded tool, indented under an `Upgraded <n> tools:` header — extracted from captured (non-TTY)
+/// output. The header is what makes a line a move: mise writes the same arrow in its notice about
+/// versions outside the configured range ([`NEWER_OUTSIDE_RANGE`]), which it does not install. Empty
+/// when nothing rolled (see [`mise_up_to_date`]). Pure — unit-tested against real mise output.
 ///
 /// Each surviving line goes through [`crate::sandbox::sanitize`] here rather than at the two places
 /// that print one, because every one of these lines is a value the cage chose: the token half is
@@ -1352,11 +1352,18 @@ fn pool_upgrade_failure(run: &crate::sandbox::taskpool::InstallRun) -> String {
 /// roll report interleaves them with sbx's own trust and failure lines on the launching terminal,
 /// so an escape sequence in one erases what sbx said above it.
 pub(super) fn mise_transitions(captured: &str) -> Vec<String> {
+    let mut under_header = false;
     captured
         .lines()
-        .map(str::trim)
-        .filter(|l| l.contains(" → "))
-        .map(crate::sandbox::sanitize)
+        .filter(|line| {
+            if let Some(count) = line.trim().strip_prefix("Upgraded ") {
+                under_header = count.ends_with(" tool:") || count.ends_with(" tools:");
+                return false;
+            }
+            under_header &= line.starts_with(' ') && line.contains(" → ");
+            under_header
+        })
+        .map(|line| crate::sandbox::sanitize(line.trim()))
         .collect()
 }
 
@@ -1466,11 +1473,17 @@ fn shortfall(captured: &str, tokens: &[String]) -> Result<Option<String>, String
 /// Whether mise reported nothing to do. mise prints `All tools are up to date` (to stderr) when a
 /// roll finds every tool already current, and that line is matched whole: the captured output
 /// carries other tools' words too, npm's `up to date, audited <n> packages` for a reinstall that
-/// changed nothing among them, and mise has other uses of the phrase. Pure — unit-tested against
-/// real output.
+/// changed nothing among them, and mise has other uses of the phrase. When a version outside the
+/// configured range is out, mise prints [`NEWER_OUTSIDE_RANGE`] in place of that line: the tools are
+/// as far as their configuration lets them go. Pure — unit-tested against real output.
 fn mise_up_to_date(captured: &str) -> bool {
-    captured.contains("All tools are up to date")
+    captured.contains("All tools are up to date") || captured.contains(NEWER_OUTSIDE_RANGE)
 }
+
+/// The notice mise prints about a tool whose newest version its configuration does not admit, such
+/// as an exact pin. The lines under it name the version held and the one that is out.
+const NEWER_OUTSIDE_RANGE: &str =
+    "Newer versions are available but do not match the configured version ranges";
 
 /// The name the declared operations' tool pool goes by in the `mise:` roll report.
 const TASK_POOL: &str = "task pool";

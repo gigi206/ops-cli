@@ -426,6 +426,11 @@ fn the_project_tools_report_reads_mise_s_own_lines() {
         project_tools_moves(current, RollMode::Apply),
         (vec![], true)
     );
+    // A pin the project holds back is current: mise mentions the newer version and installs nothing.
+    let held = "mise ████ 1/1 · resolved 1 tool in 1ms\n\
+                mise Newer versions are available but do not match the configured version ranges:\n  \
+                github:example/pinned-tool 0.25.0 → 0.25.1 (--runtime)\n";
+    assert_eq!(project_tools_moves(held, RollMode::Apply), (vec![], true));
     let dry = "Would schedule aqua:example/demo-tool@1.0.0 for pruning after 24h\n\
                Would install aqua:example/demo-tool@1.1.0\n";
     assert_eq!(

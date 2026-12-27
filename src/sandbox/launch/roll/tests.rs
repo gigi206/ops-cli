@@ -31,6 +31,35 @@ Upgraded 2 tools:\n  aqua:example/demo-tool 0.144.4 → 0.144.5\n  pipx:demo-age
     assert!(mise_transitions(none).is_empty());
 }
 
+/// What mise prints for a tool the project pins, when a version outside that pin is out: it names
+/// the two versions in the shape of a move and moves nothing.
+const NEWER_OUTSIDE_THE_RANGE: &str = "\
+mise Newer versions are available but do not match the configured version ranges:\n  \
+github:example/pinned-tool 0.25.0 → 0.25.1 (--runtime)\n\
+Run `mise outdated --bump` to view all, or `mise upgrade --bump` to update the configuration and \
+upgrade.\n";
+
+/// Only the lines under mise's `Upgraded` header are moves. The notice about versions outside the
+/// configured range has the same arrow, and a roll that read it as a move announced a version no
+/// home holds.
+#[test]
+fn a_version_mise_only_mentions_is_no_move() {
+    assert!(mise_transitions(NEWER_OUTSIDE_THE_RANGE).is_empty());
+
+    let both = format!(
+        "\nUpgraded 1 tool:\n  aqua:example/demo-tool 1.0.0 → 1.1.0\n{NEWER_OUTSIDE_THE_RANGE}"
+    );
+    assert_eq!(
+        mise_transitions(&both),
+        vec!["aqua:example/demo-tool 1.0.0 → 1.1.0"]
+    );
+    // The two streams are captured into one buffer, so either may come first.
+    let reversed = format!(
+        "{NEWER_OUTSIDE_THE_RANGE}\nUpgraded 1 tool:\n  aqua:example/demo-tool 1.0.0 → 1.1.0\n"
+    );
+    assert_eq!(mise_transitions(&reversed), mise_transitions(&both));
+}
+
 #[test]
 fn mise_up_to_date_detects_the_no_op_roll() {
     // mise prints this to stderr when a roll finds every tool already current.
