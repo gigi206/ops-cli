@@ -1797,6 +1797,24 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         ],
     ];
 
+    /// The same two forms from a repository that attests that index for both architectures sbx runs
+    /// on, and the key that signs them. A resolve by locator reads the index of its host, which
+    /// [`FORMS`] attests on one of the two alone.
+    const TWO_ARCHS: [&[(&str, &str)]; 2] = [
+        &[(
+            "InRelease",
+            include_str!("openpgp/release_two_archs_clearsigned.txt"),
+        )],
+        &[
+            ("Release", include_str!("openpgp/release_two_archs.txt")),
+            (
+                "Release.gpg",
+                include_str!("openpgp/release_two_archs_signature.asc"),
+            ),
+        ],
+    ];
+    const TWO_ARCHS_KEY: &str = include_str!("openpgp/release_two_archs_key.asc");
+
     /// Serve `files` from `dir`, and no other signed file.
     fn serve_signed(dir: &Path, files: &[(&str, &str)]) {
         for file in ["InRelease", "Release", "Release.gpg"] {
@@ -1897,11 +1915,12 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         let tmp = TmpDir::new();
         let dir = tmp.join("served");
         let nix = serving(&tmp, &dir);
+        std::fs::write(dir.join("key.asc"), TWO_ARCHS_KEY).expect("the key is served");
         let resolve = |layout: &Layout| {
             let locator = format!("apt:{SERVED_FROM}");
             prebuilt::Kind::resolve_url(&Deb, &nix, layout, &locator, "x86_64-linux", true, false)
         };
-        for files in FORMS {
+        for files in TWO_ARCHS {
             serve_signed(&dir, files);
             let layout = Layout::under(&tmp.join(files[0].0));
             for _ in 0..2 {
@@ -1916,11 +1935,11 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
             let pin = pinned_key_path(&layout, &inrelease_url(SERVED_FROM).unwrap());
             assert_eq!(
                 std::fs::read_to_string(&pin).expect("the roll pins the key"),
-                include_str!("openpgp/release_key.asc")
+                TWO_ARCHS_KEY
             );
         }
 
-        let signed = FORMS[0][0].1;
+        let signed = TWO_ARCHS[0][0].1;
         let changed = signed.replacen("Suite: stable", "Suite: x", 1);
         assert_ne!(changed, signed, "the fixture names its suite differently");
         serve_signed(&dir, &[("InRelease", &changed)]);
@@ -1929,7 +1948,7 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         assert!(err.to_string().contains(openpgp::DOES_NOT_HOLD), "{err}");
         assert!(!layout.apt_keys_dir().exists(), "a dry run pinned a key");
 
-        serve_signed(&dir, FORMS[0]);
+        serve_signed(&dir, TWO_ARCHS[0]);
         let layout = Layout::under(&tmp.join("pinned"));
         let pin = pinned_key_path(&layout, &inrelease_url(SERVED_FROM).unwrap());
         let other = include_str!("openpgp/key.asc");
