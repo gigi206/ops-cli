@@ -2589,11 +2589,9 @@ fn prune_mise_config(home: &Path, declared: &[&str]) -> io::Result<()> {
         return Ok(());
     };
     let before = tools.len();
-    tools.retain(|key, _| {
-        declared
-            .iter()
-            .any(|d| *d == key || super::inspect::mise_munge(d) == super::inspect::mise_munge(key))
-    });
+    let tool = |token: &str| super::inspect::mise_key(&super::packages::mise_tool_key(token));
+    let keep: Vec<String> = declared.iter().map(|d| tool(d)).collect();
+    tools.retain(|key, _| keep.contains(&tool(key)));
     if tools.len() == before {
         return Ok(());
     }
@@ -3892,9 +3890,21 @@ mod tests {
     }
 
     /// mise installs a tool it builds in under its bare name, and records it so, whichever name
-    /// declares it. Declared with its `core:`, it is kept, in the pool and in the config.
+    /// declares it, and names no version nor option there. Declared with any of them, it is kept, in
+    /// the pool and in the config.
     #[test]
-    fn prune_keeps_a_tool_declared_with_its_core_prefix() {
+    fn prune_keeps_a_tool_declared_with_more_than_its_name() {
+        for declared in [
+            "core:demo-runtime",
+            "demo-runtime@lts",
+            "demo-runtime[variant=slim]",
+            "core:demo-runtime[variant=slim]@2",
+        ] {
+            keeps_the_tool_declared_as(declared);
+        }
+    }
+
+    fn keeps_the_tool_declared_as(declared: &str) {
         let tmp = TmpDir::new();
         let home = tmp.path().join("home");
         let installs = home.join(".local/share/mise/installs");
@@ -3909,15 +3919,36 @@ mod tests {
         )
         .unwrap();
 
-        let declared = ["core:demo-runtime"];
-        let pruned = prune_app_tools(&home, &declared, true, &mut Swept::default()).gone;
+        let pruned = prune_app_tools(&home, &[declared], true, &mut Swept::default()).gone;
 
         let pruned: Vec<&str> = pruned.iter().map(|p| p.token.as_str()).collect();
-        assert_eq!(pruned, ["drop-me"]);
-        assert!(installs.join("demo-runtime/2.0").exists());
+        assert_eq!(pruned, ["drop-me"], "{declared}");
+        assert!(installs.join("demo-runtime/2.0").exists(), "{declared}");
         let doc: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
         let kept: Vec<&String> = doc["tools"].as_table().unwrap().keys().collect();
-        assert_eq!(kept, ["demo-runtime"]);
+        assert_eq!(kept, ["demo-runtime"], "{declared}");
+    }
+
+    /// mise reads the `[options]` of a tool from the key of its config entry as well, so an entry
+    /// written that way is the declared tool's.
+    #[test]
+    fn prune_keeps_the_config_entry_whose_key_carries_options() {
+        let tmp = TmpDir::new();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join(".local/share/mise/installs/drop-me/1.0")).unwrap();
+        let config = home.join(".config/mise/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config,
+            "[tools]\n\"keep-me[variant=slim]\" = \"1\"\ndrop-me = \"1\"\n",
+        )
+        .unwrap();
+
+        prune_app_tools(&home, &["keep-me"], true, &mut Swept::default());
+
+        let doc: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
+        let kept: Vec<&String> = doc["tools"].as_table().unwrap().keys().collect();
+        assert_eq!(kept, ["keep-me[variant=slim]"]);
     }
 
     /// The home's mise config loses the pruned tool's entry, and keeps the declared one and every

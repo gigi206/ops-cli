@@ -46,36 +46,26 @@ impl InstalledTool {
         self.token.as_deref().unwrap_or(&self.name)
     }
 
-    /// Whether this installed tool is the one a declared mise `locator` refers to. Prefers an exact
-    /// match on the recorded backend token, and otherwise compares the directory name with the
-    /// locator by [`mise_key`].
-    pub(crate) fn is(&self, locator: &str) -> bool {
-        self.token.as_deref() == Some(locator) || mise_key(&self.name) == mise_key(locator)
+    /// Whether this installed tool is the one a declared mise `token` asks for, whatever version or
+    /// `[options]` the token carries: mise records neither with the install. Prefers an exact match
+    /// on the recorded backend token, and otherwise compares the directory name with the declared
+    /// one by [`mise_key`].
+    pub(crate) fn is(&self, token: &str) -> bool {
+        let tool = super::packages::mise_tool_key(token);
+        self.token.as_ref() == Some(&tool) || mise_key(&self.name) == mise_key(&tool)
     }
 }
 
-/// Map a declared mise locator to the directory name mise gives it under `installs/`: `:` and `/`
-/// become `-` and `@` is dropped, so `aqua:example/demo-tool` → `aqua-example-demo-tool`,
-/// `npm:@example/other-tool` → `npm-example-other-tool`, `core:node` → `node`, and a bare registry
-/// token like `bare-tool` is unchanged. Best-effort: it follows mise's naming for a token without
-/// capitals only, since mise also splits and lowercases a word written in capitals
-/// (`github:vinhnx/VTCode` is installed as `github-vinhnx-vt-code`). An installed tool is therefore
-/// paired with a declaration by [`mise_key`], which both names reduce to, and never by this.
-pub(crate) fn mise_munge(locator: &str) -> String {
-    super::packages::filed_as(locator)
-        .chars()
-        .filter(|c| *c != '@')
-        .map(|c| if c == ':' || c == '/' { '-' } else { c })
-        .collect()
-}
-
-/// The form a mise tool's directory name and a declared locator are compared in when no recorded
-/// token settles it: their letters and digits, lowercased. mise names a tool's directory from its
-/// token by a rule of its own, which [`mise_munge`] follows only for a token without capitals —
-/// `github:vinhnx/VTCode` is installed as `github-vinhnx-vt-code` — and the token and that
-/// directory name reduce to the same key either way. Two tools whose names differ only by
-/// separators and case share one, so a comparison on it can keep a tool it should not, never take
-/// for undeclared one that is declared.
+/// The form a mise tool's directory name and a declared tool's name are compared in when no recorded
+/// token settles it: their letters and digits, lowercased. mise names a tool's directory by a rule
+/// of its own: `:` and `/` become `-`, `@` is dropped, and a word in capitals is split and
+/// lowercased, so `github:vinhnx/VTCode` is installed as `github-vinhnx-vt-code`. The two names
+/// reduce to the same key. Two tools whose names differ only by separators and case share one, so a
+/// comparison on it can keep a tool it should not, never take for undeclared one that is declared.
+///
+/// A declared token is first taken to the name mise files it under
+/// ([`mise_tool_key`](super::packages::mise_tool_key)), which carries no version nor `[options]`. A
+/// directory name is not: the cage writes `installs/`, and a `node@x` there is no `node`.
 pub(crate) fn mise_key(name: &str) -> String {
     super::packages::filed_as(name)
         .chars()
@@ -1143,25 +1133,6 @@ mod tests {
     }
 
     #[test]
-    fn munge_mirrors_mises_backend_naming() {
-        assert_eq!(
-            mise_munge("aqua:example/demo-tool"),
-            "aqua-example-demo-tool"
-        );
-        assert_eq!(
-            mise_munge("npm:@example/other-tool"),
-            "npm-example-other-tool"
-        );
-        assert_eq!(
-            mise_munge("aqua:example/pinned-tool"),
-            "aqua-example-pinned-tool"
-        );
-        // A bare registry token is unchanged, and a built-in tool goes by its bare name.
-        assert_eq!(mise_munge("bare-tool"), "bare-tool");
-        assert_eq!(mise_munge("core:demo-runtime"), "demo-runtime");
-    }
-
-    #[test]
     fn concrete_versions_drops_the_latest_alias_but_keeps_it_when_alone() {
         let with_concrete = InstalledTool {
             name: "t".into(),
@@ -1204,7 +1175,7 @@ mod tests {
         assert!(tools[0].is("aqua:example/demo-tool"), "exact token match");
         assert_eq!(tools[0].versions, vec!["2.1.209", "latest"]);
         assert_eq!(concrete_versions(&tools[0]), vec!["2.1.209"]);
-        // No metadata → token None, label falls back to the munged dir, match via munge still works.
+        // No metadata → token None, label falls back to the munged dir, the two names pair them.
         assert_eq!(tools[1].name, "bare-tool");
         assert_eq!(tools[1].token, None);
         assert_eq!(tools[1].label(), "bare-tool");
@@ -1390,8 +1361,8 @@ mod tests {
         mise_installed(dir.path()).pop()?.token
     }
 
-    /// A token written as a TOML literal string is read: the directory name mise gave it does not
-    /// munge back from the token, so a missed token is a tool no declaration recognises.
+    /// A token written as a TOML literal string is read: a missed token leaves the tool shown under
+    /// the directory name mise gave it, which does not spell the token.
     #[test]
     fn a_backend_token_in_a_literal_string_is_read() {
         assert_eq!(
@@ -1439,10 +1410,37 @@ mod tests {
             ("aqua:BurntSushi/ripgrep", "aqua-burnt-sushi-ripgrep"),
             ("npm:@example/other-tool", "npm-example-other-tool"),
             ("bare-tool", "bare-tool"),
+            ("core:demo-runtime", "demo-runtime"),
         ] {
             assert_eq!(mise_key(token), mise_key(dir), "{token} / {dir}");
         }
         assert_ne!(mise_key("npm:other-tool"), mise_key("npm:other-tools"));
+    }
+
+    /// A declaration that carries a version or `[options]` is paired with the install of its tool,
+    /// by the token mise recorded or by the directory name, neither of which carries them. The
+    /// directory name is compared whole: one that carries a version of its own names another tool.
+    #[test]
+    fn a_declaration_with_a_version_or_options_pairs_with_the_install_of_its_tool() {
+        let tool = |name: &str, token: Option<&str>| InstalledTool {
+            name: name.to_string(),
+            dir_name: name.into(),
+            token: token.map(str::to_string),
+            versions: vec!["1.7.1".to_string()],
+        };
+        let recorded = tool("renamed", Some("github:Example/OptTool"));
+        let unrecorded = tool("github-example-opt-tool", None);
+        for declared in [
+            "github:Example/OptTool",
+            "github:Example/OptTool@1.7",
+            "github:Example/OptTool[version_prefix=v]",
+            "github:Example/OptTool[version_prefix=v]@1.7",
+        ] {
+            assert!(recorded.is(declared), "{declared}");
+            assert!(unrecorded.is(declared), "{declared}");
+        }
+        assert!(!recorded.is("github:Example/OtherTool[version_prefix=v]"));
+        assert!(!tool("demo-runtime@x", None).is("demo-runtime"));
     }
 
     #[test]

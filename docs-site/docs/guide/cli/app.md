@@ -588,7 +588,9 @@ build are left untouched: to remove the whole home instead, use
 
 A tool is recognised as declared by the backend token mise recorded beside it, and otherwise by
 its directory name, compared with the declaration on letters and digits alone, case aside: mise
-installs `github:vinhnx/VTCode` as `github-vinhnx-vt-code`, which the token does not spell. Two
+installs `github:vinhnx/VTCode` as `github-vinhnx-vt-code`, which the token does not spell. The
+version and the `[options]` of a declaration are left out of both comparisons, since mise records
+neither there: `mise:node@lts` accounts for the `node` of the home. Two
 tools whose names differ only by punctuation and case would therefore both count as declared, and
 both be kept.
 

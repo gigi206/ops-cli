@@ -92,7 +92,7 @@ pub(super) fn project_tools_plan(
 
 /// Whether `tool` is an install of the tool a project's `token` names.
 fn is_a_copy_of(tool: &InstalledTool, token: &str) -> bool {
-    !tool.versions.is_empty() && tool.is(&mise_tool_key(token))
+    !tool.versions.is_empty() && tool.is(token)
 }
 
 /// The tools the pool of the global app `name` holds for the project at `cwd`.

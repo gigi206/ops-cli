@@ -1009,6 +1009,60 @@ fn a_tool_the_baseline_declares_is_no_leftover_of_an_app() {
     }
 }
 
+/// A tool declared with an alias or a version, or with `[options]`, is filed under its name alone by
+/// mise, in the home and in its config. `show` reads it as installed and `prune` keeps it, its config
+/// entry included, while the leftover beside it goes.
+#[test]
+fn a_tool_declared_with_options_or_a_version_is_no_leftover() {
+    let fx = Project::new("app");
+    fx.write_profile(
+        "demo-app",
+        "cmd = \"demo\"\n\n[packages]\n\
+         opt = \"mise:github:Example-Org/opt-tool[version_prefix=v]\"\n\
+         runtime = \"mise:demo-runtime@lts\"\n",
+    );
+    for (dir, token, version) in [
+        (
+            "github-example-org-opt-tool",
+            "github:Example-Org/opt-tool",
+            "7.8.27",
+        ),
+        ("demo-runtime", "demo-runtime", "24.22.3"),
+        ("pipx-orphan", "pipx:orphan", "0.9.0"),
+    ] {
+        fx.install_mise_tool("demo-app", dir, version);
+        fx.set_tool_token("demo-app", dir, token);
+    }
+    fx.write_home_mise_config(
+        "demo-app",
+        "[tools]\n\"github:Example-Org/opt-tool\" = { version = \"7.8.27\", version_prefix = \"v\" }\n\
+         demo-runtime = \"lts\"\n\"pipx:orphan\" = \"0.9.0\"\n",
+    );
+
+    let shown = show_json(&fx, "demo-app");
+    let details: Vec<&str> = array(&shown, "packages")
+        .iter()
+        .map(|p| p["installed"]["detail"].as_str().unwrap_or("not installed"))
+        .collect();
+    assert_eq!(
+        details,
+        ["installed 7.8.27", "installed 24.22.3"],
+        "{shown}"
+    );
+    assert_eq!(undeclared(&fx, "demo-app"), ["mise:pipx:orphan"]);
+
+    let out = fx.run(&["app", "prune", "demo-app", "--yes"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let installs = fx.installs_dir("demo-app");
+    assert!(installs.join("github-example-org-opt-tool/7.8.27").is_dir());
+    assert!(installs.join("demo-runtime/24.22.3").is_dir());
+    assert!(!installs.join("pipx-orphan").exists());
+    let config = fx.app_home("demo-app").join(".config/mise/config.toml");
+    let config: toml::Table = std::fs::read_to_string(config).unwrap().parse().unwrap();
+    let kept: Vec<&String> = config["tools"].as_table().unwrap().keys().collect();
+    assert_eq!(kept, ["demo-runtime", "github:Example-Org/opt-tool"]);
+}
+
 /// An app's home is swept from whatever directory the verb runs in, and what is declared there is
 /// what the projects it is launched in declare: the project of a home of its own, every project an
 /// app was launched in for its global one, approved or not: as it stands, and as its approval would
