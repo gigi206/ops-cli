@@ -1,4 +1,5 @@
-//! Tests that every pinned nixpkgs revision in the repository is the same one.
+//! Tests that every pinned nixpkgs revision in the repository is the same one, and that `mise.toml`
+//! names the compiler `rust-toolchain.toml` pins.
 //!
 //! The revision that supplies the bundled engines and the in-cage `mise` is written out in seven
 //! places: twice in `mise.toml`, which realises `pkgsStatic.nix` and `pkgsStatic.bubblewrap`, and
@@ -163,4 +164,41 @@ fn every_spelling_of_a_pin_is_read_and_a_floating_one_is_named() {
     ] {
         assert!(!is_revision(not), "{not}");
     }
+}
+
+/// The compiler `mise.toml` names is the one `rust-toolchain.toml` pins, in `rust` and in every
+/// `cargo:` tool.
+///
+/// mise builds a `cargo:` tool outside the project, where rustup does not read the toolchain file.
+/// A cage has no default toolchain either, so a tool that names no compiler there does not install,
+/// and one that names another is built with a compiler nobody chose.
+#[test]
+fn mise_names_the_compiler_the_toolchain_file_pins() {
+    let read = |name: &str| -> toml::Table {
+        let text = std::fs::read_to_string(root().join(name)).expect(name);
+        text.parse().expect(name)
+    };
+    let pinned = read("rust-toolchain.toml");
+    let channel = pinned["toolchain"]["channel"].as_str().expect("a channel");
+    let mise = read("mise.toml");
+    let tools = mise["tools"].as_table().expect("a table of tools");
+    assert_eq!(tools["rust"].as_str(), Some(channel), "`rust` in mise.toml");
+
+    let mut built = 0;
+    for (name, tool) in tools.iter().filter(|(name, _)| name.starts_with("cargo:")) {
+        let named = tool
+            .get("install_env")
+            .and_then(|env| env.get("RUSTUP_TOOLCHAIN"))
+            .and_then(toml::Value::as_str);
+        assert_eq!(
+            named,
+            Some(channel),
+            "`{name}` in mise.toml needs `install_env = {{ RUSTUP_TOOLCHAIN = \"{channel}\" }}`"
+        );
+        built += 1;
+    }
+    assert!(
+        built > 0,
+        "mise.toml no longer has a `cargo:` tool to check"
+    );
 }

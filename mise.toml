@@ -47,7 +47,13 @@ zig                             = "0.17.1"
 "aqua:taiki-e/cargo-llvm-cov"      = "0.9.4"
 # Dependency advisories, for both lockfiles (`mise run audit`). Pinned like the other build tools:
 # an audit that reads the RustSec database is only as reproducible as the client that reads it.
-"cargo:cargo-audit"             = "0.23.0"
+#
+# `install_env` names the compiler for the two `cargo:` tools of this list. mise runs their `cargo
+# install` outside the project, where rustup does not read `rust-toolchain.toml`, and in a cage no
+# default toolchain stands in for it. The version is the `channel` of that file, and it stays out of
+# the environment of everything else: a `RUSTUP_TOOLCHAIN` set for the whole cage would override
+# that file, its musl target included.
+"cargo:cargo-audit"             = { version = "0.23.0", install_env = { RUSTUP_TOOLCHAIN = "1.100.1" } }
 # Docs site (Docusaurus) runs on Node. Its dependencies are pinned in
 # docs-site/package.json (the lockfile source of truth); `mise run docs-install`
 # materialises them into docs-site/node_modules via `npm install`. Keep the two in
@@ -78,7 +84,7 @@ node                            = "26"
 # crate rather than building it, so no version of it can change what CI accepts.
 # First run indexes the workspace (minutes), then disk-cached. Exact, for the reason given at
 # `npm:typescript` above.
-"cargo:cargo-callgraph" = "0.1.0"
+"cargo:cargo-callgraph" = { version = "0.1.0", install_env = { RUSTUP_TOOLCHAIN = "1.100.1" } }
 
 # ============================================================================
 # Tasks — invoked via `mise run <name>`. `mise run ci` is the full one-liner you

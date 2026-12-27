@@ -13,8 +13,8 @@
 # component, so `mise run rustdoc` needs nothing more. The two components named below are what
 # `mise run fmt` and `mise run lint` invoke, and the target is the shipping musl build's.
 #
-# Bump this together with `rust` in `mise.toml` and the `dtolnay/rust-toolchain@<version>` refs in
-# `.github/workflows/`.
+# Bump this together with `rust` and the `RUSTUP_TOOLCHAIN` values in `mise.toml`, and the
+# `dtolnay/rust-toolchain@<version>` refs in `.github/workflows/`.
 [toolchain]
 channel = "1.100.1"
 profile = "minimal"
