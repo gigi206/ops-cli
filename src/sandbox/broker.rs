@@ -1469,13 +1469,26 @@ impl Reachable {
 /// in one cage cannot collide, and under `/tmp` (a tmpfs the cage owns) so it can shadow nothing the
 /// cage needs. A protocol whose clients compute the socket path themselves (`at_host_path`) is
 /// instead stood at the address of the resource it fences, so a client that would have found the
-/// raw socket finds the fence — which is the whole of what makes a GnuPG agent fenceable.
+/// raw socket finds the fence — which is the whole of what makes a GnuPG agent fenceable. A `..` in
+/// that address is resolved: the same place, under the name the `[fs]` masks and the mounts of the
+/// cage are compared by.
 fn cage_socket(
     name: &str,
     spec: &crate::plugins::broker::BrokerSpec,
     host: &crate::config::BrokerTarget,
 ) -> (String, String) {
-    if let (true, crate::config::BrokerTarget::Unix(path)) = (spec.at_host_path, host)
+    let climbs = |path: &std::path::Path| {
+        let mut parts = path.components();
+        parts.any(|part| part == std::path::Component::ParentDir)
+    };
+    let at_host = match (spec.at_host_path, host) {
+        (true, crate::config::BrokerTarget::Unix(path)) if climbs(path) => {
+            Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+        }
+        (true, crate::config::BrokerTarget::Unix(path)) => Some(path.clone()),
+        _ => None,
+    };
+    if let Some(path) = &at_host
         && let Some(dir) = path.parent()
     {
         return (
@@ -5159,6 +5172,17 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
                 "/run/user/1000/gnupg".to_string(),
                 "/run/user/1000/gnupg/S.gpg-agent".to_string()
             )
+        );
+
+        // One written with a `..` is the place it leads to.
+        let dir = crate::testutil::TmpDir::new();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(dir.join("beside")).unwrap();
+        std::fs::write(dir.join("agent"), "").unwrap();
+        let climbing = crate::config::BrokerTarget::Unix(dir.join("beside/../agent"));
+        assert_eq!(
+            cage_socket("gpg-agent", &spec, &climbing).1,
+            dir.join("agent").to_string_lossy()
         );
 
         // Without the declaration, sbx's own namespace — which is where every broker stood before
