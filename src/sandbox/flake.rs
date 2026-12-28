@@ -197,25 +197,137 @@ fn write_pins(
     super::atomicfile::write_atomic(&path, body.as_bytes())
 }
 
-/// How long a `nix flake metadata` may take.
+/// How a `nix flake metadata` is bounded, and when a caller standing still for one is told so.
 ///
-/// Not a handful of HTTP requests: to report the `narHash` nix fetches the source itself, so a cold
-/// `flake metadata` on nixpkgs took 31 s on this host over a good link. Five minutes is the same
-/// window a human-paced host step of the secret chain gets, and it leaves that measurement an
-/// order of magnitude of headroom for a slow one. The bound is not about how long a resolution
-/// should take; it is so that a far end which accepts and then says nothing cannot hold the launch
-/// for as long as it cares to.
-pub(crate) const FLAKE_METADATA_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+/// Three durations and not one, because a slow resolution and a dead one look alike from here. To
+/// report the `narHash` nix fetches the source itself, unpacks it and copies it into the store, and
+/// for nixpkgs that last part is most of the work: a processor core spends half a minute on it,
+/// ten times that when it is given a tenth of its time, and nix writes nothing meanwhile. So what
+/// is held to a short bound is the network's silence, which nix and git each measure for
+/// themselves, and the whole is held to a wide one.
+struct MetadataBounds {
+    /// How long nix lets a transfer bring nothing before it gives that attempt up.
+    silence: std::time::Duration,
+    /// How long the whole may take, whatever it is doing.
+    whole: std::time::Duration,
+    /// How long it runs before the wait is announced.
+    announced: std::time::Duration,
+}
 
-/// The error for a `nix flake metadata` that exited non-zero, for both calls that run one: this
-/// module's [`resolve`] and the nixpkgs channel's revision in `crate::store::channel`. nix spreads
-/// its message over several lines and quotes the reference it was fetching, text a config chose,
-/// so the message goes through [`super::resolver::one_line`]: whole, on the one line a terminal
-/// shows as written.
-pub(crate) fn metadata_failed(reference: &str, stderr: &[u8]) -> io::Error {
+/// The bounds of both calls that run a `nix flake metadata`.
+///
+/// `silence` is per attempt, and nix makes [`NIX_ATTEMPTS`]: a far end that accepts and then says
+/// nothing is given up after five minutes. It goes on the command line, where it wins over the
+/// `stalled-download-timeout` of a `nix.conf`: a launch stands behind this wait.
+///
+/// `whole` is what ends the rest: a server sending a few bytes a second, which is never silent, and
+/// a fetch neither nix nor git watches, such as one over ssh. It is sixty times what nixpkgs takes
+/// a processor core, and twice what its archive takes over a link of 512 kbit/s, so that what it
+/// cuts is not a slow machine at work.
+const METADATA_BOUNDS: MetadataBounds = MetadataBounds {
+    silence: std::time::Duration::from_secs(60),
+    whole: std::time::Duration::from_secs(30 * 60),
+    announced: std::time::Duration::from_secs(20),
+};
+
+/// How many times nix tries a download before it gives up, its `download-attempts` where nothing
+/// sets it.
+const NIX_ATTEMPTS: u32 = 5;
+
+/// The call a `nix flake metadata` on `reference` is, as an error names it.
+pub(crate) fn metadata_subject(reference: &str) -> String {
+    format!("`nix flake metadata {reference}`")
+}
+
+/// What nix answers for `nix flake metadata <options> -- <reference>`, run against the user-owned
+/// store and bounded by [`METADATA_BOUNDS`]. An exit other than 0 is the error
+/// [`metadata_failed`] words. The one definition of that call, for this module's [`resolve`] and
+/// the nixpkgs channel's revision in `crate::store::channel`.
+///
+/// The reference follows a `--`. A flake's is the config's, and its flake part is what is left
+/// before the `#`: `--impure#x:y` leaves `--impure`, which nix would take as an option with no
+/// reference after it, and resolve the flake of the directory it runs in instead.
+pub(crate) fn metadata(
+    nix: &Path,
+    layout: &Layout,
+    options: &[&str],
+    reference: &str,
+) -> io::Result<std::process::Output> {
+    metadata_within(&METADATA_BOUNDS, nix, layout, options, reference, &|| {
+        crate::diag::note(&metadata_wait_note(reference));
+    })
+}
+
+/// What a caller is told once a resolution has run for [`MetadataBounds::announced`].
+fn metadata_wait_note(reference: &str) -> String {
+    format!(
+        "still resolving `{reference}`: nix downloads its source and unpacks it, which takes \
+         minutes on a slow machine or a slow link"
+    )
+}
+
+/// [`metadata`] with its bounds and what announces the wait passed in, so a test need not wait for
+/// the real ones.
+fn metadata_within(
+    bounds: &MetadataBounds,
+    nix: &Path,
+    layout: &Layout,
+    options: &[&str],
+    reference: &str,
+    announce: &(dyn Fn() + Sync),
+) -> io::Result<std::process::Output> {
+    // Whole seconds are what nix and git both read, and a 0 is no bound to either.
+    let seconds = |bound: std::time::Duration| bound.as_secs().max(1).to_string();
+    let mut cmd = store::flake_ref_command(nix, layout);
+    cmd.env("NO_COLOR", "1")
+        .args(["--extra-experimental-features", "nix-command flakes"])
+        .args(["--option", "stalled-download-timeout"])
+        .arg(seconds(bounds.silence))
+        .args(["flake", "metadata"])
+        .args(options)
+        .arg("--")
+        .arg(reference);
+    // A `git+http(s)` source is fetched by git, which does not read nix's setting and waits on a
+    // silent server without end. git tries once, so it is given what nix's attempts add up to.
+    // What the environment already sets is the user's.
+    for (name, value) in [
+        ("GIT_HTTP_LOW_SPEED_LIMIT", "1".to_string()),
+        (
+            "GIT_HTTP_LOW_SPEED_TIME",
+            seconds(bounds.silence * NIX_ATTEMPTS),
+        ),
+    ] {
+        if std::env::var_os(name).is_none() {
+            cmd.env(name, value);
+        }
+    }
+    let (ended, running) = std::sync::mpsc::channel::<()>();
+    let out = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let waited = running.recv_timeout(bounds.announced);
+            if waited == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                announce();
+            }
+        });
+        let out =
+            super::resolver::output_within(&mut cmd, bounds.whole, &metadata_subject(reference));
+        drop(ended);
+        out
+    })?;
+    if !out.status.success() {
+        return Err(metadata_failed(reference, &out.stderr));
+    }
+    Ok(out)
+}
+
+/// The error for a `nix flake metadata` that exited non-zero. nix spreads its message over several
+/// lines and quotes the reference it was fetching, text a config chose, so the message goes through
+/// [`super::resolver::one_line`]: whole, on the one line a terminal shows as written.
+pub(super) fn metadata_failed(reference: &str, stderr: &[u8]) -> io::Error {
     let detail = super::resolver::one_line(stderr);
     io::Error::other(format!(
-        "`nix flake metadata {reference}` failed{}",
+        "{} failed{}",
+        metadata_subject(reference),
         if detail.is_empty() {
             String::new()
         } else {
@@ -230,30 +342,12 @@ pub(crate) fn metadata_failed(reference: &str, stderr: &[u8]) -> io::Error {
 /// nix with the flakes feature, like the nixhub fetcher.
 fn resolve(nix: &Path, layout: &Layout, reference: &str) -> io::Result<FlakePin> {
     let (base, attr) = split_attr(reference);
-    // Bounded: this reaches the network, and `output()` waits for as long as the far end keeps the
-    // connection open without sending. See [`FLAKE_METADATA_DEADLINE`] for why the window is wide.
-    //
-    // The flake follows a `--`. The reference is the config's, and its flake part is what is left
-    // before the `#`: `--impure#x:y` leaves `--impure`, which nix would take as an option with no
-    // reference after it, and resolve the flake of the directory sbx runs in instead.
-    //
     // `--refresh`, because an upgrade is what calls this: nix keeps a branch's revision for an hour
     // and answers from that without asking. Where the network then fails it, nix still exits 0 on
     // the revision it had, and only its warning says so.
-    let subject = format!("`nix flake metadata {base}`");
-    let out = crate::sandbox::resolver::output_within(
-        store::flake_ref_command(nix, layout)
-            .args(["--extra-experimental-features", "nix-command flakes"])
-            .args(["flake", "metadata", "--json", "--refresh", "--"])
-            .arg(base),
-        FLAKE_METADATA_DEADLINE,
-        &subject,
-    )?;
-    if !out.status.success() {
-        return Err(metadata_failed(base, &out.stderr));
-    }
+    let out = metadata(nix, layout, &["--json", "--refresh"], base)?;
     if let Some(warnings) = store::cached_answer(&out.stderr) {
-        return Err(store::unchecked(&subject, &warnings));
+        return Err(store::unchecked(&metadata_subject(base), &warnings));
     }
     let value: serde_json::Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| io::Error::other(format!("parsing flake metadata for {base}: {e}")))?;
@@ -573,8 +667,18 @@ mod tests {
         assert_eq!(pin.locked_ref, format!("github:o/r/{REV}#x"));
     }
 
+    /// How [`Served`] sends the body of a file it has.
+    #[derive(Clone, Copy)]
+    enum Pace {
+        AtOnce,
+        /// In so many pieces, each this long after the one before it.
+        Dripped(usize, std::time::Duration),
+        /// Not at all: the request is read, and nothing is said until the client leaves.
+        Silent,
+    }
+
     /// The files under `root`, served over HTTP on a local port until the guard is dropped: a git
-    /// remote, in the dumb protocol, that a test can take away again.
+    /// remote, in the dumb protocol, or an archive, that a test can take away again.
     struct Served {
         port: u16,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -582,8 +686,8 @@ mod tests {
     }
 
     impl Served {
-        fn new(root: std::path::PathBuf) -> Self {
-            use std::io::{BufRead as _, Write as _};
+        fn new(root: std::path::PathBuf, pace: Pace) -> Self {
+            use std::io::{BufRead as _, Read as _, Write as _};
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -601,6 +705,13 @@ mod tests {
                     while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
                         header.clear();
                     }
+                    if matches!(pace, Pace::Silent) {
+                        // A client that never leaves does not hold the test either. Longer than any
+                        // wait a test allows, so that it is the client that gives up.
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+                        let _ = stream.read(&mut [0]);
+                        continue;
+                    }
                     let path = request.split_whitespace().nth(1).unwrap_or("/");
                     let path = path.split('?').next().unwrap_or("/");
                     let _ = match std::fs::read(root.join(path.trim_start_matches('/'))) {
@@ -613,7 +724,18 @@ mod tests {
                                 )
                                 .as_bytes(),
                             )
-                            .and_then(|()| stream.write_all(&body)),
+                            .and_then(|()| match pace {
+                                Pace::Dripped(pieces, every) => body
+                                    .chunks(body.len().div_ceil(pieces))
+                                    .take_while(|_| {
+                                        !stopping.load(std::sync::atomic::Ordering::SeqCst)
+                                    })
+                                    .try_for_each(|piece| {
+                                        std::thread::sleep(every);
+                                        stream.write_all(piece)
+                                    }),
+                                Pace::AtOnce | Pace::Silent => stream.write_all(&body),
+                            }),
                         Err(_) => stream.write_all(
                             b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\
                               Connection: close\r\n\r\n",
@@ -672,7 +794,7 @@ mod tests {
         assert!(git(&["-C", "served/r.git", "update-server-info"]));
 
         let layout = Layout::under(&tmp.join("data"));
-        let served = Served::new(tmp.join("served"));
+        let served = Served::new(tmp.join("served"), Pace::AtOnce);
         let reference = format!("git+http://127.0.0.1:{}/r.git", served.port);
         let resolved = || result_past_etxtbsy("nix", || resolve(&nix, &layout, &reference));
         if let Err(e) = resolved() {
@@ -693,6 +815,135 @@ mod tests {
         assert!(
             tmp.join("cache/nix/gitv3").is_dir(),
             "nix cloned the remote outside the test's cache"
+        );
+    }
+
+    /// [`metadata_within`] on `reference`, by a `nix` a test wrote, with what it announced counted.
+    fn bounded(
+        nix: &Path,
+        tmp: &TmpDir,
+        [silence, whole, announced]: [u64; 3],
+        reference: &str,
+    ) -> (io::Result<std::process::Output>, usize) {
+        let bounds = MetadataBounds {
+            silence: std::time::Duration::from_secs(silence),
+            whole: std::time::Duration::from_secs(whole),
+            announced: std::time::Duration::from_secs(announced),
+        };
+        let layout = Layout::under(&tmp.join("data"));
+        let told = std::sync::atomic::AtomicUsize::new(0);
+        let out = crate::testutil::result_past_etxtbsy("nix", || {
+            metadata_within(&bounds, nix, &layout, &[], reference, &|| {
+                told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        });
+        (out, told.into_inner())
+    }
+
+    /// The real nix, with a cache of the test's own, and an archive holding a flake at
+    /// `served/flake.tar`. `None` on a host with no nix.
+    fn nix_and_an_archive(tmp: &TmpDir) -> Option<PathBuf> {
+        let real = store::resolve_nix(None)?;
+        let nix = tmp.join("nix");
+        crate::testutil::write_script(
+            &nix,
+            &crate::testutil::caching_under(&real, &tmp.join("cache")),
+        );
+        std::fs::create_dir(tmp.join("served")).unwrap();
+        let mut archive =
+            tar::Builder::new(std::fs::File::create(tmp.join("served/flake.tar")).unwrap());
+        let flake = b"{ outputs = _: { }; }\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(flake.len() as u64);
+        header.set_mode(0o644);
+        archive
+            .append_data(&mut header, "flake/flake.nix", flake.as_slice())
+            .unwrap();
+        archive.finish().unwrap();
+        Some(nix)
+    }
+
+    /// A machine that is slow at unpacking a source says nothing for as long as it takes, and is
+    /// not a dead far end: a nix that is silent past the bound put on the network's silence is
+    /// waited for. The wait is announced, once, when it has lasted, and a quick one is not.
+    #[test]
+    fn a_nix_at_work_in_silence_is_waited_for_and_the_wait_is_announced() {
+        let tmp = TmpDir::new();
+        let nix = tmp.join("nix");
+        crate::testutil::write_script(&nix, "sleep 3; printf done");
+        let (out, told) = bounded(&nix, &tmp, [1, 60, 1], "github:o/r");
+        assert_eq!(out.expect("nix is waited for").stdout, b"done");
+        assert_eq!(told, 1, "the wait is announced once");
+
+        crate::testutil::write_script(&nix, "printf done");
+        let (out, told) = bounded(&nix, &tmp, [1, 60, 30], "github:o/r");
+        assert_eq!(out.expect("nix answers").stdout, b"done");
+        assert_eq!(told, 0, "a quick answer is not announced");
+
+        // What nixpkgs takes: its archive of 56 MB over a link of 512 kbit/s, and the half minute a
+        // processor core needs for it on a machine that has a tenth of one.
+        let nixpkgs = std::time::Duration::from_secs(56_000_000 / 64_000 + 30 * 10);
+        assert!(METADATA_BOUNDS.whole > nixpkgs, "nixpkgs is cut short");
+        assert!(METADATA_BOUNDS.silence * NIX_ATTEMPTS < METADATA_BOUNDS.whole);
+    }
+
+    /// nix tells a slow transfer from a dead one by the bound it is given: an archive that keeps
+    /// coming is fetched whole though it takes longer than the bound, and a server that accepts and
+    /// says nothing is given up without waiting for the bound on the whole. One that drips is never
+    /// silent, and only the bound on the whole ends it.
+    #[test]
+    fn the_real_nix_fetches_a_slow_archive_and_gives_up_a_silent_server() {
+        let tmp = TmpDir::new();
+        let Some(nix) = nix_and_an_archive(&tmp) else {
+            skip_incapable!("skipping the paced fetches: no nix on this host");
+            return;
+        };
+        let every = std::time::Duration::from_secs(1);
+        let from = |served: &Served| format!("tarball+http://127.0.0.1:{}/flake.tar", served.port);
+
+        let served = Served::new(tmp.join("served"), Pace::Dripped(6, every));
+        let (out, _) = bounded(&nix, &tmp, [3, 60, 60], &from(&served));
+        out.expect("an archive that keeps coming is fetched");
+        drop(served);
+
+        let served = Served::new(tmp.join("served"), Pace::Silent);
+        let (out, _) = bounded(&nix, &tmp, [1, 60, 60], &from(&served));
+        let err = out.expect_err("a server that says nothing is given up");
+        assert_ne!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(err.to_string().contains("unable to download"), "{err}");
+        drop(served);
+
+        let served = Served::new(tmp.join("served"), Pace::Dripped(100, every));
+        let (out, _) = bounded(&nix, &tmp, [3, 6, 60], &from(&served));
+        let err = out.expect_err("a server that drips is cut");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    }
+
+    /// A `git+http(s)` source is fetched by git, which does not read nix's bound: git is given its
+    /// own, so a git server that accepts and says nothing is given up too.
+    #[test]
+    fn a_silent_git_server_is_given_up() {
+        let tmp = TmpDir::new();
+        let Some(nix) = nix_and_an_archive(&tmp) else {
+            skip_incapable!("skipping the silent git server: no nix on this host");
+            return;
+        };
+        if !crate::testutil::git()
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            skip_incapable!("skipping the silent git server: no git on this host");
+            return;
+        }
+        let served = Served::new(tmp.join("served"), Pace::Silent);
+        let reference = format!("git+http://127.0.0.1:{}/r.git?ref=main", served.port);
+        let (out, _) = bounded(&nix, &tmp, [1, 60, 60], &reference);
+        let err = out.expect_err("a git server that says nothing is given up");
+        assert_ne!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            err.to_string().contains("Failed to fetch git repository"),
+            "{err}"
         );
     }
 

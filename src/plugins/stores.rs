@@ -1429,7 +1429,7 @@ fn swap_into_place(stage: &Path, dest: &Path) -> Result<(), String> {
 ///
 /// Generous rather than tight, because what it must not do is fail a slow but honest fetch: a
 /// store is a catalogue repository cloned at `--depth 1`, so five minutes is far past any real
-/// one. The same figure bounds a flake resolution, and nix uses it for a stalled download.
+/// one. nix uses the same figure for a stalled download.
 const CLONE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Clone a git repository into `dest` (which must not yet exist) with a hardened `git`

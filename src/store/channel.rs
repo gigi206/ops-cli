@@ -877,32 +877,14 @@ fn resolve_channel_rev(
     channel: &str,
     fresh: bool,
 ) -> io::Result<String> {
-    let mut cmd = super::flake_ref_command(nix, layout);
-    cmd.env("NO_COLOR", "1")
-        .args(["--extra-experimental-features", "nix-command flakes"])
-        .args(["flake", "metadata"]);
     // nix keeps the branch's revision for an hour and answers from that without asking, so an
     // upgrade asks it to look again. Where the network then fails it, nix still exits 0 on the
     // revision it had, and only its warning says so: an upgrade reads that as the failure it is,
     // where a launch takes the revision it had.
-    if fresh {
-        cmd.arg("--refresh");
-    }
-    cmd.arg(channel);
-    let subject = format!("`nix flake metadata {channel}`");
-    // Bounded for the reason the other `flake metadata` call is, and by the same window: it reaches
-    // the network, and `output()` waits for as long as the far end keeps the connection open
-    // without sending. Wide, because nix fetches the source to hash it (see
-    // `crate::sandbox::flake::FLAKE_METADATA_DEADLINE`), not because a resolution should be slow.
-    let out = crate::sandbox::resolver::output_within(
-        &mut cmd,
-        crate::sandbox::flake::FLAKE_METADATA_DEADLINE,
-        &subject,
-    )?;
-    if !out.status.success() {
-        return Err(crate::sandbox::flake::metadata_failed(channel, &out.stderr));
-    }
+    let options: &[&str] = if fresh { &["--refresh"] } else { &[] };
+    let out = crate::sandbox::flake::metadata(nix, layout, options, channel)?;
     if fresh && let Some(warnings) = super::cached_answer(&out.stderr) {
+        let subject = crate::sandbox::flake::metadata_subject(channel);
         return Err(super::unchecked(&subject, &warnings));
     }
     revision_from_metadata(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
@@ -1134,7 +1116,7 @@ mod tests {
             )
         );
         assert!(
-            asked().ends_with(&format!("--refresh\n{channel}\n")),
+            asked().ends_with(&format!("--refresh\n--\n{channel}\n")),
             "{}",
             asked()
         );

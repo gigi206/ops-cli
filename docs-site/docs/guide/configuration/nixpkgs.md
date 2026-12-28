@@ -90,6 +90,22 @@ Changing the *source* (e.g. `nixos-23.11` → `nixos-24.05`) re-resolves; an unc
 source stays fixed. A first launch of a pinned project downloads its own base closure
 (only pinned projects pay this).
 
+### When resolving takes long
+
+Resolving a branch downloads nixpkgs' source, about 55 MB, and unpacks it into the store. A fast
+machine does it in seconds. On a slow one, or in a small virtual machine, the unpacking alone
+takes minutes, during which nix prints nothing. After twenty seconds `sbx` says that it is still
+resolving:
+
+```
+sbx: note: still resolving `github:NixOS/nixpkgs/nixos-unstable`: nix downloads its source and unpacks it, which takes minutes on a slow machine or a slow link
+```
+
+A server that stops answering is given up within about five minutes, and a resolution still
+running after thirty minutes is ended. The launch or the `sbx upgrade` then fails, the pins stay
+as they were, and running it again starts over. The same limits hold when `sbx upgrade` resolves a
+[`flake:` package](packages).
+
 ## `[mise] engine`: the engine's own source
 
 The **mise engine** is the program that installs every `mise:` tool in every cage. Its

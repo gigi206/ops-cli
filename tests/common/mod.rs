@@ -298,10 +298,10 @@ const METADATA_UNCHECKED: &str = "` could not be checked: ";
 /// error: …)` inside, so an `error:` after `warning:` or `curl` opens nothing.
 ///
 /// A resolution sbx killed at its deadline is the network's as well, and it is quoted whole, since
-/// nix gave no error. nix gives up on its own, well within the deadline, a fetch it cannot start,
-/// so one still running then is a download too slow to finish. A resolution nix answered from its
-/// cache, which `sbx upgrade` refuses, is quoted whole too: nix could not reach the source, and
-/// only its warnings say so.
+/// nix gave no error. nix gives up on its own, well within the deadline, a fetch it cannot start or
+/// one that stops, so one still running then is a download too slow to finish, or a source too slow
+/// to unpack on a busy runner. A resolution nix answered from its cache, which `sbx upgrade`
+/// refuses, is quoted whole too: nix could not reach the source, and only its warnings say so.
 ///
 /// Every failed resolution has to read as a download. `sbx upgrade` rolls several at once, and a
 /// `flake:` reference answered with a 404 is a regression even when the channel's fetch failed
