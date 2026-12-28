@@ -96,6 +96,8 @@ mod storage;
 mod store;
 mod style;
 #[cfg(test)]
+mod testdisk;
+#[cfg(test)]
 mod testutil;
 mod trust;
 mod version;

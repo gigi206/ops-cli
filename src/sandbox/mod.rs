@@ -125,6 +125,7 @@ pub(crate) mod fs_watch;
 // second reading of the same table.
 pub(crate) mod fsmask;
 mod maskkeeper;
+mod spelling;
 
 // Desktop / GUI holes: Wayland, GPU, audio, the D-Bus portal, theme/notifications.
 mod audio;

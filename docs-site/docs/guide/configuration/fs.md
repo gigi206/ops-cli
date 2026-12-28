@@ -865,7 +865,7 @@ is not affected.
 
 `[fs] deny` is **a reduction of exposure**, not a boundary of the same class as
 [`[network] deny`](network). Egress is fail-closed: what is not allowed does not pass.
-This is different, and it has six named holes:
+This is different, and it has seven named holes:
 
 1. **A second hard link.** A mask covers a *path*, not an inode. If another name in the
    project points at the same file, the content is readable through it. `sbx` warns at
@@ -889,10 +889,14 @@ This is different, and it has six named holes:
 6. **A masked file you replace, for a moment.** The mask comes off with the old file and `sbx` puts
    it back on the new one ([above](#when-your-side-replaces-a-masked-file)). To change a secret
    without that moment, end the session first.
+7. **A disk that ignores the case of a name without Linux knowing it**, such as a folder shared by a
+   Mac or Windows. `sbx` looks for this at launch, and [refuses or
+   says so](#a-project-on-a-shared-disk).
 
-The cage cannot open any of these itself: it cannot create a hard link across a mask, and
+The cage cannot open the first six itself: it cannot create a hard link across a mask, and
 it cannot write a file into a denied directory. They are ways the *host side* can leave a
-path open, which is why they are worth knowing rather than worth panicking about. What it can do is
+path open, which is why they are worth knowing rather than worth panicking about. The seventh takes
+nothing but the other name, which is why a launch looks for it. What the cage can do besides is
 replace a [symbolic link](#deny-and-readonly) an entry goes through, which the launch warns about.
 
 The [git protection](#read-only-without-an-entry-the-project-config-and-git) has a larger
@@ -911,6 +915,38 @@ whatever appears inside; **[`scan`](#scan-closing-a-file-by-what-it-holds)**, wh
 every open instead of at launch and so covers a file that appears or changes mid-session, for
 the content it recognises; or **relaunch** the session after adding a secret the pattern should
 have caught.
+
+### A project on a shared disk
+
+A Mac's disk and a Windows one find a file under its name in any case: `prod.key` is also
+`PROD.KEY`. When Linux reads such a disk through a share (the project folder of the Lima guest on a
+Mac, `/mnt/c` under WSL2, a network drive), it takes the two names for two files. A mask holds one of
+them, and the cage opens the same file under the other.
+
+At each launch `sbx` opens what it masks under its name in the other case, and asks the kernel
+whether the mask would be there too. It never goes by the type of the disk, and a disk that folds
+case in the kernel itself, or an ordinary one, is not affected. Where the mask would be gone round:
+
+- an entry of `deny` or `readonly` **refuses the launch**, naming the entry and the other name. The
+  message offers to close a directory instead of the file where the disk leads both cases of a
+  directory's name to one directory, which it is asked too;
+- the files `sbx` [holds by itself](#read-only-without-an-entry-the-project-config-and-git), such as
+  `.git/config` and `.sbx.toml`, **are not held**: the launch warns and names them. Once the cage has
+  exited, `sbx` names each one that changed, with the number of lines added and the keys they set.
+  During the session the cage can write them, so look at what is named before your next git command.
+  A file above 256 KiB and a directory are not compared, and are named every time.
+
+What closes it is a project on a disk of the Linux system: the guest's own on a Mac, the
+distribution's own under WSL2. Where the disk leads both cases of a directory's name to one
+directory, `readonly = [".git"]` holds all of git's files, and the cage can no longer commit: the
+warning names this way out when it is one.
+
+Two things are not looked for. A disk that respects case may still have a second name for a file: a
+Mac finds an accented letter under both of its Unicode spellings, and Windows gives a long name a
+short one. And a name without any letter cannot be asked about: `sbx` says it cannot tell, on a disk
+that ignores case. What a given share does is only known by asking it: `sbx test fs <path>` answers
+from the project directory as a launch would, with the same refusal and the same warning. The
+behaviour above is established on a share simulated under Linux, and not on a Mac or under WSL2.
 
 ## git
 

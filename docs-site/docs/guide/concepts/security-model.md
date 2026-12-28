@@ -375,7 +375,10 @@ through the session is refused as well as one that was already there (and made e
 launch when it is absent, so the cage cannot create it), and the config, because
 `core.hooksPath`, `core.fsmonitor`, a filter or an alias names a program as surely as a hook
 does. A `git config` of your own replaces that file, which takes the protection off it until `sbx`
-[puts it back](../configuration/fs#when-your-side-replaces-a-masked-file), a moment later. The files
+[puts it back](../configuration/fs#when-your-side-replaces-a-masked-file), a moment later. On a
+folder shared by a Mac or Windows the cage may reach the file under its name in another case, around
+the protection: the launch [asks the disk](../configuration/fs#a-project-on-a-shared-disk), warns, and
+the end of the session names what changed. The files
 git reads as configuration beside it are held the same way (`.git/config.worktree`, and a
 linked worktree's `config.worktree`, `commondir` and `gitdir`), and a `.git/commondir` in the
 project's own repository, which would have git read its configuration from elsewhere, refuses

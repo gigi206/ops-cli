@@ -51,6 +51,7 @@
 use super::binds::ExtraBind;
 use super::locks::locked;
 use super::spec::Mount;
+use super::spelling::{Spelled, Spellings, asked_again};
 use crate::config::fspolicy::{FsPolicy, has_wildcard, matches_component};
 use crate::diag::{visible, visible_path};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -772,6 +773,8 @@ fn expand_against(
             }
         ));
     }
+    // Last, and not of more masks than a launch may have: each costs a look or two at the disk.
+    guard_spellings(&mut out, Spellings::of);
     out
 }
 
@@ -3955,6 +3958,7 @@ impl NestedLook {
 
     /// Add the file at `path`, if there is one, to what git reads in a repository.
     fn note(&self, path: PathBuf, out: &mut RepoFiles) {
+        asked_again(&path);
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             return;
         };
@@ -5546,6 +5550,126 @@ fn guard_hard_links(masked: &[Masked], field: &str, warnings: &mut Vec<String>) 
             ));
         }
     }
+}
+
+/// How many paths a message about spellings names before it counts the rest.
+const SPELLINGS_SHOWN: usize = 4;
+
+/// The disks [`guard_spellings`] is about, as its messages describe them.
+const RESPELLED_DISK: &str = "as a folder shared by a Mac or Windows does";
+
+/// Refuse the launch for an entry whose mask is gone round by writing the path in another case, and
+/// warn of what sbx holds by itself and cannot hold there ([`super::spelling`]). `ask` is
+/// [`Spellings::of`].
+///
+/// An entry somebody wrote says the path is closed, and a run with it open is the one thing it was
+/// written against. What sbx adds of its own is in every project with a repository, so refusing over
+/// it would leave no launch at all on such a disk: it is named, and the end of the session says
+/// which of them changed ([`super::maskkeeper::MaskKeeper::findings`]).
+fn guard_spellings(out: &mut Expanded, ask: impl Fn(Vec<PathBuf>) -> Spellings) {
+    if out.refused.is_some() || out.is_empty() {
+        return;
+    }
+    let masks: Vec<(&str, &Masked)> = (out.denied.iter().map(|m| ("deny", m)))
+        .chain(out.readonly.iter().map(|m| ("readonly", m)))
+        .collect();
+    let asked = masks.iter().map(|(_, m)| &m.path).chain(&out.pins);
+    let spellings = ask(asked.cloned().collect());
+    let (mut loose, mut unsure) = (Vec::new(), Vec::new());
+    let mut refused = None;
+    for (field, m) in masks {
+        match spellings.around(&m.path, out.pins.iter().map(PathBuf::as_path)) {
+            Spelled::Once => {}
+            Spelled::Unsure => unsure.push(m.path.as_path()),
+            Spelled::Also(_) if m.builtin => loose.push(m.path.as_path()),
+            Spelled::Also(other) => {
+                refused = Some(respelled_refusal(
+                    field,
+                    m,
+                    &other,
+                    &out.reach.project,
+                    &ask,
+                ));
+                break;
+            }
+        }
+    }
+    // From the project where they are in it, since a long warning is cut at its end.
+    let project = &out.reach.project;
+    let named = |paths: &[&Path]| {
+        let shown: Vec<String> = (paths.iter().take(SPELLINGS_SHOWN))
+            .map(|path| format!("`{}`", path.strip_prefix(project).unwrap_or(path).display()))
+            .collect();
+        match paths.len().saturating_sub(SPELLINGS_SHOWN) {
+            0 => shown.join(", "),
+            more => format!("{} and {more} more", shown.join(", ")),
+        }
+    };
+    let mut warnings = Vec::new();
+    if !loose.is_empty() {
+        // One entry over git's directory holds its files wherever a directory is found under one
+        // spelling, which this disk is asked: some give each spelling a directory of its own.
+        let git = project.join(".git");
+        let whole = loose
+            .iter()
+            .any(|path| path.starts_with(&git) && *path != git)
+            && ask(vec![git.clone()]).around(&git, []) == Spelled::Once;
+        let whole = if whole {
+            ", or name `.git` in `[fs] readonly`, which keeps the cage from committing too"
+        } else {
+            ""
+        };
+        warnings.push(format!(
+            "this disk finds a file under its name in another case, {RESPELLED_DISK}, and a mount \
+             holds one spelling, so the cage can write files sbx protects elsewhere: put the \
+             project on a disk of this Linux system{whole}. The end of the session says which of \
+             them changed: {}",
+            named(&loose)
+        ));
+    }
+    if !unsure.is_empty() {
+        warnings.push(format!(
+            "sbx cannot tell whether this disk finds a file under its name in another case, \
+             {RESPELLED_DISK}. If it does, the cage goes round what protects {}",
+            named(&unsure)
+        ));
+    }
+    out.warnings
+        .extend(warnings.iter().map(|text| visible(text)));
+    out.refused = refused;
+}
+
+/// Why the entry that masks `m` refuses the launch: the disk leads to it as `other` too, around the
+/// mask.
+///
+/// Naming the directory is a way out only where a directory is found under one spelling, which the
+/// disk is asked: some servers give one an entry per spelling as they do a file.
+fn respelled_refusal(
+    field: &str,
+    m: &Masked,
+    other: &Path,
+    project: &Path,
+    ask: impl Fn(Vec<PathBuf>) -> Spellings,
+) -> String {
+    let could = if field == "deny" { "read" } else { "write" };
+    let dir = m.path.parent().unwrap_or(project);
+    let directories_hold =
+        !m.is_dir && ask(vec![dir.to_path_buf()]).around(dir, []) == Spelled::Once;
+    let instead = match (directories_hold, dir == project) {
+        (false, _) => String::new(),
+        (true, false) => format!(", or name its directory `{}` instead", dir.display()),
+        (true, true) => {
+            ", or move the file into a directory of its own and name that directory".to_string()
+        }
+    };
+    visible(&format!(
+        "`[fs] {field}` entry `{}`: the disk `{}` is on also finds it as `{}`, \
+         {RESPELLED_DISK}, and a mount holds one spelling: the cage would {could} it under the \
+         other. Put the project on a disk of this Linux system{instead}",
+        m.pattern,
+        m.path.display(),
+        other.display()
+    ))
 }
 
 /// Warn, once per entry, about a masked path reached through a symbolic link.
@@ -13093,6 +13217,288 @@ mod tests {
             std::fs::read_dir(&second.dir).unwrap().next().is_none(),
             "the decoy directory must be empty, whatever the last launch left in it"
         );
+    }
+
+    /// The expansion of a project at `/p` on a disk where each path of `twice` is found under its
+    /// name in another case too, and those of `unsure` could not be asked, the rest being found once.
+    fn on_a_shared_disk(mut e: Expanded, twice: &[&str], unsure: &[&str]) -> Expanded {
+        e.reach.project = "/p".into();
+        guard_spellings(&mut e, |asked| {
+            Spellings::told(asked.into_iter().map(|path| {
+                let is = |among: &[&str]| among.iter().any(|p| Path::new(p) == path);
+                let told = match (is(twice), is(unsure)) {
+                    (true, _) => Spelled::Also(path.to_string_lossy().to_uppercase().into()),
+                    (_, true) => Spelled::Unsure,
+                    _ => Spelled::Once,
+                };
+                (path, told)
+            }))
+        });
+        e
+    }
+
+    fn at(path: &str, is_dir: bool, builtin: bool) -> Masked {
+        Masked {
+            path: path.into(),
+            is_dir,
+            pattern: path.trim_start_matches("/p/").into(),
+            builtin,
+        }
+    }
+
+    /// An entry somebody wrote refuses the launch when the disk finds what it masks under another
+    /// spelling, for a file and a directory, in either list, and through a directory above it: the
+    /// run would have open what the entry says is closed. The way out it names is one the disk was
+    /// asked about: a directory, where those are found once.
+    #[test]
+    fn an_entry_the_disk_goes_round_refuses_the_launch() {
+        let denied = |m: Masked| Expanded {
+            denied: vec![m],
+            ..Expanded::default()
+        };
+        let own = "move the file into a directory of its own";
+        for (e, twice, holds, lacks) in [
+            (
+                denied(at("/p/key", false, false)),
+                &["/p/key"][..],
+                &["[fs] deny", "`/P/KEY`", "read it", own][..],
+                "name its directory",
+            ),
+            (
+                denied(at("/p/key", false, false)),
+                &["/p/key", "/p"],
+                &["[fs] deny", "on a disk of this Linux system"],
+                own,
+            ),
+            (
+                denied(at("/p/d/key", false, false)),
+                &["/p/d/key"],
+                &["name its directory `/p/d` instead"],
+                own,
+            ),
+            (
+                denied(at("/p/d", true, false)),
+                &["/p/d"],
+                &["`/P/D`", "on a disk of this Linux system"],
+                own,
+            ),
+            (
+                Expanded {
+                    readonly: vec![at("/p/lock", false, false)],
+                    ..Expanded::default()
+                },
+                &["/p/lock"],
+                &["[fs] readonly", "write it"],
+                "read it",
+            ),
+            (
+                Expanded {
+                    denied: vec![at("/p/d/key", false, false)],
+                    pins: vec!["/p/d".into()],
+                    ..Expanded::default()
+                },
+                &["/p/d"],
+                &["`/P/D/key`"],
+                "name its directory",
+            ),
+        ] {
+            let e = on_a_shared_disk(e, twice, &[]);
+            let why = e.refused.as_deref().unwrap_or("nothing refused");
+            for what in holds {
+                assert!(why.contains(what), "`{what}` is not in: {why}");
+            }
+            assert!(!why.contains(lacks), "`{lacks}` is in: {why}");
+        }
+    }
+
+    /// What sbx holds by itself is named and does not refuse the launch, and the way out that holds
+    /// all of git's files is named where the disk finds a directory once. A disk that could not be
+    /// asked is said to be one, and one that finds each path once says nothing.
+    #[test]
+    fn what_sbx_holds_and_the_disk_goes_round_is_named() {
+        let project = || Expanded {
+            readonly: vec![
+                at("/p/.git/config", false, true),
+                at("/p/.git/hooks", true, true),
+                at("/p/.sbx.toml", false, true),
+                at("/p/lock", false, false),
+            ],
+            pins: vec!["/p/.git".into()],
+            ..Expanded::default()
+        };
+        let whole = "`.git` in `[fs] readonly`";
+        let said = |twice: &[&str], unsure: &[&str]| {
+            let e = on_a_shared_disk(project(), twice, unsure);
+            assert_eq!(e.refused, None);
+            e.warnings
+        };
+        assert_eq!(said(&[], &[]), Vec::<String>::new());
+
+        let files = said(&["/p/.git/config", "/p/.sbx.toml"], &[]);
+        let [files] = files.as_slice() else {
+            panic!("one warning: {files:#?}");
+        };
+        for what in ["`.git/config`, `.sbx.toml`", whole, "end of the session"] {
+            assert!(files.contains(what), "`{what}` is not in: {files}");
+        }
+        assert!(!files.contains("hooks"), "{files}");
+        // A warning is cut at its end, so what to do comes before the paths, of any length.
+        let long = format!("/p/.git/modules/{}/config", "n".repeat(400));
+        let e = Expanded {
+            readonly: vec![at(&long, false, true)],
+            ..Expanded::default()
+        };
+        let e = on_a_shared_disk(e, &[&long], &[]);
+        let cut = crate::sandbox::sanitize(&e.warnings[0]);
+        assert!(
+            cut.contains(whole) && cut.contains("disk of this Linux"),
+            "{cut}"
+        );
+        let only = said(&["/p/.sbx.toml"], &[]);
+        assert!(
+            only.len() == 1 && !only[0].contains(whole),
+            "nothing of git's is written there: {only:#?}"
+        );
+        // Every path of the project is found twice, its directories too.
+        let all = said(&["/p/.git", "/p/.git/config", "/p/.git/hooks"], &[]);
+        assert!(
+            all.len() == 1 && all[0].contains("`.git/hooks`") && !all[0].contains(whole),
+            "{all:#?}"
+        );
+
+        let unsure = said(&[], &["/p/lock"]);
+        assert!(
+            unsure.len() == 1 && unsure[0].contains("cannot tell") && unsure[0].contains("`lock`"),
+            "{unsure:#?}"
+        );
+    }
+
+    /// More paths than a message shows are counted, and a launch refused already is not asked about.
+    #[test]
+    fn a_message_about_spellings_is_bounded_and_adds_nothing_to_a_refusal() {
+        let names: Vec<String> = (0..SPELLINGS_SHOWN + 3)
+            .map(|n| format!("/p/f{n}"))
+            .collect();
+        let twice: Vec<&str> = names.iter().map(String::as_str).collect();
+        let many = || Expanded {
+            readonly: names.iter().map(|name| at(name, false, true)).collect(),
+            ..Expanded::default()
+        };
+        let e = on_a_shared_disk(many(), &twice, &[]);
+        assert!(
+            e.warnings[0].contains("`f3` and 3 more"),
+            "{:?}",
+            e.warnings
+        );
+        let mut refused = many();
+        refused.refused = Some("before".into());
+        let e = on_a_shared_disk(refused, &twice, &[]);
+        assert_eq!(
+            (e.refused.as_deref(), e.warnings.len()),
+            (Some("before"), 0)
+        );
+    }
+
+    /// The whole expansion, over a disk whose server ignores case: an entry that closes a file
+    /// refuses the launch, one that closes a directory does where the server numbers one per
+    /// spelling, and the project's own config is named.
+    #[test]
+    fn a_project_on_a_shared_disk_is_expanded_with_what_its_disk_does() {
+        let tmp = TmpDir::new();
+        if let Err(why) = crate::testutil::alone_with_mounts(
+            concat!(module_path!(), "::expanded_on_a_shared_disk"),
+            tmp.path(),
+            "a project on a shared disk",
+        ) {
+            skip_incapable!("skipping: {why}");
+        }
+    }
+
+    /// What git reads in a repository below the root is asked of the disk again at the end of the
+    /// session, which would otherwise be told from what the kernel kept of it.
+    #[test]
+    fn a_repositorys_file_written_under_another_name_changed_during_the_session() {
+        let tmp = TmpDir::new();
+        if let Err(why) = crate::testutil::alone_with_mounts(
+            concat!(module_path!(), "::changed_on_a_shared_disk"),
+            tmp.path(),
+            "a repository's file on a shared disk",
+        ) {
+            skip_incapable!("skipping: {why}");
+        }
+    }
+
+    /// The body [`a_repositorys_file_written_under_another_name_changed_during_the_session`] runs
+    /// alone, with mounts of its own to make; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone, in a user and mount namespace of the test that runs it"]
+    fn changed_on_a_shared_disk() {
+        use crate::testdisk::{Numbers, none_here, shared};
+        crate::testutil::when_run_alone(|dir| {
+            let root = match shared(Path::new(dir), Numbers::PerSpelling)? {
+                Ok(root) => root,
+                Err(why) => return none_here(&why),
+            };
+            // The file changes with each question: at the second after the epoch the first of them
+            // makes it, then at the next.
+            let written = root.join("grows");
+            let first = std::fs::symlink_metadata(&written)?.ctime();
+            let look = NestedLook {
+                reach: Reach::of(&root, &[], None),
+                root,
+                root_too: false,
+                since: (first + 1, 0),
+            };
+            let mut found = RepoFiles::default();
+            look.note(written.clone(), &mut found);
+            if !found.changed.contains(&written) {
+                let _ = crate::testutil::written("the file was not asked about again\n");
+                return Err(io::Error::other("not asked again"));
+            }
+            Ok(())
+        });
+    }
+
+    /// The body [`a_project_on_a_shared_disk_is_expanded_with_what_its_disk_does`] runs alone, with
+    /// mounts of its own to make; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone, in a user and mount namespace of the test that runs it"]
+    fn expanded_on_a_shared_disk() {
+        use crate::testdisk::{Numbers, none_here, shared};
+        crate::testutil::when_run_alone(|dir| {
+            let checked = (|| {
+                for (numbers, a_directory_holds) in
+                    [(Numbers::PerFile, true), (Numbers::PerSpelling, false)]
+                {
+                    let root = match shared(Path::new(dir), numbers)? {
+                        Ok(root) => root,
+                        Err(why) => return none_here(&why),
+                    };
+                    let expanded = |deny: &[&str], readonly: &[&str]| {
+                        expand(&root, &policy(deny, readonly), &[], None)
+                    };
+                    let refuses =
+                        |e: Expanded, what: &str| e.refused.is_some_and(|why| why.contains(what));
+                    let own = expanded(&[], &[]);
+                    let named = own.warnings.iter().any(|w| w.contains(".sbx.toml"));
+                    let found = [
+                        refuses(expanded(&["key.txt"], &[]), "KEY.TXT"),
+                        // As the configuration spells it, and not as the disk does.
+                        refuses(expanded(&["KEY.txt"], &[]), "key.TXT"),
+                        refuses(expanded(&[], &["key.txt"]), "KEY.TXT"),
+                        expanded(&["closed/"], &[]).refused.is_none() == a_directory_holds,
+                        own.refused.is_none() && named,
+                    ];
+                    if found != [true; 5] {
+                        return Err(io::Error::other(format!("{numbers:?}: {found:?}: {own:?}")));
+                    }
+                }
+                Ok(())
+            })();
+            checked.inspect_err(|e: &io::Error| {
+                let _ = crate::testutil::written(&format!("{e}\n"));
+            })
+        });
     }
 
     #[test]

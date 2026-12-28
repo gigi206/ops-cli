@@ -181,7 +181,7 @@ fn the_end_of_a_session_names_the_files_whose_mask_came_off() {
         left: BTreeMap::from([(4, "a symbolic link leads to it now".into())]),
         ..Told::default()
     };
-    let said = findings(&masks, &before, &approved, &told);
+    let said = findings(&masks, &before, &BTreeMap::new(), &approved, &told);
     let [config, key, gone] = said.as_slice() else {
         panic!("three files have something to be said: {said:#?}");
     };
@@ -210,18 +210,171 @@ fn the_end_of_a_session_names_the_files_whose_mask_came_off() {
     );
 }
 
+/// Where a disk finds a file under its name in another case too, the cage writes a read-only one
+/// with its mask in place, which no keeper sees: each that no longer holds what it held at launch is
+/// named, with what it was given, and so is one there was no comparing, and one of which it could
+/// not be told whether the disk does. One that holds the same, one a rule saved from the host wrote,
+/// and a changed one elsewhere say nothing.
+#[test]
+fn a_file_written_around_its_mask_is_named_at_the_end() {
+    let dir = TmpDir::new();
+    let at = |name: &str| dir.path().join(name);
+    let names = [
+        "config",
+        "same",
+        "saved",
+        "hooks",
+        "elsewhere",
+        "gone",
+        "unsure",
+    ];
+    let masks: Vec<KeptMask> = names.map(|name| mask(at(name), Keeps::ReadOnly)).into();
+    std::fs::create_dir(at("hooks")).unwrap();
+    for name in ["config", "same", "saved", "elsewhere", "gone", "unsure"] {
+        std::fs::write(at(name), "[core]\n\tbare = false\n").unwrap();
+    }
+    let before: BTreeMap<usize, Vec<u8>> = (0..masks.len())
+        .filter_map(|n| Some((n, small_file(&masks[n].path)?)))
+        .collect();
+    for name in ["config", "saved", "elsewhere", "unsure"] {
+        std::fs::write(at(name), "[core]\n\tbare = false\n\thooksPath = x\n").unwrap();
+    }
+    std::fs::remove_file(at("gone")).unwrap();
+    let respelled = [0, 1, 2, 3, 5]
+        .map(|n| (n, Spelled::Also("/OTHER".into())))
+        .into_iter()
+        .chain([(6, Spelled::Unsure)])
+        .collect();
+    // The keeper laid one of them again, as it does when the cage replaced it around its mask: the
+    // host had no hand in it, and it is told once.
+    let told = Told {
+        joined: true,
+        back: BTreeMap::from([(0, 1), (1, 2)]),
+        ..Told::default()
+    };
+    let said = findings(&masks, &before, &respelled, &[at("saved")], &told);
+    let [config, hooks, gone, unsure] = said.as_slice() else {
+        panic!("four to tell of: {said:#?}");
+    };
+    for (finding, holds) in [
+        (
+            config,
+            &["/config` changed", "`[core] hooksPath`", "another case"][..],
+        ),
+        (
+            hooks,
+            &["/hooks` may have changed", "could not compare"][..],
+        ),
+        (gone, &["/gone` changed", "this disk finds it"][..]),
+        (
+            unsure,
+            &["/unsure` changed", "could not tell whether this disk"][..],
+        ),
+    ] {
+        for what in holds {
+            assert!(finding.contains(what), "`{what}` is not in: {finding}");
+        }
+        assert!(!finding.contains("replaced on the host"), "{finding}");
+    }
+}
+
+/// What a file holds at the end of the session is asked of the disk again: the kernel keeps what it
+/// knew of the file under the name its mask is on, while the cage wrote it under the other.
+#[test]
+fn a_file_written_around_its_mask_is_read_as_it_is_at_the_end() {
+    let tmp = TmpDir::new();
+    if let Err(why) = crate::testutil::alone_with_mounts(
+        concat!(module_path!(), "::read_at_the_end_on_a_shared_disk"),
+        tmp.path(),
+        "a file on a shared disk",
+    ) {
+        skip_incapable!("skipping: {why}");
+    }
+}
+
+/// The body [`a_file_written_around_its_mask_is_read_as_it_is_at_the_end`] runs alone, with mounts
+/// of its own to make; anywhere else it does nothing.
+#[test]
+#[ignore = "run alone, in a user and mount namespace of the test that runs it"]
+fn read_at_the_end_on_a_shared_disk() {
+    use crate::testdisk::{Numbers, none_here, shared};
+    crate::testutil::when_run_alone(|dir| {
+        let root = match shared(Path::new(dir), Numbers::PerSpelling)? {
+            Ok(root) => root,
+            Err(why) => return none_here(&why),
+        };
+        let path = root.join("grows");
+        // What the kernel knows of the file from here, for a second.
+        let held = vec![b'x'; path.symlink_metadata()?.len() as usize];
+        let keeper = MaskKeeper {
+            masks: vec![mask(path, Keeps::ReadOnly)],
+            project: root,
+            before: BTreeMap::from([(0, held)]),
+            respelled: BTreeMap::from([(0, Spelled::Unsure)]),
+            running: Err("none".into()),
+        };
+        let said = keeper.findings();
+        if !said
+            .iter()
+            .any(|f| f.contains("changed during the session"))
+        {
+            let _ = crate::testutil::written(&format!("{said:?}\n"));
+            return Err(io::Error::other("not named"));
+        }
+        Ok(())
+    });
+}
+
+/// Which read-only paths are written around their mask is asked of the disk, a directory held above
+/// one included, and of no path the cage may not read: the launch refuses over those. One of which
+/// it could not be told is among them.
+#[test]
+fn the_files_written_around_their_mask_are_those_the_disk_finds_twice() {
+    let masks = [
+        mask("/p/.git", Keeps::Held),
+        mask("/p/.git/config", Keeps::ReadOnly),
+        mask("/p/sub", Keeps::Held),
+        mask("/p/sub/.git", Keeps::ReadOnly),
+        mask("/p/kept", Keeps::ReadOnly),
+        mask("/p/unsure", Keeps::ReadOnly),
+        mask("/p/key", Keeps::Denied),
+    ];
+    let twice = |path: &str| (path.into(), Spelled::Also(path.to_uppercase().into()));
+    let found = respelled(&masks, |asked| {
+        assert_eq!(asked.len(), masks.len(), "each path is asked about");
+        Spellings::told([
+            ("/p/.git".into(), Spelled::Once),
+            twice("/p/.git/config"),
+            twice("/p/sub"),
+            ("/p/sub/.git".into(), Spelled::Once),
+            ("/p/kept".into(), Spelled::Once),
+            ("/p/unsure".into(), Spelled::Unsure),
+            twice("/p/key"),
+        ])
+    });
+    let also = |path: &str| Spelled::Also(path.into());
+    assert_eq!(
+        found,
+        BTreeMap::from([
+            (1, also("/P/.GIT/CONFIG")),
+            (3, also("/P/SUB/.git")),
+            (5, Spelled::Unsure),
+        ])
+    );
+}
+
 /// A session whose masks nothing looked after says so, since a file replaced during it stayed
 /// open. One whose cage ended before the keeper reached it says nothing.
 #[test]
 fn a_session_without_its_keeper_says_so() {
     let masks = [mask("/p/a", Keeps::Denied)];
     let none = BTreeMap::new();
-    assert!(findings(&masks, &none, &[], &Told::default()).is_empty());
+    assert!(findings(&masks, &none, &BTreeMap::new(), &[], &Told::default()).is_empty());
     let told = Told {
         stopped: Some("it takes Linux 5.12 or later".into()),
         ..Told::default()
     };
-    let said = findings(&masks, &none, &[], &told);
+    let said = findings(&masks, &none, &BTreeMap::new(), &[], &told);
     assert!(
         said.len() == 1 && said[0].contains("Linux 5.12") && said[0].contains("open to the cage"),
         "{said:?}"
@@ -250,6 +403,7 @@ fn a_keeper_that_never_found_the_cage_says_so() {
             masks: vec![mask("/p/a", Keeps::Denied)],
             project: "/p".into(),
             before: BTreeMap::new(),
+            respelled: BTreeMap::new(),
             running: Ok(running),
         };
         keeper.findings()
@@ -331,7 +485,7 @@ fn a_directory_that_cannot_be_watched_is_looked_at_all_the_same() {
         unwatched: why,
         ..Told::default()
     };
-    let said = findings(&kept.masks, &BTreeMap::new(), &[], &told);
+    let said = findings(&kept.masks, &BTreeMap::new(), &BTreeMap::new(), &[], &told);
     assert!(
         said.len() == 1 && said[0].contains("Permission denied") && said[0].contains("200 ms"),
         "{said:?}"

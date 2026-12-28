@@ -1069,6 +1069,39 @@ pub(crate) fn queued(mut pipe: impl std::io::Read + std::os::fd::AsRawFd) -> Str
     }
 }
 
+/// Run the ignored test `entry` alone ([`alone`]) with mounts of its own to make, as root of a user
+/// and mount namespace (`unshare -rm`), and hand it `dir`. `Err` says why this host cannot, for a
+/// skip; a run that failed panics with what it wrote, and `what` names it.
+pub(crate) fn alone_with_mounts(entry: &str, dir: &Path, what: &str) -> Result<(), String> {
+    if crate::pathfind::find_on_path("unshare").is_none() {
+        return Err("no `unshare` on this host".into());
+    }
+    let alone = alone(entry, dir);
+    let mut command = std::process::Command::new("unshare");
+    command
+        .arg("-rm")
+        .arg(alone.get_program())
+        .args(alone.get_args())
+        .stdin(std::process::Stdio::null());
+    for (key, value) in alone.get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    let ran = run_within(&mut command, what);
+    if ran.ended_well() {
+        return crate::testdisk::missing(&ran.stdout).map_or(Ok(()), Err);
+    }
+    if ran.stdout.is_empty() && ran.stderr.contains("unshare") {
+        return Err(format!("no user namespace here: {}", ran.stderr.trim()));
+    }
+    panic!(
+        "{what}: the process ended with {}: {}{}",
+        ran.status, ran.stdout, ran.stderr
+    );
+}
+
 /// When this process is a test run alone ([`alone`]): run `body`, handed what the test was handed,
 /// and end the process there, never handing back to the harness, whose thread waiting for the
 /// test's end a filter `body` installed may leave unwoken. The process ends with 0, having written

@@ -4311,10 +4311,6 @@ mod tests {
         assert!(one[1].starts_with("  other-app:"));
     }
 
-    /// The marker the run alone of [`a_project_named_in_another_case_is_the_one_a_launch_keys_on`]
-    /// writes when this host gives it no directory that folds case, which is a skip and not a pass.
-    const NO_CASEFOLD: &str = "sbx-casefold: none here";
-
     /// In a directory that folds case, `--project` written in another case than the stored name is
     /// the project a launch from there keys on: the path `current_dir` answers after a `cd`, and
     /// its id. Matched on the spelling typed, it was another id, so another tree and other locks.
@@ -4325,45 +4321,16 @@ mod tests {
     #[test]
     fn a_project_named_in_another_case_is_the_one_a_launch_keys_on() {
         let dir = TmpDir::new();
-        let alone = crate::testutil::alone(
+        if let Err(why) = crate::testutil::alone_with_mounts(
             concat!(
                 module_path!(),
                 "::upgrade_project_in_a_casefolded_directory"
             ),
             dir.path(),
-        );
-        let mut command = std::process::Command::new("unshare");
-        command
-            .arg("-rm")
-            .arg(alone.get_program())
-            .args(alone.get_args())
-            .stdin(std::process::Stdio::null());
-        for (key, value) in alone.get_envs() {
-            match value {
-                Some(value) => command.env(key, value),
-                None => command.env_remove(key),
-            };
+            "--project in a casefolded directory",
+        ) {
+            skip_incapable!("skipping: {why}");
         }
-        if crate::pathfind::find_on_path("unshare").is_none() {
-            skip_incapable!("skipping: no `unshare` on this host");
-            return;
-        }
-        let ran = crate::testutil::run_within(&mut command, "--project in a casefolded directory");
-        if ran.ended_well() && ran.stdout.contains(NO_CASEFOLD) {
-            skip_incapable!("skipping: {}", ran.stdout.trim());
-            return;
-        }
-        if !ran.ended_well() && ran.stdout.is_empty() && ran.stderr.contains("unshare") {
-            skip_incapable!("skipping: no user namespace here: {}", ran.stderr.trim());
-            return;
-        }
-        assert!(
-            ran.ended_well(),
-            "the process ended with {}: {}{}",
-            ran.status,
-            ran.stdout,
-            ran.stderr
-        );
     }
 
     /// The body [`a_project_named_in_another_case_is_the_one_a_launch_keys_on`] runs alone, in a
@@ -4374,29 +4341,10 @@ mod tests {
         crate::testutil::when_run_alone(|dir| {
             // What fails is written out, since the run alone ends on a code and says nothing more.
             let checked = (|| -> std::io::Result<()> {
-                let mount = Path::new(dir).join("cf");
-                std::fs::create_dir(&mount)?;
-                let mounted = std::process::Command::new("mount")
-                    .args(["-t", "tmpfs", "-o", "casefold", "tmpfs"])
-                    .arg(&mount)
-                    .output()?;
-                if !mounted.status.success() {
-                    return crate::testutil::written(&format!(
-                        "{NO_CASEFOLD}: {}\n",
-                        String::from_utf8_lossy(&mounted.stderr).trim()
-                    ));
-                }
-                let folded = mount.join("folded");
-                std::fs::create_dir(&folded)?;
-                let flagged = std::process::Command::new("chattr")
-                    .arg("+F")
-                    .arg(&folded)
-                    .output();
-                if !flagged.as_ref().is_ok_and(|out| out.status.success()) {
-                    return crate::testutil::written(&format!(
-                        "{NO_CASEFOLD}: chattr +F {flagged:?}\n"
-                    ));
-                }
+                let folded = match crate::testdisk::casefolded(Path::new(dir))? {
+                    Ok(folded) => folded,
+                    Err(why) => return crate::testdisk::none_here(&why),
+                };
                 std::fs::create_dir(folded.join("proj"))?;
                 let typed = folded.join("Proj");
                 let resolved = upgrade_project(Some(typed.as_os_str()))

@@ -21,6 +21,10 @@
 //! gives away and does not make `[fs]` a boundary, and each file put back under its mask is told at
 //! the end of the session ([`MaskKeeper::findings`]).
 //!
+//! Where a disk finds a file under its name in another case too, the cage writes a read-only one
+//! around its mask ([`super::spelling`]). No keeper answers that: the launch says so, and the end of
+//! the session names each of those that no longer holds what it held at launch.
+//!
 //! A task's cage has no keeper: it runs a command the configuration declares, over a project it
 //! mounts read-only, and ends with it.
 //!
@@ -43,6 +47,7 @@
 //! ([`LOOK_UNWATCHED`]) in place of being woken, which the end of the session says too.
 
 use super::spec::SandboxSpec;
+use super::spelling::{Spelled, Spellings};
 use crate::config::PROJECT_CONFIG;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -112,6 +117,10 @@ pub(crate) struct MaskKeeper {
     /// What each read-only file held at launch, by its place in `masks`, for the ones small enough
     /// to compare ([`COMPARED_MAX`]).
     before: BTreeMap<usize, Vec<u8>>,
+    /// The read-only paths the cage writes around their mask, or may, by their place in `masks`:
+    /// this disk finds them under another spelling too, or could not be asked whether it does
+    /// ([`super::spelling`]).
+    respelled: BTreeMap<usize, Spelled>,
     running: Result<Running, String>,
 }
 
@@ -188,10 +197,12 @@ impl MaskKeeper {
             .filter(|(_, mask)| mask.keeps == Keeps::ReadOnly)
             .filter_map(|(at, mask)| Some((at, small_file(&mask.path)?)))
             .collect();
+        let respelled = respelled(&masks, Spellings::of);
         Some(MaskKeeper {
             masks,
             project: spec.workdir.clone(),
             before,
+            respelled,
             running: Running::start().map_err(|e| e.to_string()),
         })
     }
@@ -220,15 +231,39 @@ impl MaskKeeper {
                 ..Told::default()
             },
         };
+        // Ahead of the approvals, which read these files too.
+        for &at in self.respelled.keys() {
+            super::spelling::asked_again(&self.masks[at].path);
+        }
         // Asked only of a session with something to say: it reads and hashes each file.
         let approved = match crate::trust::default_store_dir() {
-            Some(store) if !told.back.is_empty() => {
+            Some(store) if !told.back.is_empty() || !self.respelled.is_empty() => {
                 crate::trust::approved_files(&store, &self.project.join(PROJECT_CONFIG))
             }
             _ => Vec::new(),
         };
-        findings(&self.masks, &self.before, &approved, &told)
+        findings(&self.masks, &self.before, &self.respelled, &approved, &told)
     }
+}
+
+/// The read-only `masks` that are gone round by writing the path in another case, by their place,
+/// and those of which it could not be told. `ask` is [`Spellings::of`].
+fn respelled(
+    masks: &[KeptMask],
+    ask: impl Fn(Vec<PathBuf>) -> Spellings,
+) -> BTreeMap<usize, Spelled> {
+    let spellings = ask(masks.iter().map(|mask| mask.path.clone()).collect());
+    let held = || {
+        let held = masks.iter().filter(|mask| mask.keeps == Keeps::Held);
+        held.map(|mask| mask.path.as_path())
+    };
+    masks
+        .iter()
+        .enumerate()
+        .filter(|(_, mask)| mask.keeps == Keeps::ReadOnly)
+        .map(|(at, mask)| (at, spellings.around(&mask.path, held())))
+        .filter(|(_, told)| *told != Spelled::Once)
+        .collect()
 }
 
 impl Running {
@@ -314,11 +349,13 @@ fn listen(output: impl io::Read) -> Told {
     told
 }
 
-/// What the end of a session says of `masks`, given what each read-only file held at launch, the
-/// files that hold what the project's trust approves, and what the keeper said.
+/// What the end of a session says of `masks`, given what each read-only file held at launch, which
+/// of them the cage writes around their mask or may, the files that hold what the project's trust
+/// approves, and what the keeper said.
 fn findings(
     masks: &[KeptMask],
     before: &BTreeMap<usize, Vec<u8>>,
+    respelled: &BTreeMap<usize, Spelled>,
     approved: &[PathBuf],
     told: &Told,
 ) -> Vec<String> {
@@ -331,6 +368,43 @@ fn findings(
             Keeps::Denied => ("read", "Change what it holds if the cage must not know it"),
         };
         let path = crate::diag::visible_path(&mask.path);
+        // A rule saved from the host during the session replaces the project's config and approves
+        // what it wrote. An approval is of a file's bytes, so nothing slipped in between.
+        let saved = mask.keeps == Keeps::ReadOnly && approved.contains(&mask.path);
+        // What it holds that it did not at launch, or `None` when it holds the same, whoever wrote
+        // it.
+        let added = || {
+            let Some(held) = before.get(&at) else {
+                return Some(Added::default());
+            };
+            match small_file(&mask.path) {
+                Some(now) if now == *held => None,
+                Some(now) => Some(Added::between(held, &now)),
+                None => Some(Added::default()),
+            }
+        };
+        // The cage writes it with its mask in place, and replaces it around the mask, which takes
+        // the mask off with no hand of the host's in it: what it holds is all there is to go by.
+        if let Some(told) = respelled.get(&at) {
+            let Some(added) = added().filter(|_| !saved) else {
+                continue;
+            };
+            let became = if before.contains_key(&at) {
+                "changed during the session"
+            } else {
+                "may have changed during the session, which sbx could not compare"
+            };
+            let found = match told {
+                Spelled::Unsure => "sbx could not tell whether this disk finds",
+                _ => "this disk finds",
+            };
+            out.push(format!(
+                "`{path}` {became}: {found} it under its name in another case too, where no mask \
+                 of sbx's is, so a program in the cage could have written it{}. {check}",
+                added.told()
+            ));
+            continue;
+        }
         if let Some(why) = told.left.get(&at) {
             out.push(format!(
                 "`{path}` was replaced on the host during the session, which takes the cage's mask \
@@ -342,19 +416,8 @@ fn findings(
         let Some(times) = told.back.get(&at) else {
             continue;
         };
-        // A rule saved from the host during the session replaces the project's config and approves
-        // what it wrote. An approval is of a file's bytes, so nothing slipped in between.
-        if mask.keeps == Keeps::ReadOnly && approved.contains(&mask.path) {
+        let Some(added) = added().filter(|_| !saved) else {
             continue;
-        }
-        let added = match before.get(&at) {
-            // Whoever wrote it, it holds what it held at launch.
-            Some(held) => match small_file(&mask.path) {
-                Some(now) if now == *held => continue,
-                Some(now) => Added::between(held, &now),
-                None => Added::default(),
-            },
-            None => Added::default(),
         };
         let times = match times {
             1 => String::new(),

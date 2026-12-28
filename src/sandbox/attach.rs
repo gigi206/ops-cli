@@ -492,21 +492,28 @@ fn dir_inside(pid: u32, path: &Path) -> Option<OwnedFd> {
     }
 }
 
-/// The directory at `path`, opened `O_PATH` as a root to resolve beneath ([`open_in_root`]).
+/// The directory at `path`, held by `O_PATH` as a root to resolve beneath ([`open_in_root`]).
+pub(in crate::sandbox) fn open_dir_path(path: &Path) -> io::Result<OwnedFd> {
+    held_by_path(path, libc::O_DIRECTORY)
+}
+
+/// The entry at `path`, held by `O_PATH`, a symbolic link at its end being the entry. Nothing of the
+/// file is opened: one that cannot be read, a FIFO nobody writes to or a device is held as any other
+/// is.
+pub(in crate::sandbox) fn hold_entry(path: &Path) -> io::Result<OwnedFd> {
+    held_by_path(path, libc::O_NOFOLLOW)
+}
+
+/// What `path` names, opened with `O_PATH` and `more`.
 ///
 /// By the syscall rather than through `OpenOptions::custom_flags`, which masks `O_PATH` out on musl,
 /// the target this binary ships as ([`crate::sandbox::forward::dial_cage_socket`] says how).
-pub(in crate::sandbox) fn open_dir_path(path: &Path) -> io::Result<OwnedFd> {
+fn held_by_path(path: &Path, more: libc::c_int) -> io::Result<OwnedFd> {
     use std::os::unix::ffi::OsStrExt as _;
     let path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path holding a NUL"))?;
     // SAFETY: `open` reads the NUL-terminated path and returns a fresh descriptor or -1.
-    let fd = unsafe {
-        libc::open(
-            path.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC | more) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }

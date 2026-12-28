@@ -128,20 +128,8 @@ enum LinkText {
 /// asked of the descriptor the text is then read from, so the answer and the text are about one
 /// inode.
 fn link_text_off_procfs(spelled: &Path) -> Option<LinkText> {
-    use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
-    let cpath = std::ffi::CString::new(spelled.as_os_str().as_encoded_bytes()).ok()?;
-    // SAFETY: `cpath` is a live NUL-terminated path for the duration of the call.
-    let raw = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw < 0 {
-        return None;
-    }
-    // SAFETY: `raw` is a fresh descriptor owned by nothing else; `link` closes it.
-    let link = unsafe { OwnedFd::from_raw_fd(raw) };
+    use std::os::fd::AsFd as _;
+    let link = crate::sandbox::attach::hold_entry(spelled).ok()?;
     if crate::storage::fs_magic_of(link.as_fd())? == PROC_SUPER_MAGIC {
         return Some(LinkText::Procfs);
     }

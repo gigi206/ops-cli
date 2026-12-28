@@ -195,7 +195,10 @@ A few further differences are worth knowing before they surprise you:
   project directory into the cage. Launching from there therefore hands the cage the
   Windows home directory, which is the opposite of what the security model is for.
   Keep projects in the distribution's own filesystem, where the bind is the project
-  and nothing above it.
+  and nothing above it. The Windows drive also finds a file under its name in any case, and where
+  Linux takes the two names for two files `[fs]` [cannot hold one
+  there](../configuration/fs#a-project-on-a-shared-disk): `sbx` asks at each launch, and refuses or
+  warns.
 - **Refusals and an app's own notifications are raised as Windows toasts.** A
   distribution owns no `org.freedesktop.Notifications`, and the desktop these announcements are for is the
   Windows one, so under a WSL kernel `sbx` raises them there instead. It also keeps the
@@ -325,6 +328,12 @@ subtree and asks you to name yours. The mount is writable, because a cage that c
 write the project is not a sandbox to work in, and that is also what makes the narrowing
 worth doing: apart from the two small directories the theme and notification channels
 below use, this mount is the whole of the guest's reach into the Mac's disk.
+
+**The shared subtree is on the Mac's disk, which ignores the case of a name by default.** Where the
+guest takes the two names for two files, `[fs]` [cannot hold one
+there](../configuration/fs#a-project-on-a-shared-disk). `sbx` asks at each launch: an entry that
+closes such a file refuses it, and for `.git/config` it warns and compares the file at the end of the
+session. A project cloned on the guest's own disk has neither limit, and is not visible from the Mac.
 
 Four things come from Lima rather than from `sbx`, and only the last takes a line of
 configuration:
