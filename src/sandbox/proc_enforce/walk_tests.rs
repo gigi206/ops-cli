@@ -895,6 +895,10 @@ fn a_walk_through_a_proc_ends_where_the_kernels_ends() {
 }
 
 /// Forty links are followed and no more, the kernel's own count.
+///
+/// The kernel is asked until it follows them. It walks a path without locks first, and starts again
+/// with them where a mount made meanwhile, by any process, disturbed that; the links of the first
+/// try stay counted, so a chain of more than twenty may be refused though it is not too long.
 #[test]
 fn a_walk_follows_as_many_links_as_the_kernel() {
     let dir = TmpDir::new();
@@ -906,12 +910,13 @@ fn a_walk_follows_as_many_links_as_the_kernel() {
     for (hop, errno) in [(40, None), (41, Some(libc::ELOOP))] {
         let name = hop.to_string();
         let mine = walk_from((0, 0), &start, &start, name.as_bytes(), Last::Followed);
-        let kernels = std::fs::metadata(dir.join(&name));
-        assert_eq!(
-            kernels.err().and_then(|e| e.raw_os_error()),
-            errno,
-            "{hop} links"
-        );
+        let kernels = (0..100).map(|_| std::fs::metadata(dir.join(&name)).err());
+        let refusals: Vec<_> = kernels
+            .map_while(|refused| refused?.raw_os_error())
+            .collect();
+        let followed = refusals.len() < 100;
+        assert_eq!(followed, errno.is_none(), "{hop} links");
+        assert!(refusals.iter().all(|&e| e == libc::ELOOP), "{refusals:?}");
         assert_eq!(mine.err(), errno, "{hop} links");
     }
 }
