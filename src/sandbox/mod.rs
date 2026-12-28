@@ -61,6 +61,7 @@ mod catalogue_freshness;
 // Kept apart from the declaration it serves (`crate::plugins::broker`) exactly as the resolver
 // runner is kept apart from the manifest it runs.
 mod broker;
+// The trees a cage writes, and a host socket opened without letting one choose which.
 pub(crate) mod broker_control;
 mod deb;
 pub(crate) mod distro;
@@ -74,6 +75,7 @@ mod packages;
 mod prebuilt;
 mod projectstore;
 mod resolve;
+pub(crate) mod written;
 // The resolver-plugin runner. Public to the crate for one function only: `sbx plugins info` shows
 // where a declared program resolves, and must use the very lookup a launch would.
 pub(crate) mod resolver;

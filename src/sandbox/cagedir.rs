@@ -17,7 +17,8 @@
 //! ([`super::gc`](mod@super::gc)), and [`hold_beneath`] holds one by `O_PATH`, for a mode to be set
 //! through it (the project store's state directories). [`hold_entry_beneath`] holds a config bind's
 //! source, a file or a directory, for bubblewrap to mount from the descriptor
-//! ([`super::binds::hold_bind_sources`]). The live-theme keyfile write ([`super::theme_relay`]), the
+//! ([`super::binds::hold_bind_sources`]), and a host socket's, to connect to it through the
+//! descriptor ([`super::written`]). The live-theme keyfile write ([`super::theme_relay`]), the
 //! project store's seed and the mise plugin registration take the descriptor and write through
 //! [`entry`]; the seed opens each directory it makes through [`open_entry_dir`]. The image unpack
 //! asks another question of a tree no cage holds (`distro::layers`): which component of a layer

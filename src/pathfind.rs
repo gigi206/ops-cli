@@ -97,7 +97,7 @@ pub(crate) fn find_all_in_dirs(
 
 /// The trees a cage writes as its project, which no program is started from: the project sbx is run
 /// in, and each one it was launched in before, where a session left what it wanted.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CageWritten {
     /// The project sbx is run in, canonical.
     here: Option<PathBuf>,
@@ -141,12 +141,13 @@ impl CageWritten {
     /// than the kernel follows leads nowhere, and is answered with where that was seen.
     pub(crate) fn met_by(&self, path: &Path) -> Option<PathBuf> {
         use crate::trust::ResolutionStop;
-        match crate::trust::resolution_stop(path, |at, _| self.is_project(at))? {
+        match crate::trust::resolution_stop(path, |at, _| self.holds(at))? {
             ResolutionStop::At(project) | ResolutionStop::TooManyLinks(project) => Some(project),
         }
     }
 
-    fn is_project(&self, at: &Path) -> bool {
+    /// Whether the canonical `at` is one of them.
+    pub(crate) fn holds(&self, at: &Path) -> bool {
         self.here.as_deref() == Some(at) || self.was_launched_in(at)
     }
 

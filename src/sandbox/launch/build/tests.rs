@@ -2558,64 +2558,8 @@ fn a_brokers_credential_joins_what_the_launchs_lines_are_redacted_against() {
     }
 }
 
-/// The host socket a broker's credential goes to is answered for by where it is: any name of the way
-/// to it that a cage writes lets that cage put another socket there, in this launch or in another.
-#[test]
-fn a_socket_a_cage_could_replace_is_told_from_one_it_could_not() {
-    use crate::pathfind::CageWritten;
-    let dir = TmpDir::new();
-    let at = |rel: &str| dir.path().join(rel);
-    for made in [
-        "project/run",
-        "earlier/run",
-        "shared/deep/held",
-        "shown/run",
-        "own/home",
-        "out/run",
-    ] {
-        std::fs::create_dir_all(at(made)).unwrap();
-    }
-    std::os::unix::fs::symlink(at("out/run"), at("project/link")).unwrap();
-    std::os::unix::fs::symlink(at("project/run"), at("out/into")).unwrap();
-    std::os::unix::fs::symlink(at("own"), at("named")).unwrap();
-    let bind = |rel: &str, writable| crate::config::Bind {
-        path: at(rel),
-        writable,
-    };
-    let declared = [
-        bind("shared", true),
-        bind("shared/deep/held", false),
-        bind("shown", false),
-        bind("out/one.sock", true),
-    ];
-    let binds = pin_sources(&declared, &at("project"), true);
-    let written = CageWritten::project(&at("earlier"));
-    let mut failed = Vec::new();
-    for (socket, tree) in [
-        ("project/pg.sock", Some("project")),
-        ("project/run/pg.sock", Some("project")),
-        ("project/link/pg.sock", Some("project")),
-        ("out/into/pg.sock", Some("project")),
-        ("shared/deep/pg.sock", Some("shared")),
-        ("shared/deep/held/pg.sock", Some("shared")),
-        ("earlier/run/pg.sock", Some("earlier")),
-        ("own/home/pg.sock", Some("own")),
-        ("shown/run/pg.sock", None),
-        ("out/run/pg.sock", None),
-        ("out/one.sock", None),
-        // Beside a tree, under a name that only begins with its own.
-        ("project-run.sock", None),
-    ] {
-        let found = written_around(&at(socket), &binds, &at("named"), &written);
-        if found != tree.map(at) {
-            failed.push(format!("{socket}: {found:?}"));
-        }
-    }
-    assert!(failed.is_empty(), "{failed:#?}");
-}
-
 /// A broker given a credential does not stand in front of a socket in the project, and the
-/// credential is not read for it. One that is given none stands.
+/// credential is not read for it. One that is given none stands, unless a link leads there.
 #[test]
 fn a_brokers_credential_is_not_read_for_a_socket_in_the_project() {
     let dir = TmpDir::new();
@@ -2655,6 +2599,10 @@ fn a_brokers_credential_is_not_read_for_a_socket_in_the_project() {
     assert_eq!(standing(&inside, &[]), Some(1));
     let outside = Path::new("/dev/null");
     assert_eq!(standing(outside, &[absent]), None, "it is read there");
+    // A link there leads wherever a session points it, so no broker stands behind one.
+    let link = project.join("link.sock");
+    std::os::unix::fs::symlink(&inside, &link).unwrap();
+    assert_eq!(standing(&link, &[]), Some(0));
 }
 
 /// The services the contract is told of are the ones that stand, each with the `allow` its own table

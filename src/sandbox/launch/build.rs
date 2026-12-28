@@ -607,43 +607,6 @@ fn tcp_broker_refusal(
     ))
 }
 
-/// The tree a cage writes that the host socket at `path` lies in, or is reached through: a
-/// read-write one of `binds`, sbx's own data directory `own`, which holds the homes and the stores
-/// of every cage, or a project of `written`. `None` when none of them holds it, which says nothing
-/// of a directory another project's own configuration binds read-write: this launch does not read it.
-///
-/// A cage that writes one name of the way decides where all of it leads, by a socket of its own or
-/// by a link, so any name inside the tree answers, a plain directory included: none of them is a
-/// mountpoint the kernel would refuse to move. Nothing narrower, a mask or a read-only bind in the
-/// tree, is taken for an answer: it belongs to one launch, while sbx opens the path again at each
-/// connection, and the cage of another session need not have it. The root of the tree is one, so a
-/// socket that is itself the bind stays where it is.
-fn written_around(
-    path: &Path,
-    binds: &[crate::config::Bind],
-    own: &Path,
-    written: &crate::pathfind::CageWritten,
-) -> Option<PathBuf> {
-    use crate::trust::ResolutionStop;
-    let roots: Vec<PathBuf> = binds
-        .iter()
-        .filter(|bind| bind.writable)
-        .map(|bind| bind.path.clone())
-        .chain([crate::trust::canonicalize_existing_prefix(own)])
-        .collect();
-    let root_above = |at: &Path| {
-        let mut above = roots.iter();
-        above.find(|root| at != root.as_path() && at.starts_with(root))
-    };
-    if let Some(project) = written.met_by(path) {
-        return Some(project);
-    }
-    match crate::trust::resolution_stop(path, |at, _| root_above(at).is_some())? {
-        ResolutionStop::At(at) => root_above(&at).cloned(),
-        ResolutionStop::TooManyLinks(at) => Some(at),
-    }
-}
-
 /// Which zone name this cage was asked for: whatever `TZ` will finally read, and the `timezone`
 /// field when nothing set `TZ`.
 ///
@@ -1889,6 +1852,13 @@ pub(super) fn broker_plugins(
         // down first.
         let (ring, feed) = broker::stand_up_feed(given.layout, record);
         broker_feed = Some(feed);
+        // The project is taken as written, whatever mode it is mounted in: that mode is this
+        // launch's, and another session may write what this one does not.
+        let trees = crate::sandbox::written::WrittenTrees::new(
+            &pin_sources(&given.cfg.binds, given.cwd, true),
+            given.layout.data_dir(),
+            crate::pathfind::CageWritten::now(),
+        );
         for binding in &given.cfg.brokers {
             let name = &binding.name;
             let table = crate::config::table_header("broker", name);
@@ -1922,7 +1892,19 @@ pub(super) fn broker_plugins(
                     ));
                     continue;
                 }
-                crate::config::BrokerTarget::Unix(_) => {}
+                // Refused at every connection too, a link being there or not when the launch looks.
+                // Said here so that a broker that would refuse them all is not announced.
+                crate::config::BrokerTarget::Unix(path) => {
+                    if let Err(why) = trees.unlinked(path) {
+                        crate::diag::warn_config(&format!(
+                            "`{table} socket` names `{}`, and {why}: a session could lead sbx to \
+                             another socket of yours by it — the cage gets no broker. Name the \
+                             socket where it is",
+                            crate::diag::visible_path(path)
+                        ));
+                        continue;
+                    }
+                }
                 // A protocol whose clients compute the socket's path has no path to compute when
                 // the resource is an endpoint: the two declarations are answering different
                 // questions, and standing the broker up anyway would put it where nothing looks.
@@ -1964,15 +1946,9 @@ pub(super) fn broker_plugins(
                 None
             } else {
                 // A cage's own socket at that path would be sent the credential, so none is even
-                // resolved for it. The project is taken as written, whatever mode it is mounted in:
-                // that mode is this launch's.
+                // resolved for it.
                 if let crate::config::BrokerTarget::Unix(path) = &binding.socket
-                    && let Some(tree) = written_around(
-                        path,
-                        &pin_sources(&given.cfg.binds, given.cwd, true),
-                        given.layout.data_dir(),
-                        &crate::pathfind::CageWritten::now(),
-                    )
+                    && let Some(tree) = trees.met_by(path)
                 {
                     crate::diag::warn_config(&format!(
                         "`{table} socket` is where a cage writes, so a session could put a socket \
@@ -2047,6 +2023,7 @@ pub(super) fn broker_plugins(
                 given.bwrap,
                 secret,
                 ring.clone(),
+                &trees,
             ) {
                 Ok((guard, reachable)) => {
                     // Narration, so it yields to `in_batch` like the equipping line above: a

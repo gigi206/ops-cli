@@ -1550,7 +1550,7 @@ fn serve_conn(
     bwrap: &std::path::Path,
     plugin: &crate::plugins::broker::BrokerPlugin,
     allow: &[String],
-    host_socket: &crate::config::BrokerTarget,
+    host: &HostResource,
     ring: &super::broker_control::BrokerRing,
     secret: Option<(&str, usize)>,
 ) -> Result<(), String> {
@@ -1584,7 +1584,7 @@ fn serve_conn(
     let marker = marker.as_ref();
     let mut decider =
         PluginProcess::start(bwrap, plugin, allow, marker).map_err(|e| e.to_string())?;
-    let mut host = connect_host(host_socket, spec)?;
+    let mut host = connect_host(host, spec)?;
 
     serve_exchanges(
         spec,
@@ -1611,14 +1611,23 @@ fn host_connect_budget(spec: &crate::plugins::broker::BrokerSpec) -> std::time::
     spec.host_deadline.min(CAGE_FIRST_FRAME)
 }
 
+/// The host resource a broker stands in front of, opened again at each connection.
+#[derive(Clone)]
+struct HostResource {
+    target: crate::config::BrokerTarget,
+    /// Where a cage could have put a link on the way to a Unix socket.
+    trees: super::written::WrittenTrees,
+}
+
 /// One connection to the host resource, whichever kind of endpoint was named, taken within
-/// [`host_connect_budget`].
+/// [`host_connect_budget`]. A Unix socket is reached through no link a cage could have put there
+/// ([`super::written::WrittenTrees::connect`]).
 ///
 /// Both kinds carry the read timeout `relay_one` documents as the caller's to set, and a write
 /// timeout beside it: the complement to the exchange budget it keeps itself, without which a wedged
 /// or trickling host resource wedges the cage waiting on it.
 fn connect_host(
-    target: &crate::config::BrokerTarget,
+    host: &HostResource,
     spec: &crate::plugins::broker::BrokerSpec,
 ) -> Result<Box<dyn ReadWrite>, String> {
     let budget = host_connect_budget(spec);
@@ -1630,9 +1639,11 @@ fn connect_host(
         ),
         _ => format!("cannot reach {name}: {e}"),
     };
-    match target {
+    match &host.target {
         crate::config::BrokerTarget::Unix(path) => {
-            let stream = connect_unix_within(path, budget)
+            let stream = host
+                .trees
+                .connect(path, budget)
                 .map_err(|e| refused(path.display().to_string(), e))?;
             let _ = stream.set_read_timeout(Some(spec.host_deadline));
             let _ = stream.set_write_timeout(Some(spec.host_deadline));
@@ -2196,6 +2207,7 @@ pub(crate) fn start(
     // The session's decision record, stood up once by the launch and shared by every broker it
     // starts — see [`super::broker_control`] for why it is one ring and not one per broker.
     ring: std::sync::Arc<super::broker_control::BrokerRing>,
+    trees: &super::written::WrittenTrees,
 ) -> io::Result<(Broker, Reachable)> {
     use std::os::unix::net::UnixListener;
 
@@ -2215,7 +2227,10 @@ pub(crate) fn start(
 
     let bwrap = bwrap.to_path_buf();
     let allow = binding.allow.clone();
-    let host_socket = binding.socket.clone();
+    let host = HostResource {
+        target: binding.socket.clone(),
+        trees: trees.clone(),
+    };
     // The accept loop's own copy: the wiring returned below reads the manifest again, and the
     // launcher's `plugin` outlives neither.
     let serving = plugin.clone();
@@ -2268,11 +2283,11 @@ pub(crate) fn start(
                     None,
                 );
             }
-            let (bwrap, plugin, allow, host_socket, ring, secret) = (
+            let (bwrap, plugin, allow, host, ring, secret) = (
                 bwrap.clone(),
                 plugin.clone(),
                 allow.clone(),
-                host_socket.clone(),
+                host.clone(),
                 ring.clone(),
                 secret.clone(),
             );
@@ -2285,7 +2300,7 @@ pub(crate) fn start(
                     &bwrap,
                     &plugin,
                     &allow,
-                    &host_socket,
+                    &host,
                     &ring,
                     secret.as_ref().map(|(v, n)| (v.as_str(), *n)),
                 ) {
@@ -2842,6 +2857,7 @@ mod tests {
             std::path::Path::new("/nonexistent/bwrap"),
             None,
             std::sync::Arc::new(super::super::broker_control::BrokerRing::new(1)),
+            &no_trees(),
         );
         let error = started
             .map(|_| ())
@@ -4538,6 +4554,42 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
         }
     }
 
+    /// No tree a cage writes, but a data directory that is not there.
+    fn no_trees() -> crate::sandbox::written::WrittenTrees {
+        let own = std::path::Path::new("/nonexistent/sbx");
+        crate::sandbox::written::WrittenTrees::new(&[], own, Default::default())
+    }
+
+    /// A broker's connection to its host resource goes through no link a cage could have put on the
+    /// way, and the refusal says which.
+    #[test]
+    fn a_broker_reaches_its_socket_through_no_link_a_cage_put_there() {
+        let dir = crate::testutil::TmpDir::new();
+        let (project, socket) = (dir.path().join("project"), dir.path().join("host.sock"));
+        std::fs::create_dir(&project).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let named = project.join("pg.sock");
+        std::os::unix::fs::symlink(&socket, &named).unwrap();
+        let written = crate::pathfind::CageWritten::project(&project);
+        let trees = crate::sandbox::written::WrittenTrees::new(
+            &[],
+            dir.path().join("own").as_path(),
+            written,
+        );
+        let reached = |trees| {
+            let target = crate::config::BrokerTarget::Unix(named.clone());
+            connect_host(&HostResource { target, trees }, &spec(None)).map(drop)
+        };
+        let why = reached(trees).expect_err("the link is in the project");
+        let link = format!("`{}` is a symlink where a cage writes", named.display());
+        assert!(why.ends_with(&link), "{why}");
+        assert_eq!(
+            reached(no_trees()),
+            Ok(()),
+            "the same link, where no cage writes"
+        );
+    }
+
     /// A Unix host resource whose listener stopped accepting does not hold a connection past the
     /// connect budget.
     ///
@@ -4565,8 +4617,11 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
         let mut quick = spec(None);
         quick.host_deadline = std::time::Duration::from_millis(200);
         let started = std::time::Instant::now();
-        let Err(why) = connect_host(&crate::config::BrokerTarget::Unix(path.clone()), &quick)
-        else {
+        let full = HostResource {
+            target: crate::config::BrokerTarget::Unix(path.clone()),
+            trees: no_trees(),
+        };
+        let Err(why) = connect_host(&full, &quick) else {
             panic!("the backlog is still full");
         };
         assert!(

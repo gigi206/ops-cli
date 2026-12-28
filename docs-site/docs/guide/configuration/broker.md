@@ -101,13 +101,19 @@ is one pointed somewhere nobody chose.
 - **The socket does not exist.** Checked before anything is stood up. A broker in front of
   nothing would accept the cage's connections and fail every message, which reads as the
   resource misbehaving rather than as a configuration that does not hold.
+- **A symlink leads to the socket, from where a cage writes.** That is anywhere in the project, in a
+  project you launched `sbx` in before, in a read-write [bind](binds) or in the data directory of
+  `sbx`. A session that wrote the link could have it lead to any other socket of yours, so `sbx`
+  follows none there: it looks before the broker is stood up, and refuses one that came up since at
+  each connection. Name the socket where it is. A link anywhere else is followed.
+  A socket that lies there itself, given no `secret`, does get its broker. Whatever socket a session
+  leaves at that path is then the one it speaks to, for the requests of every session after it.
 - **It is given a `secret`, and its socket is where a cage writes.** `sbx` opens the socket again at
   each connection and sends the credential to whatever listens there, so a session that wrote the
-  path could put a socket of its own in its place. That is any path in the project, in a project you
-  launched `sbx` in before, in a read-write [bind](binds) or in the data directory of `sbx`, or one
-  reached by a link there. Nothing in `[fs]` changes the answer: a mask is one launch's, and the
-  path is every session's. Keep the socket elsewhere, as under `$XDG_RUNTIME_DIR`, and out of the
-  read-write binds of your other projects, which a launch in this one does not read.
+  path could put a socket of its own in its place. That is any path in those same directories.
+  Nothing in `[fs]` changes the answer: a mask is one launch's, and the path is every session's.
+  Keep the socket elsewhere, as under `$XDG_RUNTIME_DIR`, and out of the read-write binds of your
+  other projects, which a launch in this one does not read.
 - **The path is not absolute, or its `$VAR` does not expand.** Only `~`, `$HOME` and
   `$XDG_RUNTIME_DIR` expand, the same vocabulary [`binds`](binds) uses.
 - **The table names no `socket`.** Nothing says which resource it stands in front of.
