@@ -2339,6 +2339,18 @@ mod tests {
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
         let in_use = || lock_in_use(data.path()).map_err(|e| e.to_string());
+        // The last answer, asked again while a lock is found held: a neighbouring test's fork may
+        // copy one this test let go, or one a question took for a moment.
+        let once_free = || {
+            let mut said = in_use();
+            crate::testutil::once_forks_let_go(|| {
+                if matches!(said, Ok(Some(_))) {
+                    said = in_use();
+                }
+                !matches!(said, Ok(Some(_)))
+            });
+            said
+        };
         assert_eq!(in_use(), Ok(None), "no project yet");
 
         let bare = project_dir(&layout, "bare");
@@ -2360,13 +2372,12 @@ mod tests {
             let held = flock_at(&lock, exclusive, None).unwrap();
             assert_eq!(in_use(), Ok(Some(lock)));
             drop(held);
-            crate::testutil::once_forks_let_go(|| in_use() == Ok(None));
-            assert_eq!(in_use(), Ok(None), "let go");
+            assert_eq!(once_free(), Ok(None), "let go");
         }
 
         fs::remove_file(tree.join(STORE_LOCK)).unwrap();
         fs::create_dir(tree.join(STORE_LOCK)).unwrap();
-        let said = in_use().expect_err("a directory takes the lock's name");
+        let said = once_free().expect_err("a directory takes the lock's name");
         assert!(said.contains("projects/p/store.lock"), "{said}");
     }
 
