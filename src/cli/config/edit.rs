@@ -1131,9 +1131,13 @@ sbx_editor() {
 /// missing from the host (`code --wait` over ssh) was found in the project, which the cage writes,
 /// and run. A first word holding a `/` is a path the user wrote and is taken as it stands, and so
 /// is a `PATH` the line assigns itself (`PATH=/opt/x/bin myeditor`): the program is looked up in
-/// that one, where an empty entry searches the working directory, as `./x` would. The
-/// editor still inherits the environment whole, so what it runs in turn, `env` or `nohup` included,
-/// is looked up in that, as everything an editor spawns is.
+/// that one, where an empty entry searches the working directory, as `./x` would. What the editor
+/// runs in turn, `env` or `nohup` included, is looked up in the `PATH` it inherits, which holds the
+/// same entries ([`crate::pathfind::narrow_path`]).
+///
+/// `$2` says what that `PATH` cannot: that there is nothing to search. No variable is handed on
+/// then, and a shell without one searches directories of its own, where the direct branch finds no
+/// editor.
 ///
 /// The line goes in as the bytes it is. `$EDITOR` is an `OsString`, and its lossy conversion would
 /// hand `sh` a `U+FFFD` where the value held a byte no encoding renders, so `sh` would run a program
