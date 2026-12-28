@@ -607,6 +607,43 @@ fn tcp_broker_refusal(
     ))
 }
 
+/// The tree a cage writes that the host socket at `path` lies in, or is reached through: a
+/// read-write one of `binds`, sbx's own data directory `own`, which holds the homes and the stores
+/// of every cage, or a project of `written`. `None` when none of them holds it, which says nothing
+/// of a directory another project's own configuration binds read-write: this launch does not read it.
+///
+/// A cage that writes one name of the way decides where all of it leads, by a socket of its own or
+/// by a link, so any name inside the tree answers, a plain directory included: none of them is a
+/// mountpoint the kernel would refuse to move. Nothing narrower, a mask or a read-only bind in the
+/// tree, is taken for an answer: it belongs to one launch, while sbx opens the path again at each
+/// connection, and the cage of another session need not have it. The root of the tree is one, so a
+/// socket that is itself the bind stays where it is.
+fn written_around(
+    path: &Path,
+    binds: &[crate::config::Bind],
+    own: &Path,
+    written: &crate::pathfind::CageWritten,
+) -> Option<PathBuf> {
+    use crate::trust::ResolutionStop;
+    let roots: Vec<PathBuf> = binds
+        .iter()
+        .filter(|bind| bind.writable)
+        .map(|bind| bind.path.clone())
+        .chain([crate::trust::canonicalize_existing_prefix(own)])
+        .collect();
+    let root_above = |at: &Path| {
+        let mut above = roots.iter();
+        above.find(|root| at != root.as_path() && at.starts_with(root))
+    };
+    if let Some(project) = written.met_by(path) {
+        return Some(project);
+    }
+    match crate::trust::resolution_stop(path, |at, _| root_above(at).is_some())? {
+        ResolutionStop::At(at) => root_above(&at).cloned(),
+        ResolutionStop::TooManyLinks(at) => Some(at),
+    }
+}
+
 /// Which zone name this cage was asked for: whatever `TZ` will finally read, and the `timezone`
 /// field when nothing set `TZ`.
 ///
@@ -1926,6 +1963,27 @@ pub(super) fn broker_plugins(
                 ));
                 None
             } else {
+                // A cage's own socket at that path would be sent the credential, so none is even
+                // resolved for it. The project is taken as written, whatever mode it is mounted in:
+                // that mode is this launch's.
+                if let crate::config::BrokerTarget::Unix(path) = &binding.socket
+                    && let Some(tree) = written_around(
+                        path,
+                        &pin_sources(&given.cfg.binds, given.cwd, true),
+                        given.layout.data_dir(),
+                        &crate::pathfind::CageWritten::now(),
+                    )
+                {
+                    crate::diag::warn_config(&format!(
+                        "`{table} socket` is where a cage writes, so a session could put a socket \
+                         of its own there and be sent the `secret` — the cage gets no broker. Keep \
+                         the socket outside every project you launch sbx in, and outside any \
+                         read-write bind. It is `{}`, reached through `{}`",
+                        crate::diag::visible_path(path),
+                        crate::diag::visible_path(&tree)
+                    ));
+                    continue;
+                }
                 // Resolved with **no** broker wired, which is what keeps the graph acyclic: a
                 // broker's own credential cannot be read through a broker, least of all through the
                 // one being stood up. A resolver that needs one fails here on its own terms, so say

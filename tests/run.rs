@@ -13328,6 +13328,76 @@ fn a_launch_that_stops_after_its_brokers_leaves_nothing_behind() {
     assert!(left.is_empty(), "left behind: {left:?}");
 }
 
+/// A broker given a credential is not stood up in front of a socket the cage could replace, and the
+/// launch goes on without it. The same broker stands once its socket is out of the project.
+#[test]
+fn a_broker_is_not_given_a_credential_for_a_socket_in_the_project() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = TmpDir::prefixed("r", "bsec");
+    let data = TmpDir::prefixed("r", "bsecd");
+    let config = TmpDir::prefixed("r", "bsecc");
+    probe_or_skip!(
+        "broker credential e2e",
+        run_in(project.path(), data.path(), &["true"])
+    );
+
+    let plugin = data.path().join("sbx/plugins/fake-broker");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"fake-broker\"\ntype = \"broker\"\nexec = \"broker\"\n[broker]\n\
+         cage_env = [\"FAKE_SOCK\"]\nframing = \"line\"\nmax_frame = 64\nuses_secret = true\n",
+    )
+    .unwrap();
+    let exec = plugin.join("broker");
+    std::fs::write(&exec, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let credential = config.path().join("credential");
+    std::fs::write(&credential, "sbx-fenced-credential\n").unwrap();
+    let sbx_cfg = config.path().join("sbx");
+    std::fs::create_dir_all(&sbx_cfg).unwrap();
+
+    for (at, stands) in [(project.path(), false), (config.path(), true)] {
+        let host = at.join("host.sock");
+        let _host = std::os::unix::net::UnixListener::bind(&host).expect("bind the host resource");
+        std::fs::write(
+            sbx_cfg.join("sbx.toml"),
+            format!(
+                "[broker.fake-broker]\nsocket = {}\nsecret = {}\n",
+                toml_str(&host),
+                toml_str(Path::new(&format!("file://{}", credential.display())))
+            ),
+        )
+        .unwrap();
+        let out = sbx()
+            .args([
+                "run",
+                "--",
+                "sh",
+                "-c",
+                "echo \"socket=${FAKE_SOCK:-none}\"",
+            ])
+            .current_dir(project.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("XDG_DATA_HOME", data.path())
+            .output()
+            .expect("spawn sbx run");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{}: {stderr}", host.display());
+        assert_eq!(
+            (
+                !stdout.contains("socket=none"),
+                stderr.contains("stands in front of"),
+                !stderr.contains("is where a cage writes"),
+            ),
+            (stands, stands, stands),
+            "{}: {stdout}{stderr}",
+            host.display()
+        );
+    }
+}
+
 /// `sbx secret check` answers for a credential what the launch does, in the same words, where that
 /// takes a resolver plugin, what `[plugin.<name>]` supplies it and the broker it was granted: it
 /// resolves behind the fence, it fails on what the plugin says, and it fails without the fence, which

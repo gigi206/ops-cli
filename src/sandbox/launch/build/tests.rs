@@ -2491,13 +2491,8 @@ fn the_socket_a_standing_broker_note_names_is_written_out() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// A broker's credential joins the set the launch's lines are redacted against, under the broker's
-/// name, as long as the length floor lets it be watched for.
-#[test]
-fn a_brokers_credential_joins_what_the_launchs_lines_are_redacted_against() {
-    let dir = TmpDir::new();
-    let layout = crate::store::Layout::under(&dir.path().join("data"));
-    crate::store::ensure(&layout).unwrap();
+/// Install a broker plugin named `fence` that may be given a credential, and that nothing here runs.
+fn install_fence(layout: &crate::store::Layout) {
     let plugin = layout.plugins_dir().join("fence");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(
@@ -2512,6 +2507,16 @@ fn a_brokers_credential_joins_what_the_launchs_lines_are_redacted_against() {
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )
     .unwrap();
+}
+
+/// A broker's credential joins the set the launch's lines are redacted against, under the broker's
+/// name, as long as the length floor lets it be watched for.
+#[test]
+fn a_brokers_credential_joins_what_the_launchs_lines_are_redacted_against() {
+    let dir = TmpDir::new();
+    let layout = crate::store::Layout::under(&dir.path().join("data"));
+    crate::store::ensure(&layout).unwrap();
+    install_fence(&layout);
     // Beside the project, never in it: a credential the cage could write is refused.
     let held = dir.path().join("credential");
     std::fs::write(&held, "fence value==\n").unwrap();
@@ -2551,6 +2556,105 @@ fn a_brokers_credential_joins_what_the_launchs_lines_are_redacted_against() {
         };
         assert_eq!(shown, want, "under a floor of {floor}");
     }
+}
+
+/// The host socket a broker's credential goes to is answered for by where it is: any name of the way
+/// to it that a cage writes lets that cage put another socket there, in this launch or in another.
+#[test]
+fn a_socket_a_cage_could_replace_is_told_from_one_it_could_not() {
+    use crate::pathfind::CageWritten;
+    let dir = TmpDir::new();
+    let at = |rel: &str| dir.path().join(rel);
+    for made in [
+        "project/run",
+        "earlier/run",
+        "shared/deep/held",
+        "shown/run",
+        "own/home",
+        "out/run",
+    ] {
+        std::fs::create_dir_all(at(made)).unwrap();
+    }
+    std::os::unix::fs::symlink(at("out/run"), at("project/link")).unwrap();
+    std::os::unix::fs::symlink(at("project/run"), at("out/into")).unwrap();
+    std::os::unix::fs::symlink(at("own"), at("named")).unwrap();
+    let bind = |rel: &str, writable| crate::config::Bind {
+        path: at(rel),
+        writable,
+    };
+    let declared = [
+        bind("shared", true),
+        bind("shared/deep/held", false),
+        bind("shown", false),
+        bind("out/one.sock", true),
+    ];
+    let binds = pin_sources(&declared, &at("project"), true);
+    let written = CageWritten::project(&at("earlier"));
+    let mut failed = Vec::new();
+    for (socket, tree) in [
+        ("project/pg.sock", Some("project")),
+        ("project/run/pg.sock", Some("project")),
+        ("project/link/pg.sock", Some("project")),
+        ("out/into/pg.sock", Some("project")),
+        ("shared/deep/pg.sock", Some("shared")),
+        ("shared/deep/held/pg.sock", Some("shared")),
+        ("earlier/run/pg.sock", Some("earlier")),
+        ("own/home/pg.sock", Some("own")),
+        ("shown/run/pg.sock", None),
+        ("out/run/pg.sock", None),
+        ("out/one.sock", None),
+        // Beside a tree, under a name that only begins with its own.
+        ("project-run.sock", None),
+    ] {
+        let found = written_around(&at(socket), &binds, &at("named"), &written);
+        if found != tree.map(at) {
+            failed.push(format!("{socket}: {found:?}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A broker given a credential does not stand in front of a socket in the project, and the
+/// credential is not read for it. One that is given none stands.
+#[test]
+fn a_brokers_credential_is_not_read_for_a_socket_in_the_project() {
+    let dir = TmpDir::new();
+    let layout = crate::store::Layout::under(&dir.path().join("data"));
+    crate::store::ensure(&layout).unwrap();
+    install_fence(&layout);
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let inside = project.join("pg.sock");
+    let _listening = std::os::unix::net::UnixListener::bind(&inside).unwrap();
+    // Reading it fails, and a credential that does not resolve stops a launch.
+    let absent = crate::config::SecretSource::File(dir.path().join("no-credential"));
+
+    let standing = |socket: &Path, secret: &[crate::config::SecretSource]| {
+        let mut cfg = crate::testutil::resolved(Vec::new(), Vec::new());
+        cfg.brokers = vec![crate::config::BrokerBinding {
+            name: "fence".to_string(),
+            socket: crate::config::BrokerTarget::Unix(socket.to_path_buf()),
+            allow: Vec::new(),
+            secret: secret.to_vec(),
+            host: crate::plugins::HostConfig::default(),
+            origin: crate::config::Provenance::Global,
+        }];
+        let host = BrokerHost {
+            layout: &layout,
+            cfg: &cfg,
+            cwd: &project,
+            bwrap: Path::new("/nonexistent/bwrap"),
+            quiet: true,
+            needles: None,
+        };
+        broker_plugins(&host, None)
+            .ok()
+            .map(|up| up.reachable.len())
+    };
+    assert_eq!(standing(&inside, std::slice::from_ref(&absent)), Some(0));
+    assert_eq!(standing(&inside, &[]), Some(1));
+    let outside = Path::new("/dev/null");
+    assert_eq!(standing(outside, &[absent]), None, "it is read there");
 }
 
 /// The services the contract is told of are the ones that stand, each with the `allow` its own table
