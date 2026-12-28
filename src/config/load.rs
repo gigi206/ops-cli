@@ -866,14 +866,16 @@ pub(crate) struct BindSource {
     pub(crate) leads_to: Option<PathBuf>,
 }
 
-/// What [`repointable_binds`] says of a declared bind path.
+/// What a launch is told of a bind that would not do what it says, by [`repointable_binds`] first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Repointable {
-    /// The cage decides, or may already have decided, what the path leads to: no launch mounts it.
+    /// The cage decides, or may already have decided, what the path leads to, or writes what the
+    /// bind keeps read-only: no launch mounts it.
     Refused(String),
-    /// The path names nothing, so this launch does not mount it, and the cage could make a link
-    /// there, which the next launch refuses.
-    Missing(String),
+    /// The launch goes on, and the person is told: the path names nothing, so it is not mounted,
+    /// and the cage could make a link there, which the next launch refuses, or it could not be told
+    /// whether the bind holds.
+    Warned(String),
 }
 
 /// Each declared bind path whose resolution the cage could decide, among the `sources` of
@@ -929,7 +931,7 @@ pub(crate) fn repointable_binds(
                 ))
             }
             // The remedy ahead of the second path: a long warning is cut at its end.
-            (Err(ResolutionStop::At(at)), None) => Repointable::Missing(format!(
+            (Err(ResolutionStop::At(at)), None) => Repointable::Warned(format!(
                 "bind `{source}` names nothing yet, and the cage can make a symbolic link on its \
                  way, which the next launch would refuse: create it before you launch, or remove \
                  the bind. The missing name is `{}`",
@@ -990,6 +992,23 @@ fn held_parents_for(binds: &[Bind], roots: &[PathBuf]) -> Vec<Bind> {
             path,
             writable: true,
         })
+        .collect()
+}
+
+/// The read-only binds among `binds` that lie in a directory the cage writes, so that the mount of
+/// each is all that keeps it from writing there. `binds` are taken as [`held_parents`] takes them.
+pub(crate) fn read_only_where_the_cage_writes(binds: &[Bind]) -> Vec<&Bind> {
+    let closes = |(at, bind): &(usize, &Bind)| {
+        let inside = bind.path.parent();
+        !bind.writable
+            && inside.is_some_and(|dir| writable_through(binds, dir))
+            && bind_at(&binds[at + 1..], &bind.path).is_none()
+    };
+    binds
+        .iter()
+        .enumerate()
+        .filter(closes)
+        .map(|(_, bind)| bind)
         .collect()
 }
 
@@ -6319,7 +6338,7 @@ mod tests {
             };
         let missing =
             |source: &str| match said_of(source, &[bind("ws", true), bind("proj", true)], false) {
-                Some(Repointable::Missing(said)) => said,
+                Some(Repointable::Warned(said)) => said,
                 other => panic!("{source} is not named: {other:?}"),
             };
         let writes = [ws, proj.clone()];
@@ -6480,6 +6499,35 @@ mod tests {
             "sbx's own directory, and what it holds, are not opened"
         );
         assert!(held_parents_for(&[], &roots).is_empty());
+    }
+
+    /// A read-only bind keeps the cage from writing by its mount alone where it lies in a directory
+    /// the cage writes: not at the top of what is mounted, nor under a read-only bind, nor where a
+    /// later one covers it.
+    #[test]
+    fn the_read_only_binds_a_second_name_would_write_are_those_in_a_directory_the_cage_writes() {
+        let bind = |path: &str, writable: bool| Bind {
+            path: PathBuf::from(path),
+            writable,
+        };
+        let (ws, a, keys) = ("/h/ws", "/h/ws/a", "/h/ws/a/keys");
+        for (binds, expected) in [
+            (&[bind(ws, true), bind(keys, false)][..], &[keys][..]),
+            (&[bind(ws, true), bind(a, false), bind(keys, false)], &[a]),
+            (&[bind(ws, true), bind(keys, true)], &[]),
+            (&[bind(ws, false), bind(keys, false)], &[]),
+            // Nothing of the directory that holds it is mounted.
+            (&[bind(ws, false)], &[]),
+            (&[bind(ws, true), bind(ws, false)], &[]),
+            // Covered, at its path and above it.
+            (&[bind(ws, true), bind(keys, false), bind(keys, true)], &[]),
+            (&[bind(ws, true), bind(keys, false), bind(a, true)], &[]),
+        ] {
+            let found = read_only_where_the_cage_writes(binds);
+            let found: Vec<&Path> = found.iter().map(|b| b.path.as_path()).collect();
+            let expected: Vec<&Path> = expected.iter().map(Path::new).collect();
+            assert_eq!(found, expected, "{binds:?}");
+        }
     }
 
     /// The directories between a read-write bind and another bind inside it are held, whichever

@@ -222,6 +222,184 @@ fn the_project_is_a_pin_source_in_the_mode_it_is_mounted_in() {
     }
 }
 
+/// What the disk is said to do of the paths a launch mounts: each of `twice` is found under its name
+/// in another case too, `unsure` could not be asked, and the rest are found once.
+fn on_a_disk<'a>(twice: &'a [&'a str], unsure: &'a str) -> impl Fn(Vec<PathBuf>) -> Spellings + 'a {
+    move |asked| {
+        Spellings::told(asked.into_iter().map(|path| {
+            let told = if twice.iter().any(|p| Path::new(p) == path) {
+                Spelled::Also(path.to_string_lossy().to_uppercase().into())
+            } else if path == Path::new(unsure) {
+                Spelled::Unsure
+            } else {
+                Spelled::Once
+            };
+            (path, told)
+        }))
+    }
+}
+
+/// A pin that closes sbx's own directory under one name and leaves it open under another stops the
+/// launch, as one that could not be asked about does: around it are the control sockets of every
+/// session. A directory held above it is asked about as it is, and the ones held close nothing by
+/// themselves.
+#[test]
+fn a_pin_the_disk_goes_round_is_told() {
+    let pin = |path: &str, writable: bool| binds::ExtraBind {
+        src: "/decoy".into(),
+        dest: path.into(),
+        writable,
+    };
+    let pins = [pin("/h/share", true), pin("/h/share/sbx", false)];
+    for (twice, unsure, told) in [
+        (&[][..], "", None),
+        (&["/h/share/sbx"][..], "", Some("`/H/SHARE/SBX`")),
+        (&["/h/share"], "", Some("`/H/SHARE/sbx`")),
+        (&[], "/h/share/sbx", Some("cannot tell")),
+        (&[], "/h/share", Some("cannot tell")),
+    ] {
+        let why = pin_gone_round(&pins, on_a_disk(twice, unsure));
+        match (&why, told) {
+            (None, None) => {}
+            (Some(why), Some(told)) if why.contains(told) => {}
+            other => panic!("{twice:?} {unsure:?}: {other:?}"),
+        }
+    }
+    let above = pin_gone_round(&pins[..1], on_a_disk(&["/h/share"], ""));
+    assert_eq!(above, None, "nothing of sbx's is there");
+}
+
+/// The pins of a launch are asked of the disk they are on, which is where sbx's data directory was
+/// put here: refused where the server numbers a directory once per spelling, and laid where it
+/// numbers it once.
+#[test]
+fn sbxs_directory_on_a_shared_disk_is_pinned_or_the_launch_refused() {
+    let tmp = TmpDir::new();
+    if let Err(why) = crate::testutil::alone_with_mounts(
+        concat!(module_path!(), "::pinned_on_a_shared_disk"),
+        tmp.path(),
+        "sbx's directory on a shared disk",
+    ) {
+        skip_incapable!("skipping: {why}");
+    }
+}
+
+/// The body [`sbxs_directory_on_a_shared_disk_is_pinned_or_the_launch_refused`] runs alone, with
+/// mounts of its own to make; anywhere else it does nothing.
+#[test]
+#[ignore = "run alone, in a user and mount namespace of the test that runs it"]
+fn pinned_on_a_shared_disk() {
+    use crate::testdisk::{Numbers, none_here, shared};
+    crate::testutil::when_run_alone(|dir| {
+        let dir = Path::new(dir);
+        let _env = crate::testutil::env_lock();
+        for (numbers, holds) in [(Numbers::PerFile, true), (Numbers::PerSpelling, false)] {
+            let root = match shared(dir, numbers)? {
+                Ok(root) => root,
+                Err(why) => return none_here(&why),
+            };
+            let _data = crate::testutil::EnvVar::set("XDG_DATA_HOME", &root);
+            let whole = [crate::config::Bind {
+                path: root.clone(),
+                writable: true,
+            }];
+            let laid = control_plane_binds(dir, Some(&decoys_at(dir)), &whole);
+            let as_it_should = match &laid {
+                Ok((pins, _)) => holds && pins.iter().any(|pin| pin.dest == root.join("sbx")),
+                Err(why) => !holds && why.to_string().contains("/SBX`"),
+            };
+            if !as_it_should {
+                let said = laid.map(|(pins, _)| pins);
+                let _ = crate::testutil::written(&format!("{numbers:?}: {said:?}\n"));
+                return Err(io::Error::other("pinned otherwise"));
+            }
+        }
+        Ok(())
+    });
+}
+
+/// A read-only bind inside a read-write one stops the launch where the disk leads to it under
+/// another name, its own or that of a directory held above it, and is told of where the disk could
+/// not be asked. A directory held above any bind is told of, since it can then be renamed. What is
+/// told of a declared path is told all the same, and a launch with no such bind asks the disk
+/// nothing.
+#[test]
+fn a_read_only_bind_the_disk_goes_round_refuses_the_launch() {
+    use crate::config::Repointable;
+    let tmp = TmpDir::new();
+    let bind = |path: &str, writable: bool| crate::config::Bind {
+        path: path.into(),
+        writable,
+    };
+    let binds = [
+        bind("/h/ws", true),
+        bind("/h/ws/a/keys", false),
+        bind("/h/p", true),
+    ];
+    let told = |twice: &[&str], unsure: &str| {
+        binds_gone_round(&[], &binds, |_| false, on_a_disk(twice, unsure))
+    };
+    assert_eq!(told(&[], ""), []);
+    match &told(&["/h/ws/a/keys"], "")[..] {
+        [Repointable::Refused(why)] if why.contains("`/H/WS/A/KEYS`") => {}
+        said => panic!("{said:?}"),
+    }
+    match &told(&["/h/ws/a"], "")[..] {
+        [Repointable::Warned(moved), Repointable::Refused(why)]
+            if moved.contains("also finds as `/H/WS/A`") && why.contains("`/H/WS/A/keys`") => {}
+        said => panic!("{said:?}"),
+    }
+    match &told(&[], "/h/ws/a/keys")[..] {
+        [Repointable::Warned(why)] if why.contains("It is `/h/ws/a/keys`") => {}
+        said => panic!("{said:?}"),
+    }
+    match &told(&[], "/h/ws/a")[..] {
+        [Repointable::Warned(moved), Repointable::Warned(why)]
+            if moved.contains("cannot tell") && why.contains("It is `/h/ws/a/keys`") => {}
+        said => panic!("{said:?}"),
+    }
+    // Above a bind the cage writes, it is the directory alone.
+    let written = [bind("/h/ws", true), bind("/h/ws/a/b/p", true)];
+    let said = binds_gone_round(
+        &[],
+        &written,
+        |_| false,
+        on_a_disk(&["/h/ws/a", "/h/ws/a/b"], ""),
+    );
+    match &said[..] {
+        [Repointable::Warned(moved)] if moved.contains("The directory is `/h/ws/a`,") => {}
+        said => panic!("{said:?}"),
+    }
+    // A warning is cut at its end, so what to do comes before the paths, of any length.
+    let long = format!("/h/ws/{}/keys", "n".repeat(1000));
+    let binds = [bind("/h/ws", true), bind(&long, false)];
+    let above = Path::new(&long).parent().unwrap().to_str().unwrap();
+    for (twice, unsure) in [(&[above][..], ""), (&[], &long[..])] {
+        let said = binds_gone_round(&[], &binds, |_| false, on_a_disk(twice, unsure));
+        let Some(Repointable::Warned(why)) = said.first() else {
+            panic!("{said:?}");
+        };
+        let cut = crate::sandbox::sanitize(why);
+        assert!(cut.contains("put it on a disk of this Linux"), "{cut}");
+    }
+    let root = tmp.path().canonicalize().unwrap();
+    let absent = crate::config::BindSource {
+        declared: root.join("absent"),
+        leads_to: None,
+    };
+    let whole = crate::config::Bind {
+        path: root,
+        writable: true,
+    };
+    let said = binds_gone_round(
+        &[absent],
+        &[whole],
+        |_| false,
+        |asked| panic!("asked about {asked:?}"),
+    );
+    assert!(matches!(&said[..], [Repointable::Warned(_)]), "{said:?}");
+}
+
 /// And it arrives canonicalized, because the roots it is tested for containment against are.
 ///
 /// A symlinked component would otherwise mean the project never looks like it contains anything.

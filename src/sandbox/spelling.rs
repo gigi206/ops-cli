@@ -26,6 +26,10 @@ use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
+/// The disks this is about, as a message describes one after saying that it finds a file under its
+/// name in another case.
+pub(crate) const RESPELLED_DISK: &str = "as a folder shared by a Mac or Windows does";
+
 /// What a mount on a path covers of what the path names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Spelled {
@@ -154,7 +158,8 @@ enum Pair {
 /// A name without a letter has no other case, and a path that is not there yet cannot be opened:
 /// both are answered from the nearest path above that can be asked. What it says of the disk settles
 /// the first only when the disk tells the two cases apart, and the second whenever a mount above it
-/// is not gone round, since what is made there later is a directory too.
+/// is not gone round, since what is made there later is a directory too. A path with no letter in
+/// any of its names comes down to the root of this host, whose disk tells them apart.
 fn ask(disk: &impl Disk, path: &Path, compared: &mut HashMap<PathBuf, Pair>) -> Spelled {
     let mut absent = false;
     for at in path.ancestors() {
@@ -180,7 +185,11 @@ fn ask(disk: &impl Disk, path: &Path, compared: &mut HashMap<PathBuf, Pair>) -> 
             Pair::Same | Pair::Alias | Pair::Unsure => Spelled::Unsure,
         };
     }
-    Spelled::Unsure
+    if absent {
+        Spelled::Unsure
+    } else {
+        Spelled::Once
+    }
 }
 
 /// Compare what `at` names with what `other` does.

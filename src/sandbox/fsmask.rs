@@ -51,7 +51,7 @@
 use super::binds::ExtraBind;
 use super::locks::locked;
 use super::spec::Mount;
-use super::spelling::{Spelled, Spellings, asked_again};
+use super::spelling::{RESPELLED_DISK, Spelled, Spellings, asked_again};
 use crate::config::fspolicy::{FsPolicy, has_wildcard, matches_component};
 use crate::diag::{visible, visible_path};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -5554,9 +5554,6 @@ fn guard_hard_links(masked: &[Masked], field: &str, warnings: &mut Vec<String>) 
 
 /// How many paths a message about spellings names before it counts the rest.
 const SPELLINGS_SHOWN: usize = 4;
-
-/// The disks [`guard_spellings`] is about, as its messages describe them.
-const RESPELLED_DISK: &str = "as a folder shared by a Mac or Windows does";
 
 /// Refuse the launch for an entry whose mask is gone round by writing the path in another case, and
 /// warn of what sbx holds by itself and cannot hold there ([`super::spelling`]). `ask` is

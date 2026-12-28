@@ -100,7 +100,8 @@ fn what_a_mount_covers_is_told_from_the_entries_a_disk_answers_with() {
 
 /// A name without a letter, and one that is not there yet, are answered from the directory they are
 /// in: covered where the disk tells two cases apart. Where it does not, the first is unsure, since
-/// nothing was asked of a file, and the second is what the directory is, being made one.
+/// nothing was asked of a file, and the second is what the directory is, being made one. A path of
+/// such names alone is answered from the root.
 #[test]
 fn what_cannot_be_asked_is_answered_from_the_directory_above() {
     for (disk, of) in [
@@ -120,6 +121,7 @@ fn what_cannot_be_asked_is_answered_from_the_directory_above() {
     ] {
         assert_eq!([disk.of("/d/1234"), disk.of("/d/absent")], of);
     }
+    assert_eq!(told(&["1234"], exact).of("/12/34"), Spelled::Once);
 }
 
 /// On an ordinary disk, whatever stands at a name and at the same name in the other case answers for

@@ -149,6 +149,10 @@ names.
   this cage writes: a link in another project, which a cage of that project can change, is not seen.
   A declared path that names nothing yet at a place the cage writes is a warning, since the launch
   has nothing to mount there; if the cage puts a link at that name, the next launch is refused.
+- A read-only bind inside a read-write one is refused on a disk that finds a path under its name in
+  another case without Linux knowing it, such as a folder shared by a Mac or Windows: the cage would
+  write it under that name. The launch asks the disk, as [`[fs]`
+  does](fs#a-project-on-a-shared-disk), and warns when it cannot tell.
 - A bubblewrap without `--bind-fd` (upstream releases before 0.10.0) is handed the path
   instead, and the launch warns: there a parent swapped between the resolution and the
   mount still races.
@@ -240,7 +244,9 @@ The cage writes in them, but cannot rename or remove one (`EBUSY`), which would 
 another project at the path of yours, for your own tools and the next launch to read. Moving a
 file across one of them is a copy (`EXDEV`, which `mv` handles). Only the real path is held: a
 symbolic link inside the bind that you go through to reach the project can still be replaced, so
-launch from the real path, and use it on the host.
+launch from the real path, and use it on the host. On a disk that finds a path under its name in
+another case without Linux knowing it, the directory can still be renamed under that name: the
+launch [asks the disk](fs#a-project-on-a-shared-disk) and warns.
 
 ## The control plane is protected
 
@@ -271,6 +277,10 @@ On a Lima guest on a Mac, the two directories the template mounts from the Mac, 
 - A **symbolic link** to one of them, or out of one of them, stops the launch
   when the cage could replace the link or write what it leads to: a link cannot be pinned.
   The message names the link.
+- On a disk that finds a directory **under its name in another case** without Linux knowing it, a pin
+  closes one name and leaves the other. The launch [asks the disk](fs#a-project-on-a-shared-disk) and
+  stops when a root would be reached that way, or when it cannot tell. Keep `sbx`'s directories on a
+  disk of the Linux system, or launch from a directory that does not contain them.
 
 This closes an escalation where a writable parent directory would let the agent
 rename a control-plane directory out of the way and substitute a forged one. See

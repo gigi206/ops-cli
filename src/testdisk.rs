@@ -58,7 +58,7 @@ pub(crate) enum Numbers {
 
 /// The files of a [`shared`] disk: the directory each is in, its name, and whether it is a
 /// directory. A file's number is its place here and one more, the first being the root.
-const FILES: [(u64, &str, bool); 8] = [
+const FILES: [(u64, &str, bool); 9] = [
     (0, "", true),
     (1, "key.txt", false),
     (1, "closed", true),
@@ -66,6 +66,7 @@ const FILES: [(u64, &str, bool); 8] = [
     (1, "1234", false),
     (1, "été", false),
     (1, ".sbx.toml", false),
+    (1, "sbx", true),
     (1, "grows", false),
 ];
 

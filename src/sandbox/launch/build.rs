@@ -33,6 +33,7 @@ use super::startup::compose_startup_cmd;
 use super::*;
 use crate::sandbox::contract::{FencedService, ServiceGrant};
 use crate::sandbox::projectstore::store_lock_wait_note;
+use crate::sandbox::spelling::{RESPELLED_DISK, Spelled, Spellings};
 
 /// The programs the in-cage task client is written against: the **cage's** shell, its `socat`, and
 /// coreutils' `head`.
@@ -303,7 +304,109 @@ fn control_plane_binds(
     let wanted = crate::config::control_plane_pins(sources);
     let decoys = pin_decoys(data_dir, staged, &wanted, sources)?;
     let pins = establish_control_plane_pins(&wanted, sources, decoys.as_ref())?;
-    Ok((pins, decoys))
+    match pin_gone_round(&pins, Spellings::of) {
+        Some(why) => Err(io::Error::other(format!(
+            "{why}; keep sbx's directories on a disk of this Linux system"
+        ))),
+        None => Ok((pins, decoys)),
+    }
+}
+
+/// Why one of the control-plane `pins` does not close sbx's own directory to the cage: the disk
+/// finds it under its name in another case too, where no pin is, or could not be asked whether it
+/// does ([`crate::sandbox::spelling`]). `None` where each of them holds. `ask` is
+/// [`Spellings::of`].
+fn pin_gone_round(
+    pins: &[binds::ExtraBind],
+    ask: impl Fn(Vec<PathBuf>) -> Spellings,
+) -> Option<String> {
+    let spellings = ask(pins.iter().map(|pin| pin.dest.clone()).collect());
+    let held = || {
+        let held = pins.iter().filter(|pin| pin.writable);
+        held.map(|pin| pin.dest.as_path())
+    };
+    pins.iter().filter(|pin| !pin.writable).find_map(|pin| {
+        let at = crate::diag::visible_path(&pin.dest);
+        match spellings.around(&pin.dest, held()) {
+            Spelled::Once => None,
+            Spelled::Also(other) => Some(format!(
+                "the disk `{at}` is on also finds it as `{}`, {RESPELLED_DISK}, where no mount of \
+                 sbx's is",
+                crate::diag::visible_path(&other)
+            )),
+            Spelled::Unsure => Some(format!(
+                "sbx cannot tell whether the disk `{at}` is on also finds it under its name in \
+                 another case, {RESPELLED_DISK}"
+            )),
+        }
+    })
+}
+
+/// What is told of the binds that would not do what they say: a `declared` path the cage could lead
+/// elsewhere ([`crate::config::repointable_binds`]), a read-only one of `sources` that it writes
+/// under another name, and a directory held above one that it renames under another.
+///
+/// The last two lie in a directory the cage writes, on a disk that finds a path under its name in
+/// another case too ([`crate::sandbox::spelling`]): the mount is on one of the two. A read-only bind
+/// is reached around it, so no launch is made of one; a directory that moves leaves every bind where
+/// it is, so that one is told. `sources` and `closed` are taken as `repointable_binds` takes them,
+/// and `ask` is [`Spellings::of`].
+fn binds_gone_round(
+    declared: &[crate::config::BindSource],
+    sources: &[crate::config::Bind],
+    closed: impl Fn(&Path) -> bool,
+    ask: impl Fn(Vec<PathBuf>) -> Spellings,
+) -> Vec<crate::config::Repointable> {
+    use crate::config::Repointable;
+    let mut found = crate::config::repointable_binds(declared, sources, closed);
+    let read_only = crate::config::read_only_where_the_cage_writes(sources);
+    let held = crate::config::held_parents(sources);
+    if read_only.is_empty() && held.is_empty() {
+        return found;
+    }
+    let asked = held.iter().chain(read_only.iter().copied());
+    let spellings = ask(asked.map(|bind| bind.path.clone()).collect());
+    let around = |path: &Path| spellings.around(path, held.iter().map(|dir| dir.path.as_path()));
+    // The first says it for the others: they are on one disk more often than not.
+    let moved = held.iter().find_map(|dir| {
+        let at = crate::diag::visible_path(&dir.path);
+        let found = match around(&dir.path) {
+            Spelled::Once => return None,
+            Spelled::Also(other) => {
+                let other = crate::diag::visible_path(&other);
+                format!("which its disk also finds as `{other}`")
+            }
+            Spelled::Unsure => "of which sbx cannot tell whether its disk also finds it under its \
+                                name in another case"
+                .to_string(),
+        };
+        // A long warning is cut at its end, so what to do comes before the paths.
+        Some(Repointable::Warned(format!(
+            "the cage can rename a directory that holds one of your binds: check what is at the \
+             path of that bind before your tools read it, or put it on a disk of this Linux \
+             system. The directory is `{at}`, {found}, {RESPELLED_DISK}"
+        )))
+    });
+    found.extend(moved);
+    for bind in read_only {
+        let at = crate::diag::visible_path(&bind.path);
+        found.push(match around(&bind.path) {
+            Spelled::Once => continue,
+            Spelled::Also(other) => Repointable::Refused(format!(
+                "`{at}` is mounted read-only in a directory the cage writes, and the disk it is on \
+                 also finds it as `{}`, {RESPELLED_DISK}: the cage would write it under that name. \
+                 Put it on a disk of this Linux system, or have no read-write bind contain it",
+                crate::diag::visible_path(&other)
+            )),
+            Spelled::Unsure => Repointable::Warned(format!(
+                "a read-only bind may be written by the cage: put it on a disk of this Linux \
+                 system, or have no read-write bind contain it. It is `{at}`, of which sbx cannot \
+                 tell whether its disk also finds it under its name in another case, \
+                 {RESPELLED_DISK}"
+            )),
+        });
+    }
+    found
 }
 
 /// The host-side resources a launch must keep alive for the whole session — a filtering egress
@@ -3203,9 +3306,9 @@ pub(super) fn build(
     let sources = pin_sources(&config_binds, &prep.cwd, project_writable);
     let closed = |dir: &Path| fs.masks.covering(dir).is_some();
     let mut refused = false;
-    for found in crate::config::repointable_binds(&prep.cfg.bind_sources, &sources, closed) {
+    for found in binds_gone_round(&prep.cfg.bind_sources, &sources, closed, Spellings::of) {
         match found {
-            crate::config::Repointable::Missing(warning) => crate::diag::warn_config(&warning),
+            crate::config::Repointable::Warned(warning) => crate::diag::warn_config(&warning),
             crate::config::Repointable::Refused(why) => {
                 crate::diag::error(&format!("sbx: refusing to launch: {why}."));
                 refused = true;
