@@ -368,6 +368,16 @@ itself comes from the config that named the resource. A `tcp://` target has no s
 so the two declarations together are refused rather than one quietly ignoring the other, and
 a manifest that declares `at_host_path` needs no `cage_env` at all.
 
+Keep such a socket where the cage is shown nothing else of the host, as under `$XDG_RUNTIME_DIR`: the
+cage then finds the fence there and no directory of yours around it. In the project or in a
+[bind](binds), your own socket lies beneath the fence. `sbx` keeps the fence on top, in a directory
+that [`[fs] readonly`](fs) covers too, and puts it back when the service makes its socket again, as
+one does when it restarts. A program in the cage could reach your own socket in the moment between
+the two, and the end of the session says so when it happened. It says too when the fence could not
+be put back, as when the service restarts while the cage is starting. Where `[fs] deny` closes the
+path, the cage finds neither socket there, and the launch says that nothing in it reaches the
+broker.
+
 ## Giving a resolver plugin the fence
 
 A [resolver plugin](../plugins/) can be put behind a broker instead of being handed

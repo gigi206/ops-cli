@@ -2620,6 +2620,52 @@ struct FsMasks {
     binds: Vec<binds::ExtraBind>,
 }
 
+/// Lay in `extra_binds` the socket of each of the `standing` brokers the agent's cage reaches, and
+/// return those brokers: all but one whose socket lands on a path `[fs]` closes, where the cage is
+/// shown nothing. The brokers themselves go on standing, for the plugins and the tasks that are
+/// given them.
+///
+/// After the masks, since a socket may stand at the address of the host's own (`at_host_path`), in
+/// a directory the cage is shown. A read-only mask is bound from the host: on that directory it
+/// brings the host's socket back, and on the socket it is the host's socket. The second is dropped
+/// from the binds of `fs` too, the broker's being read-only like it: the keeper would lay it again
+/// first, and take it for the broker's.
+fn lay_brokers(
+    standing: &[broker::Reachable],
+    fs: &mut FsMasks,
+    extra_binds: &mut Vec<binds::ExtraBind>,
+) -> Vec<broker::Reachable> {
+    use crate::sandbox::fsmask::Cover;
+    let closed = |at: &Path| matches!(fs.masks.covering(at), Some(Cover::Denied(_)));
+    let open = standing.iter().filter(|broker| !closed(&broker.dest));
+    let in_cage: Vec<broker::Reachable> = open.cloned().collect();
+    let elsewhere = |bind: &binds::ExtraBind| in_cage.iter().all(|broker| broker.dest != bind.dest);
+    fs.binds.retain(elsewhere);
+    extra_binds.extend(in_cage.iter().map(broker::Reachable::bind));
+    in_cage
+}
+
+/// The mounts the keeper of the running cage looks after ([`crate::sandbox::maskkeeper`]): those
+/// that realise the `[fs]` masks, then the socket of each of the `brokers` that stands at the
+/// address of the host's own, which a mask above it covers when it is laid.
+///
+/// By its canonical path alone, which is how the keeper looks: one that is reached through a link
+/// stands beside the host's socket and not on it.
+fn kept_mounts(
+    fs_binds: &[binds::ExtraBind],
+    brokers: &[broker::Reachable],
+) -> Vec<crate::sandbox::maskkeeper::KeptMask> {
+    use crate::sandbox::maskkeeper::{Keeps, KeptMask};
+    let mut kept = crate::sandbox::fsmask::kept(fs_binds);
+    let on_the_host = |at: &Path| std::fs::canonicalize(at).is_ok_and(|real| real == at);
+    let fences = brokers.iter().filter(|broker| on_the_host(&broker.dest));
+    kept.extend(fences.map(|broker| KeptMask {
+        path: broker.dest.clone(),
+        keeps: Keeps::Fenced,
+    }));
+    kept
+}
+
 /// Close the project paths `[fs]` names, appending the masking binds to `extra_binds`.
 ///
 /// Appended *among* the launcher's extra binds — that is, after the structural mounts — because a
@@ -3207,7 +3253,6 @@ pub(super) fn build(
     // project path, so they neither shadow nor are shadowed by a structural mount.
     let mut extra_binds = egress_binds;
     extra_binds.extend(ssh_agent.binds);
-    extra_binds.extend(brokers_up.reachable.iter().map(broker::Reachable::bind));
     extra_binds.extend(forward_up.binds);
     extra_binds.extend(gui.binds);
     extra_binds.extend(provisioned.inline_flake_binds);
@@ -3263,7 +3308,18 @@ pub(super) fn build(
     .is_none();
 
     // The `[fs]` masks, staged and bound over the project paths they close.
-    let fs = stage_fs_masks(prep, project_writable, &mut extra_binds)?;
+    let mut fs = stage_fs_masks(prep, project_writable, &mut extra_binds)?;
+    let brokers_in_cage = lay_brokers(&brokers_up.reachable, &mut fs, &mut extra_binds);
+    for broker in &brokers_up.reachable {
+        if !brokers_in_cage.iter().any(|b| b.name == broker.name) {
+            crate::diag::warn_config(&format!(
+                "`[fs] deny` closes `{}`, where the `{}` broker answers, so no program in the cage \
+                 reaches it",
+                crate::diag::visible_path(&broker.dest),
+                broker.name
+            ));
+        }
+    }
 
     // The config binds this launch can establish. The fold already dropped a bind holding one of the
     // fixed structural mounts; what it could not know is what the launcher mounts on this launch
@@ -3427,11 +3483,7 @@ pub(super) fn build(
         (EnvLayer::SshAgent, ssh_agent.env),
         (
             EnvLayer::Broker,
-            brokers_up
-                .reachable
-                .iter()
-                .flat_map(|b| b.env.clone())
-                .collect(),
+            brokers_in_cage.iter().flat_map(|b| b.env.clone()).collect(),
         ),
         (EnvLayer::Task, task.env),
         (EnvLayer::Config, prep.cfg.env.clone()),
@@ -3536,7 +3588,7 @@ pub(super) fn build(
             authenticated: &authenticated,
             services: &fenced_services(
                 ssh_agent.guard.is_some(),
-                &brokers_up.reachable,
+                &brokers_in_cage,
                 &prep.cfg,
                 &extra_env,
             ),
@@ -3683,7 +3735,7 @@ pub(super) fn build(
         ExitCode::FAILURE
     })?
     .with_parents_held(&holds)
-    .with_kept_masks(crate::sandbox::fsmask::kept(&fs.binds));
+    .with_kept_masks(kept_mounts(&fs.binds, &brokers_in_cage));
     // The bind sources a cage could repoint, held open now that the plan is final, so bwrap mounts
     // the objects opened here rather than whatever their paths name by the time it reaches them
     // ([`binds::held_sources`]). A bubblewrap with no `--bind-fd` is handed the paths, and the race a

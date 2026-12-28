@@ -7,6 +7,10 @@
 //! cage then finds is the new file, with nothing on it: a denied file it reads, a read-only one it
 //! writes, for the rest of the session.
 //!
+//! The socket a broker serves at the address of the host's own ([`super::broker`]) is such a mount
+//! too, where the cage is shown the directory it is in. A service that starts again makes its socket
+//! again, and the cage would find that one, with no broker in front of it.
+//!
 //! The keeper is a process of sbx's own beside the cage. It joins the cage's mount namespace,
 //! through the user namespace that owns it, waits for a mount to go or for a name to appear in a
 //! directory above a mask, and lays the mask again on what the path names now.
@@ -16,8 +20,10 @@
 //! The mask is off between the host's change and the keeper's answer to it. The keeper is woken by
 //! the change and answers in a fraction of a millisecond, which a program that happens to open the
 //! file does not meet and one that opens it over and over does. A change made as the session starts,
-//! before the keeper has reached the cage, is answered when it has. What such a program opened then
-//! it keeps, since a mount covers a path and not a descriptor. So this narrows what a replaced file
+//! before the keeper has reached the cage, is answered when it has, but for a broker's socket: it is
+//! laid again from the mount that was on the path, so one that went before the keeper looked is not
+//! put back, which the end of the session says. What a program opened while the mask was off it
+//! keeps, since a mount covers a path and not a descriptor. So this narrows what a replaced file
 //! gives away and does not make `[fs]` a boundary, and each file put back under its mask is told at
 //! the end of the session ([`MaskKeeper::findings`]).
 //!
@@ -74,6 +80,8 @@ pub(crate) enum Keeps {
     ReadOnly,
     /// Covers the path with a decoy.
     Denied,
+    /// Covers a socket of the host's with the one a broker serves in front of it.
+    Fenced,
 }
 
 impl Keeps {
@@ -83,11 +91,12 @@ impl Keeps {
             Keeps::Held => b'h',
             Keeps::ReadOnly => b'r',
             Keeps::Denied => b'd',
+            Keeps::Fenced => b'f',
         }
     }
 
     fn of_tag(tag: u8) -> Option<Self> {
-        [Keeps::Held, Keeps::ReadOnly, Keeps::Denied]
+        [Keeps::Held, Keeps::ReadOnly, Keeps::Denied, Keeps::Fenced]
             .into_iter()
             .find(|keeps| keeps.tag() == tag)
     }
@@ -366,6 +375,10 @@ fn findings(
             Keeps::Held => continue,
             Keeps::ReadOnly => ("written", "Check it before a program of yours reads it"),
             Keeps::Denied => ("read", "Change what it holds if the cage must not know it"),
+            Keeps::Fenced => {
+                out.extend(fence_finding(&mask.path, told, at));
+                continue;
+            }
         };
         let path = crate::diag::visible_path(&mask.path);
         // A rule saved from the host during the session replaces the project's config and approves
@@ -430,23 +443,57 @@ fn findings(
              {could} it in between{lines}. {check}"
         ));
     }
+    // What was looked after, and what the cage found once it was not.
+    let fenced = |mask: &KeptMask| mask.keeps == Keeps::Fenced;
+    let (of, open) = match (masks.iter().any(fenced), masks.iter().all(fenced)) {
+        (false, _) => ("the masks of `[fs]`", "a protected file"),
+        (true, true) => ("the sockets of its brokers", "a socket"),
+        (true, false) => (
+            "the masks of `[fs]` and the sockets of its brokers",
+            "a protected file or a socket",
+        ),
+    };
     if let Some(why) = &told.stopped {
         out.push(format!(
-            "sbx could not look after the masks of `[fs]` during the session ({}): a protected file \
-             that was replaced on the host was open to the cage from then on",
+            "sbx could not look after {of} during the session ({}): {open} that was replaced on \
+             the host was open to the cage from then on",
             crate::diag::visible(why)
         ));
     }
     if let Some(why) = &told.unwatched {
         out.push(format!(
-            "sbx could not be told of the files that change around the masks of `[fs]` during the \
-             session ({}), and looked at them every {} ms in its place: a protected file that was \
-             removed on the host and made again was open to the cage for up to that long",
+            "sbx could not be told of the files that change around {of} during the session ({}), \
+             and looked at them every {} ms in its place: {open} that was removed on the host and \
+             made again was open to the cage for up to that long",
             crate::diag::visible(why),
             LOOK_UNWATCHED.as_millis()
         ));
     }
     out
+}
+
+/// What the end of a session says of the socket at `path`, the mask `at` in the order, which a
+/// broker of sbx's covers. `None` when it was covered throughout.
+fn fence_finding(path: &Path, told: &Told, at: usize) -> Option<String> {
+    let path = crate::diag::visible_path(path);
+    let out_of_view = "Keep the socket out of the project and of your binds, where the cage is not \
+                       shown the host's";
+    if let Some(why) = told.left.get(&at) {
+        return Some(format!(
+            "`{path}` was replaced on the host during the session, which takes the broker's socket \
+             off it, and sbx could not put that back ({why}): from then on the cage could have \
+             reached your own socket there, with no broker in front of it. {out_of_view}"
+        ));
+    }
+    let times = match told.back.get(&at)? {
+        1 => String::new(),
+        n => format!(" {n} times"),
+    };
+    Some(format!(
+        "`{path}` was replaced on the host{times} during the session, which takes the broker's \
+         socket off it until sbx puts it back, a moment later: a program in the cage could have \
+         reached your own socket in between, with no broker in front of it. {out_of_view}"
+    ))
 }
 
 /// The regular file at `path`, whole, or `None` when it is not one, cannot be read, or is larger
@@ -775,8 +822,9 @@ fn poll(files: &mut [libc::pollfd], timeout: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
-/// How many spare decoys of a kind the keeper holds. One is spent each time a denied path is masked
-/// again, and making more takes longer than laying one.
+/// How many spare decoys of a kind the keeper holds, and spare mounts of each socket a broker
+/// serves. One is spent each time a path is covered again, and making more takes longer than laying
+/// one.
 const SPARES: usize = 4;
 
 /// The masks of a cage, from inside its mount namespace.
@@ -786,6 +834,10 @@ struct Kept {
     mounts: File,
     project: PathBuf,
     decoys: Decoys,
+    /// The spare mounts of each socket a broker serves, by its place in `masks`. They are cloned
+    /// from the one that is on the path, at the first look and at each after it: the socket itself
+    /// is nowhere else in the cage's namespace.
+    fences: BTreeMap<usize, Vec<OwnedFd>>,
     /// Why each mask that could not be put back could not, so that it is said once.
     left: BTreeMap<usize, String>,
     inotify: Option<OwnedFd>,
@@ -914,6 +966,7 @@ impl Kept {
             mounts,
             project,
             decoys: Decoys::default(),
+            fences: BTreeMap::new(),
             left: BTreeMap::new(),
             inotify: None,
             unwatched: None,
@@ -951,13 +1004,20 @@ impl Kept {
                 // Nothing there to protect. What appears there wakes the wait.
                 Ok(None) => continue,
                 Ok(Some(there)) if there.mounted => {
+                    if mask.keeps == Keeps::Fenced {
+                        // One that cannot be made is missed when it is needed, and told then.
+                        let _ = restock_fence(self.fences.entry(at).or_default(), &there);
+                    }
                     // It could not be looked at for a while, and was never off.
                     if self.left.remove(&at).is_some() {
                         say(&format!("there {at}"))?;
                     }
                     continue;
                 }
-                Ok(Some(there)) => lay(mask.keeps, &there, &mut self.decoys),
+                Ok(Some(there)) => {
+                    let fences = self.fences.entry(at).or_default();
+                    lay(mask.keeps, &there, &mut self.decoys, fences)
+                }
                 Err(e) => Err(e),
             };
             match outcome {
@@ -1155,12 +1215,26 @@ fn named(path: &Path) -> io::Result<Option<Named>> {
     }))
 }
 
+/// Clone what is on a path, the socket of a broker, until there are [`SPARES`] of it.
+fn restock_fence(spares: &mut Vec<OwnedFd>, there: &Named) -> io::Result<()> {
+    while spares.len() < SPARES {
+        spares.push(clone_of(&there.at)?);
+    }
+    Ok(())
+}
+
 /// Lay a mask on what a path names, through the descriptor it was looked at through: one replaced
-/// since is refused by the kernel, a mount taking a name that is still there.
+/// since is refused by the kernel, a mount taking a name that is still there. `fences` are the
+/// spares of the socket a broker serves there.
 ///
 /// A decoy covers a symbolic link as it does a file. A link is not made read-only: what is written
 /// through it is what it leads to, which a mount on the link does not cover.
-fn lay(keeps: Keeps, there: &Named, decoys: &mut Decoys) -> io::Result<()> {
+fn lay(
+    keeps: Keeps,
+    there: &Named,
+    decoys: &mut Decoys,
+    fences: &mut Vec<OwnedFd>,
+) -> io::Result<()> {
     let mask = match keeps {
         Keeps::Held | Keeps::ReadOnly if there.is_link => {
             return Err(io::Error::from_raw_os_error(libc::ELOOP));
@@ -1179,6 +1253,9 @@ fn lay(keeps: Keeps, there: &Named, decoys: &mut Decoys) -> io::Result<()> {
             mask
         }
         Keeps::Denied => decoys.take(there.is_dir)?,
+        Keeps::Fenced => fences.pop().ok_or_else(|| {
+            io::Error::other("it was replaced before sbx had a mount of the broker's to put back")
+        })?,
     };
     // SAFETY: two live descriptors, each with an empty NUL-terminated path the flags say to take
     // them by.
@@ -1193,7 +1270,13 @@ fn lay(keeps: Keeps, there: &Named, decoys: &mut Decoys) -> io::Result<()> {
         )
     };
     if rc != 0 {
-        return Err(io::Error::last_os_error());
+        let e = io::Error::last_os_error();
+        // Not spent: none can be cloned while the path has none on it, and the cage writes the
+        // directory, so it could spend them all by what it puts there.
+        if keeps == Keeps::Fenced {
+            fences.push(mask);
+        }
+        return Err(e);
     }
     Ok(())
 }

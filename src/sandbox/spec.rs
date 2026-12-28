@@ -208,8 +208,9 @@ pub(crate) struct SandboxSpec {
     /// rather than what the path names when it gets there ([`HeldSource`]). Empty for every cage
     /// but the launch's own, and on a bubblewrap with no `--bind-fd`, where the bind goes by path.
     pub(super) held_sources: Vec<HeldSource>,
-    /// The `[fs]` mounts to lay again in the running cage when the host takes one off
-    /// ([`super::maskkeeper`]). Empty for a cage that has none, and for one no launch waits beside.
+    /// The `[fs]` mounts, and the sockets of brokers, to lay again in the running cage when the host
+    /// takes one off ([`super::maskkeeper`]). Empty for a cage that has none, and for one no launch
+    /// waits beside.
     pub(super) kept_masks: Vec<super::maskkeeper::KeptMask>,
 }
 
@@ -460,20 +461,39 @@ impl SandboxSpec {
         self
     }
 
-    /// Name the `[fs]` mounts to look after while the cage runs (see [`SandboxSpec::kept_masks`]).
-    /// Applied once the plan is complete.
+    /// Name the `[fs]` mounts and the sockets of brokers to look after while the cage runs (see
+    /// [`SandboxSpec::kept_masks`]). Applied once the plan is complete.
     ///
     /// A directory held in place is named only where the plan shows it bound writable over itself,
     /// with nothing laid over it since. One laid again takes writes, so where the launch laid none
-    /// it would open what another mount closes.
+    /// it would open what another mount closes. A broker's socket is named only where the plan shows
+    /// the cage the host's directory around it: anywhere else the host has nothing on that path to
+    /// take it off.
     pub(crate) fn with_kept_masks(mut self, masks: Vec<super::maskkeeper::KeptMask>) -> Self {
+        use super::maskkeeper::Keeps;
         let held = |path: &Path| {
             let on = self.mounts.iter().rfind(|m| path.starts_with(m.dest()));
             matches!(on, Some(Mount::Bind { src, dest }) if src == dest && dest == path)
         };
+        let shown = |path: &Path| {
+            let mut around = self.mounts.iter();
+            let on = around.rfind(|m| m.dest() != path && path.starts_with(m.dest()));
+            matches!(
+                on,
+                Some(
+                    Mount::Bind { src, dest }
+                        | Mount::RoBind { src, dest }
+                        | Mount::RoBindTry { src, dest }
+                ) if src == dest
+            )
+        };
         let kept = masks
             .into_iter()
-            .filter(|mask| mask.keeps != super::maskkeeper::Keeps::Held || held(&mask.path))
+            .filter(|mask| match mask.keeps {
+                Keeps::Held => held(&mask.path),
+                Keeps::Fenced => shown(&mask.path),
+                Keeps::ReadOnly | Keeps::Denied => true,
+            })
             .collect();
         self.kept_masks = kept;
         self
@@ -752,6 +772,7 @@ mod tests {
             path: path.into(),
             keeps,
         };
+        let fence = |path: &str| mask(path, Keeps::Fenced);
         let mut spec = minimal();
         spec.mounts = vec![
             rw("/p", "/p"),
@@ -762,6 +783,10 @@ mod tests {
             rw("/p/above/below", "/p/above/below"),
             ro("/p/above"),
             ro("/p/held/file"),
+            Mount::Tmpfs {
+                dest: "/run/user".into(),
+            },
+            ro("/bound"),
         ];
         let read_only = mask("/p/held/file", Keeps::ReadOnly);
         let denied = mask("/p/unlaid/file", Keeps::Denied);
@@ -773,10 +798,24 @@ mod tests {
             mask("/p/above/below", Keeps::Held),
             read_only.clone(),
             denied.clone(),
+            fence("/p/above/pg.sock"),
+            fence("/p/held/pg.sock"),
+            fence("/bound/pg.sock"),
+            // The host's directory is not what the cage is shown there.
+            fence("/p/from/pg.sock"),
+            fence("/run/user/gnupg/S.gpg-agent"),
+            fence("/nowhere/pg.sock"),
         ]);
         assert_eq!(
             spec.kept_masks,
-            [mask("/p/held", Keeps::Held), read_only, denied]
+            [
+                mask("/p/held", Keeps::Held),
+                read_only,
+                denied,
+                fence("/p/above/pg.sock"),
+                fence("/p/held/pg.sock"),
+                fence("/bound/pg.sock"),
+            ]
         );
     }
 }

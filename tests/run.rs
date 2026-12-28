@@ -13398,6 +13398,125 @@ fn a_broker_is_not_given_a_credential_for_a_socket_in_the_project() {
     }
 }
 
+/// A broker that stands at the address of the host's own socket is what the cage finds there, in a
+/// directory `[fs]` leaves open and in one it makes read-only, and still is once the service on the
+/// host has made its socket again. The end of the session tells that it did. Where the cage is shown
+/// nothing of the host's around the socket, it never comes off and nothing is told.
+#[test]
+fn a_brokers_socket_stays_over_the_hosts_when_the_host_makes_it_again() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let data = TmpDir::prefixed("r", "bagd");
+    let config = TmpDir::prefixed("r", "bagc");
+    let first = TmpDir::prefixed("r", "bag");
+    probe_or_skip!(
+        "broker socket e2e",
+        run_in(first.path(), data.path(), &["true"])
+    );
+    let plugin = data.path().join("sbx/plugins/fake-broker");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"fake-broker\"\ntype = \"broker\"\nexec = \"broker\"\n[broker]\n\
+         at_host_path = true\nframing = \"line\"\nmax_frame = 64\n",
+    )
+    .unwrap();
+    let exec = plugin.join("broker");
+    std::fs::write(&exec, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(config.path().join("sbx")).unwrap();
+
+    // The host gives the inode of each socket it makes, and the cage says what it finds: for ten
+    // seconds after the second, for one that is not it.
+    let script = r#"
+        found() { [ "$(stat -c %i "$sock")" = "$1" ] && echo "$2: the host's" || echo "$2: the broker's"; }
+        sock=$1
+        found "$(cat inode)" launched
+        echo up > ready
+        until [ -e again ]; do sleep 0.05; done
+        n=0
+        while [ "$(stat -c %i "$sock")" = "$(cat again)" ] && [ $n -lt 200 ]; do n=$((n+1)); sleep 0.05; done
+        found "$(cat again)" again
+    "#;
+    let mut wrong = Vec::new();
+    for (fs, shown) in [
+        ("", true),
+        ("readonly = [\"run/\"]", true),
+        ("readonly = [\"run/pg.sock\"]", true),
+        ("", false),
+    ] {
+        let project = TmpDir::prefixed("r", "bag");
+        let at = |name: &str| project.path().join(name);
+        let told_as = |name: &str, socket: &Path| {
+            let inode = std::fs::metadata(socket).unwrap().ino();
+            std::fs::write(at("new"), inode.to_string()).unwrap();
+            std::fs::rename(at("new"), at(name)).unwrap();
+        };
+        std::fs::create_dir(at("run")).unwrap();
+        std::fs::write(at(".sbx.toml"), format!("[fs]\n{fs}\n")).unwrap();
+        let socket = match shown {
+            true => at("run/pg.sock"),
+            false => config.path().join("pg.sock"),
+        };
+        let before = UnixListener::bind(&socket).expect("bind the host resource");
+        told_as("inode", &socket);
+        std::fs::write(
+            config.path().join("sbx/sbx.toml"),
+            format!("[broker.fake-broker]\nsocket = {}\n", toml_str(&socket)),
+        )
+        .unwrap();
+        let session = sbx()
+            .args(["run", "--", "sh", "-c", script, "sh"])
+            .arg(&socket)
+            .current_dir(project.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("XDG_DATA_HOME", data.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the background sbx run");
+        let mut session = KillOnDrop(session);
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !at("ready").exists() {
+            assert!(
+                Instant::now() < deadline && matches!(session.0.try_wait(), Ok(None)),
+                "the cage did not come up, though one did before it"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // As a service that starts again: the old socket goes, and another takes its name. In
+        // between the name holds, more times than sbx has mounts in reserve, what none can be laid
+        // on.
+        std::fs::remove_file(&socket).unwrap();
+        for _ in 0..8 {
+            std::fs::create_dir(&socket).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            std::fs::remove_dir(&socket).unwrap();
+        }
+        let _after = UnixListener::bind(&socket).expect("bind it again");
+        told_as("again", &socket);
+        drop(before);
+
+        let (mut said, mut told) = (String::new(), String::new());
+        let (out, err) = (session.0.stdout.take(), session.0.stderr.take());
+        std::io::Read::read_to_string(&mut out.expect("piped"), &mut said).unwrap();
+        std::io::Read::read_to_string(&mut err.expect("piped"), &mut told).unwrap();
+        let ended = session.0.wait().unwrap().success();
+        if !ended
+            || said != "launched: the broker's\nagain: the broker's\n"
+            || told.contains("/pg.sock` was replaced on the host") != shown
+            || told.contains("could not")
+        {
+            wrong.push(format!("`{fs}`, {}: {said}{told}", socket.display()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `sbx secret check` answers for a credential what the launch does, in the same words, where that
 /// takes a resolver plugin, what `[plugin.<name>]` supplies it and the broker it was granted: it
 /// resolves behind the fence, it fails on what the plugin says, and it fails without the fence, which

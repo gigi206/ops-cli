@@ -2605,6 +2605,82 @@ fn a_brokers_credential_is_not_read_for_a_socket_in_the_project() {
     assert_eq!(standing(&link, &[]), Some(0));
 }
 
+/// The socket of a broker at the address of the host's own is what the cage finds there, whatever
+/// `[fs]` says of the socket, of its directory or of a neighbour. Where `[fs]` closes the path the
+/// cage finds nothing and the broker is not told of.
+#[test]
+fn a_brokers_socket_is_laid_over_the_hosts_whatever_fs_says() {
+    let dir = TmpDir::new();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join("run")).unwrap();
+    std::fs::write(project.join("run/beside"), "").unwrap();
+    let socket = project.join("run/pg.sock");
+    let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let broker = |name: &str, dest: &Path| broker::Reachable {
+        name: name.to_string(),
+        src: PathBuf::from("/own").join(name),
+        dest: dest.to_path_buf(),
+        env: Vec::new(),
+        host_deadline: Duration::from_secs(1),
+    };
+    let apart = Path::new("/tmp/sbx-broker-two/two.sock");
+    let standing = [broker("one", &socket), broker("two", apart)];
+    let decoys = decoys_at(dir.path());
+
+    let mut failed = Vec::new();
+    for (deny, readonly, stands) in [
+        (None, None, true),
+        (None, Some("run/"), true),
+        (None, Some("run/pg.sock"), true),
+        (None, Some("run/beside"), true),
+        (Some("run/beside"), None, true),
+        (Some("run/"), None, false),
+        (Some("run/pg.sock"), None, false),
+    ] {
+        let named = |entry: Option<&str>| entry.map(str::to_string).into_iter().collect();
+        let policy = crate::config::fspolicy::FsPolicy {
+            deny: named(deny),
+            readonly: named(readonly),
+            ..Default::default()
+        };
+        let masks = crate::sandbox::fsmask::expand(&project, &policy, &[], None);
+        assert!(masks.refused.is_none(), "{:?}", masks.refused);
+        let mut fs = FsMasks {
+            binds: crate::sandbox::fsmask::agent_binds(&masks, &decoys, true),
+            masks,
+            decoys: None,
+        };
+        let mut laid = fs.binds.clone();
+        let in_cage = lay_brokers(&standing, &mut fs, &mut laid);
+        let names: Vec<&str> = in_cage.iter().map(|b| b.name.as_str()).collect();
+        // The last mount at or above the path is what the cage finds there.
+        let found = laid.iter().rfind(|bind| socket.starts_with(&bind.dest));
+        let found = found.map(|bind| bind.src.as_path());
+        let kept = kept_mounts(&fs.binds, &in_cage);
+        let on_it: Vec<_> = kept.iter().filter(|m| m.path == socket).collect();
+        let last = kept.last().map(|m| (m.path.as_path(), m.keeps));
+        use crate::sandbox::maskkeeper::Keeps;
+        let right = if stands {
+            names == ["one", "two"]
+                && found == Some(Path::new("/own/one"))
+                && on_it.len() == 1
+                && last == Some((&socket, Keeps::Fenced))
+        } else {
+            names == ["two"]
+                && found.is_some_and(|src| src.starts_with(dir.path().join("decoys")))
+                && kept
+                    .iter()
+                    .all(|m| m.keeps == Keeps::Denied || m.keeps == Keeps::Held)
+        };
+        if !right {
+            failed.push(format!(
+                "{deny:?} {readonly:?}: {names:?} {laid:#?} {kept:#?}"
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// The services the contract is told of are the ones that stand, each with the `allow` its own table
 /// holds. A variable is named where the cage's environment still leads to that service's socket: not
 /// for the earlier of two brokers that claim it, nor where the configuration's `[env]` sets it.

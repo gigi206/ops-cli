@@ -17,6 +17,7 @@ fn the_order_reads_back_as_it_was_given() {
         mask("/p/.git", Keeps::Held),
         mask("/p/.git/config", Keeps::ReadOnly),
         mask(odd, Keeps::Denied),
+        mask("/p/run/pg.sock", Keeps::Fenced),
     ];
     let mut text = order(42, Path::new("/p"), &masks);
     // The supervisor keeps its end open, so what follows the order is never waited for.
@@ -208,6 +209,76 @@ fn the_end_of_a_session_names_the_files_whose_mask_came_off() {
         !key.contains("secret"),
         "a denied file's content is not shown"
     );
+}
+
+/// A broker's socket that came off is told as a socket is: of what the cage could have reached, not
+/// of what it holds. A keeper that did not look after one says so, with the masks or without.
+#[test]
+fn the_end_of_a_session_names_the_sockets_whose_broker_came_off() {
+    let masks = [
+        mask("/p/one", Keeps::Fenced),
+        mask("/p/two", Keeps::Fenced),
+        mask("/p/three", Keeps::Fenced),
+        mask("/p/four", Keeps::Fenced),
+    ];
+    let none = BTreeMap::new();
+    let said =
+        |masks: &[KeptMask], told: &Told| findings(masks, &none, &BTreeMap::new(), &[], told);
+    let told = Told {
+        back: BTreeMap::from([(0, 1), (1, 3), (2, 1)]),
+        left: BTreeMap::from([(2, "Not a directory".into())]),
+        ..Told::default()
+    };
+    let told = said(&masks, &told);
+    let [one, two, three] = told.as_slice() else {
+        panic!("three of the four came off: {told:#?}");
+    };
+    for (finding, holds) in [
+        (
+            one,
+            [
+                "`/p/one` was replaced on the host during",
+                "until sbx puts it back",
+            ],
+        ),
+        (
+            two,
+            [
+                "`/p/two` was replaced on the host 3 times",
+                "until sbx puts it back",
+            ],
+        ),
+        (
+            three,
+            ["could not put that back (Not a directory)", "from then on"],
+        ),
+    ] {
+        for what in holds.into_iter().chain(["reached your own socket"]) {
+            assert!(finding.contains(what), "`{what}` is not in: {finding}");
+        }
+    }
+
+    let both = [mask("/p/a", Keeps::Denied), mask("/p/one", Keeps::Fenced)];
+    let lost = Told {
+        stopped: Some("it takes Linux 5.12 or later".into()),
+        unwatched: Some("no watch left".into()),
+        ..Told::default()
+    };
+    for (masks, of) in [
+        (&both[..1], "around the masks of `[fs]` during"),
+        (&both[1..], "around the sockets of its brokers during"),
+        (
+            &both[..],
+            "around the masks of `[fs]` and the sockets of its brokers during",
+        ),
+    ] {
+        let said = said(masks, &lost);
+        let of_the_same = of.trim_start_matches("around ");
+        assert!(
+            said.len() == 2 && said[0].contains(of_the_same) && said[1].contains(of),
+            "{of}: {said:#?}"
+        );
+    }
 }
 
 /// Where a disk finds a file under its name in another case too, the cage writes a read-only one
