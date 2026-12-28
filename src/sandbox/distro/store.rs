@@ -549,10 +549,11 @@ fn unpack_into(
         }
         std::fs::remove_dir_all(&blobs)?;
         // The commands run on the base, before the mountpoints and before the check: they see the
-        // image as the image published it, and a command that removes something a userland has to
-        // supply is caught by the check afterwards rather than hidden by a mountpoint created over
-        // it. Then the base digest is recorded, because the key that names this tree is a hash of
-        // it and cannot be read backwards.
+        // image as the image published it, but for a link where their own cage mounts something
+        // ([`super::build::run`]), and a command that removes something a userland has to supply is
+        // caught by the check afterwards rather than hidden by a mountpoint created over it. Then
+        // the base digest is recorded, because the key that names this tree is a hash of it and
+        // cannot be read backwards.
         if let Some(build) = build {
             super::build::run(&rootfs, build)?;
             std::fs::write(partial.join(BASE_FILE), digest.as_bytes())?;

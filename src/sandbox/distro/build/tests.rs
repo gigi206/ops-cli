@@ -476,6 +476,287 @@ fn ca_roots_go_only_where_an_image_has_none() {
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
 
+/// A name of the image's tree, with nothing followed: `None` where nothing is.
+fn kind_at(rootfs: &Path, rel: &str) -> Option<std::fs::FileType> {
+    std::fs::symlink_metadata(rootfs.join(rel))
+        .ok()
+        .map(|meta| meta.file_type())
+}
+
+/// A base whose own links stand where a build cage mounts: the first command starts all the same, on
+/// mountpoints of the tree, and nothing is made where the links lead.
+#[test]
+fn a_command_runs_on_an_image_that_has_links_where_its_cage_mounts() {
+    let Some(bwrap) = bwrap() else {
+        skip_incapable!("skipping the linked mountpoints check: need bwrap and a usable userns");
+        return;
+    };
+    for linked in [
+        "proc",
+        "dev",
+        "tmp",
+        "etc/resolv.conf",
+        "etc/ssl/certs/ca-bundle.crt",
+    ] {
+        for relative in [false, true] {
+            let tmp = crate::testutil::TmpDir::new();
+            let rootfs = tmp.join("rootfs");
+            if busybox_image(&bwrap, &rootfs, "the linked mountpoints check").is_none() {
+                return;
+            }
+            let outside = tmp.join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            let link = rootfs.join(linked);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let _ = std::fs::remove_dir(&link);
+            let target = if relative {
+                let up = "../".repeat(linked.split('/').count());
+                PathBuf::from(format!("{up}outside/made"))
+            } else {
+                outside.join("made")
+            };
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            let ca = tmp.join("ca.crt");
+            std::fs::write(&ca, b"").unwrap();
+            let layout = crate::store::Layout::under(tmp.path());
+            let network = crate::config::NetworkPolicy::Isolated;
+            let commands = ["echo ran > /ran".to_string()];
+            run(
+                &rootfs,
+                &inert(&commands, &bwrap, &ca, &layout, tmp.path(), &network),
+            )
+            .unwrap_or_else(|e| panic!("`{linked}` -> {}: {e}", target.display()));
+            assert!(rootfs.join("ran").is_file(), "`{linked}`");
+            assert!(
+                kind_at(&rootfs, linked).is_none_or(|kind| !kind.is_symlink()),
+                "`{linked}` is still a link"
+            );
+            assert_eq!(
+                std::fs::read_dir(&outside).unwrap().count(),
+                0,
+                "`{linked}` -> {}: something was made where the link leads",
+                target.display()
+            );
+        }
+    }
+}
+
+/// A link above the certificate roots or the resolver configuration leaves that mount out, since a
+/// command is what can put a directory there, and nothing is made through the link meanwhile. The
+/// next command has the mount back.
+#[test]
+fn a_command_can_put_a_directory_where_a_link_kept_a_mount_out() {
+    let Some(bwrap) = bwrap() else {
+        skip_incapable!("skipping the link above a mount check: need bwrap and a usable userns");
+        return;
+    };
+    for (link, target) in [
+        ("etc/ssl/certs", "/kept"),
+        ("etc/ssl/certs", "../../kept"),
+        ("etc", "kept"),
+    ] {
+        let tmp = crate::testutil::TmpDir::new();
+        let rootfs = tmp.join("rootfs");
+        if busybox_image(&bwrap, &rootfs, "the link above a mount check").is_none() {
+            return;
+        }
+        std::fs::create_dir_all(rootfs.join("kept")).unwrap();
+        let at = rootfs.join(link);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_dir(&at);
+        std::os::unix::fs::symlink(target, &at).unwrap();
+
+        let ca = tmp.join("ca.crt");
+        std::fs::write(&ca, b"sbx's roots\n").unwrap();
+        let layout = crate::store::Layout::under(tmp.path());
+        let network = crate::config::NetworkPolicy::Isolated;
+        let commands = [
+            format!("/bin/busybox rm /{link} && /bin/busybox mkdir -p /etc/ssl/certs"),
+            "/bin/busybox cat /etc/ssl/certs/ca-bundle.crt > /seen".to_string(),
+        ];
+        run(
+            &rootfs,
+            &inert(&commands, &bwrap, &ca, &layout, tmp.path(), &network),
+        )
+        .unwrap_or_else(|e| panic!("`{link}` -> {target}: {e}"));
+        assert_eq!(
+            std::fs::read_dir(rootfs.join("kept")).unwrap().count(),
+            0,
+            "`{link}` -> {target}: a mountpoint was made through the link"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rootfs.join("seen")).unwrap(),
+            "sbx's roots\n",
+            "`{link}` -> {target}"
+        );
+    }
+}
+
+/// A command that runs without a mount is said to, by its own words and the mount's place, and by
+/// nothing that stands. Asked in a process of its own, for what the launch says to be read.
+#[test]
+fn a_mount_left_out_is_said() {
+    let tmp = crate::testutil::TmpDir::new();
+    let ran = crate::testutil::alone(
+        concat!(module_path!(), "::a_build_that_leaves_a_mount_out"),
+        tmp.path(),
+    )
+    .output()
+    .unwrap();
+    let said = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{said}");
+    let notes: Vec<&str> = said
+        .lines()
+        .filter_map(|line| crate::diag::note_in(line))
+        .collect();
+    assert_eq!(notes.len(), 1, "{said}");
+    assert!(
+        notes[0].starts_with(&format!("`true` runs without `{CAGE_CA_BUNDLE}`")),
+        "{said}"
+    );
+}
+
+#[test]
+#[ignore = "run by a_mount_left_out_is_said"]
+fn a_build_that_leaves_a_mount_out() {
+    crate::testutil::when_run_alone(|dir| {
+        let dir = Path::new(dir);
+        let rootfs = dir.join("rootfs");
+        std::fs::create_dir_all(rootfs.join("bin"))?;
+        std::fs::write(rootfs.join("bin/sh"), b"")?;
+        std::fs::create_dir_all(rootfs.join("etc/ssl"))?;
+        std::os::unix::fs::symlink("/kept", rootfs.join("etc/ssl/certs"))?;
+        let fake = stand_in(dir, "true");
+        let ca = dir.join("ca.crt");
+        std::fs::write(&ca, b"")?;
+        let layout = crate::store::Layout::under(dir);
+        let network = crate::config::NetworkPolicy::Isolated;
+        let commands = ["true".to_string()];
+        run(
+            &rootfs,
+            &inert(&commands, &fake, &ca, &layout, dir, &network),
+        )
+    });
+}
+
+/// A mount is left out for what the image has above it, and not for a directory that could not be
+/// looked at: nothing says a link is there, and the build stops on the mount it was about to make.
+#[test]
+fn a_place_that_cannot_be_looked_at_is_an_error() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // SAFETY: `geteuid` reads the process's own identity and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        skip_incapable!("running as root, which searches a directory its mode refuses");
+        return;
+    }
+    let tmp = crate::testutil::TmpDir::new();
+    let etc = tmp.join("etc");
+    std::fs::create_dir_all(etc.join("ssl/certs")).unwrap();
+    let mode = |mode| std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(mode));
+    mode(0o600).unwrap();
+    let mounts = vec![Mount::RoBindTry {
+        src: PathBuf::from(CAGE_CA_BUNDLE),
+        dest: PathBuf::from(CAGE_CA_BUNDLE),
+    }];
+    let answer = give_mountpoints(tmp.path(), mounts, "true");
+    mode(0o700).unwrap();
+    let said = answer
+        .expect_err("the directory is closed to this process")
+        .to_string();
+    assert!(said.contains(&format!("`{CAGE_CA_BUNDLE}`")), "{said}");
+}
+
+/// What a command leaves is looked at before the next: a link it put where the next cage mounts is
+/// taken out of the way as one of the image's own is.
+#[test]
+fn a_link_one_command_leaves_does_not_reach_the_cage_of_the_next() {
+    let Some(bwrap) = bwrap() else {
+        skip_incapable!("skipping the left link check: need bwrap and a usable userns");
+        return;
+    };
+    let tmp = crate::testutil::TmpDir::new();
+    let rootfs = tmp.join("rootfs");
+    if busybox_image(&bwrap, &rootfs, "the left link check").is_none() {
+        return;
+    }
+    let outside = tmp.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let ca = tmp.join("ca.crt");
+    std::fs::write(&ca, b"").unwrap();
+    let layout = crate::store::Layout::under(tmp.path());
+    let network = crate::config::NetworkPolicy::Isolated;
+    let commands = [
+        format!(
+            "/bin/busybox mv /etc /before && /bin/busybox mkdir /etc \
+             && /bin/busybox ln -s {} /etc/resolv.conf",
+            crate::testutil::sh_word(&outside.join("made"))
+        ),
+        "echo ran > /ran".to_string(),
+    ];
+    run(
+        &rootfs,
+        &inert(&commands, &bwrap, &ca, &layout, tmp.path(), &network),
+    )
+    .expect("the second command starts");
+    assert!(rootfs.join("ran").is_file());
+    assert!(kind_at(&rootfs, "etc/resolv.conf").is_none_or(|kind| !kind.is_symlink()));
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+/// Under an allowlist a build cage mounts more, the store and the certificate of the build's proxy,
+/// and the same holds for those. A stand-in for `bwrap` says what the tree holds as it is handed it,
+/// so no cage is needed: `/nix` and `/opt` are where a finished tree has a mountpoint, and a link
+/// further down is refused, as the command would check its servers against other roots.
+#[test]
+fn the_mounts_of_a_builds_proxy_stand_on_no_link_either() {
+    let network = crate::config::NetworkPolicy::Allowlist(Box::default());
+    let built = |link: &str| {
+        let tmp = crate::testutil::TmpDir::new();
+        let rootfs = tmp.join("rootfs");
+        std::fs::create_dir_all(rootfs.join("bin")).unwrap();
+        std::fs::write(rootfs.join("bin/sh"), b"").unwrap();
+        let outside = tmp.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let at = rootfs.join(link);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &at).unwrap();
+        let seen = tmp.join("seen");
+        let fake = stand_in(
+            tmp.path(),
+            &format!(
+                "[ -L {} ] && echo link > {seen} || echo clear > {seen}\n\
+                 case \" $* \" in *\" {} \"*) ;; *) echo unmounted >> {seen};; esac",
+                crate::testutil::sh_word(&at),
+                crate::sandbox::egress::CAGE_CA,
+                seen = crate::testutil::sh_word(&seen),
+            ),
+        );
+        let ca = tmp.join("ca.crt");
+        std::fs::write(&ca, b"").unwrap();
+        let layout = crate::store::Layout::under(tmp.path());
+        let commands = ["true".to_string()];
+        let ran = run(
+            &rootfs,
+            &inert(&commands, &fake, &ca, &layout, tmp.path(), &network),
+        );
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "`{link}`");
+        (ran, std::fs::read_to_string(&seen).ok())
+    };
+    for link in ["nix", "opt"] {
+        let (ran, seen) = built(link);
+        ran.unwrap_or_else(|e| panic!("`{link}`: {e}"));
+        assert_eq!(seen.as_deref(), Some("clear\n"), "`{link}`");
+    }
+    let (ran, seen) = built("opt/sbx");
+    let said = ran.expect_err("a link above the certificate").to_string();
+    assert!(
+        said.contains(crate::sandbox::egress::CAGE_CA) && said.contains("comes from the image"),
+        "{said}"
+    );
+    assert_eq!(seen, None, "no cage is started");
+}
+
 #[test]
 fn a_build_cage_cannot_see_the_project() {
     // A build is not a launch. A command that could read the project could carry it into an image

@@ -389,10 +389,8 @@ pub(super) const DISTRO_SUPPLIED: &[&str] = &[
 /// that version did not know to need, and changes nothing afterwards. The caller keeps two of them
 /// apart ([`crate::sandbox::distro::store::provision`]).
 ///
-/// A file or a directory the image already carries is left exactly as it is. A symlink, which is
-/// what a distribution often makes of `/etc/resolv.conf`, is replaced by an empty mountpoint, for a
-/// mount cannot stand on one: bubblewrap 0.12.0 refuses to, and an earlier one follows the link and
-/// makes the mountpoint where it leads, outside the tree for one with an absolute target.
+/// A file or a directory the image already carries is left exactly as it is. A symlink is replaced
+/// by an empty mountpoint ([`clear_mountpoint`]).
 ///
 /// Above that last component, a symlink is refused rather than followed, and the walk comes first.
 /// The image's layers and its `[distro] run` steps both write this tree, and `layers.rs` refuses
@@ -409,24 +407,13 @@ pub(super) fn create_distro_mountpoints(rootfs: &Path) -> io::Result<()> {
     for (path, kind) in DISTRO_MOUNTPOINTS {
         let rel = path.trim_start_matches('/');
         let (parent_rel, name) = rel.rsplit_once('/').map_or(("", rel), |(p, n)| (p, n));
-        let parent =
-            crate::sandbox::cagedir::hold_under(rootfs, parent_rel, 0o755).map_err(|e| {
-                let e = put_by_the_image(e);
-                io::Error::new(
-                    e.kind(),
-                    format!("cannot make the mountpoint `{path}`: {e}"),
-                )
-            })?;
+        let parent = crate::sandbox::cagedir::hold_under(rootfs, parent_rel, 0o755)
+            .map_err(|e| no_mountpoint(path, e))?;
         let name = std::ffi::OsStr::new(name);
-        let dest = crate::sandbox::cagedir::entry(&parent, name)?;
-        match crate::sandbox::attach::lstat_at(&parent, name) {
-            Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFLNK => {
-                std::fs::remove_file(&dest)?;
-            }
-            Ok(_) => continue,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if clear_mountpoint(&parent, name)? {
+            continue;
         }
+        let dest = crate::sandbox::cagedir::entry(&parent, name)?;
         let created = match kind {
             Mountpoint::Dir => {
                 use std::os::unix::fs::DirBuilderExt as _;
@@ -445,6 +432,35 @@ pub(super) fn create_distro_mountpoints(rootfs: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether the directory `dir` of an image's tree has something at `name` for a mount to stand on,
+/// once a symlink there is removed.
+///
+/// A symlink is what a distribution often makes of `/etc/resolv.conf`, and no mount can stand on
+/// one: bubblewrap 0.12.0 refuses to, and an earlier one follows the link and makes the mountpoint
+/// where it leads, outside the tree for one with an absolute target.
+pub(super) fn clear_mountpoint(
+    dir: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+) -> io::Result<bool> {
+    match crate::sandbox::attach::lstat_at(dir, name) {
+        Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFLNK => {
+            std::fs::remove_file(crate::sandbox::cagedir::entry(dir, name)?).map(|()| false)
+        }
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The failure `e` to reach the directory of an image's tree that holds the mountpoint `path`.
+pub(super) fn no_mountpoint(path: &str, e: io::Error) -> io::Error {
+    let e = put_by_the_image(e);
+    io::Error::new(
+        e.kind(),
+        format!("cannot make the mountpoint `{path}`: {e}"),
+    )
 }
 
 /// The cage directories to cover with a tmpfs, so that every mount this launch makes has somewhere

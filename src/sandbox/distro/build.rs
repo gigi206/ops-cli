@@ -44,7 +44,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::sandbox::binds::{CAGE_CA_BUNDLE, DISTRO_BIN_DIRS};
+use crate::sandbox::binds::{self, CAGE_CA_BUNDLE, DISTRO_BIN_DIRS, DISTRO_MOUNTPOINTS};
 use crate::sandbox::cagedir;
 use crate::sandbox::spec::{Mount, NetPolicy, SandboxSpec};
 
@@ -62,6 +62,13 @@ const POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Where a distribution's TLS clients look for certificate roots, as the directory in the tree and the
 /// file in it.
 const CA_ROOTS: (&str, &str) = ("etc/ssl/certs", "ca-certificates.crt");
+
+/// Where the cage of a command finds the host's resolver configuration.
+const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+/// The mounts a command is given for its own use, which it runs without where the image leaves them
+/// no place ([`give_mountpoints`]).
+const DISPENSABLE: [&str; 2] = [RESOLV_CONF, CAGE_CA_BUNDLE];
 
 /// What a build needs from the launch that asked for it.
 ///
@@ -195,6 +202,69 @@ fn give_ca_roots(rootfs: &Path, ca_bundle: &Path) -> io::Result<()> {
     }
 }
 
+/// The ones of `mounts` that `command` runs with, each with a place to stand in the tree at
+/// `rootfs`.
+///
+/// A symlink at a destination is removed ([`binds::clear_mountpoint`]) and bubblewrap makes the
+/// mountpoint there. So is one at a directory above it where a finished tree has a mountpoint of its
+/// own, `/opt` for the certificate of a build's proxy:
+/// [`create_distro_mountpoints`](binds::create_distro_mountpoints) replaces it in any case.
+///
+/// Any other symlink above a destination is the image's to keep, since a directory in its place would
+/// hide what it leads to. One of the [`DISPENSABLE`] is then left out, and the launch says so: the
+/// command may be the one that puts a directory there. The certificate of a build's proxy is not one
+/// of them, for a command without it is told that no server it asks can be trusted, so that is an
+/// error here.
+///
+/// Asked before each command, for one can leave a link to the next. No cage has the tree between the
+/// two, so nothing changes it under this.
+fn give_mountpoints(rootfs: &Path, mounts: Vec<Mount>, command: &str) -> io::Result<Vec<Mount>> {
+    let mut made = Vec::with_capacity(mounts.len());
+    for mount in mounts {
+        let dest = mount.dest();
+        match clear_the_way(rootfs, dest) {
+            Ok(()) => made.push(mount),
+            Err(e)
+                if DISPENSABLE.iter().any(|at| dest == Path::new(at))
+                    && cagedir::wrong_kind_found(&e).is_some() =>
+            {
+                crate::diag::note(&format!(
+                    "`{}` runs without `{}`: what is above it in the image is not a directory, and \
+                     sbx mounts nothing through it",
+                    crate::diag::visible(command),
+                    dest.display()
+                ));
+            }
+            Err(e) => return Err(binds::no_mountpoint(&dest.to_string_lossy(), e)),
+        }
+    }
+    Ok(made)
+}
+
+/// Remove the symlinks that [`give_mountpoints`] takes out of the way of a mount at `dest`, from the
+/// top of the tree down.
+fn clear_the_way(rootfs: &Path, dest: &Path) -> io::Result<()> {
+    let mut places: Vec<&Path> = dest
+        .ancestors()
+        .filter(|at| *at == dest || DISTRO_MOUNTPOINTS.iter().any(|(p, _)| *at == Path::new(p)))
+        .collect();
+    places.reverse();
+    for place in places {
+        // The root is the tree itself.
+        let (Some(name), Some(above)) = (place.file_name(), place.parent()) else {
+            continue;
+        };
+        let above = above.strip_prefix("/").unwrap_or(above);
+        match cagedir::hold_beneath(rootfs, above) {
+            Ok(dir) => binds::clear_mountpoint(&dir, name).map(drop)?,
+            // Nothing is there, nor below it: bubblewrap makes the directories too.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Run one command, bounded.
 fn one(
     rootfs: &Path,
@@ -223,7 +293,7 @@ fn one(
         // cannot then replace it: written into the tree, one host's would reach every launch.
         Mount::RoBindTry {
             src: PathBuf::from("/etc/resolv.conf"),
-            dest: PathBuf::from("/etc/resolv.conf"),
+            dest: PathBuf::from(RESOLV_CONF),
         },
         Mount::RoBind {
             src: ctx.ca_bundle.to_path_buf(),
@@ -262,6 +332,8 @@ fn one(
         }));
         env.extend(wiring.env.iter().cloned());
     }
+
+    let mounts = give_mountpoints(rootfs, mounts, command)?;
 
     // The posture the project declared, applied unchanged. Under an allowlist the cage is
     // *isolated* and reaches the world only through the Unix socket the wiring binds — the same

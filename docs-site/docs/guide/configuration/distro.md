@@ -154,6 +154,11 @@ into an image other projects then share. No `[secret]` injection reaches it eith
 allowlist the build also has `sbx`'s store at `/nix`, read-only and off its `PATH`: the program
 that carries its traffic to the proxy is in it.
 
+A symlink the image has at one of those places is removed before the command runs, since a mount
+cannot stand on a link. One *above* `/etc/resolv.conf` or `sbx`'s roots stays, and the command
+runs without that mount, which the launch says: a command can put a directory there, and the next
+one has the mount again.
+
 What it does get is everything that confines a launch. The mandatory
 [seccomp filter](../concepts/enforcement) is loaded here as it is everywhere, and the cage
 runs inside the same [resource scope](limits) a session does. Both matter more here than on
@@ -287,7 +292,8 @@ file `sbx` adds under it written wherever the link points, on the host and outsi
 The layers are already refused this for their own members, and the paths `sbx` adds get the
 same answer. Most base images name these as real directories. openSUSE's does not: its
 `/etc/ssl/certs` is a link, so the unpack stops there and says so. A `[distro] run` step that puts
-a directory in its place gives a userland `sbx` can use:
+a directory in its place gives a userland `sbx` can use. It runs without `sbx`'s roots, for the
+reason [the build](#what-the-build-sees) gives:
 
 ```toml
 [distro]
