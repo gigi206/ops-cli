@@ -455,23 +455,42 @@ pub(crate) fn host_exec_verdict(file_uid: u32, mode: u32, euid: u32) -> Result<(
 /// Same posture and same limit as the engine tiers: a `stat` then an `execve` is defence in depth,
 /// not a TOCTOU-proof gate. Against a same-uid attacker nothing at this layer is a boundary.
 pub(crate) fn find_trusted_on_path(name: &str) -> Option<std::path::PathBuf> {
-    use std::os::unix::fs::MetadataExt;
     // SAFETY: `geteuid` reads process-owned state through no pointer; it is the identity every
     // candidate's owner is weighed against.
     let euid = unsafe { libc::geteuid() };
-    first_trusted(name, crate::pathfind::find_all_on_path(name), &|cand| {
-        match std::fs::metadata(cand) {
-            Ok(meta) => host_exec_verdict(meta.uid(), meta.mode(), euid).err(),
-            // Gone between the listing and the `stat`: not a refusal to report, just a candidate
-            // that is no longer one.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(String::new()),
-            // Anything else is a fact about this candidate worth saying. `EACCES` here means a
-            // `PATH` directory whose contents cannot be read — the loosely-permissioned `PATH` this
-            // function exists to notice — and `ELOOP` a symlink cycle where a program should be.
-            // Swallowing those would skip in the one case the skip is the interesting event.
-            Err(e) => Some(format!("cannot be read: {e}")),
-        }
-    })
+    let (found, refused) = first_trusted(crate::pathfind::find_all_on_path(name), &|cand| {
+        host_tool_refusal(cand, euid)
+    });
+    for (cand, why) in refused {
+        crate::diag::warn(&skipped_candidate(&cand, name, &why));
+    }
+    found
+}
+
+/// Why [`find_trusted_on_path`] passes over a candidate.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// Gone between the listing and the `stat`: nothing was refused, the candidate stopped being
+    /// one, so nothing is said.
+    Gone,
+    /// What to tell the user.
+    Said(String),
+}
+
+/// Weigh the program at `cand` for a process running as `euid`: `None` when it may be run.
+fn host_tool_refusal(cand: &Path, euid: u32) -> Option<Refusal> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(cand) {
+        Ok(meta) => host_exec_verdict(meta.uid(), meta.mode(), euid)
+            .err()
+            .map(Refusal::Said),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Refusal::Gone),
+        // Anything else is a fact about this candidate worth saying. `EACCES` here means a `PATH`
+        // directory whose contents cannot be read, the loosely-permissioned `PATH` this scan exists
+        // to notice, and `ELOOP` a symlink cycle where a program should be. Swallowing those would
+        // skip in the one case the skip is the interesting event.
+        Err(e) => Some(Refusal::Said(format!("cannot be read: {e}"))),
+    }
 }
 
 /// The scan [`find_trusted_on_path`] performs, with the per-candidate verdict injected.
@@ -481,21 +500,23 @@ pub(crate) fn find_trusted_on_path(name: &str) -> Option<std::path::PathBuf> {
 /// on a list rather than on the process `PATH`, which a test would have to mutate under the shared
 /// `env_lock` and which another thread's spawn reads at the same time.
 ///
-/// `verdict` returns `Some(why)` to reject. An empty `why` rejects silently: a candidate that
-/// vanished between the listing and the check was never refused, it just stopped existing.
+/// Gives the candidate taken and, for the caller to say, each one refused before it with the reason.
 fn first_trusted(
-    name: &str,
     candidates: Vec<std::path::PathBuf>,
-    verdict: &dyn Fn(&Path) -> Option<String>,
-) -> Option<std::path::PathBuf> {
+    verdict: &dyn Fn(&Path) -> Option<Refusal>,
+) -> (
+    Option<std::path::PathBuf>,
+    Vec<(std::path::PathBuf, String)>,
+) {
+    let mut refused = Vec::new();
     for cand in candidates {
         match verdict(&cand) {
-            None => return Some(cand),
-            Some(why) if why.is_empty() => {}
-            Some(why) => crate::diag::warn(&skipped_candidate(&cand, name, &why)),
+            None => return (Some(cand), refused),
+            Some(Refusal::Gone) => {}
+            Some(Refusal::Said(why)) => refused.push((cand, why)),
         }
     }
-    None
+    (None, refused)
 }
 
 /// The warning for a `PATH` candidate [`first_trusted`] skips, and why. The path is a `PATH`
@@ -1280,30 +1301,47 @@ mod tests {
         );
     }
 
-    /// A `stat` that fails for a reason other than absence is named, not swallowed.
-    ///
-    /// Split from the ordering test because it asks a different question: not *which* candidate
-    /// wins, but whether a candidate that could not be read at all reaches stderr. The two failures
-    /// differ only in the reason string, so the result alone cannot tell them apart.
+    /// The verdict on a program found on `PATH`, read from the file: its owner and its mode, and a
+    /// `stat` that fails for a reason other than absence, which is said rather than swallowed.
     #[test]
-    fn a_candidate_that_cannot_be_read_carries_a_reason_and_a_missing_one_does_not() {
-        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
-        let unreadable = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        let reason = |e: &std::io::Error| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                String::new()
-            } else {
-                format!("cannot be read: {e}")
-            }
+    fn a_host_tool_is_weighed_by_its_file() {
+        let dir = TmpDir::new();
+        // SAFETY: `geteuid` reads process-owned state through no pointer.
+        let euid = unsafe { libc::geteuid() };
+        let tool = dir.join("nft");
+        std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
+        let said = |mode: u32, euid: u32| {
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(mode)).unwrap();
+            host_tool_refusal(&tool, euid)
         };
-        assert!(
-            reason(&gone).is_empty(),
-            "a candidate that is simply absent was never refused, so it stays off stderr"
+        assert_eq!(said(0o755, euid), None);
+        assert_eq!(
+            said(0o757, euid),
+            Some(Refusal::Said("world-writable".into()))
         );
+        if euid != 0 {
+            assert_eq!(
+                said(0o755, euid + 1),
+                Some(Refusal::Said(format!(
+                    "owned by uid {euid}, expected {} or root",
+                    euid + 1
+                )))
+            );
+        }
+
+        assert_eq!(
+            host_tool_refusal(&dir.join("absent"), euid),
+            Some(Refusal::Gone),
+            "a candidate that is simply absent was never refused"
+        );
+        let cycle = dir.join("cycle");
+        std::os::unix::fs::symlink(&cycle, &cycle).unwrap();
         assert!(
-            !reason(&unreadable).is_empty(),
-            "an unreadable candidate is the loosely-permissioned `PATH` this scan exists to \
-             notice; skipping it in silence is the one case where silence is wrong"
+            matches!(
+                host_tool_refusal(&cycle, euid),
+                Some(Refusal::Said(why)) if why.starts_with("cannot be read: ")
+            ),
+            "a candidate that cannot be read is named"
         );
     }
 
@@ -1319,40 +1357,28 @@ mod tests {
         let late = PathBuf::from("/late/nft");
         let two = vec![early.clone(), late.clone()];
 
-        let early_bad = |p: &Path| (p == early).then(|| "world-writable".to_string());
+        let bad = || Some(Refusal::Said("world-writable".to_string()));
+        let named = |p: &Path| (p.to_path_buf(), "world-writable".to_string());
         assert_eq!(
-            first_trusted("nft", two.clone(), &early_bad),
-            Some(late.clone()),
-            "a poisoned early entry must not shadow a sound later one"
+            first_trusted(two.clone(), &|p| if p == early { bad() } else { None }),
+            (Some(late.clone()), vec![named(&early)]),
+            "a poisoned early entry must not shadow a sound later one, and is named"
         );
-
-        let all_bad = |_: &Path| Some("world-writable".to_string());
         assert_eq!(
-            first_trusted("nft", two.clone(), &all_bad),
-            None,
+            first_trusted(two.clone(), &|_| bad()),
+            (None, vec![named(&early), named(&late)]),
             "every candidate refused must resolve to nothing, not to the first"
         );
-
-        let all_good = |_: &Path| None;
         assert_eq!(
-            first_trusted("nft", two.clone(), &all_good),
-            Some(early.clone()),
+            first_trusted(two.clone(), &|_| None),
+            (Some(early.clone()), Vec::new()),
             "with nothing to skip, the first candidate wins"
         );
-
-        // The third arm: a candidate that vanished between the listing and the check is skipped in
-        // silence, because it was never refused. Without the empty-`why` guard this still resolves
-        // to `late` and the only difference is a stray `ignoring … ()` on stderr, so the assertion
-        // that discriminates is the one on the reason, not on the result.
-        let early_gone = |p: &Path| (p == early).then(String::new);
+        // A candidate that vanished between the listing and the check was never refused.
         assert_eq!(
-            first_trusted("nft", two, &early_gone),
-            Some(late),
-            "a candidate that disappeared is skipped like any other"
-        );
-        assert!(
-            early_gone(&early).is_some_and(|why| why.is_empty()),
-            "a vanished candidate carries no reason, which is what keeps it off stderr"
+            first_trusted(two, &|p| (p == early).then_some(Refusal::Gone)),
+            (Some(late), Vec::new()),
+            "a candidate that disappeared is skipped, and nothing is said of it"
         );
     }
 

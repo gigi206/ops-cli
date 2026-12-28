@@ -279,6 +279,44 @@ fn a_program_of_the_current_project_is_never_the_sandbox_engine() {
     }
 }
 
+/// A host tool anyone may write is passed over for the next one on `PATH`, and named with the reason.
+///
+/// Read through `git`, which `doctor` asks one setting: each stand-in leaves a file when it is run.
+#[test]
+fn a_host_tool_anyone_may_write_is_passed_over() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let data = TmpDir::new("dr");
+    let tools = TmpDir::new("dr-tools");
+    let ran = |dir: &str| tools.path().join(format!("{dir}-ran"));
+    for (dir, mode) in [("open", 0o757), ("sound", 0o755)] {
+        let git = tools.path().join(dir).join("git");
+        std::fs::create_dir(git.parent().unwrap()).unwrap();
+        common::write_executable(&git, &format!("#!/bin/sh\n: > {}\n", common::sh(&ran(dir))));
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let open = tools.path().join("open");
+    let out = sbx()
+        .arg("doctor")
+        .current_dir(data.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env(
+            "PATH",
+            std::env::join_paths([&open, &tools.path().join("sound")]).unwrap(),
+        )
+        .output()
+        .expect("spawn sbx doctor");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(ran("sound").exists(), "the sound one is run: {stderr}");
+    assert!(!ran("open").exists(), "the other is not: {stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "ignoring {} for `git` (world-writable)",
+            open.join("git").display()
+        )),
+        "{stderr}"
+    );
+}
+
 /// A program sbx starts on the host is given the `PATH` sbx itself searches. `nix` looks its `git`
 /// up there and `sops` its `gpg`, so an entry of the project left in it, or an empty one, which is
 /// the working directory, would have them run what a session wrote.

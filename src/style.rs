@@ -171,21 +171,23 @@ pub(crate) fn print_table(headers: &[&str], align: &[Align], rows: &[Vec<String>
         // reading order `sbx session ls` gives, where the eye lands on the identifier. The span is
         // the *rendered* first column, padding included, so a right-aligned id is colored where it
         // sits rather than where its digits would start.
-        //
-        // `first` counts **characters**, which is what the padding is measured in; the byte index is
-        // then looked up rather than assumed equal to it. An operation name with an accent in it
-        // would otherwise split the line mid-character — which does not merely misplace the color,
-        // it panics.
-        let split = line
-            .char_indices()
-            .nth(first)
-            .map_or(line.len(), |(i, _)| i);
-        let (head, rest) = line.split_at(split);
+        let (head, rest) = split_after(line, first);
         match i {
             0 => outln!("{}{line}{}", pal.head, pal.reset),
             _ => outln!("{}{head}{}{rest}", pal.name, pal.reset),
         }
     }
+}
+
+/// `line` cut after its first `width` **characters**, which is what the padding is measured in: the
+/// byte index is looked up rather than assumed equal to it. An operation name with an accent in it
+/// would otherwise split the line mid-character, which does not merely misplace the color, it panics.
+fn split_after(line: &str, width: usize) -> (&str, &str) {
+    let at = line
+        .char_indices()
+        .nth(width)
+        .map_or(line.len(), |(i, _)| i);
+    line.split_at(at)
 }
 
 /// The table's lines, header first, and the width of the first column — the layout with none of the
@@ -242,7 +244,7 @@ pub(crate) enum Align {
 
 #[cfg(test)]
 mod tests {
-    use super::{Align, Palette, colors_on, render_table};
+    use super::{Align, Palette, colors_on, render_table, split_after};
     use std::ffi::OsStr;
 
     /// A stream is painted only on a terminal, without a `NO_COLOR` that asks for none and
@@ -439,16 +441,8 @@ mod tests {
             "widths count characters"
         );
         assert_eq!(lines, vec!["NAME       N", "opération  1", "ab         2"]);
-        for line in &lines {
-            // What `print_table` does with the width — it must land on a character boundary.
-            let split = line
-                .char_indices()
-                .nth(first)
-                .map_or(line.len(), |(i, _)| i);
-            assert!(
-                line.is_char_boundary(split),
-                "the color span must not split a character: {line:?}"
-            );
-        }
+        let heads: Vec<&str> = lines.iter().map(|l| split_after(l, first).0).collect();
+        assert_eq!(heads, ["NAME     ", "opération", "ab       "]);
+        assert_eq!(split_after("né", 5), ("né", ""), "a line shorter than it");
     }
 }
