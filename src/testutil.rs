@@ -2222,21 +2222,58 @@ mod fixture_root_tests {
         );
     }
 
+    /// A tree 1,800 directories deep, a read-only one a third of the way down with a second branch
+    /// under it, removed on a thread with a small stack by a process that may open 256 files. Run
+    /// alone by [`a_tree_deeper_than_the_stack_and_the_open_files_allow_is_removed`], since the
+    /// limit is the process's; anywhere else it does nothing. The tree stays shallow enough for
+    /// every path in it to resolve, which is how it is made.
     #[test]
-    fn the_removal_stops_at_its_depth() {
-        let tmp = TmpDir::new();
-        let tree = tmp.join("tree");
-        std::fs::create_dir_all(tree.join("a/b")).unwrap();
-        std::fs::write(tree.join("a/top"), b"x").unwrap();
+    #[ignore = "run alone by the test that reads how it ended"]
+    fn a_deep_tree_removed_with_little() {
+        use std::os::unix::fs::PermissionsExt;
+        super::when_run_alone(|dir| {
+            let down = |from: &Path, levels: usize| {
+                std::iter::repeat_n("a", levels).fold(from.to_path_buf(), |path, a| path.join(a))
+            };
+            let tree = Path::new(dir).join("tree");
+            let read_only = down(&tree, 600);
+            for branch in [down(&read_only, 1_200), down(&read_only.join("b"), 600)] {
+                std::fs::create_dir_all(&branch)?;
+                std::fs::write(branch.join("file"), b"x")?;
+            }
+            std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o555))?;
+            let few = libc::rlimit {
+                rlim_cur: 256,
+                rlim_max: 256,
+            };
+            // SAFETY: `setrlimit` reads the one `rlimit` it is handed.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &few) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
 
-        super::force_remove_within(&tree, 1);
+            let removed = tree.clone();
+            std::thread::Builder::new()
+                .stack_size(128 * 1024)
+                .spawn(move || super::force_remove(&removed))?
+                .join()
+                .expect("the removal does not panic");
+            assert!(!tree.exists(), "the deep tree was left");
+            Ok(())
+        });
+    }
 
+    /// What removes a fixture goes to the bottom of whatever a test, or a cage it ran, left there:
+    /// a level left behind keeps every one above it, in a root nothing else empties.
+    #[test]
+    fn a_tree_deeper_than_the_stack_and_the_open_files_allow_is_removed() {
+        let ran = super::run_alone(concat!(module_path!(), "::a_deep_tree_removed_with_little"));
         assert!(
-            tree.join("a/b").exists(),
-            "the removal went below its depth"
+            ran.ended_well(),
+            "{}: {}{}",
+            ran.status,
+            ran.stdout,
+            ran.stderr
         );
-        super::force_remove(&tree);
-        assert!(!tree.exists(), "a shallow tree was left");
     }
 
     #[test]

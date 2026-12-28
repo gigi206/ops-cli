@@ -143,22 +143,104 @@ fn run_is_gone(proc_root: &std::path::Path, pid: u32) -> bool {
     )
 }
 
-/// How many directory levels [`force_remove`] descends. Far past any tree a fixture holds, and
-/// short enough that the recursion cannot run a test thread out of stack whatever lies below.
-const REMOVE_DEPTH: u32 = 256;
+/// How many directories [`force_remove`] holds open at once: more levels than a provisioned store
+/// has, and far fewer than the 1024 files a login shell lets a process open, which the tests running
+/// meanwhile share.
+const LEVELS_HELD: usize = 64;
 
 /// Remove a tree that may contain read-only directories — a provisioned nix store makes its
 /// directories `0555`, so a plain `remove_dir_all` cannot delete their contents. Add write to each
-/// directory on the way down, then remove. Best effort: cleanup never fails a test.
+/// directory on the way down, then remove. Best effort: cleanup never fails a test, and an entry
+/// that cannot be removed is passed over.
 ///
 /// A symlink is unlinked, never followed, including one swapped in for a directory while the walk
 /// is under way: each entry is opened `O_PATH | O_NOFOLLOW | O_DIRECTORY`, and what does not open
 /// that way is unlinked as a file. A directory is made writable and listed through
 /// `/proc/self/fd/<n>`, which names the inode the handle holds rather than a path a link could be
-/// planted on, and its entries are reached through that same name. Below [`REMOVE_DEPTH`] levels
-/// the tree is left in place.
+/// planted on, and its entries are reached through that same name.
+///
+/// However deep the tree is: a test makes one of thousands of levels, and so may a cage. The walk is
+/// a loop over levels kept on the heap, since a stack frame per level runs a test thread out of
+/// stack, which ends every test of the binary. A directory met [`LEVELS_HELD`] levels down is moved
+/// up to `path` and emptied from there, since each level holds a descriptor. One that cannot be
+/// moved is gone down into where it is.
 fn force_remove(path: &std::path::Path) {
-    force_remove_within(path, REMOVE_DEPTH);
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A directory being emptied: its handle, what is still to remove from it, and its own name in
+    /// the level above, empty for the root.
+    struct Level {
+        dir: OwnedFd,
+        pending: Vec<std::ffi::OsString>,
+        name: std::ffi::OsString,
+    }
+    static MOVED: AtomicU64 = AtomicU64::new(0);
+    let held = |dir: &OwnedFd| std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let read = |dir: OwnedFd, name| Level {
+        pending: std::fs::read_dir(held(&dir))
+            .map(|entries| entries.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default(),
+        dir,
+        name,
+    };
+
+    let Some(root) = open_to_empty(path) else {
+        let _ = std::fs::remove_file(path);
+        return;
+    };
+    let mut levels = vec![read(root, std::ffi::OsString::new())];
+    while let Some(mut level) = levels.pop() {
+        let Some(name) = level.pending.pop() else {
+            let emptied = levels.last().map(|above| held(&above.dir).join(&level.name));
+            let _ = std::fs::remove_dir(emptied.as_deref().unwrap_or(path));
+            continue;
+        };
+        let entry = held(&level.dir).join(&name);
+        let below = open_to_empty(&entry);
+        levels.push(level);
+        let Some(below) = below else {
+            let _ = std::fs::remove_file(&entry);
+            continue;
+        };
+        if levels.len() >= LEVELS_HELD {
+            let n = MOVED.fetch_add(1, Ordering::Relaxed);
+            let up = std::ffi::OsString::from(format!(".removing-{}-{n}", std::process::id()));
+            if std::fs::rename(&entry, held(&levels[0].dir).join(&up)).is_ok() {
+                levels[0].pending.push(up);
+                continue;
+            }
+        }
+        levels.push(read(below, name));
+    }
+}
+
+/// The directory `path` names, opened without following a link and made writable by its owner, to be
+/// emptied by [`force_remove`]; `None` for anything else, a link included.
+fn open_to_empty(path: &std::path::Path) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    // Through `libc::open` rather than `OpenOptions::custom_flags`, which masks `O_PATH` away under
+    // musl (it folds the flag into `O_ACCMODE`), the target the binary ships as.
+    //
+    // SAFETY: `path` is a live NUL-terminated string for the duration of the call.
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` was just returned by open(2), and nothing else holds it.
+    let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    // Through the descriptor's own entry, which acts on the inode it holds: `fchmod` refuses an
+    // `O_PATH` handle, and the handle is `O_PATH` so a `0000` directory still opens.
+    let held = format!("/proc/self/fd/{}", dir.as_raw_fd());
+    let _ = std::fs::set_permissions(held, std::fs::Permissions::from_mode(0o700));
+    Some(dir)
 }
 
 /// Create the fixture directory `d` empty, taking out whatever a leftover of the same name holds.
@@ -183,39 +265,4 @@ fn create_afresh(d: &std::path::Path) {
         force_remove(d);
         std::fs::create_dir(d).unwrap_or_else(|e| panic!("the fixture {}: {e}", d.display()));
     }
-}
-
-/// [`force_remove`], descending at most `depth` more levels.
-fn force_remove_within(path: &std::path::Path, depth: u32) {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::fs::PermissionsExt;
-    // Through `libc::open` rather than `OpenOptions::custom_flags`, which masks `O_PATH` away under
-    // musl (it folds the flag into `O_ACCMODE`), the target the binary ships as.
-    let fd = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_or(-1, |c| {
-        // SAFETY: `c` is a live NUL-terminated path for the duration of the call.
-        unsafe {
-            libc::open(
-                c.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        }
-    });
-    if fd < 0 {
-        let _ = std::fs::remove_file(path);
-        return;
-    }
-    // SAFETY: `fd` was just returned by open(2), and nothing else holds it.
-    let dir = unsafe { OwnedFd::from_raw_fd(fd) };
-    if let Some(depth) = depth.checked_sub(1) {
-        let held = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-        // Through the descriptor's own entry, which acts on the inode it holds: `fchmod` refuses
-        // an `O_PATH` handle, and the handle is `O_PATH` so a `0000` directory still opens.
-        let _ = std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o700));
-        if let Ok(entries) = std::fs::read_dir(&held) {
-            for entry in entries.flatten() {
-                force_remove_within(&held.join(entry.file_name()), depth);
-            }
-        }
-    }
-    let _ = std::fs::remove_dir(path);
 }
