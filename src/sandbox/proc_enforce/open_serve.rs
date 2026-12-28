@@ -8,12 +8,11 @@ use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::time::Duration;
 
-use super::cagepath::{
-    CGROUP_SUPER_MAGIC, CGROUP2_SUPER_MAGIC, PROC_SUPER_MAGIC, caller_umask, open_target_path,
-};
+use super::cagepath::{CGROUP_SUPER_MAGIC, CGROUP2_SUPER_MAGIC, PROC_SUPER_MAGIC, caller_umask};
 use super::notify::{notif_id_valid, notif_of, respond_errno, respond_with_fd};
-use super::open_lens::{OpenLens, ends_on_a_link, errno_describes_the_file, vouched_probe};
+use super::open_lens::{ends_on_a_link, errno_describes_the_file};
 use super::target::{open_flags, open_mode, open_resolve};
+use super::walk::{Last, walk};
 
 /// The character devices whose descriptor belongs to whichever process opened them, by number:
 ///
@@ -42,11 +41,10 @@ pub(super) fn is_the_openers_device(meta: &std::fs::Metadata) -> bool {
 /// A `CONTINUE` answer would instead re-run the syscall from its arguments, and a sibling thread is
 /// free to have rewritten them meanwhile.
 ///
-/// Serving carries no authority the cage did not have: the probe was taken through
-/// `/proc/<pid>/root` and then vouched for by [`vouched_probe`], so it sits on the cage's own
-/// mounts, and a read-only bind refuses a write reopen with `EROFS` exactly as it would have refused
-/// the cage. The prefix alone does not carry that far — a symlink target beginning with `/` restarts
-/// the walk at this process's root — which is what the vouching is for.
+/// Serving carries no authority the cage did not have: the probe is what the caller's own walk ends
+/// on ([`walk`]), so it sits on the cage's own mounts, and a read-only bind refuses a write reopen
+/// with `EROFS` exactly as it would have refused the cage; or it is an object the caller holds
+/// already.
 ///
 /// That holds for an object whose open gives the same thing to everyone the permissions let through.
 /// Three kinds answer for whoever opens them, whatever mount they sit on, and are not served: the
@@ -126,13 +124,11 @@ pub(super) fn serve_open(
     //
     // Left as it is, with the two alternatives named because neither is free. Refusing instead of
     // continuing would deny the hardened program the call it was entitled to, punishing the defence
-    // this branch exists to preserve. Serving it properly means re-taking the probe with the
-    // caller's own `resolve` word -- an `openat2` anchored by `RESOLVE_IN_ROOT` on a dirfd for
-    // `/proc/<pid>/root`, which would also subsume what [`vouched_probe`] checks by hand -- and that
-    // is a rewrite of the probe on the enforcement path, verifiable only where a cage can actually
-    // run. The trigger to do it is a launch that needs `openat2` opens served rather than continued,
-    // measured on a host that can run the cage: until then this is a window the supervisor narrows
-    // for `open`/`openat` and does not narrow for a caller that asks the kernel for a stricter walk.
+    // this branch exists to preserve. Serving it properly means a walk that keeps each restriction
+    // the word asks for, at every step, where [`walk`] keeps none. The trigger to write it is a
+    // launch that needs `openat2` opens served rather than continued: until then this is a window
+    // the supervisor narrows for `open`/`openat` and does not narrow for a caller that asks the
+    // kernel for a stricter walk.
     //
     // `creat(path, mode)` is the third form with no `resolve` word of its own -- it is `open` with
     // its flags fixed -- and [`open_resolve`] answers `Some(0)` for it alongside the other two.
@@ -343,20 +339,18 @@ pub(super) enum Creation {
 /// the same ([`Creation::Restricted`]): an `openat2` that restricts its own path walk, which only
 /// the kernel performs as asked, and which is left to it when the file is there too.
 ///
-/// So the file is made here, inside a directory this supervisor has vouched for by the same walk a
-/// read goes through, and the descriptor is handed over. `O_EXCL` is added whether or not the cage
+/// So the file is made here, in the directory the caller's own walk ends on ([`walk`]), and the
+/// descriptor is handed over. `O_EXCL` is added whether or not the cage
 /// asked for it: it is what makes the served descriptor certainly empty, and an empty file certainly
 /// carries no content a scan has not examined. Its `EEXIST` says the name appeared while this was
 /// being decided, and such a file belongs to the ordinary decision rather than to this path.
 ///
 /// A name that is a dangling symlink also answers `EEXIST`, so it takes the ordinary decision too
-/// and is reported absent. The cage's own open would have created the link's target instead; making
-/// it here would mean resolving that target on the cage's behalf, which is the walk this module
-/// declines to make on anything it has not vouched for.
+/// and is reported absent. The cage's own open would have created the link's target instead, where
+/// this makes a file under the name asked and nowhere else.
 pub(super) fn serve_creation(
     notif_fd: libc::c_int,
     req: &libc::seccomp_notif,
-    lens: &OpenLens,
     dirfd: libc::c_int,
     path: &str,
 ) -> Creation {
@@ -404,27 +398,8 @@ pub(super) fn serve_creation(
     if base.is_empty() || base == "." || base == ".." {
         return Creation::Declined;
     }
-    let target = open_target_path(req.pid, dirfd, dir);
-    let Ok(cdir) = std::ffi::CString::new(target.as_os_str().as_encoded_bytes()) else {
-        return Creation::Declined;
-    };
-    // SAFETY: cdir is a live NUL-terminated path for the duration of the call.
-    let parent = unsafe {
-        libc::open(
-            cdir.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if parent < 0 {
-        return Creation::Declined;
-    }
-    // SAFETY: parent is a fresh owned descriptor; the File takes sole ownership and closes it.
-    let parent = unsafe { std::fs::File::from_raw_fd(parent) };
-    // The same vouching a read gets: a directory reached through a walk that left the cage's mounts
-    // is not one to create in, whatever it holds.
-    // Never `own`: a file is created in a directory a mount vouches for, and no anonymous inode is
-    // a directory to create in.
-    let Ok(parent) = vouched_probe(lens.mounts(), req.pid, parent, false) else {
+    // The directory the caller's own walk ends on, and one the walk made sure is a directory.
+    let Ok(parent) = walk(req.pid, dirfd, dir.as_bytes(), Last::Followed) else {
         return Creation::Declined;
     };
     let Ok(cbase) = std::ffi::CString::new(base) else {

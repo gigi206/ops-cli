@@ -188,6 +188,7 @@ mod overlay;
 mod pending;
 mod report;
 mod target;
+mod walk;
 
 pub(crate) use open_lens::{ContentScan, open_probe};
 pub(crate) use overlay::ProcOverlay;
@@ -2014,3 +2015,6 @@ mod open_path_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod walk_tests;

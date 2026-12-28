@@ -1,8 +1,8 @@
 //! The content lens: decide one notified open by the bytes behind it.
 //!
-//! Name the path, reach the inode the cage's own walk would reach, vouch for it against the
-//! cage's mounts, scan it against the compiled `OpenPolicy`, and say what to report. The impure
-//! counterpart of [`crate::open_policy`], which holds the matching itself.
+//! Name the path, reach the inode the cage's own walk reaches ([`super::walk`]), scan it against the
+//! compiled `OpenPolicy`, and say what to report. The impure counterpart of
+//! [`crate::open_policy`], which holds the matching itself.
 //!
 //! Everything here is per launch. The scan cache and the remembered mount sets hang off
 //! [`OpenLens`], so two sessions never share a verdict formed against another's patterns. The one
@@ -15,14 +15,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::cagepath::{
-    CageTarget, cage_absolute, cage_spelling, cage_target, open_held, open_target_path,
-    proc_self_behind_a_link, walkable,
-};
+use super::cagepath::{CageTarget, cage_absolute, cage_spelling, open_held};
 use super::notify::{notif_of, respond_continue, respond_errno};
 use super::open_serve::{Creation, serve_creation, serve_open};
 use super::report::Undecidable;
 use super::target::read_path_bytes;
+use super::walk::{Last, walk};
 
 /// What the supervisor could make of the path a notified open named.
 ///
@@ -141,13 +139,6 @@ pub(super) fn handle_open(
             return;
         }
     };
-    let (dirfd, named) = match walkable(req.pid, dirfd, &named) {
-        Ok(walkable) => walkable,
-        Err(errno) => {
-            respond_errno(notif_fd, req.id, errno);
-            return;
-        }
-    };
     // Twice at most, and the second pass only when the first found nothing there and the open
     // asked for the name to be created. Creating it is what makes the second pass meaningful:
     // the file exists by then, so the ordinary decision has something to examine.
@@ -189,11 +180,8 @@ pub(super) fn handle_open(
             // A name that is not there is the answer to a plain open and not to a creating one, and
             // the probe that looked for it creates nothing. Rather than report the absence the
             // probe met, make what the open asked for.
-            if pass == 0
-                && errno == libc::ENOENT
-                && let Some(lens) = lens
-            {
-                match serve_creation(notif_fd, req, lens, dirfd, &named) {
+            if pass == 0 && errno == libc::ENOENT && lens.is_some() {
+                match serve_creation(notif_fd, req, dirfd, &named) {
                     Creation::Served => return,
                     // The name is there after all — it appeared while this was being decided, so it
                     // carries content nothing has examined and belongs to the ordinary decision.
@@ -454,6 +442,57 @@ pub(super) fn mount_id(fd: libc::c_int) -> Option<u64> {
 /// whole session rather than one per open that has to be resolved again.
 static OPENAT2_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
+/// `name` in `dir`, opened with `flags` by a walk the kernel holds to `resolve`; the errno it met
+/// otherwise, `ENOSYS` where this kernel has no `openat2`.
+pub(super) fn openat2(
+    dir: std::os::fd::BorrowedFd<'_>,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    resolve: u64,
+) -> Result<std::fs::File, libc::c_int> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    if OPENAT2_UNAVAILABLE.load(Ordering::Relaxed) {
+        return Err(libc::ENOSYS);
+    }
+    // Zeroed and then filled: the struct is non-exhaustive, and a zero in a field this call does
+    // not use is what the kernel reads as "unset" anyway.
+    // SAFETY: `open_how` is three `u64`s, so all-zero is a valid value.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (flags | libc::O_CLOEXEC) as u64;
+    how.resolve = resolve;
+    // SAFETY: `dir` is a live descriptor, `name` a live NUL-terminated path, and `how` a live
+    // `open_how` of the size passed.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            std::ptr::addr_of!(how),
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    if fd >= 0 {
+        // SAFETY: `fd` is a fresh descriptor the `File` takes sole ownership of.
+        return Ok(unsafe { std::fs::File::from_raw_fd(fd as libc::c_int) });
+    }
+    let err = io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::ENOENT);
+    if err == libc::ENOSYS && !OPENAT2_UNAVAILABLE.swap(true, Ordering::Relaxed) {
+        // Said at all, because it is the difference between a guard that holds and one that only
+        // looks like it does, and nothing else in a launch mentions it. Said once, from whichever
+        // thread learns it first: a parked open answers from its own.
+        crate::diag::warn(
+            "this kernel does not offer `openat2` (it landed in 5.6), without which a link of the \
+             cage's `/proc` is not told from one the cage mounted over it: an open or an exec \
+             whose path goes through one, `/proc/self` and `/dev/stdin` among them, is refused, \
+             and a refused `execve` is answered with the stricter errno rather than one that says \
+             whether the name is there",
+        );
+    }
+    Err(err)
+}
+
 /// Reach `absolute` from **inside the cage's root**, the way the cage's own kernel would.
 ///
 /// `RESOLVE_IN_ROOT` is what makes this faithful. A symlink whose target begins with `/` restarts
@@ -489,10 +528,8 @@ fn open_in_cage_root(
     absolute: &Path,
     more: libc::c_int,
 ) -> Result<libc::c_int, libc::c_int> {
+    use std::os::fd::{AsFd as _, IntoRawFd as _};
     use std::os::unix::ffi::OsStrExt;
-    if OPENAT2_UNAVAILABLE.load(Ordering::Relaxed) {
-        return Err(libc::ENOSYS);
-    }
     // `/proc/<pid>/fd/<n>` is rendered by the kernel against *this* process's root, so a target it
     // cannot name from there comes back marked rather than absolute — and a path that is not
     // absolute is not one this walk can start from.
@@ -501,70 +538,20 @@ fn open_in_cage_root(
     };
     // An empty remainder names the root itself, which `openat2` spells `.`.
     let rest = if rest.is_empty() { b"." } else { rest };
-    let (Ok(cstart), Ok(crest)) = (
-        std::ffi::CString::new(format!("/proc/{pid}/root")),
-        std::ffi::CString::new(rest),
-    ) else {
-        return Err(libc::EINVAL);
-    };
-    // SAFETY: cstart is a live NUL-terminated path for the duration of the call.
-    let start = unsafe { libc::open(cstart.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-    if start < 0 {
-        return Err(io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::ENOENT));
-    }
-    // Zeroed and then filled: the struct is non-exhaustive, and a zero in a field this call does
-    // not use is what the kernel reads as "unset" anyway.
-    // SAFETY: `open_how` is three `u64`s, so all-zero is a valid value — and the value the kernel
-    // reads as "unset" for the fields this call leaves alone.
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_PATH | libc::O_CLOEXEC | more) as u64;
-    how.resolve = libc::RESOLVE_IN_ROOT;
+    let rest = std::ffi::CString::new(rest).map_err(|_| libc::EINVAL)?;
+    let start = open_probe(Path::new(&format!("/proc/{pid}/root")))?;
     // A `..` in a scoped walk is answered `EAGAIN` while renames or mounts land on the host, and
     // the walk is made again for a while rather than that answer taken for what the cage's own walk
     // met ([`again_while_the_host_moves`](crate::sandbox::attach::again_while_the_host_moves)).
-    let answer = crate::sandbox::attach::again_while_the_host_moves(|| {
-        // SAFETY: start is this call's live descriptor, crest a live NUL-terminated path, and how a
-        // live correctly-sized `open_how` for the kernel to read.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_openat2,
-                start,
-                crest.as_ptr(),
-                std::ptr::addr_of!(how),
-                std::mem::size_of::<libc::open_how>(),
-            )
-        };
-        if fd >= 0 {
-            return Ok(fd as libc::c_int);
-        }
-        Err(io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::ENOENT))
-    });
-    // SAFETY: start is this call's owned descriptor, closed exactly once.
-    unsafe { libc::close(start) };
-    let err = match answer {
-        Ok(fd) => return Ok(fd),
-        Err(err) => err,
-    };
-    if err == libc::ENOSYS && !OPENAT2_UNAVAILABLE.swap(true, Ordering::Relaxed) {
-        // Said at all, because it is the difference between a guard that holds and one that only
-        // looks like it does, and nothing else in a launch mentions it. Said once, from whichever
-        // thread learns it first: a parked open answers from its own.
-        //
-        // This is not covered by a test: reproducing it needs a kernel that lacks the operation.
-        crate::diag::warn(
-            "this kernel does not offer `openat2` (it landed in 5.6), which is what lets the \
-             supervisor resolve a path the way the cage would; without it an open whose walk leaves \
-             the cage's own mounts is refused rather than answered from a resolution this process's \
-             root steered, a path through the cage's `/proc/self` is refused, its entry not told \
-             from one the cage covered, and a refused `execve` is answered with the stricter errno \
-             rather than one that says whether the name is there",
-        );
-    }
-    Err(err)
+    crate::sandbox::attach::again_while_the_host_moves(|| {
+        openat2(
+            start.as_fd(),
+            &rest,
+            libc::O_PATH | more,
+            libc::RESOLVE_IN_ROOT,
+        )
+    })
+    .map(|reached| reached.into_raw_fd())
 }
 
 /// The probe, once it is known to describe what the **cage's** own walk would have reached.
@@ -717,39 +704,6 @@ impl OpenLens {
     }
 }
 
-/// [`probe_and_vouch`] for the path a cage wrote, `path` against `dirfd`.
-///
-/// A probe on a mount the cage holds is the cage's own object. One that is not left the cage's
-/// mounts on the way, and the usual cause is a link with an absolute target, which restarts the
-/// walk at this process's root. A link into the caller's own `/proc` entry is then read for what
-/// it means to the cage before the name the walk landed on is looked up in the cage's root
-/// ([`proc_self_behind_a_link`]): `/dev/stdin` is `/proc/self/fd/0`, and the walk from here ends
-/// on this process's own descriptor 0, whose name the cage's root may well hold too — a different
-/// object, handed over in place of the cage's own. An open that resolved on the cage's mounts pays
-/// nothing for the question.
-pub(super) fn probe_cage_path(
-    mounts: &CageMounts,
-    pid: u32,
-    dirfd: libc::c_int,
-    path: &str,
-) -> Result<std::fs::File, libc::c_int> {
-    use std::os::unix::io::AsRawFd;
-    let target = cage_target(pid, dirfd, path);
-    if target.undecided {
-        return Err(libc::EACCES);
-    }
-    let probe = probe_of(pid, &target)?;
-    if let Some(id) = mount_id(probe.as_raw_fd())
-        && mounts.holds(pid, id)
-    {
-        return Ok(probe);
-    }
-    if let Some(reached) = proc_self_behind_a_link(pid, dirfd, path) {
-        return probe_and_vouch(mounts, pid, &reached);
-    }
-    vouch_target(mounts, pid, probe, &target)
-}
-
 /// The [`open_probe`] of `target`'s path, or what [`open_held`] finds of a descriptor of the caller's
 /// behind a directory this supervisor may not enter.
 fn probe_of(pid: u32, target: &CageTarget) -> Result<std::fs::File, libc::c_int> {
@@ -871,21 +825,14 @@ pub(super) fn probe_from_the_cage_root(
 
 /// Whether the final component of a path the cage wrote is itself a symbolic link, which is what
 /// `O_NOFOLLOW` asks, or the errno of a walk that found nothing there.
-///
-/// Asked from inside the cage's root first, for the reason [`probe_from_the_cage_root`] gives: a walk
-/// from out here leaves the cage's mounts at the first link whose target begins with `/`, and answers
-/// about whatever the host holds under that name. A path that walk cannot take, through a `/proc`
-/// link that jumps elsewhere for one, is asked of the path spelled for this process instead.
 pub(super) fn ends_on_a_link(
     pid: u32,
     dirfd: libc::c_int,
     path: &str,
 ) -> Result<bool, libc::c_int> {
-    let meta = match probe_from_the_cage_root(pid, dirfd, path, libc::O_NOFOLLOW) {
-        Some(found) => found.metadata(),
-        None => std::fs::symlink_metadata(open_target_path(pid, dirfd, path)),
-    };
-    meta.map(|m| m.file_type().is_symlink())
+    walk(pid, dirfd, path.as_bytes(), Last::AsIs)?
+        .metadata()
+        .map(|meta| meta.file_type().is_symlink())
         .map_err(|e| e.raw_os_error().unwrap_or(libc::ELOOP))
 }
 
@@ -908,38 +855,17 @@ pub(super) fn open_is_refused(
 ) -> OpenOutcome {
     let (policy, cache) = (&lens.policy, &lens.cache);
     use std::io::Read;
-    // A path that names the caller's own `/proc` entry is one whose object the caller already
-    // holds, which is what lets an anonymous inode behind it be accepted where no mount could vouch
-    // for it; a walk that left the cage's mounts has a link into that entry read first
-    // ([`probe_cage_path`]).
-    let probe = match probe_cage_path(&lens.mounts, pid, dirfd, path) {
+    let probe = match walk(pid, dirfd, path.as_bytes(), Last::Followed) {
         Ok(probe) => probe,
-        // Nothing was reached, or what was reached is not what the cage's walk would have found.
-        // Before answering with that, one more question: does the path arrive at the caller's own
-        // `/proc` entry through a link? `/dev/stdout` is `/proc/self/fd/1`, and its neighbours are
-        // the same shape — names that say nothing about `self`, so the rewriting that handles the
-        // spelled-out form cannot see them, while the kernel following them resolves `self` against
-        // this process. Asked only here, so an open that resolved normally pays nothing for it.
-        Err(e) => {
-            let behind_a_link = proc_self_behind_a_link(pid, dirfd, path)
-                .and_then(|reached| probe_and_vouch(&lens.mounts, pid, &reached).ok());
-            // And, failing that, the walk the cage's own kernel takes: a name this process could
-            // not reach is not yet a name the cage cannot open.
-            match behind_a_link.or_else(|| probe_from_the_cage_root(pid, dirfd, path, 0)) {
-                Some(probe) => probe,
-                // A name longer than a filesystem holds is one the cage's own open meets too, while
-                // a path too long only for the prefix this process walks it under is not.
-                None if e == libc::ENAMETOOLONG && holds_an_overlong_name(path) => {
-                    return OpenOutcome {
-                        errno: Some(e),
-                        ..OpenOutcome::ALLOWED
-                    };
-                }
-                // The first answer, not a later one: each of those was a guess at what the path
-                // meant, and a guess that led nowhere says nothing about the open.
-                None => return OpenOutcome::failed(e),
-            }
+        // The errno the cage's own walk ends with. These two are of the path and of the descriptor
+        // it is walked from, which are the caller's: no other question asked here meets them so.
+        Err(e @ (libc::ENAMETOOLONG | libc::EBADF)) => {
+            return OpenOutcome {
+                errno: Some(e),
+                ..OpenOutcome::ALLOWED
+            };
         }
+        Err(e) => return OpenOutcome::failed(e),
     };
     use std::os::unix::io::AsRawFd;
     // What the kernel actually resolved, which is what the project bound is applied to, and what
@@ -1170,11 +1096,6 @@ pub(super) enum Uncovered {
     /// The content could not be read at all, for a reason that is this process's own
     /// ([`OpenOutcome::unexamined`]).
     Unread,
-}
-
-/// Whether a component of `path` is longer than any filesystem lets a name be (`NAME_MAX`).
-fn holds_an_overlong_name(path: &str) -> bool {
-    path.split('/').any(|name| name.len() > 255)
 }
 
 /// Whether an `errno` from an open describes the **file** or this **process**.

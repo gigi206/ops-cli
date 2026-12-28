@@ -99,6 +99,7 @@ macro_rules! need_host_programs {
         )+
     };
 }
+pub(super) use need_host_programs;
 
 /// Close a descriptor this test owns. A number that does not close was closed already or never
 /// opened, which is a defect in the test and fails it.
@@ -122,7 +123,7 @@ fn close_owned(fd: libc::c_int) {
 /// group is the cage and nothing else.
 ///
 /// [`CommandExt::process_group`]: std::os::unix::process::CommandExt::process_group
-struct Reaped(std::process::Child);
+pub(super) struct Reaped(pub(super) std::process::Child);
 
 impl Drop for Reaped {
     fn drop(&mut self) {
@@ -137,7 +138,7 @@ impl Drop for Reaped {
 
 /// Whether `pid` has exited within a second: its `/proc` entry gone, or left as a zombie for
 /// whoever reaps it now.
-fn gone_within_a_second(pid: u32) -> bool {
+pub(super) fn gone_within_a_second(pid: u32) -> bool {
     for _ in 0..40 {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Err(_) => return true,
@@ -185,7 +186,7 @@ fn cage_pid(cage: &mut Reaped, pid_file: &std::path::Path) -> Option<u32> {
 /// What the payload writes is read as it comes: a pipe holds 64 KiB, and a payload that fills one
 /// nobody reads stops there. The payload speaks English, whatever language the host does. The code
 /// is `None` for a payload still running after a minute, which is killed.
-fn run_with_open_lens(
+pub(super) fn run_with_open_lens(
     payload: &[&str],
     patterns: &[&str],
     root: &std::path::Path,
@@ -1017,7 +1018,12 @@ fn a_caller_is_read_whatever_bytes_its_name_holds() {
         Ok(Some(proc)) => proc,
         _ => panic!("a process of this host is under its `/proc`"),
     };
-    let shown = proc.names(named.pid, innermost.to_str().unwrap(), depth);
+    let shown = names(
+        std::os::fd::AsFd::as_fd(&proc.dir),
+        named.pid,
+        innermost.to_str().unwrap(),
+        depth,
+    );
     assert!(matches!(shown, Named::Caller));
 }
 
@@ -2239,15 +2245,6 @@ fn a_file_an_openat2_creates_keeps_to_the_walk_it_asked_for() {
 #[test]
 fn a_creation_that_could_not_be_handed_over_is_taken_away_again() {
     let dir = TmpDir::new();
-    let lens = OpenLens::new(ContentScan::new(
-        crate::open_policy::OpenPolicy::compile(
-            &[r"sk-[A-Za-z0-9]{12,}".to_string()],
-            crate::open_policy::MAX_SCAN_DEFAULT,
-        )
-        .expect("the test pattern compiles")
-        .expect("a non-empty list yields a policy"),
-        std::fs::canonicalize(dir.path()).expect("canonical fixture root"),
-    ));
     let made = dir.join("made.txt");
     let named = made.to_str().expect("utf-8 fixture path");
 
@@ -2259,7 +2256,7 @@ fn a_creation_that_could_not_be_handed_over_is_taken_away_again() {
 
     assert!(
         matches!(
-            serve_creation(-1, &req, &lens, libc::AT_FDCWD, named),
+            serve_creation(-1, &req, libc::AT_FDCWD, named),
             Creation::Unmade
         ),
         "a creation nothing could be handed over from is undone, not handed to the ordinary \
@@ -2277,7 +2274,7 @@ fn a_creation_that_could_not_be_handed_over_is_taken_away_again() {
     std::fs::write(&made, b"not the supervisor's\n").expect("place a file the cage did not make");
     assert!(
         matches!(
-            serve_creation(-1, &req, &lens, libc::AT_FDCWD, named),
+            serve_creation(-1, &req, libc::AT_FDCWD, named),
             Creation::Exists
         ),
         "a name that is already there is the ordinary decision's, not this path's"
@@ -2294,15 +2291,6 @@ fn a_creation_that_could_not_be_handed_over_is_taken_away_again() {
 #[test]
 fn a_path_only_open_of_a_missing_name_makes_nothing() {
     let dir = TmpDir::new();
-    let lens = OpenLens::new(ContentScan::new(
-        crate::open_policy::OpenPolicy::compile(
-            &[r"sk-[A-Za-z0-9]{12,}".to_string()],
-            crate::open_policy::MAX_SCAN_DEFAULT,
-        )
-        .expect("the test pattern compiles")
-        .expect("a non-empty list yields a policy"),
-        std::fs::canonicalize(dir.path()).expect("canonical fixture root"),
-    ));
     let made = dir.join("made.txt");
     let c = std::ffi::CString::new(made.as_os_str().as_encoded_bytes()).expect("fixture path");
     // SAFETY: c is a live NUL-terminated path for the duration of the call.
@@ -2325,13 +2313,7 @@ fn a_path_only_open_of_a_missing_name_makes_nothing() {
     req.data.args[3] = 0o600;
     assert!(
         matches!(
-            serve_creation(
-                -1,
-                &req,
-                &lens,
-                libc::AT_FDCWD,
-                made.to_str().expect("utf-8")
-            ),
+            serve_creation(-1, &req, libc::AT_FDCWD, made.to_str().expect("utf-8")),
             Creation::Declined
         ),
         "a creation the kernel would not perform is declined"
@@ -6622,6 +6604,11 @@ fn a_process_that_is_not_dumpable_opens_files() {
             Ok("nothing here".to_string()),
             "a file held"
         );
+        assert_eq!(
+            opened_at(libc::AT_FDCWD, &held, libc::O_RDONLY | libc::O_NOFOLLOW).map(|_| ()),
+            Err(libc::ELOOP),
+            "whose name is a link, to an open that follows none"
+        );
         let (from, mut into) = std::io::pipe()?;
         for named in ["/proc/self/fd", "/dev/fd"] {
             into.write_all(b"through")?;
@@ -7661,7 +7648,7 @@ fn an_exec_behind_self_whose_entry_cannot_be_told_is_refused() {
 /// A `python3 -c` program that mounts the link `argv[1]` names over the name `argv[2]`, following
 /// neither: `open_tree(OPEN_TREE_CLONE | AT_SYMLINK_NOFOLLOW)`, then `move_mount` of that tree.
 /// Exits 8 where the kernel refuses either call.
-const MOUNT_A_LINK: &str = "import ctypes, os, sys\n\
+pub(super) const MOUNT_A_LINK: &str = "import ctypes, os, sys\n\
                             libc = ctypes.CDLL(None, use_errno=True)\n\
                             src, dst = (name.encode() for name in sys.argv[1:3])\n\
                             fd = libc.syscall(428, -100, src, 1 | 0x100 | os.O_CLOEXEC)\n\
@@ -8392,7 +8379,10 @@ fn an_open_behind_an_absolute_link_is_asked_of_the_cage_before_it_is_refused() {
 /// `sleep`. Returns the cage and the number this process knows it by — inside its own namespace it
 /// is 1, which is no number this process can walk — or why this host cannot build one, which is
 /// the caller's skip.
-fn cage_with_its_own_pids(dir: &std::path::Path, setup: &str) -> Result<(Reaped, u32), String> {
+pub(super) fn cage_with_its_own_pids(
+    dir: &std::path::Path,
+    setup: &str,
+) -> Result<(Reaped, u32), String> {
     use std::os::unix::process::CommandExt;
     let (Some(unshare), Some(_sh), crate::Userns::Ok) = (
         crate::pathfind::find_on_path("unshare"),
@@ -8466,7 +8456,8 @@ fn own_ids(pid: u32) -> (u32, u32) {
         .ok()
         .flatten()
         .expect("this process's root holds a /proc");
-    let Shown::At(tgid, tid) = caller_ids_in_cage(pid, &proc_dir) else {
+    let Shown::At(tgid, tid) = caller_ids_in_cage(pid, std::os::fd::AsFd::as_fd(&proc_dir.dir))
+    else {
         panic!("this process has its own ids");
     };
     (tgid, tid)
@@ -8512,7 +8503,7 @@ fn a_task_reads_what_it_unmasks_without_a_scan_and_nothing_else() {
 
 /// A content lens whose project root is `root`, with a pattern nothing under test carries: every
 /// answer it gives is then about reaching a file, never about what the file holds.
-fn reaching_lens(root: &std::path::Path) -> OpenLens {
+pub(super) fn reaching_lens(root: &std::path::Path) -> OpenLens {
     OpenLens::new(ContentScan::new(
         crate::open_policy::OpenPolicy::compile(
             &[r"sk-[A-Za-z0-9]{12,}".to_string()],
@@ -9067,11 +9058,10 @@ fn an_object_behind_self_whose_entry_cannot_be_told_is_not_served() {
     drop(cage);
 }
 
-/// Nothing is served behind a link the cage mounted over `self` in its `/proc`, and an exec's head
-/// is not read there: what the kernel follows is the cage's to choose, and no walk from here
-/// vouches for it.
+/// A link the cage mounted over `self` in its `/proc` is followed where it leads, as the cage's
+/// kernel follows it, and never taken for the caller's entry. An exec's head is not read there.
 #[test]
-fn an_object_behind_a_link_the_cage_mounted_over_self_is_not_served() {
+fn a_link_the_cage_mounted_over_self_is_followed_where_it_leads() {
     need_host_programs!("/bin/sh");
     let Some(python) = ["/usr/bin/python3", "/bin/python3"]
         .into_iter()
@@ -9100,14 +9090,18 @@ fn an_object_behind_a_link_the_cage_mounted_over_self_is_not_served() {
     };
     let lens = reaching_lens(dir.path());
     let outcome = open_is_refused(&lens, outer, libc::AT_FDCWD, "/proc/self/fd/7");
-    assert!(
-        outcome.probe.is_none(),
-        "nothing is served behind the mounted link"
-    );
+    let place = |meta: std::fs::Metadata| {
+        use std::os::unix::fs::MetadataExt as _;
+        (meta.dev(), meta.ino())
+    };
     assert_eq!(
-        outcome.errno,
-        Some(libc::EACCES),
-        "and the open is answered as one on a file that cannot be read"
+        outcome
+            .probe
+            .map(|probe| place(probe.metadata().expect("a held file"))),
+        Some(place(
+            std::fs::metadata(fake.join("fd/7")).expect("the planted file")
+        )),
+        "the file the mounted link leads to"
     );
     let head = exec_head(
         &CageMounts::default(),

@@ -133,12 +133,14 @@ fn link_text_off_procfs(spelled: &Path) -> Option<LinkText> {
     if crate::storage::fs_magic_of(link.as_fd())? == PROC_SUPER_MAGIC {
         return Some(LinkText::Procfs);
     }
-    link_text(link.as_fd()).map(LinkText::Text)
+    String::from_utf8(link_text(link.as_fd()).ok()?)
+        .ok()
+        .map(LinkText::Text)
 }
 
 /// The text of the link a descriptor holds itself (`O_PATH | O_NOFOLLOW`), read off that
-/// descriptor; `None` when it cannot be read.
-fn link_text(link: std::os::fd::BorrowedFd<'_>) -> Option<String> {
+/// descriptor.
+pub(super) fn link_text(link: std::os::fd::BorrowedFd<'_>) -> Result<Vec<u8>, libc::c_int> {
     use std::os::fd::AsRawFd as _;
     let mut text = vec![0u8; libc::PATH_MAX as usize];
     // SAFETY: an empty path reads the link `link` holds, into `text`, live for its whole length.
@@ -150,8 +152,19 @@ fn link_text(link: std::os::fd::BorrowedFd<'_>) -> Option<String> {
             text.len(),
         )
     };
-    text.truncate(usize::try_from(len).ok().filter(|&len| len < text.len())?);
-    String::from_utf8(text).ok()
+    let len = usize::try_from(len).map_err(|_| {
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EACCES)
+    })?;
+    match len {
+        0 => Err(libc::ENOENT),
+        len if len == text.len() => Err(libc::ENAMETOOLONG),
+        len => {
+            text.truncate(len);
+            Ok(text)
+        }
+    }
 }
 
 /// The caller's own `/proc` entry, when a path arrives there through a link rather than naming it.
@@ -205,7 +218,7 @@ pub(super) enum Shown {
 /// of its own below it, with `/proc` left as it was, has its innermost number nowhere in that
 /// `/proc`, where the same number names another process altogether — the cage's first one, its
 /// pid 1. So the level is read, not assumed: each of the caller's numbers is asked what it names
-/// there ([`ProcDir::names`]), and the one that names the caller is the answer.
+/// there ([`names`]), and the one that names the caller is the answer.
 ///
 /// An entry the cage covered says nothing either way, and its number is kept as a candidate: the
 /// caller's own entry is one that names it or one that is covered, never one that names another
@@ -215,7 +228,7 @@ pub(super) enum Shown {
 /// Numbers this process could not read leave it open too. The caller is parked in its call, and a
 /// read that failed for want of a descriptor has not shown it gone: taken for an absence, `self`
 /// was decided as a name that reaches nothing, while the caller's kernel walks it to its own entry.
-pub(super) fn caller_ids_in_cage(pid: u32, proc: &ProcDir) -> Shown {
+pub(super) fn caller_ids_in_cage(pid: u32, proc: std::os::fd::BorrowedFd<'_>) -> Shown {
     let (tgids, tids) = match caller_ns_ids(pid) {
         Ok(Some(ids)) => ids,
         Ok(None) => return Shown::Nowhere,
@@ -229,7 +242,7 @@ pub(super) fn caller_ids_in_cage(pid: u32, proc: &ProcDir) -> Shown {
     };
     let mut covered = Vec::new();
     for level in (0..tgids.len()).rev() {
-        match proc.names(tgids[level], &innermost, tgids.len() - level) {
+        match names(proc, tgids[level], &innermost, tgids.len() - level) {
             Named::Caller => return Shown::At(tgids[level], tids[level]),
             Named::Covered => covered.push(level),
             Named::Other => {}
@@ -242,7 +255,7 @@ pub(super) fn caller_ids_in_cage(pid: u32, proc: &ProcDir) -> Shown {
     }
 }
 
-/// What one of the caller's numbers names in the cage's `/proc` ([`ProcDir::names`]).
+/// What one of the caller's numbers names in the cage's `/proc` ([`names`]).
 pub(super) enum Named {
     /// The caller.
     Caller,
@@ -444,6 +457,7 @@ enum Spelled {
 /// component of it the cage re-pointed in between would take the walk somewhere else, with the
 /// caller's number then read in whatever `/proc` it led to — where that number is not the caller's.
 fn spelled(pid: u32, dirfd: libc::c_int, path: &str) -> Spelled {
+    use std::os::fd::AsFd as _;
     let mut here = Cow::Borrowed(path);
     let (mut from, mut rest_at) = (0, 0);
     let mut ids = None;
@@ -472,7 +486,7 @@ fn spelled(pid: u32, dirfd: libc::c_int, path: &str) -> Spelled {
         }
         let (tgid, tid) = match ids {
             Some(ids) => ids,
-            None => match cage.map(|cage| caller_ids_in_cage(pid, cage)) {
+            None => match cage.map(|cage| caller_ids_in_cage(pid, cage.dir.as_fd())) {
                 Some(Shown::At(tgid, tid)) => (tgid, tid),
                 Some(Shown::Undecided) => return Spelled::Undecided,
                 Some(Shown::Nowhere) | None => return Spelled::Unnamed,
@@ -534,88 +548,68 @@ pub(super) enum Standing {
 /// inode, and whether it is a procfs.
 pub(super) struct ProcDir {
     /// Held so that what is read under it is read from the directory that walk reached.
-    dir: std::fs::File,
+    pub(super) dir: std::fs::File,
     dev: u64,
     ino: u64,
     procfs: bool,
 }
 
-impl ProcDir {
-    /// What `n` names in this `/proc`, for a caller whose innermost pid namespace's link reads
-    /// `innermost` and that has `depth` numbers from this `/proc`'s namespace down.
-    ///
-    /// The entry names the caller where it is in the caller's innermost namespace, and this
-    /// `/proc` lists it in as many namespaces as the caller has from there down: the first makes
-    /// that entry's namespaces the caller's, the second puts this `/proc` at the level `n` is the
-    /// caller's number at, where a number names one process alone.
-    ///
-    /// Read only off the procfs itself. The cage can put a filesystem of its own over an entry, or
-    /// over something in it, and plant there a `status` of its choosing, a namespace bound from
-    /// the caller's own, or a FIFO that parks this read: so nothing is followed across a mount or
-    /// through a link, and an entry where that leaves something unread is [`Named::Covered`].
-    pub(super) fn names(&self, n: u32, innermost: &str, depth: usize) -> Named {
-        use std::io::Read as _;
-        use std::os::fd::AsFd as _;
-        let entry = match on_this_mount(self.dir.as_fd(), &n.to_string(), libc::O_PATH) {
-            Ok(entry) => entry,
-            Err(libc::ENOENT) => return Named::Other,
-            Err(_) => return Named::Covered,
-        };
-        let ns = on_this_mount(entry.as_fd(), "ns/pid", libc::O_PATH | libc::O_NOFOLLOW)
-            .ok()
-            .and_then(|link| link_text(link.as_fd()));
-        let mut status = Vec::new();
-        let shown = on_this_mount(entry.as_fd(), "status", libc::O_RDONLY)
-            .ok()
-            .filter(|mut file| file.read_to_end(&mut status).is_ok())
-            // As `crate::session::proc_text` reads one, for a file already open: the name in it is
-            // bytes the process chose.
-            .and_then(|_| ns_ids(&String::from_utf8_lossy(&status)));
-        match (ns, shown) {
-            (Some(ns), Some((shown, _))) if ns == innermost && shown.len() == depth => {
-                Named::Caller
-            }
-            (Some(_), Some(_)) => Named::Other,
-            _ => Named::Covered,
+/// What `n` names in the procfs `proc` is the root of, for a caller whose innermost pid namespace's
+/// link reads `innermost` and that has `depth` numbers from that procfs's namespace down.
+///
+/// The entry names the caller where it is in the caller's innermost namespace, and this procfs lists
+/// it in as many namespaces as the caller has from there down: the first makes that entry's
+/// namespaces the caller's, the second puts this procfs at the level `n` is the caller's number at,
+/// where a number names one process alone.
+///
+/// Read only off the procfs itself. The cage can put a filesystem of its own over an entry, or over
+/// something in it, and plant there a `status` of its choosing, a namespace bound from the caller's
+/// own, or a FIFO that parks this read: so nothing is followed across a mount or through a link, and
+/// an entry where that leaves something unread is [`Named::Covered`].
+pub(super) fn names(
+    proc: std::os::fd::BorrowedFd<'_>,
+    n: u32,
+    innermost: &str,
+    depth: usize,
+) -> Named {
+    use std::io::Read as _;
+    use std::os::fd::AsFd as _;
+    let Ok(number) = std::ffi::CString::new(n.to_string()) else {
+        return Named::Covered;
+    };
+    let entry = match on_this_mount(proc, &number, libc::O_PATH) {
+        Ok(entry) => entry,
+        Err(libc::ENOENT) => return Named::Other,
+        Err(_) => return Named::Covered,
+    };
+    let ns = on_this_mount(entry.as_fd(), c"ns/pid", libc::O_PATH | libc::O_NOFOLLOW)
+        .and_then(|link| link_text(link.as_fd()));
+    let mut status = Vec::new();
+    let shown = on_this_mount(entry.as_fd(), c"status", libc::O_RDONLY)
+        .ok()
+        .filter(|mut file| file.read_to_end(&mut status).is_ok())
+        // As `crate::session::proc_text` reads one, for a file already open: the name in it is
+        // bytes the process chose.
+        .and_then(|_| ns_ids(&String::from_utf8_lossy(&status)));
+    match (ns, shown) {
+        (Ok(ns), Some((shown, _))) if ns == innermost.as_bytes() && shown.len() == depth => {
+            Named::Caller
         }
+        (Ok(_), Some(_)) => Named::Other,
+        _ => Named::Covered,
     }
 }
 
 /// `name` under `dir`, opened with `flags` by a walk that crosses no mount and follows no link: on
 /// the filesystem `dir` is on, as that filesystem holds it. A link at the end is opened as itself
 /// where `flags` ask for that (`O_PATH | O_NOFOLLOW`), and refused otherwise.
-fn on_this_mount(
+pub(super) fn on_this_mount(
     dir: std::os::fd::BorrowedFd<'_>,
-    name: &str,
+    name: &std::ffi::CStr,
     flags: libc::c_int,
 ) -> Result<std::fs::File, libc::c_int> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-    let name = std::ffi::CString::new(name).map_err(|_| libc::EINVAL)?;
-    // SAFETY: `open_how` is three `u64`s, so all-zero is a valid value, and the one the kernel
-    // reads as "unset" for the field this call leaves alone.
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (flags | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_SYMLINKS;
-    // SAFETY: dir is a live descriptor, name a live NUL-terminated path, and how a live
-    // `open_how` of the size passed.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            std::ptr::addr_of!(how),
-            std::mem::size_of::<libc::open_how>(),
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::ENOENT));
-    }
-    // SAFETY: fd is a fresh descriptor the OwnedFd takes sole ownership of.
-    Ok(std::fs::File::from(unsafe {
-        OwnedFd::from_raw_fd(fd as libc::c_int)
-    }))
+    let alone = libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_SYMLINKS;
+    super::open_lens::openat2(dir, name, flags, alone)
 }
 
 /// [`ProcDir`] for the caller, `None` where its root holds no `/proc` that walk reaches, and
@@ -701,7 +695,10 @@ pub(super) fn standing(
     let dir = walked
         .as_ref()
         .map_or(proc_dir.dir.as_fd(), |dir| dir.as_fd());
-    match on_this_mount(dir, component, libc::O_PATH | libc::O_NOFOLLOW) {
+    let own = std::ffi::CString::new(component)
+        .map_err(|_| libc::EINVAL)
+        .and_then(|name| on_this_mount(dir, &name, libc::O_PATH | libc::O_NOFOLLOW));
+    match own {
         Ok(_) => Standing::Entry,
         Err(_) => Standing::Mounted,
     }
