@@ -1564,8 +1564,22 @@ fn the_programs_every_wrap_preamble_execs_are_pinned_read_only_from_the_shared_s
     let certutil = PathBuf::from("/nix/store/hash-nss-tools/bin/certutil");
     let dbus = PathBuf::from("/nix/store/hash-dbus/bin/dbus-daemon");
     let root = |name: &str| PathBuf::from(format!("/nix/store/hash-{name}"));
+    // What the audio hole and a bridge put on the loader path: the libraries of the store, the base
+    // C++ runtime among them, one directory outside the store, and one path of another variable.
+    let var = |key: &str, value: &str| (key.to_string(), value.to_string());
+    let gui_env = [
+        var("PULSE_SERVER", "unix:/run/sbx-pulse"),
+        var(
+            "LD_LIBRARY_PATH",
+            "/nix/store/hash-pulse/lib:/nix/store/hash-gcc-lib/lib",
+        ),
+        var("ALSA_PLUGIN_DIR", "/nix/store/hash-alsa-plugins/lib"),
+        var("LD_LIBRARY_PATH", "/run/sbx-nvidia/lib"),
+        var("LD_LIBRARY_PATH", "/nix/store/hash-glvnd/lib"),
+        var("LD_LIBRARY_PATH", "/nix/store/hash-pulse/lib"),
+    ];
     let sorted = |layers: &[WrapLayer]| {
-        let got = plumbing(&userland, Some(&certutil), &[&dbus], layers);
+        let got = plumbing(&userland, Some(&certutil), &[&dbus], &gui_env, layers);
         (got.closed, got.alone)
     };
     // What every preamble shares is pinned with what it loads, whatever the launch; the bus alone.
@@ -1586,13 +1600,18 @@ fn the_programs_every_wrap_preamble_execs_are_pinned_read_only_from_the_shared_s
             vec!["mise", "nix", "dbus"],
         ),
         (
+            vec![ProcEnforce],
+            vec!["pulse", "gcc-lib", "glvnd", "nss-tools"],
+            vec!["mise", "nix", "dbus"],
+        ),
+        (
             vec![ProcEnforce, MiseEquip],
-            vec!["mise", "nss-tools"],
+            vec!["mise", "pulse", "gcc-lib", "glvnd", "nss-tools"],
             vec!["nix", "dbus"],
         ),
         (
             vec![ProcEnforce, FlakeEquip],
-            vec!["nix", "nss-tools"],
+            vec!["nix", "pulse", "gcc-lib", "glvnd", "nss-tools"],
             vec!["mise", "dbus"],
         ),
     ] {
@@ -1619,6 +1638,120 @@ fn the_programs_every_wrap_preamble_execs_are_pinned_read_only_from_the_shared_s
     // mounted over — the pin set is derived, never assumed.
     assert_eq!(store_root_of(Path::new("/opt/sbx/proc-shim")), None);
     assert_eq!(store_root_of(Path::new("/nix/store")), None);
+}
+
+/// Every directory the audio and GPU holes put on the loader path is one [`plumbing`] pins, or one
+/// sbx mounts read-only for the launch: what each hole really contributes, read from its own code.
+#[test]
+fn what_the_holes_put_on_the_loader_path_is_pinned_or_mounted_for_the_launch() {
+    let path = |p: &str| PathBuf::from(p);
+    let audio = crate::sandbox::audio::AudioLayer {
+        roots: vec![],
+        lib_dirs: vec![
+            path("/nix/store/h-pulse/lib"),
+            path("/nix/store/h-alsa/lib"),
+        ],
+        alsa: None,
+        pyshim: None,
+    };
+    let bridge = crate::sandbox::gpu::NvidiaBridge {
+        libs: vec![],
+        vendor_json: None,
+        platforms: vec![],
+        icd: None,
+        devices: vec![],
+        version: None,
+    };
+    let mut env = crate::sandbox::audio::env(
+        Some(&audio),
+        &[path("/nix/store/h-glibc/lib"), path("/nix/store/h-gcc/lib")],
+        Path::new("/nix/store/h-glibc/lib/ld-linux-x86-64.so.2"),
+    );
+    env.extend(
+        crate::sandbox::gpu::nvidia_wiring(
+            &bridge,
+            &[],
+            Some(Path::new("/nix/store/h-glvnd")),
+            None,
+            &mut Vec::new(),
+        )
+        .env,
+    );
+    let userland = stand_in_userland(
+        path("/nix/store/h-bash/bin/bash"),
+        path("/nix/store/h-mise/bin/mise"),
+    );
+    let pinned = plumbing(&userland, None, &[], &env, &[WrapLayer::ProcEnforce]).closed;
+    merge_loader_path(&mut env);
+    let (_, dirs) = env
+        .iter()
+        .find(|(key, _)| key == LOADER_PATH)
+        .expect("both holes put a directory on it");
+    let unpinned: Vec<&str> = dirs
+        .split(':')
+        .filter(|dir| !pinned.iter().any(|root| Path::new(dir).starts_with(root)))
+        .collect();
+    assert_eq!(unpinned, ["/run/sbx-nvidia/lib"], "of {dirs}, {pinned:?}");
+    assert_eq!(dirs.split(':').count(), 5, "{dirs}");
+}
+
+/// A launch with a filter and a step of sbx's own ahead of it says so where the configuration, or
+/// the project's mise file, sets a variable that steers what that step loads, naming each once. One
+/// that lacks a filter, a step or such a variable says nothing, and sbx's own value is not one.
+#[test]
+fn a_configuration_that_steers_sbx_own_steps_is_told_what_the_filter_leaves_out() {
+    let filtered = || {
+        let mut cfg = crate::testutil::resolved_channels(None, None);
+        cfg.proc = crate::proc_policy::ProcPolicy::new(
+            crate::proc_policy::ProcMode::Enforce,
+            &[],
+            &["demo-tool".to_string()],
+        );
+        cfg
+    };
+    let env = |layer, vars: &[(&str, &str)]| {
+        let vars = vars.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        (layer, vars.collect::<Vec<_>>())
+    };
+    let set = |vars: &[(&str, &str)]| vec![env(EnvLayer::Config, vars)];
+    let said = |layers: &[_]| steered_preambles_warning(&filtered(), true, &steering_keys(layers));
+
+    for key in [
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "GCONV_PATH",
+        "OPENSSL_CONF",
+    ] {
+        let warned = said(&set(&[(key, "lib")])).unwrap_or_else(|| panic!("{key} is told"));
+        assert!(warned.starts_with("`[proc]` does not cover"), "{warned}");
+        assert!(warned.contains(&format!("sets `{key}`.")), "{warned}");
+    }
+    let both = [
+        env(EnvLayer::Gui, &[("LD_AUDIT", "/nix/store/x/lib")]),
+        env(EnvLayer::Mise, &[("LD_LIBRARY_PATH", "lib")]),
+        env(
+            EnvLayer::Config,
+            &[("LD_LIBRARY_PATH", "other"), ("GCONV_PATH", "conv")],
+        ),
+    ];
+    let warned = said(&both).expect("the mise file and the configuration set one each");
+    assert!(
+        warned.contains("sets `GCONV_PATH`, `LD_LIBRARY_PATH`."),
+        "{warned}"
+    );
+
+    assert_eq!(said(&set(&[("LD_PRELOAD", ""), ("LDFLAGS", "-L.")])), None);
+    let own = [("PATH", "bin"), ("NIX_LD", "ld"), ("BASH_ENV", "rc")];
+    assert_eq!(said(&set(&own)), None, "read by none of the steps");
+    assert_eq!(said(&both[..1]), None, "sbx's own value");
+    let steering = steering_keys(&both);
+    assert_eq!(
+        steered_preambles_warning(&filtered(), false, &steering),
+        None
+    );
+    let open = crate::testutil::resolved_channels(None, None);
+    assert_eq!(steered_preambles_warning(&open, true, &steering), None);
 }
 
 /// A launch that has both a filter and the private bus says the filter does not reach what the bus

@@ -128,7 +128,7 @@ one `execve` runs a program it does not name, are closed by sbx and described un
 [what one `execve` can run](#what-one-execve-can-run). So `deny = "curl"` stops every `execve`
 whose target is *named* `curl`, from whatever directory, and behind whatever interpreter.
 
-What it does not stop is a *different* program, and that is the first of the six reasons this is a
+What it does not stop is a *different* program, and that is the first of the seven reasons this is a
 guardrail rather than a full containment boundary:
 
 - a rule decides a **name**, and a cage that can write a file can give the same bytes another one:
@@ -143,6 +143,12 @@ guardrail rather than a full containment boundary:
   rule refuses still runs when the bus starts it. A launch that has both says so;
 - the same holds, one launch later, for the tools sbx installs in the cage: the `mise` that equips
   them reads the configuration in the cage's home, which can name a file for it to source;
+- and for what the configuration has sbx's steps load. The ones that start ahead of the command
+  (the way out to the network, the tools' install) run in the cage's environment, on files sbx pins
+  read-only. An [`env`](env) that sets `LD_LIBRARY_PATH`, another `LD_*` name, `GCONV_PATH` or
+  `OPENSSL_CONF` has them load what it names as well, and an agent that can write there has a later
+  launch run it outside the gate. A launch that has both says so: set such a variable on the command
+  that needs it instead (`sbx run -- env LD_LIBRARY_PATH=lib ./tool`);
 - `allow`/approval re-runs the real syscall, which is **TOCTOU-racy** against an adversary that swaps
   the path argument after the check, so *refusing* a path is hard, but *approving* a specific one is
   a guardrail;

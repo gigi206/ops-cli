@@ -82,11 +82,14 @@ when a config says it through `env` instead.
 
 Some names are known to choose what the cage's programs load, run or reach. A config that
 applies may set them all the same: overriding `PATH` or `LD_PRELOAD` harms only the cage it
-is written for. Two readers treat them apart. [`sbx trust`](../cli/trust) lists every variable
-a project's approval lets apply and marks one of these with `!`, so it stands out before you
-approve it. And a [broker plugin](../plugins/broker) may not ask for one in its `cage_env`: it
-points a client at its socket, and has nothing to load. The list is the glibc `AT_SECURE`
-loader-control set plus a few structural names:
+is written for. Under [`[proc]`](proc) or [`[fs] scan`](fs#scan-closing-a-file-by-what-it-holds),
+one that names what sbx's own steps load weakens that filter, and the launch says so.
+
+Two readers treat them apart. [`sbx trust`](../cli/trust) lists every variable a project's approval
+lets apply and marks one of these with `!`, so it stands out before you approve it. And a
+[broker plugin](../plugins/broker) may not ask for one in its `cage_env`: it points a client at its
+socket, and has nothing to load. The list is the glibc `AT_SECURE` loader-control set plus a few
+structural names:
 
 - Loader control: `LD_*` (e.g. `LD_PRELOAD`, `LD_LIBRARY_PATH`), `NIX_LD` and every
   `NIX_LD_*` name (`NIX_LD_LIBRARY_PATH`, and the per-system `NIX_LD_x86_64_linux` and

@@ -776,7 +776,8 @@ without one.
 **What it costs you.** Every open of a project file goes through the supervisor, so a build is
 slower than it is without a scan. `scan` also brings that supervisor up on its own, without
 `[proc]`, and in a task's cage without `spawn`, because it is the same notification listener read
-for a different syscall.
+for a different syscall. It covers what `[proc]` covers, the command and its children: what sbx
+starts ahead of them is outside both, as [`[proc]`](proc) says.
 
 **What an allow hands over.** When a scan comes back clean, `sbx` gives the cage a descriptor for
 the file it just read, rather than letting the open run a second time from the path the cage wrote.

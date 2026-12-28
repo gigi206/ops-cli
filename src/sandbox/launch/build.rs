@@ -25,6 +25,8 @@
 //! reproduces what the locals did. None of those types implements `Drop` — the guard literal moves
 //! fields out of them one at a time.
 
+use std::collections::BTreeSet;
+
 use super::equip::{
     EquipVerb, FLAKE_GCROOTS, auto_equip_tokens, equip_announcement, mise_token_display,
     withheld_mise, wrap_flake_equip, wrap_mise_equip,
@@ -3344,10 +3346,12 @@ pub(super) fn build(
         ]
     });
     let layers: Vec<WrapLayer> = wraps.iter().map(|(layer, _)| *layer).collect();
+    let preambles = layers.iter().any(|layer| *layer != WrapLayer::ProcEnforce);
     let plumbing = plumbing(
         &prep.userland,
         hw.ca_trust.as_ref().map(|ct| ct.certutil.as_path()),
         &bus_programs,
+        &gui.env,
         &layers,
     );
     let closure = crate::sandbox::projectstore::closure_of(
@@ -3562,6 +3566,7 @@ pub(super) fn build(
     for (key, side, ours) in kept_keys_mise_restates(&layers) {
         crate::diag::note(&mise_restates_note(key, side, ours));
     }
+    let steering = steering_keys(&layers);
     let extra_env = extra_cage_env(layers);
 
     // The cage's zone, checked against the database that will actually be bound — assembly is pure,
@@ -3850,7 +3855,14 @@ pub(super) fn build(
     // were composed before the pins settled which mounts the cage sees, and so it runs ahead of them.
     let check = binds::held_source_check(&prep.userland.shell_bin, &prep.userland.env_bin, &spec);
     let spec = match check {
-        Ok(prefix) => spec.with_cmd_prefix(prefix),
+        Ok(prefix) => {
+            // The check is one more step ahead of the filter, so what steers those is said here.
+            let ahead = preambles || !prefix.is_empty();
+            if let Some(warning) = steered_preambles_warning(&prep.cfg, ahead, &steering) {
+                crate::diag::warn(&warning);
+            }
+            spec.with_cmd_prefix(prefix)
+        }
         Err(why) => {
             crate::diag::error(&format!("sbx: {why}"));
             return Err(ExitCode::FAILURE);
@@ -4213,7 +4225,15 @@ struct Plumbing {
 /// So the programs every preamble shares are pinned with their closure: the shell each of them wraps
 /// its script in, `socat` for the egress and loopback forwarders, the coreutils they do their own
 /// housekeeping with, the base loader that interprets them all, and `certutil` for the CA import.
-/// None of them runs a file the cage's home names, so nothing the cage wrote runs in them.
+/// None of them runs a file the cage's home names.
+///
+/// What `gui_env`, the environment of the GUI, GPU and audio holes, puts on `LD_LIBRARY_PATH` is
+/// pinned with its closure as well, where a filter is on: the loader searches that path ahead of a
+/// program's own `RUNPATH`, so a library written in one of those directories under a name one of
+/// these programs links would be loaded by it. The entries outside the store need no pin: each is a
+/// directory made for this launch, over files of the host bound read-only, so what an earlier
+/// session wrote is not in it. A directory the *configuration* puts there is the configuration's to
+/// choose, and the launch says what that costs ([`steered_preambles_warning`]).
 ///
 /// `mise` and `nix` are pinned with theirs only where a filter is on and one of their equip lanes
 /// runs outside it: their closures are the larger part of the userland, and each mount costs the
@@ -4230,9 +4250,11 @@ fn plumbing(
     userland: &Userland,
     certutil: Option<&Path>,
     bus_programs: &[&Path],
+    gui_env: &[(String, String)],
     layers: &[WrapLayer],
 ) -> Plumbing {
-    let unfiltered = |lane| layers.contains(&WrapLayer::ProcEnforce) && layers.contains(&lane);
+    let filtered = layers.contains(&WrapLayer::ProcEnforce);
+    let unfiltered = |lane| filtered && layers.contains(&lane);
     let mut out = Plumbing {
         closed: Vec::new(),
         alone: Vec::new(),
@@ -4248,8 +4270,14 @@ fn plumbing(
         (&userland.mise_bin, unfiltered(WrapLayer::MiseEquip)),
         (&userland.nix_bin, unfiltered(WrapLayer::FlakeEquip)),
     ];
+    let loader_path = gui_env
+        .iter()
+        .filter(|(key, _)| filtered && key == LOADER_PATH)
+        .flat_map(|(_, dirs)| dirs.split(':'))
+        .map(Path::new);
     for (logical, with_closure) in programs
         .into_iter()
+        .chain(loader_path.map(|dir| (dir, true)))
         .chain(certutil.map(|path| (path, true)))
         .chain(bus_programs.iter().map(|path| (*path, false)))
     {
@@ -4277,7 +4305,7 @@ fn plumbing_pins(
     roots: impl IntoIterator<Item = PathBuf>,
     layout: &Layout,
 ) -> Vec<binds::ExtraBind> {
-    let roots: std::collections::BTreeSet<PathBuf> = roots.into_iter().collect();
+    let roots: BTreeSet<PathBuf> = roots.into_iter().collect();
     roots
         .into_iter()
         .map(|root| binds::ExtraBind {
@@ -4292,18 +4320,67 @@ fn plumbing_pins(
 /// filter, what it activates inherits that, and the app names both the service and its environment.
 /// `None` for a launch with only one of the two.
 fn unfiltered_bus_warning(cfg: &crate::config::Resolved, bus: bool) -> Option<String> {
-    let filter = match (cfg.proc.enforcing(), cfg.fs.scan.is_empty()) {
-        (true, true) => "`[proc]`",
-        (false, false) => "`[fs] scan`",
-        (true, false) => "`[proc]` and `[fs] scan`",
-        (false, true) => return None,
-    };
+    let filter = filter_named(cfg)?;
     bus.then(|| {
         format!(
             "{filter} does not cover what the app has the in-cage bus of `dbus = true` start: \
              the bus runs outside the filter, and so does every service or handler it launches"
         )
     })
+}
+
+/// The filter a launch's configuration asks for, as its warnings name it: the exec policy, the
+/// content lens or both. `None` for a launch with neither.
+fn filter_named(cfg: &crate::config::Resolved) -> Option<&'static str> {
+    match (cfg.proc.enforcing(), cfg.fs.scan.is_empty()) {
+        (true, true) => Some("`[proc]`"),
+        (false, false) => Some("`[fs] scan`"),
+        (true, false) => Some("`[proc]` and `[fs] scan`"),
+        (false, true) => None,
+    }
+}
+
+/// Whether the variable `key` names what a program of a preamble ([`plumbing`]) loads as it starts,
+/// whatever its arguments: the dynamic loader's variables for all of them, glibc's converters for
+/// the shell and the coreutils, and the configuration of the OpenSSL that `mise` and `nix` link.
+/// The ones a shell runs are not among them: a preamble's takes none ([`binds::step_ahead`]).
+fn steers_a_preamble(key: &str) -> bool {
+    key.starts_with("LD_") || matches!(key, "GCONV_PATH" | "OPENSSL_CONF")
+}
+
+/// The variables that steer what a preamble loads ([`steers_a_preamble`]) and that the
+/// configuration's `[env]`, or its mise file's, sets, each once. One set to nothing names no file.
+fn steering_keys(layers: &[(EnvLayer, Vec<(String, String)>)]) -> BTreeSet<String> {
+    layers
+        .iter()
+        .filter(|(layer, _)| layer.is_project())
+        .flat_map(|(_, env)| env)
+        .filter(|(key, value)| steers_a_preamble(key) && !value.is_empty())
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// What a launch says when it has a filter, steps of sbx's own that start `ahead` of it, and a
+/// configuration that sets one of the `steering` variables ([`steering_keys`]). The pins of
+/// [`plumbing`] hold sbx's own files; the ones such a variable names are the configuration's, and
+/// one in the project or in the cage's home is the agent's to write. `None` for a launch that lacks
+/// any of the three.
+fn steered_preambles_warning(
+    cfg: &crate::config::Resolved,
+    ahead: bool,
+    steering: &BTreeSet<String>,
+) -> Option<String> {
+    let filter = filter_named(cfg).filter(|_| ahead && !steering.is_empty())?;
+    let named: Vec<String> = steering
+        .iter()
+        .map(|key| format!("`{}`", crate::diag::visible(key)))
+        .collect();
+    Some(format!(
+        "{filter} does not cover what sbx's own steps load: they start ahead of the command, in the \
+         cage's environment, where the configuration sets {}. What that has them load runs outside \
+         the filter, and the cage may be able to write it",
+        named.join(", ")
+    ))
 }
 
 /// The store path an in-sandbox logical path belongs to: `/nix/store/<name>` for any
@@ -4516,6 +4593,10 @@ impl EnvLayer {
     }
 }
 
+/// The dynamic loader's search path, a `:`-separated list of directories that every program of the
+/// cage's environment looks in ahead of its own `RUNPATH`.
+const LOADER_PATH: &str = "LD_LIBRARY_PATH";
+
 /// Fold repeated `LD_LIBRARY_PATH` entries into one, joined in the order they were added, with no
 /// empty element.
 ///
@@ -4529,7 +4610,7 @@ impl EnvLayer {
 /// dropping empty elements here keeps that a property of the merge rather than of each producer.
 /// A key left with no directory at all is removed rather than set empty.
 fn merge_loader_path(env: &mut Vec<(String, String)>) {
-    const KEY: &str = "LD_LIBRARY_PATH";
+    const KEY: &str = LOADER_PATH;
     if !env.iter().any(|(k, _)| k == KEY) {
         return;
     }
@@ -4596,10 +4677,8 @@ enum SbxSide {
 /// Every other key is the last writer's, lists among them: a GPU driver path a project sets
 /// replaces sbx's, and `XDG_DATA_DIRS` has to, since the portal relies on it carrying sbx's single
 /// entry (see `crate::sandbox::openuri`).
-const KEPT_LISTS: &[(&str, SbxSide)] = &[
-    ("PYTHONPATH", SbxSide::Front),
-    ("LD_LIBRARY_PATH", SbxSide::Back),
-];
+const KEPT_LISTS: &[(&str, SbxSide)] =
+    &[("PYTHONPATH", SbxSide::Front), (LOADER_PATH, SbxSide::Back)];
 
 /// The side sbx's entries go on for `key`, when it is a [`KEPT_LISTS`] key.
 fn kept_side(key: &str) -> Option<SbxSide> {

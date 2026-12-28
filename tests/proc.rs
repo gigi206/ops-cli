@@ -983,6 +983,62 @@ fn a_supervisor_raises_its_own_descriptor_limit_and_not_the_cages() {
     assert!(raised > STARTED_UNDER, "the supervisor's: {raised}");
 }
 
+/// A launch says that its filter does not cover what the configuration has sbx's own steps load,
+/// where one of those steps really starts ahead of the command: the forwarder of a filtered
+/// network, or the check of a declared bind alone. One with no such step has nothing to say, nor
+/// one with no filter. The directory the variable names does not exist.
+#[test]
+fn a_launch_says_what_a_configured_loader_path_takes_out_of_the_filter() {
+    let (project, data, bound) = (TmpDir::new("p"), TmpDir::new("p"), TmpDir::new("p"));
+    probe_or_skip!(
+        "steered steps e2e",
+        sandbox_probe(project.path(), data.path())
+    );
+    let bind = format!("--bind={}:ro", bound.path().display());
+    let filter = "[proc]\nmode = \"enforce\"\ndeny = [\"id\"]\n";
+    let steered = "[env]\nLD_LIBRARY_PATH = \"lib\"\n";
+    let offline = "[network]\nmode = \"none\"\n";
+    for (row, config, bind, told) in [
+        ("a forwarder", format!("{filter}{steered}"), None, true),
+        (
+            "the check of a bind",
+            format!("{filter}{steered}{offline}"),
+            Some(&bind),
+            true,
+        ),
+        (
+            "no step",
+            format!("{filter}{steered}{offline}"),
+            None,
+            false,
+        ),
+        ("no filter", steered.to_string(), None, false),
+        ("no such variable", filter.to_string(), None, false),
+    ] {
+        let out = sbx_isolated()
+            .args(["run", "--config", &config])
+            .args(bind)
+            .args(["--", "echo", "RAN"])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .env("XDG_STATE_HOME", data.path())
+            .stdin(Stdio::null())
+            .output()
+            .expect("run echo");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("RAN"),
+            "{row}: the command runs: {said}"
+        );
+        assert_eq!(
+            said.contains("`[proc]` does not cover what sbx's own steps load")
+                && said.contains("`LD_LIBRARY_PATH`"),
+            told,
+            "{row}: {said}"
+        );
+    }
+}
+
 #[test]
 fn an_override_config_proc_enforces_without_trusting_the_project() {
     // The un-ignoring of an override's `[proc]`: a one-shot `--config` blob is trusted *by
