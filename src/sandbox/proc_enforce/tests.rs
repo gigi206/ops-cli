@@ -4018,6 +4018,40 @@ fn spawn_shim(cmd: &mut std::process::Command) -> std::process::Child {
     crate::testutil::spawn_past_etxtbsy(cmd)
 }
 
+/// A shim that asks to run `program`, in a process group of its own, and the notification descriptor
+/// it handed over, which the caller closes. What the shim needs is written in `dir`.
+fn asks_to_run(dir: &TmpDir, program: &str) -> (Reaped, libc::c_int) {
+    use std::os::unix::process::CommandExt as _;
+    let shim = materialized_shim(dir);
+    let sock_path = dir.join("notif.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind the handoff socket");
+    let mut cmd = std::process::Command::new(&shim);
+    cmd.arg(&sock_path)
+        .arg("--")
+        .arg(program)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+    let mut child = Reaped(spawn_shim(&mut cmd));
+    let notif = handed_over(&mut child.0, &listener).unwrap_or_else(|why| panic!("{why}"));
+    (child, notif)
+}
+
+/// The code `child` exits with, or `None` for one still running after ten seconds or ended by a
+/// signal.
+fn code_within_ten_seconds(child: &mut Reaped) -> Option<i32> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.try_wait().expect("poll the payload") {
+            return status.code();
+        }
+        if Instant::now() > deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Run the freshly written script at `path` once with no supervisor, waiting out the same
 /// `ETXTBSY`, and check that it exits 7.
 ///
@@ -4499,17 +4533,9 @@ fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
 /// another question could have.
 #[test]
 fn a_question_whose_program_is_gone_is_over() {
-    use std::os::unix::process::CommandExt as _;
     need_host_programs!("/bin/true");
     let dir = TmpDir::new();
-    let shim = materialized_shim(&dir);
-    let sock_path = dir.join("notif.sock");
-    let listener = UnixListener::bind(&sock_path).expect("bind the handoff socket");
-    let mut cmd = std::process::Command::new(&shim);
-    cmd.arg(&sock_path).arg("--").arg("/bin/true");
-    cmd.process_group(0);
-    let mut child = Reaped(spawn_shim(&mut cmd));
-    let notif = handed_over(&mut child.0, &listener).unwrap_or_else(|why| panic!("{why}"));
+    let (mut child, notif) = asks_to_run(&dir, "/bin/true");
     let req = next_notification(notif);
 
     let waiting = |pending: &PendingExec| pending.park(notif, req.id, req.pid, "/bin/true");
@@ -4540,17 +4566,9 @@ fn a_question_whose_program_is_gone_is_over() {
 /// the id of the first decides nothing.
 #[test]
 fn a_program_stopped_and_continued_asks_anew() {
-    use std::os::unix::process::CommandExt as _;
     need_host_programs!("/bin/true");
     let dir = TmpDir::new();
-    let shim = materialized_shim(&dir);
-    let sock_path = dir.join("notif.sock");
-    let listener = UnixListener::bind(&sock_path).expect("bind the handoff socket");
-    let mut cmd = std::process::Command::new(&shim);
-    cmd.arg(&sock_path).arg("--").arg("/bin/true");
-    cmd.process_group(0);
-    let mut child = Reaped(spawn_shim(&mut cmd));
-    let notif = handed_over(&mut child.0, &listener).unwrap_or_else(|why| panic!("{why}"));
+    let (mut child, notif) = asks_to_run(&dir, "/bin/true");
     let policy = ProcPolicy::new(ProcMode::Ask, &[], &[]);
     let (notifier, seen) = Recorder::notifier();
     let parts = DecidingParts {
@@ -4615,18 +4633,7 @@ fn a_program_stopped_and_continued_asks_anew() {
 fn a_parked_exec_is_answered_after_the_supervisors_own_descriptor_is_gone() {
     need_host_programs!("/bin/true");
     let dir = TmpDir::new();
-    let shim = materialized_shim(&dir);
-    let sock_path = dir.join("notif.sock");
-    let listener = UnixListener::bind(&sock_path).expect("bind the handoff socket");
-
-    let mut cmd = std::process::Command::new(&shim);
-    cmd.arg(&sock_path)
-        .arg("--")
-        .arg("/bin/true")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let mut child = spawn_shim(&mut cmd);
-    let notif = handed_over(&mut child, &listener).unwrap_or_else(|why| panic!("{why}"));
+    let (mut child, notif) = asks_to_run(&dir, "/bin/true");
 
     // Nothing is allowed or denied by name, so the shim's exec of `/bin/true` is unmatched —
     // which under `ask` is what parks it.
@@ -4651,30 +4658,95 @@ fn a_parked_exec_is_answered_after_the_supervisors_own_descriptor_is_gone() {
         "the parked entry must still be there to answer"
     );
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("poll the payload") {
-            break Some(status);
-        }
-        if std::time::Instant::now() > deadline {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let Some(status) = status else {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!(
-            "the allow never reached the kernel: the entry answered through the supervisor's \
-             own descriptor, which had been closed — and on a busier process that number would \
-             by then belong to something else"
-        );
-    };
     assert_eq!(
-        status.code(),
+        code_within_ten_seconds(&mut child),
         Some(0),
-        "the payload was allowed, so it must have run"
+        "the allow never reached the kernel, or did not run the payload: the entry answered through \
+         the supervisor's own descriptor, which had been closed — and on a busier process that \
+         number would by then belong to something else"
     );
+}
+
+/// A refusal, given to one program that waits or to all of them, refuses it, and so does the end of
+/// the time it had: the kernel answers its `execve` with `EPERM`, which the shim reports as 126, and
+/// the program is never run. Asked with the commands the control socket takes, beside the answers
+/// that let it run and the ones that name nothing that waits, which leave it waiting.
+#[test]
+fn a_program_that_waits_is_refused_by_a_deny_and_by_the_end_of_its_time() {
+    need_host_programs!("/bin/true");
+    let policy = ProcPolicy::new(ProcMode::Ask, &[], &[]);
+    // How many programs wait, and how `end` ends the wait of the first one's `id`.
+    let ended = |waiting: usize, end: &dyn Fn(&DecidingParts, u64)| -> Vec<Option<i32>> {
+        let parts = DecidingParts::new();
+        let mut programs = Vec::new();
+        for _ in 0..waiting {
+            let dir = TmpDir::new();
+            let (child, notif) = asks_to_run(&dir, "/bin/true");
+            let req = next_notification(notif);
+            handle_notif(notif, &req, &parts.cx(&policy));
+            programs.push((dir, child, notif, req.id));
+        }
+        assert_eq!(parts.pending.list().len(), waiting, "each program waits");
+        end(&parts, programs[0].3);
+        assert!(parts.pending.list().is_empty(), "nothing waits any more");
+        let codes = programs.iter_mut();
+        let codes = codes
+            .map(|(_, child, ..)| code_within_ten_seconds(child))
+            .collect();
+        for (_, _, notif, _) in programs {
+            close_owned(notif);
+        }
+        codes
+    };
+    let say = |parts: &DecidingParts, cmd: &str| {
+        crate::sandbox::proc_control::dispatch_enforced(
+            cmd,
+            &parts.ring,
+            &parts.pending,
+            &parts.overlay,
+            ProcMode::Ask,
+        )
+    };
+    let one = |verb: &'static str| {
+        move |parts: &DecidingParts, id: u64| {
+            let gone = id.wrapping_add(1);
+            for (named, reply) in [
+                (gone.to_string(), "err not-found\n"),
+                ("first".to_string(), "err bad-request\n"),
+                (String::new(), "err bad-request\n"),
+            ] {
+                assert_eq!(say(parts, &format!("{verb} {named}")), reply);
+                assert_eq!(parts.pending.list().len(), 1, "`{verb} {named}`");
+            }
+            let reply = say(parts, &format!("{verb} {id}"));
+            assert!(
+                reply.starts_with("ok path=") && reply.ends_with("/true\n"),
+                "{reply:?}"
+            );
+        }
+    };
+    let all = |verb: &'static str| {
+        move |parts: &DecidingParts, _: u64| {
+            let reply = say(parts, &format!("{verb} *"));
+            assert_eq!(reply.matches("answered path=").count(), 2, "{reply:?}");
+            assert!(reply.ends_with("ok\n"), "{reply:?}");
+        }
+    };
+    let ran_out = |parts: &DecidingParts, _: u64| {
+        parts.pending.sweep();
+        assert_eq!(parts.pending.list().len(), 1, "its time is not over");
+        for parked in locked(&parts.pending.inner).values_mut() {
+            let since = parked.since.checked_sub(ASK_TIMEOUT);
+            parked.since = since.expect("this host has been up longer than the timeout");
+        }
+        parts.pending.sweep();
+    };
+
+    assert_eq!(ended(1, &one("ALLOW")), [Some(0)], "allowed by its id");
+    assert_eq!(ended(1, &one("DENY")), [Some(126)], "refused by its id");
+    assert_eq!(ended(2, &all("ALLOW")), [Some(0); 2], "all allowed");
+    assert_eq!(ended(2, &all("DENY")), [Some(126); 2], "all refused");
+    assert_eq!(ended(1, &ran_out), [Some(126)], "its time ran out");
 }
 
 /// The load-bearing enforcement proof, host-side (no cage): a `deny` verdict reaches the syscall

@@ -6192,11 +6192,12 @@ fn a_parked_request_waits_for_the_answer_given_to_its_own_method() {
 
 /// A program no rule decides waits in the cage under `[proc] mode = "ask"`, and the person is told,
 /// here on stderr since no desktop shows a notification. It runs once the host allows it, on one
-/// answer although its name is looked up through a `PATH` whose first entries do not hold it.
+/// answer although its name is looked up through a `PATH` whose first entries do not hold it. One
+/// the host refuses is not run, and what asked for it is told so.
 ///
 /// Skips (never fails) when the host cannot sandbox or the binary cache is unreachable.
 #[test]
-fn a_parked_program_is_announced_and_runs_once_it_is_allowed() {
+fn a_parked_program_is_announced_and_runs_only_once_it_is_allowed() {
     let project = TmpDir::prefixed("r", "exec-ask-proj");
     let data = TmpDir::prefixed("r", "exec-ask-data");
     let state = TmpDir::prefixed("r", "exec-ask-state");
@@ -6228,7 +6229,8 @@ fn a_parked_program_is_announced_and_runs_once_it_is_allowed() {
     let mut session = KillOnDrop(
         sbx_session_without_desktop(project.path(), data.path(), state.path())
             // `env` looks the name up by running each candidate in turn, which a shell does not.
-            .args(["run", "--", "sh", "-c", "env basename /a/it-ran"])
+            .args(["run", "--", "sh", "-c"])
+            .arg("env basename /a/it-ran; env dirname /it-ran/a; echo \"refused: $?\"")
             .stdin(std::process::Stdio::null())
             .stdout(std::fs::File::create(file("stdout")).unwrap())
             .stderr(std::fs::File::create(file("stderr")).unwrap())
@@ -6237,38 +6239,48 @@ fn a_parked_program_is_announced_and_runs_once_it_is_allowed() {
     );
     let read = |name: &str| std::fs::read_to_string(file(name)).unwrap_or_default();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let id = loop {
+    // The id `program` waits under, once it does.
+    let mut waits = |program: &str| loop {
         let listed = common::json_of(&sbx_here(&["proc", "pending", "--json"]));
         if let Some(row) = listed["parked"].as_array().and_then(|rows| rows.first()) {
-            assert!(
-                row["path"].as_str().unwrap().ends_with("/basename"),
-                "{listed}"
-            );
+            assert!(row["path"].as_str().unwrap().ends_with(program), "{listed}");
             break row["id"].as_str().unwrap().to_string();
         }
         assert!(
             session.0.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline,
-            "the program never waited: {listed}\n{}",
+            "{program} never waited: {listed}\n{}",
             read("stderr")
         );
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
+    let answer = |verb: &str, id: &str| {
+        let answered = sbx_here(&["proc", "pending", verb, id]);
+        assert!(
+            answered.status.success(),
+            "{verb} {id}: {}",
+            String::from_utf8_lossy(&answered.stderr)
+        );
+    };
+    let id = waits("/basename");
     assert_eq!(read("stdout"), "", "it ran before it was allowed");
-    let allowed = sbx_here(&["proc", "pending", "allow", &id]);
-    assert!(
-        allowed.status.success(),
-        "allow {id}: {}",
-        String::from_utf8_lossy(&allowed.stderr)
-    );
+    answer("allow", &id);
+    let id = waits("/dirname");
+    answer("deny", &id);
     while session.0.try_wait().unwrap().is_none() {
         assert!(
             std::time::Instant::now() < deadline,
-            "an allowed program still holds the cage: {}",
+            "a program that was answered still holds the cage: {}",
             read("stderr")
         );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert_eq!(read("stdout"), "it-ran\n", "{}", read("stderr"));
+    // `env` says of a program it finds and may not run that it exits with 126.
+    assert_eq!(
+        read("stdout"),
+        "it-ran\nrefused: 126\n",
+        "{}",
+        read("stderr")
+    );
     let said = read("stderr");
     let line = said
         .lines()

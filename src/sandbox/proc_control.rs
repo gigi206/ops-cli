@@ -227,7 +227,7 @@ pub(crate) fn serve_enforced(
 /// `ALLOW <id>`/`DENY <id>` decides one by its notification id (`ok path=…`, or `err not-found` when
 /// nothing waits under it);
 /// `ALLOW *`/`DENY *` decides them all (`answered path=…`* then `ok`).
-fn dispatch_enforced(
+pub(super) fn dispatch_enforced(
     cmd: &str,
     ring: &ExecRing,
     pending: &super::proc_enforce::PendingExec,
