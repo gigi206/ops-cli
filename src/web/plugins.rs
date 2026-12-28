@@ -10,7 +10,6 @@
 //! `store publish` as the revision and with the key file that were looked at ([`ahead`]).
 
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
@@ -228,8 +227,8 @@ pub(super) fn detail(exe: &Path, args: &Detail) -> Answer {
 
 /// What the `sbx` at `exe` tells when it is run with `line` in `project`.
 fn told_in(project: &Path, exe: &Path, line: &[&str]) -> Json {
-    let mut command = Command::new(exe);
-    command.args(line).current_dir(project);
+    let mut command = super::sbx_in(exe, project);
+    command.args(line);
     told_by(command, Form::Document, &AtomicBool::new(false))
         .map_or(Json::Null, |told| told.document())
 }

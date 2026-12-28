@@ -17,7 +17,7 @@ use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, ExitStatus};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -311,11 +311,10 @@ impl Terminal {
             // SAFETY: the descriptor was just opened, and nothing else names it.
             fd => File::from(unsafe { OwnedFd::from_raw_fd(fd) }),
         };
-        let mut command = Command::new(exe);
+        let mut command = crate::web::sbx_in(exe, &asked.project);
         command
             .args(&asked.args)
             .envs(asked.data_dir.map(|dir| ("SBX_DATA_DIR", dir)))
-            .current_dir(&asked.project)
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             // They tell of the terminal the console was started in.

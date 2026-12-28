@@ -176,10 +176,9 @@ impl Runs {
     /// pipe nobody reads any more. It is written at its end, wherever that is by then.
     fn command(&self, asked: &Asked, said: &File) -> std::io::Result<Command> {
         let said = OpenOptions::new().append(true).open(path_of(said))?;
-        let mut command = Command::new(&self.exe);
+        let mut command = super::sbx_in(&self.exe, &asked.project);
         command
             .args(&asked.args)
-            .current_dir(&asked.project)
             .stdin(Stdio::null())
             .stdout(said.try_clone()?)
             .stderr(said);

@@ -12,9 +12,10 @@ use std::path::{Path, PathBuf};
 /// process's own.
 static GIVEN: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
 
-/// The `PATH` a search reads: the one sbx was started with, so a program the process's own no
-/// longer names is still told apart from one that is not installed.
-fn given_path() -> Option<std::ffi::OsString> {
+/// The `PATH` sbx was started with. It is the one a search reads, so a program the process's own no
+/// longer names is still told apart from one that is not installed, and the one another sbx is
+/// started with ([`crate::web`]), which takes out the entries of its own project.
+pub(crate) fn given_path() -> Option<std::ffi::OsString> {
     GIVEN.get().cloned().or_else(|| std::env::var_os("PATH"))
 }
 

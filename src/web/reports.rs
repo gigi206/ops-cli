@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -180,8 +179,8 @@ impl Reports {
 fn answer(exe: &Path, known: &Mutex<Held>, under_way: &UnderWay, batch: Batch) {
     for (at, question) in batch.questions.into_iter().enumerate() {
         under_way.at.store(at, Ordering::SeqCst);
-        let mut command = Command::new(exe);
-        command.args(question.args).current_dir(&batch.project);
+        let mut command = super::sbx_in(exe, &batch.project);
+        command.args(question.args);
         let began = Instant::now();
         let told = told_by(command, question.form, &under_way.stopped);
         let took = began.elapsed();

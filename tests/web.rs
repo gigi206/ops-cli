@@ -307,6 +307,94 @@ fn a_console_does_not_start_in_a_folder_the_page_could_not_name() {
     assert!(said.contains("not text"), "{said}");
 }
 
+/// What the console behind `link` answers to the call `name` of its page, made with `args` by the
+/// session `token`.
+fn call(link: &str, token: &str, name: &str, args: &serde_json::Value) -> serde_json::Value {
+    let host = link
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .expect("a link names its host");
+    let body = args.to_string();
+    let mut stream = TcpStream::connect(host).expect("the console answers");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "POST /api/{name} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
+         Authorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("an answer");
+    let (head, body) = answer.split_once("\r\n\r\n").expect("a head and a body");
+    assert!(head.starts_with("HTTP/1.1 200 "), "{name}: {answer}");
+    serde_json::from_str(body).expect("an answer is JSON")
+}
+
+/// A command the page asks for is given the `PATH` the console was started with. The console takes
+/// out of its own the entries that lie in the project it was started in, which is the home directory
+/// for one started there, and the command is for another project: left with what the console kept, it
+/// would find no `nix` in `~/.nix-profile/bin` and say it is not installed.
+#[test]
+fn a_command_of_the_page_is_given_the_path_the_console_was_started_with() {
+    let home = TmpDir::new("w");
+    let (project, tools) = (home.path().join("shop"), home.path().join("tools"));
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&tools).unwrap();
+    let seen = home.path().join("seen");
+    let at = common::sh(&seen);
+    common::write_executable(
+        &tools.join("git"),
+        &format!("#!/bin/sh\nprintf %s \"$PATH\" > {at}.part && mv {at}.part {at}\n"),
+    );
+    let path = std::env::join_paths([tools.as_path(), Path::new("/usr/bin")]).unwrap();
+    let mut command = common::isolated_sbx("");
+    for (var, at) in [
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_STATE_HOME", "state"),
+        ("XDG_DATA_HOME", "data"),
+    ] {
+        command.env(var, home.path().join(at));
+    }
+    let mut console = Reaped(
+        command
+            .args(["web", "--no-open"])
+            .current_dir(home.path())
+            .env("PATH", &path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sbx"),
+    );
+    let mut link = String::new();
+    std::io::BufReader::new(console.0.stdout.take().expect("its output"))
+        .read_line(&mut link)
+        .expect("a link");
+    let ticket = link.trim().split("#ticket=").nth(1).expect("a ticket");
+    let ticket = ticket.split('&').next().unwrap();
+    let opened = call(
+        &link,
+        "",
+        "session",
+        &serde_json::json!({ "ticket": ticket }),
+    );
+    let token = opened["token"].as_str().expect("a session");
+    let machine = serde_json::json!({ "project": project, "of": { "what": "machine" } });
+    call(&link, token, "ask", &machine);
+    // `doctor` asks `git` one setting.
+    let by = Instant::now() + Duration::from_secs(60);
+    while !seen.exists() && Instant::now() < by {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let given =
+        std::fs::read_to_string(&seen).expect("the `git` of the console's `PATH` was not run");
+    assert_eq!(given, path.to_string_lossy());
+}
+
 /// The page of a console started in a project of `home`, or `None` where there is no browser.
 fn page(home: &Path) -> Option<(Browser, Reaped)> {
     let Some(exe) = browser::installed() else {

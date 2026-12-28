@@ -294,6 +294,21 @@ fn open_in_browser(link: &str, token: Option<&str>) {
     }
 }
 
+/// The `sbx` at `exe`, to be run in `project`.
+///
+/// It is given the `PATH` this console was started with. The console took out of its own what lies in
+/// the project it was started in ([`crate::pathfind::narrow_path`]), which says nothing of `project`:
+/// for a console started in the home directory that is `~/.nix-profile/bin`, and a command run for
+/// another project would find no `nix`. That command takes out what lies in its own.
+fn sbx_in(exe: &Path, project: &Path) -> Command {
+    let mut command = Command::new(exe);
+    command.current_dir(project);
+    if let Some(path) = crate::pathfind::given_path() {
+        command.env("PATH", path);
+    }
+    command
+}
+
 /// Answer `stream` on a thread of its own. It waits among the others until it shows a session.
 fn take(console: &Arc<Console>, stream: TcpStream) {
     let stream = Arc::new(stream);
@@ -514,6 +529,35 @@ mod tests {
             },
             body: body.into(),
         }
+    }
+
+    /// Every sbx the console runs is made by [`sbx_in`], which gives it its `PATH`: one started
+    /// beside it would inherit the console's, short of what lies in the console's own project.
+    #[test]
+    fn the_console_starts_sbx_through_one_function() {
+        let declared_test_only = crate::testutil::test_only_sources();
+        let mut started = Vec::new();
+        for file in crate::testutil::crate_sources() {
+            let name = file.display().to_string();
+            let Some((_, name)) = name.split_once("/src/web/") else {
+                continue;
+            };
+            // The browser the tests of the page drive is a module of theirs.
+            if name.starts_with("page_tests/")
+                || crate::testutil::is_test_only_source(&file)
+                || declared_test_only.contains(&file)
+            {
+                continue;
+            }
+            let text = crate::testutil::read_listed(&file).unwrap_or_default();
+            let production = crate::testutil::production_half(&text);
+            for (at, needle) in production.match_indices("Command::new(") {
+                let program = production[at + needle.len()..].split(')').next();
+                started.push(format!("{name}: {}", program.unwrap_or_default()));
+            }
+        }
+        started.sort();
+        assert_eq!(started, ["mod.rs: exe", "mod.rs: opener"]);
     }
 
     fn answer_of(response: &Response) -> serde_json::Value {
