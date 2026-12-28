@@ -2278,12 +2278,12 @@ pub(super) const PAGES: &[Page] = &[
             The `mise:` packages are asked in each app's cage, with its egress and environment and\n\
             without its install steps, services or equip: `mise outdated --bump` names where\n\
             `mise upgrade --bump` would go, under the same `minimum_release_age` window. A package\n\
-            declared by an alias (`mise:node@lts`) rolls within it, and `mise outdated` alone names\n\
-            that move. It is a second command, not the roll minus a write, so a release that would\n\
-            then fail to install is still announced. An app never launched has nothing installed and\n\
-            is named as such without a cage; a tool declared since its last launch is named as not\n\
-            equipped yet. That cage carries only the app's `mise:` packages, so it builds none of\n\
-            the others.\n\
+            declared with a version or an alias (`mise:node@24`, `mise:node@lts`) rolls within it,\n\
+            and that is the move announced. It is a second command, not the roll minus a write, so\n\
+            a release that would then fail to install is still announced. An app never launched has\n\
+            nothing installed and is named as such without a cage; a tool declared since its last\n\
+            launch is named as not equipped yet. That cage carries only the app's `mise:` packages,\n\
+            so it builds none of the others.\n\
             \n\
             A group, or a resolve command, whose cage would first pin a lock (a channel never\n\
             resolved here, an image never unpacked) is named as not checked, since a dry run\n\

@@ -151,9 +151,10 @@ named without being pinned: the roll [pins it](../configuration/packages#signed-
 **`mise:` packages are asked in each app's cage**, with the app's egress and environment
 and without its install steps, services or equip. `mise outdated --bump` names where
 `mise upgrade --bump` would go, under the same `minimum_release_age` window and the same
-exemptions, so a release too fresh to install is not announced. A package declared by an
-alias (`mise:node@lts`) rolls within it, to the newest release the alias names, and
-`mise outdated` without `--bump` is what names that move. It is a second command,
+exemptions, so a release too fresh to install is not announced. A package declared with a
+version or an alias (`mise:node@24`, `mise:node@lts`) rolls within it, to the newest release
+it names, and that is the move announced: from `mise outdated` without `--bump`, or from
+what is installed when the release is there already. It is a second command,
 not the roll minus a write: a release that would then fail to install is still announced.
 An app never launched has nothing installed and is named as such without a cage
 (`never equipped — its next launch installs the latest release`); a tool

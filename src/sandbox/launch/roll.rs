@@ -776,10 +776,12 @@ enum MiseCheck {
 
 /// Read what [`mise_state_cmd`] printed into one [`MiseCheck`] per declared tool.
 ///
-/// Where the roll goes is the `bump` of `outdated`, what `mise upgrade --bump` writes. It is null
-/// for a tool the roll keeps within what declares it, an alias (`node@lts`) for one, whose `latest`
-/// there may be a release the alias does not reach: the target is then the `latest` of `within`,
-/// the answer mise gives without `--bump`.
+/// Where the roll goes is the `bump` of `outdated`, what `mise upgrade --bump` writes, for a tool
+/// declared by its name alone. One declared with a version (`node@24`, `node@lts`) is kept within
+/// that version, which `bump` does not say: its target is the `latest` of `within`, the answer mise
+/// gives without `--bump`, or, where there is nothing to fetch, the installed release the
+/// declaration names, from `held`. Both are compared with the pin, since mise compares with
+/// whatever is installed.
 ///
 /// A tool absent from both is current only when mise did not say it failed to look it up:
 /// mise reports that failure as a warning on stderr, exits 0, and leaves the tool out, which would
@@ -800,7 +802,7 @@ fn parse_mise_state(captured: &str, tokens: &[String]) -> Result<Vec<MiseCheck>,
     };
     let mut checks = Vec::new();
     let mut seen: Vec<String> = Vec::new();
-    for token in tokens {
+    for (at, token) in tokens.iter().enumerate() {
         let key = mise_tool_key(token);
         if seen.contains(&key) {
             continue;
@@ -818,18 +820,27 @@ fn parse_mise_state(captured: &str, tokens: &[String]) -> Result<Vec<MiseCheck>,
                         .unwrap_or(false)
                 })
             })
-            .and_then(|e| text(e.get("version")));
-        let Some(version) = installed else {
+            .and_then(|e| Some((text(e.get("version"))?, text(e.get("install_path")))));
+        let Some((version, path)) = installed else {
             checks.push(MiseCheck::NotEquipped { tool });
             continue;
         };
-        let target = [("outdated", "bump"), ("within", "latest")]
-            .into_iter()
-            .find_map(|(answer, field)| {
-                let entry = doc.get(answer)?.get(&key)?;
-                Some((text(entry.get("current")), text(entry.get(field))?))
-            })
-            .map(|(from, to)| (from.unwrap_or_else(|| version.clone()), to));
+        let within = || text(doc.get("within")?.get(&key)?.get("latest"));
+        let target = if crate::sandbox::packages::without_version(token) == *token {
+            doc.get("outdated")
+                .and_then(|answer| answer.get(&key))
+                .and_then(|entry| Some((text(entry.get("current")), text(entry.get("bump"))?)))
+                .map(|(from, to)| (from.unwrap_or_else(|| version.clone()), to))
+        } else {
+            // A directory is named after its version, a character mise does not write there aside,
+            // so it is the pin's own directory that says the pin is already where the roll goes.
+            let pinned_in = path.as_deref().and_then(|path| path.rsplit('/').next());
+            within()
+                .or_else(|| {
+                    text(doc.get("held")?.get(at)).filter(|held| Some(held.as_str()) != pinned_in)
+                })
+                .map(|to| (version.clone(), to))
+        };
         match target {
             Some((from, to)) if to != from => checks.push(MiseCheck::Behind { tool, from, to }),
             _ => {

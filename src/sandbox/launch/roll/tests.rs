@@ -848,8 +848,8 @@ fn a_tool_declared_with_its_core_prefix_is_found_in_every_report() {
     assert_eq!(checked(&current), [MiseCheck::Current { tool, version }]);
     assert_eq!(shortfall(&current, &tokens), Ok(None));
     assert!(matches!(
-        &checked(&state(r#"{"node":{"current":"24.22.2","bump":"26.15.1"}}"#, ""))[..],
-        [MiseCheck::Behind { from, to, .. }] if from == "24.22.2" && to == "26.15.1"
+        &checked(&state(r#"{},"within":{"node":{"current":"24.22.2","latest":"24.24.0"}}"#, ""))[..],
+        [MiseCheck::Behind { from, to, .. }] if from == "24.22.2" && to == "24.24.0"
     ));
     for named in ["core:node@24.22.2", "core:node", "node@24.22.2", "node"] {
         let warned = format!("mise WARN  Error getting latest version for {named}: no answer\n");
@@ -1127,6 +1127,90 @@ fn a_move_mise_does_not_name_is_reported_beside_those_it_does() {
         ),
         vec!["core:node 24.22.3 → 26.15.1"]
     );
+}
+
+/// A dry run names where the roll takes a package declared with a version: the newest release that
+/// version names, or the newest one installed that it names when mise has nothing to fetch. What
+/// `--bump` answers for such a package is a release its declaration does not name.
+#[test]
+fn a_check_of_a_package_declared_with_a_version_stays_within_it() {
+    let checked = |token: &str, pin: &str, bump: &str, within: &str, held: &str| {
+        let key = mise_tool_key(token);
+        let entry = |field: &str, version: &str| match version {
+            "" => "{}".to_string(),
+            v => format!("{{\"{key}\":{{\"current\":\"0.1.0\",\"{field}\":\"{v}\"}}}}"),
+        };
+        let captured = format!(
+            "{MISE_STATE_MARKER}\n{{\"ls\":{{\"{key}\":[{{\"version\":\"{pin}\",\"install_path\":\
+             \"/pool/{}\",\"installed\":true}}]}},\"outdated\":{},\"within\":{},\"held\":[\"9.9.9\",{held}]}}\n",
+            pin.replace(':', "-"),
+            entry("bump", bump),
+            entry("latest", within),
+        );
+        // Another package comes first, so that `held` is read at the place of the one asked about.
+        let tokens = ["npm:other-cli@9".to_string(), token.to_string()];
+        match parse_mise_state(&captured, &tokens).unwrap().remove(1) {
+            MiseCheck::Behind { from, to, .. } => format!("{from} → {to}"),
+            MiseCheck::Current { version, .. } => version,
+            other => panic!("{token}: {other:?}"),
+        }
+    };
+    for (token, pin, bump, within, held, want) in [
+        // A release to fetch, which is where the roll goes whatever is installed.
+        (
+            "node@24",
+            "24.22.3",
+            "26",
+            "24.24.0",
+            "\"24.22.3\"",
+            "24.22.3 → 24.24.0",
+        ),
+        // The release is installed already: mise lists nothing, and the roll moves the pin there.
+        (
+            "node@lts",
+            "24.22.3",
+            "",
+            "",
+            "\"26.15.1\"",
+            "24.22.3 → 26.15.1",
+        ),
+        ("node@24", "24.24.0", "26", "", "\"24.24.0\"", "24.24.0"),
+        // An exact version is where its package stays.
+        (
+            "npm:demo-cli@3.0.0",
+            "3.0.0",
+            "3.10.3",
+            "",
+            "\"3.0.0\"",
+            "3.0.0",
+        ),
+        // A pin that is no plain version is told by the directory it is installed in.
+        (
+            "node@ref:main",
+            "ref:main",
+            "",
+            "",
+            "\"ref-main\"",
+            "ref:main",
+        ),
+        // Nothing installed answers to it, and a package declared by its name alone asks `--bump`.
+        ("node@lts", "24.22.3", "", "", "null", "24.22.3"),
+        (
+            "npm:demo-cli",
+            "3.0.0",
+            "3.10.3",
+            "",
+            "\"3.0.0\"",
+            "0.1.0 → 3.10.3",
+        ),
+        ("npm:demo-cli", "3.0.0", "", "", "\"3.10.3\"", "3.0.0"),
+    ] {
+        assert_eq!(
+            checked(token, pin, bump, within, held),
+            want,
+            "{token} at {pin}"
+        );
+    }
 }
 
 /// Output without the listing before, a roll command from before it was added or one cut short,

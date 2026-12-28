@@ -890,6 +890,45 @@ fn running_the_equip_script_keeps_the_version_an_alias_is_pinned_to() {
     assert_eq!(std::fs::read_dir(at("pool")).unwrap().count(), 0);
 }
 
+/// The dry run's document gives, for each token in turn, the version its declaration resolves to
+/// among those installed, and `null` where none does or where the name is not a plain version: it
+/// is written by the cage, and goes into a JSON string.
+#[test]
+fn running_the_state_script_gives_the_installed_release_each_token_names() {
+    let bash = PathBuf::from("/bin/bash");
+    if !bash.is_file() {
+        skip_incapable!("skipping state-script run: no /bin/bash on this host");
+        return;
+    }
+    let dir = crate::testutil::TmpDir::new();
+    crate::testutil::write_executable(
+        &dir.path().join("mise"),
+        "#!/bin/bash\n[ \"$1\" = -C ] && shift 2\n[ \"$1\" = where ] || { echo '{}'; exit 0; }\n\
+         case \"$3\" in absent*) exit 1;; odd*) echo '/pool/1\",\"x';; *) echo \"/pool/${3#*@}\";; esac\n",
+    );
+    let tokens = ["demo@1.2", "absent@lts", "odd@3", "demo@4-rc.1+b_2"].map(String::from);
+    let argv = mise_state_cmd(
+        binds::Runtime::ProjectDefault,
+        Path::new("./mise"),
+        &bash,
+        &tokens,
+    );
+    let out = crate::testutil::in_own_home(&argv, dir.path())
+        .output()
+        .expect("run the generated state script");
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let (_, doc) = said.split_once(MISE_STATE_MARKER).expect("the marker");
+    let doc: serde_json::Value = serde_json::from_str(doc).expect("one JSON document");
+    assert_eq!(
+        doc,
+        serde_json::json!({
+            "ls": {}, "outdated": {}, "within": {},
+            "held": ["1.2", null, null, "4-rc.1+b_2"],
+        })
+    );
+}
+
 /// The scripts a launch wraps its command in are run by these suites on the host, each in a home of
 /// its own ([`crate::testutil::in_own_home`]): run in the home of whoever runs the suite, one
 /// rewrites the links of their mise pool.
