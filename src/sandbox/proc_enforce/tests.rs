@@ -1201,90 +1201,18 @@ fn send_scm_rights(sock: &UnixStream, fds: &[libc::c_int]) {
     }
 }
 
-/// An `openat2` may ask the kernel for a stricter path walk than the supervisor performed. The
-/// probe follows symlinks by design, so a descriptor served from it is the result of the looser
-/// walk: a caller that asked for `RESOLVE_NO_SYMLINKS` would be handed exactly what its own
-/// restriction existed to refuse. Reading the third word of `struct open_how` is what lets
-/// `serve_open` decline those and leave them to the kernel.
+/// Every form but `openat2` is understood whatever it carries, the kernel dropping from it what it
+/// does not know, and each is served as the open it is.
 #[test]
-fn each_open_form_states_the_path_walk_it_asked_for() {
-    let mut args = [0u64; 6];
-    // `open` is x86_64-only; aarch64 offers `openat` alone. Guarded the way the sibling
-    // assertion in `open_path_tests.rs` is, so the whole tree compiles for that target and not
-    // only the binary.
+fn the_older_open_forms_are_understood_whatever_they_carry() {
+    let args = [u64::MAX; 6];
+    let understood =
+        |nr: libc::c_long| open_is_understood(std::process::id(), nr as libc::c_int, &args, None);
+    // `open` and `creat` are x86_64-only; aarch64 offers `openat` alone.
     #[cfg(target_arch = "x86_64")]
-    assert_eq!(
-        open_resolve(
-            std::process::id(),
-            libc::SYS_open as libc::c_int,
-            &args,
-            None
-        ),
-        Some(0),
-        "`open` has no `resolve` word, so it restricts nothing"
-    );
-    // `creat` is `open` with its flags fixed, and x86_64-only for the same reason.
-    #[cfg(target_arch = "x86_64")]
-    assert_eq!(
-        open_resolve(
-            std::process::id(),
-            libc::SYS_creat as libc::c_int,
-            &args,
-            None
-        ),
-        Some(0),
-        "nor does `creat`, which is `open` with its flags fixed"
-    );
-    assert_eq!(
-        open_resolve(
-            std::process::id(),
-            libc::SYS_openat as libc::c_int,
-            &args,
-            None
-        ),
-        Some(0),
-        "nor does `openat`"
-    );
-    assert_eq!(
-        open_resolve(
-            std::process::id(),
-            libc::SYS_read as libc::c_int,
-            &args,
-            None
-        ),
-        None,
-        "a syscall that is not an open asks for no walk at all"
-    );
-    let how: [u64; 3] = [libc::O_RDONLY as u64, 0, libc::RESOLVE_NO_SYMLINKS];
-    args[2] = how.as_ptr() as u64;
-    args[3] = std::mem::size_of_val(&how) as u64;
-    assert_eq!(
-        open_resolve(
-            std::process::id(),
-            libc::SYS_openat2 as libc::c_int,
-            &args,
-            None
-        ),
-        Some(libc::RESOLVE_NO_SYMLINKS),
-        "the restriction is the third field of `struct open_how`"
-    );
-    // A `size` short of the third word was read here as a call asking for no restriction, on
-    // the reasoning that the kernel reads a missing tail as zero. It does not: `openat2`
-    // refuses any `size` below the first version of the struct, so such a call never runs — and
-    // a supervisor that answered it with a served descriptor answered for the kernel.
-    for short in [0, 8, 16, OPEN_HOW_VER0 - 1] {
-        args[3] = short;
-        assert_eq!(
-            open_resolve(
-                std::process::id(),
-                libc::SYS_openat2 as libc::c_int,
-                &args,
-                None
-            ),
-            None,
-            "a `size` of {short} is refused by the kernel, so there is no walk to establish"
-        );
-    }
+    assert!(understood(libc::SYS_open) && understood(libc::SYS_creat));
+    assert!(understood(libc::SYS_openat));
+    assert!(!understood(libc::SYS_openat2));
 }
 
 /// An `accept` that fails for want of a resource waits for the shim; one that cannot succeed ends
@@ -1370,6 +1298,190 @@ fn a_silent_handoff_connection_does_not_park_the_accept_loop() {
              the receive rather than polling"
         ),
     }
+}
+
+/// An `openat2` of this process as its supervisor is notified of it: `how` is the memory it points
+/// at, and `size` what it says is there.
+fn notified_openat2(how: &[u64], size: u64) -> libc::seccomp_notif {
+    // SAFETY: a notification is integers only, for which all-zero is a valid value.
+    let mut req: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+    req.pid = std::process::id();
+    req.data.nr = libc::SYS_openat2 as libc::c_int;
+    req.data.args[2] = how.as_ptr() as u64;
+    req.data.args[3] = size;
+    req
+}
+
+/// A call the kernel refuses for what its `struct open_how` says is not answered in its place, with
+/// a descriptor, with a file made for it, or with the absence of the name. One it takes and this
+/// supervisor would not carry out whole is the kernel's too: a caller that asks for a regular file
+/// and nothing else is not handed a pipe.
+///
+/// The kernel is asked each shape on a socket, which it opens for nobody (`ENXIO`), so that what it
+/// refuses is the shape. The supervisor's answer for one is formed from its type alone, and needs
+/// no live notification descriptor.
+#[test]
+fn an_openat2_not_understood_whole_is_left_to_the_kernel() {
+    use std::os::fd::AsRawFd as _;
+    let dir = TmpDir::new();
+    let sock_path = dir.join("probe.sock");
+    let _listener = UnixListener::bind(&sock_path).expect("bind the probe socket");
+    let absent = dir.join("absent");
+    let held = open_probe(dir.path()).expect("the directory");
+
+    let kernels = |how: &[u64], size: u64, name: &std::ffi::CStr| {
+        // SAFETY: a live descriptor, a live NUL-terminated name, and `how` at least `size` long.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                held.as_raw_fd(),
+                name.as_ptr(),
+                how.as_ptr(),
+                size,
+            )
+        };
+        if fd < 0 {
+            return std::io::Error::last_os_error().raw_os_error();
+        }
+        // SAFETY: a fresh descriptor, closed exactly once.
+        unsafe { libc::close(fd as libc::c_int) };
+        None
+    };
+    let served = |req: &libc::seccomp_notif| {
+        let probe = o_path_probe(&sock_path);
+        serve_open(
+            -1,
+            req,
+            libc::AT_FDCWD,
+            sock_path.to_str().expect("utf-8"),
+            Some(probe),
+        )
+    };
+    let made = |req: &libc::seccomp_notif| {
+        let answer = serve_creation(-1, req, libc::AT_FDCWD, absent.to_str().expect("utf-8"));
+        assert!(!absent.exists(), "nothing is left under the name");
+        answer
+    };
+
+    // Longer than any size below, and zero past the three words.
+    let how = |flags: u64, mode: u64| {
+        let mut how = vec![0u64; 1024];
+        (how[0], how[1]) = (flags, mode);
+        how
+    };
+    let whole = OPEN_HOW_VER0;
+    let [creates, o_path] = [libc::O_CREAT | libc::O_WRONLY, libc::O_PATH].map(|f| f as u64);
+    let mut shapes: Vec<(String, Vec<u64>, u64)> = (0..64)
+        .map(|bit| {
+            let flags = 1u64 << bit;
+            let mode = if flags == libc::O_CREAT as u64 {
+                0o644
+            } else {
+                0
+            };
+            (format!("bit {bit}"), how(flags, mode), whole)
+        })
+        .collect();
+    let mut tail = how(0, 0);
+    tail[3] = 1;
+    shapes.extend(
+        [
+            ("a tail of zeros", how(0, 0), whole + 8),
+            ("a tail that says something", tail, whole + 8),
+            ("a tail past a page", how(0, 0), 4096 + 8),
+            ("no whole struct", how(0, 0), whole - 1),
+            (
+                "a directory made",
+                how(creates | libc::O_DIRECTORY as u64, 0o644),
+                whole,
+            ),
+            ("a mode and nothing made", how(0, 0o644), whole),
+            ("a mode past the bits it has", how(creates, 0o10644), whole),
+            (
+                "a file made and not opened",
+                how(o_path | creates, 0),
+                whole,
+            ),
+            (
+                "a file made and not opened, with its mode",
+                how(o_path | creates, 0o644),
+                whole,
+            ),
+            (
+                "a file written and not opened",
+                how(o_path | libc::O_RDWR as u64, 0),
+                whole,
+            ),
+        ]
+        .map(|(what, how, size)| (what.to_string(), how, size)),
+    );
+
+    assert_eq!(kernels(&how(0, 0), whole, c"probe.sock"), Some(libc::ENXIO));
+    let mut refused = 0;
+    for (what, how, size) in &shapes {
+        let req = notified_openat2(how, *size);
+        if let Some(e @ (libc::EINVAL | libc::E2BIG)) = kernels(how, *size, c"probe.sock") {
+            refused += 1;
+            assert!(!served(&req), "{what}: refused with {e}, and served");
+            assert!(
+                match made(&req) {
+                    Creation::Restricted => true,
+                    Creation::Refused(errno) => errno == e,
+                    _ => false,
+                },
+                "{what}: refused with {e}, and not so for a name not there"
+            );
+        }
+    }
+    assert!(refused > 30, "the kernel refuses {refused} shapes");
+
+    // Whatever this kernel says of them: a regular file or nothing (`OPENAT2_REGULAR`), a flag the
+    // servers do not know, and a struct longer than the one they read. None is answered for the
+    // rest of what it asks either, which for a name that is there would be `EEXIST` or `ELOOP`.
+    let regular = 1u64 << 32;
+    let anew = creates | libc::O_EXCL as u64;
+    for (what, how, size) in [
+        ("a regular file or nothing", how(regular, 0), whole),
+        ("the same, made anew", how(regular | anew, 0o644), whole),
+        (
+            "the same, by no link",
+            how(regular | libc::O_NOFOLLOW as u64, 0),
+            whole,
+        ),
+        ("a flag with no name", how(1 << 26, 0), whole),
+        ("a longer struct", how(0, 0), whole + 8),
+    ] {
+        let req = notified_openat2(&how, size);
+        assert!(!served(&req), "{what}");
+        assert!(matches!(made(&req), Creation::Restricted), "{what}");
+    }
+
+    // What is understood is served, so none of the above holds for want of serving any.
+    for flags in [
+        libc::O_RDONLY,
+        libc::O_WRONLY | libc::O_TRUNC | libc::O_NOCTTY,
+        libc::O_RDWR | libc::O_APPEND | libc::O_NONBLOCK | libc::O_ASYNC | libc::O_CLOEXEC,
+        libc::O_RDWR | libc::O_SYNC | libc::O_DIRECT | libc::O_NOATIME,
+        libc::O_NOFOLLOW,
+        libc::O_DIRECTORY,
+    ] {
+        let how = how(flags as u64, 0);
+        assert!(served(&notified_openat2(&how, whole)), "{flags:#o}");
+    }
+    for (flags, mode) in [(creates, 0o644), (anew, 0o7777)] {
+        let how = how(flags, mode);
+        let answer = made(&notified_openat2(&how, whole));
+        assert!(matches!(answer, Creation::Unmade), "{flags:#o}");
+    }
+    let beside = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let how = how(o_path | beside as u64, 0);
+    let answer = made(&notified_openat2(&how, whole));
+    assert!(matches!(answer, Creation::Declined), "nothing to make");
+    // The kernel drops from an `openat` what it does not know, and it is served for the rest.
+    let mut req = notified_openat2(&[], 0);
+    req.data.nr = libc::SYS_openat as libc::c_int;
+    req.data.args[2] = 1 << 23;
+    assert!(served(&req), "an `openat` with a flag the kernel drops");
 }
 
 /// The reader is only half of it: `serve_open` has to act on what it says. A restricted

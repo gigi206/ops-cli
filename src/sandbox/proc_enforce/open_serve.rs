@@ -13,7 +13,7 @@ use super::notify::{
     can_respond_with_fd, handover_refusal, notif_id_valid, notif_of, respond_errno, respond_with_fd,
 };
 use super::open_lens::{ends_on_a_link, errno_describes_the_file};
-use super::target::{open_flags, open_mode, open_resolve};
+use super::target::{open_flags, open_is_understood, open_mode};
 use super::walk::{Last, walk};
 
 /// The character devices whose descriptor belongs to whichever process opened them, by number:
@@ -79,19 +79,43 @@ pub(super) fn serve_open(
     // identity and the cgroup namespace its `cgroup.procs` was opened under.
     //
     // The answer is `CONTINUE`, with the second walk of the path that comes with it: the window a
-    // caller already opens by setting a `resolve` bit on an `openat2`, below, and no wider.
+    // caller already opens by the `openat2` it makes, below, and no wider.
     if matches!(
         crate::storage::fs_magic_of(probe.as_fd()),
         Some(PROC_SUPER_MAGIC | CGROUP_SUPER_MAGIC | CGROUP2_SUPER_MAGIC)
     ) {
         return false;
     }
-    let Some(flags) = open_flags(
-        req.pid,
-        req.data.nr,
-        &req.data.args,
-        notif_of(notif_fd, req.id),
-    ) else {
+    // An `openat2` may ask for what the open made here would leave out ([`open_is_understood`]). The
+    // probe follows symlinks on purpose (a scan that stopped at a link would be walked around with
+    // one `ln -s`), so serving from it would hand a caller that asked for `RESOLVE_NO_SYMLINKS` the
+    // descriptor its own restriction was meant to refuse; and one that asked for a regular file and
+    // nothing else would be handed a pipe. The verdict is unaffected — the lens judged the resolved
+    // target either way, and this is only reached for an open it permitted — but a program inside
+    // the cage that hardened its own opens must not have that hardening quietly removed by being
+    // supervised. So the call is declined here, before any answer is formed from it, and answered
+    // `CONTINUE`, which runs the real `openat2` with its real semantics.
+    //
+    // What that costs, stated because the caller chooses it rather than merely encountering it: a
+    // program in the cage that asks for something costing it nothing -- `RESOLVE_NO_MAGICLINKS` on
+    // a program that opens no magic link, a longer struct whose tail is zero -- routes every one of
+    // its opens back to `CONTINUE`, and with them back to the re-resolution that serving exists to
+    // remove. The verdict still holds: a denied path is denied here, and only a permitted one
+    // reaches this line. What is reachable is the window after an allow, where the path the lens
+    // judged is walked a second time by the kernel and a sibling thread may have moved it.
+    //
+    // Left as it is, with the two alternatives named because neither is free. Refusing instead of
+    // continuing would deny the hardened program the call it was entitled to, punishing the defence
+    // this branch exists to preserve. Serving it properly means a walk that keeps each restriction
+    // the word asks for, at every step, where [`walk`] keeps none. The trigger to write it is a
+    // launch that needs `openat2` opens served rather than continued: until then this is a window
+    // the supervisor narrows for `open`/`openat` and does not narrow for a caller that asks the
+    // kernel for a stricter walk.
+    let notif = notif_of(notif_fd, req.id);
+    if !open_is_understood(req.pid, req.data.nr, &req.data.args, notif) {
+        return false;
+    }
+    let Some(flags) = open_flags(req.pid, req.data.nr, &req.data.args, notif) else {
         return false;
     };
     let flags = flags as libc::c_int;
@@ -104,46 +128,6 @@ pub(super) fn serve_open(
     // and the errno it says so with is its own.
     let created_directory = libc::O_CREAT | libc::O_DIRECTORY;
     if flags & (created_directory | libc::O_PATH) == created_directory {
-        return false;
-    }
-    // An `openat2` may ask for a stricter walk than the one this supervisor performed: the probe
-    // follows symlinks on purpose (a scan that stopped at a link would be walked around with one
-    // `ln -s`), so serving from it would hand a caller that asked for `RESOLVE_NO_SYMLINKS` the
-    // descriptor its own restriction was meant to refuse. The verdict is unaffected — the lens
-    // judged the resolved target either way, and this is only reached for an open it permitted —
-    // but a program inside the cage that hardened its own path walk must not have that hardening
-    // quietly removed by being supervised. So the call is declined here and answered `CONTINUE`,
-    // which runs the real `openat2` with the real `resolve` semantics; it joins the other flags
-    // that cannot be carried onto a descriptor.
-    //
-    // What that costs, stated because the caller chooses it rather than merely encountering it: any
-    // non-zero `resolve` word takes this branch, so a program in the cage that sets a bit costing it
-    // nothing -- `RESOLVE_NO_MAGICLINKS` on a program that opens no magic link -- routes every one
-    // of its opens back to `CONTINUE`, and with them back to the re-resolution that serving exists
-    // to remove. The verdict still holds: a denied path is denied here, and only a permitted one
-    // reaches this line. What is reachable is the window after an allow, where the path the lens
-    // judged is walked a second time by the kernel and a sibling thread may have moved it.
-    //
-    // Left as it is, with the two alternatives named because neither is free. Refusing instead of
-    // continuing would deny the hardened program the call it was entitled to, punishing the defence
-    // this branch exists to preserve. Serving it properly means a walk that keeps each restriction
-    // the word asks for, at every step, where [`walk`] keeps none. The trigger to write it is a
-    // launch that needs `openat2` opens served rather than continued: until then this is a window
-    // the supervisor narrows for `open`/`openat` and does not narrow for a caller that asks the
-    // kernel for a stricter walk.
-    //
-    // `creat(path, mode)` is the third form with no `resolve` word of its own -- it is `open` with
-    // its flags fixed -- and [`open_resolve`] answers `Some(0)` for it alongside the other two.
-    // Without that arm, every `creat` of a file the lens had already examined read as a call whose
-    // restrictions could not be established, fell back to `CONTINUE` and re-ran from its arguments,
-    // which is the window serving exists to close.
-    if open_resolve(
-        req.pid,
-        req.data.nr,
-        &req.data.args,
-        notif_of(notif_fd, req.id),
-    ) != Some(0)
-    {
         return false;
     }
     // The file exists — holding a descriptor on it is the proof — so `O_CREAT|O_EXCL` is precisely
@@ -163,7 +147,7 @@ pub(super) fn serve_open(
     // case this guard exists to catch took the success path and the cage was served the probe —
     // which names the link's target. A program that opened its own log with `O_NOFOLLOW`, the
     // standard defence against having a file swapped for a link, had that defence removed by being
-    // supervised. It is the same rule the `openat2` `resolve` check above states: a program that
+    // supervised. It is the same rule the `openat2` check above states: a program that
     // hardened its own path walk must not have the hardening quietly dropped.
     //
     // Re-walking the path is a second resolution, and the cage may have moved it since. The two
@@ -228,7 +212,7 @@ pub(super) fn serve_open(
     //
     // Told by the device number, so the name it was reached under does not matter. The answer is
     // `CONTINUE`, with the second walk of the path that comes with it: the window a caller already
-    // opens by setting a `resolve` bit on an `openat2`, above, and no wider than that one.
+    // opens by the `openat2` it makes, above, and no wider than that one.
     if !o_path && is_the_openers_device(&meta) {
         return false;
     }
@@ -325,8 +309,8 @@ pub(super) enum Creation {
     /// The file was made, could not be handed over, and has been taken away again, leaving the
     /// name as the open found it. Nothing was answered, and the real syscall has to run.
     Unmade,
-    /// The open asked for a stricter path walk than this supervisor performs. Nothing was made and
-    /// nothing was answered, and the real syscall has to run.
+    /// The open asks for something this supervisor would leave out ([`open_is_understood`]). Nothing
+    /// was made and nothing was answered, and the real syscall has to run.
     Restricted,
     /// Nothing was made, for a reason that is the file's own and not this supervisor's: the errno the
     /// kernel would have given the cage. Nothing was answered.
@@ -345,8 +329,8 @@ pub(super) enum Creation {
 /// Answering `CONTINUE` would be worse than the failure it fixes. Naming a file that is not there is
 /// something a cage can do whenever it likes, so that answer would be a trigger in its hands — and
 /// behind the answer sits the re-resolution a re-pointed path walks through. One open gets it all
-/// the same ([`Creation::Restricted`]): an `openat2` that restricts its own path walk, which only
-/// the kernel performs as asked, and which is left to it when the file is there too.
+/// the same ([`Creation::Restricted`]): an `openat2` that asks for something only the kernel
+/// performs as asked, and which is left to it when the file is there too.
 ///
 /// So the file is made here, in the directory the caller's own walk ends on ([`walk`]), and the
 /// descriptor is handed over. `O_EXCL` is added whether or not the cage
@@ -364,19 +348,17 @@ pub(super) fn serve_creation(
     path: &str,
 ) -> Creation {
     use std::os::unix::io::FromRawFd;
+    // The rule [`serve_open`] states for a file that is there, and it holds as much for one that is
+    // not: the directory below is reached by a walk that follows links and climbs through `..`, so
+    // an `openat2` that forbade either would have its file made exactly where it asked not to go.
+    // Asked first, for the kernel refuses a call it does not take before it looks for the name.
+    let notif = notif_of(notif_fd, req.id);
+    if !open_is_understood(req.pid, req.data.nr, &req.data.args, notif) {
+        return Creation::Restricted;
+    }
     let (Some(flags), Some(mode)) = (
-        open_flags(
-            req.pid,
-            req.data.nr,
-            &req.data.args,
-            notif_of(notif_fd, req.id),
-        ),
-        open_mode(
-            req.pid,
-            req.data.nr,
-            &req.data.args,
-            notif_of(notif_fd, req.id),
-        ),
+        open_flags(req.pid, req.data.nr, &req.data.args, notif),
+        open_mode(req.pid, req.data.nr, &req.data.args, notif),
     ) else {
         return Creation::Declined;
     };
@@ -385,18 +367,6 @@ pub(super) fn serve_creation(
     // with `ENOENT` and makes nothing. Declined, so the probe's `ENOENT` is the answer here too.
     if flags & libc::O_CREAT == 0 || flags & libc::O_PATH != 0 {
         return Creation::Declined;
-    }
-    // The rule [`serve_open`] states for a file that is there, and it holds as much for one that is
-    // not: the directory below is reached by a walk that follows links and climbs through `..`, so
-    // an `openat2` that forbade either would have its file made exactly where it asked not to go.
-    if open_resolve(
-        req.pid,
-        req.data.nr,
-        &req.data.args,
-        notif_of(notif_fd, req.id),
-    ) != Some(0)
-    {
-        return Creation::Restricted;
     }
     // The directory that will hold the name, and the name itself. The separator stays with the
     // directory so that `/x` asks for `/` rather than for the empty string.

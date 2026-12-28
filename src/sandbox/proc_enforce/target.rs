@@ -203,7 +203,7 @@ pub(super) fn read_u64(pid: u32, addr: u64, notif: Option<(libc::c_int, u64)>) -
 ///
 /// `openat2(dirfd, path, how, size)` refuses a `size` below this outright — `EINVAL`, before the
 /// path is looked at — because the struct's first version is already three words long and there is
-/// no shorter one to read. The three readers below therefore treat a short `size` as a call they
+/// no shorter one to read. The readers below therefore treat a short `size` as a call they
 /// cannot establish anything about, rather than reading the words that *are* there: what they would
 /// establish belongs to a syscall that never runs.
 ///
@@ -296,50 +296,61 @@ pub(super) fn open_mode(
     None
 }
 
-/// The `resolve` word of an `openat2`, which names path-walk restrictions the caller wants the
-/// kernel to enforce (`RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`, `RESOLVE_IN_ROOT`,
-/// `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_XDEV`). `Some(0)` for the older forms, which have no such
-/// word and therefore ask for no restriction.
+/// The flags of an `openat2` that an open made in its place carries as they are, or answers for.
 ///
-/// The third word of `struct open_how`, and read for the same reason its siblings are: a caller
-/// that asked for a stricter walk than the supervisor performed must not be handed the result of
-/// the looser one.
+/// `O_TMPFILE` is not one of them, an open that asks for it being the kernel's in every form.
+const CARRIED_FLAGS: libc::c_int = libc::O_ACCMODE
+    | libc::O_CREAT
+    | libc::O_EXCL
+    | libc::O_NOCTTY
+    | libc::O_TRUNC
+    | libc::O_APPEND
+    | libc::O_NONBLOCK
+    | libc::O_SYNC
+    | libc::O_ASYNC
+    | libc::O_DIRECT
+    | libc::O_DIRECTORY
+    | libc::O_NOFOLLOW
+    | libc::O_NOATIME
+    | libc::O_CLOEXEC
+    | libc::O_PATH;
+
+/// The flags an `openat2` may give beside `O_PATH`.
+const WITH_O_PATH: libc::c_int =
+    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+/// Whether an open made in place of this one would leave out nothing it asks for.
 ///
-/// `None` means it could not be established, which — like an unreadable flag word — is a call that
-/// must not be served from a descriptor.
-pub(super) fn open_resolve(
+/// The older forms always qualify: the kernel drops from them what it does not know. An `openat2`
+/// is refused for it, and may ask for what no flag of the older forms says: a stricter walk
+/// (`resolve`), a regular file or nothing (`OPENAT2_REGULAR`), and whatever a later kernel adds,
+/// past the three words of the struct as well. So one qualifies when each of its words is known
+/// here, with a mode where a file may be made and nowhere else, and when it gives no more than
+/// those three words. The rest is for the kernel to carry out, or to refuse: which of the two is
+/// not decided here, where a list of what is valid would be the one of a single version.
+pub(super) fn open_is_understood(
     pid: u32,
     nr: libc::c_int,
     args: &[u64; 6],
     notif: Option<(libc::c_int, u64)>,
-) -> Option<u64> {
-    // Split rather than joined by `||`, because only one half exists on every architecture: see
-    // [`open_flags`]. Both mean the same thing here -- neither call carries a `resolve` word, so
-    // the walk the supervisor performed is the walk the caller asked for.
-    #[cfg(target_arch = "x86_64")]
-    if nr as libc::c_long == libc::SYS_open {
-        return Some(0);
+) -> bool {
+    if nr as libc::c_long != libc::SYS_openat2 {
+        return true;
     }
-    #[cfg(target_arch = "x86_64")]
-    if nr as libc::c_long == libc::SYS_creat {
-        return Some(0);
+    if args[3] != OPEN_HOW_VER0 {
+        return false;
     }
-    if nr as libc::c_long == libc::SYS_openat {
-        return Some(0);
-    }
-    if nr as libc::c_long == libc::SYS_openat2 {
-        // `struct open_how { __u64 flags; __u64 mode; __u64 resolve; }`. A `size` short of the
-        // third word was read here as a call asking for no restriction, on the reasoning that the
-        // kernel reads a missing tail as zero. It does not: `copy_struct_from_user` zero-fills a
-        // struct the *caller* is older than, but `openat2` refuses anything shorter than the first
-        // version outright ([`OPEN_HOW_VER0`]). Answering `Some(0)` therefore served a descriptor
-        // for a syscall that was never going to run, from a `resolve` word nobody had established.
-        if args[3] < OPEN_HOW_VER0 {
-            return None;
-        }
-        return read_u64(pid, args[2].wrapping_add(16), notif);
-    }
-    None
+    let Ok(mem) = open_target_mem(pid, notif) else {
+        return false;
+    };
+    let [flags, mode, resolve] = [0, 8, 16].map(|at| mem.word_at(args[2].wrapping_add(at)));
+    let (Some(flags), Some(mode), Some(0)) = (flags, mode, resolve) else {
+        return false;
+    };
+    let only = |known: libc::c_int| flags & !(known as u64) == 0;
+    let has = |flag: libc::c_int| flags & flag as u64 != 0;
+    let modes = if has(libc::O_CREAT) { 0o7777 } else { 0 };
+    only(CARRIED_FLAGS) && (!has(libc::O_PATH) || only(WITH_O_PATH)) && mode & !modes == 0
 }
 
 /// Read a NUL-terminated path from a parked target's memory at `addr`, as the bytes it is. The

@@ -816,13 +816,15 @@ kernel declines to serve this way prints a warning naming the missing operation,
 session, so a weaker `scan` is something you are told about rather than something you have to infer
 from a kernel version.
 
-The second is `openat2` carrying a non-zero `resolve` word, and it is worth stating plainly because
-it is chosen rather than suffered. Such a call asks the kernel for a **stricter** path walk than the
-supervisor performed: the scan follows symlinks on purpose, since one that stopped at a link would
-be walked around with a single `ln -s`. Handing that descriptor to a caller that asked for
-`RESOLVE_NO_SYMLINKS` would silently remove the hardening that caller asked for, so `sbx` declines
-to serve the open, one that creates its file included, and lets the real syscall run with the real
-`resolve` semantics. The verdict is unaffected, and a refusal still refuses: what returns is the
+The second is an `openat2` that asks for something no `openat` can say, and it is worth stating
+plainly because it is chosen rather than suffered. A non-zero `resolve` word asks the kernel for a
+**stricter** path walk than the supervisor performed: the scan follows symlinks on purpose, since one
+that stopped at a link would be walked around with a single `ln -s`. `OPENAT2_REGULAR` asks for a
+regular file or nothing. Handing the scanned descriptor to a caller that asked for either would
+silently remove the hardening that caller asked for, so `sbx` declines to serve the open, one that
+creates its file included, and lets the real syscall run with its real semantics. It does the same
+with a flag or a longer struct it does not know, which the kernel carries out or refuses as its
+version does. The verdict is unaffected, and a refusal still refuses: what returns is the
 second walk, and with it the swap window this section otherwise closes. A cage reaches it by
 choosing the form of its own system call, which needs no privilege and no race to arrange, and
 unlike the kernel fallback above it is not announced. The scan remains a backstop against a file
@@ -833,7 +835,7 @@ The third is `/dev/tty`. That name is the terminal of **whoever opens it**, so a
 performed would hand the cage the terminal `sbx` was launched from: what you type there, and a way to
 write to it. `sbx` therefore leaves this one open to the cage's own system call, which reaches the
 cage's private terminal in an interactive session and fails with "no such device" where the cage has
-none. The second walk comes with it, as it does for a restricted `openat2`. Two devices a
+none. The second walk comes with it, as it does for the `openat2` above. Two devices a
 [`[devices]`](devices) grant can add are left to the cage in the same way: `/dev/net/tun`, which
 belongs to the network of whoever opens it, and `/dev/fuse`, which belongs to their user namespace.
 
