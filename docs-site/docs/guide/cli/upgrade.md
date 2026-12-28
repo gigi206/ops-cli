@@ -91,8 +91,8 @@ withheld, as at launch, and the global channel is what its cage uses.
   failed, say on an attestation host the egress allowlist refuses) fails its home with
   mise's output, instead of being reported up to date. So does a package, or a tool of the
   project's mise file, whose registry could not be asked what is newest. Each home's line gives the versions
-  it moved between, read from the pool before and after the roll where mise names no move
-  itself, as for a package declared by an alias (`mise:node@lts`).
+  it moved between, read from the pool before and after the roll where mise does not give
+  them itself, as it may not for a package declared by an alias (`mise:node@lts`).
 - `sbx upgrade provision` re-runs the bundle install steps, one cage per app, with
   `SBX_UPGRADE=1` so each step installs whatever its guard would have said. `all` runs
   the same steps without it, leaving each guard to decide, so an agent whose guard

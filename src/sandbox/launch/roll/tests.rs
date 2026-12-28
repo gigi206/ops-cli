@@ -1083,6 +1083,52 @@ fn a_roll_mise_does_not_describe_is_read_off_the_pool_listings() {
     assert!(transition_regression(&pool_moves(&moved, &tokens).unwrap()[0]).is_none());
 }
 
+/// mise prints `(none)` for the version it left when the token names an alias the pin does not
+/// spell. The listing before has that version, and the report gives it; a tool that was not
+/// installed has none, and keeps mise's word.
+#[test]
+fn a_move_mise_gives_no_origin_for_takes_it_from_the_listing() {
+    let said = "\nUpgraded 2 tools:\n  node (none) → 26.15.1\n  npm:demo-cli 3.0.0 → 3.10.3";
+    let tokens = vec!["node@lts".to_string(), "npm:demo-cli".to_string()];
+    let rolled = captured_roll("24.22.3", said, "26.15.1");
+    assert_eq!(
+        roll_transitions(&rolled, &tokens),
+        vec!["node 24.22.3 → 26.15.1", "npm:demo-cli 3.0.0 → 3.10.3"]
+    );
+
+    let first =
+        format!("{MISE_BEFORE_MARKER}\n{{}}\n{said}\n{MISE_STATE_MARKER}\n{{\"ls\":{{}}}}\n");
+    assert_eq!(
+        roll_transitions(&first, &tokens)[0],
+        "node (none) → 26.15.1"
+    );
+}
+
+/// mise says nothing of an alias whose release is already installed: it moves the pin there, and
+/// names the other tools of the same roll only. The report has every pin that moved, each once.
+#[test]
+fn a_move_mise_does_not_name_is_reported_beside_those_it_does() {
+    let tokens = vec!["node@lts".to_string(), "npm:demo-cli".to_string()];
+    let said = "\nUpgraded 1 tool:\n  npm:demo-cli 3.0.0 → 3.10.3";
+    assert_eq!(
+        roll_transitions(&captured_roll("24.22.3", said, "26.15.1"), &tokens),
+        vec!["npm:demo-cli 3.0.0 → 3.10.3", "node 24.22.3 → 26.15.1"]
+    );
+    assert_eq!(
+        roll_transitions(&captured_roll("26.15.1", said, "26.15.1"), &tokens),
+        vec!["npm:demo-cli 3.0.0 → 3.10.3"]
+    );
+    // One mise names by its declared spelling is the tool the listing files without its `core:`.
+    let said = "\nUpgraded 1 tool:\n  core:node 24.22.3 → 26.15.1";
+    assert_eq!(
+        roll_transitions(
+            &captured_roll("24.22.3", said, "26.15.1"),
+            &["core:node@lts".to_string()]
+        ),
+        vec!["core:node 24.22.3 → 26.15.1"]
+    );
+}
+
 /// Output without the listing before, a roll command from before it was added or one cut short,
 /// says nothing about what moved, so the caller keeps what mise said.
 #[test]

@@ -718,13 +718,17 @@ fn wrap_mise_equip_uses_the_global_verb_for_app_packages() {
     );
 
     let script = argv[2].to_string_lossy();
-    assert!(script.contains("'/nix/store/mise/bin/mise' -C / use -g --pin -- \"${@:1:1}\""));
-    assert!(script.contains("shift 1;"));
+    assert!(
+        script.contains("'/nix/store/mise/bin/mise' -C / use -g --pin -- \"${sbx_use[@]}\""),
+        "{script}"
+    );
+    assert!(script.contains("shift 2;"));
     // no data-dir override: the equip runs under the ambient primary
     assert!(!script.contains("MISE_DATA_DIR="));
-    // the token is a positional arg, never in the script
+    // the token is a positional arg, never in the script, and so is its locator
     assert_eq!(argv[4], OsString::from("aqua:example/demo-tool"));
-    assert_eq!(argv[5], OsString::from("demo-app"));
+    assert_eq!(argv[5], OsString::from("aqua:example/demo-tool"));
+    assert_eq!(argv[6], OsString::from("demo-app"));
 }
 
 /// The launch freezes a `mise:` package at its installed version and the roll is what moves it.
@@ -757,10 +761,133 @@ fn a_mise_package_is_pinned_at_equip_and_only_a_bump_roll_moves_it() {
         let cmd = mise_upgrade_cmd(rt, &mise, &bash, &tokens);
         let script = cmd[2].to_string_lossy();
         assert!(
-            script.contains("'/nix/store/mise/bin/mise' -C / upgrade --bump -- \"$@\""),
-            "a pinned tool only advances with --bump: {script}"
+            script
+                .contains("; MISE_PIN=1 '/nix/store/mise/bin/mise' -C / upgrade --bump -- \"$@\""),
+            "a pinned tool only advances with --bump, and to another exact pin: {script}"
         );
     }
+}
+
+/// A stand-in `mise` for one tool, `demo-runtime`, whose alias `lts` names 26 upstream: the pin is
+/// the line of `./config`, the installs are the directories of `./installs`, and every `use` is
+/// recorded in `./uses`. `where` and `current` read the pin as mise does, an alias resolving
+/// upstream. A `use` makes the directory of the global config, as mise's does, and one that
+/// `./refuse` stands in the way of fails without writing the pin.
+const ALIAS_AWARE_MISE: &str = r#"#!/bin/bash
+[ "$1" = -C ] && shift 2
+verb=$1; shift
+while [ "${1#-}" != "$1" ] && [ "$1" != -- ]; do shift; done
+[ "$1" = -- ] && shift
+upstream() { case "$1" in lts|latest|'') echo 26.0.0;; 24) echo 24.9.0;; *) echo "$1";; esac; }
+pin="$(upstream "$(cat config)")"
+case "$verb" in
+use) echo "$*" >> uses; [ ! -e refuse ] || exit 1
+     v=; case "$1" in *@*) v="$(upstream "${1#*@}")";; *) v="$pin";; esac
+     mkdir -p "installs/$v" .config/mise; echo "$v" > config;;
+where) [ -d "installs/$pin" ] || exit 1; echo "/pool/installs/demo-runtime/$pin";;
+current) echo "$pin";;
+esac
+"#;
+
+/// A launch leaves a tool at the version it is pinned to, an alias included: only a roll moves it.
+/// A declaration that changed is applied, one whose equip failed is tried again, and a pin whose
+/// install is gone is resolved afresh.
+#[test]
+fn running_the_equip_script_keeps_the_version_an_alias_is_pinned_to() {
+    let bash = PathBuf::from("/bin/bash");
+    if !bash.is_file() {
+        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+        return;
+    }
+    let dir = crate::testutil::TmpDir::new();
+    let at = |name: &str| dir.path().join(name);
+    crate::testutil::write_executable(&at("mise"), ALIAS_AWARE_MISE);
+    let launch = |token: &str| -> (String, String) {
+        let _ = std::fs::remove_file(at("uses"));
+        let argv = wrap_mise_equip(
+            Path::new("./mise"),
+            &bash,
+            EquipVerb::PinGlobally,
+            &[token.to_string()],
+            Some("./pool"),
+            true,
+            vec![OsString::from("true")],
+        );
+        let out = crate::testutil::in_own_home(&argv, dir.path())
+            .output()
+            .expect("run the generated equip script");
+        assert!(out.status.success(), "the command runs: {out:?}");
+        let read = |name: &str| std::fs::read_to_string(at(name)).unwrap_or_default();
+        (read("uses").trim().into(), read("config").trim().into())
+    };
+    let pin = |version: &str| {
+        std::fs::write(at("config"), version).unwrap();
+        std::fs::create_dir_all(at("installs").join(version)).unwrap();
+    };
+    let says = |asked: &str, pinned: &str| (asked.to_string(), pinned.to_string());
+
+    // The pool is there to be written to, as a real one is.
+    std::fs::create_dir(at("pool")).unwrap();
+
+    // The first launch resolves the declaration. Upstream then moves on, here by the pin going back
+    // to what it was before: the next launch keeps it.
+    std::fs::write(at("config"), "").unwrap();
+    assert_eq!(
+        launch("demo-runtime@lts"),
+        says("demo-runtime@lts", "26.0.0")
+    );
+    pin("24.0.0");
+    for _ in 0..2 {
+        assert_eq!(
+            launch("demo-runtime@lts"),
+            says("demo-runtime@24.0.0", "24.0.0")
+        );
+    }
+
+    // Another declaration is applied, and going back to the first one is a change too.
+    assert_eq!(launch("demo-runtime@24"), says("demo-runtime@24", "24.9.0"));
+    assert_eq!(
+        launch("demo-runtime@24"),
+        says("demo-runtime@24.9.0", "24.9.0")
+    );
+    assert_eq!(
+        launch("demo-runtime@lts"),
+        says("demo-runtime@lts", "26.0.0")
+    );
+
+    // One whose equip failed is not taken for applied: the launch after it asks again.
+    std::fs::write(at("refuse"), "").unwrap();
+    assert_eq!(launch("demo-runtime@24"), says("demo-runtime@24", "26.0.0"));
+    std::fs::remove_file(at("refuse")).unwrap();
+    assert_eq!(launch("demo-runtime@24"), says("demo-runtime@24", "24.9.0"));
+
+    // The options a token carries stay with it, and a tool with no version declared is held too.
+    assert_eq!(
+        launch("demo-runtime[a=b]@lts").0,
+        "demo-runtime[a=b]@lts",
+        "options are part of the declaration"
+    );
+    pin("24.0.0");
+    assert_eq!(
+        launch("demo-runtime[a=b]@lts").0,
+        "demo-runtime[a=b]@24.0.0"
+    );
+    launch("demo-runtime");
+    assert_eq!(
+        launch("demo-runtime"),
+        says("demo-runtime@24.0.0", "24.0.0")
+    );
+
+    // With its install gone, or a pin that is no plain version, the declaration is what is asked.
+    launch("demo-runtime@lts");
+    std::fs::write(at("config"), "23.0.0").unwrap();
+    assert_eq!(launch("demo-runtime@lts").0, "demo-runtime@lts");
+    pin("ref:main");
+    assert_eq!(launch("demo-runtime@lts").0, "demo-runtime@lts");
+
+    // What was declared, options included, stays out of the pool, which other cages may read.
+    assert!(at(".config/mise/.sbx-equipped").is_file());
+    assert_eq!(std::fs::read_dir(at("pool")).unwrap().count(), 0);
 }
 
 /// The scripts a launch wraps its command in are run by these suites on the host, each in a home of

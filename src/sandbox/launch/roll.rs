@@ -416,18 +416,10 @@ pub(crate) fn upgrade_mise_packages(
             failed += 1;
             ok = false;
         } else if code == 0 {
-            // mise names a move only where it rewrote a pin, and says "up to date" only where it
-            // had nothing to do; a tool declared by an alias gets neither. The pool listings taken
-            // around the upgrade then say what moved, if anything did.
-            let mut transitions = mise_transitions(&out);
-            let mut current = mise_up_to_date(&out);
-            if transitions.is_empty()
-                && !current
-                && let Some(moves) = pool_moves(&out, &tokens)
-            {
-                current = moves.is_empty();
-                transitions = moves;
-            }
+            // mise does not say "up to date" of every roll that had nothing to do, one of an alias
+            // for instance: the pool listings, when they are there, tell that no pin moved.
+            let transitions = roll_transitions(&out, &tokens);
+            let current = mise_up_to_date(&out) || pool_moves(&out, &tokens).is_some();
             match transitions.as_slice() {
                 [] if current => {
                     outln!(
@@ -1365,6 +1357,30 @@ pub(super) fn mise_transitions(captured: &str) -> Vec<String> {
         })
         .map(|line| crate::sandbox::sanitize(line.trim()))
         .collect()
+}
+
+/// The moves of a roll: those mise named ([`mise_transitions`]), then those only the pool listings
+/// taken around the upgrade show ([`pool_moves`]).
+///
+/// mise is silent about an alias (`node@lts`) whose release is installed already, although it moves
+/// the pin there. Where it does name such a tool, it prints `(none)` for the version it left when
+/// the pin does not spell the alias, and the listing has that version. A tool that was not
+/// installed has none in either.
+fn roll_transitions(captured: &str, tokens: &[String]) -> Vec<String> {
+    let tool = |line: &str| mise_tool_key(line.split(' ').next().unwrap_or_default());
+    let mut listed = pool_moves(captured, tokens).unwrap_or_default();
+    let mut transitions = mise_transitions(captured);
+    for line in &mut transitions {
+        let Some(at) = listed.iter().position(|moved| tool(moved) == tool(line)) else {
+            continue;
+        };
+        let moved = listed.remove(at);
+        if line.contains(" (none) → ") {
+            *line = moved;
+        }
+    }
+    transitions.extend(listed);
+    transitions
 }
 
 /// The moves a roll made, read from the pool listings taken before and after the upgrade, as

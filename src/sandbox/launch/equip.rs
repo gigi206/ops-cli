@@ -24,11 +24,28 @@ use super::*;
 pub(super) const MISE_EQUIP_VERB: &str = "use -g --pin";
 const MISE_ROLL_FLAG: &str = "--bump";
 
+/// The file that keeps the tokens the last [`EquipVerb::PinGlobally`] equip installed, one per line
+/// as they were declared, quoted for the script. It sits beside the global mise config, whose pins
+/// it is about, and not in the pool: a token's options may hold a credential, and other cages read
+/// a pool (`[apps] read_project_pool`). In a home without that directory the list is not kept, and
+/// each launch hands the tokens over as declared.
+const EQUIPPED_TOKENS: &str = "\"$HOME/.config/mise/.sbx-equipped\"";
+
 /// What an equip script asks mise to do with the tokens it is handed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum EquipVerb<'a> {
     /// `mise use -g --pin` every token ([`MISE_EQUIP_VERB`]): the app's `[packages] mise:` lane,
     /// whose pin lives in the cage's own config and moves only on `sbx upgrade`.
+    ///
+    /// mise resolves an alias (`node@lts`) or `latest` against the newest upstream release each
+    /// time it is handed one, whatever the config pins, and one `latest` has it resolve the other
+    /// tokens of the call that way too. So a token already equipped is handed over at the version
+    /// its pin names, which mise answers from what is installed. Equipped means that the last equip
+    /// that succeeded was given this very token ([`EQUIPPED_TOKENS`]), and that the pinned version
+    /// is installed. A token that is new, or declared differently, is handed over as declared, and
+    /// so is one whose pin is not a plain version, such as `ref:main`. The list of tokens carries
+    /// no version: the pin stays the one place that has it, so a roll, or an agent that updates its
+    /// own tool, moves it there alone.
     PinGlobally,
     /// `mise install` only the tokens no installed version satisfies: the project's lane, the
     /// tools of the project's own mise file.
@@ -127,9 +144,9 @@ pub(super) const MISE_OUTSIDE_PROJECT: &str = "-C /";
 ///
 /// The tokens are written through [`mise_token_display`], as the project's own tools are. These
 /// were held to the mise token grammar when the configuration was read, which admits no character
-/// the sanitizer replaces; one longer than its cap is cut on this line, which only names it, while
-/// the token handed to mise stays whole. The line is safe for the terminal by how it is built
-/// rather than by what its tokens happen to contain.
+/// the sanitizer replaces; one longer than its cap is cut on this line, which only names it as
+/// declared, while mise is handed all of it, at the version it is pinned to. The line is safe for
+/// the terminal by how it is built rather than by what its tokens happen to contain.
 pub(super) fn equip_announcement(tokens: &[String]) -> String {
     format!(
         "sbx: equipping app packages in-cage via mise {MISE_EQUIP_VERB}: {}",
@@ -168,6 +185,11 @@ pub(super) fn equip_announcement(tokens: &[String]) -> String {
 /// which is the whole contract. Measured against a config still saying `latest` (every app before
 /// its first launch on this code): `--bump` behaves exactly as the plain form did, so the change
 /// carries no regression for a pool that has not been pinned yet.
+///
+/// `MISE_PIN` has that rewritten pin be an exact version for every token. Without it `--bump`
+/// writes back the alias of a tool declared by one (`node@lts`), and the config then names whatever
+/// upstream calls so, a version that need not be installed. It is mise's setting rather than the
+/// `--pin` flag of `upgrade`, which a mise older than 2026.11 refuses.
 pub(super) fn mise_upgrade_cmd(
     runtime: binds::Runtime,
     mise: &Path,
@@ -177,7 +199,7 @@ pub(super) fn mise_upgrade_cmd(
     let mise = mise_outside_project(mise);
     let script = format!(
         "set -e; {pin}printf '%s\\n' '{MISE_BEFORE_MARKER}'; {mise} ls --global --json; \
-         {mise} upgrade {MISE_ROLL_FLAG} -- \"$@\"; {report}; printf '{{}}}}\\n'",
+         MISE_PIN=1 {mise} upgrade {MISE_ROLL_FLAG} -- \"$@\"; {report}; printf '{{}}}}\\n'",
         pin = mise_pool_pin(runtime),
         report = mise_ls_report(&mise),
     );
@@ -228,9 +250,10 @@ fn mise_ls_report(mise: &str) -> String {
 
 /// The line [`mise_upgrade_cmd`] prints before the pool listing it takes ahead of the upgrade.
 ///
-/// mise names a version move only when the move rewrites the config's pin. A tool declared by an
-/// alias (`node@lts`) is pinned back to the alias by `--bump`, so a move there prints nothing, and
-/// so does no move at all: the listing before and the one after are what tell the two apart.
+/// mise names a version move only when it installed something, and not always from where: a tool
+/// declared by an alias (`node@lts`) moves from `(none)`, or, when the release the alias names is
+/// installed already, without a line, as does no move at all. The listing before and the one after
+/// are what tell these apart.
 pub(super) const MISE_BEFORE_MARKER: &str = "@@sbx-mise-before@@";
 
 /// The line [`mise_state_cmd`] prints before its JSON document, so the reader finds the document
@@ -406,7 +429,8 @@ fn disabled_mise_tools(env: &[(String, String)]) -> Vec<&str> {
 /// mise on the tokens as `verb` says (its stdout redirected to stderr so a piped command's stdout
 /// stays clean) and then `exec`s the real command — which therefore stays the cage's main process,
 /// leaving an interactive `sbx run`'s pty job control unchanged. [`EquipVerb::PinGlobally`] runs
-/// `mise use -g --pin <tokens>`; [`EquipVerb::InstallMissing`] asks `mise where` about each token
+/// `mise use -g --pin <tokens>`, each at the version it is pinned to when it has one;
+/// [`EquipVerb::InstallMissing`] asks `mise where` about each token
 /// and runs `mise install` on those it does not resolve, and runs no install at all when it
 /// resolves every one, since mise reads an empty list as "the whole config"; the copies of another
 /// cage that do not run here are installed again, and a `mise reshim`
@@ -532,17 +556,34 @@ pub(super) fn wrap_mise_equip(
              done\n"
         )
     };
-    // The spec each token is installed again under, at the version a copy of another cage has.
-    let locators: Vec<String> = match verb {
-        EquipVerb::PinGlobally => Vec::new(),
-        EquipVerb::InstallMissing { .. } => tokens
-            .iter()
-            .map(|token| crate::sandbox::packages::without_version(token))
-            .collect(),
-    };
+    // The spec each token is asked for under, at the version it is pinned to or at the one a copy
+    // of another cage has.
+    let locators: Vec<String> = tokens
+        .iter()
+        .map(|token| crate::sandbox::packages::without_version(token))
+        .collect();
+    let before_locators = n + 3 * m;
     let equip = match verb {
         EquipVerb::PinGlobally => {
-            format!("{data_dir_prefix}{mise} {MISE_EQUIP_VERB} -- \"${{@:1:{n}}}\" 1>&2")
+            // The version is one the cage chose, hence the plain form asked of it, as the repair
+            // above asks it.
+            format!(
+                "sbx_use=(\"${{@:1:{n}}}\"); sbx_was=()\n\
+                 [ -f {EQUIPPED_TOKENS} ] && mapfile -t sbx_was < {EQUIPPED_TOKENS}\n\
+                 for ((sbx_k = 1; sbx_k <= {n}; sbx_k++)); do\n\
+                 sbx_b=$(({before_locators} + sbx_k)); sbx_loc=\"${{!sbx_b}}\"\n\
+                 for sbx_t in \"${{sbx_was[@]}}\"; do [ \"$sbx_t\" = \"${{!sbx_k}}\" ] || continue\n\
+                 {mise} where -- \"$sbx_loc\" > /dev/null 2>&1 || break\n\
+                 sbx_v=\"$({mise} current -- \"$sbx_loc\" 2>/dev/null)\"\n\
+                 case \"$sbx_v\" in ''|*[!0-9A-Za-z._+-]*) ;; *) sbx_use[sbx_k - 1]=\"$sbx_loc@$sbx_v\";; esac\n\
+                 break\n\
+                 done\n\
+                 done\n\
+                 if {mise} {MISE_EQUIP_VERB} -- \"${{sbx_use[@]}}\" 1>&2; then\n\
+                 [ \"${{sbx_was[*]}}\" = \"${{*:1:{n}}}\" ] || {{ printf '%s\\n' \"${{@:1:{n}}}\" > {EQUIPPED_TOKENS}; }} 2>/dev/null\n\
+                 fi",
+                mise = format_args!("{data_dir_prefix}{mise}"),
+            )
         }
         EquipVerb::InstallMissing {
             suggest_project_pool,
@@ -579,7 +620,6 @@ pub(super) fn wrap_mise_equip(
                  if [ \"${{#sbx_own[@]}}\" -gt 0 ]; then echo {note} 1>&2; \
                  {mise} install --force -- \"${{sbx_own[@]}}\" 1>&2; fi\n\
                  {links}{mise} reshim 1>&2",
-                before_locators = n + 3 * m,
                 mise = format_args!("{data_dir_prefix}{mise}"),
                 note = shell_quote(OWN_COPY_NOTE),
                 links = relative_pool_links(env_bin),
@@ -588,7 +628,7 @@ pub(super) fn wrap_mise_equip(
     };
     let script = format!(
         "{repair}{equip}; shift {shifted}; {exec}",
-        shifted = n + 3 * m + locators.len(),
+        shifted = before_locators + n,
         exec = crate::sandbox::binds::EXEC_COMMAND,
     );
     let mut out = vec![
@@ -596,8 +636,8 @@ pub(super) fn wrap_mise_equip(
         OsString::from("-c"),
         OsString::from(script),
         // `$0` — a label; the tokens are `$1..$n`, then one `(locator, key, display name)`
-        // triple per repaired `pipx:` token, then the project lane's locators, one per token; the
-        // command is what remains after `shift`.
+        // triple per repaired `pipx:` token, then the locators, one per token; the command is what
+        // remains after `shift`.
         OsString::from("sbx-mise-equip"),
     ];
     out.extend(tokens.iter().map(OsString::from));

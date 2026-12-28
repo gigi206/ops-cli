@@ -154,6 +154,11 @@ one is published, with nothing about the cage having changed.
 [`sbx upgrade mise`](../housekeeping/upgrade) is the other half of the pair: it advances the pin
 when you ask it to, and only then.
 
+That holds for a version that moves upstream too: a package declared as `mise:node@lts` or
+`mise:npm:some-cli@latest` stays at the version it is pinned to, and a launch does not ask what
+the alias names today. **Editing the declaration is the exception**: the next launch applies the
+new one, so changing `@lts` to `@22` installs a release of 22, and pins that.
+
 **The pin covers the tools the profile declares today.** A launch rewrites the entry for
 each tool it equips and leaves every other line of that config alone, including one an
 earlier version of the profile wrote. A tool you have since removed from `[packages]` (or
