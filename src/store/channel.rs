@@ -14,7 +14,6 @@ use super::layout::{Layout, ensure};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// The default nixpkgs source sbx tracks — a rolling-release branch, like a
 /// rolling-distro base. The *source* is a constant; the concrete *revision* it
@@ -696,7 +695,12 @@ fn resolve_source_rev(
     if let Some(rev) = valid_revision(source) {
         return Ok(rev);
     }
-    resolve_channel_rev(nix, &format!("{NIXPKGS_FLAKE_PREFIX}{source}"), fresh)
+    resolve_channel_rev(
+        nix,
+        layout,
+        &format!("{NIXPKGS_FLAKE_PREFIX}{source}"),
+        fresh,
+    )
 }
 
 /// Read a source-aware lock as `(source, revision)`. The format is two lines —
@@ -865,9 +869,15 @@ pub(crate) struct LockWriter {
 }
 
 /// Resolve a channel reference to its current locked revision via
-/// `nix flake metadata`, so provisioning can pin that exact revision.
-fn resolve_channel_rev(nix: &Path, channel: &str, fresh: bool) -> io::Result<String> {
-    let mut cmd = Command::new(nix);
+/// `nix flake metadata`, so provisioning can pin that exact revision. nix copies the channel's
+/// source into the store it is given, the user-owned one, where the build of the base finds it.
+fn resolve_channel_rev(
+    nix: &Path,
+    layout: &Layout,
+    channel: &str,
+    fresh: bool,
+) -> io::Result<String> {
+    let mut cmd = super::flake_ref_command(nix, layout);
     cmd.env("NO_COLOR", "1")
         .args(["--extra-experimental-features", "nix-command flakes"])
         .args(["flake", "metadata"]);
@@ -1083,8 +1093,9 @@ mod tests {
         let nix = tmp.path().join("nix");
         write_script(&nix, &failing_with(HOSTILE_STDERR));
         let channel = "github:NixOS/nixpkgs/nixos-unstable";
+        let layout = Layout::under(&tmp.join("sbx"));
         let err = crate::testutil::result_past_etxtbsy("nix", || {
-            resolve_channel_rev(&nix, channel, true)
+            resolve_channel_rev(&nix, &layout, channel, true)
         })
         .expect_err("a nix that exits 1 fails the resolution");
         assert_eq!(
@@ -1107,8 +1118,10 @@ mod tests {
         let channel = "github:NixOS/nixpkgs/nixos-unstable";
         let answer = format!("Revision:     {OTHER_REV}\n");
         let asked = || std::fs::read_to_string(tmp.path().join("argv")).unwrap();
-        let resolved =
-            |fresh| result_past_etxtbsy("nix", || resolve_channel_rev(&nix, channel, fresh));
+        let layout = Layout::under(&tmp.join("sbx"));
+        let resolved = |fresh| {
+            result_past_etxtbsy("nix", || resolve_channel_rev(&nix, &layout, channel, fresh))
+        };
 
         write_script(&nix, &answering(&answer, CACHED_ANSWER_STDERR));
         assert_eq!(
@@ -1135,7 +1148,6 @@ mod tests {
         );
 
         write_script(&nix, &answering(&answer, CACHED_ANSWER_STDERR));
-        let layout = Layout::under(&tmp.join("sbx"));
         std::fs::create_dir_all(layout.data_dir()).unwrap();
         let lock = global_lock_path(&layout);
         std::fs::write(&lock, format!("nixos-unstable\n{REV}\n")).unwrap();
@@ -1146,6 +1158,40 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&lock).unwrap(),
             format!("nixos-unstable\n{REV}\n")
+        );
+    }
+
+    /// The channel's source is fetched into the user-owned store, as every other nix call's is. A
+    /// call that names no store fills the host's own, where `sbx store` does not count the copy and
+    /// `sbx gc` does not free it, and the build of the base then makes a second one in sbx's. It
+    /// runs in `/`, for the reason [`flake_ref_command`](crate::store::flake_ref_command) gives.
+    #[test]
+    fn a_channel_is_resolved_in_the_user_owned_store() {
+        let tmp = TmpDir::new();
+        let nix = tmp.path().join("nix");
+        crate::testutil::write_script(
+            &nix,
+            &format!(
+                "at=$(dirname \"$0\")\nprintf '%s\\n' \"$@\" > \"$at/argv\"\n\
+                 printf '%s|%s' \"${{NIX_REMOTE-unset}}\" \"$PWD\" > \"$at/ran\"\n\
+                 printf 'Revision:     {REV}\\n'"
+            ),
+        );
+        let layout = Layout::under(&tmp.join("sbx"));
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let resolved = crate::testutil::result_past_etxtbsy("nix", || {
+            LockTarget::global(&layout, None).resolve(&nix, &layout)
+        })
+        .expect("the stand-in answers");
+        assert_eq!(resolved, format!("{NIXPKGS_FLAKE_PREFIX}{REV}"));
+
+        let argv = std::fs::read_to_string(tmp.join("argv")).unwrap();
+        let store = format!("--store\n{}\n", layout.store_dir().display());
+        assert!(argv.starts_with(&store), "{argv}");
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("ran")).unwrap(),
+            "|/",
+            "the daemon is off, and nix runs in the root directory"
         );
     }
 
@@ -1165,7 +1211,8 @@ mod tests {
         );
         // Run once past the `ETXTBSY` a freshly written stand-in can meet, which the witness would
         // read as a request that failed.
-        crate::testutil::result_past_etxtbsy("nix", || Command::new(&nix).output()).unwrap();
+        crate::testutil::result_past_etxtbsy("nix", || std::process::Command::new(&nix).output())
+            .unwrap();
         let layout = Layout::under(&tmp.join("sbx"));
         assert_eq!(
             reachability(&nix, &layout, REV, false),
