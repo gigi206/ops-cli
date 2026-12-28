@@ -222,6 +222,63 @@ fn a_mise_shim_is_never_the_sandbox_engine() {
     }
 }
 
+/// A `bwrap` a `PATH` entry of the current project holds is not the engine, whether the entry is a
+/// directory there or a link there that leads out: the next one is, and the one passed over is named
+/// with the reason.
+///
+/// Nothing is run: the engine's check takes a program on its owner and its mode.
+#[test]
+fn a_program_of_the_current_project_is_never_the_sandbox_engine() {
+    if cfg!(feature = "bundled-bwrap") {
+        return;
+    }
+    let data = TmpDir::new("dr");
+    let project = TmpDir::new("dr-proj");
+    let tools = TmpDir::new("dr-tools");
+    for dir in [project.path().join(".direnv"), tools.path().to_path_buf()] {
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+    }
+    std::os::unix::fs::symlink(tools.path(), project.path().join(".venv")).unwrap();
+    let next = tools.path().join("sound/bwrap");
+    std::fs::create_dir(tools.path().join("sound")).unwrap();
+    for bwrap in [
+        &project.path().join(".direnv/bin/bwrap"),
+        &tools.path().join("bin/bwrap"),
+        &next,
+    ] {
+        common::write_executable(bwrap, "#!/bin/sh\nexit 0\n");
+    }
+    for (entry, why) in [
+        (".direnv/bin", "it lies in the project"),
+        (".venv/bin", "the way to it goes through the project"),
+    ] {
+        let entry = project.path().join(entry);
+        let path = std::env::join_paths([&entry, &tools.path().join("sound")]).unwrap();
+        let out = sbx()
+            .arg("doctor")
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .env_remove("SBX_BWRAP_BIN")
+            .env("PATH", path)
+            .output()
+            .expect("spawn sbx doctor");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let engine = the_check(&stdout, "bubblewrap");
+        assert!(
+            engine.text.contains(&next.display().to_string()),
+            "the program outside the project is the engine: {stdout}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "`{}` on your PATH is not used: {why}",
+                entry.join("bwrap").display()
+            )),
+            "{stderr}"
+        );
+    }
+}
+
 #[test]
 fn doctor_proves_the_boundary_by_a_real_launch_where_supported() {
     // Where the host can actually sandbox, doctor decides the security boundary

@@ -344,8 +344,9 @@ limits decide how far to lean on it:
 on your `PATH`, and an entry of it that lies in the project, a `<project>/.venv/bin` an
 activated environment or a `direnv` put in front of `/usr/bin`, or a link leading there, is
 left out of the search with a warning naming the program it passed over: the cage writes that
-directory, so what is there is whatever a session left. An `SSH_ASKPASS` naming a file in the
-project is refused the same way. Launched with your home as the project, that leaves out
+directory, so what is there is whatever a session left. A link in the project that leads out of
+it is left out too, since the cage chooses where it leads. An `SSH_ASKPASS` that lies in the
+project, or is reached through it, is refused the same way. Launched with your home as the project, that leaves out
 `~/.local/bin` and a single-user nix's `~/.nix-profile/bin` too, which the cage then writes; a
 read-write [bind](../configuration/binds) is written by the cage as well and is not weighed by
 this search, so do not put one on your `PATH`. A project at `/` is the exception: the cage writes

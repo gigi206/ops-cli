@@ -62,12 +62,6 @@ pub(crate) fn untrusted_tree() -> Option<PathBuf> {
     cwd.parent().is_some().then_some(cwd)
 }
 
-/// Whether `p` lies in `tree`, read through every link on the way to it: a `PATH` entry that is a
-/// link into the project is the project.
-pub(crate) fn lies_in(tree: &Path, p: &Path) -> bool {
-    crate::trust::canonicalize_existing_prefix(p).starts_with(tree)
-}
-
 /// Say, once per program, each executable `name` the search leaves out because it lies in
 /// `untrusted`: without a word, a program found only there would read as not installed.
 fn say_left_out(name: &str, dirs: impl Iterator<Item = PathBuf>, untrusted: Option<&Path>) {
@@ -75,7 +69,7 @@ fn say_left_out(name: &str, dirs: impl Iterator<Item = PathBuf>, untrusted: Opti
     static SAID: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
     let Some(tree) = untrusted else { return };
     for found in candidates(name, dirs, None).filter(|c| is_executable(c)) {
-        if !in_project(tree, &found) {
+        if !crate::trust::in_project(tree, &found) {
             continue;
         }
         // Claimed under the lock and said after it: the lock is for the set of programs already
@@ -88,7 +82,9 @@ fn say_left_out(name: &str, dirs: impl Iterator<Item = PathBuf>, untrusted: Opti
             said.push(found.clone());
         }
         let target = crate::trust::canonicalize_existing_prefix(&found);
-        let lies = if target == found {
+        let lies = if !target.starts_with(tree) {
+            String::from("the way to it goes through the project")
+        } else if target == found {
             String::from("it lies in the project")
         } else {
             format!(
@@ -123,9 +119,10 @@ fn say_left_out(name: &str, dirs: impl Iterator<Item = PathBuf>, untrusted: Opti
 /// An absolute entry in `untrusted`, the project, is dropped for the same reason: the cage writes
 /// the project, so a `<project>/.venv/bin` an activated environment or a `direnv` put in front of
 /// `/usr/bin` holds whatever a session left there, and the ownership check is satisfied by what it
-/// holds. Read through links, so an entry linking into the project counts as the project. A
-/// read-write bind is written by the cage too and is not weighed here: `PATH` lookups do not know
-/// the binds.
+/// holds. Read through links ([`crate::trust::in_project`]), so an entry linking into the project
+/// counts as the project, and so does one the way to which passes through it: a `.venv` the cage
+/// makes a link leads wherever the cage chose, its own home included. A read-write bind is written
+/// by the cage too and is not weighed here: `PATH` lookups do not know the binds.
 ///
 /// And `name` must be a bare file name. One holding a `/` is not a `PATH` lookup at all —
 /// `dir.join("/bin/sh")` is `/bin/sh` whatever `dir` is, and `dir.join("../x")` leaves it — so it
@@ -140,7 +137,7 @@ fn candidates<'a>(
     searched_dirs(dirs, untrusted)
         .filter(move |_| bare)
         .map(move |dir| dir.join(name))
-        .filter(move |cand| !untrusted.is_some_and(|tree| in_project(tree, cand)))
+        .filter(move |cand| !untrusted.is_some_and(|tree| crate::trust::in_project(tree, cand)))
 }
 
 /// The `PATH` entries a search reads, in order: the absolute ones outside `untrusted`. The rule
@@ -149,7 +146,9 @@ fn searched_dirs<'a>(
     dirs: impl Iterator<Item = PathBuf> + 'a,
     untrusted: Option<&'a Path>,
 ) -> impl Iterator<Item = PathBuf> + 'a {
-    dirs.filter(move |dir| dir.is_absolute() && !untrusted.is_some_and(|tree| lies_in(tree, dir)))
+    dirs.filter(move |dir| {
+        dir.is_absolute() && !untrusted.is_some_and(|tree| crate::trust::in_project(tree, dir))
+    })
 }
 
 /// `$PATH` reduced to the entries [`find_on_path`] searches, for a shell that resolves a program
@@ -172,12 +171,6 @@ fn searched_path_in(path: &std::ffi::OsStr, untrusted: Option<&Path>) -> std::ff
     // An entry `split_paths` produced holds no separator, so this does not fail. Were it to, the
     // empty value is the one [`searched_path`] says a caller must refuse.
     std::env::join_paths(searched_dirs(std::env::split_paths(path), untrusted)).unwrap_or_default()
-}
-
-/// Whether the candidate `cand` is the project's: its directory lies there, or it is a link whose
-/// target does — a `~/bin/nix` linking to a build in the project is that build.
-fn in_project(tree: &Path, cand: &Path) -> bool {
-    cand.parent().is_some_and(|dir| lies_in(tree, dir)) || lies_in(tree, cand)
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -263,6 +256,71 @@ mod tests {
                 "{name} linked from outside to the project"
             );
         }
+    }
+
+    /// Where a path ends does not say who chose it: the cage writes the project, so a link there
+    /// leads wherever the cage pointed it, outside the project included. An entry spelled in the
+    /// project, one that reaches the link from outside, one that spells the project through a
+    /// linked parent, and a program linked through it are each left out.
+    #[test]
+    fn a_path_entry_the_project_leads_out_of_is_not_searched() {
+        let tmp = TmpDir::new();
+        let root = tmp.path().canonicalize().unwrap();
+        let project = root.join("proj");
+        let system = root.join("usr/bin");
+        let elsewhere = root.join("elsewhere");
+        let home_bin = root.join("home-bin");
+        for dir in [&project, &system, &elsewhere.join("bin"), &home_bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_exec(&system.join("nix"));
+        write_exec(&elsewhere.join("bin/nix"));
+        let link = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at);
+        link(&elsewhere, &project.join(".venv")).unwrap();
+        link(&project.join(".venv/bin"), &root.join("linked-bin")).unwrap();
+        link(&root, &root.join("alias")).unwrap();
+        link(&project.join(".venv/bin/nix"), &home_bin.join("nix")).unwrap();
+
+        for first in [
+            project.join(".venv/bin"),
+            root.join("linked-bin"),
+            root.join("alias/proj/.venv/bin"),
+        ] {
+            let path = std::env::join_paths([&first, &system]).unwrap();
+            assert_eq!(
+                std::env::split_paths(&searched_path_in(&path, Some(&project))).collect::<Vec<_>>(),
+                vec![system.clone()],
+                "the entries a shell is given: {}",
+                first.display()
+            );
+        }
+        for first in [
+            project.join(".venv/bin"),
+            root.join("linked-bin"),
+            root.join("alias/proj/.venv/bin"),
+            home_bin,
+        ] {
+            let dirs = || [first.clone(), system.clone()].into_iter();
+            assert_eq!(
+                find_in_dirs("nix", dirs(), Some(&project)),
+                Some(system.join("nix")),
+                "through {}",
+                first.display()
+            );
+            assert_eq!(
+                find_all_in_dirs("nix", dirs(), Some(&project)),
+                vec![system.join("nix")]
+            );
+        }
+        // The directory the link leads to is not the project's own: named outright, it is searched.
+        assert_eq!(
+            find_in_dirs(
+                "nix",
+                std::iter::once(elsewhere.join("bin")),
+                Some(&project)
+            ),
+            Some(elsewhere.join("bin/nix"))
+        );
     }
 
     fn write_exec(path: &Path) {

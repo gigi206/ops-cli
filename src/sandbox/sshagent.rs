@@ -291,12 +291,12 @@ impl Confirmer {
         // writes, is whatever a session left there, and its exit status approves a signature, so
         // it is refused, said, and the search goes on.
         if let Some(path) = from_env.filter(|p| p.is_file()) {
-            if !untrusted.is_some_and(|tree| crate::pathfind::lies_in(tree, &path)) {
+            if !untrusted.is_some_and(|tree| crate::trust::in_project(tree, &path)) {
                 return Some(path);
             }
             crate::diag::warn(&format!(
-                "SSH_ASKPASS names `{}`, which lies in the project, where the cage writes: it is \
-                 not used to confirm a signature",
+                "SSH_ASKPASS names `{}`, which lies in the project or is reached through it, where \
+                 the cage writes: it is not used to confirm a signature",
                 crate::sandbox::sanitize(&path.display().to_string())
             ));
         }
@@ -1963,8 +1963,8 @@ mod tests {
         );
     }
 
-    /// An `$SSH_ASKPASS` that lies in the project is refused, its exit status approving a signature
-    /// whatever a session left in the file; one outside it is taken as before.
+    /// An `$SSH_ASKPASS` that lies in the project, or is reached through it, is refused, its exit
+    /// status approving a signature whatever a session left in the file; one outside it is taken.
     #[test]
     fn an_askpass_in_the_project_is_not_used() {
         let tmp = crate::testutil::TmpDir::new();
@@ -1976,11 +1976,19 @@ mod tests {
         for helper in [&planted, &outside] {
             std::fs::write(helper, b"#!/bin/sh\nexit 0\n").unwrap();
         }
-        assert_eq!(
-            Confirmer::search(Some(planted), &[], &[], Some(&project)),
-            None,
-            "the planted helper is refused, and there is no other"
-        );
+        // A link in the project leads wherever the cage pointed it, and one outside may go through.
+        let leads_out = project.join("askpass");
+        std::os::unix::fs::symlink(&outside, &leads_out).unwrap();
+        let through = root.join("askpass");
+        std::os::unix::fs::symlink(&leads_out, &through).unwrap();
+        for refused in [planted, leads_out, through] {
+            assert_eq!(
+                Confirmer::search(Some(refused.clone()), &[], &[], Some(&project)),
+                None,
+                "{} is refused, and there is no other",
+                refused.display()
+            );
+        }
         assert_eq!(
             Confirmer::search(Some(outside.clone()), &[], &[], Some(&project)),
             Some(outside)
