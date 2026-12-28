@@ -279,6 +279,47 @@ fn a_program_of_the_current_project_is_never_the_sandbox_engine() {
     }
 }
 
+/// A program sbx starts on the host is given the `PATH` sbx itself searches. `nix` looks its `git`
+/// up there and `sops` its `gpg`, so an entry of the project left in it, or an empty one, which is
+/// the working directory, would have them run what a session wrote.
+///
+/// Read through `git`, which `doctor` asks one setting: the stand-in writes down what it was given.
+#[test]
+fn a_program_started_on_the_host_is_given_no_path_entry_of_the_project() {
+    let data = TmpDir::new("dr");
+    let project = TmpDir::new("dr-proj");
+    let tools = TmpDir::new("dr-tools");
+    let venv = project.path().join(".venv/bin");
+    let bin = tools.path().join("bin");
+    std::fs::create_dir_all(&venv).unwrap();
+    std::fs::create_dir(&bin).unwrap();
+    let seen = tools.path().join("seen");
+    common::write_executable(
+        &bin.join("git"),
+        &format!("#!/bin/sh\nprintf %s \"$PATH\" > {}\n", common::sh(&seen)),
+    );
+    let path = [
+        venv.as_path(),
+        std::path::Path::new(""),
+        std::path::Path::new("bin"),
+        &bin,
+        std::path::Path::new("/usr/bin"),
+    ];
+    sbx()
+        .arg("doctor")
+        .current_dir(project.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .output()
+        .expect("spawn sbx doctor");
+    let given = std::fs::read_to_string(&seen).expect("doctor asks `git` its setting");
+    assert_eq!(
+        given,
+        format!("{}:/usr/bin", bin.display()),
+        "the entries of the project are not handed on"
+    );
+}
+
 #[test]
 fn doctor_proves_the_boundary_by_a_real_launch_where_supported() {
     // Where the host can actually sandbox, doctor decides the security boundary

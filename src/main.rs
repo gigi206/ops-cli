@@ -126,6 +126,8 @@ fn run() -> ExitCode {
         .is_some_and(|c| c.as_encoded_bytes().starts_with(b"__"))
     {
         close_inherited_descriptors();
+        // SAFETY: nothing has started a thread yet.
+        unsafe { pathfind::narrow_path() };
     }
     let rest: Vec<OsString> = args.collect();
     let name = match cmd.as_deref().and_then(|s| s.to_str()) {

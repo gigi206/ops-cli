@@ -7334,6 +7334,40 @@ fn config_edit_does_not_find_the_editor_in_the_project() {
     );
 }
 
+/// A `PATH` that names nothing outside the project is taken away from the editor, not handed on
+/// empty: an empty `PATH` is one empty entry, the working directory, where the editor would find the
+/// programs it runs. Without the variable `sh` searches the system's own directories.
+#[test]
+fn config_edit_hands_the_editor_no_path_that_reads_the_project() {
+    let fx = Project::new("cfg");
+    fx.write_project("nixpkgs = \"nixos-23.11\"\n");
+    let bin = fx.proj.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = fx.scratch().join("marker");
+    let editor = fx.scratch().join("editor");
+    common::write_executable(
+        &editor,
+        "#!/bin/sh\nprintf %s \"$PATH\" > \"$SBX_TEST_MARKER\"\n",
+    );
+    for path in [std::ffi::OsStr::new(""), bin.as_os_str()] {
+        let out = fx
+            .cmd(&["config", "edit"])
+            .env_remove("VISUAL")
+            .env("EDITOR", &editor)
+            .env("PATH", path)
+            .env("SBX_TEST_MARKER", &marker)
+            .output()
+            .expect("spawn sbx");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let given = std::fs::read_to_string(&marker).expect(&stderr);
+        std::fs::remove_file(&marker).unwrap();
+        assert!(
+            !given.is_empty() && !given.contains(&*bin.to_string_lossy()),
+            "given `{given}` from {path:?}"
+        );
+    }
+}
+
 /// An editor command line reaches `sh` as the bytes it holds. A lossy conversion turned a byte no
 /// encoding renders into `U+FFFD`, so `sh` ran a program other than the one named, or reported a
 /// file that exists as not found.

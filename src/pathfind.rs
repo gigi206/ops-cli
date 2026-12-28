@@ -8,9 +8,49 @@
 
 use std::path::{Path, PathBuf};
 
+/// The `PATH` sbx was started with, held by [`narrow_path`] when it takes entries out of the
+/// process's own.
+static GIVEN: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+
+/// The `PATH` a search reads: the one sbx was started with, so a program the process's own no
+/// longer names is still told apart from one that is not installed.
+fn given_path() -> Option<std::ffi::OsString> {
+    GIVEN.get().cloned().or_else(|| std::env::var_os("PATH"))
+}
+
+/// Take out of this process's own `PATH` the entries no search here reads ([`searched_path`]), so
+/// the programs sbx starts on the host are not given them either.
+///
+/// Choosing the program is half of it: `nix` looks its `git` up on `PATH`, `sops` its `gpg`, `git`
+/// its `ssh`, and each reads every entry, the project's and the empty one included. Done once
+/// rather than at each launch, since a launch that forgot would say nothing.
+///
+/// Says nothing itself: a search names what it leaves out, when it leaves it out.
+///
+/// # Safety
+///
+/// Changes the environment, so no other thread may be running.
+pub(crate) unsafe fn narrow_path() {
+    let Some(path) = std::env::var_os("PATH") else {
+        return;
+    };
+    let kept = searched_path_in(&path, untrusted_tree().as_deref());
+    if kept.is_empty() {
+        // An empty `PATH` is one empty entry, the working directory; without the variable a
+        // program searches the system's own directories.
+        // SAFETY: the caller is the only thread.
+        unsafe { std::env::remove_var("PATH") };
+    } else if kept != path {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("PATH", &kept) };
+    }
+    // Set by this function alone, which runs once.
+    let _ = GIVEN.set(path);
+}
+
 /// Search `$PATH` for an executable file with the given name, returning the first match.
 pub(crate) fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+    let path = given_path()?;
     let tree = untrusted_tree();
     say_left_out(name, std::env::split_paths(&path), tree.as_deref());
     find_in_dirs(name, std::env::split_paths(&path), tree.as_deref())
@@ -33,7 +73,7 @@ pub(crate) fn find_in_dirs(
 /// a world-writable `nix`/`bwrap` in an early `PATH` directory then does not shadow the
 /// legitimate engine further down.
 pub(crate) fn find_all_on_path(name: &str) -> Vec<PathBuf> {
-    let Some(path) = std::env::var_os("PATH") else {
+    let Some(path) = given_path() else {
         return Vec::new();
     };
     let tree = untrusted_tree();
@@ -160,7 +200,7 @@ fn searched_dirs<'a>(
 /// is still followed, where [`find_on_path`] refuses it, since a shell resolves a name and not
 /// where it leads.
 pub(crate) fn searched_path() -> std::ffi::OsString {
-    let Some(path) = std::env::var_os("PATH") else {
+    let Some(path) = given_path() else {
         return std::ffi::OsString::new();
     };
     searched_path_in(&path, untrusted_tree().as_deref())
