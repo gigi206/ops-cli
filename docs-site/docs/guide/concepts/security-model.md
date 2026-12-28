@@ -348,11 +348,23 @@ directory, so what is there is whatever a session left. A link in the project th
 it is left out too, since the cage chooses where it leads. An `SSH_ASKPASS` that lies in the
 project, or is reached through it, is refused the same way. The programs `sbx` starts are given
 the `PATH` without those entries, so the `git` that nix looks up is not the project's either.
-Launched with your home as the project, that leaves out `~/.local/bin` and a single-user nix's
-`~/.nix-profile/bin` too, which the cage then writes; a read-write
-[bind](../configuration/binds) is written by the cage as well and is not weighed by this search,
-so do not put one on your `PATH`. A project at `/` is the exception: the cage writes everything
-there, and leaving out every program would protect nothing.
+
+The same holds of every project `sbx` was launched in before, wherever you run it from: a
+`~/src/tools/bin` your shell profile puts on `PATH` is left out once a session ran in
+`~/src/tools`. The warning names the project. Install the program elsewhere, or have `sbx` forget
+the project with `sbx projects rm`, once you have checked what is there.
+
+What this does not cover:
+
+- Launched with your home as the project, `sbx` leaves out `~/.local/bin` and a single-user nix's
+  `~/.nix-profile/bin` too, which the cage then writes. Run from elsewhere later, it searches them
+  again: a session that could write your home could have changed your shell's own startup files.
+- A read-write [bind](../configuration/binds) is written by the cage as well and is not weighed by
+  this search, so do not put one on your `PATH`.
+- The projects are listed in the store. When it lies on a [volume](../cli/storage) that is
+  not mounted yet, the first command after a reboot does not know of them.
+- A project at `/` is the exception: the cage writes everything there, and leaving out every
+  program would protect nothing.
 
 **The git carrier is closed by default.** A git hook is the one entry in the table above
 that no legitimate agent task needs to write, and the feed does not show it. So

@@ -272,7 +272,7 @@ impl Confirmer {
             from_env,
             ASKPASS_NAMES,
             ASKPASS_PATHS,
-            crate::pathfind::untrusted_tree().as_deref(),
+            &crate::pathfind::CageWritten::now(),
         )
     }
 
@@ -282,12 +282,12 @@ impl Confirmer {
         from_env: Option<PathBuf>,
         names: &[&str],
         paths: &[&str],
-        untrusted: Option<&Path>,
+        written: &crate::pathfind::CageWritten,
     ) -> Option<PathBuf> {
         // An `$SSH_ASKPASS` naming nothing is not taken on trust: a helper that cannot start would
         // fail every confirmation, and the fall-through to a real one keeps a stale variable from
         // turning the feature off in practice. Setting the variable means being this user, but
-        // the file it names may not be theirs to keep: one in `untrusted`, the project the cage
+        // the file it names may not be theirs to keep: one in a project, which the cage
         // writes, is whatever a session left there, and its exit status approves a signature, so
         // it is refused, said, and the search goes on.
         //
@@ -295,13 +295,14 @@ impl Confirmer {
         // `PATH` when it holds no `/`, so the file weighed would not be the one run.
         let from_env = from_env.and_then(|p| std::path::absolute(p).ok());
         if let Some(path) = from_env.filter(|p| p.is_file()) {
-            if !untrusted.is_some_and(|tree| crate::trust::in_project(tree, &path)) {
+            let Some(project) = written.met_by(&path) else {
                 return Some(path);
-            }
+            };
             crate::diag::warn(&format!(
-                "SSH_ASKPASS names `{}`, which lies in the project or is reached through it, where \
-                 the cage writes: it is not used to confirm a signature",
-                crate::sandbox::sanitize(&path.display().to_string())
+                "SSH_ASKPASS names `{}`, which lies in {} or is reached through it, where the cage \
+                 writes: it is not used to confirm a signature",
+                crate::sandbox::sanitize(&path.display().to_string()),
+                written.name(&project)
             ));
         }
         // The one arm where the user holds neither the contents nor the mode of what is found, and
@@ -1040,6 +1041,7 @@ pub(crate) fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pathfind::CageWritten;
     use crate::sandbox::sshagent_control::AgentEvent;
 
     /// The broker left without a thread fails its start with an error naming it, and both its own
@@ -1952,8 +1954,24 @@ mod tests {
 
         // A host with no helper at all yields nothing — which is what makes the launch refuse the
         // grant rather than run a broker whose confirmation could never appear.
-        assert!(Confirmer::search(None, &[], &["/nonexistent/askpass"], None).is_none());
-        assert!(Confirmer::search(Some(PathBuf::from("/nonexistent")), &[], &[], None).is_none());
+        assert!(
+            Confirmer::search(
+                None,
+                &[],
+                &["/nonexistent/askpass"],
+                &CageWritten::default()
+            )
+            .is_none()
+        );
+        assert!(
+            Confirmer::search(
+                Some(PathBuf::from("/nonexistent")),
+                &[],
+                &[],
+                &CageWritten::default()
+            )
+            .is_none()
+        );
 
         // The load-bearing half: that environment is *sbx's*, never the cage's. The launcher hands
         // a resolved `[env]` to the cage and to nothing else, and this module reads the variable in
@@ -1994,19 +2012,34 @@ mod tests {
         for refused in [planted, leads_out, through] {
             for spelled in [relative(&refused), refused] {
                 assert_eq!(
-                    Confirmer::search(Some(spelled.clone()), &[], &[], Some(&project)),
+                    Confirmer::search(
+                        Some(spelled.clone()),
+                        &[],
+                        &[],
+                        &CageWritten::project(&project)
+                    ),
                     None,
                     "{} is refused, and there is no other",
                     spelled.display()
                 );
             }
         }
-        let taken = Confirmer::search(Some(relative(&outside)), &[], &[], Some(&project))
-            .expect("a helper outside the project is taken");
+        let taken = Confirmer::search(
+            Some(relative(&outside)),
+            &[],
+            &[],
+            &CageWritten::project(&project),
+        )
+        .expect("a helper outside the project is taken");
         assert!(taken.is_absolute(), "{} is what is run", taken.display());
         assert_eq!(taken.canonicalize().unwrap(), outside);
         assert_eq!(
-            Confirmer::search(Some(outside.clone()), &[], &[], Some(&project)),
+            Confirmer::search(
+                Some(outside.clone()),
+                &[],
+                &[],
+                &CageWritten::project(&project)
+            ),
             Some(outside)
         );
     }

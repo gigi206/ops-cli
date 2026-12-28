@@ -35,7 +35,7 @@ pub(crate) unsafe fn narrow_path() {
     let Some(path) = std::env::var_os("PATH") else {
         return;
     };
-    let kept = searched_path_in(&path, untrusted_tree().as_deref());
+    let kept = searched_path_in(&path, &CageWritten::now());
     if kept.is_empty() {
         // An empty `PATH` is one empty entry, the working directory; without the variable a
         // program searches the system's own directories.
@@ -52,20 +52,20 @@ pub(crate) unsafe fn narrow_path() {
 /// Search `$PATH` for an executable file with the given name, returning the first match.
 pub(crate) fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = given_path()?;
-    let tree = untrusted_tree();
-    say_left_out(name, std::env::split_paths(&path), tree.as_deref());
-    find_in_dirs(name, std::env::split_paths(&path), tree.as_deref())
+    let written = CageWritten::now();
+    say_left_out(name, std::env::split_paths(&path), &written);
+    find_in_dirs(name, std::env::split_paths(&path), &written)
 }
 
 /// Pure core of [`find_on_path`]: the first directory whose `name` entry is
-/// executable, none in `untrusted`. Split out so it can be tested without mutating
+/// executable, none left out by `written`. Split out so it can be tested without mutating
 /// the process `PATH` or its working directory.
 pub(crate) fn find_in_dirs(
     name: &str,
     dirs: impl Iterator<Item = PathBuf>,
-    untrusted: Option<&Path>,
+    written: &CageWritten,
 ) -> Option<PathBuf> {
-    candidates(name, dirs, untrusted).find(|cand| is_executable(cand))
+    candidates(name, dirs, written).find(|cand| is_executable(cand))
 }
 
 /// Every executable named `name` on `$PATH`, in search order. Where [`find_on_path`]
@@ -77,42 +77,111 @@ pub(crate) fn find_all_on_path(name: &str) -> Vec<PathBuf> {
     let Some(path) = given_path() else {
         return Vec::new();
     };
-    let tree = untrusted_tree();
-    say_left_out(name, std::env::split_paths(&path), tree.as_deref());
-    find_all_in_dirs(name, std::env::split_paths(&path), tree.as_deref())
+    let written = CageWritten::now();
+    say_left_out(name, std::env::split_paths(&path), &written);
+    find_all_in_dirs(name, std::env::split_paths(&path), &written)
 }
 
 /// Pure core of [`find_all_on_path`]: every directory whose `name` entry is executable,
-/// in iteration order, none in `untrusted`. Split out so it can be tested without
+/// in iteration order, none left out by `written`. Split out so it can be tested without
 /// mutating the process `PATH` or its working directory.
 pub(crate) fn find_all_in_dirs(
     name: &str,
     dirs: impl Iterator<Item = PathBuf>,
-    untrusted: Option<&Path>,
+    written: &CageWritten,
 ) -> Vec<PathBuf> {
-    candidates(name, dirs, untrusted)
+    candidates(name, dirs, written)
         .filter(|cand| is_executable(cand))
         .collect()
 }
 
-/// The tree the cage writes as the project, canonical: the working directory every verb runs in.
-/// `None` when that is `/`, a project the cage writes whole, where leaving out what lies under it
-/// would leave out every program and protect nothing, or when it cannot be read.
-pub(crate) fn untrusted_tree() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
-    cwd.parent().is_some().then_some(cwd)
+/// The trees a cage writes as its project, which no program is started from: the project sbx is run
+/// in, and each one it was launched in before, where a session left what it wanted.
+#[derive(Default)]
+pub(crate) struct CageWritten {
+    /// The project sbx is run in, canonical.
+    here: Option<PathBuf>,
+    /// The directory holding one entry per project launched in, named by its id
+    /// ([`crate::sandbox::project_id`]).
+    launched: Option<PathBuf>,
+    /// The user's home, canonical.
+    home: Option<PathBuf>,
 }
 
-/// Say, once per program, each executable `name` the search leaves out because it lies in
-/// `untrusted`: without a word, a program found only there would read as not installed.
-fn say_left_out(name: &str, dirs: impl Iterator<Item = PathBuf>, untrusted: Option<&Path>) {
+impl CageWritten {
+    /// What this process is to start nothing from.
+    ///
+    /// The project sbx is run in is the working directory. At `/` there is none: the cage writes
+    /// everything there, and leaving out what lies under it would leave out every program and
+    /// protect nothing.
+    ///
+    /// Asked for at each search rather than held: the store may lie on a volume a command mounts
+    /// after its first search, and nothing here mounts it.
+    pub(crate) fn now() -> Self {
+        let here = std::env::current_dir().and_then(|cwd| cwd.canonicalize());
+        CageWritten {
+            here: here.ok().filter(|cwd| cwd.parent().is_some()),
+            launched: crate::store::Layout::from_env_without_mounting()
+                .map(|layout| layout.data_dir().join("projects")),
+            home: std::env::var_os("HOME").and_then(|home| Path::new(&home).canonicalize().ok()),
+        }
+    }
+
+    /// Those of a process run in the canonical `project`, with nothing launched before.
+    #[cfg(test)]
+    pub(crate) fn project(project: &Path) -> Self {
+        CageWritten {
+            here: Some(project.to_path_buf()),
+            ..CageWritten::default()
+        }
+    }
+
+    /// The project that resolving the absolute `path` meets first, whether the path lies in it or
+    /// only passes through: a link there leads wherever the cage pointed it. A path of more links
+    /// than the kernel follows leads nowhere, and is answered with where that was seen.
+    pub(crate) fn met_by(&self, path: &Path) -> Option<PathBuf> {
+        use crate::trust::ResolutionStop;
+        match crate::trust::resolution_stop(path, |at, _| self.is_project(at))? {
+            ResolutionStop::At(project) | ResolutionStop::TooManyLinks(project) => Some(project),
+        }
+    }
+
+    fn is_project(&self, at: &Path) -> bool {
+        self.here.as_deref() == Some(at) || self.was_launched_in(at)
+    }
+
+    /// Whether sbx was launched in `at`. Not said of the home directory, nor of one that holds it: a
+    /// cage that wrote there could change what the user's own shell starts with, so leaving out
+    /// `~/.local/bin` from every project would cost its programs and protect nothing.
+    fn was_launched_in(&self, at: &Path) -> bool {
+        let holds_home = || self.home.as_ref().is_some_and(|home| home.starts_with(at));
+        self.launched.as_ref().is_some_and(|launched| {
+            launched.join(crate::sandbox::project_id(at)).is_dir() && !holds_home()
+        })
+    }
+
+    /// How a message names `project`, one [`met_by`](Self::met_by) gave.
+    pub(crate) fn name(&self, project: &Path) -> String {
+        if self.here.as_deref() == Some(project) {
+            return String::from("the project");
+        }
+        format!(
+            "`{}`, a project sbx was launched in",
+            crate::sandbox::sanitize(&project.display().to_string())
+        )
+    }
+}
+
+/// Say, once per program, each executable `name` the search leaves out because of `written`: without
+/// a word, a program found only there would read as not installed.
+fn say_left_out(name: &str, dirs: impl Iterator<Item = PathBuf>, written: &CageWritten) {
     use std::sync::{Mutex, OnceLock};
     static SAID: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
-    let Some(tree) = untrusted else { return };
-    for found in candidates(name, dirs, None).filter(|c| is_executable(c)) {
-        if !crate::trust::in_project(tree, &found) {
+    let anywhere = CageWritten::default();
+    for found in candidates(name, dirs, &anywhere).filter(|c| is_executable(c)) {
+        let Some(project) = written.met_by(&found) else {
             continue;
-        }
+        };
         // Claimed under the lock and said after it: the lock is for the set of programs already
         // named, and what is said resolves and cleans a path the project chose.
         {
@@ -123,19 +192,28 @@ fn say_left_out(name: &str, dirs: impl Iterator<Item = PathBuf>, untrusted: Opti
             said.push(found.clone());
         }
         let target = crate::trust::canonicalize_existing_prefix(&found);
-        let lies = if !target.starts_with(tree) {
-            String::from("the way to it goes through the project")
+        let named = written.name(&project);
+        let lies = if !target.starts_with(&project) {
+            format!("the way to it goes through {named}")
         } else if target == found {
-            String::from("it lies in the project")
+            format!("it lies in {named}")
         } else {
             format!(
-                "it leads to `{}`, in the project",
+                "it leads to `{}`, in {named}",
                 crate::sandbox::sanitize(&target.display().to_string())
+            )
+        };
+        let forget = if written.here.as_ref() == Some(&project) {
+            String::new()
+        } else {
+            format!(
+                ", or have sbx forget the project, with what its cages kept, by `sbx projects rm {}`",
+                crate::sandbox::project_id(&project)
             )
         };
         crate::diag::warn(&format!(
             "`{}` on your PATH is not used: {lies}, which the cage writes, so a session could have \
-             put it there. Install `{name}` outside the project",
+             put it there. Install `{name}` outside the project{forget}",
             crate::sandbox::sanitize(&found.display().to_string())
         ));
     }
@@ -157,13 +235,15 @@ fn say_left_out(name: &str, dirs: impl Iterator<Item = PathBuf>, untrusted: Opti
 /// the same class of thing and would resolve the same way. A `PATH` entry that means anything to
 /// sbx is one that means the same thing from any directory.
 ///
-/// An absolute entry in `untrusted`, the project, is dropped for the same reason: the cage writes
-/// the project, so a `<project>/.venv/bin` an activated environment or a `direnv` put in front of
-/// `/usr/bin` holds whatever a session left there, and the ownership check is satisfied by what it
-/// holds. Read through links ([`crate::trust::in_project`]), so an entry linking into the project
-/// counts as the project, and so does one the way to which passes through it: a `.venv` the cage
-/// makes a link leads wherever the cage chose, its own home included. A read-write bind is written
-/// by the cage too and is not weighed here: `PATH` lookups do not know the binds.
+/// An absolute entry in a project is dropped for the same reason: the cage writes the project, so a
+/// `<project>/.venv/bin` an activated environment or a `direnv` put in front of `/usr/bin` holds
+/// whatever a session left there, and the ownership check is satisfied by what it holds. Not in the
+/// project sbx is run in alone: an entry a shell profile adds is there from every directory, and the
+/// project it lies in was written by the sessions launched there. Read through links
+/// ([`CageWritten::met_by`]), so an entry linking into a project counts as the project, and so does
+/// one the way to which passes through it: a `.venv` the cage makes a link leads wherever the cage
+/// chose, its own home included. A read-write bind is written by the cage too and is not weighed
+/// here: `PATH` lookups do not know the binds.
 ///
 /// And `name` must be a bare file name. One holding a `/` is not a `PATH` lookup at all —
 /// `dir.join("/bin/sh")` is `/bin/sh` whatever `dir` is, and `dir.join("../x")` leaves it — so it
@@ -172,24 +252,22 @@ fn say_left_out(name: &str, dirs: impl Iterator<Item = PathBuf>, untrusted: Opti
 fn candidates<'a>(
     name: &'a str,
     dirs: impl Iterator<Item = PathBuf> + 'a,
-    untrusted: Option<&'a Path>,
+    written: &'a CageWritten,
 ) -> impl Iterator<Item = PathBuf> + 'a {
     let bare = !name.is_empty() && !name.contains('/') && name != "." && name != "..";
-    searched_dirs(dirs, untrusted)
+    searched_dirs(dirs, written)
         .filter(move |_| bare)
         .map(move |dir| dir.join(name))
-        .filter(move |cand| !untrusted.is_some_and(|tree| crate::trust::in_project(tree, cand)))
+        .filter(|cand| written.met_by(cand).is_none())
 }
 
-/// The `PATH` entries a search reads, in order: the absolute ones outside `untrusted`. The rule
+/// The `PATH` entries a search reads, in order: the absolute ones `written` leaves in. The rule
 /// [`candidates`] states, applied to the directories alone.
 fn searched_dirs<'a>(
     dirs: impl Iterator<Item = PathBuf> + 'a,
-    untrusted: Option<&'a Path>,
+    written: &'a CageWritten,
 ) -> impl Iterator<Item = PathBuf> + 'a {
-    dirs.filter(move |dir| {
-        dir.is_absolute() && !untrusted.is_some_and(|tree| crate::trust::in_project(tree, dir))
-    })
+    dirs.filter(|dir| dir.is_absolute() && written.met_by(dir).is_none())
 }
 
 /// `$PATH` reduced to the entries [`find_on_path`] searches, for a shell that resolves a program
@@ -204,14 +282,14 @@ pub(crate) fn searched_path() -> std::ffi::OsString {
     let Some(path) = given_path() else {
         return std::ffi::OsString::new();
     };
-    searched_path_in(&path, untrusted_tree().as_deref())
+    searched_path_in(&path, &CageWritten::now())
 }
 
-/// Pure core of [`searched_path`], with the `PATH` value and the project handed in.
-fn searched_path_in(path: &std::ffi::OsStr, untrusted: Option<&Path>) -> std::ffi::OsString {
+/// Pure core of [`searched_path`], with the `PATH` value and what cages wrote handed in.
+fn searched_path_in(path: &std::ffi::OsStr, written: &CageWritten) -> std::ffi::OsString {
     // An entry `split_paths` produced holds no separator, so this does not fail. Were it to, the
     // empty value is the one [`searched_path`] says a caller must refuse.
-    std::env::join_paths(searched_dirs(std::env::split_paths(path), untrusted)).unwrap_or_default()
+    std::env::join_paths(searched_dirs(std::env::split_paths(path), written)).unwrap_or_default()
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -274,17 +352,17 @@ mod tests {
             for first in [&venv, &linked] {
                 let dirs = || [first.clone(), system.clone()].into_iter();
                 assert_eq!(
-                    find_in_dirs(name, dirs(), Some(&project)),
+                    find_in_dirs(name, dirs(), &CageWritten::project(&project)),
                     Some(system.join(name)),
                     "{name} through {}",
                     first.display()
                 );
                 assert_eq!(
-                    find_all_in_dirs(name, dirs(), Some(&project)),
+                    find_all_in_dirs(name, dirs(), &CageWritten::project(&project)),
                     vec![system.join(name)]
                 );
                 assert_eq!(
-                    find_in_dirs(name, dirs(), None),
+                    find_in_dirs(name, dirs(), &CageWritten::default()),
                     Some(first.join(name)),
                     "outside any project the first entry still wins"
                 );
@@ -292,7 +370,7 @@ mod tests {
             std::os::unix::fs::symlink(venv.join(name), home_bin.join(name)).unwrap();
             let dirs = || [home_bin.clone(), system.clone()].into_iter();
             assert_eq!(
-                find_in_dirs(name, dirs(), Some(&project)),
+                find_in_dirs(name, dirs(), &CageWritten::project(&project)),
                 Some(system.join(name)),
                 "{name} linked from outside to the project"
             );
@@ -329,7 +407,8 @@ mod tests {
         ] {
             let path = std::env::join_paths([&first, &system]).unwrap();
             assert_eq!(
-                std::env::split_paths(&searched_path_in(&path, Some(&project))).collect::<Vec<_>>(),
+                std::env::split_paths(&searched_path_in(&path, &CageWritten::project(&project)))
+                    .collect::<Vec<_>>(),
                 vec![system.clone()],
                 "the entries a shell is given: {}",
                 first.display()
@@ -343,13 +422,13 @@ mod tests {
         ] {
             let dirs = || [first.clone(), system.clone()].into_iter();
             assert_eq!(
-                find_in_dirs("nix", dirs(), Some(&project)),
+                find_in_dirs("nix", dirs(), &CageWritten::project(&project)),
                 Some(system.join("nix")),
                 "through {}",
                 first.display()
             );
             assert_eq!(
-                find_all_in_dirs("nix", dirs(), Some(&project)),
+                find_all_in_dirs("nix", dirs(), &CageWritten::project(&project)),
                 vec![system.join("nix")]
             );
         }
@@ -358,10 +437,73 @@ mod tests {
             find_in_dirs(
                 "nix",
                 std::iter::once(elsewhere.join("bin")),
-                Some(&project)
+                &CageWritten::project(&project)
             ),
             Some(elsewhere.join("bin/nix"))
         );
+    }
+
+    /// A project sbx was launched in is left out from every directory, as the one it is run in is:
+    /// the way there, through a link or on to somewhere else, counts too. What sbx was never
+    /// launched in is searched, and so is the home directory, where a cage has better to write.
+    #[test]
+    fn a_path_entry_of_a_project_launched_before_is_not_searched() {
+        let tmp = TmpDir::new();
+        let root = tmp.path().canonicalize().unwrap();
+        let (launched, home) = (root.join("projects"), root.join("home"));
+        let (system, before, never) = (
+            root.join("usr/bin"),
+            home.join("before"),
+            home.join("never"),
+        );
+        for dir in [
+            &before.join(".venv/bin"),
+            &never.join("bin"),
+            &home.join("bin"),
+            &system,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            write_exec(&dir.join("nix"));
+        }
+        std::os::unix::fs::symlink(before.join(".venv/bin"), root.join("into")).unwrap();
+        std::os::unix::fs::symlink(never.join("bin"), before.join("out")).unwrap();
+        for project in [&before, &home, &root] {
+            std::fs::create_dir_all(launched.join(crate::sandbox::project_id(project))).unwrap();
+        }
+        let written = |here: Option<&Path>| CageWritten {
+            here: here.map(Path::to_path_buf),
+            launched: Some(launched.clone()),
+            home: Some(home.clone()),
+        };
+        let first = |entry: &Path, written: &CageWritten| {
+            let dirs = [entry.to_path_buf(), system.clone()];
+            let found = find_in_dirs("nix", dirs.clone().into_iter(), written);
+            let path = std::env::join_paths(&dirs).unwrap();
+            let kept = searched_path_in(&path, written);
+            let handed_on = std::env::split_paths(&kept).any(|dir| dir == entry);
+            assert_eq!(found == Some(entry.join("nix")), handed_on, "{entry:?}");
+            handed_on
+        };
+        for (entry, searched) in [
+            (before.join(".venv/bin"), false),
+            (root.join("into"), false),
+            (before.join("out"), false),
+            (never.join("bin"), true),
+            (home.join("bin"), true),
+        ] {
+            assert_eq!(first(&entry, &written(None)), searched, "{entry:?}");
+            assert_eq!(first(&entry, &written(Some(&never.join("x")))), searched);
+        }
+        assert!(
+            !first(&home.join("bin"), &written(Some(&home))),
+            "run in the home directory, sbx starts nothing from it"
+        );
+        // Nothing to read: a store on a volume that is not mounted.
+        let unread = CageWritten {
+            launched: Some(root.join("absent")),
+            ..written(None)
+        };
+        assert!(first(&before.join(".venv/bin"), &unread));
     }
 
     fn write_exec(path: &Path) {
@@ -379,9 +521,13 @@ mod tests {
         // An absolute name is a host program that exists, so a search that joined it would find it;
         // a name is text, and the fixture's own path need not be.
         for name in ["/bin/sh", "../outside", "", ".", ".."] {
-            assert_eq!(find_in_dirs(name, dirs(), None), None, "{name:?} was found");
+            assert_eq!(
+                find_in_dirs(name, dirs(), &CageWritten::default()),
+                None,
+                "{name:?} was found"
+            );
             assert!(
-                find_all_in_dirs(name, dirs(), None).is_empty(),
+                find_all_in_dirs(name, dirs(), &CageWritten::default()).is_empty(),
                 "{name:?} was found"
             );
         }
@@ -411,11 +557,11 @@ mod tests {
 
         let dirs = [a.path().to_path_buf(), b.path().to_path_buf()];
         // present only in `b`, and executable
-        let found = find_in_dirs("tool", dirs.iter().cloned(), None);
+        let found = find_in_dirs("tool", dirs.iter().cloned(), &CageWritten::default());
         assert_eq!(found.as_deref(), Some(tool.as_path()));
 
         // absent everywhere
-        assert!(find_in_dirs("absent", dirs.into_iter(), None).is_none());
+        assert!(find_in_dirs("absent", dirs.into_iter(), &CageWritten::default()).is_none());
     }
 
     /// The `PATH` handed to a shell keeps the absolute entries outside the project, in order, and
@@ -436,12 +582,15 @@ mod tests {
             PathBuf::from("/opt/tools"),
         ])
         .unwrap();
-        let kept = searched_path_in(&path, Some(&project));
+        let kept = searched_path_in(&path, &CageWritten::project(&project));
         assert_eq!(
             std::env::split_paths(&kept).collect::<Vec<_>>(),
             vec![system, PathBuf::from("/opt/tools")]
         );
-        assert_eq!(searched_path_in(std::ffi::OsStr::new(":bin"), None), "");
+        assert_eq!(
+            searched_path_in(std::ffi::OsStr::new(":bin"), &CageWritten::default()),
+            ""
+        );
     }
 
     #[test]
@@ -453,7 +602,7 @@ mod tests {
         write_exec(&b.join("tool"));
 
         let dirs = [a.path().to_path_buf(), b.path().to_path_buf()];
-        let found = find_all_in_dirs("tool", dirs.iter().cloned(), None);
+        let found = find_all_in_dirs("tool", dirs.iter().cloned(), &CageWritten::default());
         assert_eq!(
             found,
             vec![a.join("tool"), b.join("tool")],
@@ -461,7 +610,7 @@ mod tests {
         );
 
         // A name present in neither yields an empty list, not a panic.
-        assert!(find_all_in_dirs("absent", dirs.into_iter(), None).is_empty());
+        assert!(find_all_in_dirs("absent", dirs.into_iter(), &CageWritten::default()).is_empty());
     }
 
     #[test]
@@ -480,7 +629,8 @@ mod tests {
             PathBuf::from("../tools"),
             PathBuf::from("/usr/bin"),
         ];
-        let formed: Vec<PathBuf> = candidates("bw", dirs.into_iter(), None).collect();
+        let formed: Vec<PathBuf> =
+            candidates("bw", dirs.into_iter(), &CageWritten::default()).collect();
         assert_eq!(
             formed,
             vec![PathBuf::from("/usr/bin/bw")],
@@ -501,11 +651,11 @@ mod tests {
         let dirs = || [PathBuf::new(), dir.path().to_path_buf()].into_iter();
 
         assert_eq!(
-            find_in_dirs("tool", dirs(), None).as_deref(),
+            find_in_dirs("tool", dirs(), &CageWritten::default()).as_deref(),
             Some(dir.join("tool").as_path())
         );
         assert_eq!(
-            find_all_in_dirs("tool", dirs(), None),
+            find_all_in_dirs("tool", dirs(), &CageWritten::default()),
             vec![dir.join("tool")]
         );
     }

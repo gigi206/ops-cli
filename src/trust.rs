@@ -424,7 +424,7 @@ fn project_root_of(config_path: &Path) -> PathBuf {
 /// spelled, once the part of it that exists is resolved, or at any step of resolving it
 /// ([`resolution_visits`]). Any answer counts, so a path that only reaches the project through a
 /// link is treated as the project's, even where a link the cage left there leads out again.
-pub(crate) fn in_project(root: &Path, path: &Path) -> bool {
+fn in_project(root: &Path, path: &Path) -> bool {
     path.starts_with(root)
         || canonicalize_existing_prefix(path).starts_with(root)
         || resolution_visits(root, path)

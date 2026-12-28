@@ -279,6 +279,80 @@ fn a_program_of_the_current_project_is_never_the_sandbox_engine() {
     }
 }
 
+/// A project sbx was launched in is one its cages wrote: from any other directory too, a program
+/// there is passed over for the next one on `PATH`, and the message says which project, and how to
+/// have it forgotten. The programs `doctor` starts are not handed that entry either.
+#[test]
+fn a_program_of_a_project_launched_before_is_passed_over() {
+    let data = TmpDir::new("dr");
+    let before = TmpDir::new("dr-before");
+    let tools = TmpDir::new("dr-tools");
+    let elsewhere = TmpDir::new("dr-here");
+    let project = before.path().canonicalize().unwrap();
+    let ran = |dir: &str| tools.path().join(format!("{dir}-ran"));
+    let sound = tools.path().join("sound");
+    for (dir, at) in [("before", &project.join("bin")), ("sound", &sound)] {
+        std::fs::create_dir(at).unwrap();
+        common::write_executable(
+            &at.join("git"),
+            &format!(
+                "#!/bin/sh\nprintf %s \"$PATH\" > {}\n",
+                common::sh(&ran(dir))
+            ),
+        );
+    }
+    let run = |at: &std::path::Path| {
+        sbx()
+            .arg("doctor")
+            .current_dir(at)
+            .env("XDG_DATA_HOME", data.path())
+            .env(
+                "PATH",
+                std::env::join_paths([&project.join("bin"), &sound]).unwrap(),
+            )
+            .output()
+            .expect("spawn sbx")
+    };
+    // Nothing was launched there yet, so its program is the one run.
+    let out = run(elsewhere.path());
+    assert!(
+        ran("before").exists(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_file(ran("before")).unwrap();
+
+    // The tree a launch leaves, named by the id sbx derives from the project's path. sbx writes that
+    // derivation out itself, so that no release of std moves it: were std's to, this would find the
+    // project not known and fail.
+    let id = {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+        let mut hasher = DefaultHasher::new();
+        project.hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
+    };
+    std::fs::create_dir_all(data.path().join("sbx/projects").join(&id)).unwrap();
+    let out = run(elsewhere.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !ran("before").exists(),
+        "the project's is not run: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ran("sound")).expect("the next one is run"),
+        sound.display().to_string(),
+        "and is not handed the project's entry"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "`{}` on your PATH is not used: it lies in `{}`, a project sbx was launched in",
+            project.join("bin/git").display(),
+            project.display()
+        )) && stderr.contains(&format!("`sbx projects rm {id}`")),
+        "{stderr}"
+    );
+}
+
 /// A host tool anyone may write is passed over for the next one on `PATH`, and named with the reason.
 ///
 /// Read through `git`, which `doctor` asks one setting: each stand-in leaves a file when it is run.
