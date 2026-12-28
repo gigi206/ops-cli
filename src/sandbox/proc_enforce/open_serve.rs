@@ -52,6 +52,10 @@ pub(super) fn is_the_openers_device(meta: &std::fs::Metadata) -> bool {
 /// Three kinds answer for whoever opens them, whatever mount they sit on, and are not served: the
 /// files of a procfs, those of a cgroup hierarchy, and the devices of [`OPENERS_DEVICES`].
 ///
+/// One limit is not carried over: the kernel holds whoever opens to the Landlock rules it is under,
+/// which here is this supervisor, and `/proc` says nothing of those the caller put itself under. The
+/// guide names it among the gaps of `[fs] scan`.
+///
 /// Returns `false` when the call cannot be served this way, leaving the caller to answer `CONTINUE`
 /// — which is the pre-existing behaviour, and with it the pre-existing race.
 pub(super) fn serve_open(

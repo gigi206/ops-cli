@@ -785,7 +785,7 @@ path argument, and a sibling thread is free to have pointed it somewhere else wh
 progress, so the file that arrives would not be the file that was read. Serving the descriptor
 removes the second walk, and the descriptor carries no more authority than the cage had: a read-only
 bind refuses a write through it exactly as it refuses the cage, and a name whose answer depends on
-who opens it is not served at all (the last two gaps below).
+who opens it is not served at all (the third and fourth gaps below).
 
 What the cage already holds is opened again as it stands, by `/dev/stdin`, `/dev/stdout` or
 `/proc/self/fd/<n>`: the file a launch was handed on its standard input is the one read there, even
@@ -806,7 +806,7 @@ refused for the reason the kernel gives. One answer differs: an open that create
 link whose target is missing, fails with "no such file or directory", where the kernel would create
 the target, or refuse the link itself to an open that is exclusive or follows none.
 
-Four gaps are left, and the last three **are** shapes a cage can arrange.
+Five gaps are left. The second, the third and the fourth **are** shapes a cage can arrange.
 
 The first is a kernel older than 5.14, which does not offer the operation in the form `scan` needs;
 there `scan` behaves as it did before, swap included. (The `ADDFD` ioctl itself arrived in 5.9, but
@@ -855,6 +855,15 @@ second walk comes with it. A link of the kernel's that leads out of `/proc`, suc
 One answer still differs under a scan: `sbx` looks a name up before it leaves the open to the cage,
 so an entry of `/proc/sys/net` that exists in the cage's network and not in the host's, such as the
 settings of an interface only the cage has, is reported absent when it is opened by its full path.
+
+The fifth is a limit a program of the cage puts on **itself**. The kernel holds a program that
+restricted itself with Landlock to its rules when it opens a file, and under `scan` the open is made
+by `sbx`, which those rules do not bind: the program is handed a file they close to it, to read, to
+write, to empty or to create. Only opens are concerned, so removing, renaming and making a directory
+are still refused, and nothing is reached that the cage itself could not open. An agent that confines
+its own commands this way, to read-only access for instance, is therefore not held to it under
+`scan`: use [`deny` and `readonly`](#deny-and-readonly) for what has to stay closed, or leave `scan`
+out for that agent.
 
 **What it does not do.** A pattern only finds the shapes you wrote: a password that looks like
 ordinary prose is not one of them, and a scan is a backstop rather than a proof. Rewriting a file

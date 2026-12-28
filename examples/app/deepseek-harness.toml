@@ -81,7 +81,9 @@
 # This matters because the executor FAILS CLOSED: with no usable runner it raises
 # `SANDBOX_UNAVAILABLE` per command rather than running anything unconfined, so a `bash` tool call
 # either runs confined or does not run. Note the belt-and-braces: sbx's cage is the security
-# boundary, and dsh confines again inside it.
+# boundary, and dsh confines again inside it. That second one does not hold under `[fs] scan`, where
+# sbx opens files on the cage's behalf and Landlock does not hold sbx to the rules of the command:
+# one confined to `read-only` could write. Leave `scan` out to keep it.
 #
 # CREDENTIALS — one key, `DEEPSEEK_API_KEY`, and the standard `[env]` + `[secret]` substitution
 # reaches it directly (no wrapper trick, contrast `reasonix.toml`): the adapter resolves `apiKeyEnv`
