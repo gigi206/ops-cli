@@ -255,6 +255,20 @@ pub(crate) fn write_script(path: &Path, body: &str) {
     write_executable(path, &format!("#!/bin/sh\n{body}\n"));
 }
 
+/// A command that runs `argv`, a script a cage would run, on the host, in `dir` and with `dir` as
+/// its home. The scripts that wrap a launch read and write the mise pool and the mise config of
+/// their home, which must not be that of whoever runs the suite. `MISE_DATA_DIR` is left out, so
+/// the pool is the one below `dir` unless the caller sets another.
+pub(crate) fn in_own_home(argv: &[OsString], dir: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env_remove("MISE_DATA_DIR");
+    command
+}
+
 /// The names whose value a preamble changes for the command it `exec`s: every word of its script is
 /// exported to it beforehand, and the command, `env`, prints what reached it. `argv` is the
 /// preamble's without a command, `given` the variables its script reads. The names sbx keeps for

@@ -2229,8 +2229,7 @@ fn the_project_lane_installs_what_is_missing_and_the_app_lane_pins() {
         let env = mise_equip_lanes(&prep, binds::Runtime::ProjectDefault, &mut wraps);
         let argv = wrap_cage_command(vec![OsString::from("true")], wraps);
         let record = dir.path().join(format!("record-{state:?}"));
-        let out = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
+        let out = crate::testutil::in_own_home(&argv, dir.path())
             .env("SBX_TEST_RECORD", &record)
             .output()
             .expect("run the equip scripts");

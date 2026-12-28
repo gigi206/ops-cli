@@ -153,10 +153,8 @@ fn a_script_is_handed_the_callers_arguments_whatever_its_shells_options() {
             let extra = vec![OsString::from("one"), OsString::from("two")];
             let (argv, _) = app_argv("demo", &cmd, None, extra);
             let _ = std::fs::remove_file(&read);
-            let mut command = std::process::Command::new(&argv[0]);
+            let mut command = crate::testutil::in_own_home(&argv, dir.path());
             command
-                .args(&argv[1..])
-                .env("HOME", dir.path())
                 .env("SBX_TEST_READ", &read)
                 .stdin(std::process::Stdio::null());
             // An interactive shell takes the terminal it finds for itself.

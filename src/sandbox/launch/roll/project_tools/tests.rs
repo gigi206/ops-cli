@@ -225,9 +225,7 @@ fn the_project_tools_roll_trusts_the_file_and_schedules_no_deletion_in_a_global_
             &tokens,
             mode,
         );
-        let out = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(dir.path())
+        let out = crate::testutil::in_own_home(&argv, dir.path())
             .env("SBX_TEST_RECORD", &record)
             .env_remove("MISE_UPGRADE_AUTO_PRUNE")
             .output()
@@ -342,9 +340,7 @@ fn a_global_apps_roll_installs_the_version_mise_only_said_it_moved_to() {
             &tokens,
             mode,
         );
-        let out = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(dir.path())
+        let out = crate::testutil::in_own_home(&argv, dir.path())
             .env("SBX_TEST_UPGRADE", upgrade)
             .env("MISE_DATA_DIR", dir.path())
             .output()
@@ -396,9 +392,7 @@ fn the_project_tools_roll_leaves_its_links_readable_from_another_path() {
             &["aqua:demo@latest".to_string()],
             mode,
         );
-        let out = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(dir.path())
+        let out = crate::testutil::in_own_home(&argv, dir.path())
             .env("MISE_DATA_DIR", dir.path())
             .output()
             .expect("run the generated roll script");

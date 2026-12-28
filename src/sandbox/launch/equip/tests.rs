@@ -354,9 +354,7 @@ fn the_project_lane_installs_only_the_tokens_mise_where_does_not_resolve() {
                 OsString::from("echo cmd >> \"$SBX_TEST_RECORD\""),
             ],
         );
-        let out = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(dir.path())
+        let out = crate::testutil::in_own_home(&argv, dir.path())
             .env("SBX_TEST_RECORD", &record)
             .env("SBX_TEST_PRESENT", present)
             .output()
@@ -385,9 +383,7 @@ fn the_project_lane_installs_only_the_tokens_mise_where_does_not_resolve() {
         false,
         vec![OsString::from("--nope")],
     );
-    let out = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(dir.path())
+    let out = crate::testutil::in_own_home(&argv, dir.path())
         .env("SBX_TEST_RECORD", dir.path().join("record"))
         .env(
             "SBX_TEST_PRESENT",
@@ -493,9 +489,7 @@ fn the_project_lane_installs_its_own_copy_of_a_shared_tool_that_does_not_run_her
         false,
         vec![OsString::from("/bin/echo"), OsString::from("cmd")],
     );
-    let out = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(dir.path())
+    let out = crate::testutil::in_own_home(&argv, dir.path())
         .env("SBX_TEST_RECORD", dir.path().join("record"))
         .env("MISE_DATA_DIR", "pool")
         .output()
@@ -539,9 +533,7 @@ fn the_project_lane_looks_nowhere_for_a_shared_tool_without_commands() {
         false,
         vec![OsString::from("/bin/echo"), OsString::from("cmd")],
     );
-    let out = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(dir.path())
+    let out = crate::testutil::in_own_home(&argv, dir.path())
         .env("SBX_TEST_RECORD", dir.path().join("record"))
         .env("MISE_DATA_DIR", "pool")
         // bash then writes each command it runs to its standard error.
@@ -615,9 +607,7 @@ fn the_project_lane_leaves_the_links_of_its_pool_readable_from_another_path() {
         false,
         vec![OsString::from("/bin/true")],
     );
-    let out = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(dir.path())
+    let out = crate::testutil::in_own_home(&argv, dir.path())
         .env("MISE_DATA_DIR", &pool)
         .output()
         .expect("run the generated equip script");
@@ -690,9 +680,7 @@ fn a_failed_project_install_names_the_project_pool_grant_when_asked() {
             false,
             vec![OsString::from("/bin/true")],
         );
-        let out = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(dir.path())
+        let out = crate::testutil::in_own_home(&argv, dir.path())
             .env("SBX_TEST_INSTALL_RC", install_rc)
             .output()
             .expect("run the generated equip script");
@@ -773,6 +761,26 @@ fn a_mise_package_is_pinned_at_equip_and_only_a_bump_roll_moves_it() {
             "a pinned tool only advances with --bump: {script}"
         );
     }
+}
+
+/// The scripts a launch wraps its command in are run by these suites on the host, each in a home of
+/// its own ([`crate::testutil::in_own_home`]): run in the home of whoever runs the suite, one
+/// rewrites the links of their mise pool.
+#[test]
+fn a_launch_script_is_run_in_a_home_of_its_own() {
+    let bare = concat!("Command::new(", "&argv[0])");
+    let launch = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sandbox/launch");
+    let suites = crate::testutil::files_under(&launch, &["rs"]);
+    let (mut homed, mut astray) = (0, Vec::new());
+    for suite in suites.iter().filter(|path| path.ends_with("tests.rs")) {
+        let text = std::fs::read_to_string(suite).unwrap();
+        homed += text.matches("testutil::in_own_home(").count();
+        if text.contains(bare) {
+            astray.push(suite);
+        }
+    }
+    assert!(homed > 1, "the suites that run these scripts are read");
+    assert!(astray.is_empty(), "run through `in_own_home`: {astray:?}");
 }
 
 /// What the launch says it is about to do is what it does.
@@ -910,9 +918,7 @@ fn running_the_equip_script_gives_mise_the_pinned_dir_and_the_command_the_ambien
             true,
             vec![cmd.clone().into_os_string()],
         );
-        let out = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(dir.path())
+        let out = crate::testutil::in_own_home(&argv, dir.path())
             .env("SBX_TEST_RECORD", &record)
             .env("MISE_DATA_DIR", ambient)
             .env("MISE_SHARED_INSTALL_DIRS", shared)
@@ -1010,9 +1016,7 @@ fn running_the_equip_script_reinstalls_a_pipx_tool_whose_python_is_gone() {
             true,
             vec![OsString::from("true")],
         );
-        let out = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(dir.path())
+        let out = crate::testutil::in_own_home(&argv, dir.path())
             .env("SBX_TEST_RECORD", &record)
             .env("MISE_DATA_DIR", ambient)
             .output()
@@ -1073,9 +1077,7 @@ fn running_the_equip_script_repairs_a_pipx_tool_whose_directory_mise_named_from_
         true,
         vec![OsString::from("true")],
     );
-    let out = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(dir.path())
+    let out = crate::testutil::in_own_home(&argv, dir.path())
         .env("SBX_TEST_RECORD", &record)
         .env("MISE_DATA_DIR", &pool)
         .output()
@@ -1129,9 +1131,7 @@ fn running_the_equip_script_repairs_a_pipx_tool_declared_with_options() {
         true,
         vec![OsString::from("true")],
     );
-    let out = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(dir.path())
+    let out = crate::testutil::in_own_home(&argv, dir.path())
         .env("SBX_TEST_RECORD", &record)
         .env("MISE_DATA_DIR", &pool)
         .output()
@@ -1228,9 +1228,7 @@ fn every_mise_script_ends_the_options_before_its_tokens() {
     ] {
         let record = dir.path().join("record");
         let _ = std::fs::remove_file(&record);
-        let out = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(dir.path())
+        let out = crate::testutil::in_own_home(&argv, dir.path())
             .env("SBX_TEST_RECORD", &record)
             .output()
             .expect("run the generated script");
@@ -1432,9 +1430,7 @@ fn wrap_flake_equip_quotes_every_path_it_interpolates() {
         vec![OsString::from("true")],
     );
 
-    let out = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(tmp.path())
+    let out = crate::testutil::in_own_home(&argv, tmp.path())
         .output()
         .expect("run the flake-equip script");
     assert!(
@@ -1529,9 +1525,7 @@ fn wrap_flake_equip_falls_back_to_the_last_good_build_when_a_pinned_build_fails(
     );
 
     let run = || {
-        std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(tmp.path())
+        crate::testutil::in_own_home(&argv, tmp.path())
             .output()
             .expect("run the flake-equip script")
     };
@@ -1676,9 +1670,7 @@ fn wrap_flake_equip_builds_again_after_a_failure_with_no_good_build() {
         vec![OsString::from("echo"), OsString::from("RAN")],
     );
     let run = || {
-        let out = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(tmp.path())
+        let out = crate::testutil::in_own_home(&argv, tmp.path())
             .output()
             .expect("run the flake-equip script");
         (
@@ -1733,9 +1725,7 @@ fn wrap_flake_equip_hard_fails_when_a_build_fails_and_no_good_build_exists() {
         cmd,
     );
 
-    let out = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(tmp.path())
+    let out = crate::testutil::in_own_home(&argv, tmp.path())
         .output()
         .expect("run the flake-equip script");
     assert!(!out.status.success(), "no good build → must hard-fail");
