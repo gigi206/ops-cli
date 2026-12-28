@@ -148,7 +148,7 @@ pub(crate) fn compose_with(
 ///
 /// Neither is a credential. A session's cage is started through a step that hands neither on (the
 /// module header of `proc-shim/src/cgroup_leaf.rs`). A cage beside it (a task's, a plugin's, an
-/// install's) has no such step, and its bubblewrap receives both.
+/// install's, an image build's) has no such step, and its bubblewrap receives both.
 const SCOPE_LAUNCHER_ENV: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 
 /// A cage's launch command before it is a process: the program, its argument list, and the

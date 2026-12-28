@@ -282,8 +282,8 @@ every cage from an empty environment. The launcher of the [resource
 scope](#cgroup-v2-resource-limits-anti-dos) is handed two names, `XDG_RUNTIME_DIR` and
 `DBUS_SESSION_BUS_ADDRESS`, which is how it finds your service manager, and the step between it
 and a session's bubblewrap drops them. That step is absent from the cages beside the session's
-(a [declared task](../tasks/), a plugin's resolver, a package install), and from a session whose
-data directory is mounted `noexec`: there bubblewrap keeps those two and the unit's
+(a [declared task](../tasks/), a plugin's resolver, a package install, an image build), and from a
+session whose data directory is mounted `noexec`: there bubblewrap keeps those two and the unit's
 `INVOCATION_ID`, none of them a credential. A test reads the environment of every process of a
 session's cage and finds nothing of the host in it.
 

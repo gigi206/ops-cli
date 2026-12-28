@@ -319,6 +319,64 @@ fn busybox_image(bwrap: &Path, rootfs: &Path, checking: &str) -> Option<()> {
     Some(())
 }
 
+/// bubblewrap stays the first process of a build's cage, and the kernel shows a process the
+/// environment it was started with. An image's own package scripts run beside it.
+///
+/// Three names may stand there where a resource scope is in front: the two its launcher finds the
+/// service manager by, and the one the manager gives a unit's processes.
+#[test]
+fn a_build_cage_shows_nothing_of_the_environment_sbx_was_started_with() {
+    let Some(bwrap) = bwrap() else {
+        skip_incapable!("skipping the build environment check: need bwrap and a usable userns");
+        return;
+    };
+    let tmp = crate::testutil::TmpDir::new();
+    let rootfs = tmp.join("rootfs");
+    if busybox_image(&bwrap, &rootfs, "the build environment check").is_none() {
+        return;
+    }
+    assert!(
+        std::env::vars_os().next().is_some(),
+        "this process has no variable to show"
+    );
+
+    let ca = tmp.join("ca.crt");
+    std::fs::write(&ca, b"").unwrap();
+    let layout = crate::store::Layout::under(tmp.path());
+    let network = crate::config::NetworkPolicy::Isolated;
+    let probe = [
+        "/bin/busybox cat /proc/1/comm > /first; /bin/busybox cat /proc/1/environ > /shown"
+            .to_string(),
+    ];
+    run(
+        &rootfs,
+        &inert(&probe, &bwrap, &ca, &layout, tmp.path(), &network),
+    )
+    .expect("the probe reads the first process");
+    assert_eq!(
+        std::fs::read_to_string(rootfs.join("first")).unwrap(),
+        "bwrap\n"
+    );
+    let shown = std::fs::read(rootfs.join("shown")).unwrap();
+    let names: Vec<_> = shown
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| String::from_utf8_lossy(entry.split(|&b| b == b'=').next().unwrap()))
+        .filter(|name| {
+            ![
+                "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "INVOCATION_ID",
+            ]
+            .contains(&name.as_ref())
+        })
+        .collect();
+    assert!(
+        names.is_empty(),
+        "a build cage reads this process's environment: {names:?}"
+    );
+}
+
 /// A package's script can start a service and leave it running, with the output of the command in
 /// its hands. The command is over all the same.
 #[test]
