@@ -82,6 +82,11 @@ impl ProcOverlay {
             .release(|held| *held == rule)
     }
 
+    /// The deny rules in force.
+    pub(crate) fn denied(&self) -> Vec<ProcRule> {
+        read_locked(&self.inner).deny.in_force().cloned().collect()
+    }
+
     /// Decide an exec target with the current overlay folded onto `base` (a short read-lock held for
     /// the decision). Fast-pathed when the overlay is empty — the common case — to `base.decide`,
     /// mirroring the egress proxy's borrow-when-empty effective policy.

@@ -19,7 +19,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::proc_policy::{self, ProcMode, ProcPolicy, Verdict};
+use crate::proc_policy::{self, ProcMode, ProcPolicy, ProcRule, Verdict};
 
 use super::learn::Synthesis;
 use super::locks::locked;
@@ -84,6 +84,13 @@ impl Granularity {
 ///   like it undid a refusal the operator wrote on purpose. Surfaced as a note instead.
 /// - [`Verdict::Ask`] — nothing speaks about it. This is what a rule is synthesized for.
 ///
+/// Then what a person refused during the run, which no layer of the configuration holds and the next
+/// launch has forgotten: a rule written for it would be the answer that launch goes by. So no rule is
+/// proposed that names a target a `--session` deny rule refused, or anything such a rule names while
+/// it is in force as the run ends. One that was let go of, or whose time was over, holds nothing more
+/// back than what it refused. A `--session` allow rule changes nothing here: the program it let run
+/// is one to learn.
+///
 /// Never emits a rule the write path would reject ([`proc_policy::validate_rule`] is the same gate
 /// `sbx proc allow` passes through), never one that would admit more than the target it was learned
 /// from ([`literal_rule`]), and never drops a target without a note.
@@ -116,16 +123,24 @@ pub(crate) fn synthesize(record: &Record, policy: &ProcPolicy, gran: Granularity
         ));
     }
     for target in record.targets.difference(&record.session_denied) {
-        match oracle.decide(&[], target) {
-            Verdict::Allow => continue,
-            Verdict::Deny => {
-                notes.push(format!(
-                    "proc-learn: `{target}` ran but a `[proc] deny` rule names it — left alone, an \
-                     allow would be inert beside it"
-                ));
-                continue;
-            }
-            Verdict::Ask => {}
+        let verdict = oracle.decide(&[], target);
+        if verdict == Verdict::Deny {
+            notes.push(format!(
+                "proc-learn: `{target}` ran but a `[proc] deny` rule names it — left alone, an \
+                 allow would be inert beside it"
+            ));
+            continue;
+        }
+        if let Some(deny) = record.session_deny.iter().find(|deny| deny.names(target)) {
+            notes.push(format!(
+                "proc-learn: `{target}` ran, and the `--session` deny rule `{}` given since names \
+                 it — left alone, an allow would undo that refusal",
+                deny.as_str()
+            ));
+            continue;
+        }
+        if verdict == Verdict::Allow {
+            continue;
         }
         // A target with no usable basename (a path ending in `/`, which the fold does not produce
         // but the record does not promise either) has nothing to write a rule about. Said out loud,
@@ -133,6 +148,18 @@ pub(crate) fn synthesize(record: &Record, policy: &ProcPolicy, gran: Granularity
         // one rule short.
         match rule_naming(target, gran) {
             Ok(rule) => {
+                if let Some(refused) = refusal_undone(record, rule) {
+                    let narrower = match gran {
+                        Granularity::Name => ". `--proc-learn=path` tells them apart",
+                        Granularity::Path => "",
+                    };
+                    notes.push(format!(
+                        "proc-learn: `{target}` produced no rule at `{}` granularity: `{rule}` \
+                         would also admit {refused}{narrower}",
+                        gran.as_str()
+                    ));
+                    continue;
+                }
                 rules.insert(rule.to_string());
             }
             Err(why) => notes.push(format!(
@@ -142,6 +169,22 @@ pub(crate) fn synthesize(record: &Record, policy: &ProcPolicy, gran: Granularity
         }
     }
     Synthesis::new(rules.into_iter().collect(), notes)
+}
+
+/// What a person refused during the run `record` is of that the candidate `rule` would let in at the
+/// next launch, in the words of a note, or `None` where it lets in nothing of it.
+fn refusal_undone(record: &Record, rule: &str) -> Option<String> {
+    let rule = ProcRule::new(rule);
+    if let Some(target) = record.session_denied.iter().find(|t| rule.names(t)) {
+        return Some(format!(
+            "`{target}`, which a `--session` deny rule refused during the run"
+        ));
+    }
+    let deny = record.session_deny.iter().find(|deny| deny.meets(&rule))?;
+    Some(format!(
+        "what the `--session` deny rule `{}` names",
+        deny.as_str()
+    ))
 }
 
 /// The rule that names the program `target` at the width `gran`, or why none does: one the write
@@ -259,6 +302,8 @@ impl Learned {
         Record {
             targets: read(&self.targets),
             session_denied: read(&self.session_denied),
+            // The rules are the supervisor's to add (`ProcEnforce::learned`): this holds targets.
+            session_deny: Vec::new(),
             truncated: self.truncated.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
@@ -272,6 +317,8 @@ pub(crate) struct Record {
     pub(crate) targets: BTreeSet<String>,
     /// The targets a live `--session` deny rule refused during the run. Reported, never learned.
     pub(crate) session_denied: BTreeSet<String>,
+    /// The `--session` deny rules in force as the run ended, whether they refused anything or not.
+    pub(crate) session_deny: Vec<ProcRule>,
     /// Whether [`Learned::CAP`] was reached, so the set is a prefix of what ran rather than all of
     /// it. Carried beside the targets because a short allowlist and a truncated record look the same
     /// from the outside, and only one of them is safe to act on.
@@ -529,6 +576,143 @@ mod tests {
                     synth.notes
                 );
             }
+        }
+    }
+
+    /// What a person refused while the app ran is not let in by what the run wrote: decided as the
+    /// next launch decides it, under `ask` with the learned rules and no `--session` rule left, it
+    /// is still asked about. The programs nobody refused are learned all the same.
+    #[test]
+    fn a_learned_rule_never_admits_what_a_session_deny_refused() {
+        // The targets that ran, those a `--session` deny refused, the deny rules in force as the run
+        // ended, what must not be let in, and the rules learned at `name` and at `path`.
+        type Case<'a> = (
+            &'a [&'a str],
+            &'a [&'a str],
+            &'a [&'a str],
+            &'a [&'a str],
+            &'a [&'a str],
+            &'a [&'a str],
+        );
+        const CURL: &str = "/usr/bin/curl";
+        const OTHER: &str = "/opt/x/curl";
+        const GIT: &str = "/usr/bin/git";
+        #[rustfmt::skip]
+        let cases: [(Case, &str); 12] = [
+            ((&[GIT, CURL], &[], &["curl"], &[CURL], &["git"], &[GIT]),
+             "it ran, and was refused by name afterwards"),
+            ((&[GIT, CURL], &[], &[CURL], &[CURL], &["git"], &[GIT]),
+             "it ran, and was refused by path afterwards"),
+            ((&[GIT, OTHER], &[CURL], &[CURL], &[CURL], &["git"], &[OTHER, GIT]),
+             "another program of its name ran"),
+            ((&[GIT, OTHER], &[CURL], &[], &[CURL], &["git"], &[OTHER, GIT]),
+             "the rule that refused it is no longer in force"),
+            ((&[GIT, OTHER], &[], &[CURL], &[CURL], &["git"], &[OTHER, GIT]),
+             "it never started under the rule that names it"),
+            ((&[GIT, OTHER], &[], &["/usr/*/cu?l"], &["/usr/local/bin/curl"], &["git"], &[OTHER, GIT]),
+             "a path pattern names it"),
+            ((&[GIT, OTHER], &[], &["./curl"], &["./curl"], &["git"], &[OTHER, GIT]),
+             "a rule for a relative path names it"),
+            ((&[GIT, OTHER], &[], &["cu*"], &[CURL, OTHER], &["git"], &[GIT]),
+             "a name pattern names it"),
+            ((&["./curl", GIT], &["tools/curl"], &[], &["tools/curl"], &["git"], &["./curl", GIT]),
+             "a relative target was refused"),
+            ((&["./a/../curl", GIT], &["./curl"], &[], &["./curl"], &["git"], &[GIT]),
+             "another spelling of it ran"),
+            ((&[GIT, CURL], &[], &["wget", "/usr/bin/wget"], &["/usr/bin/wget"], &["curl", "git"], &[CURL, GIT]),
+             "the rule names nothing that ran"),
+            ((&[GIT, CURL], &[], &[], &[], &["curl", "git"], &[CURL, GIT]),
+             "nothing was refused"),
+        ];
+        for ((ran, denied, deny, kept_out, by_name, by_path), case) in cases {
+            let record = Record {
+                session_denied: denied.iter().map(|t| (*t).to_string()).collect(),
+                session_deny: deny.iter().map(|r| ProcRule::new(r)).collect(),
+                ..record(ran)
+            };
+            for (gran, want) in [(Granularity::Name, by_name), (Granularity::Path, by_path)] {
+                let (allow, deny) = (["sh".to_string()], ["nc".to_string()]);
+                let config = ProcPolicy::new(ProcMode::Enforce, &allow, &deny);
+                let synth = synthesize(&record, &config, gran);
+                assert_eq!(synth.rules, want, "{case}, {gran:?}: {:?}", synth.notes);
+                let written = [&allow[..], &synth.rules].concat();
+                let next = ProcPolicy::new(ProcMode::Ask, &written, &deny);
+                for target in kept_out {
+                    assert_ne!(
+                        next.decide(&[], target),
+                        Verdict::Allow,
+                        "{case}, {gran:?}: `{target}` is let in by {:?}",
+                        synth.rules
+                    );
+                }
+                assert_eq!(
+                    synth.notes.len(),
+                    denied.len() + ran.len() - want.len(),
+                    "{case}, {gran:?}: a program left out is told: {:?}",
+                    synth.notes
+                );
+            }
+        }
+    }
+
+    /// Each note says what the refusal was and what to do of it: a rule given since, a program of
+    /// the same name, and a rule that names one. Only at `name` is there a narrower level to ask for.
+    #[test]
+    fn a_program_left_out_for_a_session_deny_says_which_refusal() {
+        let with = |ran: &str, denied: &[&str], deny: &[&str], gran| {
+            let record = Record {
+                session_denied: denied.iter().map(|t| (*t).to_string()).collect(),
+                session_deny: deny.iter().map(|r| ProcRule::new(r)).collect(),
+                ..record(&[ran])
+            };
+            synthesize(&record, &policy(&[], &[]), gran)
+                .notes
+                .pop()
+                .unwrap()
+        };
+        let given_since = with("/usr/bin/curl", &[], &["cur*"], Granularity::Name);
+        assert!(
+            given_since.contains("`/usr/bin/curl` ran")
+                && given_since.contains("`cur*` given since"),
+            "{given_since}"
+        );
+        let same_name = with("/opt/x/curl", &["/usr/bin/curl"], &[], Granularity::Name);
+        assert!(
+            same_name.contains("`/opt/x/curl` produced no rule")
+                && same_name.contains("`/usr/bin/curl`, which a `--session` deny rule refused")
+                && same_name.ends_with("`--proc-learn=path` tells them apart"),
+            "{same_name}"
+        );
+        let named = with("/opt/x/curl", &[], &["/usr/bin/*"], Granularity::Name);
+        assert!(
+            named.contains("what the `--session` deny rule `/usr/bin/*` names"),
+            "{named}"
+        );
+        let spelled = with("./a/../curl", &["./curl"], &[], Granularity::Path);
+        assert!(!spelled.contains("--proc-learn=path"), "{spelled}");
+    }
+
+    /// What the configuration says of a program does not hide what a person refused, nor the other
+    /// way round: one a deny rule of its own names stays refused at the next launch, and is told as
+    /// that. One an allow rule of its own names runs again there, so the refusal is told, although
+    /// nothing was about to be written.
+    #[test]
+    fn a_program_the_config_names_is_told_beside_a_session_deny() {
+        let record = Record {
+            session_deny: vec![ProcRule::new("curl")],
+            ..record(&["/usr/bin/curl"])
+        };
+        for (config, told) in [
+            (policy(&[], &["curl"]), "`[proc] deny` rule names it"),
+            (policy(&["curl"], &[]), "`--session` deny rule `curl`"),
+        ] {
+            let synth = synthesize(&record, &config, Granularity::Name);
+            assert!(synth.rules.is_empty(), "{:?}", synth.rules);
+            assert!(
+                synth.notes.len() == 1 && synth.notes[0].contains(told),
+                "{told}: {:?}",
+                synth.notes
+            );
         }
     }
 

@@ -10056,6 +10056,51 @@ fn a_file_whose_mode_flips_under_the_scan_never_crosses_unread() {
     );
 }
 
+/// A learning run's record carries the deny rules a person gave the session that are in force as it
+/// ends, as `sbx proc deny --session` gives them: one let go of or over is not among them, nor is an
+/// allow rule. A launch that learns nothing has no record to carry them.
+#[test]
+fn a_learning_record_carries_the_session_deny_rules_in_force() {
+    use crate::sandbox::proc_control::{inject_proc_rule, retract_proc_rule};
+    let given = |learn: bool| {
+        let data = TmpDir::new();
+        let (enforce, _) = start(
+            data.path(),
+            Path::new("/nonexistent/shim"),
+            ProcPolicy::no_rule(),
+            None,
+            Arc::new(crate::sandbox::notify_sink::Notifier::disabled()),
+            learn,
+            None,
+        )
+        .expect("the supervisor starts");
+        let socket = enforce.control_socket.clone().expect("a control socket");
+        for (verdict, rule, held) in [
+            (Verdict::Deny, "curl", Held::Session),
+            (
+                Verdict::Deny,
+                "/usr/bin/wget",
+                Held::For(Duration::from_secs(3600)),
+            ),
+            (Verdict::Deny, "over", Held::For(Duration::ZERO)),
+            (Verdict::Deny, "gone", Held::Session),
+            (Verdict::Allow, "git", Held::Session),
+        ] {
+            inject_proc_rule(&socket, verdict, rule, held).expect("the rule is given");
+        }
+        retract_proc_rule(&socket, Verdict::Deny, "gone").expect("the rule is let go of");
+        enforce.learned()
+    };
+    let record = given(true).expect("a learning run keeps a record");
+    let rules: Vec<&str> = record
+        .session_deny
+        .iter()
+        .map(|rule| rule.as_str())
+        .collect();
+    assert_eq!(rules, ["curl", "/usr/bin/wget"]);
+    assert!(given(false).is_none());
+}
+
 #[test]
 fn a_learning_run_keeps_a_session_deny_apart_from_what_the_config_refused() {
     // A refusal the config's own rules make is learned as a target (the synthesis reports it beside

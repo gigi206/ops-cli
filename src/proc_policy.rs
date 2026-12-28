@@ -169,6 +169,31 @@ impl ProcRule {
             && self.matches(&other.pattern, basename(&other.pattern))
     }
 
+    /// Whether this rule matches the exec target `path`, folded as [`ProcPolicy::decide_chain`]
+    /// folds one.
+    pub(crate) fn names(&self, path: &str) -> bool {
+        let path = lexical_path(path);
+        self.matches(&path, basename(&path))
+    }
+
+    /// Whether some target is matched both by this rule and by `literal`, a rule that holds no
+    /// wildcard.
+    ///
+    /// A path rule matches a program of the name `literal` gives where some end of its pattern
+    /// matches that name behind a `/`: whatever stands ahead of that end matches some directory.
+    pub(crate) fn meets(&self, literal: &ProcRule) -> bool {
+        if !self.on_path || literal.on_path {
+            return self.names(&literal.pattern);
+        }
+        let named = format!("/{}", literal.pattern);
+        let mut ends = self
+            .pattern
+            .char_indices()
+            .map(|(at, _)| &self.pattern[at..]);
+        // A relative target can be the name alone.
+        self.names(&literal.pattern) || ends.any(|end| glob_match(end, &named))
+    }
+
     /// Whether this rule matches an exec target. A path rule globs the whole `path`; a basename rule
     /// globs the final component.
     ///
@@ -1115,6 +1140,47 @@ mod tests {
         assert!(!glob_match("c?rl", "crl"));
         // A trailing star swallows the rest, including empty.
         assert!(glob_match("git*", "git"));
+    }
+
+    /// Two rules meet where a target exists that both match, on every pattern of a few characters
+    /// against a rule that names one program, and on every target long enough to tell. A path with
+    /// an empty component is one the fold never leaves, so a pattern that only matches such a one is
+    /// told to meet, which the definition here admits as well.
+    #[test]
+    fn two_rules_meet_where_one_target_is_matched_by_both() {
+        fn texts(alphabet: &[char], longest: usize) -> Vec<String> {
+            let mut all = vec![String::new()];
+            let mut last = all.clone();
+            for _ in 0..longest {
+                last = last
+                    .iter()
+                    .flat_map(|text| alphabet.iter().map(move |c| format!("{text}{c}")))
+                    .collect();
+                all.extend(last.iter().cloned());
+            }
+            all
+        }
+        let targets = texts(&['a', 'b', '/'], 6);
+        for pattern in texts(&['a', '/', '*', '?'], 4) {
+            // As compiled: the fold is the compiler's, and is not what is asked about here.
+            if pattern.is_empty() || lexical_path(&pattern) != pattern {
+                continue;
+            }
+            let rule = ProcRule::new(&pattern);
+            for literal in ["a", "b", "/a", "/a/b", "a/b"] {
+                let literal = ProcRule::new(literal);
+                let both = targets.iter().any(|target| {
+                    let name = basename(target);
+                    rule.matches(target, name) && literal.matches(target, name)
+                });
+                assert_eq!(
+                    rule.meets(&literal),
+                    both,
+                    "`{pattern}` and `{}`",
+                    literal.as_str()
+                );
+            }
+        }
     }
 
     /// A match agrees with the definition of the grammar, on every pattern and every text of a few

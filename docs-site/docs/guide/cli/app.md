@@ -155,9 +155,15 @@ rule grammar has no escape, so a name carrying `*` or `?` would be written as a 
 whitespace is trimmed when a rule is read back, so ` git` would admit `git`. At `path`
 level, a program the app started by a relative name with no `/` in it would be written
 as a name rule, so it is reported too. Each such program gets a note naming it, and
-stays for [`sbx proc allow`](proc#allow--deny) to decide. A program refused during the
-run by a [`sbx proc deny --session`](proc#allow--deny) rule is reported and never
-turned into an allow, which would undo that refusal.
+stays for [`sbx proc allow`](proc#allow--deny) to decide.
+
+**What you refused during the run is never let in by it.** A program a
+[`sbx proc deny --session`](proc#allow--deny) rule refused is reported and never turned
+into an allow, which would undo that refusal. So is one that ran before you gave the rule,
+as long as the rule is still in force when the run ends. At `name` level, a rule also admits
+every other program of that name: when one of them is a program you refused, or one a rule you
+gave names, nothing is learned for that name. A note says which refusal it was, and `path` level
+learns the program that ran on its own.
 
 Every posture is learnable except `ask` itself, which is refused: under `ask` an
 unmatched exec is already put to a person, and a run cannot pre-answer a question that

@@ -243,20 +243,27 @@ pub(crate) struct ProcEnforce {
     undecidable: Arc<Undecidable>,
     /// Shared with the supervisor thread on a `--proc-learn` run, absent otherwise.
     learned: Option<Arc<crate::sandbox::proclearn::Learned>>,
+    /// Shared with the control server and the supervisor thread: what a person decided for this
+    /// session, which a learning run's record carries.
+    overlay: Arc<ProcOverlay>,
     /// What this policy's mode does with a decision that had nothing to match, in the words the
     /// teardown report needs. Captured at start-up because the policy itself moves into the thread.
     unmatched: &'static str,
 }
 
 impl ProcEnforce {
-    /// The distinct exec targets this run decided against, and whether the record was cut short —
-    /// `None` when this launch was not a learning one.
+    /// The distinct exec targets this run decided against, whether the record was cut short, and the
+    /// `--session` deny rules still in force — `None` when this launch was not a learning one.
     ///
     /// Read once the workload has exited and before the guard is dropped, exactly like
     /// [`refusals`](ProcEnforce::refusals): nothing execs after the command returns, so the set is
     /// the run's whole account of what it ran.
     pub(crate) fn learned(&self) -> Option<crate::sandbox::proclearn::Record> {
-        self.learned.as_ref().map(|l| l.snapshot())
+        let learned = self.learned.as_ref()?;
+        Some(crate::sandbox::proclearn::Record {
+            session_deny: self.overlay.denied(),
+            ..learned.snapshot()
+        })
     }
 
     /// The exec targets this supervisor refused, in order, deduplicated.
@@ -464,6 +471,7 @@ fn start_inner(
         ring: ring.clone(),
         undecidable: Arc::new(Undecidable::default()),
         learned: learn.then(|| Arc::new(crate::sandbox::proclearn::Learned::default())),
+        overlay: overlay.clone(),
         // Captured before the policy moves into the thread below.
         unmatched: unmatched_word(&policy),
     };
