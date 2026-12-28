@@ -1104,6 +1104,33 @@ fn a_move_mise_gives_no_origin_for_takes_it_from_the_listing() {
     );
 }
 
+/// A tool that was not installed before a roll left no version, so its move is not a step back.
+#[test]
+fn a_tool_a_roll_installs_first_is_not_a_step_back() {
+    assert!(transition_regression("node (none) → 26.15.1").is_none());
+    assert!(transition_regression("node 26.15.1 → 24.22.3").is_some());
+}
+
+/// A tool declared at two versions is pinned to both. Its declaration is current when any of the
+/// pins is the release it names, whichever of them the listing has first.
+#[test]
+fn a_check_reads_every_pin_of_a_tool_declared_at_two_versions() {
+    let checked = |held: &str| {
+        let captured = format!(
+            "{MISE_STATE_MARKER}\n{{\"ls\":{{\"node\":[{{\"version\":\"24.24.0\",\"installed\":true}},\
+             {{\"version\":\"26.15.1\",\"installed\":true}}]}},\"outdated\":{{}},\"within\":{{}},\
+             \"held\":[\"{held}\",\"24.24.0\"]}}\n"
+        );
+        let tokens = ["node@lts", "node@24"].map(String::from);
+        parse_mise_state(&captured, &tokens).unwrap()
+    };
+    assert!(matches!(
+        &checked("26.15.1")[..],
+        [MiseCheck::Current { .. }]
+    ));
+    assert!(matches!(&checked("28.0.0")[..], [MiseCheck::Behind { to, .. }] if to == "28.0.0"));
+}
+
 /// mise says nothing of an alias whose release is already installed: it moves the pin there, and
 /// names the other tools of the same roll only. The report has every pin that moved, each once.
 #[test]

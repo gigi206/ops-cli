@@ -345,8 +345,10 @@ pub(crate) fn fresh_release_tokens(packages: &[Package], named: &[String]) -> Ve
 /// in-cage globally with `mise use -g`. Trusted-only, exactly like the host-side `nix:`
 /// path: an untrusted project's `mise:` package is dropped here (its withholding is
 /// warned once by [`provision`]'s admission, so this stays a quiet pure filter). The
-/// token is what follows `mise:`, passed to mise verbatim.
+/// token is what follows `mise:`, passed to mise verbatim. One that several layers declare is named
+/// once: a roll handed the same tool twice reports two moves for the one it makes.
 pub(crate) fn mise_packages(packages: &[Package]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
     packages
         .iter()
         .filter(|p| p.state == TrustState::Trusted)
@@ -364,6 +366,7 @@ pub(crate) fn mise_packages(packages: &[Package]) -> Vec<String> {
             | Backend::Binary(_)
             | Backend::BinaryResolve { .. } => None,
         })
+        .filter(|token| seen.insert(token.clone()))
         .collect()
 }
 
@@ -913,6 +916,22 @@ mod tests {
             mise_packages(&pkgs_with_flake),
             vec!["aqua:example/demo-tool".to_string()],
             "a flake package is not a mise token"
+        );
+    }
+
+    /// Two layers may declare one tool under names of their own, a project and its app for one: it
+    /// is equipped and rolled once. Declared otherwise, at another version for one, it stays apart.
+    #[test]
+    fn mise_packages_names_a_tool_two_layers_declare_alike_once() {
+        let named = |name: &str, token: &str| mise_package(name, token, TrustState::Trusted);
+        assert_eq!(
+            mise_packages(&[
+                named("nodejs", "node@lts"),
+                named("demo-tool", "aqua:example/demo-tool"),
+                named("runtime", "node@lts"),
+                named("old-runtime", "node@22"),
+            ]),
+            ["node@lts", "aqua:example/demo-tool", "node@22"]
         );
     }
 

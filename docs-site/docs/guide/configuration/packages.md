@@ -157,7 +157,9 @@ when you ask it to, and only then.
 That holds for a version that moves upstream too: a package declared as `mise:node@lts` or
 `mise:npm:some-cli@latest` stays at the version it is pinned to, and a launch does not ask what
 the alias names today. **Editing the declaration is the exception**: the next launch applies the
-new one, so changing `@lts` to `@22` installs a release of 22, and pins that.
+new one, so changing `@lts` to `@22` installs a release of 22, and pins that. So is a tool
+declared at two versions at once, `node@22` beside `node@lts`: `mise upgrade` does not advance
+the pins of such a tool, so each launch applies both declarations anew.
 
 **The pin covers the tools the profile declares today.** A launch rewrites the entry for
 each tool it equips and leaves every other line of that config alone, including one an

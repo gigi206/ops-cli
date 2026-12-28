@@ -813,15 +813,16 @@ fn parse_mise_state(captured: &str, tokens: &[String]) -> Result<Vec<MiseCheck>,
             .get("ls")
             .and_then(|ls| ls.get(&key))
             .and_then(serde_json::Value::as_array)
-            .and_then(|entries| {
-                entries.iter().find(|e| {
-                    e.get("installed")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false)
-                })
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                e.get("installed")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
             })
-            .and_then(|e| Some((text(e.get("version"))?, text(e.get("install_path")))));
-        let Some((version, path)) = installed else {
+            .filter_map(|e| Some((text(e.get("version"))?, text(e.get("install_path")))));
+        let pins: Vec<(String, Option<String>)> = installed.collect();
+        let Some((version, _)) = pins.first().cloned() else {
             checks.push(MiseCheck::NotEquipped { tool });
             continue;
         };
@@ -832,13 +833,16 @@ fn parse_mise_state(captured: &str, tokens: &[String]) -> Result<Vec<MiseCheck>,
                 .and_then(|entry| Some((text(entry.get("current")), text(entry.get("bump"))?)))
                 .map(|(from, to)| (from.unwrap_or_else(|| version.clone()), to))
         } else {
-            // A directory is named after its version, a character mise does not write there aside,
-            // so it is the pin's own directory that says the pin is already where the roll goes.
-            let pinned_in = path.as_deref().and_then(|path| path.rsplit('/').next());
-            within()
-                .or_else(|| {
-                    text(doc.get("held")?.get(at)).filter(|held| Some(held.as_str()) != pinned_in)
+            // A tool declared at two versions has a pin for each. `held` names a directory, which
+            // is a version but for a character mise does not write there, as in `ref:main`.
+            let is_pinned = |to: &String| {
+                pins.iter().any(|(version, path)| {
+                    version == to || path.as_deref().and_then(|p| p.rsplit('/').next()) == Some(to)
                 })
+            };
+            within()
+                .or_else(|| text(doc.get("held")?.get(at)))
+                .filter(|to| !is_pinned(to))
                 .map(|to| (version.clone(), to))
         };
         match target {
@@ -1455,6 +1459,10 @@ fn pool_moves(captured: &str, tokens: &[String]) -> Option<Vec<String>> {
 fn transition_regression(line: &str) -> Option<crate::version::Regression> {
     let (before, new) = line.split_once(" → ")?;
     let old = before.rsplit(' ').next()?;
+    // What mise prints for a tool that had no version.
+    if old == "(none)" {
+        return None;
+    }
     crate::version::regression(old.trim(), new.trim())
 }
 

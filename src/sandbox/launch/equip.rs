@@ -43,9 +43,11 @@ pub(super) enum EquipVerb<'a> {
     /// its pin names, which mise answers from what is installed. Equipped means that the last equip
     /// that succeeded was given this very token ([`EQUIPPED_TOKENS`]), and that the pinned version
     /// is installed. A token that is new, or declared differently, is handed over as declared, and
-    /// so is one whose pin is not a plain version, such as `ref:main`. The list of tokens carries
-    /// no version: the pin stays the one place that has it, so a roll, or an agent that updates its
-    /// own tool, moves it there alone.
+    /// so is one whose pin is not a plain version, such as `ref:main`, and one whose tool another
+    /// token declares at another version: `mise upgrade` leaves the pins of such a tool where they
+    /// are, and it is the launch that moves them. The list of tokens carries no version: the pin
+    /// stays the one place that has it, so a roll, or an agent that updates its own tool, moves it
+    /// there alone.
     PinGlobally,
     /// `mise install` only the tokens no installed version satisfies: the project's lane, the
     /// tools of the project's own mise file.
