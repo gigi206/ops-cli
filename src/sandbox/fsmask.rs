@@ -1144,7 +1144,7 @@ fn git_common_dir(reach: &Reach, dir: &Path) -> Result<PathBuf, String> {
         Ok(meta) => meta,
     };
     let named = if meta.is_file() {
-        match read_held_git_path(reach, &file, b"")
+        match read_held_git_path(reach, &file, GitPointer::CommonDir)
             .map_err(|e| visible(&git_unreadable("read", &file, &e)))?
         {
             Some(Ok(named)) => Some(named),
@@ -1767,19 +1767,34 @@ fn git_modules_dir(reach: &Reach, repo: &GitRepo, refused: &mut Option<String>) 
 
 /// The repository a `.git` file names, or `None` when git would not read the file as a pointer.
 fn gitfile_target(file: &Path) -> io::Result<Option<PathBuf>> {
-    read_git_path(file, b"gitdir: ")
+    read_git_path(file, GitPointer::DotGit)
 }
 
 /// [`gitfile_target`] for a `.git` file the launch holds where the cage writes it
 /// ([`read_held_git_path`]).
 fn held_gitfile_target(reach: &Reach, file: &Path) -> io::Result<Option<Result<PathBuf, PathBuf>>> {
-    read_held_git_path(reach, file, b"gitdir: ")
+    read_held_git_path(reach, file, GitPointer::DotGit)
 }
 
-/// The path a file git reads a path from names, or `None` when it does not start with `prefix`:
+/// A file git reads the place of a repository or of a work tree from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitPointer {
+    /// A `.git` file, whose `gitdir: ` line names the repository.
+    DotGit,
+    /// The `commondir` of a git directory, naming the one whose configuration and hooks git reads.
+    CommonDir,
+    /// The `gitdir` of a linked worktree, naming the `.git` file of its work tree.
+    WorkTree,
+}
+
+/// The largest file git reads a path from that sbx reads. It is git's own bound for a `.git` file;
+/// git sets none for the two others.
+const GIT_POINTER_MAX: u64 = 1024 * 1024;
+
+/// The path the file `file` git reads a path from names, or `None` when git reads none there:
 /// [`read_git_value`], read against the file's directory when it is not absolute.
-fn read_git_path(file: &Path, prefix: &[u8]) -> io::Result<Option<PathBuf>> {
-    Ok(read_git_value(file, prefix)?.map(|value| git_file_dir(file).join(value)))
+fn read_git_path(file: &Path, kind: GitPointer) -> io::Result<Option<PathBuf>> {
+    Ok(read_git_value(file, kind)?.map(|value| git_file_dir(file).join(value)))
 }
 
 /// [`read_git_path`] for a file the launch holds where the cage writes it, with `Err` naming a
@@ -1789,9 +1804,9 @@ fn read_git_path(file: &Path, prefix: &[u8]) -> io::Result<Option<PathBuf>> {
 fn read_held_git_path(
     reach: &Reach,
     file: &Path,
-    prefix: &[u8],
+    kind: GitPointer,
 ) -> io::Result<Option<Result<PathBuf, PathBuf>>> {
-    let Some(value) = read_git_value(file, prefix)? else {
+    let Some(value) = read_git_value(file, kind)? else {
         return Ok(None);
     };
     let base = git_file_dir(file);
@@ -1806,49 +1821,62 @@ fn git_file_dir(file: &Path) -> &Path {
     file.parent().unwrap_or(Path::new("/"))
 }
 
-/// The path a file git reads a path from names, as written, or `None` when it does not start with
-/// `prefix`.
+/// The path the file `file` git reads a path from names, as written, or `None` when git reads none
+/// there.
 ///
-/// The file is read the way git reads a `.git` file or a `commondir`: everything after `prefix`,
-/// less the line ends that close it, is the path, relative to the file's directory when it is not
-/// absolute. The read stops past the longest path the kernel resolves, since a file longer than
-/// that names a path git cannot open.
+/// It is read the way git reads it: the line ends that close the file are dropped, however many,
+/// and what is left, after `gitdir: ` in a `.git` file, is the path up to the first NUL byte,
+/// relative to the file's directory when it is not absolute.
+///
+/// What sbx does not read is an error, never `None`, which a caller takes for a file that names
+/// nothing: a file larger than [`GIT_POINTER_MAX`], which git reads unless it is a `.git` file, and
+/// a path that is longer than the kernel resolves once joined to the file's directory. git follows
+/// one in a `commondir` or a `gitdir` a directory at a time, and joins the one in a submodule's
+/// `.git` file to a shorter spelling of that directory. A `.git` file whose path is that long by
+/// itself names nothing to git, and neither does one with no path; a path cut to nothing by a NUL
+/// byte is the file's own directory.
 ///
 /// The cage can write the file, so it is opened without following a link or waiting on a FIFO,
 /// and its type is checked on the descriptor, as [`super::inspect::read_cage_file`] does: a check
 /// on the path answers about whatever was there at that instant. Anything but a regular file is
 /// an error.
-fn read_git_value(file: &Path, prefix: &[u8]) -> io::Result<Option<PathBuf>> {
+fn read_git_value(file: &Path, kind: GitPointer) -> io::Result<Option<PathBuf>> {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
-    /// Past the kernel's `PATH_MAX`, with room for the `gitdir: ` prefix.
-    const GITFILE_MAX: u64 = 8192;
+    let unread = |why: String| Err(io::Error::new(io::ErrorKind::InvalidData, why));
     let opened = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(file)?;
     if !opened.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "not a regular file",
-        ));
+        return unread("not a regular file".to_string());
     }
-    let mut head = Vec::new();
-    opened.take(GITFILE_MAX).read_to_end(&mut head)?;
-    if head.len() as u64 == GITFILE_MAX {
-        return Ok(None);
+    let mut body = Vec::new();
+    opened.take(GIT_POINTER_MAX + 1).read_to_end(&mut body)?;
+    if body.len() as u64 > GIT_POINTER_MAX {
+        return unread(format!("larger than {} MiB", GIT_POINTER_MAX >> 20));
     }
-    let Some(mut named) = head.strip_prefix(prefix) else {
+    while body.last().is_some_and(|end| matches!(end, b'\n' | b'\r')) {
+        body.pop();
+    }
+    let prefix: &[u8] = match kind {
+        GitPointer::DotGit => b"gitdir: ",
+        GitPointer::CommonDir | GitPointer::WorkTree => b"",
+    };
+    let Some(named) = body.strip_prefix(prefix) else {
         return Ok(None);
     };
-    while let Some(rest) = named
-        .strip_suffix(b"\n")
-        .or_else(|| named.strip_suffix(b"\r"))
-    {
-        named = rest;
+    let too_long = |path: &[u8]| path.len() >= libc::PATH_MAX as usize;
+    let cut = named.split(|byte| *byte == 0).next().unwrap_or_default();
+    if kind == GitPointer::DotGit && (named.is_empty() || too_long(cut)) {
+        return Ok(None);
     }
-    Ok(Some(PathBuf::from(std::ffi::OsStr::from_bytes(named))))
+    let value = PathBuf::from(std::ffi::OsStr::from_bytes(cut));
+    if too_long(git_file_dir(file).join(&value).as_os_str().as_bytes()) {
+        return unread("it names a path longer than the kernel resolves".to_string());
+    }
+    Ok(Some(value))
 }
 
 /// Whether the project's `.git` is a symbolic link while no trusted layer set `git_writable`, which
@@ -3294,7 +3322,7 @@ fn main_work_tree(repo: &GitRepo) -> Result<Option<GitRepo>, String> {
 /// the cage does not write it, or where there is no `.git`, git reads no work tree of this
 /// repository there.
 fn linked_work_tree(reach: &Reach, dir: &Path) -> Result<Option<PathBuf>, String> {
-    let read = match read_held_git_path(reach, &dir.join("gitdir"), b"") {
+    let read = match read_held_git_path(reach, &dir.join("gitdir"), GitPointer::WorkTree) {
         Ok(Some(Err(climbed))) => {
             return Err(git_climb_refusal(
                 &climbed,
@@ -3393,7 +3421,7 @@ fn linked_work_tree(reach: &Reach, dir: &Path) -> Result<Option<PathBuf>, String
 /// names, less a final `.git`, or `None` when there is none ([`read_git_path`]); the error when a
 /// `gitdir` is there and cannot be read, since git still runs in that work tree.
 fn listed_work_tree(dir: &Path) -> io::Result<Option<PathBuf>> {
-    work_tree_listed(read_git_path(&dir.join("gitdir"), b""))
+    work_tree_listed(read_git_path(&dir.join("gitdir"), GitPointer::WorkTree))
 }
 
 /// The work tree a linked worktree's `gitdir`, as `read` read it, lists ([`listed_work_tree`]).
@@ -3684,6 +3712,9 @@ struct RepoFiles {
     /// [`NESTED_HOOKS_MAX`], or all of them where it cannot be listed, which does not keep git from
     /// running a hook by its name.
     more: bool,
+    /// The `commondir` files that were there and could not be read, so that the directory git
+    /// reads the configuration and the hooks of was not looked at.
+    unread: BTreeSet<PathBuf>,
 }
 
 impl RepoFiles {
@@ -3949,9 +3980,19 @@ impl NestedLook {
 
     /// The directory the `commondir` in `git_dir` names, where git reads that repository's
     /// configuration and hooks, when it is another directory where the cage writes; `None` when
-    /// it is not, or the file cannot be read.
-    fn common_dir_of(&self, git_dir: &Path) -> Option<PathBuf> {
-        let named = read_git_path(&git_dir.join("commondir"), b"").ok()??;
+    /// it is not, or the file cannot be read, which `out` then says.
+    fn common_dir_of(&self, git_dir: &Path, out: &mut RepoFiles) -> Option<PathBuf> {
+        let file = git_dir.join("commondir");
+        let named = match read_git_path(&file, GitPointer::CommonDir) {
+            Ok(named) => named?,
+            Err(_) => {
+                // One in a directory closed altogether is not known to be there.
+                if std::fs::symlink_metadata(&file).is_ok() {
+                    out.unread.insert(file);
+                }
+                return None;
+            }
+        };
         let common = crate::trust::canonicalize_existing_prefix(&git_dir.join(named));
         (common != git_dir && self.reach.holds(&common) && common.is_dir()).then_some(common)
     }
@@ -3999,7 +4040,7 @@ impl NestedLook {
     /// Add the directory the `commondir` of the git directory `git_dir` names, less one in the
     /// project that has the shape of a repository, which the walk names at its own path.
     fn note_common_dir(&self, git_dir: &Path, out: &mut RepoFiles) {
-        let Some(common) = self.common_dir_of(git_dir) else {
+        let Some(common) = self.common_dir_of(git_dir, out) else {
             return;
         };
         if !(self.reach.in_project(&common) && git_dir_at(&common)) {
@@ -4070,7 +4111,7 @@ impl NestedLook {
             ..RepoFiles::default()
         };
         self.note_git_dir(dir, &mut out);
-        match named("commondir").and_then(|_| self.common_dir_of(dir)) {
+        match named("commondir").and_then(|_| self.common_dir_of(dir, &mut out)) {
             // The directory git makes for a linked worktree of the bare repository above, with the
             // `commondir` it writes there: the walk looks at the worktree as a directory of its
             // own. Above the root there is no walk.
@@ -4260,7 +4301,8 @@ impl NestedWatch {
                 Vec::new()
             };
             came.retain(|path| !files.changed.contains(*path));
-            if came.is_empty() && files.changed.is_empty() && !files.more {
+            let unread = files.more || !files.unread.is_empty();
+            if came.is_empty() && files.changed.is_empty() && !unread {
                 if !reached {
                     unknown.push(dir);
                 }
@@ -4283,6 +4325,9 @@ impl NestedWatch {
             }
             if files.more {
                 shown.push("a hooks directory sbx cannot compare in full".to_string());
+            }
+            for file in &files.unread {
+                shown.push(format!("`{}`, which sbx cannot read", file.display()));
             }
             let shown = shown.join(", ");
             if beside {
@@ -9552,6 +9597,170 @@ mod tests {
         assert!(why.contains("which is not a directory"), "{why}");
     }
 
+    /// `value` closed with a line end, in the spellings git reads as the same path: alone, with more
+    /// line ends than a path is long, and cut by a NUL byte.
+    fn spelled(value: &[u8]) -> [(&'static str, Vec<u8>); 4] {
+        [
+            ("alone", [value, b"\n"].concat()),
+            ("CR LF", [value, b"\r\n\r\n"].concat()),
+            ("line ends", [value, &[b'\n'; 9000][..]].concat()),
+            (
+                "a NUL byte",
+                [value, b"\0", &[b'x'; 9000][..], b"\n"].concat(),
+            ),
+        ]
+    }
+
+    /// A `.git` file, a `commondir` and a `gitdir` are read as the host's git reads them, asked here
+    /// about each shape: what follows the path, a file at git's bound for a `.git` file and one
+    /// past it. What git reads and sbx does not is an error, not a file that names nothing.
+    #[test]
+    fn a_file_git_reads_a_path_from_names_what_git_reads_there() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping what git reads in its pointers: no git on this host");
+            return;
+        };
+        let base = tmp.path().canonicalize().unwrap();
+        let (tree, linked) = (base.join("tree"), base.join("linked"));
+        std::fs::create_dir(&tree).unwrap();
+        let add = git_args!["worktree", "add", "-q", "--detach", linked.as_os_str()];
+        assert!(git(&add));
+        let repo = root.join(".git");
+        let own = repo.join("worktrees/linked");
+        let asked = |dir: &Path, args: &[&str]| -> Option<Vec<u8>> {
+            let out = crate::testutil::git().args(args).current_dir(dir).output();
+            let out = out.unwrap();
+            out.status.success().then_some(out.stdout)
+        };
+        let path = |out: Vec<u8>, dir: &Path| {
+            use std::os::unix::ffi::OsStrExt as _;
+            let named = Path::new(OsStr::from_bytes(out.trim_ascii_end()));
+            dir.join(named).canonicalize().ok()
+        };
+        let filled = |line: &[u8], size: u64| {
+            let mut body = line.to_vec();
+            body.resize(size as usize, b'\n');
+            body
+        };
+        let mut wrong = Vec::new();
+        let mut same = |what: String, git: Option<PathBuf>, read: Option<PathBuf>, wanted: bool| {
+            if git != read || read.is_some() != wanted {
+                wrong.push(format!("{what}: git {git:?}, sbx {read:?}"));
+            }
+        };
+
+        let dot_git = tree.join(".git");
+        let line = b"gitdir: ../proj/.git";
+        let mut shapes: Vec<(&str, Vec<u8>, bool)> = Vec::new();
+        shapes.extend(spelled(line).map(|(what, body)| (what, body, true)));
+        shapes.push(("at the bound", filled(line, GIT_POINTER_MAX), true));
+        shapes.push(("past the bound", filled(line, GIT_POINTER_MAX + 1), false));
+        shapes.push(("a space", [&line[..], b" \n"].concat(), false));
+        shapes.push(("a line, then NUL", [&line[..], b"\n\0\n"].concat(), false));
+        shapes.push(("no prefix", b"../proj/.git\n".to_vec(), false));
+        let long = [b"gitdir: ", &b"./".repeat(2100)[..], b"../proj/.git\n"].concat();
+        shapes.push(("a path too long", long, false));
+        shapes.push(("no path", b"gitdir: \n".to_vec(), false));
+        for (what, body, wanted) in shapes {
+            std::fs::write(&dot_git, body).unwrap();
+            let read = gitfile_target(&dot_git).ok().flatten();
+            same(
+                format!("`.git`, {what}"),
+                asked(&tree, &["rev-parse", "--git-dir"]).and_then(|out| path(out, &tree)),
+                read.and_then(|named| named.canonicalize().ok()),
+                wanted,
+            );
+        }
+
+        // Cut to nothing by a NUL byte, the path is the directory of the `.git` file, which git reads
+        // as soon as it has the shape of a repository.
+        std::fs::write(&dot_git, b"gitdir: \0x\n").unwrap();
+        let read = || gitfile_target(&dot_git).unwrap().unwrap().canonicalize();
+        assert_eq!(read().unwrap(), tree);
+        for dir in ["objects", "refs"] {
+            std::fs::create_dir(tree.join(dir)).unwrap();
+        }
+        std::fs::write(tree.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let asked_there =
+            asked(&tree, &["rev-parse", "--git-dir"]).and_then(|out| path(out, &tree));
+        same(
+            "`.git`, a NUL byte first".to_string(),
+            asked_there,
+            read().ok(),
+            true,
+        );
+
+        let commondir = own.join("commondir");
+        for (what, body) in spelled(b"../..") {
+            std::fs::write(&commondir, body).unwrap();
+            let read = read_git_path(&commondir, GitPointer::CommonDir).unwrap();
+            same(
+                format!("`commondir`, {what}"),
+                asked(&linked, &["rev-parse", "--git-common-dir"])
+                    .and_then(|out| path(out, &linked)),
+                read.and_then(|named| named.canonicalize().ok()),
+                true,
+            );
+        }
+        std::fs::write(&commondir, "../..\n").unwrap();
+
+        let gitdir = own.join("gitdir");
+        let listed = path_line("", &linked.join(".git"));
+        for (what, body) in spelled(listed.trim_ascii_end()) {
+            std::fs::write(&gitdir, body).unwrap();
+            let Some(out) = asked(&root, &["worktree", "list", "--porcelain", "-z"]) else {
+                skip_incapable!("skipping the worktrees git lists: git has no `worktree list -z`");
+                break;
+            };
+            let mut trees = out
+                .split(|byte| *byte == 0)
+                .filter_map(|field| field.strip_prefix(b"worktree "))
+                .filter_map(|tree| path(tree.to_vec(), &root));
+            // Cut by a NUL byte, git lists the `.git` of the work tree as the work tree.
+            let git = trees.find(|tree| tree.starts_with(&linked)).map(|tree| {
+                let last = tree.file_name() == Some(OsStr::new(".git"));
+                tree.parent()
+                    .filter(|_| last)
+                    .map_or(tree.clone(), Path::to_path_buf)
+            });
+            same(
+                format!("`gitdir`, {what}"),
+                git,
+                listed_work_tree(&own).unwrap(),
+                true,
+            );
+        }
+
+        // Under the longest path the kernel resolves alone, and over it once joined to its directory.
+        let dots = b"./".repeat((libc::PATH_MAX as usize - 60) / 2);
+        for (kind, file, value) in [
+            (GitPointer::CommonDir, &commondir, &b"../.."[..]),
+            (GitPointer::WorkTree, &gitdir, b"../../../../linked/.git"),
+            (GitPointer::DotGit, &dot_git, b"gitdir: "),
+        ] {
+            let long = match kind {
+                GitPointer::DotGit => [value, &dots[..], b"../proj/.git"].concat(),
+                _ => [&dots[..], value].concat(),
+            };
+            assert!(long.len() < libc::PATH_MAX as usize);
+            let mut unread = vec![
+                ("past the bound", filled(value, GIT_POINTER_MAX + 1)),
+                ("a path too long once joined", long),
+            ];
+            if kind != GitPointer::DotGit {
+                unread.push(("a path too long", [&dots[..], &dots[..], value].concat()));
+            }
+            for (what, body) in unread {
+                std::fs::write(file, body).unwrap();
+                if let Ok(read) = read_git_path(file, kind) {
+                    wrong.push(format!("{}, {what}: {read:?}", file.display()));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A `.git` file or a `commondir` the cage swapped for a FIFO or a link after the launch looked
     /// at it is read without waiting on it or following it: the read answers an error at once, and
     /// the launch refuses on it.
@@ -9576,7 +9785,7 @@ mod tests {
         let paths = [fifo, link];
         std::thread::spawn(move || {
             for path in paths {
-                let _ = tx.send(read_git_path(&path, b"gitdir: ").is_err());
+                let _ = tx.send(read_git_path(&path, GitPointer::DotGit).is_err());
             }
         });
         for what in ["a FIFO", "a link"] {
@@ -9590,7 +9799,8 @@ mod tests {
     /// A linked worktree kept inside the project is carried like the project: its `.git` file, the
     /// directory a relative `core.hooksPath` names in it and the `gitdir` that lists it are held,
     /// in the form `--relative-paths` writes too, and nothing is laid under a worktree whose work
-    /// tree is gone.
+    /// tree is gone. Whatever closes the line of its `gitdir` or of its `commondir` ([`spelled`]), it
+    /// is carried, and one of them too large to be read refuses.
     #[test]
     fn a_worktree_kept_inside_the_project_is_carried_like_the_project() {
         let tmp = TmpDir::new();
@@ -9634,6 +9844,34 @@ mod tests {
             e.readonly
         );
         assert!(!e.pins.iter().any(|p| p.starts_with(&gone)), "{:?}", e.pins);
+
+        let inner = root.join(".wt/inner");
+        let own = root.join(".git/worktrees/inner");
+        let listed = path_line("", &inner.join(".git"));
+        for (file, value) in [
+            ("gitdir", listed.trim_ascii_end()),
+            ("commondir", &b"../.."[..]),
+        ] {
+            for (what, body) in spelled(value) {
+                std::fs::write(own.join(file), body).unwrap();
+                let e = expand(&root, &FsPolicy::default(), &[], None);
+                assert!(e.refused.is_none(), "`{file}`, {what}: {:?}", e.refused);
+                for path in [inner.join(".git"), inner.join(".husky/_")] {
+                    assert!(
+                        e.readonly.iter().any(|m| m.path == path && m.builtin),
+                        "`{file}`, {what}: {:?}",
+                        e.readonly
+                    );
+                }
+            }
+            let long = [value, &[b'\n'; GIT_POINTER_MAX as usize]].concat();
+            std::fs::write(own.join(file), long).unwrap();
+            let why = expand(&root, &FsPolicy::default(), &[], None)
+                .refused
+                .expect("a file sbx does not read in full refuses");
+            assert!(why.contains("larger than 1 MiB"), "`{file}`: {why}");
+            std::fs::write(own.join(file), [value, b"\n"].concat()).unwrap();
+        }
 
         // An absolute value names the same directory for every work tree, and is said once.
         assert!(git(&git_args![
@@ -10598,7 +10836,8 @@ mod tests {
 
     /// git reads the configuration of a linked worktree, or of any git directory with a
     /// `commondir`, in the directory that file names: it is compared where the walk does not look
-    /// at it as a repository of its own, because it has no `HEAD` or lies in a read-write bind.
+    /// at it as a repository of its own, because it has no `HEAD` or lies in a read-write bind. A
+    /// `commondir` too large to be read is named.
     #[test]
     fn the_git_watch_follows_the_commondir_of_a_repository_below_the_root() {
         let tmp = TmpDir::new();
@@ -10644,6 +10883,19 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+
+        // One sbx does not read hides which directory git reads, so it is said, changed or not.
+        let commondir = dot_git.join("commondir");
+        let long = ["../../apart\n", &"\n".repeat(GIT_POINTER_MAX as usize)].concat();
+        std::fs::write(&commondir, long).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let watch = GitWatch::start(&root, false, &binds, None).expect("no repository here");
+        let found = watch.findings();
+        let said = format!(
+            "`{}`, which sbx cannot read",
+            crate::diag::visible_path(&commondir)
+        );
+        assert!(found.len() == 1 && found[0].contains(&said), "{found:#?}");
     }
 
     /// A repository below a directory the launch could not list, or in a cache it had no time to
@@ -11212,8 +11464,9 @@ mod tests {
     }
 
     /// A submodule the index names is protected like the project's own repository: its
-    /// configuration and hooks, and the `.git` file in its directory, and so is a submodule of
-    /// that submodule and a repository embedded in the tree. `git_writable` lifts all of it.
+    /// configuration and hooks, and the `.git` file in its directory, whatever closes the line that
+    /// file holds ([`spelled`]), and so is a submodule of that submodule and a repository embedded in
+    /// the tree. `git_writable` lifts all of it.
     #[test]
     fn a_submodules_repository_is_read_only_like_the_projects_own() {
         let tmp = TmpDir::new();
@@ -11249,25 +11502,28 @@ mod tests {
         assert!(git(&update.concat()));
         assert!(git_repo_at(&root.join("emb"), &[]) && git(&git_args!["add", "emb"]));
 
-        let e = expand(&root, &FsPolicy::default(), &[], None);
-        assert!(e.refused.is_none(), "{:?}", e.refused);
-        for held in [
-            ".git/modules/sub/config",
-            ".git/modules/sub/hooks",
-            "sub/.git",
-            ".git/modules/sub/modules/in/config",
-            ".git/modules/sub/modules/in/hooks",
-            "sub/in/.git",
-            "emb/.git/config",
-            "emb/.git/hooks",
-        ] {
-            assert!(
-                e.readonly
-                    .iter()
-                    .any(|m| m.path == root.join(held) && m.builtin),
-                "{held}: {:?}",
-                e.readonly
-            );
+        for (what, pointer) in spelled(b"gitdir: ../.git/modules/sub") {
+            std::fs::write(root.join("sub/.git"), pointer).unwrap();
+            let e = expand(&root, &FsPolicy::default(), &[], None);
+            assert!(e.refused.is_none(), "{what}: {:?}", e.refused);
+            for held in [
+                ".git/modules/sub/config",
+                ".git/modules/sub/hooks",
+                "sub/.git",
+                ".git/modules/sub/modules/in/config",
+                ".git/modules/sub/modules/in/hooks",
+                "sub/in/.git",
+                "emb/.git/config",
+                "emb/.git/hooks",
+            ] {
+                assert!(
+                    e.readonly
+                        .iter()
+                        .any(|m| m.path == root.join(held) && m.builtin),
+                    "{what}, {held}: {:?}",
+                    e.readonly
+                );
+            }
         }
         let lifted = FsPolicy {
             git_writable: Some(true),
@@ -12741,8 +12997,9 @@ mod tests {
 
     /// A `.git` that is a file is read-only itself, and `git_writable` lifts it. The repository it
     /// names outside the project is left alone, spelled absolute or relative. One inside the
-    /// project refuses the launch, present or not yet, and so does a link inside the project on
-    /// the way to it. A file git would not read as a pointer names no repository.
+    /// project refuses the launch, present or not yet, whatever closes the line ([`spelled`]), and so
+    /// does a link inside the project on the way to it. A file git would not read as a pointer names
+    /// no repository, and one too large to be read refuses.
     #[test]
     fn a_git_file_is_read_only_and_one_naming_a_repository_inside_the_project_refuses() {
         let tmp = TmpDir::new();
@@ -12777,7 +13034,11 @@ mod tests {
         }
 
         std::fs::create_dir_all(root.join("repo")).unwrap();
-        for pointer in ["gitdir: repo\n", "gitdir: not-there-yet"] {
+        for pointer in spelled(b"gitdir: repo")
+            .map(|(_, pointer)| pointer)
+            .into_iter()
+            .chain([b"gitdir: not-there-yet".to_vec()])
+        {
             std::fs::write(&git, pointer).unwrap();
             let why = expand(&root, &FsPolicy::default(), &[], None)
                 .refused
@@ -12804,6 +13065,15 @@ mod tests {
             std::fs::write(&git, unread).unwrap();
             held_alone(&expand(&root, &FsPolicy::default(), &[], None));
         }
+
+        // One larger than sbx reads may name any repository, and is not taken for one that names
+        // none.
+        std::fs::write(&git, vec![b'\n'; GIT_POINTER_MAX as usize + 1]).unwrap();
+        let why = expand(&root, &FsPolicy::default(), &[], None)
+            .refused
+            .expect("a file sbx does not read in full refuses");
+        assert!(why.contains("larger than 1 MiB"), "{why}");
+        assert!(expand(&root, &lifted, &[], None).refused.is_none());
     }
 
     /// A path a file the launch holds names, and climbs with `..` out of a directory the cage

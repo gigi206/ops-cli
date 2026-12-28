@@ -342,6 +342,9 @@ launch lasts 500 milliseconds at most. A repository it did not reach, as from a 
 a directory it could not list or in a cache it had no time to finish, is judged by ctimes alone,
 and the end of the session says that it had not looked at it.
 
+A `commondir` there that sbx cannot read, one past 1 MiB for instance, is named at the end of
+every session, since it hides which directory git reads.
+
 The walk goes below a bare repository too, and stops at a `.git`. It ends after 250,000
 directories or 3 seconds, and says so: a launch from your home directory reaches that bound. It
 says as well when it could not list a directory whose permissions the cage took away. An empty
@@ -385,6 +388,11 @@ where your git resolves the path. A `..` out of the directory the value is read 
 judged: the top of the working tree for `core.hooksPath`, the directory of the file that holds
 an include or a path, as in the `../repo.gitconfig` above and in each relative path git writes in
 those files itself.
+
+sbx reads each of those three files the way git does, blank lines after the path included, up to
+1 MiB, git's own bound for a `.git` file. Where the cage writes, a larger one **refuses the
+launch**, as does one whose path is longer than the kernel resolves: git sets no bound for a
+`commondir` or a `gitdir` and would still read what sbx left unprotected.
 
 A **submodule** is a repository of its own that your git reads too: a `git status` in the
 superproject reads the configuration of every submodule the index names, whether or not
