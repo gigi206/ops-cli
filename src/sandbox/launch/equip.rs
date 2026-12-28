@@ -639,19 +639,12 @@ pub(super) fn wrap_mise_equip(
         }
     };
     let script = format!(
-        "{repair}{equip}; shift {shifted}; {exec}",
+        "{repair}{equip}; shift {shifted}; ",
         shifted = before_locators + n,
-        exec = crate::sandbox::binds::EXEC_COMMAND,
     );
-    let mut out = vec![
-        bash.as_os_str().to_os_string(),
-        OsString::from("-c"),
-        OsString::from(script),
-        // `$0` — a label; the tokens are `$1..$n`, then one `(locator, key, display name)`
-        // triple per repaired `pipx:` token, then the locators, one per token; the command is what
-        // remains after `shift`.
-        OsString::from("sbx-mise-equip"),
-    ];
+    // The tokens are `$1..$n`, then one `(locator, key, display name)` triple per repaired `pipx:`
+    // token, then the locators, one per token; the command is what remains after `shift`.
+    let mut out = crate::sandbox::binds::step_ahead(bash, &script, "sbx-mise-equip");
     out.extend(tokens.iter().map(OsString::from));
     out.extend(repairs.into_iter().flatten().map(OsString::from));
     out.extend(locators.into_iter().map(OsString::from));
@@ -741,11 +734,9 @@ pub(super) fn wrap_flake_equip(
          && {ln} -sfn \"$sbx_sp\" {roots}/sbx-flake-\"$sbx_key\"\n\
          shift 4\n\
          sbx_n=$((sbx_n - 1))\n\
-         done\n\
-         {exec}",
+         done\n",
         dir = shell_quote(&flake_dir.to_string_lossy()),
         roots = shell_quote(&gcroots.to_string_lossy()),
-        exec = crate::sandbox::binds::EXEC_COMMAND,
         nix = shell_quote(&nix.to_string_lossy()),
         mkdir = shell_quote(&mkdir.to_string_lossy()),
         touch = shell_quote(&touch.to_string_lossy()),
@@ -753,13 +744,8 @@ pub(super) fn wrap_flake_equip(
         readlink = shell_quote(&readlink.to_string_lossy()),
         ln = shell_quote(&ln.to_string_lossy()),
     );
-    let mut out = vec![
-        bash.as_os_str().to_os_string(),
-        OsString::from("-c"),
-        OsString::from(script),
-        // `$0` — a label; the quads are `$1..$4n`, the command is what remains after the shifts.
-        OsString::from("sbx-flake-equip"),
-    ];
+    // The quads are `$1..$4n`, the command is what remains after the shifts.
+    let mut out = crate::sandbox::binds::step_ahead(bash, &script, "sbx-flake-equip");
     for (reference, target, good, key) in quads {
         out.push(OsString::from(reference));
         out.push(target.as_os_str().to_os_string());

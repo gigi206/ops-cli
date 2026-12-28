@@ -102,21 +102,13 @@ pub(crate) fn wrap(
          '{mkdir}' -p \"$sbx_db\"\n\
          [ -f \"$sbx_db/cert9.db\" ] || '{c}' -d \"sql:$sbx_db\" -N --empty-password </dev/null 2>/dev/null || true\n\
          '{c}' -d \"sql:$sbx_db\" -L 2>/dev/null | while read -r sbx_n _; do case \"$sbx_n\" in {nick}*) '{c}' -d \"sql:$sbx_db\" -D -n \"$sbx_n\" </dev/null 2>/dev/null || true;; esac; done\n\
-         '{c}' -d \"sql:$sbx_db\" -A -n {nick} -t 'C,,' -i '{ca}' </dev/null 2>/dev/null || true\n\
-         {exec}",
+         '{c}' -d \"sql:$sbx_db\" -A -n {nick} -t 'C,,' -i '{ca}' </dev/null 2>/dev/null || true\n",
         c = certutil.to_string_lossy(),
-        exec = super::binds::EXEC_COMMAND,
         mkdir = mkdir.to_string_lossy(),
         nick = CA_NICKNAME,
         ca = ca_cage_path,
     );
-    let mut out = vec![
-        bash.as_os_str().to_os_string(),
-        OsString::from("-c"),
-        OsString::from(script),
-        // `$0` — a label; the command is what remains, run via `exec -- "$@"`.
-        OsString::from("sbx-ca-trust"),
-    ];
+    let mut out = super::binds::step_ahead(bash, &script, "sbx-ca-trust");
     out.extend(cmd);
     out
 }
@@ -165,7 +157,7 @@ mod tests {
         );
 
         assert_eq!(out[0], OsString::from("/nix/store/def-bash/bin/bash"));
-        assert_eq!(out[1], OsString::from("-c"));
+        assert_eq!(out[1], OsString::from("-pc"));
         let script = out[2].to_string_lossy();
         // imports the bound CA into the NSS db Chromium reads, under the fixed nickname
         assert!(script.contains("sql:$sbx_db"));

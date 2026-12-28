@@ -62,6 +62,11 @@ among them: the GPU driver paths (`LIBGL_DRIVERS_PATH`, `__EGL_VENDOR_LIBRARY_DI
 `VK_DRIVER_FILES` and the rest of that group below) and `NIX_LD_LIBRARY_PATH`, the base libraries a
 foreign binary is offered, become exactly what the config says.
 
+Bash's own `SHELLOPTS` and `BASHOPTS` do not reach the command as written. A step of sbx's that
+starts ahead of it, the one that opens the way to the network for instance, is a bash: it takes
+neither from the environment, and hands on the options it runs with. To have the command's shells
+start with an option, set it in the file `BASH_ENV` names.
+
 ## `TZ` also moves the clock's other half
 
 Setting `TZ` here is not only a variable. A cage answers "what zone is this?" through `TZ` **and**

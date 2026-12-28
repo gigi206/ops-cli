@@ -83,6 +83,24 @@ pub(crate) const SANDBOX_BASH: &str = "/bin/bash";
 /// every wrapper runs under bash, as the `exec` of dash does not take the `--`.
 pub(crate) const EXEC_COMMAND: &str = "exec -- \"$@\"";
 
+/// The argument list of a step sbx runs in the cage ahead of the command: `script` under `shell`,
+/// with `label` its `$0`, ending on [`EXEC_COMMAND`]. The caller appends what the script reads as
+/// arguments, then the command, so neither is ever interpolated into the script.
+///
+/// Such a step starts in the cage's environment, where a configuration may set `BASH_ENV`, export a
+/// shell function or have `SHELLOPTS` trace with a `PS4` that runs a command, and it can run ahead
+/// of the filter `[proc]` and `[fs] scan` put on the command. `-p` has the shell take none of them.
+/// They still reach the command, whose own shells honor them, but for `SHELLOPTS` and `BASHOPTS`:
+/// bash hands those on as the options it runs with, which is why `set +p` gives that one back first.
+pub(crate) fn step_ahead(shell: &Path, script: &str, label: &str) -> Vec<OsString> {
+    vec![
+        shell.as_os_str().to_owned(),
+        OsString::from("-pc"),
+        OsString::from(format!("{script}set +p; {EXEC_COMMAND}")),
+        OsString::from(label),
+    ]
+}
+
 /// The in-sandbox `/usr/bin/env`, synthesised as a symlink to coreutils' `env`. An
 /// interpreted tool's `#!/usr/bin/env <interp>` shebang resolves through it (a hermetic
 /// cage has no host `/usr`). With `/bin/sh` and `/bin/bash` these are the three FHS

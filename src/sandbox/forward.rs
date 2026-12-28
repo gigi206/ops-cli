@@ -1054,7 +1054,7 @@ mod tests {
             vec![OsString::from("demo-app"), OsString::from("login")],
         );
         assert_eq!(out[0], OsString::from("/nix/store/y-bash/bin/bash"));
-        assert_eq!(out[1], OsString::from("-c"));
+        assert_eq!(out[1], OsString::from("-pc"));
         let script = out[2].to_string_lossy();
         assert!(script.contains("UNIX-LISTEN:/tmp/sbx-forward/p-1455.sock,fork"));
         assert!(script.contains("TCP-CONNECT:127.0.0.1:1455"));

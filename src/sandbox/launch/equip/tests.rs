@@ -242,7 +242,7 @@ fn wrap_autoequip_passes_tokens_and_command_positionally() {
     );
 
     assert_eq!(argv[0], OsString::from("/nix/store/bash/bin/bash"));
-    assert_eq!(argv[1], OsString::from("-c"));
+    assert_eq!(argv[1], OsString::from("-pc"));
     let script = argv[2].to_string_lossy();
     // mise by absolute path; the slice/shift use the count, not the tokens; the command
     // is exec'd (so it stays the cage's main process) after the tokens are shifted off.
@@ -521,7 +521,7 @@ fn the_project_lane_looks_nowhere_for_a_shared_tool_without_commands() {
         "#!/bin/sh\necho \"$1\" >> \"$SBX_TEST_RECORD\"\n\
          [ \"$1\" != where ] || echo other/installs/demo/1.0.0\n",
     );
-    let argv = wrap_mise_equip(
+    let mut argv = wrap_mise_equip(
         Path::new("./mise"),
         &bash,
         EquipVerb::InstallMissing {
@@ -533,11 +533,11 @@ fn the_project_lane_looks_nowhere_for_a_shared_tool_without_commands() {
         false,
         vec![OsString::from("/bin/echo"), OsString::from("cmd")],
     );
+    // bash then writes each command it runs to its standard error.
+    argv.insert(1, OsString::from("-x"));
     let out = crate::testutil::in_own_home(&argv, dir.path())
         .env("SBX_TEST_RECORD", dir.path().join("record"))
         .env("MISE_DATA_DIR", "pool")
-        // bash then writes each command it runs to its standard error.
-        .env("SHELLOPTS", "xtrace")
         .output()
         .expect("run the generated equip script");
     let trace = String::from_utf8_lossy(&out.stderr);
@@ -1496,7 +1496,7 @@ fn wrap_flake_equip_passes_quads_and_command_positionally() {
     let argv = wrap_flake_equip(&nix, &bash, &env_bin, &dir, roots, &quads, cmd);
 
     assert_eq!(argv[0], OsString::from("/nix/store/bash/bin/bash"));
-    assert_eq!(argv[1], OsString::from("-c"));
+    assert_eq!(argv[1], OsString::from("-pc"));
     let script = argv[2].to_string_lossy();
     // nix by absolute path; the quad count drives the loop, not the refs; the command is exec'd
     // after the quads are shifted.

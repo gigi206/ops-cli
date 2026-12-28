@@ -273,13 +273,23 @@ pub(crate) fn in_own_home(argv: &[OsString], dir: &Path) -> std::process::Comman
 /// exported to it beforehand, and the command, `env`, prints what reached it. `argv` is the
 /// preamble's without a command, `given` the variables its script reads. The names sbx keeps for
 /// itself (`sbx_…`) are left out, as is `_`, which bash sets for every command it runs.
+///
+/// The environment also names a startup file, exports a function in the place of `exec` and asks for
+/// a trace whose prompt runs a command, as a configuration's may: none of the three runs in the
+/// preamble, all reach the command, and its `SHELLOPTS` carries no option of the preamble's shell.
 pub(crate) fn names_a_preamble_changes(
     argv: &[std::ffi::OsString],
     dir: &Path,
     given: &[(&str, &str)],
 ) -> Vec<String> {
-    let at = argv.iter().position(|a| a == "-c").expect("a `-c` script") + 1;
+    let at = argv.iter().position(|a| a == "-c" || a == "-pc");
+    let at = at.expect("a script") + 1;
     let script = argv[at].to_str().expect("a UTF-8 script");
+    let label = argv[at + 1].to_str().expect("a UTF-8 label");
+    let startup = dir.join("startup-file");
+    std::fs::write(&startup, "echo \"startup file read by $0\" >&2\n").expect("write it");
+    let startup = startup.to_str().expect("a UTF-8 path");
+    let function = "() { builtin echo \"function run by $0\" >&2; builtin exec \"$@\"; }";
     let mut env: std::collections::BTreeMap<&str, &str> = script
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter(|w| w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
@@ -287,20 +297,33 @@ pub(crate) fn names_a_preamble_changes(
         .map(|w| (w, "7"))
         .collect();
     env.extend(given.iter().copied());
+    env.extend([
+        ("BASH_ENV", startup),
+        ("BASH_FUNC_exec%%", function),
+        ("PS4", "$(echo \"prompt run by $0\" >&2)"),
+    ]);
     let out = std::process::Command::new(&argv[0])
         .args(&argv[1..])
         .args(["env", "-0"])
         .current_dir(dir)
         .envs(&env)
+        .env("SHELLOPTS", "braceexpand:xtrace")
         .output()
         .expect("run the preamble");
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "the preamble failed: {said}");
+    for ran in ["startup file read by", "function run by", "prompt run by"] {
+        assert!(!said.contains(&format!("{ran} {label}")), "{said}");
+    }
     let reached = String::from_utf8_lossy(&out.stdout);
+    // What the preamble's own programs print comes ahead of the first name, on lines of its own.
     let reached: std::collections::BTreeMap<&str, &str> = reached
         .split('\0')
         .filter_map(|entry| entry.split_once('='))
+        .map(|(name, value)| (name.rsplit('\n').next().unwrap_or(name), value))
         .collect();
+    let options = reached.get("SHELLOPTS").expect("handed on");
+    assert!(!options.contains("privileged"), "{options}");
     env.into_iter()
         .filter(|(name, value)| reached.get(name) != Some(value))
         .map(|(name, _)| name.to_string())

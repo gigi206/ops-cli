@@ -88,7 +88,6 @@ while [ "$sbx_n" -gt 0 ]; do
   shift 3
   sbx_n=$((sbx_n - 1))
 done
-exec -- "$@"
 "#;
 
 /// The argument list that has the cage check, before it runs its command, that each held source it
@@ -104,11 +103,9 @@ exec -- "$@"
 /// It runs ahead of every wrap the launch composed, so nothing in the cage starts on a mount it has
 /// not checked, and it `exec`s the command, which keeps the pid, the signals and the exit status the
 /// command would have had. The names it sets are sbx's own (`sbx_…`): one the cage's environment
-/// carries is exported, so the command would receive the check's value of it. The shell is started with `-p`, which skips the startup file `BASH_ENV`
-/// names and the functions the environment exports: a trusted config may set either, and both would
-/// run before the check. They still reach the command, in the environment it inherits. `stat` is
-/// run by absolute path from the same coreutils as `env_bin`, whose store path the launch pins
-/// read-only, like every program a preamble runs before the cage is filtered.
+/// carries is exported, so the command would receive the check's value of it. `stat` is run by
+/// absolute path from the same coreutils as `env_bin`, whose store path the launch pins read-only,
+/// like every program a preamble runs before the cage is filtered.
 ///
 /// The sources checked are the ones the cage sees ([`SandboxSpec::seen_held_sources`]): one mounted
 /// and then covered by a later mount would compare that mount and refuse a launch that is sound.
@@ -121,16 +118,9 @@ pub(crate) fn held_source_check(
     if seen.is_empty() {
         return Ok(Vec::new());
     }
-    let mut argv = vec![
-        shell.as_os_str().to_owned(),
-        OsString::from("-p"),
-        OsString::from("-c"),
-        OsString::from(CHECK),
-        // `$0`, a label: the arguments the script reads follow it.
-        OsString::from("sbx-bind-check"),
-        env_bin.with_file_name("stat").into_os_string(),
-        OsString::from(seen.len().to_string()),
-    ];
+    let mut argv = super::step_ahead(shell, CHECK, "sbx-bind-check");
+    argv.push(env_bin.with_file_name("stat").into_os_string());
+    argv.push(OsString::from(seen.len().to_string()));
     for held in &seen {
         let identity = held
             .identity()

@@ -585,9 +585,9 @@ mod tests {
             &demo_provision(),
             cmd,
         );
-        // bash -c <script> <label> then the command positionally
+        // bash -pc <script> <label> then the command positionally
         assert_eq!(argv[0], OsString::from("/bin/bash"));
-        assert_eq!(argv[1], OsString::from("-c"));
+        assert_eq!(argv[1], OsString::from("-pc"));
         let script = argv[2].to_string_lossy();
         // the daemon is started with --fork (blocks until the socket is ready), config from the cage
         assert!(script.contains(

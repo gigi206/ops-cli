@@ -832,26 +832,19 @@ pub(crate) fn ssh_config_contents(socat: &Path, connect_only: &[ConnectOnly]) ->
     Some(out)
 }
 
-/// Assemble the `bash -c '<preamble> exec -- "$@"'` forwarder wrapper shared by the egress and
-/// the host→cage forward ([`super::forward`]) socat bridges: `preamble` backgrounds the socat(s) (it must end
-/// with a trailing `& `), `label` is the `$0`, and `cmd` rides `"$@"` **positionally** so nothing
-/// the agent controls is ever interpolated into the script (no shell injection, non-UTF-8 argv
-/// preserved). `exec` keeps the inner command the cage's main process, leaving an interactive `sbx run`'s pty
-/// job control unchanged.
+/// Assemble the forwarder wrapper shared by the egress and the host→cage forward
+/// ([`super::forward`]) socat bridges, a [`super::binds::step_ahead`]: `preamble` backgrounds the
+/// socat(s) (it must end with a trailing `& `), `label` is the `$0`, and `cmd` rides `"$@"`
+/// **positionally** so nothing the agent controls is ever interpolated into the script (no shell
+/// injection, non-UTF-8 argv preserved). `exec` keeps the inner command the cage's main process,
+/// leaving an interactive `sbx run`'s pty job control unchanged.
 pub(super) fn wrap_background(
     bash: &Path,
     preamble: &str,
     label: &str,
     cmd: Vec<OsString>,
 ) -> Vec<OsString> {
-    let script = format!("{preamble}{}", super::binds::EXEC_COMMAND);
-    let mut out = vec![
-        bash.as_os_str().to_os_string(),
-        OsString::from("-c"),
-        OsString::from(script),
-        // `$0` — a label, not the command; the command is `$@` (the args after it).
-        OsString::from(label),
-    ];
+    let mut out = super::binds::step_ahead(bash, preamble, label);
     out.extend(cmd);
     out
 }
@@ -2286,12 +2279,8 @@ mod tests {
     #[test]
     fn the_wait_changes_nothing_of_the_commands_environment() {
         let dir = crate::testutil::TmpDir::new();
-        let script = format!(
-            "{}{}",
-            super::await_listeners(&[String::new()]),
-            crate::sandbox::binds::EXEC_COMMAND
-        );
-        let argv = ["bash", "-c", &script, "sbx"].map(std::ffi::OsString::from);
+        let wait = super::await_listeners(&[String::new()]);
+        let argv = wrap_background(Path::new("bash"), &wait, "sbx", Vec::new());
         let changed = crate::testutil::names_a_preamble_changes(
             &argv,
             dir.path(),
@@ -2336,9 +2325,9 @@ mod tests {
             cmd,
             &[],
         );
-        // bash -c <script> <label> jq --version
+        // bash -pc <script> <label> jq --version
         assert_eq!(argv[0], OsString::from("/nix/store/def-bash/bin/bash"));
-        assert_eq!(argv[1], OsString::from("-c"));
+        assert_eq!(argv[1], OsString::from("-pc"));
         let script = argv[2].to_string_lossy();
         assert!(script.contains("/nix/store/abc-socat/bin/socat"));
         assert!(script.contains(&format!("TCP-LISTEN:{CAGE_PROXY_PORT}")));
