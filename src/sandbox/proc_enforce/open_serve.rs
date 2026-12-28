@@ -9,7 +9,9 @@ use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::time::Duration;
 
 use super::cagepath::{CGROUP_SUPER_MAGIC, CGROUP2_SUPER_MAGIC, PROC_SUPER_MAGIC, caller_umask};
-use super::notify::{notif_id_valid, notif_of, respond_errno, respond_with_fd};
+use super::notify::{
+    can_respond_with_fd, handover_refusal, notif_id_valid, notif_of, respond_errno, respond_with_fd,
+};
 use super::open_lens::{ends_on_a_link, errno_describes_the_file};
 use super::target::{open_flags, open_mode, open_resolve};
 use super::walk::{Last, walk};
@@ -299,11 +301,18 @@ pub(super) fn serve_open(
         unsafe { libc::close(served) };
         return false;
     }
-    let ok = respond_with_fd(notif_fd, req.id, served, cloexec);
+    let handed = respond_with_fd(notif_fd, req.id, served, cloexec);
     // SAFETY: served is a fresh owned descriptor; the kernel copied it into the target if it took
     // it at all, and either way this side is done with it.
     unsafe { libc::close(served) };
-    ok
+    match handed.map_err(handover_refusal) {
+        Ok(()) => true,
+        Err(Some(errno)) => {
+            respond_errno(notif_fd, req.id, errno);
+            true
+        }
+        Err(None) => false,
+    }
 }
 
 /// What came of trying to make the file an open named and the probe could not find.
@@ -443,16 +452,17 @@ pub(super) fn serve_creation(
     // SAFETY: made is a fresh owned descriptor; the File takes sole ownership and closes it.
     let made = unsafe { std::fs::File::from_raw_fd(made) };
     // SAFETY: made is this call's live descriptor, and fchmod only alters its mode bits.
-    let ok = (by_acl || unsafe { libc::fchmod(made.as_raw_fd(), wanted as libc::mode_t) } == 0)
-        && respond_with_fd(
-            notif_fd,
-            req.id,
-            made.as_raw_fd(),
-            flags & libc::O_CLOEXEC != 0,
-        );
-    if ok {
-        return Creation::Served;
-    }
+    let moded = by_acl || unsafe { libc::fchmod(made.as_raw_fd(), wanted as libc::mode_t) } == 0;
+    let handed = if moded {
+        let cloexec = flags & libc::O_CLOEXEC != 0;
+        respond_with_fd(notif_fd, req.id, made.as_raw_fd(), cloexec)
+    } else {
+        Err(last_errno())
+    };
+    let refusal = match handed {
+        Ok(()) => return Creation::Served,
+        Err(errno) => handover_refusal(errno),
+    };
     // The file was made but could not be handed over — the kernel has no `ADDFD_SEND`, or this one
     // notification could not take it. Leaving it there and falling into the ordinary decision was
     // the shape this had, and it answered `EEXIST` to an `O_CREAT|O_EXCL` open: the second pass
@@ -460,15 +470,16 @@ pub(super) fn serve_creation(
     // to be told about — for a file the supervisor itself had just created a line earlier. The cage
     // is then told a name it holds exclusively is taken, which is the one answer it acts on.
     //
-    // So the creation is undone and the syscall left to run for real. `O_EXCL` proved the file was
+    // So the creation is undone, and the syscall left to run for real unless the caller has no
+    // number left for a descriptor, which is then its answer. `O_EXCL` proved the file was
     // this call's when it was made, but a sibling thread of the cage may have renamed it away and
     // put something of its own under the name since, so the name is removed only while it still
     // holds the inode made here. Otherwise, or when the removal fails, the name is there and the
     // ordinary decision applies to it.
-    if unlink_if_still(parent.as_raw_fd(), &cbase, &made) {
-        Creation::Unmade
-    } else {
-        Creation::Exists
+    match (unlink_if_still(parent.as_raw_fd(), &cbase, &made), refusal) {
+        (true, Some(errno)) => Creation::Refused(errno),
+        (true, None) => Creation::Unmade,
+        (false, _) => Creation::Exists,
     }
 }
 
@@ -648,6 +659,11 @@ pub(super) const FIFO_CALLER_CHECK: Duration = Duration::from_millis(250);
 /// would hand the cage the door back by the simple act of asking for too much at once, which is a
 /// door that opens *wider* the harder it is pushed.
 ///
+/// Whatever came of the wait, the thread answers, and never with `CONTINUE` either: the wait lasts
+/// for as long as the cage chooses, and a second walk of the path after it would reach whatever was
+/// put there meanwhile. A kernel that cannot take the answer the wait is for
+/// ([`can_respond_with_fd`]) is therefore asked before it begins, and runs the open itself.
+///
 /// The notification descriptor is duplicated for the thread rather than shared. A parked open can
 /// outlive the supervisor's own descriptor, and answering through a number that has since been
 /// closed and handed to something else would send an ioctl to whatever now holds it.
@@ -659,6 +675,9 @@ pub(super) fn park_open(
     cloexec: bool,
 ) -> bool {
     use std::sync::atomic::Ordering;
+    if !can_respond_with_fd(notif_fd) {
+        return false;
+    }
     if PARKED_OPENS.fetch_add(1, Ordering::SeqCst) >= PARKED_OPEN_CAP {
         PARKED_OPENS.fetch_sub(1, Ordering::SeqCst);
         respond_errno(notif_fd, id, libc::EACCES);
@@ -704,22 +723,19 @@ pub(super) fn park_open(
             // about whether its open completed — but only while the caller is there to be lied to.
             open_for_reading_while(&probe, reopen, || notif_id_valid(own_fd, id))
         };
-        match served {
+        let refusal = match served {
             Ok(fd) => {
-                respond_with_fd(own_fd, id, fd, cloexec);
+                let handed = respond_with_fd(own_fd, id, fd, cloexec);
                 // SAFETY: fd is this thread's owned descriptor, closed exactly once.
                 unsafe { libc::close(fd) };
+                handed.err().map(handover_refusal)
             }
             // An errno about the file is the one the cage would have met; any other is this side's,
             // and the cage is refused rather than told something about a file that is not so.
-            Err(e) => {
-                let errno = if errno_describes_the_file(e) {
-                    e
-                } else {
-                    libc::EACCES
-                };
-                respond_errno(own_fd, id, errno);
-            }
+            Err(e) => Some(errno_describes_the_file(e).then_some(e)),
+        };
+        if let Some(errno) = refusal {
+            respond_errno(own_fd, id, errno.unwrap_or(libc::EACCES));
         }
         // SAFETY: own_fd is this thread's duplicate, closed exactly once.
         unsafe { libc::close(own_fd) };

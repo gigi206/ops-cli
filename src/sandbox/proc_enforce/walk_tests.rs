@@ -6,8 +6,8 @@
 
 use super::open_lens::*;
 use super::tests::{
-    MOUNT_A_LINK, Reaped, cage_with_its_own_pids, gone_within_a_second, need_host_programs,
-    reaching_lens, run_with_open_lens,
+    MOUNT_A_LINK, OPENS_OF_EACH_KIND, Reaped, cage_with_its_own_pids, gone_within_a_second,
+    need_host_programs, opens_of_each_kind, reaching_lens, run_with_open_lens,
 };
 use super::walk::{Last, walk, walk_from};
 use super::*;
@@ -1338,13 +1338,20 @@ fn a_directory_held_by_another_mount_is_walked_on_the_mount_it_is_held_by() {
     );
 }
 
-/// Answer `ENOSYS` to every `call` of this process that `rules` match, and to every one of them
-/// where there are none, for as long as it runs.
-fn without(call: libc::c_long, rules: Vec<seccompiler::SeccompRule>) {
+/// Answer `errno` to every `call` of this process whose argument `at` is `value`, and to every one
+/// of them where `matching` is `None`, for as long as it runs.
+fn refusing(call: libc::c_long, matching: Option<(u8, u32)>, errno: libc::c_int) {
+    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
+    let rules = matching.map(|(at, value)| {
+        let same = SeccompCmpOp::Eq;
+        let is = SeccompCondition::new(at, SeccompCmpArgLen::Dword, same, u64::from(value))
+            .expect("a condition");
+        SeccompRule::new(vec![is]).expect("a rule")
+    });
     let program: seccompiler::BpfProgram = seccompiler::SeccompFilter::new(
-        [(call, rules)].into_iter().collect(),
+        [(call, rules.into_iter().collect())].into_iter().collect(),
         seccompiler::SeccompAction::Allow,
-        seccompiler::SeccompAction::Errno(libc::ENOSYS as u32),
+        seccompiler::SeccompAction::Errno(errno as u32),
         std::env::consts::ARCH
             .try_into()
             .expect("this architecture"),
@@ -1353,6 +1360,57 @@ fn without(call: libc::c_long, rules: Vec<seccompiler::SeccompRule>) {
     .try_into()
     .expect("a program");
     seccompiler::apply_filter(&program).expect("the filter is installed");
+}
+
+/// A kernel that cannot hand a descriptor over and answer in one operation runs each open itself,
+/// one of a pipe among them, and the session says so once.
+#[test]
+fn an_open_that_cannot_be_handed_over_is_left_to_the_kernel() {
+    let entry = concat!(
+        module_path!(),
+        "::a_lens_under_a_filter_that_hands_nothing_over"
+    );
+    if !["/usr/bin/python3", "/bin/python3"]
+        .iter()
+        .any(|p| Path::new(p).exists())
+    {
+        skip_incapable!("NO-HANDOVER: skipping, no python3 on this host");
+        return;
+    }
+    let ran = crate::testutil::run_alone(entry);
+    assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+    let told = ran
+        .stderr
+        .matches("does not offer the seccomp operation")
+        .count();
+    assert_eq!(told, 1, "said, and once: {}", ran.stderr);
+}
+
+/// Run by [`an_open_that_cannot_be_handed_over_is_left_to_the_kernel`]; anywhere else it does
+/// nothing.
+#[test]
+#[ignore = "run alone by the test that reads how it ended, under a filter of its own"]
+fn a_lens_under_a_filter_that_hands_nothing_over() {
+    crate::testutil::when_run_alone(|dir| {
+        let dir = std::fs::canonicalize(dir)?;
+        let _pipe = opens_of_each_kind(&dir);
+        // What a kernel without the flag that answers answers itself.
+        let operation = libc::SECCOMP_IOCTL_NOTIF_ADDFD as u32;
+        refusing(libc::SYS_ioctl, Some((1, operation)), libc::EINVAL);
+        let python = ["/usr/bin/python3", "/bin/python3"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .expect("looked for before this was run");
+        let (code, out) = run_with_open_lens(
+            &[python, "-I", "-c", OPENS_OF_EACH_KIND, utf8(&dir), "free"],
+            &[r"sk-[A-Za-z0-9]{12,}"],
+            &dir,
+        );
+        let expected = ["plain here", "new made", "pipe held", "pipe made"];
+        assert_eq!(out.lines().collect::<Vec<_>>(), expected);
+        assert_eq!(code, Some(0));
+        Ok(())
+    });
 }
 
 /// Where the kernel does not say what mount a file is on, a path is walked to the same end, and one
@@ -1372,7 +1430,6 @@ fn a_walk_that_is_told_no_mount_refuses_what_a_process_holds() {
 #[test]
 #[ignore = "run alone by the test that reads how it ended, under a filter of its own"]
 fn a_walk_under_a_filter_that_tells_no_mount() {
-    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
     crate::testutil::when_run_alone(|dir| {
         let dir = std::fs::canonicalize(dir)?;
         std::fs::write(dir.join("f"), "here\n")?;
@@ -1380,17 +1437,7 @@ fn a_walk_under_a_filter_that_tells_no_mount() {
         std::env::set_current_dir(&dir)?;
         let held = std::fs::File::open("f")?;
         // The one question that asks for the mount: the fourth argument is the fields wanted.
-        let mount = SeccompCondition::new(
-            3,
-            SeccompCmpArgLen::Dword,
-            SeccompCmpOp::Eq,
-            u64::from(STATX_MNT_ID),
-        )
-        .expect("a condition");
-        without(
-            libc::SYS_statx,
-            vec![SeccompRule::new(vec![mount]).expect("a rule")],
-        );
+        refusing(libc::SYS_statx, Some((3, STATX_MNT_ID)), libc::ENOSYS);
         assert_eq!(mount_id(held.as_raw_fd()), None, "the premise");
         let me = std::process::id();
         let link = dir.join("l");
@@ -1450,7 +1497,7 @@ fn a_walk_under_a_filter_that_has_no_openat2() {
         ] {
             symlink(target, dir.join(link))?;
         }
-        without(libc::SYS_openat2, Vec::new());
+        refusing(libc::SYS_openat2, None, libc::ENOSYS);
         let root = open_probe(&dir).expect("the root of the walk");
         assert_eq!(
             openat2(root.as_fd(), c".", libc::O_PATH, 0).err(),

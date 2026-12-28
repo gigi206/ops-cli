@@ -121,8 +121,8 @@ pub(super) fn respond_errno(notif_fd: libc::c_int, id: u64, errno: libc::c_int) 
     send_resp(notif_fd, &resp);
 }
 
-/// Set once the kernel has refused an `ADDFD` answer, so a host without it pays one failed ioctl
-/// for the whole session rather than one per open.
+/// Set once the kernel is known not to offer the answer [`respond_with_fd`] gives, so a host without
+/// it asks once for the whole session rather than once per open.
 static ADDFD_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Answer a notification by handing the target a descriptor, rather than letting the real syscall
@@ -135,8 +135,9 @@ static ADDFD_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// its arguments, which is why the window exists at all.
 ///
 /// `srcfd` is the supervisor's own descriptor for the inode it examined; the kernel duplicates it
-/// into the target and leaves ours alone. Returns `false` when the kernel does not offer the
-/// operation, leaving the caller to fall back on the answer every kernel before it had.
+/// into the target and leaves ours alone. The errno says why nothing was handed over, and the
+/// notification is then not answered: [`handover_refusal`] says which of them the caller is told,
+/// and the others leave it to fall back on the answer every kernel before it had.
 ///
 /// The two versions are not the same, and the difference is the width of that fallback:
 /// `SECCOMP_IOCTL_NOTIF_ADDFD` landed in 5.9, the `SEND` flag only in **5.14**. On 5.9 to 5.13 the
@@ -147,11 +148,7 @@ pub(super) fn respond_with_fd(
     id: u64,
     srcfd: libc::c_int,
     cloexec: bool,
-) -> bool {
-    use std::sync::atomic::Ordering;
-    if ADDFD_UNAVAILABLE.load(Ordering::Relaxed) {
-        return false;
-    }
+) -> Result<(), libc::c_int> {
     // SAFETY: `seccomp_notif_addfd` is an integer-only request struct, so all-zero is a valid
     // starting state; every field the ADDFD ioctl reads is assigned below.
     let mut addfd: libc::seccomp_notif_addfd = unsafe { std::mem::zeroed() };
@@ -162,16 +159,48 @@ pub(super) fn respond_with_fd(
     // number in the target, which is what an ordinary `open` would have returned.
     addfd.newfd = 0;
     addfd.newfd_flags = if cloexec { libc::O_CLOEXEC as u32 } else { 0 };
+    hand_over(notif_fd, &addfd)
+}
+
+/// Whether this kernel offers the answer [`respond_with_fd`] gives.
+///
+/// Asked with a descriptor that is none: the kernel looks at the flags before it looks for the
+/// descriptor, so one that knows them answers `EBADF`, and nothing is installed anywhere.
+pub(super) fn can_respond_with_fd(notif_fd: libc::c_int) -> bool {
+    // SAFETY: as in [`respond_with_fd`].
+    let mut addfd: libc::seccomp_notif_addfd = unsafe { std::mem::zeroed() };
+    addfd.flags = libc::SECCOMP_ADDFD_FLAG_SEND as u32;
+    addfd.srcfd = u32::MAX;
+    let _ = hand_over(notif_fd, &addfd);
+    !ADDFD_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The errno a caller is told when nothing could be handed to it, `None` where the reason is no
+/// errno of its own open.
+///
+/// A caller with no number left for a descriptor is refused as its own open would be. Left to run
+/// that open instead, it would have its path walked a second time, and a thread of its own may have
+/// closed a descriptor by then: filling the table would be a way to ask for that walk.
+pub(super) fn handover_refusal(errno: libc::c_int) -> Option<libc::c_int> {
+    (errno == libc::EMFILE).then_some(errno)
+}
+
+/// Make the request itself, and remember a kernel that does not know it.
+fn hand_over(notif_fd: libc::c_int, addfd: &libc::seccomp_notif_addfd) -> Result<(), libc::c_int> {
+    use std::sync::atomic::Ordering;
+    if ADDFD_UNAVAILABLE.load(Ordering::Relaxed) {
+        return Err(libc::EINVAL);
+    }
     // SAFETY: addfd is a live, correctly-sized request for the ADDFD ioctl to read.
     let rc = unsafe {
         listener_ioctl(
             notif_fd,
             libc::SECCOMP_IOCTL_NOTIF_ADDFD as libc::c_ulong,
-            &addfd as *const libc::seccomp_notif_addfd,
+            addfd as *const libc::seccomp_notif_addfd,
         )
     };
     if rc >= 0 {
-        return true;
+        return Ok(());
     }
     // Told apart on the errno: an old kernel does not know the operation at all, and remembering
     // that is worth a flag. Anything else is about *this* notification — the target was reaped, or
@@ -186,7 +215,6 @@ pub(super) fn respond_with_fd(
         // person reading `[fs] scan` in their config has no other way to learn that the guard they
         // configured is running in its weaker form: nothing else in a launch mentions it, and the
         // kernel version alone does not answer it (a distribution may backport the operation).
-        // This is not covered by a test: reproducing it needs a kernel that lacks the operation.
         if !ADDFD_UNAVAILABLE.swap(true, Ordering::Relaxed) {
             crate::diag::warn(
                 "this kernel does not offer the seccomp operation that hands the cage the very \
@@ -195,7 +223,7 @@ pub(super) fn respond_with_fd(
             );
         }
     }
-    false
+    Err(e)
 }
 
 /// The notification a memory read is guarded by, or `None` when the caller holds none.

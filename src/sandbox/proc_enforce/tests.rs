@@ -177,7 +177,48 @@ fn cage_pid(cage: &mut Reaped, pid_file: &std::path::Path) -> Option<u32> {
 }
 
 /// Run `payload` under a supervisor whose content lens carries `patterns`, draining every
-/// notification until the payload exits.
+/// notification until the payload exits, as [`run_answering`] does.
+pub(super) fn run_with_open_lens(
+    payload: &[&str],
+    patterns: &[&str],
+    root: &std::path::Path,
+) -> (Option<i32>, String) {
+    let owned: Vec<String> = patterns.iter().map(|p| (*p).to_string()).collect();
+    let lens = OpenLens::new(ContentScan::new(
+        crate::open_policy::OpenPolicy::compile(&owned, crate::open_policy::MAX_SCAN_DEFAULT)
+            .expect("the test patterns compile")
+            .expect("a non-empty list yields a policy"),
+        // The caller's fixture directory is the "project" here: everything else the payload
+        // opens — its loader, its libc — is out of scope exactly as the store is in a real
+        // launch. Canonicalised because the bound is applied to a resolved path.
+        std::fs::canonicalize(root).expect("canonical fixture root"),
+    ));
+    // Nothing is denied by exec policy here: the lens is what the test is about.
+    let policy = ProcPolicy::new(ProcMode::Enforce, &[], &[]);
+    let overlay = ProcOverlay::new();
+    let ring = Arc::new(ExecRing::new(64));
+    let pending = Arc::new(PendingExec::new());
+    run_answering(payload, |notif, req| {
+        handle_notif(
+            notif,
+            req,
+            &Deciding {
+                policy: &policy,
+                overlay: &overlay,
+                ring: &ring,
+                pending: &pending,
+                notifier: &crate::sandbox::notify_sink::Notifier::disabled(),
+                open: Some(&lens),
+                binfmt: &[],
+                undecidable: &Undecidable::default(),
+                learn: None,
+            },
+        );
+    })
+}
+
+/// Run `payload` with its opens and its `execve`s notified, and give each notification to `answer`
+/// until the payload exits.
 ///
 /// Unlike the exec harness, the notification count cannot be fixed in advance: the open lens
 /// also traps the loader's own opens, whose number belongs to the host's libc rather than to
@@ -186,10 +227,9 @@ fn cage_pid(cage: &mut Reaped, pid_file: &std::path::Path) -> Option<u32> {
 /// What the payload writes is read as it comes: a pipe holds 64 KiB, and a payload that fills one
 /// nobody reads stops there. The payload speaks English, whatever language the host does. The code
 /// is `None` for a payload still running after a minute, which is killed.
-pub(super) fn run_with_open_lens(
+pub(super) fn run_answering(
     payload: &[&str],
-    patterns: &[&str],
-    root: &std::path::Path,
+    mut answer: impl FnMut(libc::c_int, &libc::seccomp_notif),
 ) -> (Option<i32>, String) {
     let dir = TmpDir::new();
     let shim = materialized_shim(&dir);
@@ -211,22 +251,6 @@ pub(super) fn run_with_open_lens(
         read_as_it_comes(child.stderr.take().expect("a piped stderr")),
     );
 
-    let owned: Vec<String> = patterns.iter().map(|p| (*p).to_string()).collect();
-    let lens = OpenLens::new(ContentScan::new(
-        crate::open_policy::OpenPolicy::compile(&owned, crate::open_policy::MAX_SCAN_DEFAULT)
-            .expect("the test patterns compile")
-            .expect("a non-empty list yields a policy"),
-        // The caller's fixture directory is the "project" here: everything else the payload
-        // opens — its loader, its libc — is out of scope exactly as the store is in a real
-        // launch. Canonicalised because the bound is applied to a resolved path.
-        std::fs::canonicalize(root).expect("canonical fixture root"),
-    ));
-    // Nothing is denied by exec policy here: the lens is what the test is about.
-    let policy = ProcPolicy::new(ProcMode::Enforce, &[], &[]);
-    let overlay = ProcOverlay::new();
-    let ring = Arc::new(ExecRing::new(64));
-    let pending = Arc::new(PendingExec::new());
-
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let status = loop {
         if let Some(st) = child.try_wait().expect("poll the payload") {
@@ -242,21 +266,7 @@ pub(super) fn run_with_open_lens(
         let mut req: libc::seccomp_notif = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::ioctl(notif, notif_recv_code() as libc::Ioctl, &mut req) };
         if rc >= 0 {
-            handle_notif(
-                notif,
-                &req,
-                &Deciding {
-                    policy: &policy,
-                    overlay: &overlay,
-                    ring: &ring,
-                    pending: &pending,
-                    notifier: &crate::sandbox::notify_sink::Notifier::disabled(),
-                    open: Some(&lens),
-                    binfmt: &[],
-                    undecidable: &Undecidable::default(),
-                    learn: None,
-                },
-            );
+            answer(notif, &req);
         }
     };
     close_owned(notif);
@@ -1958,6 +1968,97 @@ fn a_creation_that_could_not_be_handed_over_is_taken_away_again() {
         std::fs::read_to_string(&made).expect("the file is still there"),
         "not the supervisor's\n",
         "and nothing of a file this supervisor did not create is removed"
+    );
+}
+
+/// A `python3 -c` program that opens, in the directory `argv[1]` names, a file, a file to create and
+/// a pipe from both ends, and says what each came to: what it read, `made`, or the errno. It ends
+/// by a signal if one of them is never answered.
+pub(super) const OPENS_OF_EACH_KIND: &str = "import os, resource, signal, sys\n\
+     signal.alarm(10)\n\
+     if sys.argv[2] == 'full':\n\
+     \x20   hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]\n\
+     \x20   resource.setrlimit(resource.RLIMIT_NOFILE, (3, hard))\n\
+     for name, flags in (('plain', os.O_RDONLY), ('new', os.O_CREAT | os.O_WRONLY),\n\
+     \x20                   ('pipe', os.O_RDONLY), ('pipe', os.O_WRONLY)):\n\
+     \x20   try:\n\
+     \x20       fd = os.open(sys.argv[1] + '/' + name, flags, 0o600)\n\
+     \x20       said = 'made' if flags & os.O_WRONLY else os.read(fd, 5).decode().strip()\n\
+     \x20       os.close(fd)\n\
+     \x20   except OSError as e:\n\
+     \x20       said = e.errno\n\
+     \x20   print(name, said, flush=True)\n";
+
+/// The directory [`OPENS_OF_EACH_KIND`] opens from, and its pipe held open from both ends with a
+/// line in it, so that no open of it waits.
+pub(super) fn opens_of_each_kind(dir: &std::path::Path) -> std::fs::File {
+    use std::io::Write as _;
+    std::fs::write(dir.join("plain"), "here\n").expect("a file");
+    let pipe = dir.join("pipe");
+    let c = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).expect("fixture path");
+    // SAFETY: c is a live NUL-terminated path for the duration of the call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "a pipe");
+    let mut held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe)
+        .expect("both ends of the pipe");
+    held.write_all(b"held\n").expect("a line in it");
+    held
+}
+
+/// An open whose caller has no number left for a descriptor is told so, whatever it opens, and is
+/// not left to the kernel, which would walk its path a second time once a thread of the caller has
+/// closed another one.
+#[test]
+fn a_caller_with_no_descriptor_left_is_answered_and_not_left_to_the_kernel() {
+    let Some(python) = ["/usr/bin/python3", "/bin/python3"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+    else {
+        skip_incapable!("FULL-TABLE: skipping, no python3 on this host");
+        return;
+    };
+    let dir = TmpDir::new();
+    let _pipe = opens_of_each_kind(dir.path());
+    let mut answers = Vec::new();
+    let payload = [
+        python,
+        "-I",
+        "-c",
+        OPENS_OF_EACH_KIND,
+        dir.path().to_str().expect("a utf-8 fixture path"),
+        "full",
+    ];
+    let (code, out) = run_answering(&payload, |notif, req| {
+        let opened = open_args(req.data.nr, &req.data.args).and_then(|(dirfd, at)| {
+            let path = read_path_bytes(req.pid, at, notif_of(notif, req.id))?.ok()?;
+            Some((dirfd, String::from_utf8(path).ok()?))
+        });
+        let ours = opened.filter(|(_, path)| std::path::Path::new(path).starts_with(dir.path()));
+        let Some((dirfd, path)) = ours else {
+            respond_continue(notif, req.id);
+            return;
+        };
+        if path.ends_with("/new") {
+            let made = serve_creation(notif, req, dirfd, &path);
+            answers.push(matches!(made, Creation::Refused(libc::EMFILE)));
+            respond_errno(notif, req.id, libc::EMFILE);
+        } else {
+            let probe = o_path_probe(std::path::Path::new(&path));
+            answers.push(serve_open(notif, req, dirfd, &path, Some(probe)));
+        }
+    });
+    assert_eq!(answers, [true; 4], "none is left to the kernel: {out}");
+    let told: Vec<_> = ["plain", "new", "pipe", "pipe"]
+        .iter()
+        .map(|name| format!("{name} {}", libc::EMFILE))
+        .collect();
+    assert_eq!(out.lines().collect::<Vec<_>>(), told);
+    assert_eq!(code, Some(0));
+    assert!(
+        !dir.join("new").exists(),
+        "and a file nobody was handed is not left behind"
     );
 }
 
