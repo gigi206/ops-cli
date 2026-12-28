@@ -13398,6 +13398,23 @@ fn a_broker_is_not_given_a_credential_for_a_socket_in_the_project() {
     }
 }
 
+/// Install in `data` the plugin `fake-broker`, whose broker stands at the address of the host's own
+/// socket and answers nothing.
+fn install_a_broker_at_the_hosts_address(data: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let plugin = data.join("sbx/plugins/fake-broker");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"fake-broker\"\ntype = \"broker\"\nexec = \"broker\"\n[broker]\n\
+         at_host_path = true\nframing = \"line\"\nmax_frame = 64\n",
+    )
+    .unwrap();
+    let exec = plugin.join("broker");
+    std::fs::write(&exec, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// A broker that stands at the address of the host's own socket is what the cage finds there, in a
 /// directory `[fs]` leaves open and in one it makes read-only, and still is once the service on the
 /// host has made its socket again. The end of the session tells that it did. Where the cage is shown
@@ -13407,7 +13424,7 @@ fn a_broker_is_not_given_a_credential_for_a_socket_in_the_project() {
 /// itself cannot move that directory, before or after.
 #[test]
 fn a_brokers_socket_stays_over_the_hosts_when_the_host_makes_it_again() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::UnixListener;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -13419,17 +13436,7 @@ fn a_brokers_socket_stays_over_the_hosts_when_the_host_makes_it_again() {
         "broker socket e2e",
         run_in(first.path(), data.path(), &["true"])
     );
-    let plugin = data.path().join("sbx/plugins/fake-broker");
-    std::fs::create_dir_all(&plugin).unwrap();
-    std::fs::write(
-        plugin.join("plugin.toml"),
-        "name = \"fake-broker\"\ntype = \"broker\"\nexec = \"broker\"\n[broker]\n\
-         at_host_path = true\nframing = \"line\"\nmax_frame = 64\n",
-    )
-    .unwrap();
-    let exec = plugin.join("broker");
-    std::fs::write(&exec, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+    install_a_broker_at_the_hosts_address(data.path());
     std::fs::create_dir_all(config.path().join("sbx")).unwrap();
 
     // The host gives the inode of each socket it makes, and the cage says what it finds: for ten
@@ -13469,6 +13476,9 @@ fn a_brokers_socket_stays_over_the_hosts_when_the_host_makes_it_again() {
         };
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         let before = UnixListener::bind(&socket).expect("bind the host resource");
+        if !shown {
+            std::fs::hard_link(&socket, config.path().join("other.sock")).unwrap();
+        }
         told_as("inode", &socket);
         std::fs::write(
             config.path().join("sbx/sbx.toml"),
@@ -13521,6 +13531,7 @@ fn a_brokers_socket_stays_over_the_hosts_when_the_host_makes_it_again() {
             || said != "launched: the broker's\nagain: the broker's\n"
             || told.contains("/pg.sock` was replaced on the host") != shown
             || told.contains("could not")
+            || told.contains("could reach your own socket")
         {
             wrong.push(format!(
                 "`{fs}`, {}, whole {whole}: {said}{told}",
@@ -13529,6 +13540,88 @@ fn a_brokers_socket_stays_over_the_hosts_when_the_host_makes_it_again() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A task's cage is given no broker, and finds nothing to speak to at the address of the host's
+/// socket that one stands on. The task runs all the same while the service is down and there is no
+/// socket. The launch does not tell that socket as one the cage reaches, and does tell its hard
+/// link.
+#[test]
+fn a_task_does_not_reach_the_socket_a_broker_stands_on() {
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let project = TmpDir::prefixed("r", "bagt");
+    let data = TmpDir::prefixed("r", "bagtd");
+    let config = TmpDir::prefixed("r", "bagtc");
+    let at = |name: &str| project.path().join(name);
+    probe_or_skip!(
+        "broker socket in a task e2e",
+        run_in(project.path(), data.path(), &["true"])
+    );
+    install_a_broker_at_the_hosts_address(data.path());
+    std::fs::create_dir(at("run")).unwrap();
+    let socket = at("run/pg.sock");
+    let _listening = UnixListener::bind(&socket).expect("bind the host resource");
+    std::fs::hard_link(&socket, at("run/other.sock")).unwrap();
+    std::fs::create_dir_all(config.path().join("sbx")).unwrap();
+    let named = toml_str(&socket);
+    std::fs::write(
+        config.path().join("sbx/sbx.toml"),
+        format!(
+            "[broker.fake-broker]\nsocket = {named}\n\
+             [task.look]\ncmd = [\"stat\", \"-c\", \"%F\", {named}]\n"
+        ),
+    )
+    .unwrap();
+
+    let script = r#"
+        look() { "$SBX_TASK_CLI" task run look 2>/dev/null || echo "nothing there"; }
+        echo "to the agent: $(stat -c %F run/pg.sock)"
+        echo "to a task: $(look)"
+        echo up > ready
+        until [ -e down ]; do sleep 0.05; done
+        echo "without the service: $("$SBX_TASK_CLI" task run look 2>&1 | grep -o "No such file")"
+    "#;
+    let session = sbx()
+        .args(["run", "--", "sh", "-c", script])
+        .current_dir(project.path())
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("XDG_DATA_HOME", data.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the background sbx run");
+    let mut session = KillOnDrop(session);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !at("ready").exists() {
+        assert!(
+            Instant::now() < deadline && matches!(session.0.try_wait(), Ok(None)),
+            "the cage did not come up, though one did before it"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::remove_file(&socket).unwrap();
+    std::fs::write(at("down"), "").unwrap();
+
+    let (mut said, mut told) = (String::new(), String::new());
+    let (out, err) = (session.0.stdout.take(), session.0.stderr.take());
+    std::io::Read::read_to_string(&mut out.expect("piped"), &mut said).unwrap();
+    std::io::Read::read_to_string(&mut err.expect("piped"), &mut told).unwrap();
+    assert!(session.0.wait().unwrap().success(), "{said}{told}");
+    assert_eq!(
+        said,
+        "to the agent: socket\nto a task: character special file\n\
+         without the service: No such file\n",
+        "{told}"
+    );
+    assert!(
+        !told.contains("can reach a socket of this machine")
+            && told.contains("/run/pg.sock` has another name, a hard link to it"),
+        "{told}"
+    );
 }
 
 /// `sbx secret check` answers for a credential what the launch does, in the same words, where that

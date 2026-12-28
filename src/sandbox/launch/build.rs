@@ -2671,6 +2671,46 @@ fn with_fences(sources: &[crate::config::Bind], fences: &[PathBuf]) -> Vec<crate
     sources.iter().cloned().chain(fences).collect()
 }
 
+/// What is told of the `fences` a program in the cage could go around: the broker's mount is on one
+/// name of the host's socket, and it answers under any other. A hard link is one, and so is its name
+/// in another case, or that of one of the held `parents`, on a disk that finds a path under both
+/// ([`crate::sandbox::spelling`]). `ask` is [`Spellings::of`].
+fn fences_gone_round(
+    fences: &[PathBuf],
+    parents: &[crate::config::Bind],
+    ask: impl Fn(Vec<PathBuf>) -> Spellings,
+) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    if fences.is_empty() {
+        return Vec::new();
+    }
+    let held = || parents.iter().map(|dir| dir.path.as_path());
+    let asked = fences.iter().map(PathBuf::as_path).chain(held());
+    let spellings = ask(asked.map(Path::to_path_buf).collect());
+    let mut told = Vec::new();
+    for fence in fences {
+        let at = crate::diag::visible_path(fence);
+        let linked = std::fs::symlink_metadata(fence).is_ok_and(|there| there.nlink() > 1);
+        let why = match spellings.around(fence, held()) {
+            _ if linked => format!("`{at}` has another name, a hard link to it"),
+            Spelled::Once => continue,
+            Spelled::Also(other) => format!(
+                "the disk `{at}` is on also finds it as `{}`, {RESPELLED_DISK}",
+                crate::diag::visible_path(&other)
+            ),
+            Spelled::Unsure => format!(
+                "sbx cannot tell whether the disk `{at}` is on also finds it under its name in \
+                 another case, {RESPELLED_DISK}"
+            ),
+        };
+        told.push(format!(
+            "a program in the cage could reach your own socket with no broker in front of it: keep \
+             that socket out of the project and of your binds. {why}"
+        ));
+    }
+    told
+}
+
 /// The mounts the keeper of the running cage looks after ([`crate::sandbox::maskkeeper`]): those
 /// that realise the `[fs]` masks, the `fences`, and those of the held `parents` that are above one.
 /// Shallow to deep, since each covers what was laid below it before.
@@ -3483,8 +3523,8 @@ pub(super) fn build(
     // A read-write bind that contains the project or another bind leaves the directories between
     // the two for the cage to rename, and with one of them the inner path: they are held the same
     // way. So are those above a broker's socket, in the project or in such a bind.
-    let fences = fences(&brokers_in_cage);
-    let parents = crate::config::held_parents(&with_fences(&sources, &fences));
+    let fenced = fences(&brokers_in_cage);
+    let parents = crate::config::held_parents(&with_fences(&sources, &fenced));
     let holds = parent_holds(&parents, &pins, &fs.masks, &fs.binds);
 
     // The task control plane's socket and client, where this session declares an operation.
@@ -3581,11 +3621,13 @@ pub(super) fn build(
     // The sockets of this machine those mounts show the cage: read-only or not, what listens on one
     // answers it. A denied path shows an empty file or directory there. What lies in sbx's data
     // directory is left out: the pins show that directory empty, or read-only to a config that binds
-    // it on purpose, whose sockets are those of sbx's sessions.
+    // it on purpose, whose sockets are those of sbx's sessions. So is one a broker stands on, which
+    // is told where the cage could go around the broker.
     let shown: Vec<&Path> = visible_binds.iter().map(|b| b.path.as_path()).collect();
     let own = std::fs::canonicalize(prep.layout.data_dir()).ok();
     let sockets = super::hostsock::reached(project_root.as_deref(), &shown, |path| {
         own.as_ref().is_some_and(|own| path.starts_with(own))
+            || fenced.iter().any(|fence| fence == path)
             || matches!(
                 fs.masks.covering(path),
                 Some(crate::sandbox::fsmask::Cover::Denied(_))
@@ -3593,6 +3635,17 @@ pub(super) fn build(
     });
     if let Some(warning) = sockets.warning() {
         crate::diag::warn(&warning);
+    }
+    let in_view = |fence: &&PathBuf| {
+        let mut trees = project_root
+            .as_deref()
+            .into_iter()
+            .chain(shown.iter().copied());
+        trees.any(|tree| fence.starts_with(tree))
+    };
+    let in_view: Vec<PathBuf> = fenced.iter().filter(in_view).cloned().collect();
+    for warning in fences_gone_round(&in_view, &parents, Spellings::of) {
+        crate::diag::warn_config(&warning);
     }
     // Generate the in-cage contract from the resolved (post-`merge_app`) config, so a process
     // inside the cage can see which hosts it can reach and which it is authenticated to, which
@@ -3766,7 +3819,7 @@ pub(super) fn build(
         ExitCode::FAILURE
     })?
     .with_parents_held(&holds)
-    .with_kept_masks(kept_mounts(&fs.binds, &fences, &parents));
+    .with_kept_masks(kept_mounts(&fs.binds, &fenced, &parents));
     // The bind sources a cage could repoint, held open now that the plan is final, so bwrap mounts
     // the objects opened here rather than whatever their paths name by the time it reaches them
     // ([`binds::held_sources`]). A bubblewrap with no `--bind-fd` is handed the paths, and the race a
@@ -3844,6 +3897,7 @@ pub(super) fn build(
                     .map(crate::sandbox::egress::Egress::event_log),
             )
             .with_control_plane_pins(task_pins)
+            .with_fences(fences(&brokers_up.reachable))
             .with_fs_scan(proc_lens.scan);
             // Carry the session's `[fs]` masks into every task cage, so a denied path is closed
             // there too unless the task's own `unmask` names it. The decoys are the ones this

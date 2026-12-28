@@ -2694,6 +2694,46 @@ fn a_brokers_socket_is_laid_over_the_hosts_whatever_fs_says() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// The host's socket a broker stands on is told where it has another name, which the broker is not
+/// on: a hard link, or on a disk that finds a path in another case too, its own name or that of a
+/// directory held above it. One with a single name is not told.
+#[test]
+fn a_socket_with_a_name_its_broker_is_not_on_is_told() {
+    let dir = TmpDir::new();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::create_dir(at("run")).unwrap();
+    let socket = at("run/pg.sock");
+    let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let parents = [crate::config::Bind {
+        path: at("run"),
+        writable: true,
+    }];
+    let said = |spelled: Spelled, above: Spelled| {
+        let answers = [(socket.clone(), spelled), (at("run"), above)];
+        let ask = |_| Spellings::told(answers.clone());
+        fences_gone_round(std::slice::from_ref(&socket), &parents, ask)
+    };
+    let once = || Spelled::Once;
+    assert_eq!(said(once(), once()), Vec::<String>::new());
+    for (spelled, above, holds) in [
+        (Spelled::Also(at("run/PG.SOCK")), once(), "/run/PG.SOCK`"),
+        (once(), Spelled::Also(at("RUN")), "/RUN/pg.sock`"),
+        (Spelled::Unsure, once(), "cannot tell"),
+    ] {
+        let said = said(spelled, above);
+        assert!(
+            said.len() == 1 && said[0].contains(holds),
+            "{holds}: {said:?}"
+        );
+    }
+    std::fs::hard_link(&socket, at("other.sock")).unwrap();
+    let said = said(once(), once());
+    let linked = "pg.sock` has another name, a hard link";
+    assert!(said.len() == 1 && said[0].contains(linked), "{said:?}");
+    let asked = |_| panic!("no broker stands on a socket");
+    assert!(fences_gone_round(&[], &parents, asked).is_empty());
+}
+
 /// The services the contract is told of are the ones that stand, each with the `allow` its own table
 /// holds. A variable is named where the cage's environment still leads to that service's socket: not
 /// for the earlier of two brokers that claim it, nor where the configuration's `[env]` sets it.

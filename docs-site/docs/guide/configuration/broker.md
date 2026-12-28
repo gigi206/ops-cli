@@ -379,6 +379,9 @@ socket are held in place, so the cage writes in them and cannot rename or remove
 `[fs] deny` closes the path, the cage finds neither socket there, and the launch says that nothing
 in it reaches the broker.
 
+The fence is on one name of your socket. The launch warns when the cage may find it under another: a
+hard link to it, or its name in another case on a disk shared by a Mac or Windows.
+
 ## Giving a resolver plugin the fence
 
 A [resolver plugin](../plugins/) can be put behind a broker instead of being handed
@@ -445,7 +448,10 @@ stands is settled at launch, which is when its plugin, its socket and the `[netw
   which is exactly the trade the first limit states.
 - **A [task](task)'s own cage does not get the socket.** A task cage keeps a named set of
   destinations and drops every channel (the ssh-agent socket and the display go the same
-  way), so a task's *command* cannot speak to a brokered resource. What a task does get is
+  way), so a task's *command* cannot speak to a brokered resource. Where the broker is declared
+  `at_host_path` and the project contains the host's socket, that socket is closed in the task's
+  cage, whatever its `unmask` names. It is closed as the task starts: should the service make its
+  socket again while the task runs, the command finds that one. What a task does get is
   a credential resolved through one: `[task.<name>.secret]` runs the same resolver layer a
   wire injection does, host-side, so a `pass://` credential means the same thing in both.
 - **The record says what `sbx` observed, not what the plugin claims.** Every decision goes

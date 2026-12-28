@@ -67,7 +67,8 @@ bind or in the project, and that you can connect to:
 - a socket a server bound by a relative path, `app.sock` for one, is found from the directory that
   server is in. It is not announced when the server has moved to another one since, or when `sbx` may
   not look into its process, as with a server of another user;
-- a socket that `binds` names itself is not announced: it is what the config asks for.
+- a socket that `binds` names itself is not announced: it is what the config asks for;
+- nor is one a [broker](broker) stands on (`at_host_path`), since the cage finds the broker's there.
 
 A read-only bind is named in the generated contract the cage reads at
 `/opt/sbx/contract.md`, alongside the paths a [`[fs]`](fs) mask closes, under the

@@ -917,6 +917,7 @@ fn engine_with_pool(pool: &Path, tasks: Vec<TaskSpec>) -> TaskEngine {
         fs_masks: None,
         fs_scan: None,
         control_plane_pins: Vec::new(),
+        fences: Vec::new(),
         notify: None,
         brokers: Vec::new(),
         egress_log: None,
@@ -1749,6 +1750,74 @@ fn a_task_cage_closes_the_control_plane_the_project_contains() {
     let stray = engine.with_control_plane_pins(vec![pin(root.path().join("elsewhere"))]);
     let why = closed(&stray, &[]).expect_err("a root that cannot be closed");
     assert!(why.contains("elsewhere"), "{why}");
+}
+
+/// The host's socket behind a broker is closed in a task's cage, over the project, whatever the
+/// task's `unmask` lifts. One a mask closes already, one that is not there and one outside the
+/// project get no mount of their own: there is nothing to mount on, or nothing to close.
+#[test]
+fn a_task_cage_closes_the_socket_a_broker_stands_on() {
+    let root = crate::testutil::TmpDir::new();
+    let engine = engine_with_project(root.path(), vec![task()]);
+    let project = engine.project.clone();
+    let run = project.join("run");
+    std::fs::create_dir_all(&run).expect("a directory of sockets");
+    let socket = run.join("pg.sock");
+    let outside = root.path().join("outside.sock");
+    let listen = |at: &Path| std::os::unix::net::UnixListener::bind(at).expect("a socket");
+    let _listening = [listen(&socket), listen(&outside)];
+    std::fs::write(run.join("plain"), "").expect("a file where a socket was");
+    let engine = engine.with_fences(vec![
+        run.join("gone.sock"),
+        run.join("plain"),
+        socket.clone(),
+        outside,
+    ]);
+    let decoys = crate::sandbox::fsmask::stage_decoys(&root.path().join("mask")).unwrap();
+    let denied = |path: &Path, is_dir| {
+        let masked = crate::sandbox::fsmask::Masked {
+            path: path.to_path_buf(),
+            is_dir,
+            pattern: String::from("run"),
+            builtin: false,
+        };
+        let expanded = crate::sandbox::fsmask::Expanded {
+            denied: vec![masked],
+            ..Default::default()
+        };
+        engine.clone().with_fs_masks(expanded, decoys.clone())
+    };
+
+    // What is mounted on the socket or above it in the project, the last one first.
+    let on_it = |engine: &TaskEngine, unmask: Option<&str>| -> (PathBuf, usize) {
+        let mut task = task();
+        task.unmask = unmask.map(str::to_string).into_iter().collect();
+        let nothing = Invocation {
+            number: 1,
+            proxy_binds: &[],
+            tcp: &Default::default(),
+            output: None,
+        };
+        let spec = engine
+            .build_spec(vec![OsString::from("cat")], &[], &task, &nothing)
+            .expect("the spec");
+        let devices = spec
+            .mounts()
+            .iter()
+            .filter(|m| matches!(m, Mount::RoBind { src, .. } if src == Path::new("/dev/null")));
+        let devices = devices.count();
+        match spec.mounts().iter().rfind(|m| socket.starts_with(m.dest())) {
+            Some(Mount::RoBind { src, .. }) => (src.clone(), devices),
+            other => panic!("the socket is under {other:?}"),
+        }
+    };
+    let device = (PathBuf::from("/dev/null"), 1);
+    let (of_run, of_it) = (denied(&run, true), denied(&socket, false));
+    assert_eq!(on_it(&engine, None), device);
+    assert_eq!(on_it(&of_run, None), (decoys.dir.clone(), 0));
+    assert_eq!(on_it(&of_run, Some("run/")), device);
+    assert_eq!(on_it(&of_it, None), (decoys.file.clone(), 0));
+    assert_eq!(on_it(&of_it, Some("run/pg.sock")), device);
 }
 
 /// A session with an `[fs] scan` runs every task's command under the supervisor that applies it,

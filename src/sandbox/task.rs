@@ -267,6 +267,8 @@ pub(crate) struct TaskEngine {
     /// The pins that close sbx's own directories where the project contains one, laid over every
     /// task cage's project bind. See [`TaskEngine::with_control_plane_pins`].
     control_plane_pins: Vec<super::binds::ExtraBind>,
+    /// The host's sockets that a broker of the launch stands on. See [`TaskEngine::with_fences`].
+    fences: Vec<PathBuf>,
     /// The session's `[redact] min_len`: the shortest credential an invocation builds a needle for.
     /// Held by the engine rather than read per invocation so a task's output and the session's own
     /// egress are watched to the same depth — they are the two renderings of one floor.
@@ -518,6 +520,7 @@ impl TaskEngine {
             fs_masks: None,
             fs_scan: None,
             control_plane_pins: Vec::new(),
+            fences: Vec::new(),
             redact_min_len,
             brokers: Vec::new(),
             egress_log: None,
@@ -601,6 +604,16 @@ impl TaskEngine {
     /// lifts one.
     pub(crate) fn with_control_plane_pins(mut self, pins: Vec<super::binds::ExtraBind>) -> Self {
         self.control_plane_pins = pins;
+        self
+    }
+
+    /// Close in every task cage the sockets of the host's that a broker of the launch stands on
+    /// (`at_host_path`), where the project contains them.
+    ///
+    /// The broker's own socket covers one in the agent's cage. A task's is given no broker, and
+    /// mounts the project from the host, where nothing covers it. No `unmask` lifts one.
+    pub(crate) fn with_fences(mut self, fences: Vec<PathBuf>) -> Self {
+        self.fences = fences;
         self
     }
 
@@ -1292,6 +1305,21 @@ impl TaskEngine {
             // land on there. One its `unmask` lifts leaves the pin to do it.
             pins.retain(|pin| !mask_mounts.iter().any(|m| pin.dest.starts_with(m.dest())));
             mounts.extend(mask_mounts);
+        }
+        // The host's sockets behind the session's brokers, each under a device nothing connects to.
+        // Looked for at each invocation: one whose service is down is not there to be mounted on,
+        // and leaves nothing to close. Not below a mask, which closes it already.
+        use std::os::unix::fs::FileTypeExt as _;
+        for fence in &self.fences {
+            let at = mounts.iter().rfind(|m| fence.starts_with(m.dest()));
+            let shown = at.is_some_and(|m| m.dest() == self.project);
+            let there = std::fs::symlink_metadata(fence);
+            if shown && there.is_ok_and(|there| there.file_type().is_socket()) {
+                mounts.push(Mount::RoBind {
+                    src: PathBuf::from("/dev/null"),
+                    dest: fence.clone(),
+                });
+            }
         }
         SandboxSpec::new(
             self.project.clone(),
@@ -2954,6 +2982,7 @@ impl TaskEngine {
             fs_masks: None,
             fs_scan: None,
             control_plane_pins: Vec::new(),
+            fences: Vec::new(),
             notify: None,
             brokers: Vec::new(),
             egress_log: None,
