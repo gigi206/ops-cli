@@ -72,6 +72,14 @@ and counted in the run's notes rather than opened in the app's profile. A destin
 posture would have [asked](../networking/modes) a person about is skipped for the same
 reason: the answer is theirs to give.
 
+**What you refused during the run is never let in by it.** A
+[`sbx net deny --session`](net#sbx-net-allow-and-deny) rule ends with the session, and a learned rule does
+not, so one that would let in a request your rule refused is skipped. So is one that would let in
+anything a rule still in force when the run ends names, whether the app asked for it or not. A note
+says which refusal it was, and a narrower level learns what the refusal leaves out. What a `re:` rule
+names cannot be read off its text, so while one is in force nothing is learned for the verbs it
+refuses.
+
 The level sets how wide each rule is:
 
 | Level | Rule written |

@@ -469,19 +469,19 @@ pub(super) struct LaunchGuard {
 }
 
 impl LaunchGuard {
-    /// The egress decisions this launch logged, or empty when there is no filtering proxy (a
-    /// `shared`/`none` posture, or a forward-only guard). Snapshotted after the run for
-    /// `--net-learn`.
-    pub(super) fn observed_events(&self) -> Vec<crate::sandbox::control::LogEvent> {
+    /// What `--net-learn` reads of the run ([`Egress::learned`](crate::sandbox::egress::Egress::learned)),
+    /// or empty when there is no filtering proxy (a `shared`/`none` posture, or a forward-only
+    /// guard). Snapshotted after the run.
+    pub(super) fn learned_egress(&self) -> crate::sandbox::netlearn::Record {
         self.egress
             .as_ref()
-            .map(|e| e.observed_events())
+            .map(|e| e.learned())
             .unwrap_or_default()
     }
 
     /// The distinct exec targets this launch decided against, and whether that record was cut short
     /// — `None` unless the launch was started for `--proc-learn`. Snapshotted after the run, the
-    /// exec sibling of [`observed_events`](LaunchGuard::observed_events).
+    /// exec sibling of [`learned_egress`](LaunchGuard::learned_egress).
     pub(super) fn learned_execs(&self) -> Option<crate::sandbox::proclearn::Record> {
         self.proc_enforce.as_ref().and_then(|p| p.learned())
     }

@@ -17,7 +17,7 @@
 //! event it was written for: a `deny` on one of the two inspected planes (`https` or `http`), the
 //! only events the proxy records those two reasons on ([`learnable`]).
 //!
-//! Two gates sit beside it.
+//! Three gates sit beside it.
 //!
 //! The first is the **plane**. The events come from one ring per session, and a declared operation's
 //! per-invocation proxy shares it (its own control socket is not one `sbx net logs` finds) while
@@ -30,6 +30,10 @@
 //! The second is the **posture**: a refusal is skipped when the policy being learned would have
 //! *asked a person* about that destination rather than refusing it. An answer the posture puts to a
 //! person is not one a run may pre-empt by being run.
+//!
+//! The third is what a **person refused** while the app ran, with a `--session` deny rule. The rule
+//! ends with the session and what this module writes does not, so a rule that would let in any of
+//! what it refused is not proposed ([`refusal_undone`]).
 //!
 //! # Plane
 //!
@@ -52,15 +56,15 @@
 //!     `{POST} https://host/v1/chat`. The observed verb is kept; the query string is dropped.
 //!
 //! Nothing is ever dropped silently: a learnable refusal that cannot become a rule (an unusable host,
-//! a path no rule can match on its own, a candidate the classifier rejects) and a widening (a
-//! method-scoped host opened to `{*}`, a bare root opened to the whole host) are surfaced as
-//! [`Synthesis::notes`] for the caller to print.
+//! a path no rule can match on its own, a candidate the classifier rejects or one that would undo a
+//! person's refusal) and a widening (a method-scoped host opened to `{*}`, a bare root opened to the
+//! whole host) are surfaced as [`Synthesis::notes`] for the caller to print.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::control::{LogEvent, LogVerdict, Plane, Proto};
 use super::learn::Synthesis;
-use crate::allowlist::{Decision, EgressPolicy, canonical_segments, classify};
+use crate::allowlist::{Decision, EgressPolicy, Rule, canonical_segments, classify};
 use crate::config::NetworkPolicy;
 
 /// The refusal reasons that mean "this destination is simply not in the allowlist yet" — the only
@@ -103,16 +107,26 @@ impl Granularity {
     }
 }
 
-/// Turn the refusals in `events` into the allowlist rules that would admit them at the requested
+/// One run's egress record, as the synthesizer reads it.
+#[derive(Default)]
+pub(crate) struct Record {
+    /// Every decision the session's ring holds, oldest first.
+    pub(crate) events: Vec<LogEvent>,
+    /// The `--session` deny rules in force as the run ended, whether they refused anything or not.
+    pub(crate) session_deny: Vec<Rule>,
+}
+
+/// The candidate rules of a run, each with the notes that are only worth printing if it is kept:
+/// what it opens beyond what the refusal it comes from asked for.
+type Candidates = BTreeMap<String, BTreeSet<String>>;
+
+/// Turn the refusals in `record` into the allowlist rules that would admit them at the requested
 /// `gran`ularity. Reads only the agent's own plane ([`from_agent`]); skips any refusal the current
 /// `policy` already allows (subsumption against the effective policy the run actually used, not
 /// string-dedup), and any it would put to a person instead of refusing ([`would_ask`]). Never emits
-/// a rule the write path would reject, and never drops a learnable refusal without a note.
-pub(crate) fn synthesize(
-    events: &[LogEvent],
-    policy: &EgressPolicy,
-    gran: Granularity,
-) -> Synthesis {
+/// a rule the write path would reject, nor one that lets in what a person refused during the run
+/// ([`refusal_undone`]), and never drops a learnable refusal without a note.
+pub(crate) fn synthesize(record: &Record, policy: &EgressPolicy, gran: Granularity) -> Synthesis {
     let mut notes: Vec<String> = Vec::new();
 
     // Learnable, not-already-allowed refusals, each with the host part of its rule. A refusal we
@@ -122,7 +136,7 @@ pub(crate) fn synthesize(
     // are counted rather than listed, because a task loop can produce thousands of them and the
     // operator's question is "did any of my rules come from somewhere else?", not "which".
     let mut foreign = 0usize;
-    for e in events {
+    for e in &record.events {
         if !learnable(e) {
             continue;
         }
@@ -159,20 +173,11 @@ pub(crate) fn synthesize(
         ));
     }
 
-    let mut rules: BTreeSet<String> = BTreeSet::new();
-    // Hosts a `denied-method` opened to all verbs (`{*}`) — surfaced so the widening is never silent.
-    let mut widened: BTreeSet<String> = BTreeSet::new();
+    let mut rules = Candidates::new();
     match gran {
-        Granularity::Domain => build_domain(&usable, &mut rules, &mut widened),
-        Granularity::Path => build_path(&usable, &mut rules, &mut widened, &mut notes),
+        Granularity::Domain => build_domain(&usable, &mut rules),
+        Granularity::Path => build_path(&usable, &mut rules, &mut notes),
         Granularity::Exact => build_exact(&usable, &mut rules, &mut notes),
-    }
-
-    for host in &widened {
-        notes.push(format!(
-            "the verb filter on `{host}` was widened to all verbs (`{{*}}`) — it was previously \
-             method-scoped"
-        ));
     }
 
     // Final gate: never hand the write path a rule its own classifier would reject. The host
@@ -181,16 +186,28 @@ pub(crate) fn synthesize(
     // rather than as the characters that were sent. A drop is surfaced, not swallowed -- and the
     // note goes through the crate's sanitiser, because a note that quoted such a rule verbatim
     // would put on the operator's terminal exactly what dropping the rule kept off it.
+    let session_refused = session_refused(&record.events, policy);
     let mut out: Vec<String> = Vec::new();
-    for r in rules {
-        if classify(&r).is_ok() {
-            out.push(r);
-        } else {
+    for (r, opened) in rules {
+        let Ok(rule) = classify(&r) else {
             notes.push(format!(
                 "skipped a synthesized rule the classifier rejected: `{}`",
                 crate::sandbox::sanitize(&r)
             ));
+            continue;
+        };
+        if let Some(refused) = refusal_undone(&record.session_deny, &session_refused, &rule) {
+            let narrower = match gran {
+                Granularity::Exact => "",
+                _ => ". A narrower `--net-learn` level learns what the refusal leaves out",
+            };
+            notes.push(crate::sandbox::sanitize(&format!(
+                "skipped `{r}` — it would let in {refused}{narrower}"
+            )));
+            continue;
         }
+        notes.extend(opened);
+        out.push(r);
     }
 
     dedup_stable(&mut notes);
@@ -199,23 +216,25 @@ pub(crate) fn synthesize(
 
 /// One whole-host rule per host: `{*} https://host` (`{WS} https://host` for a WebSocket). The verb
 /// collapses to `{*}` and the path is ignored — the widest learn. A `denied-method` that becomes
-/// `{*}` widened a method-scoped host, recorded in `widened`.
-fn build_domain(
-    events: &[(&LogEvent, String)],
-    rules: &mut BTreeSet<String>,
-    widened: &mut BTreeSet<String>,
-) {
+/// `{*}` widened a method-scoped host, which is noted ([`widening`]).
+fn build_domain(events: &[(&LogEvent, String)], rules: &mut Candidates) {
     for (e, host) in events {
         // A WebSocket is a capability of its own, which `{*}` does not grant.
-        if e.is_ws() {
-            rules.insert(format!("{{WS}} {host}"));
-        } else {
-            rules.insert(format!("{{*}} {host}"));
-            if e.reason == "denied-method" {
-                widened.insert(host.clone());
-            }
-        }
+        let verb = if e.is_ws() { "WS" } else { "*" };
+        let notes = rules.entry(format!("{{{verb}}} {host}")).or_default();
+        notes.extend(widening(host, e));
     }
+}
+
+/// The note for a rule for every verb of `host` that comes from a `denied-method` refusal, so that
+/// a filter on verbs is never widened silently. A WebSocket's rule keeps to its own verb.
+fn widening(host: &str, e: &LogEvent) -> Option<String> {
+    (!e.is_ws() && e.reason == "denied-method").then(|| {
+        format!(
+            "the verb filter on `{host}` was widened to all verbs (`{{*}}`) — it was previously \
+             method-scoped"
+        )
+    })
 }
 
 /// A path subtree per host and top-level section: each refused path opens its **first** segment as a
@@ -225,36 +244,29 @@ fn build_domain(
 /// segments) has no section to scope and falls back to a host rule, which is noted because it opens
 /// more than `path` promises. A section no rule can name on its own ([`written_as_is`]) is skipped
 /// with a note.
-fn build_path(
-    events: &[(&LogEvent, String)],
-    rules: &mut BTreeSet<String>,
-    widened: &mut BTreeSet<String>,
-    notes: &mut Vec<String>,
-) {
+fn build_path(events: &[(&LogEvent, String)], rules: &mut Candidates, notes: &mut Vec<String>) {
     for (e, host) in events {
-        let ws = e.is_ws();
-        let verb = if ws { "WS" } else { "*" };
+        let verb = if e.is_ws() { "WS" } else { "*" };
         let segs = canonical_segments(e.path.as_deref().unwrap_or(""));
-        match segs.first() {
+        let opened = match segs.first() {
             Some(section) if !written_as_is(std::slice::from_ref(section)) => {
                 notes.push(unwritable_path(host, e, "path"));
                 continue;
             }
-            Some(section) => {
-                rules.insert(format!("{{{verb}}} {host}/{section}/*"));
-            }
+            Some(section) => rules
+                .entry(format!("{{{verb}}} {host}/{section}/*"))
+                .or_default(),
             // A bare-root refusal (no path segments) has no subtree to scope — open the host.
             None => {
-                rules.insert(format!("{{{verb}}} {host}"));
-                notes.push(format!(
+                let opened = rules.entry(format!("{{{verb}}} {host}")).or_default();
+                opened.insert(format!(
                     "`{host}` was refused at its root, which has no path section, so `path` opened \
                      the whole host"
                 ));
+                opened
             }
-        }
-        if !ws && e.reason == "denied-method" {
-            widened.insert(host.clone());
-        }
+        };
+        opened.extend(widening(host, e));
     }
 }
 
@@ -262,11 +274,7 @@ fn build_path(
 /// observed verb is kept and the query string is dropped (an exact rule matches the path, not the
 /// query). A refusal with no usable method, or whose path no rule can name on its own
 /// ([`written_as_is`]), cannot become an exact rule and is surfaced.
-fn build_exact(
-    events: &[(&LogEvent, String)],
-    rules: &mut BTreeSet<String>,
-    notes: &mut Vec<String>,
-) {
+fn build_exact(events: &[(&LogEvent, String)], rules: &mut Candidates, notes: &mut Vec<String>) {
     for (e, host) in events {
         let Some(method) = e.method.as_deref() else {
             notes.push(format!(
@@ -289,8 +297,38 @@ fn build_exact(
             notes.push(unwritable_path(host, e, "exact"));
             continue;
         }
-        rules.insert(rule);
+        rules.entry(rule).or_default();
     }
+}
+
+/// The agent's requests a `--session` deny rule refused, whether or not the rule is still held: the
+/// ones refused by a rule that `policy`, which the session started with, does not hold.
+fn session_refused<'a>(events: &'a [LogEvent], policy: &EgressPolicy) -> Vec<&'a LogEvent> {
+    events
+        .iter()
+        .filter(|e| from_agent(e) && e.reason == "denied-by-rule")
+        .filter(|e| !matches!(verdict_for(policy, e), Decision::DeniedBy(_)))
+        .collect()
+}
+
+/// What a person refused during the run that the candidate `rule` would let in at the next launch,
+/// in the words of a note, or `None` where it lets in nothing of it: one of the requests `refused`
+/// lists, or something one of the `session_deny` rules still in force names.
+fn refusal_undone(session_deny: &[Rule], refused: &[&LogEvent], rule: &Rule) -> Option<String> {
+    if let Some(deny) = session_deny.iter().find(|deny| deny.refuses_some_of(rule)) {
+        return Some(format!("what the `--session` deny rule `{deny}` refuses"));
+    }
+    let alone = EgressPolicy::new(vec![rule.clone()], Vec::new());
+    let e = refused
+        .iter()
+        .find(|e| matches!(verdict_for(&alone, e), Decision::AllowedBy(_)))?;
+    Some(format!(
+        "`{} {}:{}{}`, which a `--session` deny rule refused during the run",
+        e.method.as_deref().unwrap_or("GET"),
+        e.host,
+        e.port,
+        e.path.as_deref().unwrap_or("/")
+    ))
 }
 
 /// What the current policy makes of the destination this event names — using the event's own
@@ -486,6 +524,15 @@ mod tests {
     use crate::allowlist::{DefaultAction, classify};
     use crate::sandbox::control::{LogEvent, LogVerdict};
 
+    /// What is learned of `events` in a session given no rule.
+    fn synthesize(events: &[LogEvent], policy: &EgressPolicy, gran: Granularity) -> Synthesis {
+        let record = Record {
+            events: events.to_vec(),
+            ..Record::default()
+        };
+        super::synthesize(&record, policy, gran)
+    }
+
     fn ev(
         host: &str,
         port: u16,
@@ -592,6 +639,213 @@ mod tests {
 
     fn rules(events: &[LogEvent], gran: Granularity) -> Vec<String> {
         synthesize(events, &empty_policy(), gran).rules
+    }
+
+    // ---- What a person refused ----
+
+    /// No rule learned lets in a request a `--session` deny rule refuses, whether the rule is still
+    /// held as the run ends or refused the request and is gone since, at any level, and what the
+    /// refusal leaves out is learned all the same. Each case gives the requests refused by default,
+    /// the ones a session rule refused, the rules still held, and what is learned at each level.
+    #[test]
+    fn a_learned_rule_never_admits_what_a_session_deny_refused() {
+        type Asked = (Proto, &'static str, &'static str, &'static str);
+        const H: Proto = Proto::Https;
+        const C: Proto = Proto::Http;
+        struct Case {
+            missed: &'static [Asked],
+            refused: &'static [Asked],
+            held: &'static [&'static str],
+            domain: &'static [&'static str],
+            path: &'static [&'static str],
+            exact: &'static [&'static str],
+        }
+        let cases = [
+            // Nothing refused by a person: everything is learned.
+            Case {
+                missed: &[(H, "a.test", "GET", "/v1/x")],
+                refused: &[],
+                held: &[],
+                domain: &["{*} https://a.test"],
+                path: &["{*} https://a.test/v1/*"],
+                exact: &["{GET} https://a.test/v1/x"],
+            },
+            // The host was missed first and refused after.
+            Case {
+                missed: &[(H, "a.test", "GET", "/v1/x"), (H, "b.test", "GET", "/")],
+                refused: &[],
+                held: &["a.test"],
+                domain: &["{*} https://b.test"],
+                path: &["{*} https://b.test"],
+                exact: &["{GET} https://b.test/"],
+            },
+            // A domain above the host.
+            Case {
+                missed: &[(H, "x.a.test", "GET", "/v1/x")],
+                refused: &[],
+                held: &["*.a.test"],
+                domain: &[],
+                path: &[],
+                exact: &[],
+            },
+            // One section of the host: the others are learned by section, and the host is not.
+            Case {
+                missed: &[
+                    (H, "a.test", "GET", "/v1/x"),
+                    (H, "a.test", "GET", "/admin/y"),
+                ],
+                refused: &[],
+                held: &["a.test/admin/keys"],
+                domain: &[],
+                path: &["{*} https://a.test/v1/*"],
+                exact: &["{GET} https://a.test/admin/y", "{GET} https://a.test/v1/x"],
+            },
+            // One verb: a rule for every verb lets it in, the endpoint of another does not.
+            Case {
+                missed: &[(H, "a.test", "GET", "/v1/x")],
+                refused: &[],
+                held: &["{POST} a.test"],
+                domain: &[],
+                path: &[],
+                exact: &["{GET} https://a.test/v1/x"],
+            },
+            // Another port, and a splice: neither decides an inspected request to 443.
+            Case {
+                missed: &[(H, "a.test", "GET", "/v1/x")],
+                refused: &[],
+                held: &["a.test:8443", "tcp://a.test:443", "http://a.test:443"],
+                domain: &["{*} https://a.test"],
+                path: &["{*} https://a.test/v1/*"],
+                exact: &["{GET} https://a.test/v1/x"],
+            },
+            // A cleartext request is refused by a rule of every plane.
+            Case {
+                missed: &[(C, "a.test", "GET", "/v1/x")],
+                refused: &[],
+                held: &["a.test:*"],
+                domain: &[],
+                path: &[],
+                exact: &[],
+            },
+            // What a pattern names is not read off its text.
+            Case {
+                missed: &[(H, "a.test", "GET", "/v1/x")],
+                refused: &[],
+                held: &["re:[?&]token="],
+                domain: &[],
+                path: &[],
+                exact: &[],
+            },
+            // The rule is gone, and what it refused is not let in.
+            Case {
+                missed: &[(H, "a.test", "GET", "/v1/x"), (C, "a.test", "GET", "/v1/x")],
+                refused: &[(H, "a.test", "POST", "/v1/y")],
+                held: &[],
+                domain: &["{*} http://a.test"],
+                path: &["{*} http://a.test/v1/*"],
+                exact: &["{GET} http://a.test/v1/x", "{GET} https://a.test/v1/x"],
+            },
+            // A WebSocket refused by a rule that is gone: a rule for every verb grants none, and
+            // the endpoint of the same handshake is the one refused.
+            Case {
+                missed: &[(H, "a.test", "GET", "/v1/x"), (H, "a.test", "WS", "/v1/x")],
+                refused: &[(H, "a.test", "WS", "/v1/x")],
+                held: &[],
+                domain: &["{*} https://a.test"],
+                path: &["{*} https://a.test/v1/*"],
+                exact: &["{GET} https://a.test/v1/x"],
+            },
+            // The other way round: a deny of WebSockets leaves every other verb to be learned.
+            Case {
+                missed: &[(H, "a.test", "GET", "/v1/x"), (H, "a.test", "WS", "/v1/x")],
+                refused: &[],
+                held: &["{WS} a.test"],
+                domain: &["{*} https://a.test"],
+                path: &["{*} https://a.test/v1/*"],
+                exact: &["{GET} https://a.test/v1/x"],
+            },
+        ];
+        let as_event = |&(proto, host, method, path): &Asked, reason: &str| {
+            let port = if proto == Proto::Http { 80 } else { 443 };
+            ev_on(host, port, Some(method), Some(path), reason, proto)
+        };
+        let mut wrong = Vec::new();
+        for (at, case) in cases.iter().enumerate() {
+            let missed = case.missed.iter().map(|m| as_event(m, "denied-default"));
+            let refused = case.refused.iter().map(|r| as_event(r, "denied-by-rule"));
+            let record = Record {
+                events: missed.chain(refused).collect(),
+                session_deny: case.held.iter().map(|r| classify(r).unwrap()).collect(),
+            };
+            for (gran, want) in [
+                (Granularity::Domain, case.domain),
+                (Granularity::Path, case.path),
+                (Granularity::Exact, case.exact),
+            ] {
+                let got = super::synthesize(&record, &empty_policy(), gran);
+                if got.rules != want {
+                    wrong.push(format!("case {at}, {gran:?}: {:?}", got.rules));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A rule left out for a person's refusal is told with the refusal, and with nothing of what it
+    /// would have opened. What a deny rule of the configuration refused is not a person's refusal of
+    /// this run, and neither is what a task's own proxy refused: the first goes on refusing at the
+    /// next launch, the second never decided for the app.
+    #[test]
+    fn a_rule_left_out_for_a_session_deny_says_which_refusal() {
+        let missed = || ev("a.test", 443, Some("GET"), Some("/v1/x"), "denied-method");
+        let by_rule = |plane| {
+            let (method, path) = (Some("GET"), Some("/admin?k=1"));
+            let (reason, proto) = ("denied-by-rule", Proto::Https);
+            ev_from("a.test", 443, method, path, reason, proto, plane)
+        };
+        let held = |rule: &str| Record {
+            events: vec![missed()],
+            session_deny: vec![classify(rule).unwrap()],
+        };
+        let refused = |plane| Record {
+            events: vec![missed(), by_rule(plane)],
+            ..Record::default()
+        };
+        let notes = |record: &Record, policy: &EgressPolicy, gran| {
+            let out = super::synthesize(record, policy, gran);
+            assert_eq!(
+                out.notes.is_empty(),
+                !out.rules.is_empty(),
+                "{:?}",
+                out.rules
+            );
+            out.notes.join("\n")
+        };
+        let open = &empty_policy();
+        assert_eq!(
+            notes(&held("a.test/admin"), open, Granularity::Domain),
+            "skipped `{*} https://a.test` — it would let in what the `--session` deny rule \
+             `https://a.test/admin` refuses. A narrower `--net-learn` level learns what the \
+             refusal leaves out"
+        );
+        assert_eq!(
+            notes(&held("a.test"), open, Granularity::Exact),
+            "skipped `{GET} https://a.test/v1/x` — it would let in what the `--session` deny rule \
+             `https://a.test` refuses"
+        );
+        let told = notes(&refused(Plane::Agent), open, Granularity::Domain);
+        assert!(
+            told.contains("`GET a.test:443/admin?k=1`, which a `--session` deny rule refused"),
+            "{told}"
+        );
+        let config = EgressPolicy::new(vec![], vec![classify("a.test/admin").unwrap()]);
+        for (record, policy) in [
+            (refused(Plane::Agent), &config),
+            (refused(Plane::Task), open),
+        ] {
+            let out = super::synthesize(&record, policy, Granularity::Domain);
+            assert_eq!(out.rules, ["{*} https://a.test"], "{:?}", out.notes);
+        }
     }
 
     // ---- Domain ----

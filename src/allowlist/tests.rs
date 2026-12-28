@@ -3632,6 +3632,78 @@ fn a_rule_covers_another_only_where_the_two_show_it() {
     }
 }
 
+/// Whether a deny refuses some of what an allow admits is told by the requests that both match,
+/// asked of the verdicts themselves over every pair of these rules. A `re:` pattern, on either
+/// side, is taken to refuse some of it whatever the requests say, save on a plane the deny does not
+/// decide, or for a verb a pattern does not admit.
+#[test]
+fn a_deny_refuses_some_of_an_allow_where_one_request_meets_both() {
+    let rules = [
+        "bad.com",
+        "bad.com:*",
+        "*.bad.com",
+        "api.bad.com:80",
+        "bad.com/v1",
+        "bad.com/v1/*",
+        "bad.com/v1/chat",
+        "bad.com/*",
+        "bad.com/v10",
+        "{GET} bad.com",
+        "{GET,POST} bad.com/v1/*",
+        "{*} bad.com",
+        "{WS} bad.com",
+        "{*,WS} bad.com",
+        "http://bad.com",
+        "http://bad.com/v1/chat",
+        "{POST} http://*.bad.com:*",
+        "1.2.3.4",
+        "tcp://bad.com:443",
+        "re:^https://other\\.test/",
+    ];
+    let hosts = ["bad.com", "api.bad.com", "x.api.bad.com", "1.2.3.4"];
+    let paths = ["/", "/v1", "/v1/chat", "/v1/chat/x", "/v10", "/v2"];
+    let mut requests = Vec::new();
+    for host in hosts {
+        for port in [80, 443, 8443] {
+            for path in paths {
+                for method in ["GET", "POST", "PUT", "WS"] {
+                    requests.push((host, port, path, method));
+                }
+            }
+        }
+    }
+    let mut wrong = Vec::new();
+    for deny in rules {
+        let refusing = EgressPolicy::new(vec![], vec![rule(deny)]);
+        for allow in rules.into_iter().filter(|allow| !allow.starts_with("tcp:")) {
+            let admitting = EgressPolicy::new(vec![rule(allow)], vec![]);
+            let met = requests.iter().any(|&(host, port, path, method)| {
+                let (admitted, refused) = if allow.contains("http://") {
+                    (
+                        admitting.explain_clear(host, port, path, method),
+                        refusing.explain_clear(host, port, path, method),
+                    )
+                } else {
+                    (
+                        admitting.explain(host, port, path, method),
+                        refusing.explain(host, port, path, method),
+                    )
+                };
+                matches!(admitted, Decision::AllowedBy(_))
+                    && matches!(refused, Decision::DeniedBy(_))
+            });
+            let pattern = deny.starts_with("re:") || allow.starts_with("re:");
+            let decides = (allow.contains("http://") || rule(deny).layer == Layer::L7)
+                && deny != "{WS} bad.com";
+            let told = rule(deny).refuses_some_of(&rule(allow));
+            if told != (met || pattern && decides) {
+                wrong.push(format!("deny `{deny}`, allow `{allow}`: {told}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A reservation names a destination: it covers its host and ports on every plane, and a path or a
 /// pattern, which a raw splice has none of to read, cannot be one.
 #[test]

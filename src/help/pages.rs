@@ -420,7 +420,8 @@ pub(super) const PAGES: &[Page] = &[
             Only the app's own egress is learned: a declared task runs behind a proxy of its own, so\n\
             what that task's `network` list turns down is skipped (and counted in the notes) rather\n\
             than opened in the app's profile, as is a destination an `ask` posture would have put to\n\
-            a person.\n\
+            a person. Under `--net-learn` and `--proc-learn` alike, a rule that would let in what you\n\
+            refused during the run with a `--session` deny rule is skipped, and a note says so.\n\
             The level sets how wide each rule is: `domain` opens the whole host (`{*} https://host`),\n\
             `path` its first path section (`{*} https://host/v1/*`), `exact` the one endpoint\n\
             (`{POST} https://host/v1/chat`). It is foreground-only (not with `--detach`).\n\n\

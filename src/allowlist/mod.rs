@@ -293,6 +293,14 @@ impl Methods {
         }
     }
 
+    /// Whether a **deny** with this method set refuses some verb an allow with `allowed` admits.
+    fn refuses_some_of(&self, allowed: &Methods) -> bool {
+        match self {
+            Methods::Unspecified | Methods::Any => true,
+            Methods::Only(ms) => ms.iter().any(|m| m == "*" || allowed.admits(m)),
+        }
+    }
+
     /// The display prefix: empty for `Unspecified` (the rule renders bare), `{*} ` for `Any`, else
     /// `{V,V,...} ` with the verbs comma-joined and a trailing space before the rule body.
     fn prefix(&self) -> String {
@@ -528,6 +536,31 @@ impl RuleKind {
             RuleKind::Regex { .. } => None,
         }
     }
+
+    /// Whether some request matches both this kind and `other`: their hosts overlap when either
+    /// reach takes in the other, their ports when the two sets share one, and their paths when
+    /// either names the other's or a subtree holding it, a kind with no path naming all of them. A
+    /// `re:` pattern's reach is not readable off its text, so it is taken to overlap every kind,
+    /// which over-asks rather than under-asks.
+    fn overlaps(&self, other: &RuleKind) -> bool {
+        let (Some((mine, my_ports)), Some((theirs, their_ports))) =
+            (self.host_reach(), other.host_reach())
+        else {
+            return true;
+        };
+        let named = |kind: &RuleKind| match kind {
+            RuleKind::Url { path, subtree, .. } => {
+                (canonical_segments(named_path(path, *subtree)), *subtree)
+            }
+            _ => (Vec::new(), true),
+        };
+        let ((path, below), (their_path, their_below)) = (named(self), named(other));
+        (mine.takes_in(&theirs) || theirs.takes_in(&mine))
+            && my_ports.intersects(their_ports)
+            && (path == their_path
+                || below && their_path.starts_with(&path)
+                || their_below && path.starts_with(&their_path))
+    }
 }
 
 impl Rule {
@@ -553,6 +586,17 @@ impl Rule {
         };
         mine.takes_in(&theirs) && my_ports.covers(their_ports)
     }
+
+    /// Whether this rule, given as a deny, refuses some request the allow rule `allow` admits: both
+    /// match it, on a plane this deny decides. An inspected request is refused by the inspected
+    /// denies alone, a cleartext one and a splice by those of every layer
+    /// ([`EgressPolicy::explain`] says why). Where a `re:` pattern hides the answer, it is yes.
+    pub(crate) fn refuses_some_of(&self, allow: &Rule) -> bool {
+        (self.layer == Layer::L7 || allow.layer != Layer::L7)
+            && self.methods.refuses_some_of(&allow.methods)
+            && self.kind.overlaps(&allow.kind)
+    }
+
     /// The one concrete destination this rule names, when it names one.
     ///
     /// `None` for a wildcard or a regex, which name a family rather than a host. A credential's
@@ -1410,19 +1454,10 @@ impl Reservation {
 
     /// Whether `allow` admits a request to some destination this reservation covers, whatever the
     /// verbs, the path or the plane it is written for: with the reservation lifted, that part of
-    /// the destination is open to every program. The hosts overlap when either reach takes in the
-    /// other, and the ports when the two sets share one. A `re:` rule's reach is not readable off
-    /// its text, so it is taken to open the destination, which over-asks rather than under-asks.
+    /// the destination is open to every program. A `re:` rule is taken to open it
+    /// ([`RuleKind::overlaps`]).
     pub(crate) fn opened_by(&self, allow: &Rule) -> bool {
-        if matches!(allow.kind, RuleKind::Regex { .. }) {
-            return true;
-        }
-        let (Some((mine, my_ports)), Some((theirs, their_ports))) =
-            (self.rule.kind.host_reach(), allow.kind.host_reach())
-        else {
-            return false;
-        };
-        (mine.takes_in(&theirs) || theirs.takes_in(&mine)) && my_ports.intersects(their_ports)
+        self.rule.kind.overlaps(&allow.kind)
     }
 }
 

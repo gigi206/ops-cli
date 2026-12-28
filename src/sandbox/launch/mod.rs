@@ -783,7 +783,7 @@ pub(crate) fn app(
         // with the always-on built-in allow-set — so a built-in-allowed host is never re-proposed.
         let net = net_learn.zip(policy).map(|(gran, policy)| {
             let effective = super::union_with_builtin((*policy).clone());
-            super::netlearn::synthesize(&run.events, &effective, gran)
+            super::netlearn::synthesize(&run.egress, &effective, gran)
         });
         // Subsumed against the project's own `[proc]` rules, read as rules rather than as a posture:
         // what a learned rule has to add to is the list, whatever mode the run happened to be in.
@@ -889,9 +889,9 @@ fn launch_foreground_learning(
     let setup = report.as_ref().and_then(SetupReport::finished_setup);
 
     let run = LearningRun {
-        events: guard
+        egress: guard
             .as_ref()
-            .map(LaunchGuard::observed_events)
+            .map(LaunchGuard::learned_egress)
             .unwrap_or_default(),
         execs: guard.as_ref().and_then(LaunchGuard::learned_execs),
     };
@@ -943,11 +943,11 @@ fn reached_its_command(
 }
 
 /// What one learning launch recorded, snapshotted from the guard before it is dropped: the egress
-/// decisions for `--net-learn`, and the exec record for `--proc-learn`. Both are read whichever flag
+/// record for `--net-learn`, and the exec record for `--proc-learn`. Both are read whichever flag
 /// asked for the run — an absent lens simply yields nothing — so the two flags compose in one launch
 /// instead of forcing the app to be run twice.
 struct LearningRun {
-    events: Vec<super::control::LogEvent>,
+    egress: super::netlearn::Record,
     execs: Option<super::proclearn::Record>,
 }
 

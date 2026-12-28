@@ -122,6 +122,9 @@ pub(crate) struct Egress {
     /// `sbx app <name> --net-learn` synthesizes rules from. The proxy appends to it; this is a
     /// read handle.
     log: Arc<super::control::LogRing>,
+    /// The live `--session` rules, shared with the control thread. Held here for the same reader as
+    /// the ring: what a person refused during the run is not the run's to learn.
+    manual: Arc<super::control::ManualRules>,
     /// Whether that ring is this proxy's own rather than one handed in by the session
     /// ([`Self::event_log`]). Only the owner's end is the end of what a `--follow` reads, so only
     /// the owner waits for it ([`super::control::LogRing::linger`]).
@@ -156,6 +159,15 @@ impl Egress {
         // The run's full record includes muted refusals (`--all`) — a `mute` rule only suppresses a
         // live log *view*, it never removes a decision from what `--net-learn` observed.
         self.log.snapshot(None, None, true).events
+    }
+
+    /// What `--net-learn` reads of the run, taken after the cage exits: its decisions
+    /// ([`Self::observed_events`]) and the `--session` deny rules in force as it ended.
+    pub(crate) fn learned(&self) -> super::netlearn::Record {
+        super::netlearn::Record {
+            events: self.observed_events(),
+            session_deny: self.manual.snapshot().deny.in_force().cloned().collect(),
+        }
     }
 
     /// A handle on this proxy's event ring, for another proxy in the same session to append to
@@ -1250,12 +1262,13 @@ pub(crate) fn start(
         let control_log = log.clone();
         let control_capture = capture;
         let control_stop = stop.clone();
+        let control_manual = manual.clone();
         super::conncap::spawn_server("the egress control socket", move || {
             let _ = super::control::serve(
                 control_listener,
                 super::control::Planes {
                     state: pending,
-                    manual,
+                    manual: control_manual,
                     log: control_log,
                     flows,
                     capture: control_capture,
@@ -1384,6 +1397,7 @@ pub(crate) fn start(
             reports,
             stats,
             log,
+            manual,
             owns_log,
             stop,
             supervisor: launched.supervisor,
@@ -2987,6 +3001,7 @@ mod tests {
             log: Arc::new(super::super::control::LogRing::new(
                 super::super::control::LOG_RING_CAP,
             )),
+            manual: Arc::new(super::super::control::ManualRules::new()),
             owns_log: true,
             supervisor: super::super::proxy::link::pair().1,
             proxy: super::super::proxy::child::Proxy::none(),
@@ -3072,6 +3087,110 @@ mod tests {
             ask(&control, "RESOLVED other.test"),
             "err bad-request\n",
             "the owner's socket takes no report"
+        );
+        drop(guard);
+    }
+
+    /// A proxy that refuses by default, as a learning run stands one up, and its control socket.
+    fn learning_proxy(layout: &Layout) -> (Egress, PathBuf) {
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let (guard, _wiring) = start(
+            layout,
+            EgressPolicy::default(),
+            &[],
+            Path::new("/"),
+            Path::new(UNUSED_BWRAP),
+            None,
+            false,
+            None,
+            "-learns",
+            None,
+            crate::sandbox::redact::MIN_LEN_DEFAULT,
+            &[],
+            None,
+            Plane::Agent,
+            None,
+            Unresolved::Abort,
+            None,
+            None,
+        )
+        .expect("start the egress proxy");
+        let control = guard.control_uds.clone().expect("a control socket");
+        (guard, control)
+    }
+
+    /// What a learning run is read from carries the `--session` deny rules a person gave over the
+    /// owner's socket, as they stand when it is read: not an allow rule, nor one taken back since.
+    #[test]
+    fn a_learning_record_carries_the_session_deny_rules_in_force() {
+        let data = TmpDir::new();
+        let (guard, control) = learning_proxy(&Layout::under(data.path()));
+        assert!(guard.learned().session_deny.is_empty());
+        for given in [
+            "REMEMBER DENY kept.test",
+            "REMEMBER DENY gone.test",
+            "REMEMBER ALLOW allowed.test",
+            "FORGET DENY gone.test",
+        ] {
+            assert_eq!(ask(&control, given), "ok\n", "{given}");
+        }
+        let denied: Vec<String> = guard
+            .learned()
+            .session_deny
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(denied, ["https://kept.test"]);
+        drop(guard);
+    }
+
+    /// A request a `--session` deny rule refused is known as such to a learning run once the rule is
+    /// taken back, from what the proxy itself recorded of it: the host refused by default before and
+    /// after is not learned, and one the rule never named is.
+    #[test]
+    fn a_request_a_session_deny_refused_is_not_learned_once_the_rule_is_gone() {
+        use crate::sandbox::netlearn::{Granularity, synthesize};
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        let data = TmpDir::new();
+        let (guard, control) = learning_proxy(&Layout::under(data.path()));
+        let refused = |host: &str, reason: &str| {
+            let answered = crate::sandbox::proxy::tests::through_listening_proxy(
+                &guard.host_uds,
+                CertificateDer::from_pem_file(&guard.ca_file).unwrap(),
+                host,
+                host,
+                443,
+                format!("GET /v1/x HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+            assert!(answered.contains(reason), "{host}: {answered}");
+        };
+        let learned = || {
+            synthesize(
+                &guard.learned(),
+                &EgressPolicy::default(),
+                Granularity::Domain,
+            )
+        };
+        refused("api.test", "denied-default");
+        refused("other.test", "denied-default");
+        assert_eq!(
+            learned().rules,
+            ["{*} https://api.test", "{*} https://other.test"],
+            "calibration: both are learned before anything is refused by a person"
+        );
+        assert_eq!(ask(&control, "REMEMBER DENY api.test"), "ok\n");
+        refused("api.test", "denied-by-rule");
+        assert_eq!(ask(&control, "FORGET DENY api.test"), "ok\n");
+        refused("api.test", "denied-default");
+        let learned = learned();
+        assert_eq!(learned.rules, ["{*} https://other.test"]);
+        assert!(
+            learned.notes.len() == 1
+                && learned.notes[0].contains("`GET api.test:443/v1/x`, which a `--session` deny"),
+            "{:?}",
+            learned.notes
         );
         drop(guard);
     }
