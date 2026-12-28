@@ -58,6 +58,12 @@ fn text(lens: &OpenLens, pid: u32, dirfd: libc::c_int, path: &str) -> Result<Str
     })
 }
 
+/// The first bytes of the program `pid` runs as `path` against `dirfd`, as an exec is judged by.
+fn head(pid: u32, dirfd: libc::c_int, path: &str) -> Result<String, libc::c_int> {
+    exec_head(pid, dirfd, path, false, None)
+        .map(|head| String::from_utf8_lossy(&head.bytes).into_owned())
+}
+
 fn inode(meta: &std::fs::Metadata) -> Inode {
     (meta.dev(), meta.ino())
 }
@@ -381,28 +387,28 @@ fn an_open_that_fails_tells_nothing_of_what_the_host_holds() {
     let lens = reaching_lens(&canonical);
     let link = canonical.join("l");
     let link = utf8(&link);
-    let answers: Vec<(String, Result<Inode, libc::c_int>)> =
-        ["absent", "absent/x", "file", "file/x", "closed/x", "loop"]
-            .iter()
-            .flat_map(|name| {
-                [
-                    format!("{link}/{name}"),
-                    format!("/proc/self/root{link}/{name}"),
-                    format!("/proc/self/cwd/..{link}/{name}"),
-                ]
-            })
-            .map(|path| {
-                let open = reached(&lens, pid, libc::AT_FDCWD, &path);
-                (path, open)
-            })
-            .collect();
+    let answers: Vec<_> = ["absent", "absent/x", "file", "file/x", "closed/x", "loop"]
+        .iter()
+        .flat_map(|name| {
+            [
+                format!("{link}/{name}"),
+                format!("/proc/self/root{link}/{name}"),
+                format!("/proc/self/cwd/..{link}/{name}"),
+            ]
+        })
+        .map(|path| {
+            let open = reached(&lens, pid, libc::AT_FDCWD, &path);
+            let exec = head(pid, libc::AT_FDCWD, &path);
+            (path, open, exec)
+        })
+        .collect();
     drop(cage);
     std::fs::set_permissions(host.join("closed"), std::fs::Permissions::from_mode(0o755))
         .expect("the directory is given back");
     assert!(gone_within_a_second(pid), "the cage outlived its teardown");
     let wrong: Vec<_> = answers
         .iter()
-        .filter(|(_, open)| *open != Err(libc::ENOENT))
+        .filter(|(_, open, exec)| *open != Err(libc::ENOENT) || *exec != Err(libc::ENOENT))
         .collect();
     assert!(
         wrong.is_empty(),
@@ -441,14 +447,20 @@ fn a_link_the_host_holds_does_not_choose_the_file_that_is_judged() {
         utf8(&link).to_string(),
         format!("/proc/self/root{}", utf8(&link)),
     ];
-    let answers = paths.map(|path| text(&lens, pid, libc::AT_FDCWD, &path));
+    let answers = paths.map(|path| {
+        (
+            text(&lens, pid, libc::AT_FDCWD, &path),
+            head(pid, libc::AT_FDCWD, &path),
+        )
+    });
     drop(cage);
     let right = || Ok("right\n".to_string());
-    assert_eq!(answers, [right(), right()]);
+    assert_eq!(answers, [(right(), right()), (right(), right())]);
 }
 
 /// ` (deleted)` at the end of a name is part of the name. The kernel writes it after the name of an
-/// object that has none left, and a cage may write it itself: the file is there, and it is served.
+/// object that has none left, and a cage may write it itself: the file is there, it is served, and
+/// a program's first bytes are read.
 #[test]
 fn a_name_that_ends_like_a_deleted_one_is_walked_like_any_other() {
     let dir = TmpDir::new();
@@ -478,9 +490,16 @@ fn a_name_that_ends_like_a_deleted_one_is_walked_like_any_other() {
         format!("{}/l (deleted)", utf8(&c)),
         format!("/proc/self/root{}/l (deleted)", utf8(&c)),
     ]
-    .map(|path| (text(&lens, pid, libc::AT_FDCWD, &path), path));
+    .map(|path| {
+        (
+            head(pid, libc::AT_FDCWD, &path),
+            text(&lens, pid, libc::AT_FDCWD, &path),
+            path,
+        )
+    });
     drop(cage);
-    for (text, path) in answers {
+    for (head, text, path) in answers {
+        assert_eq!(head.as_deref(), Ok("right\n"), "the program at `{path}`");
         assert_eq!(text.as_deref(), Ok("right\n"), "the file at `{path}`");
     }
 }
@@ -1319,6 +1338,87 @@ fn a_directory_held_by_another_mount_is_walked_on_the_mount_it_is_held_by() {
     );
 }
 
+/// Answer `ENOSYS` to every `call` of this process that `rules` match, and to every one of them
+/// where there are none, for as long as it runs.
+fn without(call: libc::c_long, rules: Vec<seccompiler::SeccompRule>) {
+    let program: seccompiler::BpfProgram = seccompiler::SeccompFilter::new(
+        [(call, rules)].into_iter().collect(),
+        seccompiler::SeccompAction::Allow,
+        seccompiler::SeccompAction::Errno(libc::ENOSYS as u32),
+        std::env::consts::ARCH
+            .try_into()
+            .expect("this architecture"),
+    )
+    .expect("a filter")
+    .try_into()
+    .expect("a program");
+    seccompiler::apply_filter(&program).expect("the filter is installed");
+}
+
+/// Where the kernel does not say what mount a file is on, a path is walked to the same end, and one
+/// that climbs above the root or goes through what a process holds is refused.
+#[test]
+fn a_walk_that_is_told_no_mount_refuses_what_a_process_holds() {
+    let entry = concat!(
+        module_path!(),
+        "::a_walk_under_a_filter_that_tells_no_mount"
+    );
+    let ran = crate::testutil::run_alone(entry);
+    assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+}
+
+/// Run by [`a_walk_that_is_told_no_mount_refuses_what_a_process_holds`]; anywhere else it does
+/// nothing.
+#[test]
+#[ignore = "run alone by the test that reads how it ended, under a filter of its own"]
+fn a_walk_under_a_filter_that_tells_no_mount() {
+    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
+    crate::testutil::when_run_alone(|dir| {
+        let dir = std::fs::canonicalize(dir)?;
+        std::fs::write(dir.join("f"), "here\n")?;
+        symlink(dir.join("f"), dir.join("l"))?;
+        std::env::set_current_dir(&dir)?;
+        let held = std::fs::File::open("f")?;
+        // The one question that asks for the mount: the fourth argument is the fields wanted.
+        let mount = SeccompCondition::new(
+            3,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            u64::from(STATX_MNT_ID),
+        )
+        .expect("a condition");
+        without(
+            libc::SYS_statx,
+            vec![SeccompRule::new(vec![mount]).expect("a rule")],
+        );
+        assert_eq!(mount_id(held.as_raw_fd()), None, "the premise");
+        let me = std::process::id();
+        let link = dir.join("l");
+        let above = format!("/..{}", link.display());
+        let by_number = format!("/proc/self/fd/{}", held.as_raw_fd());
+        let by_root = format!("/proc/self/root{}", link.display());
+        for (path, expected) in [
+            (utf8(&link), None),
+            ("f", None),
+            ("/proc/self/comm", None),
+            ("/proc/mounts", None),
+            (above.as_str(), Some(libc::EACCES)),
+            (by_number.as_str(), Some(libc::EACCES)),
+            (by_root.as_str(), Some(libc::EACCES)),
+            ("/proc/self/cwd/f", Some(libc::EACCES)),
+            ("/dev/stdin", Some(libc::EACCES)),
+        ] {
+            let reached = walk(me, libc::AT_FDCWD, path.as_bytes(), Last::Followed);
+            assert_eq!(reached.err(), expected, "`{path}`");
+            assert_eq!(head(me, libc::AT_FDCWD, path).err(), expected, "`{path}`");
+        }
+        // One named by its number alone is walked by no path.
+        let read = exec_head(me, held.as_raw_fd(), "", true, None).map(|head| head.bytes);
+        assert_eq!(read, Ok(b"here\n".to_vec()));
+        Ok(())
+    });
+}
+
 /// Without `openat2` a path is walked by its steps, to the same end, and one that goes through a
 /// link of a `/proc` is refused: what the cage may have mounted over that link is not told from it.
 #[test]
@@ -1350,18 +1450,7 @@ fn a_walk_under_a_filter_that_has_no_openat2() {
         ] {
             symlink(target, dir.join(link))?;
         }
-        let program: seccompiler::BpfProgram = seccompiler::SeccompFilter::new(
-            [(libc::SYS_openat2, Vec::new())].into_iter().collect(),
-            seccompiler::SeccompAction::Allow,
-            seccompiler::SeccompAction::Errno(libc::ENOSYS as u32),
-            std::env::consts::ARCH
-                .try_into()
-                .expect("this architecture"),
-        )
-        .expect("a filter")
-        .try_into()
-        .expect("a program");
-        seccompiler::apply_filter(&program).expect("the filter is installed");
+        without(libc::SYS_openat2, Vec::new());
         let root = open_probe(&dir).expect("the root of the walk");
         assert_eq!(
             openat2(root.as_fd(), c".", libc::O_PATH, 0).err(),
@@ -1404,6 +1493,12 @@ fn a_walk_under_a_filter_that_has_no_openat2() {
         ] {
             let reached = walk(me, libc::AT_FDCWD, path.as_bytes(), Last::Followed);
             assert_eq!(reached.err(), expected, "`{path}`");
+            // An exec is judged by the same walk: what it does not reach is refused, and not
+            // taken for a program that is not there.
+            let read = head(me, libc::AT_FDCWD, path).err();
+            assert_eq!(read, expected, "the program at `{path}`");
+            let carried = (libc::AT_FDCWD, path.as_bytes().to_vec());
+            assert_eq!(refusal_errno(me, Some(&carried)), libc::EPERM, "`{path}`");
         }
         Ok(())
     });

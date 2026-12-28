@@ -173,8 +173,6 @@ adds **visibility and a hard veto on what the agent execs** on top of the two th
 The `enforce`/`ask` feed (`sbx proc logs`) shows the resolved **exec path** the agent is running (the
 thing policy matches on), not the full argv: a `curl https://…` appears as `…/bin/curl`.
 
-### A program named through another program
-
 ## What one `execve` can run
 
 One `execve` can run a program other than the one it names, and sbx decides both. Three shapes reach
@@ -215,35 +213,30 @@ decides it like the loader's own command line. A line that ends on an option tak
 `--library-path`, leaves the program to whatever arguments the script is called with; nothing in the
 file names it, so the exec is refused whatever the policy.
 
-Three more things follow, and all are deliberate:
+Four more things follow, and all are deliberate:
 
 - **A file sbx can execute but not read is refused.** A script in mode `0111` is unreadable even to
   its owner, yet the kernel still runs its interpreter, and a payload spelled in the interpreter's
   argument never needs the script at all. Since what the `#!` line would have said is exactly what
-  could not be established, the answer is a refusal. The same holds for a target the cage reaches
-  and sbx cannot read. A symlink inside the cage whose target starts with `/` is resolved against
-  the cage's root by the kernel and against the host's by a supervisor following it, so sbx walks
-  such a name again from the cage's root, a relative one from the directory the cage stands in, and
-  asks the cage whether a name it still cannot reach is there, refusing the ones that are. A link
-  into the cage's own `/proc` entry, such as `/dev/stdin`, `/dev/fd/<n>` or a link to
-  `/proc/self/root/<path>`, is read from that entry, so the script behind it is decided like any
-  other. A `/proc` the cage covered with a filesystem of its own is not read as that entry: a path
-  into it is walked from the cage's root, the way its kernel walks it. A process in a pid namespace
-  of its own below the cage's, with `/proc` left as it was, is read under the number that `/proc`
-  gives it rather than its innermost one, which there names another process; where the cage covered
-  more than one of the entries its numbers name, which one its kernel takes cannot be told, and the
-  exec is refused, whether its path names `self` or a link leads there. Nor is an entry read behind
-  something the cage mounted over `self` or `thread-self` in that `/proc`: its kernel follows what
-  the cage mounted, so the exec is refused whatever the policy, and the open is not served. On a
-  kernel without `openat2` (before 5.6) no entry can be told from one the cage covered, so a path
-  through `self` or `thread-self`, `/dev/stdin` among them, is refused. A name the cage cannot be
-  asked about is refused: one that crosses a link the confined lookup will not follow, or one that
-  crosses a symlink whose target is not UTF-8 text and behind which sbx finds nothing. The cost: an
-  execute-only file does not run under an exec policy, however it is spelled. Two shapes are not
-  caught in a cage with a pid namespace of its own: a relative symlink leading to one into
-  `/proc/self`, and a `self` met in a procfs other than the cage's `/proc`, whether one the cage
-  mounted again or one that a link from a covered `/proc` leads to. Both are answered as absent, and
-  the script behind them runs with its `#!` line undecided.
+  could not be established, the answer is a refusal. The cost: an execute-only file does not run
+  under an exec policy, however it is spelled.
+- **A path leads where the cage's own kernel takes it.** sbx walks it one name at a time from the
+  cage's root, or from the directory the cage stands in, so a symlink whose target starts with `/`
+  stays in the cage, and the script behind it is decided like any other. So is one behind a link of a
+  `/proc`: `/dev/stdin`, `/dev/fd/<n>` and `/proc/self/root/<path>` lead to what the calling process
+  has there, in whichever `/proc` the path goes through, and where the cage mounted something over
+  such a link, to what it mounted. A path that leads nowhere is answered as the kernel answers it, so
+  a program looked up in several `PATH` directories is found in the one that has it.
+
+  Where sbx cannot tell what a path means to the caller, it refuses the exec, whatever the policy.
+  That takes a `/proc` in which the cage covered several of the entries the caller's numbers name,
+  or put one of the kernel's own links in the place of another, or a path into another process of
+  the cage, to something that process holds and the cage's mounts do not have, such as a pipe.
+
+  An older kernel says less, and more is refused. Before 5.8, where one mount is not told from
+  another, that is a path through what a process holds, such as `/dev/stdin`, `/proc/self/fd/<n>` or
+  `/proc/self/root`, and one that climbs above the cage's root. Before 5.6, without `openat2`, it is
+  every path through a link of a `/proc`, `/proc/self` and `/proc/mounts` among them.
 - **A `binfmt_misc` handler.** A handler registered for `.jar`, `.py`, a wine binary or a
   foreign-architecture executable makes the kernel run an interpreter that nothing in the file
   names. sbx reads the registered handlers instead of the file, once per launch, and decides the
@@ -255,7 +248,8 @@ Three more things follow, and all are deliberate:
 - **A program run from a descriptor.** An exec can name its target by descriptor rather than by
   path, and the object behind it need not exist on any filesystem: an in-memory file carrying a
   `#!` line runs its interpreter just the same. sbx reads such a target through the descriptor the
-  caller already holds, so these are decided like any other.
+  caller already holds, so these are decided like any other. One named by a path,
+  `/proc/self/fd/<n>`, needs Linux 5.8 (above).
 
 ## What enforcement puts inside the cage
 

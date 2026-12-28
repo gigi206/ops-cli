@@ -1,6 +1,6 @@
 //! The content lens: decide one notified open by the bytes behind it.
 //!
-//! Name the path, reach the inode the cage's own walk reaches ([`super::walk`]), scan it against the
+//! Name the path, reach the inode the cage's own walk reaches ([`fn@super::walk`]), scan it against the
 //! compiled `OpenPolicy`, and say what to report. The impure counterpart of
 //! [`crate::open_policy`], which holds the matching itself.
 //!
@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::cagepath::{CageTarget, cage_absolute, cage_spelling, open_held};
 use super::notify::{notif_of, respond_continue, respond_errno};
 use super::open_serve::{Creation, serve_creation, serve_open};
 use super::report::Undecidable;
@@ -287,99 +286,8 @@ impl ScanCache {
     }
 }
 
-/// How many mount namespaces a launch remembers the mount set of.
-///
-/// One is the common case: the cage's own. A cage that puts a descendant in a mount namespace of its
-/// own adds one per namespace, and the ceiling bounds the supervisor's memory rather than naming a
-/// limit anyone should meet.
-const CAGE_MOUNTS_MAX: usize = 64;
-
-/// The mounts a cage can see, remembered per mount namespace.
-///
-/// The set answers one question: did the supervisor's own path walk stay on the mounts the *cage*
-/// has? A walk that left them reached its object through this process's root rather than the cage's,
-/// and what it found cannot be handed over on the cage's behalf.
-///
-/// Keyed by the namespace rather than by the pid, because a cage may put a descendant in a mount
-/// namespace of its own and that descendant's opens have to be judged against the mounts *it* sees.
-///
-/// Never refreshed. A set older than a mount the cage made since only sends that open down the
-/// slower path, which resolves inside the cage's root and reaches the same answer — so staleness
-/// costs time, never correctness, and a refresh on every miss would let a cage spend the
-/// supervisor's time by opening paths that miss on purpose.
-#[derive(Default)]
-pub(super) struct CageMounts {
-    seen: Mutex<BTreeMap<u64, BTreeSet<u64>>>,
-}
-
-impl CageMounts {
-    /// The inode of `pid`'s mount namespace, which is what `/proc/<pid>/ns/mnt` names.
-    pub(super) fn namespace_of(pid: u32) -> Option<u64> {
-        let link = std::fs::read_link(format!("/proc/{pid}/ns/mnt")).ok()?;
-        link.to_str()?
-            .strip_prefix("mnt:[")?
-            .strip_suffix(']')?
-            .parse()
-            .ok()
-    }
-
-    /// The mount ids `pid` can see, as its own `mountinfo` numbers them.
-    fn read(pid: u32) -> Option<BTreeSet<u64>> {
-        Self::ids(&std::fs::read(format!("/proc/{pid}/mountinfo")).ok()?)
-    }
-
-    /// The mount ids a `mountinfo` table lists, the first field of each line, or `None` when it
-    /// lists none.
-    ///
-    /// Read from the bytes. A mount point further along a line is a path, written as the bytes it
-    /// is, and one that is not UTF-8 made the whole table one a text read refuses: [`holds`] then
-    /// answered `false` for every open in that namespace, re-reading the table each time since
-    /// only an answer is remembered, which is the refresh on every miss [`CageMounts`] exists to
-    /// avoid.
-    ///
-    /// [`holds`]: CageMounts::holds
-    pub(super) fn ids(table: &[u8]) -> Option<BTreeSet<u64>> {
-        let ids: BTreeSet<u64> = table
-            .split(|&b| b == b'\n')
-            .filter_map(|line| {
-                line.split(u8::is_ascii_whitespace)
-                    .find(|field| !field.is_empty())
-            })
-            .filter_map(|id| std::str::from_utf8(id).ok()?.parse().ok())
-            .collect();
-        (!ids.is_empty()).then_some(ids)
-    }
-
-    /// Whether `id` names one of the mounts `pid` can see.
-    ///
-    /// `false` when the question cannot be answered at all — an unreadable `mountinfo`, a target
-    /// already reaped — because an unknown mount must not be taken for a known one. The caller pays
-    /// for that with a second resolution, which is the safe direction.
-    pub(super) fn holds(&self, pid: u32, id: u64) -> bool {
-        let Some(ns) = Self::namespace_of(pid) else {
-            return false;
-        };
-        if let Ok(seen) = self.seen.lock()
-            && let Some(ids) = seen.get(&ns)
-        {
-            return ids.contains(&id);
-        }
-        let Some(fresh) = Self::read(pid) else {
-            return false;
-        };
-        let holds = fresh.contains(&id);
-        if let Ok(mut seen) = self.seen.lock() {
-            if seen.len() >= CAGE_MOUNTS_MAX {
-                seen.clear();
-            }
-            seen.insert(ns, fresh);
-        }
-        holds
-    }
-}
-
 /// The bit that asks `statx` for the mount number, and the one it sets when it answered.
-const STATX_MNT_ID: libc::c_uint = 0x1000;
+pub(super) const STATX_MNT_ID: libc::c_uint = 0x1000;
 
 /// The kernel's `struct statx`, of which this module reads two fields.
 ///
@@ -415,9 +323,8 @@ pub(super) struct Statx {
 
 /// The mount the object behind `fd` sits on, numbered the way `mountinfo` numbers mounts.
 ///
-/// `None` is a refusal to answer rather than an answer: a kernel that does not carry the field
-/// leaves the caller to resolve inside the cage's root instead of taking an unknown mount for one
-/// the cage has.
+/// `None` is a refusal to answer rather than an answer, on a kernel that does not carry the field
+/// (before 5.8): an unknown mount is not taken for one the cage has.
 pub(super) fn mount_id(fd: libc::c_int) -> Option<u64> {
     // SAFETY: `Statx` is a `repr(C)` block of integers and integer arrays, so all-zero is a valid
     // value for it; the `statx` below fills it, and only a field whose bit the kernel set in `mask`
@@ -485,121 +392,10 @@ pub(super) fn openat2(
         crate::diag::warn(
             "this kernel does not offer `openat2` (it landed in 5.6), without which a link of the \
              cage's `/proc` is not told from one the cage mounted over it: an open or an exec \
-             whose path goes through one, `/proc/self` and `/dev/stdin` among them, is refused, \
-             and a refused `execve` is answered with the stricter errno rather than one that says \
-             whether the name is there",
+             whose path goes through one, `/proc/self` and `/dev/stdin` among them, is refused",
         );
     }
     Err(err)
-}
-
-/// Reach `absolute` from **inside the cage's root**, the way the cage's own kernel would.
-///
-/// `RESOLVE_IN_ROOT` is what makes this faithful. A symlink whose target begins with `/` restarts
-/// the resolution at the root of whoever is resolving, and a walk this process makes is resolved
-/// against *its* root — so the target is taken relative to the cage's root instead. That is the
-/// whole difference between reaching the cage's `/etc/hostname` and reaching ours, and it also means
-/// the walk from here cannot leave the cage whatever it meets.
-///
-/// `RESOLVE_IN_ROOT` also settles the *other* way a walk leaves a root: a **magic link**, the jump the
-/// kernel performs for `/proc/self`, `/proc/<pid>/root` and `/proc/<pid>/fd/N`. Those are not
-/// symlinks a filesystem holds, so confining symlink targets says nothing about them — but the
-/// kernel refuses one outright in a scoped lookup (`EXDEV`, in `nd_jump_link`), which is why
-/// `RESOLVE_NO_MAGICLINKS` beside it would change no answer this walk gives. Measured: a cage that
-/// spells `/proc/self/root/<path>` is answered about nothing rather than about the supervisor's own
-/// root, which is where `self` would otherwise land.
-///
-/// `absolute` is the path the supervisor's own walk ended on, which for the case that brings a
-/// caller here — a symlink target beginning with `/` — is the path the cage's kernel resolves too.
-/// The limit that leaves: an object the cage reaches under a *different* path than this process does
-/// is not found, and the open is refused rather than served. That case needs both an absolute
-/// symlink and a bind whose two sides sit at different paths; it fails closed, and the alternative
-/// would be serving an object from a walk the cage did not make.
-///
-/// Returns the errno the cage's own open would have met, so the caller has an answer either way.
-pub(super) fn probe_in_cage_root(pid: u32, absolute: &Path) -> Result<libc::c_int, libc::c_int> {
-    open_in_cage_root(pid, absolute, 0)
-}
-
-/// [`probe_in_cage_root`] with `more` beside its flags: `O_NOFOLLOW` for the final component itself
-/// rather than what a link there leads to.
-fn open_in_cage_root(
-    pid: u32,
-    absolute: &Path,
-    more: libc::c_int,
-) -> Result<libc::c_int, libc::c_int> {
-    use std::os::fd::{AsFd as _, IntoRawFd as _};
-    use std::os::unix::ffi::OsStrExt;
-    // `/proc/<pid>/fd/<n>` is rendered by the kernel against *this* process's root, so a target it
-    // cannot name from there comes back marked rather than absolute — and a path that is not
-    // absolute is not one this walk can start from.
-    let Some(rest) = absolute.as_os_str().as_bytes().strip_prefix(b"/") else {
-        return Err(libc::ENOENT);
-    };
-    // An empty remainder names the root itself, which `openat2` spells `.`.
-    let rest = if rest.is_empty() { b"." } else { rest };
-    let rest = std::ffi::CString::new(rest).map_err(|_| libc::EINVAL)?;
-    let start = open_probe(Path::new(&format!("/proc/{pid}/root")))?;
-    // A `..` in a scoped walk is answered `EAGAIN` while renames or mounts land on the host, and
-    // the walk is made again for a while rather than that answer taken for what the cage's own walk
-    // met ([`again_while_the_host_moves`](crate::sandbox::attach::again_while_the_host_moves)).
-    crate::sandbox::attach::again_while_the_host_moves(|| {
-        openat2(
-            start.as_fd(),
-            &rest,
-            libc::O_PATH | more,
-            libc::RESOLVE_IN_ROOT,
-        )
-    })
-    .map(|reached| reached.into_raw_fd())
-}
-
-/// The probe, once it is known to describe what the **cage's** own walk would have reached.
-///
-/// The supervisor resolves through `/proc/<pid>/root`, which puts the walk on the cage's mounts —
-/// but only until it meets a symlink whose target begins with `/`. Such a target restarts the
-/// resolution at the resolving process's root, and that is this one's: `/dev/stdout` is a link to
-/// `/proc/self/fd/1`, where `self` names the supervisor. Measured, a cage that opens it receives the
-/// supervisor's own descriptor, and a link the cage plants itself reaches the host's copy of any
-/// file it names.
-///
-/// So the walk is checked rather than trusted. Either the probe landed on a mount the cage can see,
-/// and the walk stayed inside; or it did not, and the path it landed on is reached again from inside
-/// the cage's root, which is the resolution the cage's own kernel performs for such a target. The
-/// second form is exact for a bind of the same file — the cage reaches that inode under that name —
-/// so a secret named through an absolute link is still scanned and still refused, and a store path
-/// named through one is still served.
-///
-/// `held` says the probe was taken through one of the kernel's own links under the caller's `/proc`
-/// entry ([`super::cagepath::CageTarget::held`]), and no walk is checked then: the caller holds the
-/// object already, and the kernel opens it again for it whatever mount it sits on. A pipe, a socket
-/// or a memory file sits on none a `mountinfo` lists, and a file the launch was handed as its
-/// standard input or output sits on the host's: its name there, walked from the cage's root, is
-/// nothing or another file. A name the scan covers is still read before it is served.
-pub(super) fn vouched_probe(
-    mounts: &CageMounts,
-    pid: u32,
-    probe: std::fs::File,
-    held: bool,
-) -> Result<std::fs::File, libc::c_int> {
-    use std::os::unix::io::{AsRawFd, FromRawFd};
-    if held {
-        return Ok(probe);
-    }
-    if let Some(id) = mount_id(probe.as_raw_fd())
-        && mounts.holds(pid, id)
-    {
-        return Ok(probe);
-    }
-    let Ok(landed) = std::fs::read_link(format!("/proc/self/fd/{}", probe.as_raw_fd())) else {
-        return Err(libc::ENOENT);
-    };
-    // A pipe, a socket or an anonymous inode has no path to walk (the kernel names it `pipe:[…]`),
-    // so one that is not held is refused here, which is what keeps `/dev/stdout` from arriving as
-    // this process's descriptor.
-    let fd = probe_in_cage_root(pid, &landed)?;
-    // SAFETY: fd is a fresh owned descriptor; the File takes sole ownership and closes it.
-    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 /// The scan ceiling of the lens in force, for a message that has to say how far it looked.
@@ -668,20 +464,9 @@ pub(super) struct OpenLens {
     lifted: BTreeSet<PathBuf>,
     /// How a message names the cage ([`ContentScan`]).
     cage: String,
-    /// The mounts each cage namespace can see, which is what tells a walk that stayed inside from
-    /// one that left through an absolute symlink.
-    mounts: CageMounts,
 }
 
 impl OpenLens {
-    /// The mount sets this lens has learned, for a walk taken outside it.
-    ///
-    /// A launch that arms the lens has one cache of them and would otherwise grow a second, since
-    /// [`vouched_probe`] asks the same question for every walk and not only for an open.
-    pub(super) fn mounts(&self) -> &CageMounts {
-        &self.mounts
-    }
-
     pub(super) fn new(scan: ContentScan) -> OpenLens {
         OpenLens {
             policy: scan.policy,
@@ -689,7 +474,6 @@ impl OpenLens {
             root: scan.root,
             lifted: scan.lifted,
             cage: scan.cage,
-            mounts: CageMounts::default(),
         }
     }
 
@@ -702,60 +486,6 @@ impl OpenLens {
         resolved.starts_with(&self.root)
             && !self.lifted.iter().any(|path| resolved.starts_with(path))
     }
-}
-
-/// The [`open_probe`] of `target`'s path, or what [`open_held`] finds of a descriptor of the caller's
-/// behind a directory this supervisor may not enter.
-fn probe_of(pid: u32, target: &CageTarget) -> Result<std::fs::File, libc::c_int> {
-    open_probe(&target.path).or_else(|e| match e {
-        libc::EACCES => open_held(pid, target).ok_or(e),
-        e => Err(e),
-    })
-}
-
-/// [`vouched_probe`] for `probe`, taken on `target`'s path, with the waiver for a held object
-/// given only where [`open_held`] finds that object, which is then the probe vouched for.
-fn vouch_target(
-    mounts: &CageMounts,
-    pid: u32,
-    probe: std::fs::File,
-    target: &CageTarget,
-) -> Result<std::fs::File, libc::c_int> {
-    match open_held(pid, target) {
-        Some(held) => vouched_probe(mounts, pid, held, true),
-        None => vouched_probe(mounts, pid, probe, false),
-    }
-}
-
-/// Take the `O_PATH` probe for `target` and confirm it describes what the cage's own walk reaches.
-///
-/// Opened `O_PATH`, which never blocks whatever sits at the path. Opening for reading straight away
-/// would hang on a FIFO with no writer — and this is the one thread every other open in the cage is
-/// queued behind, so that hang would be the whole cage's.
-///
-/// Deliberately **without** `O_NOFOLLOW`: the kernel is about to follow the cage's symlinks, and a
-/// scan that stopped at the link would be walked around with one `ln -s`.
-///
-/// `O_PATH` is the most permissive open there is, succeeding even without read permission, so an
-/// errno from here is usually the one the cage's own open would have met — which is what closes the
-/// last way a `CONTINUE` could be reached by naming something absent while the answer is formed and
-/// putting the secret behind it afterwards. Usually, not always: the walk from here leaves the cage
-/// at the first symlink with an absolute target, so a failure is checked against the cage's own root
-/// before it is answered with — see [`probe_from_the_cage_root`].
-pub(super) fn probe_and_vouch(
-    mounts: &CageMounts,
-    pid: u32,
-    target: &CageTarget,
-) -> Result<std::fs::File, libc::c_int> {
-    // A `self` whose number cannot be told names something this process cannot establish.
-    if target.undecided {
-        return Err(libc::EACCES);
-    }
-    let probe = probe_of(pid, target)?;
-    // Before a byte is read from it or it is handed over: is this what the *cage's* walk would have
-    // reached? Asked before the type test below, because a device and a FIFO are served from the
-    // probe without ever being scanned — and `/dev/stdout` is exactly such a device.
-    vouch_target(mounts, pid, probe, target)
 }
 
 /// An `O_PATH` descriptor for whatever `target` names, its symlinks followed as an open would follow
@@ -781,46 +511,6 @@ pub(crate) fn open_probe(target: &Path) -> Result<std::fs::File, libc::c_int> {
     }
     // SAFETY: probe is a fresh owned descriptor; the File takes sole ownership and closes it.
     Ok(unsafe { std::fs::File::from_raw_fd(probe) })
-}
-
-/// The walk again, this time taken from **inside the cage's root**, for a path this process could
-/// not reach.
-///
-/// `/proc/<pid>/root<path>` holds the walk on the cage's mounts only until it meets a symlink whose
-/// target begins with `/`: such a target restarts the resolution at the resolving process's root,
-/// which is this one's. Where the cage's copy of that target is not the host's — `/nix` bound from
-/// the project store, a link the cage planted in its own tmpfs — the host walk lands on a name that
-/// is not there, and the errno it met describes this filesystem rather than the cage's. Answered
-/// with, it refuses a file the cage opens perfectly well, which is a refusal the policy never asked
-/// for.
-///
-/// So a failure is not taken at its word before the resolution the cage's own kernel performs has
-/// been tried. [`probe_in_cage_root`] starts at the cage's root and walks with `RESOLVE_IN_ROOT`,
-/// which confines every absolute target to that root and refuses a magic link outright — the same
-/// resolution [`vouched_probe`] already trusts for a walk that left, so what it reaches is vouched
-/// for by the walk itself and no mount is asked about it.
-///
-/// A relative path is first joined to the directory it is walked from, named as the cage names it
-/// ([`cage_absolute`]): a link with an absolute target misleads a walk that starts at the caller's
-/// working directory exactly as one that starts at its root. A base the cage cannot name keeps the
-/// first answer.
-///
-/// `more` is added to the flags of the walk, as in [`open_in_cage_root`].
-pub(super) fn probe_from_the_cage_root(
-    pid: u32,
-    dirfd: libc::c_int,
-    path: &str,
-    more: libc::c_int,
-) -> Option<std::fs::File> {
-    use std::os::unix::io::FromRawFd;
-    // A relative path is walked from where the cage stands, named as the cage names it.
-    let absolute = cage_absolute(pid, dirfd, path)?;
-    // `self` and `thread-self` are answered with whoever performs the lookup, so they are named
-    // outright here as they are everywhere else a cage's spelling is walked from outside it.
-    let named = cage_spelling(pid, libc::AT_FDCWD, &absolute).ok()?;
-    let fd = open_in_cage_root(pid, Path::new(named.as_ref()), more).ok()?;
-    // SAFETY: fd is a fresh owned descriptor; the File takes sole ownership and closes it.
-    Some(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 /// Whether the final component of a path the cage wrote is itself a symbolic link, which is what

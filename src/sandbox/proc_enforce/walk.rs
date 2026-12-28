@@ -10,6 +10,7 @@
 //! What a walk ends on is therefore what the caller's kernel finds, and the errno it fails with the
 //! one that kernel gives, never one that describes this host.
 
+use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _};
@@ -349,9 +350,22 @@ fn is_on_a_mount_of(pid: u32, file: &File) -> bool {
         return false;
     };
     std::fs::read(format!("/proc/{pid}/mountinfo"))
-        .ok()
-        .and_then(|table| super::open_lens::CageMounts::ids(&table))
-        .is_some_and(|ids| ids.contains(&id))
+        .is_ok_and(|table| mount_ids(&table).contains(&id))
+}
+
+/// The mount ids a `mountinfo` table lists, the first field of each line.
+///
+/// Read from the bytes: a mount point further along a line is a path, written as the bytes it is,
+/// and one that is no text would leave the whole table unread.
+pub(super) fn mount_ids(table: &[u8]) -> BTreeSet<u64> {
+    table
+        .split(|&b| b == b'\n')
+        .filter_map(|line| {
+            line.split(u8::is_ascii_whitespace)
+                .find(|field| !field.is_empty())
+        })
+        .filter_map(|id| std::str::from_utf8(id).ok()?.parse().ok())
+        .collect()
 }
 
 /// Whether two files are one place of one mount, `EACCES` where that cannot be told.

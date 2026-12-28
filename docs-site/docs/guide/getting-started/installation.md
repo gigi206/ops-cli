@@ -140,10 +140,12 @@ A [`distro`](../configuration/distro) image needs **Linux 5.6 or later**, also u
 `doctor`: the paths an image has to supply are looked up beneath the image's own root
 (`openat2`), and an older kernel has the image refused with that reason.
 
-A [`[proc]`](../configuration/proc) policy decides a path through the cage's `/proc/self`,
-such as `/dev/stdin`, only on **Linux 5.6 or later**, also unchecked by `doctor`: the entry it
-names is told from one the cage covered by a lookup that crosses no mount (`openat2`), and on an
-older kernel such a path is refused.
+A [`[proc]`](../configuration/proc) policy and an [`[fs] scan`](../configuration/fs) decide a path
+through a link of the cage's `/proc`, such as `/proc/self`, only on **Linux 5.6 or later**, also
+unchecked by `doctor`: the link is told from one the cage mounted over it by a lookup that crosses no
+mount (`openat2`). A path through what a process already holds, such as `/dev/stdin` or
+`/proc/self/fd/<n>`, and one that climbs above the cage's root need **Linux 5.8 or later**, which says
+what mount a file is on (`statx`). On an older kernel such a path is refused.
 
 ## Running under WSL2
 

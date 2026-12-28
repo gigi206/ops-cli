@@ -790,6 +790,10 @@ who opens it is not served at all (the last two gaps below).
 What the cage already holds is opened again as it stands, by `/dev/stdin`, `/dev/stdout` or
 `/proc/self/fd/<n>`: the file a launch was handed on its standard input is the one read there, even
 where the cage has another by the same name. A file of the project handed that way is scanned first.
+A path is followed as [`[proc]`](proc#what-one-execve-can-run) follows the path of a program, and one
+whose meaning to the caller cannot be told is refused. On a kernel older than 5.8 that includes any
+path through what a process holds, `/dev/stdin` among them, and before 5.6 any path through a link of
+the cage's `/proc`.
 
 Nearly every open a cage makes is answered this way, not only the ones under your project and not
 only the ones that hold a file. That breadth is the point rather than thoroughness for its own sake:

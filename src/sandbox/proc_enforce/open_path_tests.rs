@@ -1,6 +1,4 @@
-use super::cagepath::{
-    Shown, Standing, cage_proc, caller_ids_in_cage, open_target_path, standing, unread,
-};
+use super::cagepath::{Shown, caller_ids_in_cage, unread};
 use super::*;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
 
@@ -245,269 +243,9 @@ fn a_syscall_that_is_neither_an_open_nor_an_exec_is_decided_by_neither() {
     assert_eq!(open_args(libc::SYS_execveat as libc::c_int, &args), None);
 }
 
-#[test]
-fn an_absolute_path_is_read_through_the_targets_own_root() {
-    assert_eq!(
-        open_target_path(42, libc::AT_FDCWD, "/etc/passwd"),
-        PathBuf::from("/proc/42/root/etc/passwd"),
-        "an absolute cage path must be resolved in the cage's mount namespace, never against \
-         the supervisor's own root"
-    );
-}
-
-#[test]
-fn a_self_path_for_a_caller_that_is_not_there_names_nothing() {
-    // Left as written, `/proc/self` would be resolved against whoever walks it — the supervisor —
-    // and a host `/proc` would hand over the supervisor's own entry.
-    assert_eq!(
-        cage_spelling(u32::MAX, libc::AT_FDCWD, "/proc/self/environ"),
-        Err(libc::ENOENT)
-    );
-    assert_eq!(
-        open_target_path(u32::MAX, libc::AT_FDCWD, "/proc/self/environ"),
-        PathBuf::new(),
-        "a path that names nothing opens nothing"
-    );
-    assert_eq!(
-        cage_spelling(u32::MAX, libc::AT_FDCWD, "/etc/passwd").as_deref(),
-        Ok("/etc/passwd"),
-        "a path that does not name `self` needs no ids"
-    );
-}
-
-/// The other half of the case above: a caller whose ids can be read has `self` and `thread-self`
-/// named outright, under its own root, so the walk reaches the caller's entry on the cage's `/proc`
-/// rather than the entry of whichever process walks it.
-///
-/// The caller is a thread spawned here, because a notification names the calling **thread**
-/// (seccomp_unotify(2)). Taken as the main thread, the group and the thread carry one number, and a
-/// rewrite that put one where the other belongs would still read as right.
-#[test]
-fn a_self_path_names_the_calling_thread_and_its_group_under_its_own_root() {
-    let (named, name) = std::sync::mpsc::channel();
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let caller = std::thread::spawn(move || {
-        // SAFETY: `gettid` takes no argument and cannot fail.
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-        named
-            .send(tid as u32)
-            .expect("the test is waiting for the number");
-        // Held until the test is done with it, so its `/proc` entry is there to be read.
-        let _ = released.recv();
-    });
-    let pid = name.recv().expect("the caller names itself");
-    let proc_dir = cage_proc(pid)
-        .ok()
-        .flatten()
-        .expect("the thread's root holds a /proc");
-    let Shown::At(tgid, tid) = caller_ids_in_cage(pid, std::os::fd::AsFd::as_fd(&proc_dir.dir))
-    else {
-        panic!("a live thread has its own ids");
-    };
-    assert_ne!(
-        tgid, tid,
-        "a spawned thread is numbered apart from its group"
-    );
-    // Checked against what the two numbers are, not only against the reader: a reader that gave
-    // them back in each other's place would otherwise build the very paths expected below.
-    assert_eq!(
-        (tgid, tid),
-        (std::process::id(), pid),
-        "the group is this test's process and the thread is the one it spawned"
-    );
-    assert_eq!(
-        open_target_path(pid, libc::AT_FDCWD, "/proc/self/fd/3"),
-        PathBuf::from(format!("/proc/{pid}/root/proc/{tgid}/fd/3")),
-        "`self` names the caller's thread group, walked from the caller's root"
-    );
-    assert_eq!(
-        open_target_path(pid, libc::AT_FDCWD, "/proc/thread-self/status"),
-        PathBuf::from(format!("/proc/{pid}/root/proc/{tgid}/task/{tid}/status")),
-        "`thread-self` names the calling thread inside that group"
-    );
-    drop(release);
-    caller.join().expect("the caller ends once released");
-}
-
-/// `self` and `thread-self` name the caller wherever the walk stands at its `/proc` when it meets
-/// them, not only at the head of an absolute path. Walked from outside as written, either is the
-/// walker's own entry — or nothing at all, from outside a cage's pid namespace.
-///
-/// The caller is a child whose working directory is `/proc`, so its relative names start there.
-/// Its command is `sleep` and this process's is not, which is what tells the two entries apart.
-#[test]
-fn a_self_the_walk_reaches_without_leading_with_it_names_the_caller() {
-    /// The child, ended however the test ends.
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let Some(sleep) = crate::pathfind::find_on_path("sleep") else {
-        skip_incapable!("skipping: no `sleep` on this host to stand in for the caller");
-        return;
-    };
-    let child = Child(
-        std::process::Command::new(sleep)
-            .arg("30")
-            .current_dir("/proc")
-            .stdin(std::process::Stdio::null())
-            .spawn()
-            .expect("a process to name"),
-    );
-    let pid = child.0.id();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::fs::read_to_string(format!("/proc/{pid}/comm"))
-        .ok()
-        .as_deref()
-        != Some("sleep\n")
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the child never became `sleep`"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let read = |path: &str| std::fs::read_to_string(open_target_path(pid, libc::AT_FDCWD, path));
-    for path in [
-        "self/comm",
-        "thread-self/comm",
-        "sys/../self/comm",
-        "/proc/sys/../self/comm",
-        "/proc/self/root/proc/self/comm",
-    ] {
-        assert_eq!(
-            read(path).ok().as_deref(),
-            Some("sleep\n"),
-            "`{path}` stands at the caller's `/proc`, so its `self` is the caller"
-        );
-    }
-    // A directory called `self` anywhere else is an ordinary name, kept as the cage wrote it.
-    let dir = crate::testutil::TmpDir::new();
-    std::fs::create_dir(dir.path().join("self")).expect("a directory named `self`");
-    std::fs::write(dir.path().join("self/comm"), "not proc\n").expect("a file under it");
-    let elsewhere = format!("{}/self/comm", dir.path().display());
-    assert_eq!(
-        open_target_path(pid, libc::AT_FDCWD, &elsewhere),
-        PathBuf::from(format!("/proc/{pid}/root{elsewhere}")),
-        "a `self` that is not the caller's `/proc` entry is left as written"
-    );
-    assert_eq!(read(&elsewhere).ok().as_deref(), Some("not proc\n"));
-    // And one ahead of the real entry does not hide it: past an ordinary `self`, a link leads back
-    // to `/proc`, relative so that the walk from here and the caller's walk take it alike.
-    let canonical = std::fs::canonicalize(dir.path().join("self")).expect("the directory resolves");
-    let up = "../".repeat(canonical.components().count() - 1);
-    std::os::unix::fs::symlink(format!("{up}proc"), canonical.join("p")).expect("a link to /proc");
-    let past = format!("{}/self/p/self/comm", dir.path().display());
-    assert_eq!(
-        read(&past).ok().as_deref(),
-        Some("sleep\n"),
-        "`{past}` reaches the caller's `/proc` past a `self` that is not its entry"
-    );
-    // A root of another filesystem shares the inode number of the `/proc` root, and is no `/proc`.
-    use std::os::unix::fs::MetadataExt;
-    assert_eq!(
-        std::fs::metadata("/sys").map(|m| m.ino()).ok(),
-        Some(1),
-        "the premise: `/sys` is the root of its filesystem, numbered like `/proc`'s"
-    );
-    let in_sys = Child(
-        std::process::Command::new(crate::pathfind::find_on_path("sleep").expect("found above"))
-            .arg("30")
-            .current_dir("/sys")
-            .stdin(std::process::Stdio::null())
-            .spawn()
-            .expect("a process to name"),
-    );
-    let other = in_sys.0.id();
-    assert_eq!(
-        open_target_path(other, libc::AT_FDCWD, "self/comm"),
-        PathBuf::from(format!("/proc/{other}/cwd/self/comm")),
-        "`self` under `/sys` is an ordinary name"
-    );
-    // A descriptor in the caller's own table is named by what follows its entry, however the entry
-    // was reached, and by nothing past it.
-    for (path, own) in [
-        ("/proc/self/fd/0", true),
-        ("/proc/thread-self/fd/0", true),
-        ("self/fd/0", true),
-        ("/proc/self/fd/0/x", false),
-        ("/proc/self/fdinfo/0", false),
-        ("/proc/self/fd/", false),
-    ] {
-        assert_eq!(
-            cage_target(pid, libc::AT_FDCWD, path).descriptor,
-            own,
-            "whether `{path}` names one of the caller's descriptors"
-        );
-    }
-    let elsewhere = format!("{}/self/fd/0", dir.path().display());
-    assert!(!cage_target(pid, libc::AT_FDCWD, &elsewhere).descriptor);
-    // An object the caller holds is reached through the kernel's own links and nothing else: the
-    // waiver for an object no mount holds stops where a name the cage chose begins.
-    for (path, held) in [
-        ("/proc/self/fd/0", true),
-        ("/proc/self/fd//0", true),
-        ("self/fd/0", true),
-        ("/proc/self/ns/net", true),
-        ("/proc/thread-self/fd/0", true),
-        (&*format!("/proc/self/task/{pid}/fd/0"), true),
-        (&*format!("/proc/self/task/{pid}/ns/net"), true),
-        ("/proc/self/fd/0/x", false),
-        ("/proc/self/root/dev/fd/0", false),
-        ("/proc/self/cwd/x", false),
-        ("/proc/self/fd", false),
-        ("/proc/self/ns", false),
-        ("/proc/self/fd/a", false),
-        ("/proc/self/fdinfo/0", false),
-        ("/proc/self/task/x/fd/0", false),
-        ("/proc/self/task/1/root/x", false),
-    ] {
-        assert_eq!(
-            cage_target(pid, libc::AT_FDCWD, path).held,
-            held,
-            "whether `{path}` reaches an object the caller holds through the kernel's links alone"
-        );
-    }
-}
-
-#[test]
-fn a_relative_path_follows_the_descriptor_it_was_opened_against() {
-    assert_eq!(
-        open_target_path(42, libc::AT_FDCWD, "secrets/prod.key"),
-        PathBuf::from("/proc/42/cwd/secrets/prod.key")
-    );
-    assert_eq!(
-        open_target_path(42, 7, "prod.key"),
-        PathBuf::from("/proc/42/fd/7/prod.key"),
-        "a path opened against a directory fd is resolved through that fd, not the cwd"
-    );
-}
-
-// The lint fires on the very call this test exists to pin: the point is to demonstrate that
-// `join` discards the prefix, which is why `open_target_path` concatenates instead.
-#[allow(clippy::join_absolute_paths)]
-#[test]
-fn an_absolute_path_never_takes_over_the_prefix() {
-    // The trap this guards: `PathBuf::join` with an absolute argument discards everything to its
-    // left, which would hand the supervisor its *own* /etc/shadow instead of the cage's.
-    let joined = PathBuf::from("/proc/42/root").join("/etc/shadow");
-    assert_eq!(
-        joined,
-        PathBuf::from("/etc/shadow"),
-        "join really does drop the prefix — which is why the absolute arm concatenates"
-    );
-    assert_eq!(
-        open_target_path(42, libc::AT_FDCWD, "/etc/shadow"),
-        PathBuf::from("/proc/42/root/etc/shadow")
-    );
-}
-
 /// What makes a failed read of the caller's or of the cage's say nothing of what is there: the
-/// errnos about this process or the moment, never those about the path, nor a caller gone, nor a
-/// kernel without `openat2`, all of which are absences the walks answer as such.
+/// errnos about this process, its kernel or the moment, never those about the path nor a caller
+/// gone, which are absences.
 #[test]
 fn a_read_failed_for_a_reason_of_this_process_is_unread_and_no_other_is() {
     for e in [
@@ -516,6 +254,7 @@ fn a_read_failed_for_a_reason_of_this_process_is_unread_and_no_other_is() {
         libc::ENOMEM,
         libc::ENAMETOOLONG,
         libc::EAGAIN,
+        libc::ENOSYS,
     ] {
         assert!(unread(e), "errno {e} says nothing of what is there");
     }
@@ -525,48 +264,9 @@ fn a_read_failed_for_a_reason_of_this_process_is_unread_and_no_other_is() {
         libc::EACCES,
         libc::ELOOP,
         libc::ESRCH,
-        libc::ENOSYS,
     ] {
         assert!(!unread(e), "errno {e} is an absence");
     }
-}
-
-/// A walk this process cannot make leaves `self` undecided, rather than an ordinary name.
-///
-/// A relative path is walked from the caller's working directory, named through this process's
-/// `/proc`, and that prefix can take a path the cage's kernel walks within `PATH_MAX` past it. The
-/// walk then fails here with `ENAMETOOLONG`, which says nothing of where the cage's own walk
-/// stands. A shorter prefix, through names that are not there, is the witness: an ordinary
-/// absence leaves the path as written.
-#[test]
-fn a_walk_this_process_cannot_make_leaves_self_undecided() {
-    let mut caller = std::process::Command::new("sleep")
-        .arg("30")
-        .current_dir("/proc")
-        .spawn()
-        .expect("the caller runs");
-    let pid = caller.id();
-    let limit = libc::PATH_MAX as usize;
-    // `/proc/<pid>/cwd/` is put ahead of the path here, and not by the cage's kernel.
-    let ahead = format!("/proc/{pid}/cwd/").len();
-    let past = "x/".repeat((limit - ahead).div_ceil(2));
-    let within = "x/".repeat(64);
-    let spell = |before: &str| {
-        cage_spelling(pid, libc::AT_FDCWD, &format!("{before}self/fd/0")).map(|p| p.into_owned())
-    };
-    let (past_answer, within_answer) = (spell(&past), spell(&within));
-    let _ = caller.kill();
-    let _ = caller.wait();
-    assert!(
-        past.len() + "self/fd/0".len() < limit && ahead + past.len() >= limit,
-        "the premise: a path the cage can pass, and this process cannot walk"
-    );
-    assert_eq!(past_answer, Err(libc::EACCES), "a walk too long here");
-    assert_eq!(
-        within_answer,
-        Ok(format!("{within}self/fd/0")),
-        "a walk to nothing"
-    );
 }
 
 /// A read this process could not make is not taken for an absence.
@@ -578,8 +278,8 @@ fn a_walk_this_process_cannot_make_leaves_self_undecided() {
 /// all it takes.
 ///
 /// Run in a process of its own, whose descriptor table is filled and then given one number back:
-/// one is enough for the read of the caller's `status`, not for the walk to the cage's `/proc`,
-/// which holds two at once. Each read is first made with the table free, where it finds what is
+/// one is enough for the read of the caller's `status`, not for a walk, which holds two at once.
+/// Each read is first made with the table free, where it finds what is
 /// there. And the open of a plain file, made with the table full, is refused with the supervisor's
 /// own `EACCES`, never with the `EMFILE` it met.
 #[test]
@@ -639,34 +339,31 @@ fn wrong_reads(pid: u32, lens: &OpenLens, file: &str) -> Vec<String> {
             wrong.push(what.to_string());
         }
     };
-    let Ok(Some(proc_dir)) = cage_proc(pid) else {
+    let Ok(proc_dir) = open_probe(Path::new("/proc")) else {
         return vec!["the cage's /proc is not reached with the table free".to_string()];
     };
-    let shown = || caller_ids_in_cage(pid, std::os::fd::AsFd::as_fd(&proc_dir.dir));
-    let spelled = || cage_spelling(pid, libc::AT_FDCWD, "/proc/self/fd/0").map(|p| p.into_owned());
-    let stands = || standing(pid, libc::AT_FDCWD, "", "self", Some(&proc_dir));
+    let shown = || caller_ids_in_cage(pid, std::os::fd::AsFd::as_fd(&proc_dir));
+    // Outright, and relative to the `/proc` the caller stands in.
+    let walked = || {
+        ["/proc/self/fd/0", "self/fd/0"]
+            .map(|path| walk(pid, libc::AT_FDCWD, path.as_bytes(), Last::Followed).err())
+    };
     // The arms `exec_verdict` takes on the head read: an absence, or a caller gone, leaves the
     // path's own verdict standing, and every other answer refuses the exec.
     let refused = || {
-        let mounts = CageMounts::default();
-        let head = exec_head(&mounts, pid, libc::AT_FDCWD, "/proc/self/fd/0", false, None);
-        let stands = [libc::ENOENT, libc::ENOTDIR, libc::ESRCH, libc::ENOSYS];
-        matches!(head, Err(e) if !stands.contains(&e))
+        let head = exec_head(pid, libc::AT_FDCWD, "/proc/self/fd/0", false, None);
+        matches!(head, Err(e) if !nothing_reached(e))
     };
-    let own = format!("/proc/{pid}/fd/0");
+    let errno = || {
+        let carried = (libc::AT_FDCWD, b"/proc/self/fd/0".to_vec());
+        refusal_errno(pid, Some(&carried))
+    };
 
     expect(
         "free: the caller is shown",
         matches!(shown(), Shown::At(..)),
     );
-    expect(
-        "free: self is spelled",
-        spelled().as_deref() == Ok(own.as_str()),
-    );
-    expect(
-        "free: self stands at the entry",
-        matches!(stands(), Standing::Entry),
-    );
+    expect("free: self is walked", walked() == [None, None]);
 
     let written = std::ffi::CString::new(file).expect("a path with no NUL");
     let at = written.as_ptr() as u64;
@@ -674,7 +371,6 @@ fn wrong_reads(pid: u32, lens: &OpenLens, file: &str) -> Vec<String> {
     let (overlay, ring) = (ProcOverlay::new(), ExecRing::new(8));
     let (pending, undecidable) = (PendingExec::new(), Undecidable::default());
     let notifier = crate::sandbox::notify_sink::Notifier::disabled();
-    let mounts = CageMounts::default();
     let run_under = |deny: &[&str]| {
         let deny: Vec<String> = deny.iter().map(|rule| rule.to_string()).collect();
         let policy = ProcPolicy::new(crate::proc_policy::ProcMode::Enforce, &[], &deny);
@@ -685,7 +381,6 @@ fn wrong_reads(pid: u32, lens: &OpenLens, file: &str) -> Vec<String> {
             pending: &pending,
             notifier: &notifier,
             open: None,
-            mounts: &mounts,
             binfmt: &[],
             undecidable: &undecidable,
             learn: None,
@@ -711,11 +406,11 @@ fn wrong_reads(pid: u32, lens: &OpenLens, file: &str) -> Vec<String> {
         "full: the caller is undecided",
         matches!(shown(), Shown::Undecided),
     );
-    expect("full: self is undecided", spelled() == Err(libc::EACCES));
     expect(
-        "full: the walk is unwalked",
-        matches!(stands(), Standing::Unwalked),
+        "full: a walk is not made",
+        !walked().iter().any(|e| e.is_none_or(nothing_reached)),
     );
+    expect("full: a refusal is no absence", errno() == libc::EPERM);
     expect("full: an exec through self is refused", refused());
     expect(
         "full: an exec a rule could speak about is refused",
@@ -749,9 +444,10 @@ fn wrong_reads(pid: u32, lens: &OpenLens, file: &str) -> Vec<String> {
     expect("one back: a descriptor is left", one.is_ok());
     drop(one);
     expect(
-        "one back: self is undecided",
-        spelled() == Err(libc::EACCES),
+        "one back: a walk is not made",
+        !walked().iter().any(|e| e.is_none_or(nothing_reached)),
     );
+    expect("one back: a refusal is no absence", errno() == libc::EPERM);
     expect("one back: an exec through self is refused", refused());
     drop(held);
     wrong

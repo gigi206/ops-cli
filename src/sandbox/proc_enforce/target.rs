@@ -442,9 +442,9 @@ pub(super) enum ExecName {
 /// Such a name is told from a read that did not work, because unlike one it is the cage's own
 /// choosing: a directory whose name carries one such byte costs it a `mkdir`, and
 /// `<that directory>/../bin/sh` then names the shell the kernel runs. Carrying the bytes end to end
-/// would have it decided like any other, and takes the whole resolution chain (`open_target_path`,
-/// `cage_spelling`, `splice_first_link`) plus the `String` keys
-/// [`crate::proc_policy::ProcPolicy`] matches on.
+/// would have it decided like any other, and takes the `String` keys
+/// [`crate::proc_policy::ProcPolicy`] matches on: the walk itself ([`super::walk::walk`]) takes
+/// bytes.
 pub(super) fn read_exec_path(pid: u32, addr: u64, notif: Option<(libc::c_int, u64)>) -> ExecName {
     match read_path_bytes(pid, addr, notif) {
         Some(Ok(bytes)) => match String::from_utf8(bytes) {
