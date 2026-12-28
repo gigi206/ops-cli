@@ -301,7 +301,7 @@ config file, the proactive sibling of [`pending`](#pending), and the analogue of
 
 ```sh
 sbx proc deny curl --session         # cut `curl` in this project's live enforcing session(s) now
-sbx proc allow git --session -a claude-code   # un-park `git` in that app's ask session(s)
+sbx proc allow git --session -a claude-code   # let `git` run unasked in that app's ask session(s)
 sbx proc allow git --session --for 1h         # …in this project's, for an hour
 ```
 
@@ -318,8 +318,8 @@ not apply. A `--session allow` only loads into an `ask` session (it is inert und
 reported as such). A load that reached no enforcing session in scope, or that a session refused,
 exits 1: the rule is not in force there. So does one whose scope is not known because the session
 registry could not be read; it loads nothing. An inert `allow` does not fail it, since under
-`enforce` everything not denied already runs. It governs **future** execs: it does not un-park (`allow`) or retroactively
-refuse (`deny`) an `execve` already parked; decide those with [`pending`](#pending).
+`enforce` everything not denied already runs. It governs **future** execs: it does not release
+(`allow`) or refuse (`deny`) an `execve` already parked; decide those with [`pending`](#pending).
 
 ## `unallow` / `undeny`
 

@@ -229,9 +229,9 @@ fn proc_retract_session(
 /// **live overlay** of the running enforcing session(s) instead of a config file — the proactive
 /// sibling of `sbx proc pending`, and the proc analogue of `sbx net allow|deny --session`. The
 /// supervisor folds the overlay into every decision (deny wins over any allow), so a `--session deny`
-/// cuts a target immediately and a `--session allow` un-parks one under `ask`. It writes no config (no
-/// re-trust) and dies with the session, or before it when `held` is a time. Scopes to the current
-/// project; `-a <app>` narrows, `--all` widens it.
+/// cuts a target immediately and a `--session allow` lets one run unasked under `ask`; an `execve`
+/// already parked stays so. It writes no config (no re-trust) and dies with the session, or before it
+/// when `held` is a time. Scopes to the current project; `-a <app>` narrows, `--all` widens it.
 fn proc_inject_session(
     list: config::manage::ProcList,
     rule: &str,

@@ -1171,7 +1171,7 @@ mod tests {
         );
         assert_eq!(overlay.decide(&policy, &[], "/bin/curl"), Verdict::Deny);
 
-        // REMEMBER ALLOW under ask un-parks a target that would otherwise park.
+        // REMEMBER ALLOW under ask lets a target run that would otherwise park.
         assert_eq!(
             dispatch_enforced(
                 "REMEMBER ALLOW git",

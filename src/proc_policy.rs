@@ -415,11 +415,11 @@ pub(crate) fn is_dynamic_loader(basename: &str) -> bool {
 
 /// The options a dynamic loader accepts that take a **value** in the following word.
 ///
-/// glibc's `rtld` and musl's `ldso` compare whole words, so neither accepts a `--option=value`
-/// spelling: the value is always the next element. Measured on glibc 2.43, `--library-path=/x` is
-/// answered with "unrecognized option" while `--library-path /x` runs. That is what makes the value
-/// a word the walk below must step over rather than read as the program -- otherwise
-/// `ld.so --library-path /x /usr/bin/curl` would be decided as `/x`.
+/// The value is a word the walk below must step over rather than read as the program -- otherwise
+/// `ld.so --library-path /x /usr/bin/curl` would be decided as `/x`. glibc compares whole words, and
+/// answers `--library-path=/x` with "unrecognized option". For a loader that takes that spelling the
+/// word is an option neither list names, from which on every word is classified, the program among
+/// them ([`loader_targets`]).
 const LOADER_VALUE_OPTIONS: &[&[u8]] = &[
     b"--library-path",
     b"--preload",
@@ -800,8 +800,11 @@ pub(crate) fn is_shared_object(path: &[u8]) -> bool {
 /// interpreter this way, and a rule about that interpreter is not consulted unless the handler is
 /// read as well.
 ///
-/// Registered globally in the kernel rather than per namespace, so what this process reads under
-/// `/proc/sys/fs/binfmt_misc` is what a cage's own `execve` will meet.
+/// The kernel asks the handlers of the user namespace an `execve` runs in, or of the closest one
+/// above it that has its own. A cage has none of its own, so what this process reads under
+/// `/proc/sys/fs/binfmt_misc` is what a cage's own `execve` will meet; one granted the calls a mount
+/// takes can give itself some, which are not read, and which the kernel asks ahead of an ELF file's
+/// own loader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BinfmtRule {
     /// The program the kernel runs instead of the named file.
@@ -1386,6 +1389,11 @@ mod tests {
             Some(vec!["value".to_string(), "/usr/bin/curl".to_string()]),
             "an unknown option gives up precision rather than coverage"
         );
+        assert_eq!(
+            walk(&["ld.so", "--library-path=/x", "/usr/bin/curl", "a"], true),
+            Some(vec!["/usr/bin/curl".to_string(), "a".to_string()]),
+            "a value joined to its option is not taken for one in the next word"
+        );
 
         // Settled answers that name no program: the loader prints its usage and runs nothing.
         assert_eq!(walk(&["ld.so", "--version"], true), Some(Vec::new()));
@@ -1785,7 +1793,7 @@ mod tests {
             base.decide_chain(&[], "/bin/wget", &one("wget"), &one("wget")),
             Verdict::Deny
         );
-        // Under ask, an overlay allow un-parks an otherwise-unmatched target.
+        // Under ask, a target nothing else matches runs unasked once the overlay allows it.
         let ask = policy(ProcMode::Ask, &[], &[]);
         assert_eq!(ask.decide(&[], "/bin/node"), Verdict::Ask);
         assert_eq!(

@@ -123,9 +123,10 @@
 //! every interpreter a chain reaches as well as of the file named, since the kernel asks them there
 //! ([`decide_behind`]). Every match is taken rather than the
 //! first, because the order the kernel tries them in is not the order they are read in here, and
-//! the union cannot be less strict than the kernel's own answer. Handlers are registered globally,
+//! the union cannot be less strict than the kernel's own answer. A cage has no handlers of its own,
 //! so what this process reads is what the cage's `execve` meets; one enrolled *during* a launch is
-//! not seen by it, which needs a privilege the cage does not have.
+//! not seen by it, which needs a privilege on the host, or the calls a mount takes granted to the
+//! cage.
 //!
 //! **The interpreter an ELF file names in its header is the third.** The kernel maps what
 //! `PT_INTERP` names beside the file and enters it first, so a file whose header names a statically

@@ -243,8 +243,11 @@ Four more things follow, and all are deliberate:
   interpreter of every handler whose magic or extension claims the target, a script included, or
   claims an interpreter a `#!` line hands it on to. A handler whose match
   sbx cannot read is taken to claim every target, so its interpreter is decided for all of them. A
-  handler enrolled while a cage is already running is not seen by it, which takes a privilege the
-  cage does not have.
+  handler enrolled while a cage is already running is not seen by it. That takes a privilege the
+  cage does not have, unless you granted it [the calls a nested sandbox makes](seccomp#when-you-need-it):
+  a process that may mount can enroll handlers of its own. The kernel asks them ahead of the program
+  itself, a native one included, so what a rule admits by its name or its path may then be started
+  as an argument of a program no rule was asked about.
 - **A program run from a descriptor.** An exec can name its target by descriptor rather than by
   path, and the object behind it need not exist on any filesystem: an in-memory file carrying a
   `#!` line runs its interpreter just the same. sbx reads such a target through the descriptor the

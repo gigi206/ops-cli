@@ -669,10 +669,10 @@ pub(super) const PAGES: &[Page] = &[
             over `allow`.\n\
             \n\
             `--session` instead loads the rule into the **live overlay** of the running enforcing\n\
-            session(s), which the supervisor folds into every decision — so a `--session allow`\n\
-            un-parks a target on an `ask` session immediately. It writes no file (no re-trust) and dies\n\
-            with the session; the config-scope flags do not apply. It does not un-park an `execve`\n\
-            already waiting (decide that with `sbx proc pending`); it governs future execs.\n\
+            session(s), which the supervisor folds into every decision — so a target it allows runs\n\
+            unasked on an `ask` session from then on. It writes no file (no re-trust) and dies with the\n\
+            session; the config-scope flags do not apply. An `execve` already waiting still waits\n\
+            (decide it with `sbx proc pending`): the rule governs future execs.\n\
             \n\
             `--for` ends the rule before the session does: an exec after that time parks again. A\n\
             program started within it runs on. `sbx proc rules` lists what is left. A session on an\n\
