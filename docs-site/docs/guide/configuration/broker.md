@@ -374,9 +374,10 @@ cage then finds the fence there and no directory of yours around it. In the proj
 that [`[fs] readonly`](fs) covers too, and puts it back when the service makes its socket again, as
 one does when it restarts. A program in the cage could reach your own socket in the moment between
 the two, and the end of the session says so when it happened. It says too when the fence could not
-be put back, as when the service restarts while the cage is starting. Where `[fs] deny` closes the
-path, the cage finds neither socket there, and the launch says that nothing in it reaches the
-broker.
+be put back, as when the service restarts while the cage is starting. The directories above the
+socket are held in place, so the cage writes in them and cannot rename or remove them. Where
+`[fs] deny` closes the path, the cage finds neither socket there, and the launch says that nothing
+in it reaches the broker.
 
 ## Giving a resolver plugin the fence
 

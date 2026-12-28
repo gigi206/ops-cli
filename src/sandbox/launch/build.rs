@@ -2645,25 +2645,55 @@ fn lay_brokers(
     in_cage
 }
 
-/// The mounts the keeper of the running cage looks after ([`crate::sandbox::maskkeeper`]): those
-/// that realise the `[fs]` masks, then the socket of each of the `brokers` that stands at the
-/// address of the host's own, which a mask above it covers when it is laid.
+/// Where the `brokers` that stand on the host's own socket (`at_host_path`) do: the sockets that lie
+/// under a broker's in the cage, and are what is there without it.
 ///
-/// By its canonical path alone, which is how the keeper looks: one that is reached through a link
-/// stands beside the host's socket and not on it.
+/// By their canonical path alone, which is how the mounts of the cage are compared: a broker whose
+/// address leads through a link stands beside the host's socket and not on it.
+fn fences(brokers: &[broker::Reachable]) -> Vec<PathBuf> {
+    let on_the_host = |at: &PathBuf| std::fs::canonicalize(at).is_ok_and(|real| real == *at);
+    let at = brokers.iter().map(|broker| broker.dest.clone());
+    at.filter(on_the_host).collect()
+}
+
+/// The binds of the launch, as [`crate::config::held_parents`] takes them, with the `fences` after
+/// them, for the directories above each to be held too.
+///
+/// A broker's socket moves with the directory it is in. Moved aside, that directory shows the cage
+/// the broker's socket still, and shows the host's under its new name to a cage that mounts the
+/// project from the host, as a task's does.
+fn with_fences(sources: &[crate::config::Bind], fences: &[PathBuf]) -> Vec<crate::config::Bind> {
+    let read_only = |path: &PathBuf| crate::config::Bind {
+        path: path.clone(),
+        writable: false,
+    };
+    let fences = fences.iter().map(read_only);
+    sources.iter().cloned().chain(fences).collect()
+}
+
+/// The mounts the keeper of the running cage looks after ([`crate::sandbox::maskkeeper`]): those
+/// that realise the `[fs]` masks, the `fences`, and those of the held `parents` that are above one.
+/// Shallow to deep, since each covers what was laid below it before.
 fn kept_mounts(
     fs_binds: &[binds::ExtraBind],
-    brokers: &[broker::Reachable],
+    fences: &[PathBuf],
+    parents: &[crate::config::Bind],
 ) -> Vec<crate::sandbox::maskkeeper::KeptMask> {
     use crate::sandbox::maskkeeper::{Keeps, KeptMask};
-    let mut kept = crate::sandbox::fsmask::kept(fs_binds);
-    let on_the_host = |at: &Path| std::fs::canonicalize(at).is_ok_and(|real| real == at);
-    let fences = brokers.iter().filter(|broker| on_the_host(&broker.dest));
-    kept.extend(fences.map(|broker| KeptMask {
-        path: broker.dest.clone(),
-        keeps: Keeps::Fenced,
-    }));
-    kept
+    let kept = |path: &PathBuf, keeps| KeptMask {
+        path: path.clone(),
+        keeps,
+    };
+    let mut out = crate::sandbox::fsmask::kept(fs_binds);
+    for dir in parents.iter().map(|dir| &dir.path) {
+        let above_one = fences.iter().any(|fence| fence.starts_with(dir));
+        if above_one && !out.iter().any(|mask| mask.path == *dir) {
+            out.push(kept(dir, Keeps::Held));
+        }
+    }
+    out.extend(fences.iter().map(|fence| kept(fence, Keeps::Fenced)));
+    out.sort_by_key(|mask| mask.path.components().count());
+    out
 }
 
 /// Close the project paths `[fs]` names, appending the masking binds to `extra_binds`.
@@ -3452,8 +3482,9 @@ pub(super) fn build(
     };
     // A read-write bind that contains the project or another bind leaves the directories between
     // the two for the cage to rename, and with one of them the inner path: they are held the same
-    // way.
-    let parents = crate::config::held_parents(&sources);
+    // way. So are those above a broker's socket, in the project or in such a bind.
+    let fences = fences(&brokers_in_cage);
+    let parents = crate::config::held_parents(&with_fences(&sources, &fences));
     let holds = parent_holds(&parents, &pins, &fs.masks, &fs.binds);
 
     // The task control plane's socket and client, where this session declares an operation.
@@ -3735,7 +3766,7 @@ pub(super) fn build(
         ExitCode::FAILURE
     })?
     .with_parents_held(&holds)
-    .with_kept_masks(kept_mounts(&fs.binds, &brokers_in_cage));
+    .with_kept_masks(kept_mounts(&fs.binds, &fences, &parents));
     // The bind sources a cage could repoint, held open now that the plan is final, so bwrap mounts
     // the objects opened here rather than whatever their paths name by the time it reaches them
     // ([`binds::held_sources`]). A bubblewrap with no `--bind-fd` is handed the paths, and the race a

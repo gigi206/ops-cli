@@ -2606,8 +2606,8 @@ fn a_brokers_credential_is_not_read_for_a_socket_in_the_project() {
 }
 
 /// The socket of a broker at the address of the host's own is what the cage finds there, whatever
-/// `[fs]` says of the socket, of its directory or of a neighbour. Where `[fs]` closes the path the
-/// cage finds nothing and the broker is not told of.
+/// `[fs]` says of the socket, of its directory or of a neighbour, and that directory is held in
+/// place, once. Where `[fs]` closes the path the cage finds nothing and the broker is not told of.
 #[test]
 fn a_brokers_socket_is_laid_over_the_hosts_whatever_fs_says() {
     let dir = TmpDir::new();
@@ -2626,6 +2626,7 @@ fn a_brokers_socket_is_laid_over_the_hosts_whatever_fs_says() {
     let apart = Path::new("/tmp/sbx-broker-two/two.sock");
     let standing = [broker("one", &socket), broker("two", apart)];
     let decoys = decoys_at(dir.path());
+    let sources = pin_sources(&[], &project, true);
 
     let mut failed = Vec::new();
     for (deny, readonly, stands) in [
@@ -2656,15 +2657,27 @@ fn a_brokers_socket_is_laid_over_the_hosts_whatever_fs_says() {
         // The last mount at or above the path is what the cage finds there.
         let found = laid.iter().rfind(|bind| socket.starts_with(&bind.dest));
         let found = found.map(|bind| bind.src.as_path());
-        let kept = kept_mounts(&fs.binds, &in_cage);
+        // The one that stands elsewhere than on a socket of the host's is no fence.
+        let fenced = fences(&in_cage);
+        assert_eq!(fenced, if stands { vec![socket.clone()] } else { vec![] });
+        // The directory above the socket is held, but where a mask of its own holds it.
+        let above = crate::config::held_parents(&with_fences(&sources, &fenced));
+        let holds = parent_holds(&above, &[], &fs.masks, &fs.binds);
+        let run = project.join("run");
+        let held = holds.iter().filter(|b| b.dest == run && b.writable).count();
+        let kept = kept_mounts(&fs.binds, &fenced, &above);
         let on_it: Vec<_> = kept.iter().filter(|m| m.path == socket).collect();
-        let last = kept.last().map(|m| (m.path.as_path(), m.keeps));
+        let at = |path: &Path| kept.iter().position(|m| m.path == path);
+        let of_run: Vec<_> = kept.iter().filter(|m| m.path == run).collect();
         use crate::sandbox::maskkeeper::Keeps;
         let right = if stands {
             names == ["one", "two"]
                 && found == Some(Path::new("/own/one"))
                 && on_it.len() == 1
-                && last == Some((&socket, Keeps::Fenced))
+                && on_it[0].keeps == Keeps::Fenced
+                && held == usize::from(readonly != Some("run/"))
+                && of_run.len() == 1
+                && at(&run) < at(&socket)
         } else {
             names == ["two"]
                 && found.is_some_and(|src| src.starts_with(dir.path().join("decoys")))

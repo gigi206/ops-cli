@@ -13402,6 +13402,9 @@ fn a_broker_is_not_given_a_credential_for_a_socket_in_the_project() {
 /// directory `[fs]` leaves open and in one it makes read-only, and still is once the service on the
 /// host has made its socket again. The end of the session tells that it did. Where the cage is shown
 /// nothing of the host's around the socket, it never comes off and nothing is told.
+///
+/// The host makes the directory of the socket again too, as a service does that owns it. The cage
+/// itself cannot move that directory, before or after.
 #[test]
 fn a_brokers_socket_stays_over_the_hosts_when_the_host_makes_it_again() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -13435,18 +13438,22 @@ fn a_brokers_socket_stays_over_the_hosts_when_the_host_makes_it_again() {
         found() { [ "$(stat -c %i "$sock")" = "$1" ] && echo "$2: the host's" || echo "$2: the broker's"; }
         sock=$1
         found "$(cat inode)" launched
+        move() { [ ! -d run ] || ! mv run aside 2>/dev/null || echo "its directory moved"; }
+        move
         echo up > ready
         until [ -e again ]; do sleep 0.05; done
         n=0
         while [ "$(stat -c %i "$sock")" = "$(cat again)" ] && [ $n -lt 200 ]; do n=$((n+1)); sleep 0.05; done
         found "$(cat again)" again
+        move
     "#;
     let mut wrong = Vec::new();
-    for (fs, shown) in [
-        ("", true),
-        ("readonly = [\"run/\"]", true),
-        ("readonly = [\"run/pg.sock\"]", true),
-        ("", false),
+    for (fs, shown, whole) in [
+        ("", true, false),
+        ("", true, true),
+        ("readonly = [\"run/\"]", true, true),
+        ("readonly = [\"run/pg.sock\"]", true, false),
+        ("", false, false),
     ] {
         let project = TmpDir::prefixed("r", "bag");
         let at = |name: &str| project.path().join(name);
@@ -13455,12 +13462,12 @@ fn a_brokers_socket_stays_over_the_hosts_when_the_host_makes_it_again() {
             std::fs::write(at("new"), inode.to_string()).unwrap();
             std::fs::rename(at("new"), at(name)).unwrap();
         };
-        std::fs::create_dir(at("run")).unwrap();
         std::fs::write(at(".sbx.toml"), format!("[fs]\n{fs}\n")).unwrap();
         let socket = match shown {
             true => at("run/pg.sock"),
             false => config.path().join("pg.sock"),
         };
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         let before = UnixListener::bind(&socket).expect("bind the host resource");
         told_as("inode", &socket);
         std::fs::write(
@@ -13492,6 +13499,10 @@ fn a_brokers_socket_stays_over_the_hosts_when_the_host_makes_it_again() {
         // between the name holds, more times than sbx has mounts in reserve, what none can be laid
         // on.
         std::fs::remove_file(&socket).unwrap();
+        if whole {
+            std::fs::remove_dir(at("run")).unwrap();
+            std::fs::create_dir(at("run")).unwrap();
+        }
         for _ in 0..8 {
             std::fs::create_dir(&socket).unwrap();
             std::thread::sleep(Duration::from_millis(50));
@@ -13511,7 +13522,10 @@ fn a_brokers_socket_stays_over_the_hosts_when_the_host_makes_it_again() {
             || told.contains("/pg.sock` was replaced on the host") != shown
             || told.contains("could not")
         {
-            wrong.push(format!("`{fs}`, {}: {said}{told}", socket.display()));
+            wrong.push(format!(
+                "`{fs}`, {}, whole {whole}: {said}{told}",
+                socket.display()
+            ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
