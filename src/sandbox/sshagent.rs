@@ -290,6 +290,10 @@ impl Confirmer {
         // the file it names may not be theirs to keep: one in `untrusted`, the project the cage
         // writes, is whatever a session left there, and its exit status approves a signature, so
         // it is refused, said, and the search goes on.
+        //
+        // Made absolute first: a relative one is read from the working directory, and started from
+        // `PATH` when it holds no `/`, so the file weighed would not be the one run.
+        let from_env = from_env.and_then(|p| std::path::absolute(p).ok());
         if let Some(path) = from_env.filter(|p| p.is_file()) {
             if !untrusted.is_some_and(|tree| crate::trust::in_project(tree, &path)) {
                 return Some(path);
@@ -1981,14 +1985,26 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &leads_out).unwrap();
         let through = root.join("askpass");
         std::os::unix::fs::symlink(&leads_out, &through).unwrap();
+        // The same file, spelled from the working directory.
+        let relative = |at: &Path| {
+            let cwd = std::env::current_dir().unwrap();
+            let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+            up.join(at.strip_prefix("/").unwrap())
+        };
         for refused in [planted, leads_out, through] {
-            assert_eq!(
-                Confirmer::search(Some(refused.clone()), &[], &[], Some(&project)),
-                None,
-                "{} is refused, and there is no other",
-                refused.display()
-            );
+            for spelled in [relative(&refused), refused] {
+                assert_eq!(
+                    Confirmer::search(Some(spelled.clone()), &[], &[], Some(&project)),
+                    None,
+                    "{} is refused, and there is no other",
+                    spelled.display()
+                );
+            }
         }
+        let taken = Confirmer::search(Some(relative(&outside)), &[], &[], Some(&project))
+            .expect("a helper outside the project is taken");
+        assert!(taken.is_absolute(), "{} is what is run", taken.display());
+        assert_eq!(taken.canonicalize().unwrap(), outside);
         assert_eq!(
             Confirmer::search(Some(outside.clone()), &[], &[], Some(&project)),
             Some(outside)
