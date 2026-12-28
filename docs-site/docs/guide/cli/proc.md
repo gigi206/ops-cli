@@ -215,10 +215,15 @@ that holds it, and not about each `PATH` entry tried before it.
 A session that is reached and does not answer in full is named on standard error, the listing does
 not say nothing is parked, and it exits 1 ([exit codes](../reference/exit-codes#a-listing-that-could-not-read-a-session-exits-1)).
 
-A decision that was not made exits 2 and says why: the session has no control socket (it does
-not enforce `[proc]`), it answers that it decides nothing (an observing session parks no
-`execve`), or it did not answer in full. In the last case the `execve` may have been decided
-before the answer was cut, so run `sbx proc pending` to see what is still parked.
+A question is over once its program no longer waits for the answer, because it was killed or because
+a signal interrupted the call: it is no longer listed, and its notification is taken back. A program
+that makes the call again, as one stopped and continued does, asks anew under another id.
+
+A decision that was not made exits 2 and says why: the session holds no such `execve` (already
+decided, timed out, or its program is gone), it has no control socket (it does not enforce
+`[proc]`), it answers that it decides nothing (an observing session parks no `execve`), or it did not
+answer in full. In the last case the `execve` may have been decided before the answer was cut, so run
+`sbx proc pending` to see what is still parked.
 
 ```sh
 sbx proc pending

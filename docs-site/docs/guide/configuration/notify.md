@@ -223,15 +223,16 @@ no click, and neither does it on a desktop that reports none. Nothing on it allo
 asked is to be read whole first.
 
 - **One notification stands for one host or one program**, however many requests wait on it: under
-  `always` the next one brings it back. Under `once` a host you have answered for is not announced
-  when it asks again, and `repeat_after` holds that back for its period, while the request waits all
-  the same. Give the event its own mode if you want `once` for refusals alone:
+  `always` the next one brings it back. Under `once` a host or a program announced before is not
+  announced when it asks again, and `repeat_after` holds that back for its period, while the
+  request waits all the same. Give the event its own mode if you want `once` for refusals alone:
   `[notify.events] ask = "always"`.
-- **It leaves the screen once you have answered**, wherever you did, or when the command of the
-  session ends. One whose time ran out stays: it is what tells you, when you come back, that
-  something was asked and refused. A Windows toast and a note on a Mac stay until you dismiss them. So
-  does what a session had on screen when it was stopped, with `sbx session stop` for instance, or
-  killed. A click on what is left by a session that is over does nothing.
+- **It leaves the screen once you have answered**, wherever you did, once the program that asked was
+  killed or interrupted, or when the command of the session ends. One whose time ran out stays: it is
+  what tells you, when you come back, that something was asked and refused. A Windows toast and a
+  note on a Mac stay until you dismiss them. So does what a session had on screen when it was
+  stopped, with `sbx session stop` for instance, or killed. A click on what is left by a session that
+  is over does nothing.
 - **On stderr, a request already has its [notice](../networking/ask)**, which `ask_notice = false`
   silences, so the notification adds no line there: not on a host with no desktop, nor beside a
   Windows toast or a note on a Mac. `ask_notice` does not silence the desktop. A program has no such

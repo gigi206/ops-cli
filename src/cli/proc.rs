@@ -668,7 +668,7 @@ fn proc_pending_answer(args: &[OsString], allow: bool) -> ExitCode {
             }
             Ok(None) => {
                 diag::error(&format!(
-                    "sbx: proc pending: no parked exec `{id}` (already decided or timed out)"
+                    "sbx: proc pending: no parked exec `{id}` (already decided, timed out, or its program is gone)"
                 ));
                 ExitCode::from(2)
             }

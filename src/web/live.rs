@@ -659,7 +659,8 @@ impl Outcome {
     }
 }
 
-const GONE: &str = "it is no longer waiting: it was answered elsewhere, or ran out of time";
+const GONE: &str = "it is no longer waiting: it was answered elsewhere, ran out of time, or what \
+                    asked is gone";
 const ENDED: &str = "its session has ended";
 const NOT_SENT: &str = "it was not answered: its session did not answer about the one before";
 

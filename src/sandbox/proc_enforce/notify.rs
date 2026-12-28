@@ -100,6 +100,12 @@ pub(super) fn notif_id_valid(notif_fd: libc::c_int, id: u64) -> bool {
     unsafe { listener_ioctl(notif_fd, notif_id_valid_code(), &id as *const u64) == 0 }
 }
 
+/// Whether the caller behind a notification is known to have left its call: it was killed, or a
+/// signal took it out. Any other failure of the question says nothing about the caller.
+pub(super) fn caller_has_left(notif_fd: libc::c_int, id: u64) -> bool {
+    !notif_id_valid(notif_fd, id) && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+}
+
 /// Answer a notification with `CONTINUE` (let the real syscall run).
 pub(super) fn respond_continue(notif_fd: libc::c_int, id: u64) {
     // SAFETY: `seccomp_notif_resp` is four integer fields, for which all-zero is a valid value and

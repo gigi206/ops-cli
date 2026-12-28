@@ -619,7 +619,8 @@ pub(super) const PAGES: &[Page] = &[
         )],
         details: "The parked exec continues as if no rule had stopped it. The answer is for that\n\
             exec alone and writes nothing: `sbx proc allow` writes a rule. An id the session no\n\
-            longer holds, decided already or auto-denied after two minutes, is refused.",
+            longer holds is refused: decided already, auto-denied after two minutes, or left by a\n\
+            program that is gone.",
     },
     Page {
         path: &["proc", "pending", "deny"],
@@ -632,7 +633,8 @@ pub(super) const PAGES: &[Page] = &[
         )],
         details: "The parked exec fails with EPERM and never runs. The answer is for that exec\n\
             alone and writes nothing: `sbx proc deny` writes a rule. An id the session no longer\n\
-            holds, decided already or auto-denied after two minutes, is refused.",
+            holds is refused: decided already, auto-denied after two minutes, or left by a program\n\
+            that is gone.",
     },
     Page {
         path: &["proc", "allow"],

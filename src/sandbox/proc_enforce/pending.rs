@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::notify::{notif_id_valid, respond_continue, respond_errno};
+use super::notify::{caller_has_left, notif_id_valid, respond_continue, respond_errno};
 use crate::sandbox::locks::locked;
 use crate::sandbox::notify_sink::Asking;
 
@@ -30,6 +30,13 @@ pub(crate) const ASK_TIMEOUT: Duration = Duration::from_secs(120);
 /// instead of on idleness costs one registry lock per quarter-second at the very most, whatever the
 /// cage does.
 pub(super) const SWEEP_EVERY: Duration = Duration::from_millis(250);
+
+/// Take the questions whose caller has left its call out of `parked`, and their announcements back
+/// with them: nothing waits for an answer to one. A call made again after a signal asks anew.
+fn drop_the_gone(parked: &mut BTreeMap<u64, Parked>) {
+    use std::os::unix::io::AsRawFd;
+    parked.retain(|_, p| !caller_has_left(p.notif_fd.as_raw_fd(), p.id));
+}
 
 /// The registry of `ask`-parked `execve`s awaiting a decision. Each entry carries the kernel
 /// notification id and a descriptor of its own to answer it through, so the control plane
@@ -117,6 +124,9 @@ impl PendingExec {
         };
         {
             let mut g = locked(&self.inner);
+            if g.len() >= ASK_PENDING_CAP {
+                drop_the_gone(&mut g);
+            }
             if g.len() < ASK_PENDING_CAP {
                 g.insert(id, entry);
                 return true;
@@ -136,16 +146,22 @@ impl PendingExec {
     }
 
     /// Answer one parked `execve` by its notification id: allow (`CONTINUE`) or deny (`EPERM`). Returns
-    /// the `(pid, path)` decided, or `None` if the id is unknown (already answered / timed out).
+    /// the `(pid, path)` decided, or `None` if the id is unknown (already answered / timed out) or
+    /// its caller is gone.
     pub(crate) fn answer(&self, id: u64, allow: bool) -> Option<(u32, String)> {
-        let parked = locked(&self.inner).remove(&id)?;
+        let parked = {
+            let mut g = locked(&self.inner);
+            drop_the_gone(&mut g);
+            g.remove(&id)?
+        };
         answer_parked(&parked, allow);
         Some((parked.pid, parked.path))
     }
 
     /// Answer every parked `execve` at once (the `*` bulk form). Returns each decided `(id, pid, path)`.
     pub(crate) fn answer_all(&self, allow: bool) -> Vec<(u64, u32, String)> {
-        let taken = std::mem::take(&mut *locked(&self.inner));
+        let mut taken = std::mem::take(&mut *locked(&self.inner));
+        drop_the_gone(&mut taken);
         taken
             .into_values()
             .map(|p| {
@@ -157,18 +173,21 @@ impl PendingExec {
 
     /// The currently-parked `execve`s: `(id, pid, path, time parked)`, oldest id first.
     pub(crate) fn list(&self) -> Vec<(u64, u32, String, Duration)> {
-        locked(&self.inner)
-            .values()
+        let mut g = locked(&self.inner);
+        drop_the_gone(&mut g);
+        g.values()
             .map(|p| (p.id, p.pid, p.path.clone(), p.since.elapsed()))
             .collect()
     }
 
     /// Auto-deny (with `EPERM`) any parked `execve` older than [`ASK_TIMEOUT`], so a stalled decision
-    /// never hangs a process tree. Called once per [`SWEEP_EVERY`] by the receive loop — on the
-    /// clock and not on the loop being idle, because a busy cage is exactly the case where a parked
-    /// ancestor needs releasing and exactly the case an idle branch never reaches.
+    /// never hangs a process tree, and take back the ones nobody waits for any more. Called once per
+    /// [`SWEEP_EVERY`] by the receive loop — on the clock and not on the loop being idle, because a
+    /// busy cage is exactly the case where a parked ancestor needs releasing and exactly the case an
+    /// idle branch never reaches.
     pub(super) fn sweep(&self) {
         let mut g = locked(&self.inner);
+        drop_the_gone(&mut g);
         let expired: Vec<u64> = g
             .values()
             .filter(|p| p.since.elapsed() >= ASK_TIMEOUT)
@@ -186,7 +205,7 @@ impl PendingExec {
 }
 
 /// Answer a single parked entry, guarded by the notification id still being valid (the target may have
-/// been reaped while parked, in which case there is nothing to answer).
+/// been reaped since the registry was last rid of the gone, and there is then nothing to answer).
 fn answer_parked(p: &Parked, allow: bool) {
     use std::os::unix::io::AsRawFd;
     let fd = p.notif_fd.as_raw_fd();

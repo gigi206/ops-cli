@@ -224,7 +224,8 @@ pub(crate) fn serve_enforced(
 
 /// Dispatch an enforcing-session command: the observe `LOG` plus the ask decision verbs. `LIST`
 /// returns the parked `execve`s (`pending id=… pid=… waiting=… path=…`, `path` last/verbatim);
-/// `ALLOW <id>`/`DENY <id>` decides one by its notification id (`ok path=…` / `err not-found`);
+/// `ALLOW <id>`/`DENY <id>` decides one by its notification id (`ok path=…`, or `err not-found` when
+/// nothing waits under it);
 /// `ALLOW *`/`DENY *` decides them all (`answered path=…`* then `ok`).
 fn dispatch_enforced(
     cmd: &str,
@@ -385,7 +386,8 @@ pub(crate) fn decides_nothing(e: &io::Error) -> bool {
 }
 
 /// Decide one parked `execve` by its notification id (`ALLOW <id>` / `DENY <id>`). Returns the exec
-/// path that was decided, or `None` if the session holds no such id (already answered / timed out).
+/// path that was decided, or `None` if the session holds no such id (already answered, timed out, or
+/// its program is gone).
 ///
 /// Only `err not-found` means that. Any other `err …` is a session that refused the verb, an
 /// observing one among them, and is an error ([`super::reply::refused`]); so is an answer that did
@@ -980,9 +982,9 @@ mod tests {
 
     /// An observing session serves `LOG` alone and answers every other verb `err bad-request`. Read
     /// as a whole answer, that refusal would list nothing parked and no rule, decide nothing for
-    /// `*`, and make an id unknown, "already decided or timed out". Each reader fails on it
-    /// instead, with an error that is not a cut, so a listing passes over the session and a
-    /// decision says why none was made.
+    /// `*`, and make an id unknown, as one already decided is. Each reader fails on it instead, with
+    /// an error that is not a cut, so a listing passes over the session and a decision says why none
+    /// was made.
     #[test]
     fn an_observing_session_refuses_the_ask_verbs_rather_than_answering_none() {
         use crate::testutil::TmpDir;

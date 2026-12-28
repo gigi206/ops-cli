@@ -4246,6 +4246,51 @@ fn a_parked_path_spelling_fields_lists_as_one_row_with_its_own_numbers() {
     assert_eq!(rows[0].path, crate::sandbox::sanitize(path));
 }
 
+/// The next call a supervised program stops in, which must come within five seconds.
+fn next_notification(notif: libc::c_int) -> libc::seccomp_notif {
+    assert!(
+        poll_readable(notif, 5000),
+        "the payload's `execve` must reach the supervisor"
+    );
+    // SAFETY: an all-zero notification is a valid one for the ioctl to fill.
+    let mut req: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+    // SAFETY: req is a live, correctly-sized seccomp_notif for the RECV ioctl to fill.
+    let rc = unsafe { libc::ioctl(notif, notif_recv_code() as libc::Ioctl, &mut req) };
+    assert!(rc >= 0, "the notification must be received");
+    req
+}
+
+/// What a session's notifier said and took back, in order. Every notification is given the id 7.
+struct Recorder(Arc<Mutex<Vec<String>>>);
+impl crate::sandbox::notify_sink::Sink for Recorder {
+    fn deliver(&mut self, summary: &str, body: &str, _: Option<u32>) -> Result<Option<u32>, ()> {
+        self.0
+            .lock()
+            .expect("recorder lock")
+            .push(format!("{summary}|{body}"));
+        Ok(Some(7))
+    }
+    fn close(&mut self, ids: &[u32]) {
+        let mut said = self.0.lock().expect("recorder lock");
+        said.push(format!("closes {ids:?}"));
+    }
+}
+
+impl Recorder {
+    /// A notifier under the default policy, and what it says.
+    fn notifier() -> (
+        crate::sandbox::notify_sink::Notifier,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let notifier = crate::sandbox::notify_sink::Notifier::recording(
+            crate::notify::NotifyPolicy::default(),
+            Box::new(Recorder(Arc::clone(&seen))),
+        );
+        (notifier, seen)
+    }
+}
+
 /// A program that waits for an answer is announced, with the time it has and the command that lists
 /// it, and the announcement is taken back once it is answered, not when its time ran out. One
 /// refused at once is not announced, for it waits for nobody: as many already wait as may, or no
@@ -4254,25 +4299,6 @@ fn a_parked_path_spelling_fields_lists_as_one_row_with_its_own_numbers() {
 fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
     use std::os::fd::AsRawFd as _;
     need_host_programs!("/bin/true");
-    struct Recorder(Arc<Mutex<Vec<String>>>);
-    impl crate::sandbox::notify_sink::Sink for Recorder {
-        fn deliver(
-            &mut self,
-            summary: &str,
-            body: &str,
-            _: Option<u32>,
-        ) -> Result<Option<u32>, ()> {
-            self.0
-                .lock()
-                .expect("recorder lock")
-                .push(format!("{summary}|{body}"));
-            Ok(Some(7))
-        }
-        fn close(&mut self, ids: &[u32]) {
-            let mut said = self.0.lock().expect("recorder lock");
-            said.push(format!("closes {ids:?}"));
-        }
-    }
     let stand_in = std::fs::File::open("/dev/null").expect("open a stand-in descriptor");
     let announced = |program: &str, already_waiting: usize, in_time: bool| {
         let dir = TmpDir::new();
@@ -4288,13 +4314,10 @@ fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
         let mut child = spawn_shim(&mut cmd);
         let notif = handed_over(&mut child, &listener).unwrap_or_else(|why| panic!("{why}"));
 
-        let seen = Arc::new(Mutex::new(Vec::new()));
         let policy = ProcPolicy::new(ProcMode::Ask, &[], &[]);
+        let (notifier, seen) = Recorder::notifier();
         let parts = DecidingParts {
-            notifier: crate::sandbox::notify_sink::Notifier::recording(
-                crate::notify::NotifyPolicy::default(),
-                Box::new(Recorder(Arc::clone(&seen))),
-            ),
+            notifier,
             ..DecidingParts::new()
         };
         for n in 0..already_waiting {
@@ -4306,14 +4329,7 @@ fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
                     .park(stand_in.as_raw_fd(), id, 1, "/bin/false")
             );
         }
-        assert!(
-            poll_readable(notif, 5000),
-            "the payload's `execve` must reach the supervisor"
-        );
-        let mut req: libc::seccomp_notif = unsafe { std::mem::zeroed() };
-        // SAFETY: req is a live, correctly-sized seccomp_notif for the RECV ioctl to fill.
-        let rc = unsafe { libc::ioctl(notif, notif_recv_code() as libc::Ioctl, &mut req) };
-        assert!(rc >= 0, "the notification must be received");
+        let req = next_notification(notif);
         handle_notif(notif, &req, &parts.cx(&policy));
         let waits = parts.pending.list().iter().any(|row| row.0 == req.id);
         // One answered before it is announced is not.
@@ -4366,6 +4382,111 @@ fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
     assert!(said.is_empty(), "{said:?}");
 }
 
+/// A question whose program is gone is over: it is not listed, an answer to it decides nothing and
+/// says so, the sweep takes it back without waiting for its time to run out, and it holds no place
+/// another question could have.
+#[test]
+fn a_question_whose_program_is_gone_is_over() {
+    use std::os::unix::process::CommandExt as _;
+    need_host_programs!("/bin/true");
+    let dir = TmpDir::new();
+    let shim = materialized_shim(&dir);
+    let sock_path = dir.join("notif.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind the handoff socket");
+    let mut cmd = std::process::Command::new(&shim);
+    cmd.arg(&sock_path).arg("--").arg("/bin/true");
+    cmd.process_group(0);
+    let mut child = Reaped(spawn_shim(&mut cmd));
+    let notif = handed_over(&mut child.0, &listener).unwrap_or_else(|why| panic!("{why}"));
+    let req = next_notification(notif);
+
+    let waiting = |pending: &PendingExec| pending.park(notif, req.id, req.pid, "/bin/true");
+    let [listed, answered, all, swept, full] = std::array::from_fn(|_| PendingExec::new());
+    // Notifications the kernel knows nothing of, as those of programs that are gone.
+    for n in 0..ASK_PENDING_CAP as u64 {
+        assert!(full.park(notif, u64::MAX - n, req.pid, "/bin/true"));
+    }
+    for pending in [&listed, &answered, &all, &swept, &full] {
+        assert!(waiting(pending), "a program that waits has its place");
+        pending.sweep();
+        assert_eq!(pending.list().len(), 1, "and it is listed while it waits");
+    }
+
+    child.0.kill().expect("the program is killed");
+    child.0.wait().expect("and reaped");
+    assert!(listed.list().is_empty(), "nobody is asked about it");
+    assert_eq!(answered.answer(req.id, true), None);
+    assert!(all.answer_all(true).is_empty());
+    swept.sweep();
+    assert!(locked(&swept.inner).is_empty(), "nothing is kept of it");
+    close_owned(notif);
+}
+
+/// A signal takes a program out of the call it waits in, and the question it asked is over with its
+/// announcement. Where the call is made again, as the kernel does for a program that was stopped and
+/// goes on, it asks anew and is announced again: the answer to the new question runs the program, and
+/// the id of the first decides nothing.
+#[test]
+fn a_program_stopped_and_continued_asks_anew() {
+    use std::os::unix::process::CommandExt as _;
+    need_host_programs!("/bin/true");
+    let dir = TmpDir::new();
+    let shim = materialized_shim(&dir);
+    let sock_path = dir.join("notif.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind the handoff socket");
+    let mut cmd = std::process::Command::new(&shim);
+    cmd.arg(&sock_path).arg("--").arg("/bin/true");
+    cmd.process_group(0);
+    let mut child = Reaped(spawn_shim(&mut cmd));
+    let notif = handed_over(&mut child.0, &listener).unwrap_or_else(|why| panic!("{why}"));
+    let policy = ProcPolicy::new(ProcMode::Ask, &[], &[]);
+    let (notifier, seen) = Recorder::notifier();
+    let parts = DecidingParts {
+        notifier,
+        ..DecidingParts::new()
+    };
+    let ids = || -> Vec<u64> { parts.pending.list().iter().map(|row| row.0).collect() };
+    let within = |what: &str, came: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !came() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let said = || seen.lock().expect("recorder lock").len();
+    let signal = |sig| {
+        // SAFETY: a signal to a child this test has not waited for.
+        assert_eq!(unsafe { libc::kill(child.0.id() as libc::pid_t, sig) }, 0);
+    };
+
+    let first = next_notification(notif);
+    handle_notif(notif, &first, &parts.cx(&policy));
+    assert_eq!(ids(), [first.id], "the program waits");
+    within("the question is announced", &|| said() == 1);
+
+    signal(libc::SIGSTOP);
+    within("a stopped program waits for no answer", &|| {
+        parts.pending.sweep();
+        locked(&parts.pending.inner).is_empty()
+    });
+    within("its announcement is taken back", &|| said() == 2);
+
+    signal(libc::SIGCONT);
+    let second = next_notification(notif);
+    assert_ne!(second.id, first.id, "a question of its own");
+    handle_notif(notif, &second, &parts.cx(&policy));
+    assert_eq!(ids(), [second.id], "one question, the new one");
+    within("the new question is announced", &|| said() == 3);
+    assert_eq!(parts.pending.answer(first.id, true), None);
+    assert!(parts.pending.answer(second.id, true).is_some());
+    assert!(child.0.wait().expect("the program ends").success());
+    close_owned(notif);
+
+    let seen = seen.lock().expect("recorder lock").clone();
+    assert_eq!(seen[1], "closes [7]", "{seen:?}");
+    assert_eq!(seen[2], seen[0], "the same program, named as before");
+}
+
 /// A parked `execve` answers through a descriptor of its own, not through the supervisor's.
 ///
 /// [`PendingExec::answer`] takes an entry out of the registry and answers it after releasing the
@@ -4399,14 +4520,7 @@ fn a_parked_exec_is_answered_after_the_supervisors_own_descriptor_is_gone() {
     // which under `ask` is what parks it.
     let policy = ProcPolicy::new(ProcMode::Ask, &[], &[]);
     let parts = DecidingParts::new();
-    assert!(
-        poll_readable(notif, 5000),
-        "the payload's `execve` must reach the supervisor"
-    );
-    let mut req: libc::seccomp_notif = unsafe { std::mem::zeroed() };
-    // SAFETY: req is a live, correctly-sized seccomp_notif for the RECV ioctl to fill.
-    let rc = unsafe { libc::ioctl(notif, notif_recv_code() as libc::Ioctl, &mut req) };
-    assert!(rc >= 0, "the notification must be received");
+    let req = next_notification(notif);
     handle_notif(notif, &req, &parts.cx(&policy));
 
     let parked = parts.pending.list();
