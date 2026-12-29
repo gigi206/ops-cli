@@ -389,10 +389,11 @@ judged: the top of the working tree for `core.hooksPath`, the directory of the f
 an include or a path, as in the `../repo.gitconfig` above and in each relative path git writes in
 those files itself.
 
-sbx reads each of those three files the way git does, blank lines after the path included, up to
-1 MiB, git's own bound for a `.git` file. Where the cage writes, a larger one **refuses the
-launch**, as does one whose path is longer than the kernel resolves: git sets no bound for a
-`commondir` or a `gitdir` and would still read what sbx left unprotected.
+sbx reads each of those three files the way git does, blank lines after the path included, and
+spaces and tabs in a `gitdir`, up to 1 MiB, git's own bound for a `.git` file. Where the cage
+writes, a larger one **refuses the launch**, as does one whose path is longer than the kernel
+resolves: git sets no bound for a `commondir` or a `gitdir` and would still read what sbx left
+unprotected.
 
 A **submodule** is a repository of its own that your git reads too: a `git status` in the
 superproject reads the configuration of every submodule the index names, whether or not

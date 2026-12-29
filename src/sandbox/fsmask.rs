@@ -1825,8 +1825,9 @@ fn git_file_dir(file: &Path) -> &Path {
 /// there.
 ///
 /// It is read the way git reads it: the line ends that close the file are dropped, however many,
-/// and what is left, after `gitdir: ` in a `.git` file, is the path up to the first NUL byte,
-/// relative to the file's directory when it is not absolute.
+/// with the spaces and tabs among them in a `gitdir` alone, and what is left, after `gitdir: ` in a
+/// `.git` file, is the path up to the first NUL byte, relative to the file's directory when it is
+/// not absolute.
 ///
 /// What sbx does not read is an error, never `None`, which a caller takes for a file that names
 /// nothing: a file larger than [`GIT_POINTER_MAX`], which git reads unless it is a `.git` file, and
@@ -1857,7 +1858,11 @@ fn read_git_value(file: &Path, kind: GitPointer) -> io::Result<Option<PathBuf>> 
     if body.len() as u64 > GIT_POINTER_MAX {
         return unread(format!("larger than {} MiB", GIT_POINTER_MAX >> 20));
     }
-    while body.last().is_some_and(|end| matches!(end, b'\n' | b'\r')) {
+    while body.last().is_some_and(|end| match end {
+        b'\n' | b'\r' => true,
+        b' ' | b'\t' => kind == GitPointer::WorkTree,
+        _ => false,
+    }) {
         body.pop();
     }
     let prefix: &[u8] = match kind {
@@ -9707,7 +9712,11 @@ mod tests {
 
         let gitdir = own.join("gitdir");
         let listed = path_line("", &linked.join(".git"));
-        for (what, body) in spelled(listed.trim_ascii_end()) {
+        let blanks = [listed.trim_ascii_end(), b" \t\r\n \n"].concat();
+        for (what, body) in spelled(listed.trim_ascii_end())
+            .into_iter()
+            .chain([("blanks", blanks)])
+        {
             std::fs::write(&gitdir, body).unwrap();
             let Some(out) = asked(&root, &["worktree", "list", "--porcelain", "-z"]) else {
                 skip_incapable!("skipping the worktrees git lists: git has no `worktree list -z`");
@@ -9799,8 +9808,8 @@ mod tests {
     /// A linked worktree kept inside the project is carried like the project: its `.git` file, the
     /// directory a relative `core.hooksPath` names in it and the `gitdir` that lists it are held,
     /// in the form `--relative-paths` writes too, and nothing is laid under a worktree whose work
-    /// tree is gone. Whatever closes the line of its `gitdir` or of its `commondir` ([`spelled`]), it
-    /// is carried, and one of them too large to be read refuses.
+    /// tree is gone. Whatever closes the line of its `gitdir` or of its `commondir` ([`spelled`]),
+    /// blanks included in a `gitdir`, it is carried, and one of them too large to be read refuses.
     #[test]
     fn a_worktree_kept_inside_the_project_is_carried_like_the_project() {
         let tmp = TmpDir::new();
@@ -9852,7 +9861,8 @@ mod tests {
             ("gitdir", listed.trim_ascii_end()),
             ("commondir", &b"../.."[..]),
         ] {
-            for (what, body) in spelled(value) {
+            let blanks = (file == "gitdir").then(|| ("blanks", [value, b" \t\n"].concat()));
+            for (what, body) in spelled(value).into_iter().chain(blanks) {
                 std::fs::write(own.join(file), body).unwrap();
                 let e = expand(&root, &FsPolicy::default(), &[], None);
                 assert!(e.refused.is_none(), "`{file}`, {what}: {:?}", e.refused);
