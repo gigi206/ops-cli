@@ -3720,10 +3720,12 @@ fn egress_list_faults(
 }
 
 /// The refusal of a rule the loader would leave out of the list of `slot` for `why`: a launch stops
-/// on a `deny` left out ([`super::DENY_LEFT_OUT`]), where one of another list is only dropped.
+/// on a `deny` left out ([`super::deny_left_out`]), where one of another list is only dropped.
 fn rule_left_out(why: &str, slot: crate::allowlist::Slot) -> String {
     match slot {
-        crate::allowlist::Slot::Deny => format!("{why} — {}", super::DENY_LEFT_OUT),
+        crate::allowlist::Slot::Deny => {
+            format!("{why} — {}", super::deny_left_out(super::A_LAUNCH_STOPS))
+        }
         _ => format!("{why} — it would be dropped at load, and the rule never applied"),
     }
 }

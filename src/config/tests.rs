@@ -229,7 +229,7 @@ fn an_amending_overlay_keeps_the_posture_of_the_layer_below_it() {
             ..net_table_defaults()
         });
         let mut w = Vec::new();
-        let policy = super::validate_network_amending(
+        let policy = validate_network_amending(
             &mut w,
             &mut Vec::new(),
             "app `demo`",
@@ -464,7 +464,7 @@ fn a_capture_level_alone_in_an_overlay_keeps_the_ceiling_it_amends() {
             capture: Some("bodies".to_string()),
             ..net_table_defaults()
         });
-        let policy = super::validate_network_amending(
+        let policy = validate_network_amending(
             &mut Vec::new(),
             &mut Vec::new(),
             "app `demo`",
@@ -647,7 +647,7 @@ fn a_capture_ceiling_alone_in_an_overlay_bounds_the_capture_it_amends() {
             ..net_table_defaults()
         });
         let mut w = Vec::new();
-        let policy = super::validate_network_amending(
+        let policy = validate_network_amending(
             &mut w,
             &mut Vec::new(),
             "app `demo`",
@@ -2832,7 +2832,7 @@ fn an_unknown_capture_level_closes_the_capture_an_overlay_amends() {
         ..net_table_defaults()
     });
     let mut w = Vec::new();
-    let policy = super::validate_network_amending(
+    let policy = validate_network_amending(
         &mut w,
         &mut Vec::new(),
         "app `demo`",
@@ -17914,7 +17914,7 @@ fn an_amending_overlay_adds_its_reservations_to_the_layer_below() {
     );
     let table: NetworkTable =
         toml::from_str("[reserve.\"tcp://github.com:22\"]\nby = [\"ssh\"]\n").unwrap();
-    let policy = super::validate_network_amending(
+    let policy = validate_network_amending(
         &mut Vec::new(),
         &mut Vec::new(),
         "app `demo`",
@@ -17954,7 +17954,7 @@ fn a_reservation_of_a_destination_already_allowed_lists_it_once() {
 
     let table: NetworkTable =
         toml::from_str("[reserve.\"a.example.com\"]\nby = [\"gh\"]\n").unwrap();
-    let policy = super::validate_network_amending(
+    let policy = validate_network_amending(
         &mut Vec::new(),
         &mut Vec::new(),
         "app `demo`",
@@ -17974,7 +17974,7 @@ fn a_reservation_of_a_destination_already_allowed_lists_it_once() {
     // A table with a `mode` replaces the layer below, so the rule it reserves is its own to list.
     let table: NetworkTable =
         toml::from_str("mode = \"deny\"\n[reserve.\"a.example.com\"]\nby = [\"gh\"]\n").unwrap();
-    let policy = super::validate_network_amending(
+    let policy = validate_network_amending(
         &mut Vec::new(),
         &mut Vec::new(),
         "app `demo`",
@@ -18008,7 +18008,7 @@ fn a_destination_is_reserved_once_per_table_and_anew_by_an_overlay() {
     );
     let table: NetworkTable =
         toml::from_str("[reserve.\"tcp://codeload.example.com:443\"]\nby = [\"git\"]\n").unwrap();
-    let policy = super::validate_network_amending(
+    let policy = validate_network_amending(
         &mut Vec::new(),
         &mut Vec::new(),
         "app `demo`",
@@ -18022,6 +18022,27 @@ fn a_destination_is_reserved_once_per_table_and_anew_by_an_overlay() {
     };
     let by: Vec<&[String]> = p.reserved().iter().map(|r| r.by()).collect();
     assert_eq!(by, vec![&["git".to_string()][..]]);
+}
+
+/// A `network` field laid over `parent` as an app's own table is, one with no mode adding to it.
+fn validate_network_amending(
+    warnings: &mut Vec<String>,
+    refusals: &mut Vec<String>,
+    source_label: &str,
+    field: NetworkField,
+    groups: &NetGroups,
+    parent: &NetworkPolicy,
+) -> Option<NetworkPolicy> {
+    validate::validate_network_layered(
+        warnings,
+        refusals,
+        source_label,
+        &load::FoldOrigin::NONE,
+        field,
+        groups,
+        parent,
+        validate::Layering::Amend,
+    )
 }
 
 /// The rule strings of one app's filtering policy, for the `[apps.network]` tests.
@@ -18090,6 +18111,7 @@ allow = ["base.example.com"]
 [apps.network]
 allow = ["shared.example.com"]
 deny = ["blocked.example.com"]
+mute = ["noise.example.com"]
 "#;
 
 /// `[apps.network]` adds its rules to every app whose posture filters, and changes no app's mode:
@@ -18132,6 +18154,14 @@ fn apps_network_adds_its_rules_to_every_filtering_app_and_keeps_each_mode() {
             deny.iter().any(|h| h.contains("blocked.example.com")),
             "`{app}` gains the shared deny rule: {deny:?}"
         );
+        let Some(NetworkPolicy::Allowlist(policy)) = &r.apps[app].network else {
+            panic!("`{app}` keeps a filtering policy");
+        };
+        assert!(
+            policy.muted("noise.example.com", 443, None, None),
+            "`{app}` gains the shared mute rule: {:?}",
+            policy.mute_rules()
+        );
         if let Some(own) = own_allow {
             assert!(
                 allow.iter().any(|h| h.contains(own)),
@@ -18163,7 +18193,11 @@ fn apps_network_adds_its_rules_to_every_filtering_app_and_keeps_each_mode() {
     // The project-level view names what was added, list by list, and the layer that added it.
     assert_eq!(
         r.apps_network,
-        ["allow shared.example.com", "deny blocked.example.com"],
+        [
+            "allow shared.example.com",
+            "deny blocked.example.com",
+            "mute noise.example.com"
+        ],
         "the entries the project added"
     );
     assert_eq!(r.apps_network_origin, Provenance::Project);
@@ -18384,6 +18418,55 @@ fn an_unreadable_shared_deny_entry_stops_every_app_it_would_have_tightened() {
             r.apps[app].refusals
         );
     }
+}
+
+/// What is wrong with an entry every app shares is said once, among the project's warnings, and by
+/// no app: the table is the project's, and a project may declare any number of apps. Each app a
+/// `deny` entry would have tightened stops on one refusal, whichever entries are left out and
+/// however many, so fixing one of them, or breaking another, stops no launch anew. Where the table
+/// amends no app, nothing is said.
+#[test]
+fn an_unreadable_shared_entry_is_said_once_for_every_app() {
+    let of = |deny: &str| {
+        apps_network_fixture(&format!(
+            "[apps.network]\nallow = [\"re:(\", \"@gone\"]\nmute = [\"re:[\"]\ndeny = [{deny}]\n"
+        ))
+    };
+    let tightened = ["denying", "asking", "denylisting", "inheriting"];
+    let long = format!("\"re:({}\"", "x".repeat(5_000));
+    let one = "\"re:(\"";
+    let three = "\"re:(\", \"@gone\", \"re:[\"";
+    for (deny, count) in [("", 0), (one, 1), (three, 3), (long.as_str(), 1)] {
+        let r = of(deny);
+        let said: Vec<&String> = (r.warnings.iter())
+            .filter(|w| w.starts_with(".sbx.toml [apps.network]: "))
+            .collect();
+        assert_eq!(said.len(), 3 + count, "{said:?}");
+        let stops =
+            |w: &&&String| w.contains("each app it is added to stops at launch rather than");
+        assert_eq!(said.iter().filter(stops).count(), count, "{said:?}");
+        for (name, app) in &r.apps {
+            assert_eq!(app.warnings, Vec::<String>::new(), "`{name}`");
+            let stops = count > 0 && tightened.contains(&name.as_str());
+            assert_eq!(app.refusals.len(), usize::from(stops), "`{name}`");
+            assert!(app.refusals.iter().all(|why| why.len() < 300), "`{name}`");
+        }
+    }
+    let introduced = |before: &str, after: &str| {
+        super::grants::refusals_introduced(&of(before), &of(after)).len()
+    };
+    assert_eq!(introduced("", one), tightened.len());
+    for (before, after) in [(three, one), (one, three), (three, "\"@gone\"")] {
+        assert_eq!(introduced(before, after), 0, "{before} then {after}");
+    }
+    let alone = "[apps.network]\ndeny = [\"re:(\"]\n[app.x]\ncmd = [\"x\"]\nnetwork = \"none\"\n";
+    let project: RawConfig = toml::from_str(alone).expect("the project config parses");
+    let r = resolve_no_plugins(RawConfig::default(), Some((project, TrustState::Trusted)));
+    assert!(
+        !r.warnings.iter().any(|w| w.contains("deny")),
+        "{:?}",
+        r.warnings
+    );
 }
 
 /// `[apps] read_project_pool` is on for a trusted project that does not write it, and only there:

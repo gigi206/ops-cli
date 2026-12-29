@@ -852,16 +852,17 @@ project's `[network]`.
 `sbx config add apps.network.allow <entry> -l` adds one entry, and `sbx config rm` takes one out:
 `sbx net allow` writes the project's `[network]`, or one app's with `-a`.
 
-An entry that cannot be read is left out with a warning, as in any `[network]` table, except a
-`deny` entry: leaving it out would leave the host it named reachable, so it stops the launch of
-every app the table amends until it is fixed. A `deny` that is not a list costs the file, for the
+An entry that cannot be read is left out with a warning, as in any `[network]` table: said once,
+with the project's own warnings, whichever app is launched. A `deny` entry left out would also
+leave the host it named reachable, so it stops the launch of every app the table amends until it
+is fixed. A `deny` that is not a list costs the file, for the
 same reason (see [Forward compatibility](./#forward-compatibility)). `sbx config` refuses to write
 an entry that does not parse, and a `deny` entry that names a group no file defines.
 
 A rule written here reaches every app, those that hold credentials among them. The table is
 therefore a security field, read from a **trusted project only** and never from the global
 config: an untrusted or changed project's table is ignored with the reason, and `sbx trust`
-names each rule it adds, on each app it reaches. `sbx config show` lists the table's entries
+names each rule it adds, with the apps it reaches. `sbx config show` lists the table's entries
 under `[apps.network]`, and `sbx config show --app <name>` shows an app's policy with them
 folded in.
 

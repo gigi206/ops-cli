@@ -114,8 +114,8 @@ pub(crate) use validate::validate_device_path;
 use validate::{
     amends_the_layer_below, replaced_deny_note, replaced_notes, validate_contract, validate_distro,
     validate_forward, validate_gui, validate_home_scope, validate_limits, validate_mise_engine,
-    validate_network, validate_network_amending, validate_nixpkgs, validate_notify, validate_open,
-    validate_proc, validate_redact_min_len, validate_service, validate_timezone,
+    validate_network, validate_nixpkgs, validate_notify, validate_open, validate_proc,
+    validate_redact_min_len, validate_service, validate_timezone,
 };
 // Exercised by a cross-cutting config unit test (profile merge + the shared `raw_app` builders).
 #[cfg(test)]
@@ -5735,9 +5735,15 @@ pub(crate) fn group_refs<'a>(entries: impl Iterator<Item = &'a String>) -> Vec<S
     names
 }
 
+/// Which launches a restriction left out of its list stops, where the list is that of the
+/// configuration, or of the app, a launch runs under.
+const A_LAUNCH_STOPS: &str = "a launch stops";
+
 /// What a `deny` rule left out of its list costs, said by the load ([`classify_entries`]) and by
-/// the write that refuses one.
-const DENY_LEFT_OUT: &str = "a launch stops rather than deny nothing for it";
+/// the write that refuses one, `stops` saying which launches it stops.
+fn deny_left_out(stops: &str) -> String {
+    format!("{stops} rather than deny nothing for it")
+}
 
 /// Classify the entries of one egress list (`allow`, `deny`, or `mute`), expanding a leading
 /// `@<name>` into the rules of that named group (from `[network.groups]`). A malformed entry is
@@ -5763,11 +5769,35 @@ fn classify_entries(
     entries: Vec<String>,
     groups: &NetGroups,
 ) -> Vec<crate::allowlist::Rule> {
+    classify_entries_stopping(
+        A_LAUNCH_STOPS,
+        warnings,
+        refusals,
+        source_label,
+        folded,
+        slot,
+        entries,
+        groups,
+    )
+}
+
+/// [`classify_entries`] of a list whose restrictions left out stop the launches `stops` says.
+#[allow(clippy::too_many_arguments)]
+fn classify_entries_stopping(
+    stops: &str,
+    warnings: &mut Vec<String>,
+    refusals: &mut Vec<String>,
+    source_label: &str,
+    folded: &load::FoldOrigin,
+    slot: Slot,
+    entries: Vec<String>,
+    groups: &NetGroups,
+) -> Vec<crate::allowlist::Rule> {
     let list = slot.label();
     let restricts = matches!(slot, Slot::Deny | Slot::Reserve);
     let cost = match slot {
-        Slot::Deny => DENY_LEFT_OUT.to_string(),
-        Slot::Reserve => "a launch stops rather than leave it open to every program".to_string(),
+        Slot::Deny => deny_left_out(stops),
+        Slot::Reserve => format!("{stops} rather than leave it open to every program"),
         _ => format!(
             "the entry is ignored, so nothing is {} for it",
             slot.consequence()
@@ -5804,8 +5834,8 @@ fn classify_entries(
                     if restricts && group.dropped > 0 {
                         left_out(format!(
                             "{source_label}: {list} references group `@{name}`, which left out {} \
-                             of its entries or keys (`sbx net groups {name}` names each) — a \
-                             launch stops rather than run with them not {}",
+                             of its entries or keys (`sbx net groups {name}` names each) — \
+                             {stops} rather than run with them not {}",
                             group.dropped,
                             slot.consequence(),
                             name = crate::diag::visible(name)

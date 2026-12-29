@@ -1437,6 +1437,11 @@ pub(super) fn warn_apps_section(
 /// named and dropped, an untrusted project's is refused with the reason, and each key the tables do
 /// not know, `mode` among them, is named rather than passed over.
 ///
+/// The entries are read once for all the apps, and what is wrong with one is said once, among the
+/// project's warnings, which every launch prints. A `deny` entry left out stops the launch of each
+/// app it would have tightened, in words that are the same for any of them: an app that stops
+/// already is not stopped anew by the entry that is fixed, or broken, beside another.
+///
 /// Returns the entries it added, each prefixed with its list, for the project-level view; empty
 /// when it added none.
 pub(super) fn apply_apps_section(
@@ -1481,31 +1486,50 @@ pub(super) fn apply_apps_section(
     .into_iter()
     .flat_map(|(list, entries)| entries.iter().map(move |e| format!("{list} {e}")))
     .collect();
-    let field = schema::NetworkField::Table(schema::NetworkTable {
-        allow: table.allow,
-        deny: table.deny,
-        mute: table.mute,
-        ..Default::default()
-    });
+    let mut amended: Vec<&mut ResolvedApp> = (apps.values_mut())
+        .filter(|app| {
+            let network = app.network.as_ref().unwrap_or(baseline_network);
+            matches!(network, NetworkPolicy::Allowlist(_))
+        })
+        .collect();
+    if amended.is_empty() {
+        return shown;
+    }
     let source = shared_rules_source(PROJECT_CONFIG);
-    for app in apps.values_mut() {
-        let current = app.network.as_ref().unwrap_or(baseline_network);
-        if !matches!(current, NetworkPolicy::Allowlist(_)) {
-            continue;
-        }
-        if let Some(policy) = validate_network_amending(
-            &mut app.warnings,
-            &mut app.refusals,
+    let mut refusals = Vec::new();
+    let mut read = |slot, entries| {
+        let folded = &super::load::FoldOrigin::NONE;
+        super::classify_entries_stopping(
+            "each app it is added to stops at launch",
+            warnings,
+            &mut refusals,
             &source,
-            field.clone(),
+            folded,
+            slot,
+            entries,
             net_groups,
-            current,
-        ) {
-            app.network = Some(policy);
-            // The policy now carries what the project wrote, so the per-app view names the project
-            // as the layer that set it, not the built-in default an inheriting app reported.
-            app.network_origin = Provenance::Project;
+        )
+    };
+    let allow = read(crate::allowlist::Slot::Allow, table.allow);
+    let deny = read(crate::allowlist::Slot::Deny, table.deny);
+    let mute = read(crate::allowlist::Slot::Mute, table.mute);
+    let refused = (!refusals.is_empty()).then(|| {
+        format!(
+            "{source}: `deny` entries it adds to the app are left out (`sbx config check` names \
+             each), and a launch stops rather than deny nothing for them"
+        )
+    });
+    for app in &mut amended {
+        let mut network = (app.network.take()).unwrap_or_else(|| baseline_network.clone());
+        if let NetworkPolicy::Allowlist(policy) = &mut network {
+            let own = std::mem::take(&mut **policy);
+            **policy = own.amended_with(allow.clone(), deny.clone(), mute.clone());
         }
+        app.network = Some(network);
+        // The policy now carries what the project wrote, so the per-app view names the project
+        // as the layer that set it, not the built-in default an inheriting app reported.
+        app.network_origin = Provenance::Project;
+        app.refusals.extend(refused.clone());
     }
     shown
 }

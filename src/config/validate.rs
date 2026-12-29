@@ -781,31 +781,8 @@ pub(super) fn validate_network(
     )
 }
 
-/// [`validate_network`] for a table that amends rather than replaces, a project's rules shared by
-/// every app (`[apps.network]`). See [`Layering`].
-pub(super) fn validate_network_amending(
-    warnings: &mut Vec<String>,
-    refusals: &mut Vec<String>,
-    source_label: &str,
-    field: NetworkField,
-    groups: &NetGroups,
-    parent: &NetworkPolicy,
-) -> Option<NetworkPolicy> {
-    validate_network_layered(
-        warnings,
-        refusals,
-        source_label,
-        &load::FoldOrigin::NONE,
-        field,
-        groups,
-        parent,
-        Layering::Amend,
-    )
-}
-
-/// The shared body of [`validate_network`] and [`validate_network_amending`], parameterised by
-/// how this table stands to the layer below. Written once because the two differ in that single
-/// decision and a second copy could drift from it. An app's table is read with `folded`, the
+/// [`validate_network`], parameterised by how this table stands to the layer below ([`Layering`]).
+/// An app's table is read with `folded`, the
 /// entries the fold brought it from a bundle ([`load::FoldOrigin`]), so a warning about one names
 /// that bundle; every other table, with none.
 #[allow(clippy::too_many_arguments)]
