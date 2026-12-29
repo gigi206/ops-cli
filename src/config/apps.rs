@@ -962,15 +962,31 @@ fn resolve_app(
                     )?;
                     // The policy of the app's own profile gives way to this one, and there are as
                     // many of those as the user has: what is drawn is what the project adds.
-                    let own = current.as_ref().map_or(0, NetworkPolicy::weight);
-                    if !policies.affords(policy.weight().saturating_sub(own)) {
+                    let own =
+                        (current.as_ref()).map_or(0, |own| own.weight_beside(baseline_network));
+                    // The `allow` rules it holds as the baseline does are narrowed to the verbs it
+                    // names on a list of its own.
+                    let narrowed = match (&policy, baseline_network, &raw_dm) {
+                        (
+                            NetworkPolicy::Allowlist(policy),
+                            NetworkPolicy::Allowlist(baseline),
+                            Some(_),
+                        ) if policy.shares_allow_with(baseline) => {
+                            crate::allowlist::weight_of_rules(policy.allow_rules())
+                        }
+                        _ => 0,
+                    };
+                    let takes = policy.weight_beside(baseline_network) + narrowed;
+                    if !policies.affords(takes.saturating_sub(own)) {
                         return None;
                     }
                     // A posture of the project's own drops the `deny` rules and the reservations
                     // below it, the profile's or the baseline's, and each opens a host: named, see
-                    // `replaced_deny_note`. An amending table keeps them all, so nothing is named
-                    // there.
-                    w.extend(replaced_notes(parent, &policy, &source, "this app"));
+                    // `replaced_deny_note`. An amending table keeps them all: there is nothing to
+                    // look for, in lists as long as the user made them, for each app that has one.
+                    if replaces {
+                        w.extend(replaced_notes(parent, &policy, &source, "this app"));
+                    }
                     // Only once the policy stands: the verb posture belongs to a policy that exists.
                     if let Some(m) = resolve_app_default_methods(w, &source, raw_dm) {
                         default_methods = m;
@@ -1538,18 +1554,37 @@ pub(super) fn apply_apps_section(
              each), and a launch stops rather than deny nothing for them"
         )
     });
-    let shared = [&allow, &deny, &mute].into_iter().flatten();
-    let shared: usize = shared.map(crate::allowlist::Rule::weight).sum();
-    let inherited = baseline_network.weight();
-    for app in &mut amended {
-        let copied = if app.network.is_none() { inherited } else { 0 };
-        if policies.passed() || !policies.affords(copied + shared) {
-            break;
-        }
-        let mut network = (app.network.take()).unwrap_or_else(|| baseline_network.clone());
+    let shared = [&allow, &deny, &mute].map(|rules| crate::allowlist::weight_of_rules(rules));
+    let shared: usize = shared.iter().sum();
+    let amend = |mut network: NetworkPolicy| {
         if let NetworkPolicy::Allowlist(policy) = &mut network {
             let own = std::mem::take(&mut **policy);
             **policy = own.amended_with(allow.clone(), deny.clone(), mute.clone());
+        }
+        network
+    };
+    // One policy for every app that runs under the baseline's, whose copies share its lists.
+    let of_baseline = std::cell::LazyCell::new(|| amend(baseline_network.clone()).held_by_apps());
+    for app in &mut amended {
+        if policies.passed() {
+            break;
+        }
+        let (network, takes) = match &app.network {
+            Some(own) => {
+                let network = amend(own.clone());
+                let takes = network.weight_beside(baseline_network);
+                let held = own.weight_beside(baseline_network);
+                (network, takes.saturating_sub(held))
+            }
+            // The baseline's lists are copied once for all of these, and what is added to them is
+            // drawn for each: a review reads it for each.
+            None => {
+                let beside = of_baseline.weight_beside(&of_baseline);
+                (NetworkPolicy::clone(&of_baseline), shared + beside)
+            }
+        };
+        if !policies.affords(takes) {
+            break;
         }
         app.network = Some(network);
         // The policy now carries what the project wrote, so the per-app view names the project

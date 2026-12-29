@@ -18178,7 +18178,10 @@ fn a_destination_two_keys_of_a_table_name_is_refused_under_the_second() {
 fn a_long_group_is_reserved_in_a_time_that_follows_it() {
     const LONG: usize = 20_000;
     let entry = |n: usize| crate::allowlist::classify(&format!("h{n}.test")).expect("a rule");
-    let group = |rules: Vec<_>| NetGroup { rules, dropped: 0 };
+    let group = |rules: Vec<_>| NetGroup {
+        rules: rules.into(),
+        dropped: 0,
+    };
     let groups = NetGroups::from([
         ("g".to_string(), group((0..LONG).map(entry).collect())),
         ("h".to_string(), group((0..LONG).rev().map(entry).collect())),
@@ -18685,8 +18688,8 @@ fn an_unreadable_shared_entry_is_said_once_for_every_app() {
 }
 
 /// What the network policies of a project's apps take together is held to a bound, wherever an app
-/// copies them from: each list of the baseline it adds to, a group it names, the rules every app
-/// shares and the baseline those are added to. Past it every launch stops, the shell's as well, and
+/// copies them from: each list of the baseline it adds to or narrows to verbs of its own, a group it
+/// names and the rules every app shares. Past it every launch stops, the shell's as well, and
 /// the apps left are read without what the project gives them. A project nobody approved gives its
 /// apps no network, and what the user's own profiles take is not the project's.
 #[test]
@@ -18704,7 +18707,7 @@ fn the_network_policies_of_a_projects_apps_are_held_to_a_bound() {
     };
     let taken = |r: &Resolved| -> usize {
         (r.apps.values().filter_map(|app| app.network.as_ref()))
-            .map(NetworkPolicy::weight)
+            .map(|network| network.weight_beside(&r.network))
             .sum()
     };
     // Each about a mebibyte, that every app copies.
@@ -18720,31 +18723,32 @@ fn the_network_policies_of_a_projects_apps_are_held_to_a_bound() {
         .collect();
     let hosts = hosts.join(", ");
     let over = |list: &str| format!("[network]\nmode = \"deny\"\n{list}\n");
-    let adds = "network = {}\n";
+    let (bare, verbs) = (
+        "network = {}\n",
+        "network = { default_methods = [\"GET\"] }\n",
+    );
+    let adds = |list: &str| apps(&format!("network = {{ {list} = [\"x.test\"] }}\n"));
     let shares = "[apps.network]\nallow = [\"x.test\"]\n";
+    let of = |list: &str| over(&format!("{list} = [{paths}]"));
     let group = format!("[network.groups]\ng = [{paths}]\n");
     let named = "network = { mode = \"deny\", allow = [\"@g\"] }\n";
     for (shape, global, project) in [
-        ("allow", over(&format!("allow = [{paths}]")), apps(adds)),
-        ("deny", over(&format!("deny = [{paths}]")), apps(adds)),
-        ("mute", over(&format!("mute = [{paths}]")), apps(adds)),
-        ("http2", over(&format!("http2 = [{hosts}]")), apps(adds)),
+        ("allow", of("allow"), adds("allow")),
+        ("deny", of("deny"), adds("deny")),
+        ("mute", of("mute"), adds("mute")),
+        ("verbs", of("allow"), apps(verbs)),
+        ("http2", over(&format!("http2 = [{hosts}]")), apps(bare)),
         (
             "shared",
             over(&format!("shared_credential = [[{hosts}]]")),
-            apps(adds),
+            apps(bare),
         ),
-        ("reserve", over(&reserved), apps(adds)),
-        ("group", group, apps(named)),
+        ("reserve", over(&reserved), apps(bare)),
+        ("group", group.clone(), apps(named)),
         (
             "for every app",
             String::new(),
             format!("{}[apps.network]\nallow = [{paths}]\n", apps("")),
-        ),
-        (
-            "over the baseline",
-            over(&format!("allow = [{paths}]")),
-            format!("{}{shares}", apps("")),
         ),
     ] {
         let r = resolve_no_plugins(parse(&global), Some((parse(&project), TrustState::Trusted)));
@@ -18757,6 +18761,38 @@ fn the_network_policies_of_a_projects_apps_are_held_to_a_bound() {
 
         let untrusted = Some((parse(&project), TrustState::Untrusted));
         let r = resolve_no_plugins(parse(&global), untrusted);
+        assert_eq!(said(&r), 0, "{shape}: {:?}", r.refusals);
+    }
+
+    // The rules every app shares copy the list they are added to for each app that has a table.
+    let project = format!("{}[apps.network]\ndeny = [\"y.test\"]\n", adds("allow"));
+    let project = Some((parse(&project), TrustState::Trusted));
+    let r = resolve_no_plugins(parse(&of("deny")), project);
+    assert_eq!(said(&r), 1, "{:?}", r.refusals);
+
+    // A list that no app adds to is the baseline's own, and one that they all add the same rules to
+    // is copied once.
+    let named_verbs =
+        "network = { mode = \"deny\", allow = [\"@g\"], default_methods = [\"GET\"] }\n";
+    let some: String = apps(named_verbs)
+        .split_inclusive('\n')
+        .take(3 * 90)
+        .collect();
+    for (shape, global, project) in [
+        ("beside allow", of("allow"), adds("deny")),
+        ("beside deny", of("deny"), adds("mute")),
+        ("beside mute", of("mute"), adds("allow")),
+        ("none", of("allow"), apps(bare)),
+        ("verbs of its own rules", group, some),
+        ("verbs", of("deny"), apps(verbs)),
+        (
+            "for every app",
+            of("allow"),
+            format!("{}{shares}", apps("")),
+        ),
+    ] {
+        let project = Some((parse(&project), TrustState::Trusted));
+        let r = resolve_no_plugins(parse(&global), project);
         assert_eq!(said(&r), 0, "{shape}: {:?}", r.refusals);
     }
 
@@ -18778,23 +18814,19 @@ fn past_the_bound_on_app_policies_no_lighter_app_is_added_to() {
     let heavy = crate::testutil::config_of_long_app_policies(200);
     let network = "[app.z.network]\nmode = \"deny\"\nallow = [\"own.test\"]\n";
     let light = format!("[app.z]\ncmd = [\"true\"]\n{network}");
-    // The rules every app shares, added to the baseline by those before it and to its own by `z`.
     let long = heavy.lines().nth(1).expect("the shared rules");
-    let baseline = format!("[network]\nmode = \"deny\"\n{long}\n{light}");
-    let apps: String = (0..200)
-        .map(|n| format!("[app.a{n}]\ncmd = [\"true\"]\n"))
-        .collect();
-    let shares = format!("[apps.network]\nallow = [\"x.test\"]\n{apps}");
-    // The app's own table, after those of apps that each write a long one.
     let named = "network = { mode = \"deny\", allow = [\"@g\"] }\n";
     let group = format!(
         "[network.groups]\ng = {}\n",
         long.trim_start_matches("deny = ")
     );
     let app = |n: usize| format!("[app.a{n}]\ncmd = [\"true\"]\n{named}");
-    let own: String = (0..200).map(app).chain([light.clone()]).collect();
+    let apps: String = (0..200).map(app).collect();
+    // The app's own table, then the rules every app shares, after tables that each write a long one.
+    let own = format!("{apps}{light}");
+    let shares = format!("{apps}[apps.network]\nallow = [\"x.test\"]\n");
     for (shape, global, project, kept) in [
-        ("shared", baseline, shares, Some(1)),
+        ("shared", format!("{group}{light}"), shares, Some(1)),
         ("own", group, own, None),
     ] {
         let project = Some((parse(&project), TrustState::Trusted));
@@ -18809,7 +18841,7 @@ fn past_the_bound_on_app_policies_no_lighter_app_is_added_to() {
 }
 
 /// The bound on the network policies of a project's apps leaves room for twenty that add to the
-/// baseline, whatever it weighs, and counts none of what an app's own profile held already: how long
+/// same list of the baseline, whatever it weighs, and counts none of what an app's own profile held already: how long
 /// the user's own lists are does not refuse a project. Past those, each copy is drawn.
 #[test]
 fn twenty_apps_may_add_to_a_baseline_of_any_weight() {
@@ -18832,19 +18864,114 @@ fn twenty_apps_may_add_to_a_baseline_of_any_weight() {
         "[network]\nmode = \"allow\"\ndeny = [{}]\n",
         paths.join(", ")
     );
-    let adds = |apps: usize| -> String {
-        let app = |n: usize| format!("[app.a{n}.network]\nallow = [\"h{n}.test\"]\n");
+    let adds = |list: &str, apps: usize| -> String {
+        let app = |n: usize| format!("[app.a{n}.network]\n{list} = [\"h{n}.test\"]\n");
         (0..apps).map(app).collect()
     };
-    assert!(!refused(&long, &adds(20)));
-    assert!(refused(&long, &adds(40)));
+    assert!(!refused(&long, &adds("deny", 20)));
+    assert!(refused(&long, &adds("deny", 40)));
+    assert!(!refused(&long, &adds("allow", 40)));
 
     let profile = |n: usize| {
         let held = format!("mode = \"allow\"\ndeny = [{}]\n", paths.join(", "));
         format!("[app.a{n}]\ncmd = [\"true\"]\n[app.a{n}.network]\n{held}")
     };
     let profiles: String = (0..20).map(profile).collect();
-    assert!(!refused(&profiles, &adds(20)));
+    assert!(!refused(&profiles, &adds("deny", 20)));
+}
+
+/// A project's app that adds to the policy below it drops none of its rules, however long its lists
+/// are: they are not read again for each app to look for one.
+#[test]
+fn a_long_list_an_app_leaves_as_it_is_is_not_read_again() {
+    let deny: Vec<String> = (0..10_000).map(|n| format!("d{n}.test")).collect();
+    let took = |apps: usize| {
+        let parse = |text: &str| schema::parse(text.as_bytes()).expect("the config parses");
+        let app = |n: usize| format!("[app.a{n}.network]\nmute = [\"m{n}.test\"]\n");
+        let project: String = (0..apps).map(app).collect();
+        let global = parse(&format!("[network]\nmode = \"deny\"\ndeny = {deny:?}\n"));
+        let project = Some((parse(&project), TrustState::Trusted));
+        let (r, took) =
+            crate::testutil::time_of_this_thread(|| resolve_no_plugins(global, project));
+        assert_eq!((r.apps.len(), r.refusals.len()), (apps, 0));
+        took
+    };
+    let (alone, shared) = (took(0), took(400));
+    assert!(
+        shared < alone * 5,
+        "{alone:?} alone, {shared:?} with 400 apps"
+    );
+}
+
+/// An app holds the lists it leaves as they are in common with the baseline, whichever layer names
+/// it: those of a policy it runs under, those another list of its table adds to, and those the rules
+/// every app shares are added to, which are the baseline's or one more between them all. The rules
+/// it inherits are narrowed to its verbs once for the apps in a row that name the same.
+#[test]
+fn an_app_shares_the_lists_it_leaves_as_they_are() {
+    use crate::allowlist::{EgressPolicy, Methods};
+    let parse = |text: &str| schema::parse(text.as_bytes()).expect("the config parses");
+    let global = "[network]\nmode = \"deny\"\nallow = [\"a.test\"]\ndeny = [\"d.test\"]\n\
+                  mute = [\"m.test\"]\n";
+    let own = "[app.a]\ncmd = [\"x\"]\n[app.b]\ncmd = [\"x\"]\n[app.c.network]\n\
+               allow = [\"c.test\"]\n[app.g.network]\nmute = [\"n.test\"]\n\
+               [app.p.network]\ndefault_methods = [\"POST\"]\n";
+    let load = |more: &str| {
+        let project = parse(&format!("{own}{more}"));
+        resolve_no_plugins(parse(global), Some((project, TrustState::Trusted)))
+    };
+    let policy = |network: &NetworkPolicy| match network {
+        NetworkPolicy::Allowlist(policy) => (**policy).clone(),
+        other => panic!("{other:?}"),
+    };
+    // Which of `allow`, `deny` and `mute` two policies hold in common.
+    let common = |one: &EgressPolicy, other: &EgressPolicy| {
+        [
+            one.shares_allow_with(other),
+            std::ptr::eq(one.deny_rules(), other.deny_rules()),
+            std::ptr::eq(one.mute_rules(), other.mute_rules()),
+        ]
+    };
+    let r = load("");
+    let (baseline, of) = (policy(&r.network), |r: &Resolved, app: &str| {
+        policy(r.apps[app].network.as_ref().expect("a policy"))
+    });
+    assert_eq!(common(&of(&r, "c"), &baseline), [false, true, true]);
+    assert_eq!(common(&of(&r, "g"), &baseline), [true, true, false]);
+    assert_eq!(common(&of(&r, "p"), &baseline), [true, true, true]);
+
+    let shared = load("[apps.network]\ndeny = [\"e.test\"]\n");
+    let baseline = policy(&shared.network);
+    let (a, b) = (of(&shared, "a"), of(&shared, "b"));
+    assert_eq!(common(&a, &baseline), [true, false, true]);
+    assert_eq!(common(&a, &b), [true, true, true]);
+    assert_eq!(common(&of(&shared, "c"), &baseline), [false, false, true]);
+
+    let launched = |r: &Resolved, app: &str| {
+        let mut launched = r.clone();
+        launched.merge_app(r.apps[app].clone());
+        policy(&launched.network)
+    };
+    let (a, g) = (launched(&r, "a"), launched(&r, "g"));
+    assert!(a.shares_allow_with(&g));
+    let verbs = |of: &[&str]| -> Vec<Methods> {
+        let of = of.iter().map(|verb| verb.to_string()).collect();
+        vec![Methods::Only(of)]
+    };
+    let held = |policy: &EgressPolicy| -> Vec<Methods> {
+        (policy.allow_rules().iter())
+            .map(|r| r.methods.clone())
+            .collect()
+    };
+    assert_eq!(held(&a), verbs(&["GET", "HEAD"]));
+    assert_eq!(held(&launched(&r, "p")), verbs(&["POST"]));
+    assert_eq!(held(&launched(&r, "b")), verbs(&["GET", "HEAD"]));
+    let shared = load("[apps.network]\nallow = [\"e.test\"]\n");
+    let (a, b) = (launched(&shared, "a"), launched(&shared, "b"));
+    assert!(a.shares_allow_with(&b));
+    assert_eq!(a.allow_rules().len(), 2);
+    // Nothing keeps a narrowed copy of a list that is one app's own.
+    assert!(!launched(&r, "c").shares_allow_with(&launched(&r, "c")));
 }
 
 /// `[apps] read_project_pool` is on for a trusted project that does not write it, and only there:

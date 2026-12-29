@@ -272,6 +272,28 @@ impl NetworkPolicy {
             NetworkPolicy::Allowlist(policy) => policy.weight(),
         }
     }
+
+    /// This policy as one that many apps are laid over
+    /// ([`crate::allowlist::EgressPolicy::held_by_apps`]).
+    pub(crate) fn held_by_apps(self) -> Self {
+        match self {
+            NetworkPolicy::Allowlist(policy) => {
+                NetworkPolicy::Allowlist(Box::new(policy.held_by_apps()))
+            }
+            other => other,
+        }
+    }
+
+    /// What it takes beside `other`, which may hold some of its lists
+    /// ([`crate::allowlist::EgressPolicy::weight_beside`]).
+    pub(crate) fn weight_beside(&self, other: &Self) -> usize {
+        match (self, other) {
+            (NetworkPolicy::Allowlist(policy), NetworkPolicy::Allowlist(other)) => {
+                policy.weight_beside(other)
+            }
+            _ => self.weight(),
+        }
+    }
 }
 
 impl Default for NetworkPolicy {

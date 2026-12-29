@@ -3208,16 +3208,19 @@ fn every_field_of_a_policy_survives_the_transfer() {
     let policy = EgressPolicy {
         reserved: Some([reserved].into()),
         unscoped: Methods::Only(vec!["GET".into(), "HEAD".into()]),
-        allow: vec![
-            grouped,
-            builtin,
-            rule("re:^https://github\\.com/myorg/"),
-            rule("10.0.0.7:22"),
-            rule("tcp://db.internal:5432"),
-            rule("http://cleartext.example.com"),
-        ],
-        deny: vec![rule("{*} example.com/secret")],
-        mute: vec![rule("telemetry.example.com")],
+        allow: Arc::new(
+            vec![
+                grouped,
+                builtin,
+                rule("re:^https://github\\.com/myorg/"),
+                rule("10.0.0.7:22"),
+                rule("tcp://db.internal:5432"),
+                rule("http://cleartext.example.com"),
+            ]
+            .into(),
+        ),
+        deny: Arc::new(vec![rule("{*} example.com/secret")]),
+        mute: Arc::new(vec![rule("telemetry.example.com")]),
         default_action: DefaultAction::Ask,
         ask_timeout: Some(Duration::from_millis(1500)),
         suppress_ask_notice: true,
@@ -4094,6 +4097,47 @@ fn a_rule_names_the_one_host_it_is_for() {
             assert!(!policy.names("b.a.test"), "{entry}");
         }
     }
+}
+
+/// The rules many apps hold in common are narrowed for each as they would be on their own, and left
+/// as they are for the others: whatever default the one before asked for, and once rules were added.
+/// Those that share a default hold one list, and so do those with nothing to narrow. What the rules
+/// of one app alone are narrowed to is not kept.
+#[test]
+fn rules_held_in_common_are_narrowed_as_each_policy_asks() {
+    let only = |verb: &str| Methods::Only(vec![verb.to_string()]);
+    let own = EgressPolicy::new(vec![rule("a.test"), rule("{PUT} b.test")], vec![]);
+    let held = own.clone().held_by_apps();
+    let of = |policy: &EgressPolicy| -> Vec<Methods> {
+        (policy.allow_rules().iter())
+            .map(|r| r.methods.clone())
+            .collect()
+    };
+    let narrowed = |policy: &EgressPolicy, verb: &str| {
+        let mut narrowed = policy.clone();
+        narrowed.apply_default_methods(&only(verb));
+        narrowed
+    };
+    assert!(!narrowed(&own, "GET").shares_allow_with(&narrowed(&own, "GET")));
+    assert_eq!(narrowed(&own, "GET"), narrowed(&held, "GET"));
+    let read = narrowed(&held, "GET");
+    assert!(read.shares_allow_with(&narrowed(&held, "GET")));
+    for verb in ["POST", "GET"] {
+        assert_eq!(of(&narrowed(&held, verb)), [only(verb), only("PUT")]);
+    }
+    assert_eq!(of(&held), [Methods::Unspecified, only("PUT")]);
+    let more = held
+        .clone()
+        .amended_with(vec![rule("c.test")], vec![], vec![]);
+    assert_eq!(
+        of(&narrowed(&more, "GET")),
+        [only("GET"), only("PUT"), only("GET")]
+    );
+    let again = held.clone().held_by_apps();
+    assert!(again.shares_allow_with(&held));
+    let named = EgressPolicy::new(vec![rule("{PUT} b.test")], vec![]).held_by_apps();
+    assert!(narrowed(&named, "GET").shares_allow_with(&named));
+    assert_eq!(std::sync::Arc::strong_count(&named.allow), 1);
 }
 
 /// The weight of a policy counts each list a copy of it takes with it, and in a rule everything

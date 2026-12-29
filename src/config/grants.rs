@@ -11,9 +11,10 @@
 //! Every [`Grant`] carries a [`Risk`]. The risks are heuristics over the shape of what is granted,
 //! never a verdict: nothing here refuses anything, and the decision stays with whoever approves.
 
-use std::cell::LazyCell;
+use std::cell::{LazyCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
+use std::rc::Rc;
 
 use super::manage::notes_beyond;
 use super::{GuiPolicy, NetworkPolicy, Resolved};
@@ -211,6 +212,7 @@ pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
     let ((was_alone, was_apps, _), (now_alone, now_apps, _)) =
         (before.taken_apart(), after.taken_apart());
     let listed = ListedRules::of(&was_alone, &now_alone);
+    let weighed = RefCell::default();
     for (name, app) in &now_apps {
         let old = was_apps.get(name);
         let mut was = was_alone.clone();
@@ -223,6 +225,7 @@ pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
         let folded = Folded {
             onto: (&was_alone, &now_alone),
             listed: &listed,
+            weighed: &weighed,
         };
         delta(&was, &now, Some(&folded), &mut own);
         app_grants(old, app, &mut own);
@@ -346,6 +349,11 @@ pub(super) fn rules_absent_from<'a>(
     rules: &'a [Rule],
     beside: &'a [Rule],
 ) -> impl Iterator<Item = &'a Rule> + use<'a> {
+    // Two policies that hold one list between them, as an app's and the baseline's it is laid over.
+    let (rules, beside) = match std::ptr::eq(rules, beside) {
+        true => Default::default(),
+        false => (rules, beside),
+    };
     let held: HashSet<_> = beside.iter().map(Rule::identity).collect();
     rules
         .iter()
@@ -372,6 +380,56 @@ struct Folded<'a> {
     onto: (&'a Resolved, &'a Resolved),
     /// The `allow` rules the baseline's own grants name.
     listed: &'a ListedRules<'a>,
+    /// The last lines [`Self::opens`] came to, one app after another being laid over the same lists.
+    weighed: &'a RefCell<Option<Weighed>>,
+}
+
+/// The lines of the `allow` rules one policy opens over another with these credentials. Both are
+/// held, so that neither list goes while it is told by where it is.
+struct Weighed {
+    before: EgressPolicy,
+    after: EgressPolicy,
+    secrets: Vec<super::HeaderSecret>,
+    lines: Rc<[RuleLine]>,
+}
+
+/// What opens a rule, how much it weighs and why.
+type RuleLine = (String, Risk, String);
+
+impl Folded<'_> {
+    /// The lines of the `allow` rules `after` opens over `before` that none of the baseline's says,
+    /// read once for the apps in a row that hold the same two lists, beside the same reservations
+    /// and credentials.
+    fn opens(
+        &self,
+        before: &EgressPolicy,
+        after: &EgressPolicy,
+        secrets: &[super::HeaderSecret],
+    ) -> Rc<[RuleLine]> {
+        let same = |one: &EgressPolicy, other: &EgressPolicy| {
+            std::ptr::eq(one.allow_rules(), other.allow_rules())
+        };
+        let mut weighed = self.weighed.borrow_mut();
+        let known = weighed.as_ref().filter(|known| {
+            same(&known.before, before)
+                && same(&known.after, after)
+                && known.after.reserved() == after.reserved()
+                && known.secrets == secrets
+        });
+        if let Some(known) = known {
+            return known.lines.clone();
+        }
+        let opened = opened_rules(Some(before), after, secrets);
+        let opened = opened.filter(|opened| !self.listed.say(opened));
+        let lines: Rc<[RuleLine]> = opened.map(OpenedRule::line).collect();
+        *weighed = Some(Weighed {
+            before: before.clone(),
+            after: after.clone(),
+            secrets: secrets.to_vec(),
+            lines: lines.clone(),
+        });
+        lines
+    }
 }
 
 /// The hosts credentials are injected for, to tell which rules reach one.
@@ -411,6 +469,12 @@ struct OpenedRule<'a> {
     rule: &'a Rule,
     risk: Risk,
     why: String,
+}
+
+impl OpenedRule<'_> {
+    fn line(self) -> RuleLine {
+        (format!("allow {}", self.rule), self.risk, self.why)
+    }
 }
 
 /// The `allow` rules of `after` that `before` did not hold, less the built-in self-equip set, which
@@ -1080,10 +1144,16 @@ fn policy_grants(
             "everything not denied is reachable",
         );
     }
-    let said = |opened: &OpenedRule| folded.is_some_and(|folded| folded.listed.say(opened));
-    for opened in opened_rules(before, after, secrets).filter(|opened| !said(opened)) {
-        let what = format!("allow {}", opened.rule);
-        push("network", what, opened.risk, &opened.why);
+    let opened = match (folded, before) {
+        (Some(folded), Some(before)) => folded.opens(before, after, secrets),
+        _ => {
+            let said = |opened: &OpenedRule| folded.is_some_and(|folded| folded.listed.say(opened));
+            let opened = opened_rules(before, after, secrets).filter(|opened| !said(opened));
+            opened.map(OpenedRule::line).collect()
+        }
+    };
+    for (what, risk, why) in opened.iter() {
+        push("network", what.clone(), *risk, why);
     }
     let none = EgressPolicy::default();
     for setting in after.settings_opened_from(before.unwrap_or(&none)) {
@@ -1095,7 +1165,15 @@ fn policy_grants(
         push("network", setting.what, risk, setting.why);
     }
     if let Some(before) = before {
-        for rule in rules_absent_from(before.deny_rules(), after.deny_rules()) {
+        let baselines = folded
+            .and_then(|Folded { onto, .. }| compared_policies(&onto.0.network, &onto.1.network));
+        // The same two lists as the baseline's lift the refusals its own lines name.
+        let named = baselines.is_some_and(|(was, now)| {
+            was.is_some_and(|was| std::ptr::eq(was.deny_rules(), before.deny_rules()))
+                && std::ptr::eq(now.deny_rules(), after.deny_rules())
+        });
+        let lifted = (!named).then(|| rules_absent_from(before.deny_rules(), after.deny_rules()));
+        for rule in lifted.into_iter().flatten() {
             push(
                 "network",
                 format!("deny {rule}"),
@@ -1103,8 +1181,9 @@ fn policy_grants(
                 "a refusal is lifted",
             );
         }
-        let baselines = folded
-            .and_then(|Folded { onto, .. }| compared_policies(&onto.0.network, &onto.1.network));
+        if before.reserved().is_empty() {
+            return;
+        }
         if let Some((Some(was), now)) = baselines
             && reserve_alike(was, before)
             && reserve_alike(now, after)
@@ -1577,9 +1656,26 @@ mod tests {
         let (a, every) = (network("deny", "\"a.test\""), network("deny", "\"*.test\""));
         let beside = network("deny", "\"*.test\", \"r.test\"");
         let (held, held_by_app) = (reserved(""), reserved("app.own."));
+        let refusing = |deny: &str| format!("network.mode = \"deny\"\nnetwork.deny = [{deny}]\n");
+        let (d, e) = (refusing("\"d.test\""), refusing("\"e.test\""));
         let lifted = [(Some("own"), "reserve https://r.test")];
         type Named<'a> = &'a [(Option<&'a str>, &'a str)];
-        let cases: [(String, String, Named); 6] = [
+        let cases: [(String, String, Named); 9] = [
+            (
+                of(&d, ""),
+                of(&refusing(""), ""),
+                &[(None, "deny https://d.test")],
+            ),
+            (
+                of(&d, &e),
+                of(&d, ""),
+                &[(Some("own"), "deny https://e.test")],
+            ),
+            (
+                of(&d, ""),
+                of(&d, &e),
+                &[(Some("own"), "deny https://d.test")],
+            ),
             (of(&nc, ""), of(&enforce(""), ""), &[(None, "deny nc")]),
             (of(&nc, &both), of(&nc, &nc), &[(Some("own"), "deny dd")]),
             (
@@ -1609,6 +1705,90 @@ mod tests {
                 (got.iter()).map(|g| (app_of(g), g.what.as_str())).collect();
             assert_eq!(named, expected, "case {at}");
         }
+    }
+
+    /// What an app opens is what it would alone, whatever the app read before it: those that hold the
+    /// same `allow` list are told apart by their credentials, their reservations, the verbs their
+    /// rules admit and the list they had.
+    #[test]
+    fn an_app_is_weighed_as_it_would_be_alone() {
+        let network = |allow: &str| format!("[network]\nmode = \"deny\"\nallow = [{allow}]\n");
+        let of = |name: &str, own: &str| {
+            let table = |own: &str| own.replace("[.", &format!("[app.{name}."));
+            format!("[app.{name}]\ncmd = [\"x\"]\n{}", table(own))
+        };
+        let had = "[.network]\nmode = \"deny\"\nallow = [\"h.test\"]\n";
+        let secret =
+            "[.secret.\"n.test\"]\nfrom = \"env://K\"\ntype = \"raw\"\nheader = \"X-Key\"\n";
+        let reserve = "[.network.reserve.\"n.test\"]\nby = [\"curl\"]\n";
+        let post = "[.network]\ndefault_methods = [\"POST\"]\n";
+        let own = "[.network]\nmode = \"deny\"\nallow = [\"n.test\", \"z.test\"]\n";
+        let apps = [
+            ("a", "", ""),
+            ("b", "", secret),
+            ("c", "", ""),
+            ("d", "", reserve),
+            ("e", "", ""),
+            ("f", had, ""),
+            ("g", "", ""),
+            ("h", "", post),
+            ("i", "", own),
+            ("j", had, ""),
+        ];
+        let (before, after) = (network("\"k.test\""), network("\"k.test\", \"n.test\""));
+        type App<'a> = (&'a str, &'a str, &'a str);
+        let review = |apps: &[App]| {
+            let was: String = apps.iter().map(|app| of(app.0, app.1)).collect();
+            let now: String = apps.iter().map(|app| of(app.0, app.2)).collect();
+            over(&format!("{before}{was}"), &format!("{after}{now}"))
+        };
+        let named = |review: &[Grant], app: &str| -> Vec<(String, Risk, String)> {
+            let of =
+                |grant: &&Grant| grant.field == "network" && grant.apps.iter().any(|a| a == app);
+            (review.iter().filter(of))
+                .map(|grant| (grant.what.clone(), grant.risk, grant.why.clone()))
+                .collect()
+        };
+        let together = review(&apps);
+        for app in &apps {
+            let alone = named(&review(&[*app]), app.0);
+            assert_eq!(named(&together, app.0), alone, "{}", app.0);
+            assert_eq!(alone.is_empty(), app.1 == app.2, "{}", app.0);
+        }
+    }
+
+    /// What a long list opens or no longer refuses is read once for the apps that hold it as the
+    /// baseline does, and not once for each.
+    #[test]
+    fn a_long_list_held_by_every_app_is_read_once() {
+        const LONG: usize = 3_000;
+        let apps: String = (0..300)
+            .map(|i| format!("[app.a{i}]\ncmd = [\"x\"]\nnetwork.mute = [\"m{i}.test\"]\n"))
+            .collect();
+        let list =
+            |name: &str| -> Vec<String> { (0..LONG).map(|i| format!("{name}{i}.test")).collect() };
+        let network = |allow: &str, deny: &str| {
+            let (allow, deny) = (list(allow), list(deny));
+            format!("[network]\nmode = \"deny\"\nallow = {allow:?}\ndeny = {deny:?}\n")
+        };
+        let took = |apps: &str| {
+            let of = |text: String| resolved(&text, TrustState::Trusted);
+            let before = of(network("a", "d"));
+            let after = of(format!("{}{apps}", network("b", "e")));
+            let (named, took) = crate::testutil::time_of_this_thread(|| grants(before, after));
+            let rules = (named.iter()).filter(|grant| {
+                ["allow ", "deny "]
+                    .iter()
+                    .any(|of| grant.what.starts_with(of))
+            });
+            assert_eq!(rules.count(), 2 * LONG);
+            took
+        };
+        let (alone, shared) = (took(""), took(&apps));
+        assert!(
+            shared < alone * 20,
+            "{alone:?} alone, {shared:?} with 300 apps"
+        );
     }
 
     /// What every pair of entries is read for is read once for the apps that keep the baseline's

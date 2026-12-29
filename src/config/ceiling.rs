@@ -20,12 +20,13 @@ const MAX_PATTERNS: usize = 100;
 const MAX_PROGRAMS: usize = 10 << 20;
 
 /// The most the network policies a project gives its apps take together, in bytes, beside the room
-/// for [`COPIES_OF_THE_BASELINE`]. Each is a policy of its own, the rules of the layers below copied
-/// into it where its table adds to them and those of a group where it names one: what they take is
-/// the product of the apps and of rules the file may only name.
+/// for [`COPIES_OF_THE_BASELINE`]. Each is a policy of its own: the rules of the layers below are
+/// copied into it where its table adds to their list or narrows them to verbs of its own, and those
+/// of a group where it names one. What they take is the product of the apps and of rules the file may
+/// only name. A list an app leaves as it is stays shared, and is not counted.
 const MAX_APP_POLICIES: usize = 128 << 20;
 
-/// How many apps may add to the baseline whatever it weighs: how long the user's own lists are is
+/// How many apps may copy the baseline whole, whatever it weighs: how long the user's own lists are is
 /// not what refuses a project. What the project's own `[network]` adds to the baseline counts there
 /// too, and is held by what a file may weigh and hold ([`check`]).
 const COPIES_OF_THE_BASELINE: usize = 20;

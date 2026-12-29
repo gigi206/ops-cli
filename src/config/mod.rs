@@ -3337,6 +3337,8 @@ fn resolve(
     enforce_secret_posture(&network, &mut secrets, &mut warnings);
     warn_l4_l7_conflicts(&network, &mut warnings);
 
+    let network = network.held_by_apps();
+
     let mut app_scans = ScanChecks::of_apps();
     let mut app_policies = ceiling::Allowance::of_app_policies(network.weight());
     let mut apps = resolve_apps(
@@ -5717,7 +5719,8 @@ type NetGroups = BTreeMap<String, NetGroup>;
 /// references it ([`classify_entries`]), and a group is built before any list does.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NetGroup {
-    rules: Vec<crate::allowlist::Rule>,
+    /// Shared by the copies of a configuration, of which one is made for each app read over it.
+    rules: std::sync::Arc<Vec<crate::allowlist::Rule>>,
     dropped: usize,
 }
 
@@ -5997,6 +6000,7 @@ fn build_net_groups(
                 }
             }
         }
+        let rules = rules.into();
         groups.insert(name, NetGroup { rules, dropped });
     }
     groups

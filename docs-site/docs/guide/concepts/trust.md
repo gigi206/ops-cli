@@ -303,14 +303,21 @@ together. A project's config past one of these bounds is one that cannot be read
 on it, and the verbs that write one refuse to bring it there. Your global config, your profiles and
 your bundles are not counted.
 
-A short file can still ask for a lot: an app that adds to a list is given a copy of the whole of it,
-so a thousand apps adding to one list hold it a thousand times. The network rules a project gives its
-apps are therefore weighed together, and are at most 128 MiB, beside room for twenty copies of the
-`[network]` they add to: twenty apps may add to it however long your own lists are, and nearly fifty
-to a list of twenty thousand blocked hosts. Past that, some apps are read without what the file gives
-them: a launch stops, and `sbx trust` shows the review but records no approval, since it cannot list
-all it would grant. What your global config and your profiles hold themselves is not counted, only
-what the project adds to them.
+A short file can still ask for a lot: an app that adds to a list is given a copy of the whole of
+it, so a thousand apps adding to one list hold it a thousand times. The network rules a project
+gives its apps are therefore weighed together, and are at most 128 MiB, beside room for twenty
+copies of the `[network]` they add to: twenty apps may add to the same list however long you made
+it, and nearly fifty where it holds twenty thousand blocked hosts.
+
+Only what is copied counts. A list an app leaves as it is stays the one of your `[network]`, so
+apps that allow a host each take nothing of a long `deny`, and the rules of `[apps.network]` are
+added to one copy for all the apps with no `network` of their own, each of which counts for those
+rules. An app that sets `default_methods` holds a copy of the `allow` list, since its rules then
+admit other verbs.
+
+Past the bound, some apps are read without what the file gives them: a launch stops, and `sbx
+trust` shows the review but records no approval, since it cannot list all it would grant. What your
+global config and your profiles hold themselves is not counted, only what the project adds to them.
 
 Every surface that reads a config passes the same gate, so they cannot disagree about
 which files exist to be acted on: the layers a launch loads, the `@<file>` form of a

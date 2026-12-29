@@ -83,6 +83,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -169,6 +170,11 @@ impl Methods {
             Methods::Unspecified | Methods::Any => 0,
         }
     }
+}
+
+/// About what a list of `rules` takes on the heap ([`Rule::weight`]).
+pub(crate) fn weight_of_rules(rules: &[Rule]) -> usize {
+    rules.iter().map(Rule::weight).sum()
 }
 
 /// About what a list of `names` takes on the heap ([`Rule::weight`]).
@@ -1634,6 +1640,87 @@ impl Reservation {
     }
 }
 
+/// The `allow` rules of a policy.
+///
+/// The list never changes once made: one with more rules, or with narrower ones, is another list.
+/// What it was narrowed to is therefore always of the rules it holds.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct Allowed {
+    rules: Vec<Rule>,
+    /// What the rules came to for the last app that reads the ones naming no verb by a default of
+    /// its own ([`EgressPolicy::apply_default_methods`]), in a list that many are laid over
+    /// ([`EgressPolicy::held_by_apps`]) and in no other: it takes as much again.
+    #[serde(skip)]
+    narrowed: Option<Mutex<Narrowed>>,
+}
+
+/// The rules of a list held to a default, once some app has asked for it.
+type Narrowed = Option<(Methods, Arc<Allowed>)>;
+
+impl From<Vec<Rule>> for Allowed {
+    fn from(rules: Vec<Rule>) -> Self {
+        Allowed {
+            rules,
+            narrowed: None,
+        }
+    }
+}
+
+impl PartialEq for Allowed {
+    fn eq(&self, other: &Self) -> bool {
+        self.rules == other.rules
+    }
+}
+
+impl Eq for Allowed {}
+
+impl Allowed {
+    /// The rules of a list let go, copied where others hold it.
+    fn into_rules(self: Arc<Self>) -> Vec<Rule> {
+        match Arc::try_unwrap(self) {
+            Ok(own) => own.rules,
+            Err(shared) => shared.rules.clone(),
+        }
+    }
+
+    /// This list with `more` at its end.
+    fn with(self: Arc<Self>, more: Vec<Rule>) -> Arc<Self> {
+        if more.is_empty() {
+            return self;
+        }
+        let mut rules = self.into_rules();
+        rules.extend(more);
+        Arc::new(rules.into())
+    }
+
+    /// This list with each inspected rule that names no verb held to those of `default`: itself
+    /// where it has none, and one list for the apps in a row that share a default where many hold
+    /// it.
+    fn narrowed_to(self: &Arc<Self>, default: &Methods) -> Arc<Self> {
+        let open = |rule: &Rule| rule.layer.inspected() && rule.methods == Methods::Unspecified;
+        if !self.rules.iter().any(open) {
+            return self.clone();
+        }
+        let mut kept =
+            (self.narrowed.as_ref()).map(|kept| kept.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(Some((of, list))) = kept.as_deref()
+            && of == default
+        {
+            return list.clone();
+        }
+        let mut rules = self.rules.clone();
+        for rule in rules.iter_mut().filter(|rule| open(rule)) {
+            rule.methods = default.clone();
+        }
+        let list = Arc::new(Allowed::from(rules));
+        if let Some(kept) = &mut kept {
+            **kept = Some((default.clone(), list.clone()));
+        }
+        list
+    }
+}
+
 /// A classified egress policy: an allow list, a deny list, and a default action for a request
 /// that matches neither. Deny always wins. Under [`DefaultAction::Deny`] an empty allow list
 /// permits nothing; under [`DefaultAction::Allow`] the allow list's only remaining effect is the
@@ -1643,13 +1730,16 @@ impl Reservation {
 /// park notice is printed to stderr by default; a policy may suppress it (the request still parks).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EgressPolicy {
-    allow: Vec<Rule>,
-    deny: Vec<Rule>,
+    /// The rules, and those of the two lists below, are shared by the copies of a policy until one
+    /// of them changes its own: every app of a project is resolved, reviewed and checked over a copy
+    /// of the baseline's, whose lists are as long as the user made them.
+    allow: Arc<Allowed>,
+    deny: Arc<Vec<Rule>>,
     /// Log-suppression rules (SELinux `dontaudit`): a **denied** request matching one of these is
     /// still refused and still counted in `sbx net stats`, but its refusal is kept out of the
     /// default `sbx net logs` view (`sbx net logs --all` shows it). Consulted only at logging time via
     /// [`Self::muted`], never in [`Self::explain`] — so a mute entry can never change a verdict.
-    mute: Vec<Rule>,
+    mute: Arc<Vec<Rule>>,
     default_action: DefaultAction,
     ask_timeout: Option<std::time::Duration>,
     /// Stored inverted so the derived `Default` (and [`Self::new`]) both mean "notice shown".
@@ -1744,9 +1834,9 @@ impl EgressPolicy {
     /// a denylist.
     pub(crate) fn new(allow: Vec<Rule>, deny: Vec<Rule>) -> Self {
         Self {
-            allow,
-            deny,
-            mute: Vec::new(),
+            allow: Arc::new(allow.into()),
+            deny: Arc::new(deny),
+            mute: Arc::default(),
             default_action: DefaultAction::Deny,
             ask_timeout: None,
             suppress_ask_notice: false,
@@ -1775,8 +1865,8 @@ impl EgressPolicy {
     /// each one is a field that silently reverts to its default at the rebuild, discovered later by
     /// whatever stopped working. Amending carries them by construction.
     pub(crate) fn with_rules(mut self, allow: Vec<Rule>, deny: Vec<Rule>) -> Self {
-        self.allow = allow;
-        self.deny = deny;
+        self.allow = Arc::new(allow.into());
+        self.deny = Arc::new(deny);
         self
     }
 
@@ -1797,7 +1887,7 @@ impl EgressPolicy {
     /// and path the declaration named — the ones a wider reach would cover are the ones the
     /// credential never travelled to either.
     pub(crate) fn deny_also(&mut self, rules: impl IntoIterator<Item = Rule>) {
-        self.deny.extend(rules);
+        Arc::make_mut(&mut self.deny).extend(rules);
     }
 
     /// The settings `parent` carries that `self` does not, by their `[network]` key — what a config
@@ -2038,14 +2128,14 @@ impl EgressPolicy {
     /// Whether the policy lists nothing to allow, to deny or to mute: what a posture written with no
     /// table comes to.
     pub(crate) fn carries_no_rules(&self) -> bool {
-        self.allow.is_empty() && self.deny.is_empty() && self.mute.is_empty()
+        self.allow.rules.is_empty() && self.deny.is_empty() && self.mute.is_empty()
     }
 
     /// Attach the log-suppression (`mute`) rules, returning the policy (builder style). A denied
     /// request matching one is refused as usual and counted in stats, but kept out of the default
     /// `sbx net logs` view. Purely a logging filter — never consulted by [`Self::explain`].
     pub(crate) fn with_mute(mut self, mute: Vec<Rule>) -> Self {
-        self.mute = mute;
+        self.mute = Arc::new(mute);
         self
     }
 
@@ -2299,19 +2389,41 @@ impl EgressPolicy {
         deny: Vec<Rule>,
         mute: Vec<Rule>,
     ) -> Self {
-        self.allow.extend(allow);
-        self.deny.extend(deny);
-        self.mute.extend(mute);
+        self.allow = self.allow.with(allow);
+        for (list, more) in [(&mut self.deny, deny), (&mut self.mute, mute)] {
+            if !more.is_empty() {
+                Arc::make_mut(list).extend(more);
+            }
+        }
         self
     }
 
     /// About what a copy of this policy takes in memory, in bytes ([`Rule::weight`]): its lists,
     /// whose length is up to who wrote them, and the settings beside them.
     pub(crate) fn weight(&self) -> usize {
+        self.weight_with([self.allow_rules(), self.deny_rules(), self.mute_rules()])
+    }
+
+    /// [`Self::weight`] less the lists of rules this policy holds between it and `other`: what it
+    /// takes in memory beside that one.
+    pub(crate) fn weight_beside(&self, other: &Self) -> usize {
+        let own = |list: fn(&Self) -> &[Rule]| match list(self) {
+            shared if std::ptr::eq(shared, list(other)) => &[],
+            own => own,
+        };
+        self.weight_with([
+            own(Self::allow_rules),
+            own(Self::deny_rules),
+            own(Self::mute_rules),
+        ])
+    }
+
+    /// What `lists` of rules take, and all this policy holds beside its own.
+    fn weight_with(&self, lists: [&[Rule]; 3]) -> usize {
         let EgressPolicy {
-            allow,
-            deny,
-            mute,
+            allow: _,
+            deny: _,
+            mute: _,
             default_action: _,
             ask_timeout: _,
             suppress_ask_notice: _,
@@ -2329,7 +2441,6 @@ impl EgressPolicy {
             reserved,
             unscoped,
         } = self;
-        let rules = [allow, deny, mute].into_iter().flatten();
         let host = |host: &Http2Host| size_of::<Http2Host>() + weight_of_text(&host.host);
         let groups = shared_credential.iter().flatten();
         let groups = groups.map(|hosts| size_of_val(hosts) + weight_of_names(hosts));
@@ -2337,15 +2448,23 @@ impl EgressPolicy {
             size_of::<Reservation>() + held.rule.weight() + weight_of_names(&held.by)
         };
         size_of::<Self>()
-            + rules.map(Rule::weight).sum::<usize>()
+            + lists.map(weight_of_rules).iter().sum::<usize>()
             + http2.iter().map(host).sum::<usize>()
             + groups.sum::<usize>()
             + reserved.iter().flatten().map(held).sum::<usize>()
             + unscoped.weight()
     }
 
+    /// Every rule of the policy, whichever list holds it.
+    fn rules(&self) -> impl Iterator<Item = &Rule> {
+        self.allow_rules()
+            .iter()
+            .chain(self.deny_rules())
+            .chain(self.mute_rules())
+    }
+
     pub(crate) fn allow_rules(&self) -> &[Rule] {
-        &self.allow
+        &self.allow.rules
     }
 
     pub(crate) fn deny_rules(&self) -> &[Rule] {
@@ -2406,8 +2525,7 @@ impl EgressPolicy {
             RuleKind::Url { host, .. } => *host == req.host,
             kind => kind.matches_any_port(&req),
         };
-        let rules = self.allow.iter().chain(&self.deny).chain(&self.mute);
-        rules.into_iter().any(about)
+        self.rules().any(about)
     }
 
     /// Whether a rule here names `host` and no other: one that allows it, denies it or mutes it, on
@@ -2419,8 +2537,7 @@ impl EgressPolicy {
             Some((HostReach::Exact(named), _)) => named == req.host,
             _ => false,
         };
-        let rules = self.allow.iter().chain(&self.deny).chain(&self.mute);
-        rules.into_iter().any(names)
+        self.rules().any(names)
     }
 
     /// Whether a request to `host`:`port` for `path` is permitted: it must match some
@@ -2471,6 +2588,7 @@ impl EgressPolicy {
         }
         if let Some(rule) = self
             .allow
+            .rules
             .iter()
             .find(|r| r.layer == Layer::L7 && r.matches(&req, &method))
         {
@@ -2508,6 +2626,7 @@ impl EgressPolicy {
         let req = Request::new(host, port, path);
         let method = method.to_ascii_uppercase();
         self.allow
+            .rules
             .iter()
             .filter(|r| r.layer == Layer::L7)
             .any(|r| r.kind.matches(&req) && !r.methods.admits(&method))
@@ -2552,6 +2671,7 @@ impl EgressPolicy {
         // Allow only via an explicit `http://` rule; the default action is never consulted.
         match self
             .allow
+            .rules
             .iter()
             .find(|r| r.layer == Layer::L7Clear && r.matches(&req, &method))
         {
@@ -2575,6 +2695,7 @@ impl EgressPolicy {
         let req = Request::new(host, port, path);
         let method = method.to_ascii_uppercase();
         self.allow
+            .rules
             .iter()
             .filter(|r| r.layer == Layer::L7Clear)
             .any(|r| r.kind.matches(&req) && !r.methods.admits(&method))
@@ -2606,6 +2727,7 @@ impl EgressPolicy {
         let req = Request::new(host, port, "/");
         let Some(allow) = self
             .allow
+            .rules
             .iter()
             .find(|r| r.layer == Layer::L4 && r.kind.matches(&req))
         else {
@@ -2632,7 +2754,7 @@ impl EgressPolicy {
     /// retracting the rule, so ignoring the deny list over-reports at worst — the anchor carries
     /// roots nothing ends up needing, which costs bytes. Under-reporting would fail a handshake.
     pub(crate) fn splices_any(&self) -> bool {
-        self.allow.iter().any(|r| r.layer == Layer::L4)
+        self.allow.rules.iter().any(|r| r.layer == Layer::L4)
     }
 
     /// Apply an app's read-by-default posture: rewrite every **allow** rule whose methods are
@@ -2653,11 +2775,24 @@ impl EgressPolicy {
             return;
         }
         self.unscoped = default.clone();
-        for rule in &mut self.allow {
-            if rule.layer.inspected() && rule.methods == Methods::Unspecified {
-                rule.methods = default.clone();
-            }
+        self.allow = self.allow.narrowed_to(default);
+    }
+
+    /// This policy as one that many apps are laid over: what its `allow` rules are narrowed to for
+    /// one of them is kept for the next.
+    pub(crate) fn held_by_apps(mut self) -> Self {
+        if self.allow.narrowed.is_none() {
+            self.allow = Arc::new(Allowed {
+                rules: self.allow.into_rules(),
+                narrowed: Some(Mutex::default()),
+            });
         }
+        self
+    }
+
+    /// Whether this policy and `other` hold one `allow` list between them.
+    pub(crate) fn shares_allow_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.allow, &other.allow)
     }
 
     /// The methods an allow rule that names none stands for under this policy: the launched app's
@@ -2677,13 +2812,14 @@ impl EgressPolicy {
     pub(crate) fn l4_l7_conflicts(&self) -> Vec<String> {
         let l7: Vec<(String, &Ports)> = self
             .allow
+            .rules
             .iter()
             .chain(self.deny.iter())
             .filter(|r| r.layer.inspected())
             .filter_map(|r| exact_host_ports(&r.kind))
             .collect();
         let mut hosts: Vec<String> = Vec::new();
-        for l4 in self.allow.iter().filter(|r| r.layer == Layer::L4) {
+        for l4 in self.allow.rules.iter().filter(|r| r.layer == Layer::L4) {
             let Some((h4, p4)) = exact_host_ports(&l4.kind) else {
                 continue;
             };
