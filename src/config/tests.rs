@@ -14085,6 +14085,47 @@ fn a_plugin_table_supplies_only_the_variables_the_manifest_reads() {
     );
 }
 
+/// A table is validated once for a manifest, however many references go through the plugin, and
+/// again for the manifest of another plugin of that name: a resolver may bear a signer's, and each
+/// takes the variables it reads. What both refuse alike is said once.
+#[test]
+fn a_plugin_table_is_validated_once_for_each_manifest() {
+    let cfg = raw_plugin_table("kp", &[("A", "1"), ("B", "2"), ("C", "3")]).plugin;
+    let reads = |variable: &str, network: bool| crate::plugins::SandboxGrant {
+        allow_env: vec![variable.to_string()],
+        network,
+        ..Default::default()
+    };
+    let mut tables = PluginTables::of(&cfg);
+    let mut said = Vec::new();
+    let mut taken = |grant: &crate::plugins::SandboxGrant, said: &mut Vec<String>| {
+        tables.answer("kp", grant, said).expect("a table").env
+    };
+    let of = |variable: &str, value: &str| vec![(variable.to_string(), value.to_string())];
+    assert_eq!(taken(&reads("A", false), &mut said), of("A", "1"));
+    assert_eq!(said.len(), 2, "{said:?}");
+
+    let mut again = Vec::new();
+    assert_eq!(taken(&reads("A", false), &mut again), of("A", "1"));
+    assert_eq!(again, Vec::<String>::new(), "validated a second time");
+
+    assert_eq!(taken(&reads("B", false), &mut said), of("B", "2"));
+    assert_eq!(said.len(), 4, "{said:?}");
+    assert_eq!(taken(&reads("A", true), &mut said), of("A", "1"));
+    assert_eq!(said.len(), 4, "{said:?}");
+
+    assert!(
+        tables
+            .answer("other", &reads("A", false), &mut said)
+            .is_none()
+    );
+    assert_eq!(
+        tables.answered.len(),
+        1,
+        "a name with no table is not one that answered"
+    );
+}
+
 #[test]
 fn a_plugin_reached_only_from_a_task_still_gets_its_host_table() {
     let reg = PluginRegistry::with([plugin_reading("vault", &["VAULT_ADDR"], &[])]);

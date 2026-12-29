@@ -129,7 +129,7 @@ use schema::{
     RawHostSecrets, RawInlineFlake, RawSecretDefaults, RawTask, RawTaskDefaults, RawTaskParam,
     RawTaskSecret, RawTaskSection, SecretFrom,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -1725,21 +1725,15 @@ impl Resolved {
             // instances straight from the registry, i.e. an empty `HostConfig`, so without this its
             // resolver chain and its signer would run with none of the configured environment —
             // one declaration resolving two different ways depending on whether it was written in
-            // the config or handed to a single launch. `matched` is local: the "no secret uses a
-            // plugin by that name" warning is emitted once, where the table is read.
-            let mut matched = BTreeSet::new();
+            // the config or handed to a single launch. The tables are asked anew: the "no secret
+            // uses a plugin by that name" warning is emitted once, where the config is resolved.
+            let mut tables = PluginTables::of(&self.plugin);
             apply_plugin_host_config_to_secrets(
                 &mut self.declared_secrets,
-                &self.plugin,
-                &mut matched,
+                &mut tables,
                 &mut self.warnings,
             );
-            apply_plugin_host_config_to_secrets(
-                &mut self.secrets,
-                &self.plugin,
-                &mut matched,
-                &mut self.warnings,
-            );
+            apply_plugin_host_config_to_secrets(&mut self.secrets, &mut tables, &mut self.warnings);
         }
         // An override that replaces the posture re-decides injection, exactly as an app overlay
         // does: drop the baseline's secret-posture warning (it judged a posture no longer in
@@ -1973,18 +1967,17 @@ fn refused_override_notes(notes: Vec<String>) -> impl Iterator<Item = String> {
 /// declaration.
 ///
 /// The rest of the table (tasks, apps, brokers) is answered later because those are resolved after
-/// the clear; `matched` is threaded through both halves so the "no secret uses a plugin by that
+/// the clear; `tables` is threaded through both halves so the "no secret uses a plugin by that
 /// name" warning still sees the union.
 fn apply_plugin_host_config_to_secrets(
     secrets: &mut [HeaderSecret],
-    cfg: &BTreeMap<String, crate::config::schema::RawPluginConfig>,
-    matched: &mut BTreeSet<String>,
+    tables: &mut PluginTables,
     warnings: &mut Vec<String>,
 ) {
-    if cfg.is_empty() {
+    if tables.cfg.is_empty() {
         return;
     }
-    apply_to_header_secrets(secrets, cfg, matched, warnings);
+    apply_to_header_secrets(secrets, tables, warnings);
 }
 
 /// Attach the table to every plugin a wire credential reaches: the chain that resolves its value,
@@ -1998,20 +1991,18 @@ fn apply_plugin_host_config_to_secrets(
 /// matching no secret, which reads as a typo in a name that was in fact right.
 fn apply_to_header_secrets(
     secrets: &mut [HeaderSecret],
-    cfg: &BTreeMap<String, crate::config::schema::RawPluginConfig>,
-    matched: &mut BTreeSet<String>,
+    tables: &mut PluginTables,
     warnings: &mut Vec<String>,
 ) {
     for secret in secrets.iter_mut() {
-        apply_to_sources(&mut secret.sources, cfg, matched, warnings);
+        apply_to_sources(&mut secret.sources, tables, warnings);
         // A signer is a plugin this table configures too, and it is not one of the secret's
         // *sources*: it forms the value the sources resolved. Its manifest travels with the
         // declaration, so unlike a broker it is answered right here.
         if let Some(plugin) = secret.signer.as_mut()
-            && let Some(raw) = cfg.get(&plugin.name)
+            && let Some(host) = tables.answer(&plugin.name, &plugin.sandbox, warnings)
         {
-            matched.insert(plugin.name.clone());
-            plugin.host = host_config_for(&plugin.name, &plugin.sandbox, raw, warnings);
+            plugin.host = host;
         }
     }
 }
@@ -2021,7 +2012,7 @@ fn apply_to_header_secrets(
 ///
 /// The baseline credentials are answered by [`apply_plugin_host_config_to_secrets`] earlier, for
 /// the reason stated there; these are the parts that are resolved only after the posture clear, and
-/// `matched` is threaded in from that first half so the unmatched-table warning below sees both.
+/// `tables` is threaded in from that first half so the unmatched-table warning below sees both.
 ///
 /// The manifest states what the plugin reads; the config supplies the values. So a variable the
 /// manifest does not declare is **refused and dropped**, named — a config must not be able to put
@@ -2036,11 +2027,10 @@ fn apply_plugin_host_config(
     apps: &mut BTreeMap<String, ResolvedApp>,
     brokers: &mut [BrokerBinding],
     plugins: &crate::plugins::PluginRegistry,
-    cfg: &BTreeMap<String, crate::config::schema::RawPluginConfig>,
-    matched: &mut BTreeSet<String>,
+    tables: &mut PluginTables,
     warnings: &mut Vec<String>,
 ) {
-    if cfg.is_empty() {
+    if tables.cfg.is_empty() {
         return;
     }
     // A broker is configured by the same table and reached differently: it is not a secret's
@@ -2049,28 +2039,27 @@ fn apply_plugin_host_config(
     // binding for the launch to apply.
     // The credential it places is a source like any other, read through its own chain.
     for binding in brokers.iter_mut() {
-        apply_to_sources(&mut binding.secret, cfg, matched, warnings);
-        let (Some(raw), Some(plugin)) = (cfg.get(&binding.name), plugins.broker(&binding.name))
-        else {
-            continue;
-        };
-        matched.insert(binding.name.clone());
-        binding.host = host_config_for(&binding.name, &plugin.sandbox, raw, warnings);
+        apply_to_sources(&mut binding.secret, tables, warnings);
+        if let Some(plugin) = plugins.broker(&binding.name)
+            && let Some(host) = tables.answer(&binding.name, &plugin.sandbox, warnings)
+        {
+            binding.host = host;
+        }
     }
     // A declared operation resolves its own credentials, through the same resolver chain, so a
     // plugin reached only from a `[task.<name>.secret]` needs the table just as much. Missing these
     // left such a plugin running with none of it *and* reported the table as matching no secret,
     // which reads as a typo in a name that was in fact correct.
-    apply_to_tasks(tasks, cfg, matched, warnings);
+    apply_to_tasks(tasks, tables, warnings);
     for app in apps.values_mut() {
-        apply_to_header_secrets(&mut app.secrets, cfg, matched, warnings);
-        apply_to_tasks(&mut app.tasks, cfg, matched, warnings);
+        apply_to_header_secrets(&mut app.secrets, tables, warnings);
+        apply_to_tasks(&mut app.tasks, tables, warnings);
     }
     // The keys sbx does not know in these tables are named layer by layer ([`warn_unknown_keys`]):
-    // `cfg` is the merged table, where a project's replaces the global's and no file is left to
+    // they are read here merged, where a project's replaces the global's and no file is left to
     // cite.
-    for name in cfg.keys() {
-        if !matched.contains(name) {
+    for name in tables.cfg.keys() {
+        if !tables.answered.contains_key(name.as_str()) {
             warnings.push(format!(
                 "`{}`: no secret uses a plugin by that name — check the spelling against `sbx \
                  plugins list` (the table is otherwise inert)",
@@ -2083,17 +2072,12 @@ fn apply_plugin_host_config(
 /// Attach the table to every plugin a declared operation reaches: the credentials its command reads
 /// from its environment, and the ones its own proxy injects on the wire. Both resolve host-side
 /// through the same chain, so both see the same host answer.
-fn apply_to_tasks(
-    tasks: &mut [TaskSpec],
-    cfg: &BTreeMap<String, crate::config::schema::RawPluginConfig>,
-    matched: &mut BTreeSet<String>,
-    warnings: &mut Vec<String>,
-) {
+fn apply_to_tasks(tasks: &mut [TaskSpec], tables: &mut PluginTables, warnings: &mut Vec<String>) {
     for task in tasks.iter_mut() {
         for secret in task.secrets.iter_mut() {
-            apply_to_sources(&mut secret.sources, cfg, matched, warnings);
+            apply_to_sources(&mut secret.sources, tables, warnings);
         }
-        apply_to_header_secrets(&mut task.injections, cfg, matched, warnings);
+        apply_to_header_secrets(&mut task.injections, tables, warnings);
     }
 }
 
@@ -2116,32 +2100,69 @@ impl Resolved {
         let mut source = secrets::parse_secret_ref(reference, &plugins)?;
         apply_to_sources(
             std::slice::from_mut(&mut source),
-            &self.plugin,
-            &mut BTreeSet::new(),
+            &mut PluginTables::of(&self.plugin),
             warnings,
         );
         Ok(source)
     }
 }
 
-/// Attach the table to every plugin instance in one source chain. Split out of
-/// [`apply_plugin_host_config`] so the `matched` set can outlive each call without a closure
-/// capturing it by reference across iterations.
+/// The `[plugin.<name>]` tables of a configuration, as they answer the plugins it reaches.
+///
+/// Each table is validated once for a manifest, however many references go through the plugin. A
+/// project nobody approved names one hundreds of times, beside a table of thousands of keys.
+struct PluginTables<'a> {
+    cfg: &'a BTreeMap<String, crate::config::schema::RawPluginConfig>,
+    /// What each table asked for answered, beside the grant it was validated against: a resolver
+    /// may bear the name of a broker or of a signer, and one table then serves both.
+    answered: BTreeMap<&'a str, Vec<(crate::plugins::SandboxGrant, crate::plugins::HostConfig)>>,
+}
+
+impl<'a> PluginTables<'a> {
+    fn of(cfg: &'a BTreeMap<String, crate::config::schema::RawPluginConfig>) -> Self {
+        PluginTables {
+            cfg,
+            answered: BTreeMap::new(),
+        }
+    }
+
+    /// What the table of the plugin `name` answers a manifest that grants it `grant`, or `None`
+    /// where there is no such table. What the table is refused for is said the first time, and not
+    /// where `warnings` holds it already.
+    fn answer(
+        &mut self,
+        name: &str,
+        grant: &crate::plugins::SandboxGrant,
+        warnings: &mut Vec<String>,
+    ) -> Option<crate::plugins::HostConfig> {
+        let (name, raw) = self.cfg.get_key_value(name)?;
+        let answered = self.answered.entry(name).or_default();
+        if let Some((_, host)) = answered.iter().find(|(of, _)| of == grant) {
+            return Some(host.clone());
+        }
+        let mut said = Vec::new();
+        let host = host_config_for(name, grant, raw, &mut said);
+        let held: HashSet<&String> = warnings.iter().collect();
+        said.retain(|line| !held.contains(line));
+        warnings.append(&mut said);
+        answered.push((grant.clone(), host.clone()));
+        Some(host)
+    }
+}
+
+/// Attach the table to every plugin instance in one source chain.
 fn apply_to_sources(
     sources: &mut [SecretSource],
-    cfg: &BTreeMap<String, crate::config::schema::RawPluginConfig>,
-    matched: &mut BTreeSet<String>,
+    tables: &mut PluginTables,
     warnings: &mut Vec<String>,
 ) {
     for source in sources.iter_mut() {
         let SecretSource::Plugin { plugin, .. } = source else {
             continue;
         };
-        let Some(raw) = cfg.get(&plugin.name) else {
-            continue;
-        };
-        matched.insert(plugin.name.clone());
-        plugin.host = host_config_for(&plugin.name, &plugin.sandbox, raw, warnings);
+        if let Some(host) = tables.answer(&plugin.name, &plugin.sandbox, warnings) {
+            plugin.host = host;
+        }
     }
 }
 
@@ -2151,9 +2172,6 @@ fn apply_to_sources(
 /// manifest does not declare is refused and dropped, named. One function for every plugin type,
 /// because `[plugin.<name>]` means the same thing whatever the plugin does with it, and because a
 /// second copy is how one type would come to accept what another refuses.
-///
-/// Asked once per reference that goes through the plugin, for one table: what it refuses is said
-/// the first time only.
 fn host_config_for(
     name: &str,
     grant: &crate::plugins::SandboxGrant,
@@ -2161,14 +2179,13 @@ fn host_config_for(
     warnings: &mut Vec<String>,
 ) -> crate::plugins::HostConfig {
     let mut env = Vec::new();
-    let mut said = Vec::new();
     for (key, value) in &raw.env {
         let declared = grant.allow_env.iter().any(|k| k == key)
             || grant.allow_env_paths.iter().any(|k| k == key);
         if declared {
             env.push((key.clone(), value.clone()));
         } else {
-            said.push(format!(
+            warnings.push(format!(
                 "`{} env`: ignoring `{key}` — the plugin's manifest does not read it (it declares: \
                  {})",
                 table_header("plugin", name),
@@ -2176,9 +2193,7 @@ fn host_config_for(
             ));
         }
     }
-    let programs = validated_programs(name, &grant.programs, &raw.programs, &mut said);
-    said.retain(|line| !warnings.contains(line));
-    warnings.append(&mut said);
+    let programs = validated_programs(name, &grant.programs, &raw.programs, warnings);
     crate::plugins::HostConfig { env, programs }
 }
 
@@ -3312,13 +3327,8 @@ fn resolve(
     // answer applied after it is an answer the app path throws away — see
     // [`apply_plugin_host_config_to_secrets`]. `plugin_cfg` is final from the project layer
     // onwards, so nothing is missed by asking here.
-    let mut plugin_matched: BTreeSet<String> = BTreeSet::new();
-    apply_plugin_host_config_to_secrets(
-        &mut secrets,
-        &plugin_cfg,
-        &mut plugin_matched,
-        &mut warnings,
-    );
+    let mut plugin_tables = PluginTables::of(&plugin_cfg);
+    apply_plugin_host_config_to_secrets(&mut secrets, &mut plugin_tables, &mut warnings);
     // Capture the declared baseline credentials before the posture clear: an app overlay that
     // opens a filtering posture inherits these (re-judged on its effective posture), even when the
     // baseline posture clears them from the baseline-effective `secrets`.
@@ -3397,8 +3407,7 @@ fn resolve(
     if let Some(source) = &mut distro_auth {
         apply_to_sources(
             std::slice::from_mut(source),
-            &plugin_cfg,
-            &mut plugin_matched,
+            &mut plugin_tables,
             &mut warnings,
         );
     }
@@ -3407,8 +3416,7 @@ fn resolve(
         &mut apps,
         &mut brokers,
         plugins,
-        &plugin_cfg,
-        &mut plugin_matched,
+        &mut plugin_tables,
         &mut warnings,
     );
 
