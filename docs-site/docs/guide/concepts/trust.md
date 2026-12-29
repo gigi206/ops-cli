@@ -206,7 +206,8 @@ A name is a path inside the project that only descends: no absolute path, no `.`
 `..`, no `:` (mise's separator), no pattern, and it ends in `.toml`. A file that resolves
 out of the project through a link is not read, nor is one that takes more than 4096 names
 looked up to reach, through each link met. Up to sixteen files; an entry that breaks one of these
-rules is named in a warning and ignored. The key is read from a project's
+rules is ignored with a warning that names it, and past sixteen such warnings the others are counted.
+The key is read from a project's
 `.sbx.toml` only: the global config, an app profile and a one-shot `--config` say so and
 ignore it, since the files belong to the project and to its approval. Like the fixed
 names, a listed name is looked for in every directory a `mise` walks up from, so a

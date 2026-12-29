@@ -1462,6 +1462,11 @@ fn read_project(
     let Some(bytes) = safety::read_if_present(&path).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
+    // First, so that a file holding more than sbx reads of one is refused before anything is made
+    // of what it lists.
+    let mut dropped = Vec::new();
+    let cfg = schema::parse_project_layer(&bytes, &mut dropped)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
 
     // Fold the sibling mise files and the sops files the config names into the verdict —
     // trust covers every one of them. A present-but-unsafe one is unverifiable, so the project
@@ -1515,14 +1520,10 @@ fn read_project(
         }
     };
 
-    let mut dropped = Vec::new();
-    let parsed = schema::parse_project_layer(&bytes, &mut dropped);
     for d in dropped {
         warnings.push(format!("{}: {d}", path.display()));
     }
-    parsed
-        .map(|cfg| Some((cfg, state, mise_inputs)))
-        .map_err(|e| format!("{}: {e}", path.display()))
+    Ok(Some((cfg, state, mise_inputs)))
 }
 
 /// The project's mise file, the verdict gating it, and its validated bytes, for
@@ -3942,6 +3943,20 @@ mod tests {
         let mut warnings = Vec::new();
         mise_status(dir.path(), None, files, &raw.mise_files, &mut warnings);
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// A project's config that holds more than sbx reads of one is refused before its list of mise
+    /// files is read, which would name entries of a file nothing is made of.
+    #[test]
+    fn a_config_past_the_ceiling_is_refused_before_its_mise_files_are_read() {
+        let _store = isolated_trust_store();
+        let dir = crate::testutil::TmpDir::new();
+        let config = format!("mise_files = [{}]\n", "\"\", ".repeat(6_000));
+        std::fs::write(dir.path().join(PROJECT_CONFIG), config).unwrap();
+        let mut warnings = Vec::new();
+        let why = read_project(dir.path(), &mut warnings).expect_err("refused");
+        assert!(why.contains("more than 5000 keys"), "{why}");
+        assert_eq!(warnings, Vec::<String>::new());
     }
 
     /// A `mise_files` that is not a list of file names is named by the load and adds no file, and

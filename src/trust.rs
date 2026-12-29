@@ -112,7 +112,9 @@ const MAX_MISE_FILE_STEPS: usize = 1 << 12;
 /// directory it walks, as it does the fixed names. So it cannot be absolute, step through `.` or
 /// `..`, hold the `:` that separates mise's list, a pattern mise would not expand, or a control
 /// character; it ends in `.toml`, the one kind of file the list holds, and it is neither the
-/// `.sbx.toml` nor a name already covered. Past [`MAX_DECLARED_MISE_FILES`] the rest is refused.
+/// `.sbx.toml` nor a name already covered. Past [`MAX_DECLARED_MISE_FILES`] the rest is refused, and
+/// past as many refusals the rest is counted: a project's config lists thousands, and each refusal
+/// is a line on the terminal of every command run there.
 pub(crate) fn declared_mise_files(sbx_bytes: &[u8]) -> (Vec<String>, Vec<String>) {
     let Some(value) = std::str::from_utf8(sbx_bytes)
         .ok()
@@ -131,7 +133,7 @@ pub(crate) fn declared_mise_files(sbx_bytes: &[u8]) -> (Vec<String>, Vec<String>
     }) else {
         return (Vec::new(), Vec::new());
     };
-    let (mut names, mut refused) = (Vec::new(), Vec::new());
+    let (mut names, mut refused, mut unnamed) = (Vec::new(), Vec::new(), 0);
     for name in entries {
         let why = mise_file_name_refusal(name).or_else(|| {
             if names.iter().any(|kept| kept == name) {
@@ -143,12 +145,16 @@ pub(crate) fn declared_mise_files(sbx_bytes: &[u8]) -> (Vec<String>, Vec<String>
             }
         });
         match why {
+            Some(_) if refused.len() == MAX_DECLARED_MISE_FILES => unnamed += 1,
             Some(why) => refused.push(format!(
                 "`{MISE_FILES_KEY}` entry `{}` ignored: {why}",
                 crate::diag::visible(name)
             )),
             None => names.push(name.to_string()),
         }
+    }
+    if unnamed > 0 {
+        refused.push(format!("{unnamed} more of its `{MISE_FILES_KEY}` ignored"));
     }
     (names, refused)
 }
@@ -2687,6 +2693,23 @@ mod tests {
             matches!(refused.as_slice(), [line] if line.contains("`f16.toml`")),
             "{refused:?}"
         );
+
+        // Past the first refusals the others are counted, whatever each is refused for.
+        for (refusals, more) in [
+            (16, None),
+            (17, Some("1 more ")),
+            (4_000, Some("3984 more ")),
+        ] {
+            let entries = "\"\", ".repeat(refusals);
+            let (names, refused) = read(&format!("mise_files = [{entries}\"a.toml\"]\n"));
+            assert_eq!(names, ["a.toml"]);
+            let (said, counted) = refused.split_at(16);
+            assert!(said.iter().all(|line| line.contains("only descends")));
+            let counted: Vec<bool> = (counted.iter())
+                .map(|line| more.is_some_and(|more| line.starts_with(more)))
+                .collect();
+            assert_eq!(counted, vec![true; more.iter().len()], "{refusals}");
+        }
     }
 
     /// A file the config adds is part of what its trust covers when it is there and stays in the
