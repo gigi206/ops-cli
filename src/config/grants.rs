@@ -342,7 +342,7 @@ fn absent_from<'a, T: Eq + Hash>(
 }
 
 /// [`absent_from`] for rules, looked up by what they are compared by.
-fn rules_absent_from<'a>(
+pub(super) fn rules_absent_from<'a>(
     rules: &'a [Rule],
     beside: &'a [Rule],
 ) -> impl Iterator<Item = &'a Rule> + use<'a> {

@@ -17,7 +17,7 @@
 //! which amends and which broker is bound is therefore the loader's own decision, never one restated
 //! here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -31,8 +31,8 @@ use super::validate::{
     proc_deny_rules_replaced, replaced_proc_deny_note,
 };
 use super::validate::{
-    deny_covering, deny_rules_replaced, replaced_deny_note, replaced_reserve_note,
-    replaced_settings_note, reservations_replaced,
+    deny_covering, deny_rules_dropped, deny_rules_replaced, replaced_deny_note,
+    replaced_reserve_note, replaced_settings_note, reservations_replaced,
 };
 use super::view::shell_word;
 use super::{
@@ -252,7 +252,7 @@ impl LayersBelow {
         let (added, laid, over) = match (self.shape, &self.global) {
             (ConfigShape::Global, Some(before)) => {
                 let after = load_scoped(directory, Source::Global).network;
-                let added = Added::by(&before.network, after);
+                let added = Added::by(&before.network, &after);
                 let Some(laid) = added.any().then(here).flatten() else {
                     return Vec::new();
                 };
@@ -264,7 +264,7 @@ impl LayersBelow {
                 let after = load_scoped(directory, Source::Global);
                 let added = Added::by(
                     policy_of(before, Some(&name)),
-                    policy_of(&after, Some(&name)).clone(),
+                    policy_of(&after, Some(&name)),
                 );
                 let Some(laid) = added.any().then(here).flatten() else {
                     return Vec::new();
@@ -277,7 +277,7 @@ impl LayersBelow {
                 else {
                     return Vec::new();
                 };
-                let added = Added::by(&before.network, laid.network.clone());
+                let added = Added::by(&before.network, &laid.network);
                 let mut over = with_posture(&laid);
                 over.retain(|app| network_of(now, app.as_deref()).is_none());
                 (added, laid, over)
@@ -418,39 +418,29 @@ impl LayersBelow {
 }
 
 /// The `deny` rules a write added to a posture.
-struct Added {
-    posture: NetworkPolicy,
-    rules: Vec<String>,
-}
+struct Added(Vec<crate::allowlist::Rule>);
 
 impl Added {
-    /// The rules `after` closes a host with that `before` did not hold, as they render.
-    fn by(before: &NetworkPolicy, after: NetworkPolicy) -> Self {
-        let denies = |policy: &NetworkPolicy| match policy {
-            NetworkPolicy::Allowlist(policy) => policy.deny_rules().to_vec(),
-            NetworkPolicy::Isolated | NetworkPolicy::Shared => Vec::new(),
-        };
-        let had = denies(before);
-        let rules = denies(&after)
-            .iter()
-            .filter(|rule| !had.contains(rule))
-            .map(ToString::to_string)
-            .collect();
-        Added {
-            posture: after,
-            rules,
+    /// The rules `after` closes a host with that `before` did not hold.
+    fn by(before: &NetworkPolicy, after: &NetworkPolicy) -> Self {
+        fn denies(policy: &NetworkPolicy) -> &[crate::allowlist::Rule] {
+            match policy {
+                NetworkPolicy::Allowlist(policy) => policy.deny_rules(),
+                NetworkPolicy::Isolated | NetworkPolicy::Shared => &[],
+            }
         }
+        let added = super::grants::rules_absent_from(denies(after), denies(before));
+        Added(added.cloned().collect())
     }
 
     fn any(&self) -> bool {
-        !self.rules.is_empty()
+        !self.0.is_empty()
     }
 
-    /// Those of them `laid`, a posture laid over this one, leaves behind ([`deny_rules_replaced`]).
+    /// Those of them `laid`, a posture laid over the one they were added to, leaves behind, as they
+    /// render ([`deny_rules_replaced`]).
     fn missed_by(&self, laid: &NetworkPolicy) -> Vec<String> {
-        let mut missed = deny_rules_replaced(&self.posture, laid);
-        missed.retain(|rule| self.rules.contains(rule));
-        missed
+        deny_rules_dropped(&self.0, laid)
     }
 }
 
@@ -513,10 +503,15 @@ impl LeftBehind {
     fn beyond(mut self, before: &Self) -> Self {
         self.mode = self.mode.filter(|_| self.mode != before.mode);
         self.settings.retain(|key| !before.settings.contains(key));
-        self.deny.retain(|rule| !before.deny.contains(rule));
-        self.reserve.retain(|rule| !before.reserve.contains(rule));
+        let new = |mut rules: Vec<String>, before: &[String]| {
+            let before: HashSet<&String> = before.iter().collect();
+            rules.retain(|rule| !before.contains(rule));
+            rules
+        };
+        self.deny = new(self.deny, &before.deny);
+        self.reserve = new(self.reserve, &before.reserve);
         self.unread.retain(|key| !before.unread.contains(key));
-        self.execs.0.retain(|rule| !before.execs.0.contains(rule));
+        self.execs.0 = new(self.execs.0, &before.execs.0);
         self
     }
 
@@ -685,5 +680,53 @@ fn directory_of(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `deny` list is as long as the user made it: the rules a write adds to one, those of them a
+    /// posture laid over it misses, and what a table leaves behind that it did not before the write
+    /// are each looked up, whatever order they come in.
+    #[test]
+    fn what_a_write_changes_of_long_lists_is_told_in_a_time_that_follows_them() {
+        const LONG: usize = 20_000;
+        let denying = |numbers: &mut dyn Iterator<Item = usize>| {
+            let rule = |n| crate::allowlist::classify(&format!("h{n}.test")).expect("a rule");
+            let deny = numbers.map(rule).collect();
+            let policy = crate::allowlist::EgressPolicy::new(Vec::new(), deny);
+            NetworkPolicy::Allowlist(Box::new(policy))
+        };
+        let names = |numbers: &mut dyn Iterator<Item = usize>| -> Vec<String> {
+            numbers.map(|n| format!("h{n}.test")).collect()
+        };
+        let before = denying(&mut (2..LONG).rev());
+        let after = denying(&mut (0..LONG));
+        let laid = denying(&mut (1..LONG).rev());
+        let left = |mut numbers: std::ops::Range<usize>| LeftBehind {
+            deny: names(&mut numbers.clone()),
+            reserve: names(&mut numbers.clone()),
+            execs: (names(&mut numbers), None),
+            ..LeftBehind::default()
+        };
+        let had = LeftBehind {
+            deny: names(&mut (1..LONG).rev()),
+            reserve: names(&mut (1..LONG).rev()),
+            execs: (names(&mut (1..LONG).rev()), None),
+            ..LeftBehind::default()
+        };
+        let ((added, missed, more), spent) = crate::testutil::time_of_this_thread(|| {
+            let added = Added::by(&before, &after);
+            let missed = added.missed_by(&laid);
+            (added, missed, left(0..LONG).beyond(&had))
+        });
+        assert_eq!(added.0.len(), 2);
+        assert_eq!(missed, ["https://h0.test"]);
+        assert_eq!(more.deny, ["h0.test"]);
+        assert_eq!(more.reserve, ["h0.test"]);
+        assert_eq!(more.execs.0, ["h0.test"]);
+        assert!(spent < std::time::Duration::from_secs(3), "{spent:?}");
     }
 }

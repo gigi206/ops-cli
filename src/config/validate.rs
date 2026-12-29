@@ -887,16 +887,20 @@ pub(super) fn amends_the_layer_below(field: &NetworkField) -> bool {
 /// it later (a project's mode-less app overlay, a one-shot override) may still add an `allow`
 /// that reaches it, and nothing would then name the rule that closed it.
 pub(super) fn deny_rules_replaced(below: &NetworkPolicy, incoming: &NetworkPolicy) -> Vec<String> {
-    let NetworkPolicy::Allowlist(below) = below else {
-        return Vec::new();
-    };
+    match below {
+        NetworkPolicy::Allowlist(below) => deny_rules_dropped(below.deny_rules(), incoming),
+        NetworkPolicy::Isolated | NetworkPolicy::Shared => Vec::new(),
+    }
+}
+
+/// [`deny_rules_replaced`] for these `rules` of the posture below alone.
+pub(super) fn deny_rules_dropped(rules: &[Rule], incoming: &NetworkPolicy) -> Vec<String> {
     let denied = denied_under(incoming);
     let kept = |rule: &Rule| match incoming {
         NetworkPolicy::Isolated => true,
         NetworkPolicy::Shared | NetworkPolicy::Allowlist(_) => denied.covers(rule),
     };
-    below
-        .deny_rules()
+    rules
         .iter()
         .filter(|rule| !rule.builtin && !kept(rule))
         .map(ToString::to_string)
