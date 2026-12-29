@@ -1273,7 +1273,7 @@ fn fs_test(args: &[OsString]) -> ExitCode {
         Some((field, m)) if m.path == path => {
             outln!(
                 "  {dim}by `[fs] {field}` entry `{}`{r}",
-                m.pattern,
+                m.shown_entry(),
                 dim = pal.dim
             );
         }
@@ -1289,7 +1289,7 @@ fn fs_test(args: &[OsString]) -> ExitCode {
             };
             outln!(
                 "  {dim}by `[fs] {field}` entry `{}`, which {verb} `{}` above it{r}",
-                m.pattern,
+                m.shown_entry(),
                 shown(&m.path),
                 dim = pal.dim
             )

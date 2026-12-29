@@ -159,6 +159,13 @@ pub(crate) struct Masked {
     pub(crate) builtin: bool,
 }
 
+impl Masked {
+    /// The entry that matched, as a message quotes it ([`shown_entry`]).
+    pub(crate) fn shown_entry(&self) -> String {
+        shown_entry(&self.pattern)
+    }
+}
+
 /// The project paths a launch will close, expanded from a policy against the project on disk.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Expanded {
@@ -932,7 +939,7 @@ fn drop_covered(
                     format!(
                         "`[fs] {field}` entry `{}` is already covered by a `[fs] deny` entry above \
                      it, which closes the whole path — this one adds nothing and is dropped",
-                        m.pattern
+                        m.shown_entry()
                     )
                 },
             );
@@ -5378,7 +5385,8 @@ fn unreadable_refusal(verb: &str, path: &Path, e: &std::io::Error) -> String {
         "cannot {verb} `{}` ({e}) — an entry that cannot be resolved is refused rather than \
          reported as matching nothing, because an unreadable path and one hidden to defeat the \
          mask are the same answer from here",
-        visible_path(path)
+        // No path the kernel takes is cut, and an entry may name one it does not.
+        super::lens::cut(&visible_path(path), libc::PATH_MAX as usize)
     )
 }
 
@@ -5397,6 +5405,15 @@ fn git_unreadable(verb: &str, path: &Path, e: &std::io::Error) -> String {
 /// How many entries of a list one warning is given for, each on a line of its own, before the
 /// others are counted ([`Told`]).
 const ENTRIES_NAMED: usize = 5;
+
+/// The most characters of an entry a message quotes ([`shown_entry`]).
+const ENTRY_SHOWN: usize = 256;
+
+/// `entry` as a message quotes it: its start alone when it is long. A project's config is held to a
+/// size and its entries are not, and one of them quoted whole would put a megabyte on the terminal.
+fn shown_entry(entry: &str) -> String {
+    super::lens::cut(entry, ENTRY_SHOWN)
+}
 
 /// How many paths a warning names before it counts the rest ([`named_paths`]).
 const PATHS_NAMED: usize = 4;
@@ -5826,9 +5843,10 @@ fn resolve_list(
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut told = Told::of(field);
     for entry in entries {
+        let shown = shown_entry(entry);
         let costly = || {
             format!(
-                "`[fs] {field}` entry `{entry}`: the `[fs]` entries take more work to resolve than \
+                "`[fs] {field}` entry `{shown}`: the `[fs]` entries take more work to resolve than \
                  sbx spends on them, this one being where it stops: too many wildcards over a \
                  directory of many names, too long or matching too many paths, in too deep a \
                  directory, or reached through too many symbolic links. Name the directory instead of its files: one entry \
@@ -5863,7 +5881,7 @@ fn resolve_list(
                 Err(Unmatched::Unread(e)) => {
                     refused.get_or_insert_with(|| {
                         format!(
-                            "`[fs] {field}` entry `{entry}`: {}",
+                            "`[fs] {field}` entry `{shown}`: {}",
                             unreadable_refusal("list", &dir, &e)
                         )
                     });
@@ -5882,7 +5900,7 @@ fn resolve_list(
                     many => (format!("{many} names that are"), "them", "those paths stay"),
                 };
                 format!(
-                    "`[fs] {field}` entry `{entry}`: {names} not valid UTF-8 cannot be matched \
+                    "`[fs] {field}` entry `{shown}`: {names} not valid UTF-8 cannot be matched \
                      against the pattern — if the entry meant to close {them}, {stay} open to the \
                      cage: {}",
                     named_paths(root, &found.first, found.unjudged)
@@ -5915,7 +5933,7 @@ fn resolve_list(
                 Fact::Unseen(e) => {
                     refused.get_or_insert_with(|| {
                         format!(
-                            "`[fs] {field}` entry `{entry}`: {}",
+                            "`[fs] {field}` entry `{shown}`: {}",
                             unreadable_refusal("look at", &candidate, e)
                         )
                     });
@@ -5950,7 +5968,7 @@ fn resolve_list(
                     }
                 }
                 Err(NotMasked::Refuse(reason)) => {
-                    refused.get_or_insert(format!("`[fs] {field}` entry `{entry}`: {reason}"));
+                    refused.get_or_insert(format!("`[fs] {field}` entry `{shown}`: {reason}"));
                     unresolvable = true;
                 }
             }
@@ -5958,10 +5976,10 @@ fn resolve_list(
         for (others, paths, first) in left {
             told.tell(others, || match paths {
                 1 => format!(
-                    "`[fs] {field}` entry `{entry}`: {first} — that path stays open to the cage"
+                    "`[fs] {field}` entry `{shown}`: {first} — that path stays open to the cage"
                 ),
                 many => format!(
-                    "`[fs] {field}` entry `{entry}`: {many} paths stay open to the cage in the \
+                    "`[fs] {field}` entry `{shown}`: {many} paths stay open to the cage in the \
                      same way, of which the first: {first}"
                 ),
             });
@@ -5975,7 +5993,7 @@ fn resolve_list(
         if matched == 0 && !unresolvable {
             told.tell("matching nothing in this project", || {
                 format!(
-                    "`[fs] {field}` entry `{entry}` matches nothing in this project — nothing is \
+                    "`[fs] {field}` entry `{shown}` matches nothing in this project — nothing is \
                      closed by it"
                 )
             });
@@ -6125,6 +6143,7 @@ fn guard_hard_links(root: &Path, masked: &[Masked], field: &str, warnings: &mut 
     }
     let mut told = Told::of(field);
     for (pattern, names, paths) in linked {
+        let pattern = shown_entry(pattern);
         told.tell("covering a file that has hard links", || match paths[..] {
             [_] => format!(
                 "`[fs] {field}` covers `{pattern}`, which has {names} hard links — the mask covers \
@@ -6241,7 +6260,7 @@ fn respelled_refusal(
         "`[fs] {field}` entry `{}`: the disk `{}` is on also finds it as `{}`, \
          {RESPELLED_DISK}, and a mount holds one spelling: the cage would {could} it under the \
          other. Put the project on a disk of this Linux system{instead}",
-        m.pattern,
+        m.shown_entry(),
         m.path.display(),
         other.display()
     ))
@@ -6295,6 +6314,7 @@ fn guard_links(
         told.tell(
             "reached through a symbolic link that nothing holds in place",
             || {
+                let entry = shown_entry(entry);
                 format!(
                     "`[fs] {field}` entry `{entry}`: `{link}` is reached through a symbolic link \
                      that nothing holds in place: the cage can {so}: `{target}`{others}"
@@ -6379,7 +6399,7 @@ fn guard_git_tracked(root: &Path, repo: &GitRepo, denied: &[Masked], warnings: &
                          removal, until you run `git --literal-pathspecs ls-files -z -- {path} | \
                          xargs -0 git update-index --skip-worktree` in this project: they stay \
                          closed and git leaves them alone",
-                        m.pattern
+                        m.shown_entry()
                     )
                 });
             }
@@ -6391,7 +6411,7 @@ fn guard_git_tracked(root: &Path, repo: &GitRepo, denied: &[Masked], warnings: &
                      fails, not just one touching it, until you run `git update-index \
                      --skip-worktree {path}` in this project: the file stays closed and commits \
                      succeed",
-                    m.pattern
+                    m.shown_entry()
                 )
             });
         }
@@ -7928,6 +7948,103 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A message quotes the start of an entry, not the megabyte a project's config may give it,
+    /// whether it warns or refuses, and a path no longer than one the kernel takes.
+    #[test]
+    fn a_message_quotes_the_start_of_a_long_entry() {
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        let said = |entry: &str, left: u64| {
+            let mut looked = Looked {
+                work: Work(FS_WORK_MAX - left),
+                ..Looked::default()
+            };
+            let policy = policy(&[entry], &[]);
+            let e = expand_against(&root, &policy, &[], None, |_| Vec::new(), &mut looked);
+            e.refused
+                .or(e.warnings.first().cloned())
+                .expect("a message")
+        };
+        let long = "z".repeat(100_000);
+        let star = format!("*{long}");
+        for (entry, left, what) in [
+            (&long, FS_WORK_MAX, "cannot look at"),
+            (&star, FS_WORK_MAX, "matches nothing"),
+            (&star, 0, "take more work"),
+        ] {
+            let message = said(entry, left);
+            assert!(message.contains(what), "{what}");
+            let bytes = message.len();
+            assert!(bytes < 2 * libc::PATH_MAX as usize, "{what}: {bytes}");
+            assert!(message.contains("zz…`"), "{what}");
+        }
+        let short = "z".repeat(ENTRY_SHOWN);
+        assert!(said(&short, FS_WORK_MAX).contains(&format!("entry `{short}`")));
+    }
+
+    /// So do the messages about what an entry covers: what another one closes already, what is
+    /// reached through a link, bears a second name or is tracked by git, and a disk that finds the
+    /// path under another spelling.
+    #[test]
+    fn a_message_about_a_mask_quotes_the_start_of_a_long_entry() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping the messages about a mask: no git on this host");
+            return;
+        };
+        let root = root.canonicalize().unwrap();
+        for dir in ["shut", "open"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("a"), "").unwrap();
+        }
+        std::fs::hard_link(root.join("open/a"), root.join("open/second")).unwrap();
+        std::os::unix::fs::symlink("../shut/a", root.join("open/b")).unwrap();
+        std::fs::create_dir(root.join("open/c")).unwrap();
+        std::fs::write(root.join("open/c/tracked"), "").unwrap();
+        assert!(git(&git_args!["add", "."]));
+        let any = |of: &str| format!("[{}]", of.repeat(5_000));
+        let said = |deny: &[&str], readonly: &[&str]| {
+            let e = expand(&root, &policy(deny, readonly), &[], None);
+            assert_eq!(e.refused, None);
+            e.warnings
+        };
+        let covered = format!("shut/{}", any("a"));
+        let open = format!("open/{}", any("abc"));
+        let warnings = [
+            said(&["shut", &covered], &[&covered]),
+            said(&[&open], &[&open]),
+        ]
+        .concat();
+        for what in [
+            "`[fs] deny` entry `shut/[aa",
+            "`[fs] readonly` entry `shut/[aa",
+            "through a symbolic link",
+            "hard links",
+            "closes a file git tracks",
+            "closes a directory git tracks",
+        ] {
+            // `shut` is one git tracks files in too.
+            let told: Vec<&String> = (warnings.iter())
+                .filter(|w| w.contains(what) && !w.contains("`shut`"))
+                .collect();
+            assert!(!told.is_empty(), "{what}: {warnings:#?}");
+            for w in told {
+                assert!(w.contains("…`") && w.len() < 2_000, "{what}: {}", w.len());
+            }
+        }
+        let long = Expanded {
+            denied: vec![Masked {
+                pattern: any("f"),
+                ..at("/p/f", false, false)
+            }],
+            ..Expanded::default()
+        };
+        let why = on_a_shared_disk(long, &["/p/f"], &[])
+            .refused
+            .expect("refused");
+        assert!(why.contains("…`") && why.len() < 2_000, "{}", why.len());
     }
 
     /// A directory that cannot be read answers every entry naming it the way it answered the first:

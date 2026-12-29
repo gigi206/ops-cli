@@ -2455,6 +2455,23 @@ fn test_fs_reports_what_the_masks_would_do_to_each_shape() {
     assert!(open.contains("OPEN"), "{open}");
 }
 
+/// The verdict quotes the start of the entry it comes from, whether it names the path itself or a
+/// directory above it: a project's config holds an entry of any length.
+#[test]
+fn test_fs_quotes_the_start_of_a_long_entry() {
+    let p = masked_project();
+    let any = |of: &str| format!("[{}]*", of.repeat(5_000));
+    let entries = format!("\"{}\", \"certs/{}\"", any("s"), any("c"));
+    p.write_project(&format!("[fs]\ndeny = [{entries}]\n"));
+    for path in ["secrets/token", "certs/client.pem"] {
+        let out = p.run(&["test", "fs", path]);
+        assert!(out.status.success(), "{:?}", out.status);
+        let body = String::from_utf8_lossy(&out.stdout);
+        assert!(body.contains("DENIED") && body.contains("…`"), "{path}");
+        assert!(body.len() < 2_000, "{path}: {}", body.len());
+    }
+}
+
 /// The project config is read-only in the cage without a `[fs]` line saying so, and the tester
 /// says who protects it rather than pointing at an entry that is in no config.
 #[test]
