@@ -78,6 +78,33 @@ const MASK_WARN: usize = 64;
 /// the linked worktrees it reads.
 pub(crate) const MASK_MAX: usize = 256;
 
+/// How much work the `[fs]` entries cost a launch at most, those of every list together
+/// ([`Work`]). It is counted in comparisons of one byte of a pattern with one byte of a name, the
+/// rest in what it costs beside one. A project nobody has approved chooses the entries, the names
+/// they are compared with, the depth of the directories that hold both and what the links on the way
+/// lead to.
+const FS_WORK_MAX: u64 = 1 << 31;
+
+/// What a name compared with a pattern costs beside the comparison of their bytes.
+const FS_NAME_WORK: u64 = 32;
+
+/// What a path an entry matches costs to keep, beside its length.
+const FS_MATCH_WORK: u64 = 1 << 12;
+
+/// What a path looked at costs, beside the resolution of it.
+const FS_LOOK_WORK: u64 = 1 << 15;
+
+/// What each name costs that the resolution of a path goes through ([`Work::walk`]).
+const FS_STEP_WORK: u64 = 1 << 11;
+
+/// What it costs besides for each byte of the path down to it: the kernel goes through all that is
+/// above a name again to read whether that name is a link.
+const FS_STEP_BYTE_WORK: u64 = 32;
+
+/// What a link costs besides that the resolution follows, whose target is as long as the kernel
+/// takes.
+const FS_LINK_WORK: u64 = 1 << 17;
+
 /// How many looks a launch takes in all at the paths the host's git reads, those its configuration
 /// names and those its own files name, for every repository counted together ([`git_look`]). A path
 /// is walked one name at a time, each link it meets followed, whether or not anything is there, and
@@ -5375,6 +5402,8 @@ struct Looked {
     /// How many of the entries still to resolve name each directory, by the path it is filed
     /// under ([`Looked::expect`]).
     wanted: HashMap<PathBuf, usize>,
+    /// What the entries have cost so far.
+    work: Work,
     /// The directory reads, counted for the tests that pin one read per directory.
     #[cfg(test)]
     reads: usize,
@@ -5425,28 +5454,98 @@ enum Resolution {
 /// looking at it found when that is already known, and the paths whose name cannot be matched.
 type Matched = (Vec<(PathBuf, Option<Rc<Fact>>)>, Vec<PathBuf>);
 
+/// Why [`Looked::matches`] does not say what a pattern matches in a directory.
+#[derive(Debug)]
+enum Unmatched {
+    /// The directory cannot be read.
+    Unread(Rc<io::Error>),
+    /// The entries cost more than a launch spends on them.
+    Costly(Costly),
+}
+
+impl From<Costly> for Unmatched {
+    fn from(costly: Costly) -> Self {
+        Unmatched::Costly(costly)
+    }
+}
+
+/// The entries cost more than a launch spends on them ([`FS_WORK_MAX`]).
+#[derive(Debug)]
+struct Costly;
+
+/// What the `[fs]` entries have cost an expansion, held to [`FS_WORK_MAX`]: each part of the work is
+/// counted before it is done, and past the ceiling none is done any more.
+#[derive(Default)]
+struct Work(u64);
+
+impl Work {
+    fn spend(&mut self, work: u64) -> Result<(), Costly> {
+        self.0 = self.0.saturating_add(work);
+        if self.0 <= FS_WORK_MAX {
+            Ok(())
+        } else {
+            Err(Costly)
+        }
+    }
+
+    /// Whether `name` matches `pattern` ([`matches_component`], whose work their lengths bound).
+    fn compare(&mut self, pattern: &str, name: &str) -> Result<bool, Costly> {
+        self.spend(FS_NAME_WORK + pattern.len() as u64 * name.len() as u64)?;
+        Ok(matches_component(pattern, name))
+    }
+
+    /// Keep `path`, which an entry matches.
+    fn keep(&mut self, path: PathBuf) -> Result<PathBuf, Costly> {
+        self.spend(FS_MATCH_WORK + 16 * path.as_os_str().len() as u64)?;
+        Ok(path)
+    }
+
+    /// Resolve `path`, for what `resolve` makes of it, once each name the resolution goes through
+    /// is counted, those the links on the way name included: a path of a few bytes may lead through
+    /// as many links as the kernel follows, each naming thousands of directories.
+    fn walk<T>(&mut self, path: &Path, resolve: impl FnOnce(&Path) -> T) -> Result<T, Costly> {
+        let mut counted = Ok(());
+        // Where the walk ends is not read: `resolve` asks the kernel, which also says why a path
+        // leads nowhere.
+        let _ = crate::trust::resolution_walk(path, |at, link| {
+            let link = if link { FS_LINK_WORK } else { 0 };
+            let bytes = at.as_os_str().len() as u64;
+            counted = self.spend(FS_STEP_WORK + FS_STEP_BYTE_WORK * bytes + link);
+            counted.is_err()
+        });
+        counted.map(|()| resolve(path))
+    }
+
+    /// [`look`] at `candidate`.
+    fn look(&mut self, root: &Path, candidate: &Path) -> Result<Fact, Costly> {
+        self.spend(FS_LOOK_WORK)?;
+        self.walk(candidate, |candidate| look(root, candidate))
+    }
+}
+
 impl Looked {
     /// Count the directories `entries` name, for [`Looked::matches`] to keep each listing exactly
-    /// as long as an entry still needs it.
+    /// as long as an entry still needs it. Past what the entries may cost it stops: the first of
+    /// them to be resolved refuses the launch.
     fn expect(&mut self, root: &Path, entries: &[String]) {
         for entry in entries {
             if let Some((dir, _)) = wildcard_dir(root, entry) {
-                *self.wanted.entry(dir_key(&dir)).or_default() += 1;
+                let Ok(key) = self.work.walk(&dir, dir_key) else {
+                    return;
+                };
+                *self.wanted.entry(key).or_default() += 1;
             }
         }
     }
 
     /// The paths of `dir` whose name matches `pattern`, and, apart from them, the paths whose name
-    /// cannot be matched at all; or why `dir` cannot be read. Both lists are in path order, so the
-    /// warnings a launch prints never depend on the order the kernel handed the directory back. The
-    /// paths are spelled from `dir` as given, so a message names what the entry wrote.
-    fn matches(
-        &mut self,
-        root: &Path,
-        dir: &Path,
-        pattern: &str,
-    ) -> Result<Matched, Rc<io::Error>> {
-        let key = dir_key(dir);
+    /// cannot be matched at all; or why it does not say ([`Unmatched`]). Both lists are in path
+    /// order, so the warnings a launch prints never depend on the order the kernel handed the
+    /// directory back. The paths are spelled from `dir` as given, so a message names what the entry
+    /// wrote.
+    fn matches(&mut self, root: &Path, dir: &Path, pattern: &str) -> Result<Matched, Unmatched> {
+        use std::collections::hash_map::Entry;
+        let key = self.work.walk(dir, dir_key)?;
         let left = self.wanted.get_mut(&key).map_or(0, |n| {
             *n = n.saturating_sub(1);
             *n
@@ -5456,7 +5555,7 @@ impl Looked {
             {
                 self.reads += 1;
             }
-            return stream(dir, pattern).map_err(Rc::new);
+            return stream(dir, pattern, &mut self.work);
         }
         let listing = self.dirs.entry(key.clone()).or_insert_with(|| {
             #[cfg(test)]
@@ -5467,20 +5566,26 @@ impl Looked {
             read_listing(&key).map_err(Rc::new)
         });
         let found = match listing {
-            Err(e) => Err(Rc::clone(e)),
+            Err(e) => Err(Unmatched::Unread(Rc::clone(e))),
             Ok(listing) => {
                 let mut hits = Vec::new();
                 for (i, name) in listing.names.iter().enumerate() {
-                    if matches_component(pattern, name) {
-                        let fact = listing.facts.entry(i).or_insert_with(|| {
+                    if !self.work.compare(pattern, name)? {
+                        continue;
+                    }
+                    let path = self.work.keep(dir.join(name))?;
+                    let fact = match listing.facts.entry(i) {
+                        Entry::Occupied(known) => Rc::clone(known.get()),
+                        Entry::Vacant(unknown) => {
                             #[cfg(test)]
                             {
                                 self.looks += 1;
                             }
-                            Rc::new(look(root, &key.join(name)))
-                        });
-                        hits.push((dir.join(name), Some(Rc::clone(fact))));
-                    }
+                            let fact = self.work.look(root, &key.join(name))?;
+                            Rc::clone(unknown.insert(Rc::new(fact)))
+                        }
+                    };
+                    hits.push((path, Some(fact)));
                 }
                 let unjudged = listing.unjudged.iter().map(|n| dir.join(n)).collect();
                 Ok((hits, unjudged))
@@ -5519,14 +5624,17 @@ fn dir_key(dir: &Path) -> PathBuf {
 /// never match any pattern, so folding it into "did not match" would turn a path the entry could
 /// not cover into one it deliberately left out. The caller warns about each, which is the whole
 /// difference between a mask with a known gap and a mask that reports success it did not achieve.
-fn stream(dir: &Path, pattern: &str) -> io::Result<Matched> {
+fn stream(dir: &Path, pattern: &str, work: &mut Work) -> Result<Matched, Unmatched> {
+    let unread = |e: io::Error| Unmatched::Unread(Rc::new(e));
     let (mut hits, mut unjudged) = (Vec::new(), Vec::new());
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        match name.to_str() {
-            Some(n) if matches_component(pattern, n) => hits.push((entry.path(), None)),
-            Some(_) => {}
+    for entry in std::fs::read_dir(dir).map_err(unread)? {
+        let entry = entry.map_err(unread)?;
+        match entry.file_name().to_str() {
+            Some(name) => {
+                if work.compare(pattern, name)? {
+                    hits.push((work.keep(entry.path())?, None));
+                }
+            }
             None => unjudged.push(entry.path()),
         }
     }
@@ -5581,6 +5689,10 @@ struct Links {
 /// Resolve one list of entries into the paths it covers, warning on each entry that yields none and
 /// on each candidate the matcher could not judge. `looked` holds what the expansion has already
 /// read, shared by every list it resolves. The paths reached through a link are noted in `links`.
+///
+/// Entries that cost more than a launch spends on them ([`FS_WORK_MAX`]) refuse it, and cover
+/// nothing: what some of them closed before the work ran out is not what the list asks for, and
+/// the mount budget would refuse in words of its own what was refused for this.
 fn resolve_list(
     root: &Path,
     entries: &[String],
@@ -5595,6 +5707,15 @@ fn resolve_list(
     // through every path before each one.
     let mut seen: HashSet<PathBuf> = HashSet::new();
     for entry in entries {
+        let costly = || {
+            format!(
+                "`[fs] {field}` entry `{entry}`: the `[fs]` entries take more work to resolve than \
+                 sbx spends on them, this one being where it stops: too many wildcards over a \
+                 directory of many names, too long or matching too many paths, in too deep a \
+                 directory, or reached through too many symbolic links. Name the directory instead of its files: one entry \
+                 closes it, at constant cost"
+            )
+        };
         let dir_only = entry.ends_with('/');
         let mut through: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut unresolvable = false;
@@ -5605,10 +5726,14 @@ fn resolve_list(
             ),
             Some((dir, pattern)) => match looked.matches(root, &dir, pattern) {
                 Ok(found) => found,
+                Err(Unmatched::Costly(Costly)) => {
+                    refused.get_or_insert_with(costly);
+                    return Vec::new();
+                }
                 // A directory that is not there covers nothing, and neither does a pattern under a
                 // path that is a file: both are entries their author can read and correct, and the
                 // "matches nothing" warning below is what says so.
-                Err(e)
+                Err(Unmatched::Unread(e))
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
@@ -5616,7 +5741,7 @@ fn resolve_list(
                 {
                     (Vec::new(), Vec::new())
                 }
-                Err(e) => {
+                Err(Unmatched::Unread(e)) => {
                     refused.get_or_insert_with(|| {
                         format!(
                             "`[fs] {field}` entry `{entry}`: {}",
@@ -5645,7 +5770,11 @@ fn resolve_list(
             let fact = match &shared {
                 Some(fact) => &**fact,
                 None => {
-                    looked_here = look(root, &candidate);
+                    let Ok(found) = looked.work.look(root, &candidate) else {
+                        refused.get_or_insert_with(costly);
+                        return Vec::new();
+                    };
+                    looked_here = found;
                     &looked_here
                 }
             };
@@ -7442,6 +7571,163 @@ mod tests {
             "{:?}",
             looked.dirs.keys().collect::<Vec<_>>()
         );
+    }
+
+    /// What the `[fs]` entries cost is counted, whichever way a directory is read: each name an entry
+    /// is compared with, each path it matches, and the resolution of the directories it names and
+    /// of the paths, which their depth and the links on the way decide. Each row is a policy with
+    /// the work it takes.
+    #[test]
+    fn what_the_entries_cost_is_counted() {
+        let tmp = TmpDir::new();
+        let root = tmp.path().canonicalize().unwrap().join("p");
+        let deep = ["d"; 60].join("/");
+        std::fs::create_dir_all(root.join(&deep)).unwrap();
+        for i in 0..10 {
+            std::fs::write(root.join(format!("name{i}")), "").unwrap();
+            std::fs::write(root.join(&deep).join(format!("name{i}")), "").unwrap();
+        }
+        // Two links, each of which goes down the directories to come back up, and one to a
+        // directory.
+        let round = format!("{deep}/{}", "../".repeat(60));
+        std::os::unix::fs::symlink(format!("{round}second"), root.join("first")).unwrap();
+        std::os::unix::fs::symlink(format!("{round}name1"), root.join("second")).unwrap();
+        std::os::unix::fs::symlink(&deep, root.join("there")).unwrap();
+        let work = |deny: &[&str]| {
+            let mut looked = Looked::default();
+            let e = expand_against(
+                &root,
+                &policy(deny, &[]),
+                &[],
+                None,
+                |_| Vec::new(),
+                &mut looked,
+            );
+            assert_eq!(e.refused, None, "{deny:?}");
+            looked.work.0
+        };
+        // What each name down to a path costs, from the root of the filesystem and from the project.
+        let steps = |path: &Path| {
+            path.ancestors()
+                .filter(|at| at.parent().is_some())
+                .map(|at| FS_STEP_WORK + FS_STEP_BYTE_WORK * at.as_os_str().len() as u64)
+                .sum::<u64>()
+        };
+        let walk = |path: &str| steps(&root.join(path));
+        let below = |path: &str| walk(path) - steps(&root);
+        // A pattern set against the ten names of a directory, and against what the project holds
+        // beside them.
+        let compared = |pattern: &str, bytes: usize, names: u64| {
+            names * FS_NAME_WORK + (pattern.len() * bytes) as u64
+        };
+        let in_deep = |pattern: &str| compared(pattern, 50, 10);
+        let beside = "d".len() + "first".len() + "second".len() + "there".len();
+        let in_root = |pattern: &str| compared(pattern, 50 + beside, 14);
+        // The ten paths one matches, kept, and looked at.
+        let kept =
+            |path: &str| 10 * (FS_MATCH_WORK + 16 * root.join(path).as_os_str().len() as u64);
+        let looked = |path: &str| FS_LOOK_WORK + walk(path);
+        let top = steps(&root);
+        let long = format!("*{}", "z".repeat(200));
+        let deep_none = format!("{deep}/*z");
+        let deep_all = format!("{deep}/name?");
+        let deep_one = format!("{deep}/name1");
+        // A directory is resolved when the entries are counted, and when each is resolved.
+        for (deny, takes) in [
+            (&["name1"][..], looked("name1")),
+            (&[&deep_one], looked(&deep_one)),
+            (&[&long], 2 * top + in_root(&long)),
+            (&[&long, "*y"], 4 * top + in_root(&long) + in_root("*y")),
+            (
+                &["name?"],
+                2 * top + in_root("name?") + kept("name1") + 10 * looked("name1"),
+            ),
+            (
+                &["name?", "name*"],
+                4 * top + 2 * (in_root("name?") + kept("name1")) + 10 * looked("name1"),
+            ),
+            (&[&deep_none], 2 * walk(&deep) + in_deep("*z")),
+            (
+                &[&deep_all],
+                2 * walk(&deep) + in_deep("name?") + kept(&deep_one) + 10 * looked(&deep_one),
+            ),
+            // What the links lead through, for a path and for a directory.
+            (
+                &["first"],
+                looked("first")
+                    + 2 * (FS_LINK_WORK + below(&deep))
+                    + below("second")
+                    + below("name1"),
+            ),
+            (
+                &["there/*z"],
+                2 * (walk("there") + FS_LINK_WORK + below(&deep)) + in_deep("*z"),
+            ),
+        ] {
+            assert_eq!(work(deny), takes, "{deny:?}");
+        }
+
+        // A long list of wildcards of 20 bytes over a directory of many names of 40, which the
+        // guide gives as well within the ceiling.
+        let (entries, names) = (100, 10_000);
+        assert!(entries * names * (FS_NAME_WORK + 20 * 40) < FS_WORK_MAX / 2);
+    }
+
+    /// Entries that cost more than a launch spends on them refuse it, naming the entry, wherever the
+    /// work runs out: comparing the names of a directory one entry names or several do, keeping a
+    /// path or looking at it, resolving a directory. Nothing more is done from there. At the
+    /// ceiling itself the launch goes on.
+    #[test]
+    fn entries_that_cost_more_than_a_launch_spends_refuse_it() {
+        let tmp = TmpDir::new();
+        let root = tmp.path().canonicalize().unwrap().join("p");
+        let deep = "d/".repeat(60);
+        std::fs::create_dir_all(root.join(&deep)).unwrap();
+        std::fs::write(root.join("name"), "").unwrap();
+        std::fs::write(root.join("other"), "").unwrap();
+        std::fs::write(root.join(&deep).join("name"), "").unwrap();
+        let run = |deny: &[&str], left: Option<u64>| {
+            let mut looked = Looked {
+                work: Work(left.map_or(0, |left| FS_WORK_MAX - left)),
+                ..Looked::default()
+            };
+            let policy = policy(deny, &[]);
+            let e = expand_against(&root, &policy, &[], None, |_| Vec::new(), &mut looked);
+            (e, looked.work.0)
+        };
+        std::os::unix::fs::symlink(format!("{deep}name"), root.join("link")).unwrap();
+        let deep_star = format!("{deep}n*");
+        let deep_name = format!("{deep}name");
+        for deny in [
+            &["n*"][..],
+            &["n*", "na*"],
+            &["name", "other"],
+            &[&deep_star],
+            &[&deep_star, &deep_star],
+            &[&deep_name],
+            &["link"],
+        ] {
+            let (e, whole) = run(deny, None);
+            assert_eq!(e.refused, None, "{deny:?}");
+            assert_eq!(run(deny, Some(whole)).0.refused, None, "{deny:?}");
+            // Every place it can run out at, a twentieth of the work apart, and the last.
+            for left in (0..20).map(|i| whole * i / 20).chain([whole - 1]) {
+                let (e, spent) = run(deny, Some(left));
+                // One step past it where the entries are counted, and one where they are resolved.
+                let step = FS_LINK_WORK + (1 << 14);
+                assert!(
+                    spent - FS_WORK_MAX <= 2 * step,
+                    "{deny:?}, {left} left: {spent}"
+                );
+                let why = e.refused.unwrap_or_else(|| panic!("{deny:?}, {left} left"));
+                assert!(e.denied.is_empty(), "{deny:?}, {left} left: {:?}", e.denied);
+                assert!(
+                    why.contains("take more work to resolve")
+                        && deny.iter().any(|entry| why.contains(&format!("`{entry}`"))),
+                    "{deny:?}, {left} left: {why}"
+                );
+            }
+        }
     }
 
     /// A directory that cannot be read answers every entry naming it the way it answered the first:

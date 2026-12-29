@@ -675,6 +675,14 @@ entry naming a directory closes it whatever it contains, at constant cost. Past 
 the masks and the directories held in place above them, `sbx` says so; past 256 it refuses
 the launch rather than quietly dropping the tail.
 
+What the entries cost to resolve is bounded too, since a project you have not approved chooses
+them: comparing each wildcard with every name in its directory, and following each path it matches,
+through the symbolic links on the way. The cost grows with the length of the wildcards and of the
+names. 100 wildcards over a directory of 10,000 files stay well within it. Thousands of long ones,
+one that matches tens of thousands of files, or thousands of paths at the bottom of hundreds of
+nested directories or at the end of long chains of links, **refuse the launch**, naming the entry
+it stopped at. Naming the directory is the answer there as well.
+
 ## `scan`: closing a file by what it holds
 
 `deny` needs you to know the path. `scan` does not: it names the **shapes a credential takes**,
