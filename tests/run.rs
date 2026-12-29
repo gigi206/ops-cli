@@ -2642,10 +2642,12 @@ fn the_quota_probe_reads_the_budget_that_governs_a_tool_install() {
 }
 
 /// Whether the public `grpcb.in` gRPC test server is reachable — the HTTP/2 secret e2e depends on it
-/// (an external service), so an outage skips that test rather than reddening the suite.
+/// (an external service), so an outage skips that test rather than reddening the suite. The port is
+/// the one the server's own page gives for gRPC over TLS: on any other, the test would skip as it
+/// does for an outage, however well the server answers.
 fn grpcb_in_reachable() -> bool {
     use std::net::ToSocketAddrs;
-    let Ok(mut addrs) = ("grpcb.in", 9001).to_socket_addrs() else {
+    let Ok(mut addrs) = ("grpcb.in", 443).to_socket_addrs() else {
         return false;
     };
     addrs.any(|addr| {
@@ -5345,9 +5347,9 @@ fn a_secret_is_injected_masked_and_stripped_on_the_http2_grpc_path() {
     std::fs::write(
         project.path().join(".sbx.toml"),
         "[packages]\ngrpcurl = \"nix:grpcurl\"\n\n\
-         [network]\nmode = \"deny\"\nallow = [\"{POST} grpcb.in:9001\"]\n\
-         http2 = [\"grpcb.in:9001\"]\n\n\
-         [secret.\"grpcb.in:9001\"]\nfrom = \"env://SBX_E2E_SECRET\"\n\
+         [network]\nmode = \"deny\"\nallow = [\"{POST} grpcb.in:443\"]\n\
+         http2 = [\"grpcb.in:443\"]\n\n\
+         [secret.\"grpcb.in:443\"]\nfrom = \"env://SBX_E2E_SECRET\"\n\
          header = \"x-sbx-test\"\ntype = \"raw\"\n",
     )
     .unwrap();
@@ -5362,7 +5364,7 @@ fn a_secret_is_injected_masked_and_stripped_on_the_http2_grpc_path() {
     );
     need_reachable!(
         grpcb_in_reachable(),
-        "skipping h2 grpc secret e2e: grpcb.in is unreachable"
+        "skipping h2 grpc secret e2e: grpcb.in:443 is unreachable"
     );
 
     let trusted = sbx_in(
@@ -5384,7 +5386,7 @@ fn a_secret_is_injected_masked_and_stripped_on_the_http2_grpc_path() {
             "grpcurl",
             "-H",
             &format!("x-sbx-test: {decoy}"),
-            "grpcb.in:9001",
+            "grpcb.in:443",
             "grpcbin.GRPCBin/HeadersUnary",
         ])
         .current_dir(project.path())
