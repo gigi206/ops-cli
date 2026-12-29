@@ -102,7 +102,10 @@ fn check(cwd: &Path, strict: bool) -> Report {
             TrustState::Changed => "changed",
         }),
     });
-    let (errors, warnings) = findings(&resolved, config::unloaded_profiles(&resolved));
+    let (errors, warnings) = {
+        let unloaded = config::unloaded_profiles(&resolved);
+        findings(resolved, unloaded)
+    };
     Report {
         ok: errors.is_empty() && !(strict && !warnings.is_empty()),
         project,
@@ -113,7 +116,7 @@ fn check(cwd: &Path, strict: bool) -> Report {
 
 /// What stops a launch of `resolved` and what one only warns about, the baseline's first and then
 /// each app's. `unloaded` names the profiles the load left out, whose apps `resolved` does not have.
-fn findings(resolved: &Resolved, unloaded: Vec<String>) -> (Vec<Finding>, Vec<Finding>) {
+fn findings(resolved: Resolved, unloaded: Vec<String>) -> (Vec<Finding>, Vec<Finding>) {
     let of = |app: Option<&str>, said: Vec<String>| -> Vec<Finding> {
         said.into_iter()
             .map(|message| Finding {
@@ -122,19 +125,17 @@ fn findings(resolved: &Resolved, unloaded: Vec<String>) -> (Vec<Finding>, Vec<Fi
             })
             .collect()
     };
-    let mut errors = of(None, resolved.refusals.clone());
+    let (baseline, apps, said) = resolved.taken_apart();
+    let mut errors = of(None, baseline.refusals.clone());
     errors.extend(of(None, unloaded));
-    let mut warnings = of(None, beyond(&resolved.warnings, &resolved.refusals));
-    // What each launch below starts from: the baseline alone, which has said nothing.
-    let mut alone = resolved.clone();
-    alone.apps.clear();
-    alone.warnings.clear();
-    for (name, app) in &resolved.apps {
+    let mut warnings = of(None, beyond(&said, &baseline.refusals));
+    let said: HashSet<&String> = said.iter().collect();
+    for (name, app) in &apps {
         // The app folded onto the baseline as its launch folds it: what is left is what this launch
         // says over `sbx run`, the credentials its network posture leaves out among it.
-        let mut launched = alone.clone();
+        let mut launched = baseline.clone();
         launched.merge_app(app.clone());
-        launched.warnings.retain(|w| !resolved.warnings.contains(w));
+        launched.warnings.retain(|w| !said.contains(w));
         warnings.extend(of(Some(name), beyond(&launched.warnings, &app.refusals)));
         errors.extend(of(Some(name), app.refusals.clone()));
     }
@@ -238,9 +239,9 @@ fn project_note(project: Option<&CheckedProject>) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    /// Thousands of apps are read one by one, without a copy of the whole table for each.
-    #[test]
-    fn the_apps_are_checked_without_a_copy_of_them_all_for_each() {
+    /// The project config `text` resolved as approved, over no other layer: the load reads the
+    /// environment that locates them, held while it does.
+    fn approved(text: &str) -> Resolved {
         use crate::testutil::{EnvVar, TmpDir, env_lock};
         let _lock = env_lock();
         let (home, data, state) = (TmpDir::new(), TmpDir::new(), TmpDir::new());
@@ -248,16 +249,41 @@ mod tests {
         let _data = EnvVar::set("SBX_DATA_DIR", data.path());
         let _state = EnvVar::set("XDG_STATE_HOME", state.path());
         let project = TmpDir::new();
-        let text = b"[app.a]\ncmd = [\"x\"]\n";
-        let mut resolved = config::load_as(project.path(), text, TrustState::Trusted).unwrap();
+        config::load_as(project.path(), text.as_bytes(), TrustState::Trusted).unwrap()
+    }
+
+    /// Thousands of apps are read one by one, without a copy of the whole table for each.
+    #[test]
+    fn the_apps_are_checked_without_a_copy_of_them_all_for_each() {
+        let mut resolved = approved("[app.a]\ncmd = [\"x\"]\n");
         let app = resolved.apps["a"].clone();
         let named = (0..4000).map(|i| (format!("a{i}"), app.clone()));
         resolved.apps = named.collect();
         let started = std::time::Instant::now();
-        let (errors, warnings) = findings(&resolved, Vec::new());
+        let (errors, warnings) = findings(resolved, Vec::new());
         assert!(errors.is_empty() && warnings.is_empty());
         let took = started.elapsed();
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+
+    /// What the launch of an app says that the baseline's says too, the credentials a posture leaves
+    /// out here, is one finding of the baseline: an app is named for what is its own.
+    #[test]
+    fn an_app_is_not_named_for_what_the_baseline_says() {
+        let text = "network = \"none\"\n[secret.\"h.test\"]\nfrom = \"env://K\"\ntype = \"raw\"\n\
+                    header = \"X-Key\"\n[app.same]\ncmd = [\"x\"]\n\
+                    [app.other]\ncmd = [\"x\"]\nmistake = 1\n";
+        let (errors, warnings) = findings(approved(text), Vec::new());
+        assert!(errors.is_empty());
+        let of: Vec<(Option<&str>, bool)> = (warnings.iter())
+            .map(|found| {
+                (
+                    found.app.as_deref(),
+                    found.message.contains("HTTP-header secret"),
+                )
+            })
+            .collect();
+        assert_eq!(of, [(None, true), (Some("other"), false)]);
     }
 
     /// Thousands of faults are told from thousands of warnings without looking for each in every

@@ -331,13 +331,11 @@ fn approval_of(
             Ok,
         );
     Some(before.map(|before| {
-        let mut grants = config::grants(&before, &after);
+        let stops = config::refusals_introduced(&before, &after);
+        let mut grants = config::grants(before, after);
         grants.extend(config::mise_grants(approved.map(|(_, was)| was), covered));
         config::sort_grants(&mut grants);
-        Approval {
-            grants,
-            stops: config::refusals_introduced(&before, &after),
-        }
+        Approval { grants, stops }
     }))
 }
 

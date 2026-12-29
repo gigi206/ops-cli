@@ -24,13 +24,12 @@ pub(crate) struct OneShot {
 /// Lay `cli` on what a launch of `app`, or of a command without one, resolves in `cwd`. `None` when
 /// no app has that name.
 pub(crate) fn one_shot(cwd: &Path, app: Option<&str>, cli: &CliOverrides) -> Option<OneShot> {
-    let loaded = load(cwd);
-    let mut plain = match app {
-        Some(name) => launched_config(&loaded, loaded.apps.get(name)?, None),
-        None => loaded,
-    };
     // The launch is of one app: what the others get is not its doing.
-    plain.apps.clear();
+    let (baseline, apps, _) = load(cwd).taken_apart();
+    let mut plain = match app {
+        Some(name) => launched_config(&baseline, apps.get(name)?, None),
+        None => baseline,
+    };
     plain.warnings.clear();
     let mut told = OneShot {
         refused: Vec::new(),
@@ -56,7 +55,7 @@ pub(crate) fn one_shot(cwd: &Path, app: Option<&str>, cli: &CliOverrides) -> Opt
     }
     told.notes.append(&mut after.warnings);
     if told.refused.is_empty() {
-        told.grants = grants(&before, &after);
+        told.grants = grants(before, after);
     }
     Some(told)
 }

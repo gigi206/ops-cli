@@ -1894,8 +1894,9 @@ pub(crate) fn build_app_overridden(
     name: &str,
     cli: &super::CliOverrides,
 ) -> Option<AppDetailView> {
-    let resolved = super::load(cwd);
-    let app = resolved.apps.get(name)?;
+    // Without the other apps, which each configuration made below would copy.
+    let mut resolved = super::load(cwd);
+    let app = &std::mem::take(&mut resolved.apps).remove(name)?;
     let merged = launched_config(&resolved, app, None);
     // The same ambient override the full view folds in, for the same reason: a launch applies it
     // last, so a `SBX_NET` in the reader's shell decides the posture this view is reporting, and a
@@ -1925,18 +1926,18 @@ pub(crate) fn build_app_overridden(
 /// The compact view of each app of `unoverridden`, as it launches under the one-shot override of
 /// `over` ([`launched_config`]).
 fn app_views(
-    mut unoverridden: Resolved,
+    unoverridden: Resolved,
     over: Option<(&Path, &super::CliOverrides)>,
     flake_pins: &BTreeMap<String, String>,
 ) -> Vec<AppView> {
-    // Taken out of the baseline, which each launch below copies whole.
-    let apps = std::mem::take(&mut unoverridden.apps);
+    // What the baseline said is left out: a row gives the notes of its own app.
+    let (baseline, apps, _) = unoverridden.taken_apart();
     apps.iter()
         .map(|(name, app)| {
             // The app's effective network decides whether its credentials inject — the same posture
             // the launch enforces. Read off the launch so the compact roster agrees with it (and
             // with the `--app` detail view), never claiming an injection a narrowed network drops.
-            let launched = launched_config(&unoverridden, app, over);
+            let launched = launched_config(&baseline, app, over);
             app_view(name, app, &launched, flake_pins)
         })
         .collect()
@@ -1944,8 +1945,8 @@ fn app_views(
 
 /// The configuration `sbx app <name>` launches with, in the launch's order: the overlay of that
 /// app, `app`, folded onto the baseline, then the one-shot override of `over`, a directory and the
-/// flags given there. It copies `unoverridden`, so a caller that asks for each app in turn takes the
-/// apps out of it first.
+/// flags given there. It copies `unoverridden`, so a caller that asks for each app in turn takes it
+/// apart first ([`Resolved::taken_apart`]).
 ///
 /// Built rather than inferred, because an override's postures are made from the ones they replace
 /// (a bare `--proc` mode keeps the lists below it, a `[notify]` mode keeps `repeat_after`, a
@@ -2256,6 +2257,36 @@ mod tests {
         assert_eq!(views.len(), 4000);
         let took = started.elapsed();
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+
+    /// What each row is folded onto carries neither the apps nor the warnings of the baseline, and
+    /// the row reads as it does over the configuration whole: its notes are those of its own app,
+    /// the credentials its network leaves out among them.
+    #[test]
+    fn a_row_is_the_same_without_what_the_baseline_said() {
+        let resolved = credentials_of(
+            "nonsense = 1\nnetwork = \"deny\"\n[secret.\"h.test\"]\nfrom = \"env://K\"\n\
+             type = \"raw\"\nheader = \"X-Key\"\n\
+             [app.open]\ncmd = [\"x\"]\nnetwork = \"shared\"\nmistake = 1\n\
+             [app.plain]\ncmd = [\"x\"]\n",
+        );
+        let of_file = |said: &[String]| said.iter().any(|w| w.contains("nonsense"));
+        assert!(of_file(&resolved.warnings), "{:?}", resolved.warnings);
+        let (baseline, apps, said) = resolved.clone().taken_apart();
+        assert!(baseline.apps.is_empty() && baseline.warnings.is_empty());
+        assert_eq!((apps.len(), &said), (2, &resolved.warnings));
+
+        let whole: Vec<AppView> = (resolved.apps.iter())
+            .map(|(name, app)| {
+                let launched = launched_config(&resolved, app, None);
+                app_view(name, app, &launched, &BTreeMap::new())
+            })
+            .collect();
+        assert!(!of_file(&whole[0].notes), "{:?}", whole[0].notes);
+        assert_eq!(whole[0].notes.len(), 2, "{:?}", whole[0].notes);
+        let rows = app_views(resolved, None, &BTreeMap::new());
+        let text = |rows: &[AppView]| serde_json::to_string_pretty(rows).unwrap();
+        assert_eq!(text(&rows), text(&whole));
     }
 
     #[test]

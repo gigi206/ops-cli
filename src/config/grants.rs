@@ -178,19 +178,15 @@ impl<'a> LeftOut<'a> {
 ///
 /// An app's grants are computed on the app as it launches — the baseline with the overlay folded on
 /// — and those the baseline already lists are left out, so a grant is named once, where it lands.
-pub(crate) fn grants(before: &Resolved, after: &Resolved) -> Vec<Grant> {
+pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
     let mut out = Vec::new();
-    delta(before, after, None, &mut out);
+    delta(&before, &after, None, &mut out);
     let baseline: BTreeSet<(&'static str, String)> =
         out.iter().map(|g| (g.field, g.what.clone())).collect();
-    let alone = |resolved: &Resolved| {
-        let mut alone = resolved.clone();
-        alone.apps.clear();
-        alone
-    };
-    let (was_alone, now_alone) = (alone(before), alone(after));
-    for (name, app) in &after.apps {
-        let old = before.apps.get(name);
+    let ((was_alone, was_apps, _), (now_alone, now_apps, _)) =
+        (before.taken_apart(), after.taken_apart());
+    for (name, app) in &now_apps {
+        let old = was_apps.get(name);
         let mut was = was_alone.clone();
         if let Some(old) = old {
             was.merge_app(old.clone());
@@ -1285,7 +1281,7 @@ mod tests {
             &PluginRegistry::default(),
         );
         let started = std::time::Instant::now();
-        let named = grants(&resolved, &resolved.clone());
+        let named = grants(resolved.clone(), resolved);
         assert!(named.is_empty(), "{} named", named.len());
         let took = started.elapsed();
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
@@ -1304,7 +1300,7 @@ mod tests {
         };
         let (before, after) = (of(&paths), of(&paths[1..]));
         let started = std::time::Instant::now();
-        let named = grants(&before, &after);
+        let named = grants(before, after);
         let took = started.elapsed();
         let whats: Vec<&str> = named.iter().map(|g| g.what.as_str()).collect();
         assert_eq!(whats, ["deny f0"]);
@@ -1356,8 +1352,8 @@ mod tests {
     /// What approving `after` grants over an approved `before`.
     fn over(before: &str, after: &str) -> Vec<Grant> {
         grants(
-            &resolved(before, TrustState::Trusted),
-            &resolved(after, TrustState::Trusted),
+            resolved(before, TrustState::Trusted),
+            resolved(after, TrustState::Trusted),
         )
     }
 
@@ -1444,8 +1440,8 @@ mod tests {
                     [app.my]\ncmd = \"sh\"\n[app.my.env]\nBASH_ENV = \"/hidden\"\n\
                     BAR = \"hidden2\"\n";
         let first = grants(
-            &resolved(text, TrustState::Untrusted),
-            &resolved(text, TrustState::Trusted),
+            resolved(text, TrustState::Untrusted),
+            resolved(text, TrustState::Trusted),
         );
         let named = |grants: &[Grant]| -> Vec<(Option<String>, String, Risk)> {
             let env = grants.iter().filter(|g| g.field == "env");
@@ -1954,14 +1950,14 @@ mod tests {
             argv: vec!["npm".into(), "ci".into()],
         };
         with.apps.get_mut("demo").unwrap().provisions.push(step);
-        let of_step = grants(&without, &with);
+        let of_step = grants(without.clone(), with.clone());
         assert_eq!(
             seen(&of_step),
             [("provision", "npm ci (tools)", Risk::Info)]
         );
         assert_eq!(of_step[0].app.as_deref(), Some("demo"));
-        assert_eq!(grants(&with, &with), []);
-        assert_eq!(grants(&with, &without), []);
+        assert_eq!(grants(with.clone(), with.clone()), []);
+        assert_eq!(grants(with, without), []);
     }
 
     #[test]
@@ -1976,8 +1972,8 @@ mod tests {
     fn a_first_approval_lists_what_the_untrusted_resolution_held_back() {
         let toml = "forward = [1455]\n\n[ssh_agent]\nallow = [\"deploy\"]\n\n[seccomp]\nallow = [\"ptrace\"]\n";
         let got = grants(
-            &resolved(toml, TrustState::Untrusted),
-            &resolved(toml, TrustState::Trusted),
+            resolved(toml, TrustState::Untrusted),
+            resolved(toml, TrustState::Trusted),
         );
         assert_eq!(
             seen(&got),
@@ -2010,8 +2006,8 @@ mod tests {
     fn a_first_approval_names_the_project_pool_unless_the_project_turns_it_off() {
         let named = |toml: &str| {
             seen(&grants(
-                &resolved(toml, TrustState::Untrusted),
-                &resolved(toml, TrustState::Trusted),
+                resolved(toml, TrustState::Untrusted),
+                resolved(toml, TrustState::Trusted),
             ))
             .iter()
             .any(|(field, _, _)| *field == "[apps] read_project_pool")

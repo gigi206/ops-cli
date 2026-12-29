@@ -938,6 +938,17 @@ impl Resolved {
                 .is_some_and(|mise| mise.state != TrustState::Trusted)
     }
 
+    /// This configuration taken apart, for a caller that folds each of its apps in turn: the baseline
+    /// the apps are folded onto, the apps, and what the baseline's own resolution said.
+    ///
+    /// The baseline is copied for each app, so it holds neither of the other two: a project nobody
+    /// approved declares thousands of apps, and as many keys that are each warned about.
+    pub(crate) fn taken_apart(mut self) -> (Resolved, BTreeMap<String, ResolvedApp>, Vec<String>) {
+        let apps = std::mem::take(&mut self.apps);
+        let said = std::mem::take(&mut self.warnings);
+        (self, apps, said)
+    }
+
     /// Fold an app's overlay onto this baseline with precedence **app > baseline**: the
     /// app's environment upserts over the baseline's, its packages override by name, its
     /// binds and credentials add, its network/GUI posture (when it set one) replaces the

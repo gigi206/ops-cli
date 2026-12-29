@@ -766,10 +766,10 @@ pub(super) fn outcome_of(
             why_untrusted.get_or_insert_with(|| UNTOLD.into());
         }
         if let (Ok(before), Ok(after)) = (before, after) {
-            let mut given = config::grants(&before, &after);
+            stops = config::refusals_introduced(&before, &after);
+            let mut given = config::grants(before, after);
             config::sort_grants(&mut given);
             grants = grants_json(&given);
-            stops = config::refusals_introduced(&before, &after);
         }
     }
     let parsed = text.parse::<toml_edit::DocumentMut>().ok();

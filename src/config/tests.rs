@@ -18227,7 +18227,7 @@ fn apps_network_names_what_it_does_not_take() {
 fn approving_apps_network_names_its_rules_on_every_app() {
     let before = apps_network_fixture("[network]\nmode = \"deny\"\n");
     let after = apps_network_fixture(APPS_NETWORK_PROJECT);
-    let granted = super::grants::grants(&before, &after);
+    let granted = super::grants::grants(before, after);
     for app in ["denying", "asking", "denylisting", "inheriting"] {
         assert!(
             granted.iter().any(|g| g.app.as_deref() == Some(app)
