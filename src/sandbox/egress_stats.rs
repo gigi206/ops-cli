@@ -782,11 +782,16 @@ fn compact_with(
     prune: bool,
     remove: &dyn Fn(&Path) -> io::Result<()>,
 ) -> Vec<PathBuf> {
-    // Held for the whole function: the dry run takes it too, or it would report files a fold running
+    // Held for the whole fold: the dry run takes it too, or it would report files a fold running
     // beside it is in the middle of removing.
     let Some(_lock) = lock_compact(egress_dir) else {
         return Vec::new();
     };
+    fold(egress_dir, prune, remove)
+}
+
+/// The fold itself, for a caller that holds the lock ([`lock_compact`]).
+fn fold(egress_dir: &Path, prune: bool, remove: &dyn Fn(&Path) -> io::Result<()>) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(egress_dir) else {
         return Vec::new();
     };
@@ -1219,21 +1224,53 @@ mod tests {
         assert!(is_finished(&file));
     }
 
+    /// [`compact`] over a directory folded before. The lock that fold took may outlive it for as long
+    /// as a process another test's thread forked holds a copy of its descriptor, and a fold that
+    /// finds it held reports nothing, as one with nothing to do does.
+    fn compact_again(egress: &Path, prune: bool) -> Vec<PathBuf> {
+        compact_again_with(egress, prune, &|path| std::fs::remove_file(path))
+    }
+
+    /// [`compact_again`] with the unlink injected, as [`compact_with`] is to [`compact`].
+    fn compact_again_with(
+        egress: &Path,
+        prune: bool,
+        remove: &dyn Fn(&Path) -> io::Result<()>,
+    ) -> Vec<PathBuf> {
+        let mut lock = None;
+        crate::testutil::once_forks_let_go(|| {
+            lock = lock_compact(egress);
+            lock.is_some()
+        });
+        let _lock = lock.expect("the fold before this one let its lock go");
+        fold(egress, prune, remove)
+    }
+
     /// Folding repeatedly converges: a second pass over an already-folded directory has nothing to
-    /// do, so the file count stays at one rather than growing a rollup per pass.
+    /// do, so the file count stays at one rather than growing a rollup per pass. The rollup is not
+    /// written again either, by that pass or by one that folds another project's sessions.
     #[test]
     fn folding_twice_leaves_one_file_and_no_churn() {
+        use std::os::unix::fs::MetadataExt;
         let dir = TmpDir::new();
         let egress = dir.path();
         session_file(egress, 1, 11, "/p", "api.example.com", 3);
         session_file(egress, 1, 12, "/p", "api.example.com", 4);
         compact(egress, true);
+        let rollup = egress.join(rollup_name("/p", None));
+        // A write renames a new file into place.
+        let written = || std::fs::metadata(&rollup).unwrap().ino();
+        let first = written();
 
         assert!(
-            compact(egress, true).is_empty(),
+            compact_again(egress, true).is_empty(),
             "a folded directory has nothing left to fold"
         );
         assert_eq!(stats_names(egress).len(), 1);
+        assert_eq!(written(), first);
+        session_file(egress, 1, 13, "/q", "api.example.com", 5);
+        assert_eq!(compact_again(egress, true), [egress.join("stats-1-13")]);
+        assert_eq!(written(), first);
         assert_eq!(
             aggregate(egress, "/p", None).hosts["api.example.com"].allow,
             7
@@ -1254,7 +1291,7 @@ mod tests {
             session_file(egress, 1, 12, "/p", "api.example.com", 4);
             session_file(egress, 1, 13, "/q", "api.example.com", 5);
             for prune in [false, true] {
-                assert_eq!(compact(egress, prune), [egress.join("stats-1-13")]);
+                assert_eq!(compact_again(egress, prune), [egress.join("stats-1-13")]);
             }
             assert_eq!(std::fs::read(&rollup).unwrap(), held);
             let (tally, missed) = super::aggregate(egress, "/p", None);
@@ -1304,7 +1341,7 @@ mod tests {
         // And the next pass does not add it a second time: what the rollup holds is still only the
         // sources that left.
         assert!(
-            compact_with(egress, true, &refuse).is_empty(),
+            compact_again_with(egress, true, &refuse).is_empty(),
             "a source that cannot be removed is never reported folded"
         );
         assert_eq!(aggregate(egress, "/p", None), before);
