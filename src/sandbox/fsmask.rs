@@ -88,8 +88,13 @@ const FS_WORK_MAX: u64 = 1 << 31;
 /// What a name compared with a pattern costs beside the comparison of their bytes.
 const FS_NAME_WORK: u64 = 32;
 
-/// What a path an entry matches costs to keep, beside its length.
+/// What a path an entry matches costs to keep, beside what each byte of it and of the pattern does
+/// ([`Work::keep`]).
 const FS_MATCH_WORK: u64 = 1 << 12;
+
+/// What each byte kept of a path and of the pattern that matches it costs. They hold at most
+/// [`FS_WORK_MAX`] divided by this in all.
+const FS_KEPT_BYTE_WORK: u64 = 16;
 
 /// What a path looked at costs, beside the resolution of it.
 const FS_LOOK_WORK: u64 = 1 << 15;
@@ -5594,9 +5599,10 @@ impl Work {
         Ok(matches_component(pattern, name))
     }
 
-    /// Keep `path`, which an entry matches.
-    fn keep(&mut self, path: PathBuf) -> Result<PathBuf, Costly> {
-        self.spend(FS_MATCH_WORK + 16 * path.as_os_str().len() as u64)?;
+    /// Keep `path`, which `pattern` matches: a mask holds both.
+    fn keep(&mut self, pattern: &str, path: PathBuf) -> Result<PathBuf, Costly> {
+        let bytes = pattern.len() + path.as_os_str().len();
+        self.spend(FS_MATCH_WORK + FS_KEPT_BYTE_WORK * bytes as u64)?;
         Ok(path)
     }
 
@@ -5673,7 +5679,7 @@ impl Looked {
                     if !self.work.compare(pattern, name)? {
                         continue;
                     }
-                    let path = self.work.keep(dir.join(name))?;
+                    let path = self.work.keep(pattern, dir.join(name))?;
                     let fact = match listing.facts.entry(i) {
                         Entry::Occupied(known) => Rc::clone(known.get()),
                         Entry::Vacant(unknown) => {
@@ -5737,7 +5743,7 @@ fn stream(dir: &Path, pattern: &str, work: &mut Work) -> Result<Matched, Unmatch
         match entry.file_name().to_str() {
             Some(name) => {
                 if work.compare(pattern, name)? {
-                    found.hits.push((work.keep(entry.path())?, None));
+                    found.hits.push((work.keep(pattern, entry.path())?, None));
                 }
             }
             None => {
@@ -7813,8 +7819,10 @@ mod tests {
         let beside = "d".len() + "first".len() + "second".len() + "there".len();
         let in_root = |pattern: &str| compared(pattern, 50 + beside, 14);
         // The ten paths one matches, kept, and looked at.
-        let kept =
-            |path: &str| 10 * (FS_MATCH_WORK + 16 * root.join(path).as_os_str().len() as u64);
+        let kept = |pattern: &str, path: &str| {
+            let bytes = pattern.len() + root.join(path).as_os_str().len();
+            10 * (FS_MATCH_WORK + FS_KEPT_BYTE_WORK * bytes as u64)
+        };
         let looked = |path: &str| FS_LOOK_WORK + walk(path);
         let top = steps(&root);
         let long = format!("*{}", "z".repeat(200));
@@ -7829,16 +7837,19 @@ mod tests {
             (&[&long, "*y"], 4 * top + in_root(&long) + in_root("*y")),
             (
                 &["name?"],
-                2 * top + in_root("name?") + kept("name1") + 10 * looked("name1"),
+                2 * top + in_root("name?") + kept("name?", "name1") + 10 * looked("name1"),
             ),
             (
                 &["name?", "name*"],
-                4 * top + 2 * (in_root("name?") + kept("name1")) + 10 * looked("name1"),
+                4 * top + 2 * (in_root("name?") + kept("name?", "name1")) + 10 * looked("name1"),
             ),
             (&[&deep_none], 2 * walk(&deep) + in_deep("*z")),
             (
                 &[&deep_all],
-                2 * walk(&deep) + in_deep("name?") + kept(&deep_one) + 10 * looked(&deep_one),
+                2 * walk(&deep)
+                    + in_deep("name?")
+                    + kept("name?", &deep_one)
+                    + 10 * looked(&deep_one),
             ),
             // What the links lead through, for a path and for a directory.
             (
