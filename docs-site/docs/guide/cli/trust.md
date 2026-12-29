@@ -116,8 +116,9 @@ them: the first five by name and the rest as a count (the **Trust** page of the
 [console](web#trust) unfolds every name). An app takes the project's `allow` rules narrowed to
 its own [`default_methods`](../networking/modes#default_methods-apps-only), and those are named
 once, for the project: one is named under the app only where it opens more there, such as
-another verb, or a host one of the app's own credentials goes to. The marks are heuristics over
-what is granted, not a verdict: none of them refuses anything.
+another verb, or a host one of the app's own credentials goes to. That holds for an app the
+project gains as well. The marks are heuristics over what is granted, not a verdict: none of them
+refuses anything.
 
 A change that touches no security field (a comment, `timezone`) says so:
 `no security field changes`. When the contents do not resolve at all, the review says the

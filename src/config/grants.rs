@@ -216,8 +216,15 @@ pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
     for (name, app) in &now_apps {
         let old = was_apps.get(name);
         let mut was = was_alone.clone();
-        if let Some(old) = old {
-            was.merge_app(old.clone());
+        match (old, &mut was.network) {
+            (Some(old), _) => was.merge_app(old.clone()),
+            // One that was not there is set against the project's own policy, as an app reads it: a
+            // rule it inherits from there is only held to its verbs, which opens nothing. What
+            // `[apps.network]` adds for the apps is beyond that policy, and named with each.
+            (None, NetworkPolicy::Allowlist(policy)) => {
+                policy.apply_default_methods(&super::builtin_app_default_methods());
+            }
+            (None, _) => {}
         }
         let mut now = now_alone.clone();
         now.merge_app(app.clone());
@@ -1705,6 +1712,47 @@ mod tests {
                 (got.iter()).map(|g| (app_of(g), g.what.as_str())).collect();
             assert_eq!(named, expected, "case {at}");
         }
+    }
+
+    /// An app that was not there opens what it does beyond the project's own rules: those are only
+    /// narrowed to its verbs, and no line names them. One that asks for other verbs, or adds a rule,
+    /// opens that, and so does one that takes a rule `[apps.network]` gives to the apps alone. A
+    /// credential of its own is a grant of its own, and the rule it goes by is no more open for it.
+    #[test]
+    fn a_new_app_opens_nothing_of_what_it_inherits() {
+        let baseline = "[network]\nmode = \"deny\"\nallow = [\"k.test\", \"{*} w.test\"]\n";
+        let of = |own: &str| {
+            let after = format!("{baseline}[app.a]\ncmd = [\"x\"]\n{own}");
+            let named = over(baseline, &after).into_iter();
+            let named = named.filter(|grant| grant.field != "cmd");
+            named
+                .map(|grant| (grant.field, grant.what))
+                .collect::<Vec<_>>()
+        };
+        let one = |field, what: &str| vec![(field, what.to_string())];
+        assert_eq!(of(""), []);
+        assert_eq!(
+            of("[app.a.network]\nallow = [\"n.test\"]\n"),
+            one("network", "allow {GET,HEAD} https://n.test")
+        );
+        assert_eq!(
+            of("[app.a.network]\ndefault_methods = [\"POST\"]\n"),
+            one("network", "allow {POST} https://k.test")
+        );
+        let secret = "[app.a.secret.\"k.test\"]\nfrom = \"env://K\"\ntype = \"raw\"\n\
+                      header = \"X-Key\"\n";
+        let named = of(secret);
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert_eq!(named[0].0, "secret");
+        let shared =
+            format!("{baseline}[apps.network]\nallow = [\"s.test\"]\n[app.b]\ncmd = [\"x\"]\n");
+        let mut named = over(&shared, &format!("{shared}[app.a]\ncmd = [\"x\"]\n"));
+        named.retain(|grant| grant.field != "cmd");
+        let named: Vec<_> = named.iter().map(|g| (&g.what[..], &g.apps[..])).collect();
+        assert_eq!(
+            named,
+            [("allow {GET,HEAD} https://s.test", &["a".to_string()][..])]
+        );
     }
 
     /// What an app opens is what it would alone, whatever the app read before it: those that hold the
