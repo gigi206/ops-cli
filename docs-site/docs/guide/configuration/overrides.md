@@ -268,7 +268,7 @@ flag just typed.
 A value that brings rules of its own, a list shorthand below or a `--config` blob whose table
 names a `mode`, is a deliberate swap rather than a silent loss, so its lists go unremarked, except the
 `deny` rules it leaves behind: each is a host the configuration closed and this launch may
-reach, so each is named, as a config layer's replacing table names them. With
+reach, so they are named, as a config layer's replacing table names them. With
 `deny = ["tracker.example.com"]` in the configuration and `--net deny=ads.example.com`:
 
 ```text

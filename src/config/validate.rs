@@ -997,9 +997,9 @@ pub(super) fn replaced_settings_note(source_label: &str, keys: &[&str], table: b
 ///
 /// A replacing table names only the settings it drops, since replacing the rules is what declaring
 /// a table is for. A `deny` is the exception: each is a host the layer below closed and this
-/// posture may reach, so they are named rather than counted, unlike the one-shot override's note
-/// for a bare posture (`Resolved::bare_posture_drops_a_table`), and a `deny` list is short enough
-/// to read.
+/// posture may reach, so they are named and not only counted, unlike in the one-shot override's
+/// note for a bare posture (`Resolved::bare_posture_drops_a_table`). Past the first few of a long
+/// list, they are counted ([`quoted_entries`]).
 pub(super) fn replaced_deny_note(
     source_label: &str,
     whose: &str,
@@ -1039,9 +1039,27 @@ fn how_to_keep(source_label: &str, field: &str, key: &str) -> String {
     }
 }
 
+/// How many entries of a list a note quotes before it counts the others ([`quoted_entries`]).
+const ENTRIES_QUOTED: usize = 10;
+
+/// `entries` as a note quotes them, made visible: the first [`ENTRIES_QUOTED`], each cut where it is
+/// long, and how many others. Each app of a project may have a note on the same list, and a list may
+/// be one that blocks thousands of hosts.
+pub(super) fn quoted_entries(entries: &[String]) -> String {
+    let quoted: Vec<String> = (entries.iter().take(ENTRIES_QUOTED))
+        .map(|entry| crate::sandbox::lens::shown_entry(entry))
+        .map(|entry| format!("`{}`", crate::diag::visible(&entry)))
+        .collect();
+    let more = match entries.len().saturating_sub(ENTRIES_QUOTED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    format!("{}{more}", quoted.join(", "))
+}
+
 /// The sentence every note on replaced entries opens with: the `field` that replaced them, the
-/// `key` they are under and where they were written, what no longer has them, and each entry, made
-/// visible.
+/// `key` they are under and where they were written, what no longer has them, and the entries
+/// ([`quoted_entries`]).
 fn replaced_fact(
     source_label: &str,
     field: &str,
@@ -1050,14 +1068,10 @@ fn replaced_fact(
     whom: &str,
     entries: &[String],
 ) -> String {
-    let list: Vec<String> = entries
-        .iter()
-        .map(|entry| format!("`{}`", crate::diag::visible(entry)))
-        .collect();
     format!(
         "{source_label}: this `{field}` posture replaces the one below it rather than adding to \
          it, so `{key}` {whose} do not apply to {whom}: {}",
-        list.join(", ")
+        quoted_entries(entries)
     )
 }
 

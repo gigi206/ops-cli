@@ -49,6 +49,7 @@
 //! invokes it never can.
 
 use super::binds::ExtraBind;
+use super::lens::shown_entry;
 use super::locks::locked;
 use super::spec::Mount;
 use super::spelling::{RESPELLED_DISK, Spelled, Spellings, asked_again};
@@ -5406,15 +5407,6 @@ fn git_unreadable(verb: &str, path: &Path, e: &std::io::Error) -> String {
 /// others are counted ([`Told`]).
 const ENTRIES_NAMED: usize = 5;
 
-/// The most characters of an entry a message quotes ([`shown_entry`]).
-const ENTRY_SHOWN: usize = 256;
-
-/// `entry` as a message quotes it: its start alone when it is long. A project's config is held to a
-/// size and its entries are not, and one of them quoted whole would put a megabyte on the terminal.
-fn shown_entry(entry: &str) -> String {
-    super::lens::cut(entry, ENTRY_SHOWN)
-}
-
 /// How many paths a warning names before it counts the rest ([`named_paths`]).
 const PATHS_NAMED: usize = 4;
 
@@ -7980,7 +7972,7 @@ mod tests {
             assert!(bytes < 2 * libc::PATH_MAX as usize, "{what}: {bytes}");
             assert!(message.contains("zz…`"), "{what}");
         }
-        let short = "z".repeat(ENTRY_SHOWN);
+        let short = "z".repeat(super::super::lens::ENTRY_SHOWN);
         assert!(said(&short, FS_WORK_MAX).contains(&format!("entry `{short}`")));
     }
 

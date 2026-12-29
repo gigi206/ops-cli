@@ -88,6 +88,15 @@ pub(crate) fn cut(text: &str, max: usize) -> String {
     out
 }
 
+/// The most characters of an entry a message quotes ([`shown_entry`]).
+pub(crate) const ENTRY_SHOWN: usize = 256;
+
+/// `entry` as a message quotes it: its start alone when it is long. A project's config is held to a
+/// size and its entries are not, and one of them quoted whole would put a megabyte on the terminal.
+pub(crate) fn shown_entry(entry: &str) -> String {
+    cut(entry, ENTRY_SHOWN)
+}
+
 /// Make `value` safe to occupy one whitespace-split `key=value` token of an event line's **head**.
 ///
 /// [`super::sanitize`] is not that, and cannot be: it maps every control character to a **space**,

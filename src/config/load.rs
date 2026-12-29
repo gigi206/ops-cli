@@ -3169,13 +3169,7 @@ fn settle_bundles(resolved: &mut Resolved, fold: BundleFold) {
                 ));
                 continue;
             }
-            let quoted = |entries: &[String]| -> String {
-                entries
-                    .iter()
-                    .map(|e| format!("`{}`", crate::diag::visible(e)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
+            let quoted = validate::quoted_entries;
             let mut carried = Vec::new();
             if !lost.deny.is_empty() {
                 carried.push(format!("`deny` entries ({})", quoted(&lost.deny)));
@@ -4937,6 +4931,25 @@ mod tests {
             none.refusals,
             none.warnings
         );
+    }
+
+    /// A bundle whose entries have no table to land in stops the app on a list of them that is held
+    /// to a few, since each app of a project may use one bundle.
+    #[test]
+    fn the_entries_of_a_bundle_with_no_table_are_quoted_up_to_ten() {
+        let entries = (0..12).map(|n| format!("h{n:02}.test")).collect();
+        let bundle = RawBundle {
+            deny: entries,
+            ..RawBundle::default()
+        };
+        let app = settle_under("network = \"allow\"\n", &bundle, None);
+        let quoted: Vec<String> = (0..10).map(|n| format!("`h{n:02}.test`")).collect();
+        let quoted = format!(
+            "`deny` entries ({} and 2 more) have no table",
+            quoted.join(", ")
+        );
+        assert_eq!(app.refusals.len(), 1, "{:?}", app.refusals);
+        assert!(app.refusals[0].contains(&quoted), "{:?}", app.refusals);
     }
 
     /// A reservation of a bundle that a trusted project's posture replaced is named against the

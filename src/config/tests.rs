@@ -9901,6 +9901,67 @@ fn a_network_restriction_that_cannot_be_read_refuses_a_launch() {
     );
 }
 
+/// A layer that leaves many entries of the one below behind names the first ten and counts the
+/// others, and quotes the start alone of one that is long: each app of a project may leave the same
+/// list behind, and the list may be as long as its file.
+#[test]
+fn the_entries_a_layer_leaves_behind_are_named_up_to_ten_and_counted_past_them() {
+    let list = |entries: &[String]| format!("[\"{}\"]", entries.join("\", \""));
+    let reserve = |entries: &[String]| -> String {
+        (entries.iter())
+            .map(|entry| format!("[network.reserve.\"{entry}\"]\nby = [\"git\"]\n"))
+            .collect()
+    };
+    type Below<'a> = &'a dyn Fn(&[String]) -> String;
+    let deny: Below = &|entries| format!("[network]\nmode = \"allow\"\ndeny = {}\n", list(entries));
+    let reserve: Below = &|entries| format!("[network]\nmode = \"allow\"\n{}", reserve(entries));
+    let proc: Below = &|entries| format!("[proc]\nmode = \"enforce\"\ndeny = {}\n", list(entries));
+    for (below, above, https) in [
+        (deny, "network = \"shared\"\n", "https://"),
+        (reserve, "network = \"shared\"\n", "https://"),
+        (proc, "proc = \"off\"\n", ""),
+    ] {
+        let named = |entries: &[String]| -> String {
+            let parse = |text: &str| schema::parse(text.as_bytes()).expect("the config parses");
+            let project = Some((parse(above), TrustState::Trusted));
+            let r = resolve_no_plugins(parse(&below(entries)), project);
+            let mut said = r.warnings.iter().filter(|w| w.contains("do not apply to"));
+            let note = said.next().expect("what is left behind is said");
+            assert_eq!(said.next(), None, "{:?}", r.warnings);
+            let (_, note) = note.split_once("do not apply to ").unwrap();
+            let (_, note) = note.split_once(": ").unwrap();
+            note.to_string()
+        };
+        let entries =
+            |count: usize| -> Vec<String> { (0..count).map(|n| format!("h{n:02}.test")).collect() };
+        let ten: Vec<String> = (entries(10).iter())
+            .map(|e| format!("`{https}{e}`"))
+            .collect();
+        let ten = ten.join(", ");
+        let ends = |note: &str, list: &str| {
+            let rest = note.strip_prefix(list).unwrap_or_else(|| panic!("{note}"));
+            assert!(
+                rest.starts_with(". To keep them") || rest.starts_with(" — "),
+                "{note}"
+            );
+        };
+        ends(&named(&entries(10)), &ten);
+        ends(&named(&entries(11)), &format!("{ten} and 1 more"));
+        ends(&named(&entries(300)), &format!("{ten} and 290 more"));
+    }
+    let long = format!("/opt/{}", "x".repeat(5_000));
+    let parse = |text: &str| schema::parse(text.as_bytes()).expect("the config parses");
+    let project = Some((parse("proc = \"off\"\n"), TrustState::Trusted));
+    let r = resolve_no_plugins(parse(&proc(std::slice::from_ref(&long))), project);
+    let quoted = format!("`{}`", crate::sandbox::lens::shown_entry(&long));
+    assert!(quoted.len() < 300);
+    assert!(
+        r.warnings.iter().any(|w| w.contains(&quoted)),
+        "{:?}",
+        r.warnings
+    );
+}
+
 /// A trusted project's `[network]` replaces the global one, rules included, and a `deny` rule it
 /// drops opens the host the global config closed: each is named, against the project, and the
 /// launch still runs as the project wrote it. That holds for a posture string and for a table

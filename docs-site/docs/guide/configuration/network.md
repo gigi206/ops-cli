@@ -709,6 +709,9 @@ table:
 sbx: warning: .sbx.toml: this `network` posture replaces the one below it rather than adding to it, so `reserve` entries the layer below carried do not apply to this project: `https://codeload.github.com` — one of them this posture allows is open to every program. To keep them, re-declare them under `reserve` in a `[network]` table here
 ```
 
+Past ten entries left behind, the others are counted, `and 40 more`: the file of the layer that
+carried them has them all.
+
 An app profile's own `network` replaces that baseline for the app, and is named the same way,
 against the profile and for that app alone: `apps/<name>.toml: … do not apply to this app: …`.
 A one-shot override that brings rules of its own names them for the launch it shapes: see

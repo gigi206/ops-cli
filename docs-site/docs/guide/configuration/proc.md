@@ -30,8 +30,8 @@ leaving the table out would keep the parent posture, so a misspelled `enforce` o
 
 A `[proc]` **replaces** the one of the layer below, its `allow` and `deny` lists included: only an
 omitted `mode` carries down. A trusted project's, an app profile's or a one-shot override's
-therefore lets run what the layer below blocked, unless it blocks it too. `sbx` names each `deny`
-rule left behind that way. With `mode = "enforce"` and `deny = ["curl"]` in the global config, and
+therefore lets run what the layer below blocked, unless it blocks it too. `sbx` names the `deny`
+rules left behind that way, the first ten of them and how many others. With `mode = "enforce"` and `deny = ["curl"]` in the global config, and
 `deny = ["ssh"]` alone in the project's table:
 
 ```text
