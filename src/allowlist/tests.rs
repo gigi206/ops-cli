@@ -3730,6 +3730,46 @@ fn a_reservation_covers_hosts_and_ports_and_refuses_paths_and_patterns() {
     assert_eq!(policy.reserved_for("github.com", 22).count(), 1);
 }
 
+/// The groups looked up hold the hosts their entries cover one by one, a name by itself and by each
+/// `*.domain` it falls under, on a whole label; and a group is held by one other, never by two that
+/// share it out.
+#[test]
+fn a_group_is_held_by_the_one_whose_entries_cover_it_all() {
+    let entries = [
+        "a.test",
+        "x.a.test",
+        "*.a.test",
+        "*.x.a.test",
+        "*.test",
+        "ba.test",
+        "*.ba.test",
+    ];
+    let group =
+        |chosen: &[&str]| -> Box<[String]> { chosen.iter().map(|e| e.to_string()).collect() };
+    let mut groups = Vec::new();
+    for one in entries {
+        groups.push(group(&[one]));
+        groups.extend(entries.map(|other| group(&[one, other])));
+    }
+    let covered = |had: &[String], group: &[String]| {
+        (group.iter()).all(|host| {
+            had.iter()
+                .any(|entry| shared_credential_covers(entry, host))
+        })
+    };
+    for had in groups
+        .iter()
+        .flat_map(|one| groups.iter().map(move |other| [one, other]))
+    {
+        let had = had.map(Clone::clone);
+        let looked_up = CredentialGroups::of(&had);
+        for group in &groups {
+            let held = had.iter().any(|had| covered(had, group));
+            assert_eq!(looked_up.hold(group), held, "{group:?} by {had:?}");
+        }
+    }
+}
+
 /// One verb set takes in another where it admits every verb the other does, the WebSocket opt-in and
 /// a `*` among named verbs included.
 #[test]

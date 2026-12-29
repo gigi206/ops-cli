@@ -19,7 +19,7 @@ use super::manage::notes_beyond;
 use super::{GuiPolicy, NetworkPolicy, Resolved};
 use crate::allowlist::{
     DefaultAction, EgressPolicy, KindIdentity, Layer, Ports, Reservation, Rule, RuleIdentity,
-    RuleKind,
+    RuleKind, domains_over,
 };
 use crate::proc_policy::{ProcMode, ProcPolicy};
 use crate::sandbox::{AddrRefusal, ip_refusal};
@@ -370,8 +370,7 @@ impl<'a> CredentialHosts<'a> {
             .iter()
             .filter_map(|secret| secret.to.concrete_host());
         let named: HashSet<&str> = hosts.collect();
-        let above = |host: &'a str| host.match_indices('.').map(|(dot, _)| &host[dot + 1..]);
-        let under = named.iter().flat_map(|&host| above(host).chain([host]));
+        let under = named.iter().flat_map(|host| domains_over(host));
         CredentialHosts {
             under: under.collect(),
             named,
@@ -1631,7 +1630,8 @@ mod tests {
         );
     }
 
-    /// Each list is compared once for every app, in a time its entries bound and not their square.
+    /// Each list is laid on a configuration and compared once for every app, in a time its entries
+    /// bound and not their square.
     #[test]
     fn a_long_list_is_compared_without_a_search_per_entry() {
         type Fill = fn(&mut Resolved, std::ops::Range<usize>);
@@ -1646,7 +1646,7 @@ mod tests {
             };
             of.map(host).collect()
         }
-        let shapes: [(&str, Fill, Option<&str>); 15] = [
+        let shapes: [(&str, Fill, Option<&str>); 17] = [
             (
                 "env",
                 |r, of| r.env = of.map(|i| (format!("V{i}"), "1".into())).collect(),
@@ -1734,6 +1734,29 @@ mod tests {
                 None,
             ),
             (
+                "network.shared_credential, written otherwise",
+                |r, of| {
+                    let turned = of.start > 0;
+                    let group = |i| {
+                        let mut group = vec![format!("a{i}.test"), format!("b{i}.test")];
+                        group.rotate_left(usize::from(turned));
+                        group
+                    };
+                    network(r, |policy| {
+                        policy.with_shared_credential(of.map(group).collect())
+                    });
+                },
+                None,
+            ),
+            (
+                "network.shared_credential, one group",
+                |r, of| {
+                    let group = of.map(|i| format!("a{i}.test")).collect();
+                    network(r, |policy| policy.with_shared_credential(vec![group]));
+                },
+                None,
+            ),
+            (
                 "network.reserve",
                 |r, of| {
                     let rules = rules(of);
@@ -1782,13 +1805,13 @@ mod tests {
                 fill(&mut resolved, entries);
                 resolved
             };
-            let (before, after) = (of(0..30_000), of(1..30_000));
+            let ((before, after), mut spent) =
+                crate::testutil::time_of_this_thread(|| (of(0..30_000), of(1..30_000)));
             let compared = |before: &Resolved, after: &Resolved| {
                 let mut out = Vec::new();
                 delta(before, after, None, &mut out);
                 out
             };
-            let mut spent = std::time::Duration::ZERO;
             for _ in 0..12 {
                 let (out, took) =
                     crate::testutil::time_of_this_thread(|| compared(&before, &after));

@@ -987,6 +987,53 @@ fn apex_or_subdomain(domain: &str, host: &str) -> bool {
             .is_some_and(|rest| rest.ends_with('.'))
 }
 
+/// `host` and every domain above it: each one a `*.domain` rule or entry reaches it from, as
+/// [`apex_or_subdomain`] answers for one of them.
+pub(crate) fn domains_over(host: &str) -> impl Iterator<Item = &str> {
+    let above = host.match_indices('.').map(|(dot, _)| &host[dot + 1..]);
+    std::iter::once(host).chain(above)
+}
+
+/// The `shared_credential` groups of a policy, looked up by the hosts they hold.
+///
+/// A project writes any number of groups, of any number of hosts, and each is asked about once for
+/// every app it declares.
+struct CredentialGroups<'a>(HashMap<(bool, &'a str), Vec<usize>>);
+
+impl<'a> CredentialGroups<'a> {
+    fn of(groups: &'a [Box<[String]>]) -> Self {
+        let mut holding: HashMap<_, Vec<usize>> = HashMap::new();
+        for (at, group) in groups.iter().enumerate() {
+            for entry in group {
+                let key = match entry.strip_prefix("*.") {
+                    Some(domain) => (true, domain),
+                    None => (false, entry.as_str()),
+                };
+                holding.entry(key).or_default().push(at);
+            }
+        }
+        CredentialGroups(holding)
+    }
+
+    /// Those that hold `host`, by the reading [`shared_credential_covers`] gives of each entry.
+    fn holding(&self, host: &str) -> Vec<usize> {
+        let over = domains_over(host).map(|domain| (true, domain));
+        let entries = std::iter::once((false, host)).chain(over);
+        let groups = entries.filter_map(|entry| self.0.get(&entry)).flatten();
+        groups.copied().collect()
+    }
+
+    /// Whether one of them holds every entry of `group`.
+    fn hold(&self, group: &[String]) -> bool {
+        let mut hosts = group.iter().map(|host| self.holding(host));
+        let mut held = hosts.next().unwrap_or_default();
+        for holding in hosts {
+            held.retain(|at| holding.contains(at));
+        }
+        !held.is_empty()
+    }
+}
+
 /// Whether a `shared_credential` entry covers `host`: an exact hostname, or a `*.domain` wildcard
 /// answered by [`apex_or_subdomain`] — the same separator rule an `allow` list's `*.domain` obeys,
 /// so a group cannot be dodged by a spelling the verdict would have refused.
@@ -1818,18 +1865,9 @@ impl EgressPolicy {
             opened.push(OpenedSetting { what, widens, why });
         };
         // A group is a set of hosts a credential travels between, so one a group of `before` holds
-        // whole opens nothing, however the two are written. One written alike is looked up, and the
-        // others alone are compared with every group.
-        let alike: HashSet<&[String]> = before.shared_credential().iter().map(|g| &**g).collect();
-        let held = |group: &[String]| {
-            alike.contains(group)
-                || before.shared_credential().iter().any(|had| {
-                    let in_it =
-                        |host: &String| had.iter().any(|h| shared_credential_covers(h, host));
-                    group.iter().all(in_it)
-                })
-        };
-        for group in self.shared_credential().iter().filter(|g| !held(g)) {
+        // whole opens nothing, however the two are written.
+        let had = CredentialGroups::of(before.shared_credential());
+        for group in self.shared_credential().iter().filter(|g| !had.hold(g)) {
             say(
                 format!("shared_credential {}", group.join(", ")),
                 true,
