@@ -11128,6 +11128,21 @@ mod tests {
         assert!(why.contains("cannot be parsed"), "{why}");
     }
 
+    /// Each span of questions to git starts with every look there is at the paths git reads: what
+    /// the launch took of them is not missing from the watch it starts, nor from the one that ends
+    /// the session. A span opened within another has what is left of that one.
+    #[test]
+    fn a_span_of_questions_to_git_starts_with_every_look() {
+        let path = Path::new("/a");
+        for round in 0..2 {
+            let _asking = GitAsking::open();
+            assert_eq!(git_look(path, 0, path), Ok(()), "{round}");
+            assert!(git_look(path, GIT_LOOKS_MAX, path).is_err(), "{round}");
+            let _within = GitAsking::open();
+            assert!(git_look(path, 0, path).is_err(), "{round}");
+        }
+    }
+
     /// Worktrees the cage added whose `commondir` take between them every look there is at the paths
     /// git reads are named at the end of the session, each as one whose `commondir` is not git's,
     /// and so is one that comes after them.
