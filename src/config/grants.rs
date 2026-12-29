@@ -59,9 +59,14 @@ const SERVICE_PORTS: [u16; 6] = [3306, 5432, 6379, 9200, 11211, 27017];
 /// The first port of the ephemeral range, past which a port rarely carries a public service.
 const EPHEMERAL_FROM: u16 = 49152;
 
+/// How many of the apps that stop on one refusal it names before it counts the others.
+const STOPPED_NAMED: usize = 5;
+
 /// The launch refusals `after` carries that `before` did not, the configuration's own and each
 /// app's, in the words a launch prints them: an app's with its name before it. Counted rather than
-/// compared as sets, so a refusal standing twice after a write and once before it is one more.
+/// compared as sets, so a refusal standing twice after a write and once before it is one more. One
+/// that stops several apps, a rule they share or a bundle they use, is said once, with the first of
+/// them and how many others; two of one app in the same words, of two entries wrong alike, are two.
 ///
 /// A write the gate admits can still stop a launch through another file: a profile that starts
 /// using a bundle whose `deny` entries have no table to land in, or a bundle that gains one an app
@@ -70,18 +75,30 @@ const EPHEMERAL_FROM: u16 = 49152;
 /// the same way, when what it lets apply is what is refused.
 pub(crate) fn refusals_introduced(before: &Resolved, after: &Resolved) -> Vec<String> {
     let mut out = notes_beyond(after.refusals.clone(), before.refusals.clone());
+    let mut stopped: Vec<(String, Vec<String>)> = Vec::new();
+    let mut known: HashMap<(String, usize), usize> = HashMap::new();
     for (name, app) in &after.apps {
         let had = before
             .apps
             .get(name)
             .map(|app| app.refusals.clone())
             .unwrap_or_default();
-        out.extend(
-            notes_beyond(app.refusals.clone(), had)
-                .into_iter()
-                .map(|why| format!("app `{name}`: {why}")),
-        );
+        let mut alike: HashMap<String, usize> = HashMap::new();
+        for why in notes_beyond(app.refusals.clone(), had) {
+            let nth = alike.entry(why.clone()).or_default();
+            *nth += 1;
+            let at = *known.entry((why, *nth)).or_insert_with_key(|(why, _)| {
+                stopped.push((why.clone(), Vec::new()));
+                stopped.len() - 1
+            });
+            stopped[at].1.push(format!("`{name}`"));
+        }
     }
+    out.extend(stopped.into_iter().map(|(why, names)| {
+        let apps = if names.len() == 1 { "app" } else { "apps" };
+        let named = crate::diag::first_named(&names, STOPPED_NAMED);
+        format!("{apps} {named}: {why}")
+    }));
     out
 }
 
@@ -1867,6 +1884,57 @@ mod tests {
         assert_eq!(
             refusals_introduced(&once, &twice),
             ["the configuration's own"]
+        );
+    }
+
+    /// One refusal that stops several apps is said once, where the first of them says it, with the
+    /// apps it stops: five by name and the others counted. An app that stopped on it already is not
+    /// among them, and one that stops twice in the same words is named by a line for each.
+    #[test]
+    fn a_refusal_that_stops_many_apps_is_said_once() {
+        let stopping = |apps: &[(&str, &[&str])]| {
+            let text: String = (apps.iter())
+                .map(|(name, _)| format!("[app.{name}]\ncmd = [\"true\"]\n"))
+                .collect();
+            let mut resolved = resolved(&text, TrustState::Trusted);
+            for (name, refusals) in apps {
+                let app = resolved.apps.get_mut(*name).expect("the app is declared");
+                app.refusals = refusals.iter().map(|why| why.to_string()).collect();
+            }
+            resolved
+        };
+        let none = stopping(&[]);
+        let one = stopping(&[("a", &["shared"])]);
+        assert_eq!(refusals_introduced(&none, &one), ["app `a`: shared"]);
+        let some = stopping(&[
+            ("a", &["shared"]),
+            ("b", &["its own", "shared", "shared"]),
+            ("c", &[]),
+            ("d", &["shared"]),
+        ]);
+        assert_eq!(
+            refusals_introduced(&none, &some),
+            [
+                "apps `a`, `b` and `d`: shared",
+                "app `b`: its own",
+                "app `b`: shared"
+            ]
+        );
+        assert_eq!(
+            refusals_introduced(&one, &some),
+            [
+                "app `b`: its own",
+                "apps `b` and `d`: shared",
+                "app `b`: shared"
+            ]
+        );
+        let names: Vec<String> = (0..9).map(|n| format!("a{n}")).collect();
+        let many: Vec<(&str, &[&str])> = (names.iter())
+            .map(|name| (name.as_str(), &["shared"][..]))
+            .collect();
+        assert_eq!(
+            refusals_introduced(&none, &stopping(&many)),
+            ["apps `a0`, `a1`, `a2`, `a3`, `a4` and 4 more: shared"]
         );
     }
 

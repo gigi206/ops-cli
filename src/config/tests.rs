@@ -18455,7 +18455,11 @@ fn an_unreadable_shared_entry_is_said_once_for_every_app() {
     let introduced = |before: &str, after: &str| {
         super::grants::refusals_introduced(&of(before), &of(after)).len()
     };
-    assert_eq!(introduced("", one), tightened.len());
+    assert_eq!(
+        introduced("", one),
+        1,
+        "one refusal, whichever app it stops"
+    );
     for (before, after) in [(three, one), (one, three), (three, "\"@gone\"")] {
         assert_eq!(introduced(before, after), 0, "{before} then {after}");
     }

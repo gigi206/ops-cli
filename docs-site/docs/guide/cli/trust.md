@@ -128,6 +128,9 @@ sbx: .sbx.toml changed since it was trusted; trusting it grants:
   a launch then stops: app `my`: uses a bundle whose `deny` entries (`evil.example`) …
 ```
 
+One refusal that stops several apps is one line, with the first five of them and how many others:
+`sbx config check` lists each app with what stops it.
+
 The line warns and does not refuse: you can approve the contents and repair the cause
 afterwards.
 
