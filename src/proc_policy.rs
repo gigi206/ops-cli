@@ -111,7 +111,7 @@ impl ProcMode {
 
 /// One compiled exec rule: the raw text (kept for display), the pattern the match is performed
 /// against, and whether it matches the full path or a basename.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ProcRule {
     raw: String,
     /// The raw text folded to its canonical spelling, which is what a target is compared against.

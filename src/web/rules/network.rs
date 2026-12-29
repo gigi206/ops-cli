@@ -173,7 +173,8 @@ impl Reading<'_> {
         }
         facts.push(("Connection", self.connection(rule)));
         if self.list == List::Allow {
-            let (_, traits) = config::rule_traits(rule, self.policy, self.secrets);
+            let reserved = (self.policy).and_then(|policy| config::reservation_of(policy, rule));
+            let (_, traits) = config::rule_traits(rule, reserved, self.secrets);
             if !traits.is_empty() {
                 facts.push(("Worth a look", traits.join(", ")));
             }

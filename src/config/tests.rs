@@ -13779,7 +13779,7 @@ fn secret_using(scheme: &str) -> RawConfig {
 
 /// A signer plugin declaring the variables it reads, so a `[plugin.<name>]` table has something to
 /// be validated against and somewhere for its answer to land.
-fn signer_reading(name: &str, env: &[&str]) -> crate::plugins::signer::SignerPlugin {
+pub(super) fn signer_reading(name: &str, env: &[&str]) -> crate::plugins::signer::SignerPlugin {
     crate::plugins::signer::SignerPlugin {
         name: name.to_string(),
         dir: PathBuf::from(format!("/data/plugins/{name}")),

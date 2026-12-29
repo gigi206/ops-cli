@@ -80,6 +80,7 @@
 //! rule is canonical by construction; a `re:` names a family. A `re:` deny is tried on a third form,
 //! the canonical path with the query left on ([`Request::canonical_url_with_query`]).
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -130,11 +131,14 @@ pub(crate) struct Rule {
 /// the derived equality of an [`EgressPolicy`] built from these rules.
 impl PartialEq for Rule {
     fn eq(&self, other: &Self) -> bool {
-        self.kind == other.kind && self.methods == other.methods && self.layer == other.layer
+        self.identity() == other.identity()
     }
 }
 
 impl Eq for Rule {}
+
+/// What tells a [`Rule`] from another: what it matches, for which verbs and on which plane.
+pub(crate) type RuleIdentity<'a> = (KindIdentity<'a>, &'a Methods, Layer);
 
 /// The enforcement path a rule's scheme selects. [`Layer::L7`] (the default — a bare or `https://`
 /// rule) is **inspected over TLS**: the proxy terminates the TLS (a MITM), parses the HTTP request,
@@ -159,7 +163,7 @@ impl Eq for Rule {}
 /// outbound tripwire are all inert); cleartext keeps the outbound tripwire (it has a head to scan)
 /// but not injection. Both opt-in paths are trusted-only and self-authored, the blast radius stays
 /// that one host, and each is loud, so both are within the threat model.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Layer {
     /// Inspected over TLS (a bare or `https://` rule) — the MITM path. The default.
     #[default]
@@ -238,7 +242,7 @@ pub(crate) enum RuleKind {
 /// forbids writes to that host. It bounds what the agent can drive the upstream's API to do per the
 /// upstream's own verb semantics; it is **not** raw-exfiltration protection (a GET URL still carries
 /// data out).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub(crate) enum Methods {
     /// No method prefix — all verbs, but subject to a per-app `default_methods` rewrite.
     #[default]
@@ -318,7 +322,7 @@ impl Methods {
 /// and/or inclusive `lo-hi` ranges; `:*` admits any port. The least privilege of the bare default
 /// keeps `allow github.com` from being CONNECT-tunnelled to an arbitrary port like 22 (open the
 /// HTTP port explicitly with `:80`/`:*`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Ports {
     /// `:*` — any port.
     Any,
@@ -564,6 +568,11 @@ impl RuleKind {
 }
 
 impl Rule {
+    /// What this rule is compared by, and looked up by among many.
+    pub(crate) fn identity(&self) -> RuleIdentity<'_> {
+        (self.kind.identity(), &self.methods, self.layer)
+    }
+
     /// Whether this rule matches every request `other` matches, as far as the two rules show it:
     /// `other` itself, or a rule for every verb, on the same layer and with no path, whose hosts
     /// and ports take in all of `other`'s. Anything this cannot read off the rules, a `re:`
@@ -1103,32 +1112,36 @@ pub(crate) fn display_host(host: &str) -> String {
     }
 }
 
-/// Two kinds are equal when they are the same variant with the same data; for a regex that is
-/// the same pattern string (the compiled engine has no equality of its own). [`Rule`] then
-/// derives equality over its kind and method set.
+/// What tells a [`RuleKind`] from another: its variant and its data, a regex by its pattern, since
+/// the compiled engine has no equality of its own, and a URL by its path as declared, which says
+/// whether it takes in what is below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum KindIdentity<'a> {
+    Ip(&'a IpAddr, &'a Ports),
+    Host(&'a str, &'a Ports),
+    Subdomain(&'a str, &'a Ports),
+    Url(&'a str, &'a Ports, &'a str),
+    Regex(&'a str),
+}
+
+impl RuleKind {
+    /// What this kind is compared by, and looked up by among many.
+    pub(crate) fn identity(&self) -> KindIdentity<'_> {
+        match self {
+            RuleKind::Ip(ip, ports) => KindIdentity::Ip(ip, ports),
+            RuleKind::Host(host, ports) => KindIdentity::Host(host, ports),
+            RuleKind::Subdomain(domain, ports) => KindIdentity::Subdomain(domain, ports),
+            RuleKind::Url {
+                host, ports, path, ..
+            } => KindIdentity::Url(host, ports, path),
+            RuleKind::Regex { pattern, .. } => KindIdentity::Regex(pattern),
+        }
+    }
+}
+
 impl PartialEq for RuleKind {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (RuleKind::Ip(a, pa), RuleKind::Ip(b, pb)) => a == b && pa == pb,
-            (RuleKind::Host(a, pa), RuleKind::Host(b, pb)) => a == b && pa == pb,
-            (RuleKind::Subdomain(a, pa), RuleKind::Subdomain(b, pb)) => a == b && pa == pb,
-            (
-                RuleKind::Url {
-                    host: h1,
-                    ports: p1,
-                    path: pa1,
-                    ..
-                },
-                RuleKind::Url {
-                    host: h2,
-                    ports: p2,
-                    path: pa2,
-                    ..
-                },
-            ) => h1 == h2 && p1 == p2 && pa1 == pa2,
-            (RuleKind::Regex { pattern: a, .. }, RuleKind::Regex { pattern: b, .. }) => a == b,
-            _ => false,
-        }
+        self.identity() == other.identity()
     }
 }
 
@@ -1791,12 +1804,16 @@ impl EgressPolicy {
             opened.push(OpenedSetting { what, widens, why });
         };
         // A group is a set of hosts a credential travels between, so one a group of `before` holds
-        // whole opens nothing, however the two are written.
+        // whole opens nothing, however the two are written. One written alike is looked up, and the
+        // others alone are compared with every group.
+        let alike: HashSet<&[String]> = before.shared_credential().iter().map(|g| &**g).collect();
         let held = |group: &[String]| {
-            before.shared_credential().iter().any(|had| {
-                let in_it = |host: &String| had.iter().any(|h| shared_credential_covers(h, host));
-                group.iter().all(in_it)
-            })
+            alike.contains(group)
+                || before.shared_credential().iter().any(|had| {
+                    let in_it =
+                        |host: &String| had.iter().any(|h| shared_credential_covers(h, host));
+                    group.iter().all(in_it)
+                })
         };
         for group in self.shared_credential().iter().filter(|g| !held(g)) {
             say(
@@ -1842,7 +1859,8 @@ impl EgressPolicy {
             let what = format!("capture_max_kb = {}", self.capture_body_kb());
             say(what, false, kept);
         }
-        for rule in mute.iter().filter(|rule| !before.mute.contains(rule)) {
+        let muted: HashSet<RuleIdentity> = before.mute.iter().map(Rule::identity).collect();
+        for rule in (mute.iter()).filter(|rule| !muted.contains(&rule.identity())) {
             let why = "its refusals are left out of `sbx net logs`";
             say(format!("mute {rule}"), false, why);
         }
@@ -2002,10 +2020,13 @@ impl EgressPolicy {
             return self;
         }
         let mut all = self.reserved.take().map(Vec::from).unwrap_or_default();
-        for incoming in reserved {
-            all.retain(|standing| standing.rule.kind != incoming.rule.kind);
-            all.push(incoming);
-        }
+        let destinations = reserved.iter().map(|r| r.rule.kind.identity());
+        let last: HashMap<KindIdentity, usize> = destinations.zip(0..).collect();
+        all.retain(|standing| !last.contains_key(&standing.rule.kind.identity()));
+        let stands = |(at, r): (usize, &Reservation)| last[&r.rule.kind.identity()] == at;
+        let stands: Vec<bool> = reserved.iter().enumerate().map(stands).collect();
+        let incoming = reserved.into_iter().zip(stands);
+        all.extend(incoming.filter_map(|(incoming, stands)| stands.then_some(incoming)));
         self.reserved = Some(all.into_boxed_slice());
         self
     }

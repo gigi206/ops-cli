@@ -528,18 +528,6 @@ fn a_path_as_long_as_the_kernel_takes_is_answered_as_the_kernel_answers_it() {
 /// walk is made on the one thread every other call of the cage waits behind.
 #[test]
 fn a_path_costs_no_more_than_its_length_whatever_it_names() {
-    let spent = || {
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `now` is a live `timespec` for the call to fill.
-        assert_eq!(
-            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) },
-            0
-        );
-        std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
-    };
     let dir = TmpDir::new();
     let canonical = std::fs::canonicalize(dir.path()).expect("canonical fixture root");
     let deep = format!("{}{}", utf8(&canonical), "/self".repeat(700));
@@ -547,10 +535,12 @@ fn a_path_costs_no_more_than_its_length_whatever_it_names() {
     std::fs::write(format!("{deep}/f"), "reached\n").expect("a file under them");
     let lens = reaching_lens(&canonical);
     let me = std::process::id();
-    let before = spent();
-    let there = text(&lens, me, libc::AT_FDCWD, &format!("{deep}/f"));
-    let absent = reached(&lens, me, libc::AT_FDCWD, &format!("{deep}/absent"));
-    let took = spent() - before;
+    let ((there, absent), took) = crate::testutil::time_of_this_thread(|| {
+        (
+            text(&lens, me, libc::AT_FDCWD, &format!("{deep}/f")),
+            reached(&lens, me, libc::AT_FDCWD, &format!("{deep}/absent")),
+        )
+    });
     assert_eq!(there.as_deref(), Ok("reached\n"));
     assert_eq!(absent, Err(libc::ENOENT));
     assert!(

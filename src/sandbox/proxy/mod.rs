@@ -251,7 +251,7 @@ use wire::*;
 // Re-exported crate-wide: the signer manifest validator has to refuse a header by the same rule the
 // injection path strips one by, or a manifest can name a spelling the guard does not recognise and
 // the injection does. See [`header_name_eq`]'s own doc for why `_` folds onto `-`.
-pub(crate) use wire::header_name_eq;
+pub(crate) use wire::{folded_header_name, header_name_eq};
 // Re-exported for the same reason: a credential and a signer's answer are admitted by the rule a
 // request head is read by, so what one plane would refuse is refused before any plane writes it.
 pub(crate) use wire::carries_control_byte;

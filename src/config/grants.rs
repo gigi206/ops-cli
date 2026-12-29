@@ -11,11 +11,15 @@
 //! Every [`Grant`] carries a [`Risk`]. The risks are heuristics over the shape of what is granted,
 //! never a verdict: nothing here refuses anything, and the decision stays with whoever approves.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::Hash;
 
 use super::manage::notes_beyond;
 use super::{GuiPolicy, NetworkPolicy, Resolved};
-use crate::allowlist::{DefaultAction, EgressPolicy, Layer, Ports, Reservation, Rule, RuleKind};
+use crate::allowlist::{
+    DefaultAction, EgressPolicy, Layer, Ports, Reservation, Rule, RuleIdentity, RuleKind,
+};
 use crate::proc_policy::{ProcMode, ProcPolicy};
 use crate::sandbox::{AddrRefusal, ip_refusal};
 
@@ -194,7 +198,11 @@ pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
         let mut now = now_alone.clone();
         now.merge_app(app.clone());
         let mut own = Vec::new();
-        delta(&was, &now, Some(name), &mut own);
+        let folded = Folded {
+            app: name,
+            onto: (&was_alone, &now_alone),
+        };
+        delta(&was, &now, Some(&folded), &mut own);
         app_grants(name, old, app, &mut own);
         out.extend(
             own.into_iter()
@@ -301,13 +309,58 @@ fn grant(app: Option<&String>, field: &'static str, what: String, risk: Risk, wh
     }
 }
 
+/// The entries of `list` that `beside` holds no equal of, in their order.
+///
+/// They are looked up rather than searched for: a project fills these lists as it likes, and each
+/// is compared once for every app it declares.
+fn absent_from<'a, T: Eq + Hash>(
+    list: &'a [T],
+    beside: &'a [T],
+) -> impl Iterator<Item = &'a T> + use<'a, T> {
+    let held: HashSet<&T> = beside.iter().collect();
+    list.iter().filter(move |entry| !held.contains(entry))
+}
+
+/// [`absent_from`] for rules, looked up by what they are compared by.
+fn rules_absent_from<'a>(
+    rules: &'a [Rule],
+    beside: &'a [Rule],
+) -> impl Iterator<Item = &'a Rule> + use<'a> {
+    let held: HashSet<_> = beside.iter().map(Rule::identity).collect();
+    rules
+        .iter()
+        .filter(move |rule| !held.contains(&rule.identity()))
+}
+
+/// `list` by the key each entry is told by, the first of those that share one.
+fn first_by<'a, T, K: Eq + Hash>(
+    list: impl IntoIterator<Item = &'a T>,
+    key: impl Fn(&'a T) -> K,
+) -> HashMap<K, &'a T> {
+    let mut by = HashMap::new();
+    for entry in list {
+        by.entry(key(entry)).or_insert(entry);
+    }
+    by
+}
+
+/// The app two compared configurations launch, and the two baselines it is folded onto.
+///
+/// What the baselines grant is listed already ([`grants`]), so where the app keeps the lists of both
+/// as they are, a comparison that reads every pair of their entries is not made again for it.
+struct Folded<'a> {
+    app: &'a String,
+    onto: (&'a Resolved, &'a Resolved),
+}
+
 /// The grants of one resolution over another, field by field.
 ///
 /// The destructuring is exhaustive on purpose: a field added to [`Resolved`] fails to compile here
 /// until it is classified, so a new security field cannot reach a launch without the review naming
 /// it. A field named `_` was weighed and grants nothing: it is free, a display affordance, the
 /// global layer's alone, or I/O the pure resolution leaves empty.
-fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Vec<Grant>) {
+fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut Vec<Grant>) {
+    let app = folded.map(|folded| folded.app);
     let Resolved {
         env,
         env_layer: _,
@@ -391,7 +444,7 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
     };
 
     // The value is left to the diff, since a proxy's may carry a password.
-    for (name, _) in env.iter().filter(|set| !before.env.contains(set)) {
+    for (name, _) in absent_from(env, &before.env) {
         let (risk, why) = if super::is_reserved_env_key(name) {
             (
                 Risk::Notable,
@@ -403,8 +456,9 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
         push("env", name.clone(), risk, why);
     }
 
+    let bound = first_by(&before.binds, |bind| bind.path.as_path());
     for bind in binds {
-        let was = before.binds.iter().find(|b| b.path == bind.path);
+        let was = bound.get(bind.path.as_path());
         let path = bind.path.display();
         match (was, bind.writable) {
             (None, true) => push(
@@ -448,15 +502,13 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
             );
         }
     }
-    for name in accepts_fresh_releases {
-        if !before.accepts_fresh_releases.contains(name) {
-            push(
-                "accepts_fresh_releases",
-                name.clone(),
-                Risk::Notable,
-                "installs a release with no cooling-off delay",
-            );
-        }
+    for name in absent_from(accepts_fresh_releases, &before.accepts_fresh_releases) {
+        push(
+            "accepts_fresh_releases",
+            name.clone(),
+            Risk::Notable,
+            "installs a release with no cooling-off delay",
+        );
     }
     if *apps_share_install_pools && !before.apps_share_install_pools {
         push(
@@ -504,15 +556,13 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
             );
         }
     }
-    for step in provisions {
-        if !before.provisions.contains(step) {
-            push(
-                "provision",
-                format!("{} ({})", step.argv.join(" "), step.bundle),
-                Risk::Info,
-                "an install step of that bundle, run in the cage before the app",
-            );
-        }
+    for step in absent_from(provisions, &before.provisions) {
+        push(
+            "provision",
+            format!("{} ({})", step.argv.join(" "), step.bundle),
+            Risk::Info,
+            "an install step of that bundle, run in the cage before the app",
+        );
     }
     if nixpkgs_project.is_some() && *nixpkgs_project != before.nixpkgs_project {
         let source = nixpkgs_project.clone().unwrap_or_default();
@@ -524,7 +574,8 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
         );
     }
 
-    network_grants(&before.network, network, secrets, &mut push);
+    let onto = folded.map(|Folded { onto, .. }| (&onto.0.network, &onto.1.network));
+    network_grants(&before.network, network, onto, secrets, &mut push);
 
     if !*egress_stats && before.egress_stats {
         push(
@@ -534,7 +585,10 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
             "egress counters off",
         );
     }
-    proc_grants(&before.proc, proc, &mut push);
+    if !folded.is_some_and(|Folded { onto, .. }| onto.0.proc == before.proc && onto.1.proc == *proc)
+    {
+        proc_grants(&before.proc, proc, &mut push);
+    }
     if *notify != before.notify {
         push(
             "notify",
@@ -587,15 +641,13 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
             push(field, "true".into(), Risk::Notable, why);
         }
     }
-    for port in forward {
-        if !before.forward.contains(port) {
-            push(
-                "forward",
-                port.to_string(),
-                Risk::Notable,
-                "host loopback port, reachable by every local user",
-            );
-        }
+    for port in absent_from(forward, &before.forward) {
+        push(
+            "forward",
+            port.to_string(),
+            Risk::Notable,
+            "host loopback port, reachable by every local user",
+        );
     }
     for (name, now, was) in [
         (
@@ -630,26 +682,23 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
             push("seccomp", token, Risk::High, "syscall re-permitted");
         }
     }
-    for device in devices {
-        if !before.devices.contains(device) {
-            push(
-                "devices",
-                device.display().to_string(),
-                Risk::Notable,
-                "host device",
-            );
-        }
+    for device in absent_from(devices, &before.devices) {
+        push(
+            "devices",
+            device.display().to_string(),
+            Risk::Notable,
+            "host device",
+        );
     }
+    let denied: HashSet<&String> = fs.deny.iter().collect();
     for (was, now, list) in [
         (&before.fs.deny, &fs.deny, "deny"),
         (&before.fs.readonly, &fs.readonly, "readonly"),
         (&before.fs.scan, &fs.scan, "scan"),
     ] {
-        // Through a set: any project fills these lists, and this is asked once for each app.
-        let now: std::collections::HashSet<&String> = now.iter().collect();
-        for entry in was.iter().filter(|e| !now.contains(e)) {
+        for entry in absent_from(was, now) {
             // A read-only path that is now denied is closed further.
-            if list == "readonly" && fs.deny.contains(entry) {
+            if list == "readonly" && denied.contains(entry) {
                 continue;
             }
             push(
@@ -677,15 +726,13 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
             "git hooks writable",
         );
     }
-    for key in ssh_agent {
-        if !before.ssh_agent.contains(key) {
-            push(
-                "ssh_agent",
-                key.clone(),
-                Risk::High,
-                "a key the cage can sign with",
-            );
-        }
+    for key in absent_from(ssh_agent, &before.ssh_agent) {
+        push(
+            "ssh_agent",
+            key.clone(),
+            Risk::High,
+            "a key the cage can sign with",
+        );
     }
     if !*ssh_agent_confirm && before.ssh_agent_confirm {
         push(
@@ -721,14 +768,22 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
             "session record",
         );
     }
-    for secret in secrets.iter().filter(|s| !before.secrets.contains(s)) {
-        // One target may carry several credentials, each in headers of its own, so what this one
-        // changes is the one it shares a header with.
-        let was = before
-            .secrets
-            .iter()
-            .find(|s| s.to == secret.to && s.header_shared_with(secret).is_some());
-        match was {
+    // One target may carry several credentials, each in headers of its own, so what one changes is
+    // one it shares a header with. No two of a configuration share one
+    // ([`super::secrets::upsert_secret`]), so a credential that did not change is found by any of
+    // its headers, and so is one whose programs alone did.
+    let written = |secret| {
+        let headers = super::HeaderSecret::headers(secret).into_iter();
+        let folded = |header| Vec::from_iter(crate::sandbox::folded_header_name(header));
+        headers.map(move |header| (secret.to.identity(), folded(header)))
+    };
+    let writers = before.secrets.iter();
+    let writer: HashMap<(RuleIdentity, Vec<u8>), &super::HeaderSecret> = writers
+        .flat_map(|secret| written(secret).map(move |header| (header, secret)))
+        .collect();
+    for secret in secrets {
+        match written(secret).find_map(|header| writer.get(&header).copied()) {
+            Some(was) if was == secret => {}
             None => push(
                 "secret",
                 format!("{} ({})", secret.to, secret.header),
@@ -752,8 +807,9 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
             },
         }
     }
+    let declared = first_by(&before.tasks, |task| task.name.as_str());
     for task in tasks {
-        if !before.tasks.contains(task) {
+        if declared.get(task.name.as_str()) != Some(&task) {
             let open: Vec<String> = super::tasks::interpreters_of(task)
                 .iter()
                 .map(|name| format!("`{name}`"))
@@ -837,10 +893,12 @@ pub(crate) fn sort_grants(grants: &mut Vec<Grant>) {
 }
 
 /// The grants of one network posture over another. Only a widening is a grant: moving to
-/// `isolated`, or off `shared`, takes reach away.
+/// `isolated`, or off `shared`, takes reach away. `onto` is the postures of the two baselines, for
+/// an app ([`Folded`]).
 fn network_grants(
     before: &NetworkPolicy,
     after: &NetworkPolicy,
+    onto: Option<(&NetworkPolicy, &NetworkPolicy)>,
     secrets: &[super::HeaderSecret],
     push: &mut impl FnMut(&'static str, String, Risk, &str),
 ) {
@@ -869,20 +927,28 @@ fn network_grants(
                     ),
                 );
             }
-            policy_grants(None, now, secrets, push)
+            policy_grants(None, now, None, secrets, push)
         }
         (NetworkPolicy::Allowlist(was), NetworkPolicy::Allowlist(now)) => {
-            policy_grants(Some(was), now, secrets, push)
+            let onto = match onto {
+                Some((NetworkPolicy::Allowlist(was), NetworkPolicy::Allowlist(now))) => {
+                    Some((&**was, &**now))
+                }
+                _ => None,
+            };
+            policy_grants(Some(was), now, onto, secrets, push)
         }
     }
 }
 
 /// The grants of one egress policy over another (`None`: over no egress at all). The built-in
 /// self-equip set is every policy's, so its rules are not listed: it is something an approval
-/// grants only over no egress at all, which [`network_grants`] says in one line.
+/// grants only over no egress at all, which [`network_grants`] says in one line. `onto` is the
+/// policies of the two baselines, for an app that has one over each ([`Folded`]).
 fn policy_grants(
     before: Option<&EgressPolicy>,
     after: &EgressPolicy,
+    onto: Option<(&EgressPolicy, &EgressPolicy)>,
     secrets: &[super::HeaderSecret],
     push: &mut impl FnMut(&'static str, String, Risk, &str),
 ) {
@@ -895,15 +961,17 @@ fn policy_grants(
             "everything not denied is reachable",
         );
     }
-    for rule in after.allow_rules() {
-        if rule.builtin || before.is_some_and(|b| b.allow_rules().contains(rule)) {
+    let none = EgressPolicy::default();
+    let had = before.unwrap_or(&none);
+    let reserved = first_by(after.reserved(), |r| r.rule().kind.identity());
+    for rule in rules_absent_from(after.allow_rules(), had.allow_rules()) {
+        if rule.builtin {
             continue;
         }
-        let (risk, why) = rule_traits(rule, Some(after), secrets);
+        let (risk, why) = rule_traits(rule, reserved.get(&rule.kind.identity()).copied(), secrets);
         push("network", format!("allow {rule}"), risk, &why.join(", "));
     }
-    let none = EgressPolicy::default();
-    for setting in after.settings_opened_from(before.unwrap_or(&none)) {
+    for setting in after.settings_opened_from(had) {
         let risk = if setting.widens {
             Risk::Notable
         } else {
@@ -912,32 +980,33 @@ fn policy_grants(
         push("network", setting.what, risk, setting.why);
     }
     if let Some(before) = before {
-        for rule in before.deny_rules() {
-            if !after.deny_rules().contains(rule) {
-                push(
-                    "network",
-                    format!("deny {rule}"),
-                    Risk::Notable,
-                    "a refusal is lifted",
-                );
-            }
+        for rule in rules_absent_from(before.deny_rules(), after.deny_rules()) {
+            push(
+                "network",
+                format!("deny {rule}"),
+                Risk::Notable,
+                "a refusal is lifted",
+            );
+        }
+        if onto.is_some_and(|(was, now)| reserve_alike(was, before) && reserve_alike(now, after)) {
+            return;
         }
         // What still reaches a destination once its reservation is lifted: a posture that does not
         // refuse by default (`allow` admits it, `ask` lets a person admit any program), or an
         // `allow` rule, the built-in self-equip set's included, reaching some of it for any verb,
         // path or plane.
-        let builtin = crate::sandbox::builtin_allow_rules();
+        let builtin = LazyCell::new(crate::sandbox::builtin_allow_rules);
         let still_reached = |was: &Reservation| {
             after.default_action() != DefaultAction::Deny
                 || after
                     .allow_rules()
                     .iter()
-                    .chain(&builtin)
+                    .chain(builtin.iter())
                     .any(|r| was.opened_by(r))
         };
         for was in before.reserved() {
             let rule = was.rule();
-            match reservation_of(after, rule) {
+            match reserved.get(&rule.kind.identity()) {
                 // Lifted while the destination is still reached: that part opens to everyone.
                 // Lifted with its destination closed, it grants nothing.
                 None if still_reached(was) => push(
@@ -966,6 +1035,16 @@ fn policy_grants(
             }
         }
     }
+}
+
+/// Whether two policies answer alike for every reservation lifted or kept: they hold the same ones,
+/// refuse the same by default, and allow the same destinations. The verbs are not read, since an
+/// app's `default_methods` rewrites those of the rules it inherits.
+fn reserve_alike(one: &EgressPolicy, other: &EgressPolicy) -> bool {
+    one.default_action() == other.default_action()
+        && one.reserved() == other.reserved()
+        && one.allow_rules().len() == other.allow_rules().len()
+        && (one.allow_rules().iter().zip(other.allow_rules())).all(|(a, b)| a.kind == b.kind)
 }
 
 /// How a credential changed when only the programs it is held for did.
@@ -1022,7 +1101,7 @@ fn by_change(was: &super::HeaderSecret, now: &super::HeaderSecret) -> Option<ByC
 /// The reservation of `policy` whose destination is `rule`'s, compared by host and port alone: an
 /// app's `default_methods` rewrites the method set of the `allow` rule a reservation added, never
 /// the destination, and a reservation covers its destination on every plane.
-pub(super) fn reservation_of<'a>(policy: &'a EgressPolicy, rule: &Rule) -> Option<&'a Reservation> {
+pub(crate) fn reservation_of<'a>(policy: &'a EgressPolicy, rule: &Rule) -> Option<&'a Reservation> {
     policy
         .reserved()
         .iter()
@@ -1030,17 +1109,15 @@ pub(super) fn reservation_of<'a>(policy: &'a EgressPolicy, rule: &Rule) -> Optio
 }
 
 /// The risk of one `allow` rule and what a reader of it is told: every trait that earns the risk,
-/// then the programs a reservation of `policy` keeps its destination to, rather than leave them to
-/// be found under `[network.reserve]`.
+/// then the programs `reserved`, the reservation of its destination ([`reservation_of`]), keeps it
+/// to, rather than leave them to be found under `[network.reserve]`.
 pub(crate) fn rule_traits(
     rule: &Rule,
-    policy: Option<&EgressPolicy>,
+    reserved: Option<&Reservation>,
     secrets: &[super::HeaderSecret],
 ) -> (Risk, Vec<String>) {
     let (risk, traits) = rule_risk(rule, secrets);
-    let only = policy
-        .and_then(|policy| reservation_of(policy, rule))
-        .map(|r| format!("only for {}", r.by().join(", ")));
+    let only = reserved.map(|r| format!("only for {}", r.by().join(", ")));
     let why = traits.into_iter().map(str::to_string).chain(only);
     (risk, why.collect())
 }
@@ -1133,7 +1210,8 @@ fn proc_grants(
             "process enforcement loosened",
         );
     }
-    for rule in &before.deny {
+    // One kept as it is needs no look at the others, which are read for a wider one.
+    for rule in absent_from(&before.deny, &after.deny) {
         if !after.still_denies(rule) {
             push(
                 "proc",
@@ -1144,15 +1222,13 @@ fn proc_grants(
         }
     }
     if matches!(after.mode, ProcMode::Ask | ProcMode::Confine) {
-        for rule in &after.allow {
-            if !before.allow.contains(rule) {
-                push(
-                    "proc",
-                    format!("allow {}", rule.as_str()),
-                    Risk::Info,
-                    "runs without asking",
-                );
-            }
+        for rule in absent_from(&after.allow, &before.allow) {
+            push(
+                "proc",
+                format!("allow {}", rule.as_str()),
+                Risk::Info,
+                "runs without asking",
+            );
         }
     }
 }
@@ -1287,24 +1363,355 @@ mod tests {
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
 
-    /// The closed paths are compared once for each app, in a time their count bounds and not its
-    /// square.
+    /// Every list a review compares, each with an entry that stays, one that changes, one that goes
+    /// and one that comes, says what came and what changed, and of the lists that close something
+    /// what went. An entry that stays is named by none.
     #[test]
-    fn the_closed_paths_are_compared_without_a_search_per_entry() {
-        let paths: Vec<String> = (0..9000).map(|i| format!("f{i}")).collect();
-        let apps: String = (0..100)
+    fn each_list_is_compared_entry_by_entry() {
+        let secret = |header: &str, from: &str| {
+            format!(
+                "[[secret.\"s.test\"]]\nfrom = \"env://{from}\"\nheader = \"{header}\"\n\
+                 type = \"raw\"\n"
+            )
+        };
+        let before = format!(
+            "devices.allow = [\"/dev/stay\", \"/dev/go\"]\nforward = [1001, 1002, \"1003:2003\"]\n\
+             ssh_agent.allow = [\"stay\", \"go\"]\n\
+             binds = [\"/stay\", \"/open\", {{ path = \"/shut\", mode = \"rw\" }}, \"/go\"]\n\
+             [env]\nSTAY = \"1\"\nMOVE = \"1\"\nGO = \"1\"\n\
+             [fs]\ndeny = [\"d-stay\", \"d-go\"]\nreadonly = [\"r-stay\", \"r-go\", \"r-shut\"]\n\
+             [proc]\nmode = \"ask\"\nallow = [\"p-stay\", \"p-go\"]\n\
+             deny = [\"n-stay\", \"n-go\", \"wide1\"]\n\
+             [network]\nmode = \"deny\"\nallow = [\"stay.test\", \"go.test\", \"v.test\"]\n\
+             deny = [\"x-stay.test\", \"x-go.test\"]\nmute = [\"m-stay.test\", \"m-go.test\"]\n\
+             shared_credential = [[\"a.test\", \"b.test\", \"c.test\"], [\"g.test\", \"h.test\"]]\n\
+             [network.reserve.\"k-stay.test\"]\nby = [\"curl\"]\n[network.reserve.\"k-more.test\"]\nby = [\"curl\"]\n\
+             {}{}{}[task.stay]\ncmd = [\"x\"]\n[task.move]\ncmd = [\"x\"]\n[task.go]\ncmd = [\"x\"]\n",
+            secret("X-Stay", "S"),
+            secret("X-Move", "M"),
+            secret("X-Go", "G"),
+        );
+        let after = format!(
+            "devices.allow = [\"/dev/come\", \"/dev/stay\"]\nforward = [1004, \"1005:2003\", 1001]\n\
+             ssh_agent.allow = [\"come\", \"stay\"]\n\
+             binds = [\"/come\", \"/shut\", {{ path = \"/open\", mode = \"rw\" }}, \"/stay\"]\n\
+             [env]\nCOME = \"1\"\nMOVE = \"2\"\nSTAY = \"1\"\n\
+             [fs]\ndeny = [\"d-come\", \"d-stay\", \"r-shut\"]\nreadonly = [\"r-come\", \"r-stay\"]\n\
+             [proc]\nmode = \"ask\"\nallow = [\"p-come\", \"p-stay\"]\n\
+             deny = [\"n-come\", \"n-stay\", \"wide?\"]\n\
+             [network]\nmode = \"deny\"\nallow = [\"come.test\", \"{{GET}} v.test\", \"stay.test\"]\n\
+             deny = [\"x-come.test\", \"x-stay.test\"]\nmute = [\"m-come.test\", \"m-stay.test\"]\n\
+             shared_credential = [[\"g.test\", \"h.test\"], [\"b.test\", \"a.test\"], [\"i.test\", \"j.test\"]]\n\
+             [network.reserve.\"k-more.test\"]\nby = [\"curl\", \"wget\"]\n[network.reserve.\"k-stay.test\"]\nby = [\"curl\"]\n\
+             {}{}{}[task.come]\ncmd = [\"x\"]\n[task.move]\ncmd = [\"y\"]\n[task.stay]\ncmd = [\"x\"]\n",
+            secret("X-Come", "C"),
+            secret("x_move", "N"),
+            secret("X-Stay", "S"),
+        );
+        let named = over(&before, &after);
+        let named: Vec<String> = (named.iter())
+            .map(|g| format!("{:?} {} {} — {}", g.risk, g.field, g.what, g.why))
+            .collect();
+        let (injected, changed) = (
+            "a credential is injected here",
+            "credential source or shape changed",
+        );
+        let loopback = "host loopback port, reachable by every local user";
+        let (closed, muted) = (
+            "a closed path reopens",
+            "its refusals are left out of `sbx net logs`",
+        );
+        let expected = [
+            "High binds /open (rw) — now writable from the cage".to_string(),
+            format!("High secret https://s.test (X-Come) — {injected}"),
+            format!("High secret https://s.test (x_move) — {changed}"),
+            "High ssh_agent come — a key the cage can sign with".into(),
+            "Notable binds /come (ro) — readable from the cage".into(),
+            "Notable devices /dev/come — host device".into(),
+            format!("Notable forward 1004 — {loopback}"),
+            format!("Notable forward 1005:2003 — {loopback}"),
+            format!("Notable fs deny d-go — {closed}"),
+            format!("Notable fs readonly r-go — {closed}"),
+            "Notable network deny https://x-go.test — a refusal is lifted".into(),
+            "Notable network reserve https://k-more.test by wget — more programs may reach a \
+             reserved destination"
+                .into(),
+            "Notable network shared_credential i.test, j.test — a credential the cage signs in for \
+             on one of them travels to the others"
+                .into(),
+            "Notable proc deny n-go — may now run".into(),
+            "Notable task come — a declared operation".into(),
+            "Notable task move — a declared operation".into(),
+            "Info env COME — set in the cage's environment".into(),
+            "Info env MOVE — set in the cage's environment".into(),
+            "Info network allow https://come.test — ".into(),
+            "Info network allow {GET} https://v.test — ".into(),
+            format!("Info network mute https://m-come.test — {muted}"),
+            "Info proc allow p-come — runs without asking".into(),
+        ];
+        assert_eq!(named, expected);
+    }
+
+    /// What an app's own lists open is named under it, whichever of the two sides has lists of its
+    /// own: a refusal its table no longer carries, and a reservation lifted from a destination that
+    /// its rules or its posture still reach.
+    #[test]
+    fn an_app_with_lists_of_its_own_is_weighed_on_them() {
+        let enforce = |deny: &str| format!("proc.mode = \"enforce\"\nproc.deny = [{deny}]\n");
+        let network = |mode: &str, allow: &str| {
+            format!("network.mode = \"{mode}\"\nnetwork.allow = [{allow}]\n")
+        };
+        let of = |baseline: &str, own: &str| {
+            format!("{baseline}[app.own]\ncmd = [\"x\"]\n{own}[app.plain]\ncmd = [\"x\"]\n")
+        };
+        let reserved = |at: &str| format!("[{at}network.reserve.\"r.test\"]\nby = [\"curl\"]\n");
+        let (nc, both) = (enforce("\"nc\""), enforce("\"nc\", \"dd\""));
+        let (a, every) = (network("deny", "\"a.test\""), network("deny", "\"*.test\""));
+        let beside = network("deny", "\"*.test\", \"r.test\"");
+        let (held, held_by_app) = (reserved(""), reserved("app.own."));
+        let lifted = [(Some("own"), "reserve https://r.test")];
+        type Named<'a> = &'a [(Option<&'a str>, &'a str)];
+        let cases: [(String, String, Named); 6] = [
+            (of(&nc, ""), of(&enforce(""), ""), &[(None, "deny nc")]),
+            (of(&nc, &both), of(&nc, &nc), &[(Some("own"), "deny dd")]),
+            (
+                of(&nc, ""),
+                of(&nc, &enforce("\"dd\"")),
+                &[(Some("own"), "deny nc")],
+            ),
+            (
+                of(&format!("{a}{held}"), &format!("{every}{held_by_app}")),
+                of(&a, &every),
+                &lifted,
+            ),
+            (
+                of(&beside, &format!("{every}{held_by_app}")),
+                of(&beside, &beside),
+                &lifted,
+            ),
+            (
+                of(&format!("{a}{held}"), &format!("{a}{held_by_app}")),
+                of(&a, &a.replace("deny", "ask")),
+                &lifted,
+            ),
+        ];
+        for (at, (before, after, expected)) in cases.into_iter().enumerate() {
+            let got = over(&before, &after);
+            let named: Vec<(Option<&str>, &str)> = (got.iter())
+                .map(|g| (g.app.as_deref(), g.what.as_str()))
+                .collect();
+            assert_eq!(named, expected, "case {at}");
+        }
+    }
+
+    /// What every pair of entries is read for is read once for the apps that keep the baseline's
+    /// lists, and not once for each.
+    #[test]
+    fn a_policy_kept_by_every_app_is_weighed_once() {
+        let apps: String = (0..500)
             .map(|i| format!("[app.a{i}]\ncmd = [\"x\"]\n"))
             .collect();
-        let of = |paths: &[String]| {
-            resolved(&format!("fs.deny = {paths:?}\n{apps}"), TrustState::Trusted)
+        let list = |shape: &str| -> Vec<String> {
+            let entries = (0..700).map(|i| shape.replace('#', &i.to_string()));
+            entries.collect()
         };
-        let (before, after) = (of(&paths), of(&paths[1..]));
-        let started = std::time::Instant::now();
-        let named = grants(before, after);
-        let took = started.elapsed();
-        let whats: Vec<&str> = named.iter().map(|g| g.what.as_str()).collect();
-        assert_eq!(whats, ["deny f0"]);
-        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        let reserved = list("[network.reserve.\"r#.test\"]\nby = [\"curl\"]\n").concat();
+        let before = resolved(
+            &format!(
+                "proc.mode = \"enforce\"\nproc.deny = {:?}\n{reserved}",
+                list("p#")
+            ),
+            TrustState::Trusted,
+        );
+        let of = |apps: &str| {
+            let (deny, allow) = (list("q#*"), list("h#.test"));
+            let text = format!(
+                "proc.mode = \"enforce\"\nproc.deny = {deny:?}\nnetwork.allow = {allow:?}\n{apps}"
+            );
+            resolved(&text, TrustState::Trusted)
+        };
+        let took = |after: Resolved| {
+            crate::testutil::time_of_this_thread(|| grants(before.clone(), after)).1
+        };
+        let (alone, shared) = (took(of("")), took(of(&apps)));
+        assert!(
+            shared < alone * 60,
+            "{alone:?} alone, {shared:?} with 500 apps"
+        );
+    }
+
+    /// Each list is compared once for every app, in a time its entries bound and not their square.
+    #[test]
+    fn a_long_list_is_compared_without_a_search_per_entry() {
+        type Fill = fn(&mut Resolved, std::ops::Range<usize>);
+        fn network(resolved: &mut Resolved, fill: impl FnOnce(EgressPolicy) -> EgressPolicy) {
+            resolved.network = NetworkPolicy::Allowlist(Box::new(fill(EgressPolicy::default())));
+        }
+        fn rules(of: std::ops::Range<usize>) -> Vec<Rule> {
+            let one = crate::allowlist::classify("h.test").expect("a rule");
+            let host = |i| Rule {
+                kind: RuleKind::Host(format!("h{i}.test"), Ports::default()),
+                ..one.clone()
+            };
+            of.map(host).collect()
+        }
+        let shapes: [(&str, Fill, Option<&str>); 15] = [
+            (
+                "env",
+                |r, of| r.env = of.map(|i| (format!("V{i}"), "1".into())).collect(),
+                None,
+            ),
+            (
+                "binds",
+                |r, of| {
+                    let bind = |i| crate::config::Bind {
+                        path: format!("/srv/some/where/d{i}").into(),
+                        writable: false,
+                    };
+                    r.binds = of.map(bind).collect();
+                },
+                None,
+            ),
+            (
+                "devices",
+                |r, of| r.devices = of.map(|i| format!("/dev/d{i}").into()).collect(),
+                None,
+            ),
+            (
+                "forward",
+                |r, of| {
+                    let port = |i| crate::config::ForwardPort::same(1 + i as u16);
+                    r.forward = of.map(port).collect();
+                },
+                None,
+            ),
+            (
+                "ssh_agent",
+                |r, of| r.ssh_agent = of.map(|i| format!("key {i}")).collect(),
+                None,
+            ),
+            (
+                "provisions",
+                |r, of| {
+                    let step = |i| crate::config::BundleProvision {
+                        bundle: "b".into(),
+                        argv: vec!["x".into(), format!("{i}")],
+                    };
+                    r.provisions = of.map(step).collect();
+                },
+                None,
+            ),
+            (
+                "proc.deny",
+                |r, of| {
+                    let rules: Vec<String> = of.map(|i| format!("p{i}")).collect();
+                    r.proc = ProcPolicy::new(ProcMode::Enforce, &[], &rules);
+                },
+                Some("deny p0"),
+            ),
+            (
+                "proc.allow",
+                |r, of| {
+                    let rules: Vec<String> = of.map(|i| format!("p{i}")).collect();
+                    r.proc = ProcPolicy::new(ProcMode::Ask, &rules, &[]);
+                },
+                None,
+            ),
+            (
+                "network.allow",
+                |r, of| network(r, |policy| policy.with_rules(rules(of), Vec::new())),
+                None,
+            ),
+            (
+                "network.deny",
+                |r, of| network(r, |policy| policy.with_rules(Vec::new(), rules(of))),
+                Some("deny https://h0.test"),
+            ),
+            (
+                "network.mute",
+                |r, of| network(r, |policy| policy.with_mute(rules(of))),
+                None,
+            ),
+            (
+                "network.shared_credential",
+                |r, of| {
+                    let group = |i| vec![format!("a{i}.test"), format!("b{i}.test")];
+                    network(r, |policy| {
+                        policy.with_shared_credential(of.map(group).collect())
+                    });
+                },
+                None,
+            ),
+            (
+                "network.reserve",
+                |r, of| {
+                    let rules = rules(of);
+                    let held = |rule: &Rule| Reservation::new(rule.clone(), vec!["curl".into()]);
+                    let reserved = rules.iter().map(|rule| held(rule).expect("a host"));
+                    let reserved = reserved.collect();
+                    network(r, |policy| {
+                        policy.with_rules(rules, Vec::new()).with_reserved(reserved)
+                    });
+                },
+                None,
+            ),
+            (
+                "secret",
+                |r, of| {
+                    let held = r.secrets[0].clone();
+                    let secret = |i| crate::config::HeaderSecret {
+                        header: format!("X-{i}"),
+                        ..held.clone()
+                    };
+                    r.secrets = of.map(secret).collect();
+                },
+                None,
+            ),
+            (
+                "task",
+                |r, of| {
+                    let held = r.tasks[0].clone();
+                    let task = |i| crate::config::TaskSpec {
+                        name: format!("t{i}"),
+                        ..held.clone()
+                    };
+                    r.tasks = of.map(task).collect();
+                },
+                None,
+            ),
+        ];
+        let one = resolved(
+            "[secret.\"s.test\"]\nfrom = \"env://K\"\nheader = \"X-Key\"\ntype = \"raw\"\n\
+             [task.t]\ncmd = [\"x\"]\n",
+            TrustState::Trusted,
+        );
+        for (list, fill, named) in shapes {
+            let of = |entries| {
+                let mut resolved = one.clone();
+                fill(&mut resolved, entries);
+                resolved
+            };
+            let (before, after) = (of(0..30_000), of(1..30_000));
+            let compared = |before: &Resolved, after: &Resolved| {
+                let mut out = Vec::new();
+                delta(before, after, None, &mut out);
+                out
+            };
+            let mut spent = std::time::Duration::ZERO;
+            for _ in 0..12 {
+                let (out, took) =
+                    crate::testutil::time_of_this_thread(|| compared(&before, &after));
+                let whats: Vec<&str> = out.iter().map(|g| g.what.as_str()).collect();
+                assert_eq!(whats, Vec::from_iter(named), "{list}");
+                spent += took;
+                assert!(
+                    spent < std::time::Duration::from_secs(8),
+                    "{list}: {spent:?}"
+                );
+            }
+            let back = compared(&after, &before).len();
+            assert_eq!(back + usize::from(named.is_some()), 1, "{list}");
+        }
     }
 
     /// A write names each launch refusal the configuration carries after it and did not before: an
@@ -1690,6 +2097,47 @@ mod tests {
                 "credential source or shape changed".to_string()
             )]
         );
+    }
+
+    /// A credential written in several headers is compared with the one that wrote any of them.
+    #[test]
+    fn a_signed_credential_is_compared_by_every_header_it_writes() {
+        let of = |secrets: &[&crate::config::HeaderSecret]| Resolved {
+            secrets: secrets.iter().copied().cloned().collect(),
+            ..resolved("", TrustState::Trusted)
+        };
+        let raw = |header: &str| {
+            let text = format!(
+                "[secret.\"s.test\"]\nfrom = \"env://K\"\nheader = \"{header}\"\ntype = \"raw\"\n"
+            );
+            resolved(&text, TrustState::Trusted).secrets.remove(0)
+        };
+        let (plain, other) = (raw("X-Date"), raw("X-Other"));
+        let mut signed = raw("X-Sign");
+        let mut signer = crate::config::tests::signer_reading("s", &[]);
+        signer.signer.sets_headers = vec!["X-Sign".to_string(), "x_date".to_string()];
+        signed.signer = Some(Box::new(signer));
+        let changed = "credential source or shape changed";
+        for (before, after, why) in [
+            (&plain, &signed, changed),
+            (&signed, &plain, changed),
+            (&other, &signed, "a credential is injected here"),
+        ] {
+            let mut out = Vec::new();
+            delta(&of(&[before]), &of(&[after]), None, &mut out);
+            assert_eq!(out.len(), 1, "{out:?}");
+            assert_eq!((out[0].risk, out[0].why.as_str()), (Risk::High, why));
+        }
+        let mut out = Vec::new();
+        delta(&of(&[&other, &signed]), &of(&[&signed]), None, &mut out);
+        assert_eq!(out, []);
+    }
+
+    /// An entry is found under what it is told by, the first of those that share it.
+    #[test]
+    fn the_first_entry_of_a_key_is_the_one_found() {
+        let by = first_by(&[("a", 1), ("a", 2), ("b", 3)], |entry| entry.0);
+        assert_eq!((by["a"], by["b"], by.len()), (&("a", 1), &("b", 3), 2));
     }
 
     /// A change to the programs a credential is held for is named as such: removing `by` or adding

@@ -246,9 +246,9 @@ pub(crate) use projectstore::reflink_verdict;
 pub(crate) use projectstore::{ProjectStoreLock, hold_store_of_lock};
 pub(crate) use proxy::child::main as run_proxy;
 pub(crate) use proxy::{
-    AddrRefusal, ServedRequest, builtin_allow_rules, header_name_eq, ip_refusal, names_exact_host,
-    one_writer_a_header, reason_in_words, refused_target, rule_destination, served_request,
-    union_with_builtin,
+    AddrRefusal, ServedRequest, builtin_allow_rules, folded_header_name, header_name_eq,
+    ip_refusal, names_exact_host, one_writer_a_header, reason_in_words, refused_target,
+    rule_destination, served_request, union_with_builtin,
 };
 /// A terminal held by sbx for a program it runs, for the web console, whose page is that terminal.
 pub(crate) use pty::{on_its_own_terminal, pair as terminal_pair, resize as resize_terminal};

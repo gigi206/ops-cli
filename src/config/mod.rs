@@ -44,7 +44,8 @@ pub(crate) use apps::{
 pub(crate) use below::LayersBelow;
 pub(crate) use gate::{applies_untrusted, is_trust_drop, untrusted_reason};
 pub(crate) use grants::{
-    Grant, Introduced, Risk, grants, mise_grants, refusals_introduced, rule_traits, sort_grants,
+    Grant, Introduced, Risk, grants, mise_grants, refusals_introduced, reservation_of, rule_traits,
+    sort_grants,
 };
 pub(crate) use load::{
     BindSource, FILE_NAME_RULE, Repointable, SetAside, Source, TrustBy, apps_using_bundle, bundles,
@@ -908,7 +909,7 @@ pub(crate) struct Resolved {
 /// names it — the note before it runs, the error when it fails — and "an install step failed" with
 /// no author is a message a reader cannot act on. Same reason a folded [`RawTask`] carries
 /// `from_bundle`.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct BundleProvision {
     /// The bundle that declared this step.
     pub(crate) bundle: String,

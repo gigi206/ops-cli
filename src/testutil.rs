@@ -638,6 +638,26 @@ pub(crate) fn returns_within<T: Send + 'static>(
         .unwrap_or_else(|_| panic!("{what} did not return within {limit:?}"))
 }
 
+/// What `work` gives back, and the processor time this thread spent on it: what a bound on a cost
+/// is held to, since the tests beside it take none of that.
+pub(crate) fn time_of_this_thread<T>(work: impl FnOnce() -> T) -> (T, std::time::Duration) {
+    let spent = || {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a live `timespec` for the call to fill.
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) },
+            0
+        );
+        std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    };
+    let before = spent();
+    let out = work();
+    (out, spent() - before)
+}
+
 /// A pid no process holds: a child that has been waited for.
 pub(crate) fn dead_pid() -> u32 {
     let mut child = std::process::Command::new("true").spawn().unwrap();

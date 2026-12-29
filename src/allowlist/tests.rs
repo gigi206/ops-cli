@@ -3730,6 +3730,51 @@ fn a_reservation_covers_hosts_and_ports_and_refuses_paths_and_patterns() {
     assert_eq!(policy.reserved_for("github.com", 22).count(), 1);
 }
 
+/// Two rules are one where they match the same requests on the same plane, however each came to be:
+/// the kind, the host, the ports, the path, the pattern, the verbs or the scheme sets them apart,
+/// and the group or the built-in set one was read from does not.
+#[test]
+fn two_rules_are_told_apart_by_what_they_match_alone() {
+    let distinct = [
+        "a.test",
+        "b.test",
+        "*.a.test",
+        "a.test:8443",
+        "*.a.test:8443",
+        "a.test/p",
+        "a.test/p/*",
+        "a.test/q",
+        "b.test/p",
+        "a.test:8443/p",
+        "192.0.2.1",
+        "192.0.2.2",
+        "192.0.2.1:8443",
+        "re:^https://a\\.test/",
+        "re:^https://b\\.test/",
+        "{GET} a.test",
+        "{*} a.test",
+        "http://a.test:443",
+        "tcp://a.test:443",
+    ]
+    .map(rule);
+    for (i, one) in distinct.iter().enumerate() {
+        for (j, other) in distinct.iter().enumerate() {
+            assert_eq!(one == other, i == j, "{one} and {other}");
+            assert_eq!(one.identity() == other.identity(), i == j);
+        }
+        let elsewhere = Rule {
+            group: Some("g".to_string()),
+            builtin: true,
+            ..one.clone()
+        };
+        assert_eq!(elsewhere, *one);
+        assert_eq!(
+            HashSet::from([one.identity(), elsewhere.identity()]).len(),
+            1
+        );
+    }
+}
+
 /// One destination holds one reservation: a later one of the same host and ports replaces the
 /// first, whatever scheme either names.
 #[test]
@@ -3745,6 +3790,27 @@ fn a_later_reservation_of_a_destination_replaces_the_first() {
         .map(Reservation::by)
         .collect();
     assert_eq!(covering, vec![&["git".to_string()][..]]);
+
+    // Within one addition too, each where the one that stands was written.
+    let policy = policy.with_reserved(vec![
+        reserve("a.test", "first"),
+        reserve("b.test", "only"),
+        reserve("tcp://a.test:443", "last"),
+        reserve("codeload.github.com:22", "ssh"),
+    ]);
+    let standing: Vec<(String, &[String])> = (policy.reserved().iter())
+        .map(|r| (r.rule().to_string(), r.by()))
+        .collect();
+    let by = |program: &str| [program.to_string()];
+    assert_eq!(
+        standing,
+        [
+            ("tcp://codeload.github.com:443".into(), &by("git")[..]),
+            ("https://b.test".into(), &by("only")),
+            ("tcp://a.test:443".into(), &by("last")),
+            ("https://codeload.github.com:22".into(), &by("ssh")),
+        ]
+    );
 }
 
 /// Whether a rule can match some request to a destination, its path set aside.

@@ -610,7 +610,7 @@ pub(crate) struct Bind {
 /// port the tool asked for: remapping such a forward breaks the login, silently, because the
 /// provider still sends the browser to the original port. sbx cannot tell such a port from a dev
 /// server's, so the choice is the caller's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ForwardPort {
     /// The port bound on the host's `127.0.0.1` (and, best-effort, `[::1]`).
     pub(crate) host: u16,

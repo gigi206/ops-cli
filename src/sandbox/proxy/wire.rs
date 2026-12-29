@@ -27,14 +27,16 @@ pub(super) fn head_expects_continue(head: &Head) -> bool {
 /// what this did — answered the same question at the price of two heap allocations per call, on a
 /// loop that runs once per client header per injected name of every forwarded request.
 pub(crate) fn header_name_eq(a: &str, b: &str) -> bool {
-    let fold = |c: u8| {
-        if c == b'_' {
-            b'-'
-        } else {
-            c.to_ascii_lowercase()
-        }
-    };
-    a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| fold(x) == fold(y))
+    a.len() == b.len() && folded_header_name(a).eq(folded_header_name(b))
+}
+
+/// The bytes of `name` as [`header_name_eq`] compares them, for a caller that looks a header up
+/// among many instead of comparing it with each.
+pub(crate) fn folded_header_name(name: &str) -> impl Iterator<Item = u8> {
+    name.bytes().map(|c| match c {
+        b'_' => b'-',
+        c => c.to_ascii_lowercase(),
+    })
 }
 
 /// Parse a head's bytes into its request (or status) line and headers. A non-UTF-8 or empty head is
