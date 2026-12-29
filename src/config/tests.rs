@@ -10006,6 +10006,38 @@ fn a_long_list_is_set_against_the_layer_over_it_in_a_time_that_follows_it() {
     }
 }
 
+/// The same of the destinations a layer reserves for named programs, which each app that adds to the
+/// layer keeps, and which one that reserves them again keeps too, but for the one it leaves out.
+#[test]
+fn a_long_list_of_reservations_is_set_against_every_app_in_a_time_that_follows_it() {
+    let reserved = |table: &str, order: &mut dyn Iterator<Item = usize>| -> String {
+        let one = |n| format!("[{table}.reserve.\"r{n}.test\"]\nby = [\"git\"]\n");
+        order.map(one).collect()
+    };
+    let parse = |text: &str| schema::parse(text.as_bytes()).expect("the config parses");
+    let mode = "mode = \"deny\"\n";
+    let global = format!("[network]\n{mode}{}", reserved("network", &mut (0..4_000)));
+    let adding = |n: usize| format!("[app.a{n}.network]\nallow = [\"x.test\"]\n");
+    let again = reserved("app.again.network", &mut (0..4_000).rev());
+    let one_less = reserved("app.less.network", &mut (1..4_000).rev());
+    let project = format!(
+        "{}[app.again.network]\n{mode}{again}[app.less.network]\n{mode}{one_less}",
+        (0..50).map(adding).collect::<String>()
+    );
+    let (global, project) = (parse(&global), parse(&project));
+    let project = Some((project, TrustState::Trusted));
+    let (r, spent) = crate::testutil::time_of_this_thread(|| resolve_no_plugins(global, project));
+    assert!(spent < std::time::Duration::from_secs(8), "{spent:?}");
+    for (name, app) in &r.apps {
+        let said = app.warnings.iter();
+        let said = said.filter(|w| w.contains("`reserve` entries the layer below carried"));
+        let said: Vec<&String> = said.collect();
+        assert_eq!(said.len(), usize::from(name == "less"), "{name}: {said:?}");
+        let named = |w: &&String| w.contains("this app: `https://r0.test` — ");
+        assert!(said.iter().all(named), "{said:?}");
+    }
+}
+
 /// A trusted project's `[network]` replaces the global one, rules included, and a `deny` rule it
 /// drops opens the host the global config closed: each is named, against the project, and the
 /// launch still runs as the project wrote it. That holds for a posture string and for a table

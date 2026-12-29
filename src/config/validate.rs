@@ -914,12 +914,11 @@ pub(super) fn reservations_replaced(
     let NetworkPolicy::Allowlist(below) = below else {
         return Vec::new();
     };
-    let denied = denied_under(incoming);
+    let (denied, reserved) = (denied_under(incoming), reserved_under(incoming));
     let open = |rule: &Rule| match incoming {
         NetworkPolicy::Isolated => false,
-        NetworkPolicy::Shared => true,
-        NetworkPolicy::Allowlist(policy) => {
-            !denied.covers(rule) && super::grants::reservation_of(policy, rule).is_none()
+        NetworkPolicy::Shared | NetworkPolicy::Allowlist(_) => {
+            !denied.covers(rule) && !reserved.contains(&rule.kind.identity())
         }
     };
     let dropped = below.reserved().iter().map(|held| held.rule());
@@ -936,6 +935,19 @@ pub(super) fn denied_under(policy: &NetworkPolicy) -> crate::allowlist::Covering
         NetworkPolicy::Isolated | NetworkPolicy::Shared => &[],
         NetworkPolicy::Allowlist(policy) => policy.deny_rules(),
     })
+}
+
+/// The destinations `policy` reserves for named programs, whatever programs they are, each by its
+/// host and ports ([`super::grants::reservation_of`]).
+pub(super) fn reserved_under(
+    policy: &NetworkPolicy,
+) -> std::collections::HashSet<crate::allowlist::KindIdentity<'_>> {
+    let reserved = match policy {
+        NetworkPolicy::Isolated | NetworkPolicy::Shared => &[],
+        NetworkPolicy::Allowlist(policy) => policy.reserved(),
+    };
+    let destinations = reserved.iter().map(|held| held.rule().kind.identity());
+    destinations.collect()
 }
 
 /// The `deny` of `policy` that covers `rule` whole, the first of them.

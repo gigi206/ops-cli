@@ -3093,13 +3093,14 @@ fn settle_bundles(resolved: &mut Resolved, fold: BundleFold) {
         };
         let network = app.network.as_ref().unwrap_or(&resolved.network);
         let denied = validate::denied_under(network);
+        let reserved = validate::reserved_under(network);
         let closed = |entry: &String, slot: Slot| match (
             network,
             crate::allowlist::classify_in(entry, slot),
         ) {
             (NetworkPolicy::Isolated, _) => true,
-            (NetworkPolicy::Allowlist(policy), Ok(rule)) => {
-                let reserved = || super::grants::reservation_of(policy, &rule).is_some();
+            (NetworkPolicy::Allowlist(_), Ok(rule)) => {
+                let reserved = || reserved.contains(&rule.kind.identity());
                 denied.covers(&rule) || (slot == Slot::Reserve && reserved())
             }
             _ => false,
@@ -4990,6 +4991,17 @@ mod tests {
              [app.demo.network.reserve.\"dl.example.com\"]\nby = [\"curl\"]\n",
         );
         assert!(reserved.is_empty(), "{reserved:?}");
+        // A host the bundle closes and the project only reserves is open to the program it names.
+        let opened = said(
+            "[app.demo.network.reserve.\"tracker.example.com\"]\nby = [\"curl\"]\n\
+             [app.demo.network.reserve.\"dl.example.com\"]\nby = [\"curl\"]\n",
+        );
+        assert!(
+            opened.len() == 1
+                && opened[0].contains(REPLACED_BUNDLE)
+                && opened[0].contains("`tracker.example.com`"),
+            "{opened:?}"
+        );
     }
 
     /// A `deny` rule the profile's own table carries is dropped by a trusted project's posture as a
