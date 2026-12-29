@@ -9673,7 +9673,11 @@ mod tests {
         let root = root.canonicalize().unwrap();
         let shared = tmp.path().canonicalize().unwrap().join("shared.cfg");
         std::fs::write(&shared, "").unwrap();
-        let held = root.join("held.cfg");
+        // Under a long name: git's answer is read up to a size, and the includes given again, which
+        // fill what is left of the looks, take more of them for their bytes.
+        let long = root.join("h".repeat(200));
+        std::fs::create_dir(&long).unwrap();
+        let held = long.join("held.cfg");
         std::fs::write(&held, "").unwrap();
         // Behind a condition that does not hold: git reads nothing of it, so it answers whatever
         // the file names.
@@ -9682,8 +9686,9 @@ mod tests {
             "includeIf.onbranch:elsewhere.path",
             shared.as_os_str()
         ]));
-        // Paths of one cost: as many names, and as long.
-        let path = |i: usize| format!("{}/{i:04}", "/x".repeat(600));
+        // Paths of one cost: as many names, and as long. Fewer of them than the hooks directories
+        // looked at take every look, and no more of the looks than need be is left to fill.
+        let path = |i: usize| format!("{}/{i:04}", "/x".repeat(280));
         let run = |setting: &str, paths: usize, again: usize| {
             let (section, name) = setting.split_once('.').unwrap();
             let given = format!("path = {}\n", held.display());
@@ -14280,6 +14285,14 @@ mod tests {
         );
     }
 
+    /// A path beside `root`, 200 bytes long wherever the fixtures are: what a launch prints of a
+    /// message that names it is cut to a length.
+    fn beside_in_200_bytes(root: &Path) -> PathBuf {
+        let dir = root.parent().unwrap();
+        let name = 200_usize.saturating_sub(dir.as_os_str().len() + 1);
+        dir.join("d".repeat(name.max(1)))
+    }
+
     /// That shape beside a protected `.git`, there when the launch begins, is warned about then:
     /// the cage has only `.git/HEAD` to break. The end of the session names it once its files
     /// changed, and not otherwise. `git_writable`, which protects nothing, warns about nothing.
@@ -14303,7 +14316,7 @@ mod tests {
         assert_eq!(warned(&FsPolicy::default()), 1);
 
         // What a launch prints of it is cut to a length, and the remedy comes last.
-        let long = root.parent().unwrap().join("d".repeat(150));
+        let long = beside_in_200_bytes(&root);
         std::fs::rename(&root, &long).unwrap();
         let said = expand(&long, &FsPolicy::default(), &[], None).warnings;
         let shown = crate::sandbox::sanitize(&said.join("\n"));
@@ -14486,7 +14499,7 @@ mod tests {
         std::fs::remove_file(root.join("commondir")).unwrap();
 
         // What a launch prints of it is cut to a length, and the remedy comes last.
-        let long = root.parent().unwrap().join("d".repeat(150));
+        let long = beside_in_200_bytes(&root);
         std::fs::rename(&root, &long).unwrap();
         assert!(crate::sandbox::sanitize(&said(&long)).contains(remedy));
         std::fs::rename(&long, &root).unwrap();
