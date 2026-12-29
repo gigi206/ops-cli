@@ -745,6 +745,15 @@ pub(super) fn before_and_after(
     Some([before, after])
 }
 
+/// Why what a config grants, read as `approved`, cannot be told for an approval, if it cannot.
+fn untold(approved: &Result<config::Resolved, String>) -> Option<&'static str> {
+    match approved {
+        Err(_) => Some(UNTOLD),
+        Ok(resolved) if resolved.leaves_app_rules_out() => Some(crate::cli::trust::UNLISTED),
+        Ok(_) => None,
+    }
+}
+
 /// What writing `text` over what was `found` would do, for the page to show before it is written.
 pub(super) fn outcome(project: &Path, found: &Found, text: &str) -> Json {
     let verdict = manage::judge_document(&found.place.file, &found.text, text);
@@ -762,8 +771,8 @@ pub(super) fn outcome_of(
     let mut stops = Vec::new();
     let mut why_untrusted = found.untrusted_with(text);
     if let Some([before, after]) = before_and_after(project, found, text) {
-        if after.is_err() {
-            why_untrusted.get_or_insert_with(|| UNTOLD.into());
+        if let Some(why) = untold(&after) {
+            why_untrusted.get_or_insert_with(|| why.into());
         }
         if let (Ok(before), Ok(after)) = (before, after) {
             stops = config::refusals_introduced(&before, &after);
@@ -795,12 +804,14 @@ pub(super) fn apply(args: &Write) -> Answer {
     if found.base != args.base {
         return Err(changed_since());
     }
-    let untold = || {
-        let reads = |text: &str| config::load_as(&project, text.as_bytes(), TrustState::Trusted);
-        (found.trust.is_some() && reads(&args.text).is_err()).then(|| UNTOLD.to_string())
+    let unknown = || {
+        found.trust.as_ref()?;
+        let text = args.text.as_bytes();
+        let read = config::load_as(&project, text, TrustState::Trusted);
+        untold(&read).map(str::to_string)
     };
     if args.trust
-        && let Some(why) = found.untrusted_with(&args.text).or_else(untold)
+        && let Some(why) = found.untrusted_with(&args.text).or_else(unknown)
     {
         return Err(Response::refusal(
             409,
@@ -822,7 +833,7 @@ pub(super) fn apply(args: &Write) -> Answer {
     if let (true, Some((_, inputs)), Some(store)) =
         (args.trust, &found.trust, trust::default_store_dir())
     {
-        match trust::trust_written(&store, &file, written.text.as_bytes(), inputs) {
+        match crate::cli::trust::attest(&store, &file, written.text.as_bytes(), inputs) {
             Ok(()) => trusted = true,
             Err(e) => notes.push(format!(
                 "the edit was written, and could not be trusted: {e}"
@@ -963,9 +974,10 @@ fn approve(args: &Approve) -> Answer {
             "the files changed since this page showed them: nothing was trusted, review them again",
         ));
     }
-    review
-        .record(&store, &entry)
-        .map_err(|e| Response::refusal(500, &e.to_string()))?;
+    review.record(&store, &entry).map_err(|e| {
+        let refused = e.kind() == std::io::ErrorKind::InvalidData;
+        Response::refusal(if refused { 422 } else { 500 }, &e.to_string())
+    })?;
     Ok(json!({ "state": "trusted" }))
 }
 
@@ -1545,6 +1557,41 @@ pub(super) mod tests {
 
         assert_eq!(desk.get("revoke", json!({}))["had"], true);
         assert_eq!(desk.trust_word(), "untrusted");
+    }
+
+    /// The page is shown what stops a project whose apps hold more network rules than sbx reads, and
+    /// cannot approve it: the list of what it grants is not whole.
+    #[test]
+    fn a_review_that_cannot_list_all_it_grants_is_not_approved() {
+        let desk = Desk::new();
+        let text = crate::testutil::config_of_long_app_policies(200);
+        std::fs::write(desk.config(), &text).unwrap();
+        let shown = desk.get("review", json!({}));
+        let stops = shown["stops"].to_string();
+        assert!(stops.contains("it cannot be approved"), "{stops}");
+        let (status, said) = desk.call("approve", json!({ "digest": shown["digest"] }));
+        assert_eq!(status, 422, "{said}");
+        assert!(
+            said.to_string().contains("cannot be listed whole"),
+            "{said}"
+        );
+        assert_eq!(desk.trust_word(), "untrusted");
+
+        // Nor is an edit that brings an approved project there: it is not written with its trust.
+        let within = crate::testutil::config_of_long_app_policies(20);
+        desk.approved(&within);
+        let target = json!({ "kind": "project" });
+        let base = desk.get("document", json!({ "target": target }))["base"].clone();
+        let edit = json!({ "target": target, "base": base, "text": text });
+        let shown = desk.get("preview", edit.clone());
+        assert_eq!(shown["may_trust"], false, "{}", shown["why_untrusted"]);
+        let mut write = edit;
+        write["trust"] = json!(true);
+        let (status, said) = desk.call("apply", write);
+        assert_eq!(status, 409, "{said}");
+        assert!(said.to_string().contains("nothing was written"), "{said}");
+        assert_eq!(std::fs::read_to_string(desk.config()).unwrap(), within);
+        assert_eq!(desk.trust_word(), "trusted");
     }
 
     /// A file is the one approved when its bytes are: a change its lines do not show by their text,

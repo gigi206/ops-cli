@@ -658,6 +658,16 @@ pub(crate) fn time_of_this_thread<T>(work: impl FnOnce() -> T) -> (T, std::time:
     (out, spent() - before)
 }
 
+/// A project config whose `apps` apps each hold about a mebibyte of network rules, written once: two
+/// hundred of them are more than sbx reads of one project.
+pub(crate) fn config_of_long_app_policies(apps: usize) -> String {
+    let deny = (0..100).map(|n| format!("\"h{n}.test/{}\"", "p".repeat(9_000)));
+    let deny = deny.collect::<Vec<_>>().join(", ");
+    let app = |n: usize| format!("[app.a{n}]\ncmd = [\"true\"]\n");
+    let apps: String = (0..apps).map(app).collect();
+    format!("[apps.network]\ndeny = [{deny}]\n{apps}")
+}
+
 /// A pid no process holds: a child that has been waited for.
 pub(crate) fn dead_pid() -> u32 {
     let mut child = std::process::Command::new("true").spawn().unwrap();

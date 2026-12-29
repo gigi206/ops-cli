@@ -263,6 +263,17 @@ pub(crate) enum NetworkPolicy {
     Allowlist(Box<crate::allowlist::EgressPolicy>),
 }
 
+impl NetworkPolicy {
+    /// About what a copy of this policy takes in memory, in bytes
+    /// ([`crate::allowlist::EgressPolicy::weight`]).
+    pub(crate) fn weight(&self) -> usize {
+        match self {
+            NetworkPolicy::Shared | NetworkPolicy::Isolated => 0,
+            NetworkPolicy::Allowlist(policy) => policy.weight(),
+        }
+    }
+}
+
 impl Default for NetworkPolicy {
     /// Deny-by-default with no rules of its own: every host the cage reaches has to be named,
     /// save the built-in self-equip set the proxy unions into every policy. Written by hand

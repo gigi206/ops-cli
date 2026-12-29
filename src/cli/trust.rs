@@ -173,8 +173,8 @@ pub(crate) enum TrustOutcome {
     /// Nobody approved what the review showed: the answer was no, or there was no terminal to ask
     /// and no `--yes`. Nothing was written.
     Declined,
-    /// The config or a file its trust covers could not be read, or the marker could not be
-    /// written. Nothing was written.
+    /// The config or a file its trust covers could not be read, what it grants could not be listed
+    /// whole, or the marker could not be written. Nothing was written.
     Failed(std::io::Error),
 }
 
@@ -224,6 +224,9 @@ pub(crate) fn review_and_trust(
                 &epal
             )
         );
+        if matches!(&shown.approval, Some(Ok(approval)) if !approval.whole) {
+            return TrustOutcome::Failed(unlisted(path));
+        }
         if !yes && !crate::cli::confirm::ask("trust these contents?", "these contents are intended")
         {
             return TrustOutcome::Declined;
@@ -283,12 +286,49 @@ impl Review {
         }
     }
 
-    /// Record trust over the bytes this review read ([`trust::trust_written`]): what changed since
-    /// no longer matches the marker, and is not approved with them.
+    /// Record trust over the bytes this review read ([`attest`]): what changed since no longer
+    /// matches the marker, and is not approved with them.
     pub(crate) fn record(&self, store_dir: &Path, path: &Path) -> std::io::Result<()> {
-        trust::trust_written(store_dir, path, &self.sbx, &self.covered)
+        attest(store_dir, path, &self.sbx, &self.covered)
     }
 }
+
+/// Record trust for the config at `path` over `text`, which the caller composed or showed, and the
+/// files it covers as they were admitted ([`trust::trust_written`]).
+///
+/// Refused when what `text` grants cannot be listed whole. How much of a config is read depends on
+/// the user's own lists too, so what no review showed and no write told could come to apply later,
+/// under an approval given without it. Contents approved already are recorded again as they are.
+pub(crate) fn attest(
+    store_dir: &Path,
+    path: &Path,
+    text: &[u8],
+    covered: &trust::TrustInputs,
+) -> std::io::Result<()> {
+    let digest = trust::content_hash(text, covered);
+    if trust::verdict_for_hash(store_dir, path, &digest) != trust::TrustState::Trusted
+        && let Some(cwd) = project_of(path)
+        && config::load_as(cwd, text, trust::TrustState::Trusted)
+            .is_ok_and(|resolved| resolved.leaves_app_rules_out())
+    {
+        return Err(unlisted(path));
+    }
+    trust::trust_written(store_dir, path, text, covered)
+}
+
+/// Why no trust is recorded for contents whose grants are not all listed, and what comes before
+/// another try: the verbs that report it end on the `sbx trust` to run.
+fn unlisted(path: &Path) -> std::io::Error {
+    let said = format!(
+        "{}: {UNLISTED}: shorten them, or give fewer apps a `network`, first",
+        visible_path(path)
+    );
+    std::io::Error::new(std::io::ErrorKind::InvalidData, said)
+}
+
+/// What keeps a config from being approved when its apps hold more network rules than sbx reads.
+pub(crate) const UNLISTED: &str = "what it grants cannot be listed whole, since the network rules \
+                                   of its apps take more room together than sbx reads";
 
 /// What approving a config brings, as [`render_approval`] shows it.
 pub(crate) struct Approval {
@@ -298,6 +338,17 @@ pub(crate) struct Approval {
     /// What a launch stops on once it is given, and does not without it
     /// ([`config::refusals_introduced`]).
     pub(crate) stops: Vec<String>,
+    /// Whether `grants` holds all it grants, without which it is not recorded ([`attest`]).
+    whole: bool,
+}
+
+/// The project `path` is the config of, or `None` when it is not a file the loader reads as one.
+fn project_of(path: &Path) -> Option<&Path> {
+    if path.file_name() != Some(std::ffi::OsStr::new(config::PROJECT_CONFIG)) {
+        return None;
+    }
+    let directory = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    Some(directory.unwrap_or(Path::new(".")))
 }
 
 /// What approving `now` and the files its trust covers brings, read off the resolved configuration:
@@ -313,13 +364,7 @@ fn approval_of(
     now: &[u8],
     covered: &trust::TrustInputs,
 ) -> Option<Result<Approval, String>> {
-    if path.file_name() != Some(std::ffi::OsStr::new(config::PROJECT_CONFIG)) {
-        return None;
-    }
-    let cwd = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
+    let cwd = project_of(path)?;
     let after = match config::load_as(cwd, now, trust::TrustState::Trusted) {
         Ok(resolved) => resolved,
         Err(e) => return Some(Err(e)),
@@ -332,10 +377,15 @@ fn approval_of(
         );
     Some(before.map(|before| {
         let stops = config::refusals_introduced(&before, &after);
+        let whole = !after.leaves_app_rules_out();
         let mut grants = config::grants(before, after);
         grants.extend(config::mise_grants(approved.map(|(_, was)| was), covered));
         config::sort_grants(&mut grants);
-        Approval { grants, stops }
+        Approval {
+            grants,
+            stops,
+            whole,
+        }
     }))
 }
 
@@ -443,7 +493,7 @@ const APPS_NAMED: usize = 5;
 /// [`visible`], since the config is the project's. A pure presenter.
 fn render_approval(approval: &Result<Approval, String>, pal: &style::Palette) -> String {
     let (dim, r) = (pal.dim, pal.reset);
-    let Approval { grants, stops } = match approval {
+    let Approval { grants, stops, .. } = match approval {
         Ok(approval) => approval,
         Err(e) => {
             return format!(
@@ -877,6 +927,66 @@ mod tests {
         );
     }
 
+    /// An approval is taken of what a review lists, so a project whose apps hold more network rules
+    /// than sbx reads is not approved, by `--yes` no more than by an answer: how much is read depends
+    /// on lists the project does not hold, and the rest could come to apply later. One within what is
+    /// read is approved, as is a config no launch reads as a project's.
+    #[test]
+    fn a_review_that_cannot_list_all_it_grants_is_not_approved() {
+        use crate::testutil::{EnvVar, TmpDir, config_of_long_app_policies, env_lock};
+        let _lock = env_lock();
+        let (home, data, store) = (TmpDir::new(), TmpDir::new(), TmpDir::new());
+        let _cfg = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+        let _state = EnvVar::set("XDG_STATE_HOME", data.path());
+        for (name, apps, approved) in [
+            (config::PROJECT_CONFIG, 200, false),
+            (config::PROJECT_CONFIG, 20, true),
+            ("other.toml", 200, true),
+        ] {
+            let project = TmpDir::new();
+            let path = project.path().join(name);
+            std::fs::write(&path, config_of_long_app_policies(apps)).unwrap();
+            let outcome = review_and_trust(store.path(), &path, true, &[]);
+            let state = Review::of(store.path(), &path).unwrap().state;
+            match outcome {
+                TrustOutcome::Recorded => assert!(approved, "{name}: {apps}"),
+                TrustOutcome::Failed(why) => {
+                    assert!(!approved, "{name}: {apps}: {why}");
+                    let said = why.to_string();
+                    assert!(said.contains("cannot be listed whole"), "{said}");
+                }
+                TrustOutcome::Declined => panic!("{name}: {apps}: nobody was asked"),
+            }
+            assert_eq!(state == trust::TrustState::Trusted, approved, "{name}");
+        }
+
+        // A verb that composed the text is refused as an answer is, and contents approved already
+        // are recorded again: how much of them is read may have changed with the lists below.
+        let project = TmpDir::new();
+        let path = project.path().join(config::PROJECT_CONFIG);
+        let text = config_of_long_app_policies(200);
+        std::fs::write(&path, &text).unwrap();
+        // Nobody is asked for an answer that could not be recorded.
+        let unasked = review_and_trust(store.path(), &path, false, &[]);
+        assert!(
+            matches!(&unasked, TrustOutcome::Failed(why) if why.to_string().ends_with("first")),
+            "{unasked:?}"
+        );
+        let (text, covered) = (text.as_bytes(), trust::TrustInputs::new());
+        let refused = attest(store.path(), &path, text, &covered).unwrap_err();
+        assert!(
+            refused.to_string().contains("cannot be listed whole"),
+            "{refused}"
+        );
+        assert_eq!(
+            Review::of(store.path(), &path).unwrap().state,
+            trust::TrustState::Untrusted
+        );
+        trust::trust_written(store.path(), &path, text, &covered).unwrap();
+        attest(store.path(), &path, text, &covered).unwrap();
+    }
+
     /// The files a trust covers as a review holds them, the config first.
     fn covered(set: &[(&str, &str)]) -> (Vec<u8>, trust::TrustInputs) {
         let mut files = set
@@ -1052,6 +1162,7 @@ mod tests {
             Ok(Approval {
                 grants,
                 stops: stops.iter().map(ToString::to_string).collect(),
+                whole: true,
             })
         };
         let now = covered(&[(".sbx.toml", "x = 1\n")]);

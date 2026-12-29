@@ -3338,9 +3338,11 @@ fn resolve(
     warn_l4_l7_conflicts(&network, &mut warnings);
 
     let mut app_scans = ScanChecks::of_apps();
+    let mut app_policies = ceiling::Allowance::of_app_policies(network.weight());
     let mut apps = resolve_apps(
         &mut warnings,
         &mut app_scans,
+        &mut app_policies,
         global_apps,
         project_apps,
         &secret_defaults,
@@ -3355,12 +3357,18 @@ fn resolve(
     );
     let apps_network = apply_apps_section(
         &mut warnings,
+        &mut app_policies,
         &mut apps,
         global_apps_section,
         project_apps_section,
         &net_groups,
         &network,
     );
+    if app_policies.passed() {
+        let said = ceiling::app_policies_refused(PROJECT_CONFIG);
+        warnings.push(said.clone());
+        refusals.push(said);
+    }
 
     // An *app* `[packages] mise:nix:<pkg>` re-introduces the per-project misalignment the mise split
     // otherwise fixes: a global app's Lane-1 pin lands the install record app-global while the `/nix`
@@ -3447,7 +3455,7 @@ fn resolve(
             app.refusals.push(said);
         }
     }
-    if app_scans.skipped {
+    if app_scans.skipped() {
         warnings.push(
             "the `[fs] scan` lists of the apps take long to build, and not all of them were \
              checked: launching an app builds its own, and is refused if it does not fit one \
@@ -3806,9 +3814,7 @@ pub(super) fn written_scan_refusal(kept: Vec<String>) -> Option<String> {
 pub(super) struct ScanChecks {
     /// The program ceilings still to build under, in bytes, or `None` for no bound: the layers of
     /// the baseline are a fixed few. Reading takes from it what a build of the same length does.
-    left: Option<usize>,
-    /// Whether a list was left unread or unbuilt.
-    skipped: bool,
+    left: Option<ceiling::Allowance>,
 }
 
 impl ScanChecks {
@@ -3820,30 +3826,23 @@ impl ScanChecks {
     const ORDINARY: usize = crate::open_policy::SET_SIZE_LIMIT / 32;
 
     fn every() -> Self {
-        Self {
-            left: None,
-            skipped: false,
-        }
+        Self { left: None }
     }
 
     fn of_apps() -> Self {
         Self {
-            left: Some(Self::OF_APPS),
-            skipped: false,
+            left: Some(ceiling::Allowance::of(Self::OF_APPS)),
         }
     }
 
     /// Takes `amount` from what is left, and tells whether there was as much.
     fn affords(&mut self, amount: usize) -> bool {
-        let Some(left) = &mut self.left else {
-            return true;
-        };
-        let rest = left.checked_sub(amount);
-        match rest {
-            Some(rest) => *left = rest,
-            None => self.skipped = true,
-        }
-        rest.is_some()
+        self.left.as_mut().is_none_or(|left| left.affords(amount))
+    }
+
+    /// Whether a list was left unread or unbuilt.
+    fn skipped(&self) -> bool {
+        self.left.as_ref().is_some_and(ceiling::Allowance::passed)
     }
 
     /// Whether the patterns of `list`, whose reading costs `cost`

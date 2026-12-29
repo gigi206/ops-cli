@@ -4095,3 +4095,70 @@ fn a_rule_names_the_one_host_it_is_for() {
         }
     }
 }
+
+/// The weight of a policy counts each list a copy of it takes with it, and in a rule everything
+/// whose length is up to its author: a host, a path, a pattern, the ports, the verbs and the group
+/// it comes from. Each is as long here, and nothing else changes from one shape to the next.
+#[test]
+fn a_policy_weighs_each_list_a_copy_of_it_takes() {
+    const LONG: usize = 200;
+    let host = |n: usize| format!("{}{n:03}.test", "h".repeat(40));
+    let bare = EgressPolicy::default();
+    let one = vec![rule("https://a.test")];
+    let with = |allow, deny, mute| bare.clone().amended_with(allow, deny, mute).weight();
+    let plain = with(one.clone(), vec![], vec![]);
+    assert!(bare.weight() < plain, "{plain}");
+    assert_eq!(with(vec![], one.clone(), vec![]), plain);
+    assert_eq!(with(vec![], vec![], one.clone()), plain);
+
+    let path = "p".repeat(LONG);
+    let verbs: Vec<String> = (0..LONG)
+        .map(|n| format!("V{}", "A".repeat(n % 7)))
+        .collect();
+    let ports: Vec<String> = (0..LONG).map(|n| (2 * n + 1).to_string()).collect();
+    let mut of_group = rule("https://a.test");
+    of_group.group = Some("g".repeat(LONG));
+    let mut of_verbs = rule("https://a.test");
+    of_verbs.methods = Methods::Only(verbs);
+    let mut narrowed = bare.clone();
+    narrowed.apply_default_methods(&of_verbs.methods);
+    assert!(narrowed.weight() >= bare.weight() + LONG);
+    // A pattern names no host and no port, so it is set against a short one.
+    let pattern = with(vec![rule("re:p")], vec![], vec![]);
+    for (name, short, heavy) in [
+        ("path", plain, rule(&format!("https://a.test/{path}"))),
+        ("pattern", pattern, rule(&format!("re:{path}"))),
+        (
+            "ports",
+            plain,
+            rule(&format!("https://a.test:{}", ports.join(","))),
+        ),
+        ("group", plain, of_group),
+        ("verbs", plain, of_verbs),
+    ] {
+        let weighs = with(vec![heavy], vec![], vec![]);
+        assert!(
+            weighs >= short + LONG - 1,
+            "{name}: {weighs} against {short}"
+        );
+    }
+    for longer in [host(0), format!("*.{}", host(0))] {
+        let weighs = with(vec![rule(&longer)], vec![], vec![]);
+        assert!(weighs >= plain + 40, "{longer}: {weighs} against {plain}");
+    }
+
+    let hosts: Vec<String> = (0..LONG).map(host).collect();
+    let text: usize = hosts.iter().map(String::len).sum();
+    let http2 = hosts
+        .iter()
+        .map(|host| Http2Host::parse(host).expect("a host"));
+    let http2 = http2.collect();
+    let reserved = Reservation::new(rule("https://a.test"), hosts.clone()).unwrap();
+    for (name, policy) in [
+        ("http2", bare.clone().with_http2(http2)),
+        ("shared", bare.clone().with_shared_credential(vec![hosts])),
+        ("reserved", bare.clone().with_reserved(vec![reserved])),
+    ] {
+        assert!(policy.weight() >= bare.weight() + text, "{name}");
+    }
+}

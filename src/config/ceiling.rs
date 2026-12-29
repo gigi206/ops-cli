@@ -19,6 +19,67 @@ const MAX_PATTERNS: usize = 100;
 /// The most the programs of these patterns weigh together, in bytes: what one may weigh alone.
 const MAX_PROGRAMS: usize = 10 << 20;
 
+/// The most the network policies a project gives its apps take together, in bytes, beside the room
+/// for [`COPIES_OF_THE_BASELINE`]. Each is a policy of its own, the rules of the layers below copied
+/// into it where its table adds to them and those of a group where it names one: what they take is
+/// the product of the apps and of rules the file may only name.
+const MAX_APP_POLICIES: usize = 128 << 20;
+
+/// How many apps may add to the baseline whatever it weighs: how long the user's own lists are is
+/// not what refuses a project. What the project's own `[network]` adds to the baseline counts there
+/// too, and is held by what a file may weigh and hold ([`check`]).
+const COPIES_OF_THE_BASELINE: usize = 20;
+
+/// An amount that what a configuration declares any number of draws from together.
+pub(super) struct Allowance {
+    left: usize,
+    passed: bool,
+}
+
+impl Allowance {
+    pub(super) const fn of(amount: usize) -> Self {
+        Self {
+            left: amount,
+            passed: false,
+        }
+    }
+
+    /// What the network policies of a project's apps draw from ([`MAX_APP_POLICIES`]), over a
+    /// baseline of this weight.
+    pub(super) const fn of_app_policies(baseline: usize) -> Self {
+        let copies = baseline.saturating_mul(COPIES_OF_THE_BASELINE);
+        Self::of(MAX_APP_POLICIES.saturating_add(copies))
+    }
+
+    /// Takes `amount` from what is left, and tells whether there was as much.
+    pub(super) fn affords(&mut self, amount: usize) -> bool {
+        let rest = self.left.checked_sub(amount);
+        match rest {
+            Some(rest) => self.left = rest,
+            None => self.passed = true,
+        }
+        rest.is_some()
+    }
+
+    /// Whether more was asked of it than was left.
+    pub(super) fn passed(&self) -> bool {
+        self.passed
+    }
+}
+
+/// What stops every launch of a project whose apps' network policies pass what they may take
+/// together ([`Allowance::of_app_policies`]), and what keeps it from being approved. In words that
+/// depend on nothing but the file: a stop already there is told from a new one by its text.
+pub(super) fn app_policies_refused(source: &str) -> String {
+    format!(
+        "{source}: the network rules of its apps take more than {} MiB together, beside room for \
+         {COPIES_OF_THE_BASELINE} copies of the `[network]` they add to: some apps are read without \
+         what this file gives them, so no review lists it whole, it cannot be approved, and a \
+         launch stops. Give fewer apps a `network` here, or have them add to shorter lists",
+        MAX_APP_POLICIES >> 20
+    )
+}
+
 /// Why a project's config that holds `text` is refused whole, if it is. One that is no TOML passes:
 /// the reader it is for says where it stops being some.
 pub(super) fn check(text: &str) -> Result<(), String> {

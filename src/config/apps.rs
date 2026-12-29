@@ -396,6 +396,7 @@ pub(super) fn warn_unknown_app_keys(
 pub(super) fn resolve_apps(
     warnings: &mut Vec<String>,
     scans: &mut super::ScanChecks,
+    policies: &mut super::ceiling::Allowance,
     mut global_apps: BTreeMap<String, RawApp>,
     project_apps: Option<(BTreeMap<String, RawApp>, TrustState)>,
     secret_defaults: &SecretDefaults,
@@ -436,6 +437,7 @@ pub(super) fn resolve_apps(
             global,
             project,
             scans,
+            policies,
             secret_defaults,
             project_secret_defaults,
             task_defaults,
@@ -493,6 +495,7 @@ fn resolve_app(
     global: Option<RawApp>,
     project: Option<(RawApp, TrustState)>,
     scans: &mut super::ScanChecks,
+    policies: &mut super::ceiling::Allowance,
     secret_defaults: &SecretDefaults,
     project_secret_defaults: &SecretDefaults,
     task_defaults: &tasks::TaskDefaults,
@@ -929,6 +932,11 @@ fn resolve_app(
                 "`network` policy",
                 &mut warnings,
                 |w, current| {
+                    // Past what the apps of a project may take, what stops every launch is said
+                    // once for all of them ([`super::ceiling::app_policies_refused`]).
+                    if policies.passed() {
+                        return None;
+                    }
                     warn_if_app_sets_stats(w, &source, &field);
                     let raw_dm = network_default_methods_of(&field).cloned();
                     let replaces = !validate::amends_the_layer_below(&field);
@@ -952,6 +960,12 @@ fn resolve_app(
                         parent,
                         validate::Layering::Amend,
                     )?;
+                    // The policy of the app's own profile gives way to this one, and there are as
+                    // many of those as the user has: what is drawn is what the project adds.
+                    let own = current.as_ref().map_or(0, NetworkPolicy::weight);
+                    if !policies.affords(policy.weight().saturating_sub(own)) {
+                        return None;
+                    }
                     // A posture of the project's own drops the `deny` rules and the reservations
                     // below it, the profile's or the baseline's, and each opens a host: named, see
                     // `replaced_deny_note`. An amending table keeps them all, so nothing is named
@@ -1442,10 +1456,15 @@ pub(super) fn warn_apps_section(
 /// app it would have tightened, in words that are the same for any of them: an app that stops
 /// already is not stopped anew by the entry that is fixed, or broken, beside another.
 ///
+/// Each app is one more copy of these rules, and of the baseline's where it runs under them: drawn
+/// from `policies`, and the apps past it are left as they were, since no launch of the project goes
+/// on.
+///
 /// Returns the entries it added, each prefixed with its list, for the project-level view; empty
 /// when it added none.
 pub(super) fn apply_apps_section(
     warnings: &mut Vec<String>,
+    policies: &mut super::ceiling::Allowance,
     apps: &mut BTreeMap<String, ResolvedApp>,
     global: Option<schema::RawApps>,
     project: Option<(schema::RawApps, TrustState)>,
@@ -1519,7 +1538,14 @@ pub(super) fn apply_apps_section(
              each), and a launch stops rather than deny nothing for them"
         )
     });
+    let shared = [&allow, &deny, &mute].into_iter().flatten();
+    let shared: usize = shared.map(crate::allowlist::Rule::weight).sum();
+    let inherited = baseline_network.weight();
     for app in &mut amended {
+        let copied = if app.network.is_none() { inherited } else { 0 };
+        if policies.passed() || !policies.affords(copied + shared) {
+            break;
+        }
         let mut network = (app.network.take()).unwrap_or_else(|| baseline_network.clone());
         if let NetworkPolicy::Allowlist(policy) = &mut network {
             let own = std::mem::take(&mut **policy);

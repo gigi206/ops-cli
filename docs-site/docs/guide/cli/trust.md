@@ -48,6 +48,11 @@ so. A config that already matches its approval is recorded without a question, s
 grants nothing new. The bytes recorded are the ones shown: a change written to the file
 while the prompt waits is not covered by the trust.
 
+A project whose apps hold more network rules than sbx reads together is shown and then refused,
+`--yes` or not, since [what it grants cannot be listed whole](../concepts/trust#the-safety-gate).
+So is the trust of an edit that would bring a project there, by `--trust`, by a verb that adds a
+rule or from the web console.
+
 The review matters because the project tree is writable from inside the cage. A
 re-approval prompted by a change you did not make is exactly the moment to read the
 diff: a launch names each bind it drops from a changed file, and `sbx trust` shows the

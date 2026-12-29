@@ -1621,7 +1621,7 @@ fn report_write_trust(
                     path.display()
                 )));
             }
-            trust::trust_written(dir, gated, attested.text.as_bytes(), attested.mise)
+            crate::cli::trust::attest(dir, gated, attested.text.as_bytes(), attested.mise)
                 .map_or_else(TrustOutcome::Failed, |()| TrustOutcome::Recorded)
         }) {
             Ok(()) => ExitCode::SUCCESS,

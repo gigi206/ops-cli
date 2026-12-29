@@ -1951,7 +1951,7 @@ fn write_egress_rule(
     // Re-trust the project config after the write, attesting to the bytes just written rather than
     // to whatever is on disk now. Ordering is fail-safe against a crash — one between the write and
     // the trust leaves a correct-but-untrusted file, which the next launch drops, so the rule does
-    // not take effect — and `trust_written` makes it fail-safe against a concurrent writer too.
+    // not take effect — and `attest` makes it fail-safe against a concurrent writer too.
     //
     // That second half is not hypothetical: the project tree is bound read-write into the cage, so
     // an in-cage payload racing this command could otherwise have had its own `.sbx.toml` read back
@@ -1963,7 +1963,7 @@ fn write_egress_rule(
         && written.outcome.wrote_anything()
     {
         ensure_admitted(&path).map_err(RuleWriteFailure::after_write)?;
-        trust::trust_written(store, &path, written.text.as_bytes(), mise).map_err(|e| {
+        crate::cli::trust::attest(store, &path, written.text.as_bytes(), mise).map_err(|e| {
             RuleWriteFailure::after_write((
                 1,
                 format!(
@@ -2056,7 +2056,7 @@ fn persist_proc_rule(
         && written.outcome.wrote_anything()
     {
         ensure_admitted(&path)?;
-        trust::trust_written(store, &path, written.text.as_bytes(), mise).map_err(|e| {
+        crate::cli::trust::attest(store, &path, written.text.as_bytes(), mise).map_err(|e| {
             (
                 1,
                 format!(
@@ -2130,7 +2130,7 @@ fn persist_fs_mask(
         && written.outcome.wrote_anything()
     {
         ensure_admitted(&path)?;
-        trust::trust_written(store, &path, written.text.as_bytes(), mise).map_err(|e| {
+        crate::cli::trust::attest(store, &path, written.text.as_bytes(), mise).map_err(|e| {
             // A mask applies from an untrusted project, so on a path that can hold no trust it
             // is in force all the same, and `sbx trust` would refuse the path too.
             let message = if trust::records_trust_for(&path) {
@@ -2210,7 +2210,7 @@ fn persist_learned_proc_rules(
         && wrote_anything
     {
         ensure_admitted(&path).map_err(RuleWriteFailure::after_write)?;
-        trust::trust_written(store, &path, written.text.as_bytes(), mise).map_err(|e| {
+        crate::cli::trust::attest(store, &path, written.text.as_bytes(), mise).map_err(|e| {
             RuleWriteFailure::after_write((
                 1,
                 format!(
@@ -2358,10 +2358,10 @@ fn persist_removal<E: std::fmt::Display>(
             // launch drops — never a security hole.
             //
             // Attested from the text `remove` composed, never from a second read of the path — the
-            // add path states the reasoning in full at its own `trust_written` call.
+            // add path states the reasoning in full at its own `attest` call.
             if let Some((store, mise, _)) = &store {
                 ensure_admitted(&path)?;
-                trust::trust_written(store, &path, text.as_bytes(), mise).map_err(|e| {
+                crate::cli::trust::attest(store, &path, text.as_bytes(), mise).map_err(|e| {
                     (
                         1,
                         format!(

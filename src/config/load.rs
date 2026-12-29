@@ -78,6 +78,13 @@ impl Resolved {
             .filter(|why| why.starts_with(UNREAD_GLOBAL) || why.starts_with(UNREAD_PROJECT))
     }
 
+    /// Whether this resolution is without some of what the project gives its apps, which it gives
+    /// more of than sbx reads: what approving the project grants cannot be listed from it.
+    pub(crate) fn leaves_app_rules_out(&self) -> bool {
+        let said = super::ceiling::app_policies_refused(PROJECT_CONFIG);
+        self.refusals.contains(&said)
+    }
+
     /// The layers a launch stops on because this resolution is without what they say, or without
     /// part of it. A project never approved is not one: its security fields are withheld by
     /// design, and a launch runs without them.

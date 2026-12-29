@@ -126,6 +126,57 @@ pub(crate) struct Rule {
     pub(crate) builtin: bool,
 }
 
+/// About what `held` takes on the heap, in bytes: its text, and what an allocation is rounded up by.
+fn weight_of_text(held: &str) -> usize {
+    32 + held.len()
+}
+
+impl Rule {
+    /// About what a copy of this rule takes in memory, in bytes. A compiled pattern is shared by its
+    /// copies.
+    pub(crate) fn weight(&self) -> usize {
+        let Rule {
+            kind,
+            methods,
+            layer: _,
+            group,
+            builtin: _,
+        } = self;
+        let (names, ports): (&[&str], _) = match kind {
+            RuleKind::Ip(_, ports) => (&[], Some(ports)),
+            RuleKind::Host(host, ports) | RuleKind::Subdomain(host, ports) => {
+                (&[host.as_str()], Some(ports))
+            }
+            RuleKind::Url {
+                host, ports, path, ..
+            } => (&[host.as_str(), path.as_str()], Some(ports)),
+            RuleKind::Regex { pattern, .. } => (&[pattern.as_str()], None),
+        };
+        let ports = match ports {
+            Some(Ports::Ranges(ranges)) => 32 + size_of_val(ranges.as_slice()),
+            Some(Ports::Any) | None => 0,
+        };
+        let texts = names.iter().copied().chain(group.as_deref());
+        size_of::<Self>() + texts.map(weight_of_text).sum::<usize>() + ports + methods.weight()
+    }
+}
+
+impl Methods {
+    /// About what the verbs named take on the heap ([`Rule::weight`]).
+    fn weight(&self) -> usize {
+        match self {
+            Methods::Only(verbs) => weight_of_names(verbs),
+            Methods::Unspecified | Methods::Any => 0,
+        }
+    }
+}
+
+/// About what a list of `names` takes on the heap ([`Rule::weight`]).
+fn weight_of_names(names: &[String]) -> usize {
+    let texts = names.iter().map(|name| weight_of_text(name));
+    size_of_val(names) + texts.sum::<usize>()
+}
+
 /// Equality ignores [`Rule::group`] and [`Rule::builtin`] — a rule's identity is what it matches
 /// (kind, methods, layer), not where it came from — so provenance never affects matching, dedup, or
 /// the derived equality of an [`EgressPolicy`] built from these rules.
@@ -2252,6 +2303,45 @@ impl EgressPolicy {
         self.deny.extend(deny);
         self.mute.extend(mute);
         self
+    }
+
+    /// About what a copy of this policy takes in memory, in bytes ([`Rule::weight`]): its lists,
+    /// whose length is up to who wrote them, and the settings beside them.
+    pub(crate) fn weight(&self) -> usize {
+        let EgressPolicy {
+            allow,
+            deny,
+            mute,
+            default_action: _,
+            ask_timeout: _,
+            suppress_ask_notice: _,
+            dns_cache_ttl: _,
+            http2,
+            capture: _,
+            capture_body_kb: _,
+            websocket_secret: _,
+            pool: _,
+            ca_roots: _,
+            idle_timeout: _,
+            max_connections: _,
+            body_max: _,
+            shared_credential,
+            reserved,
+            unscoped,
+        } = self;
+        let rules = [allow, deny, mute].into_iter().flatten();
+        let host = |host: &Http2Host| size_of::<Http2Host>() + weight_of_text(&host.host);
+        let groups = shared_credential.iter().flatten();
+        let groups = groups.map(|hosts| size_of_val(hosts) + weight_of_names(hosts));
+        let held = |held: &Reservation| {
+            size_of::<Reservation>() + held.rule.weight() + weight_of_names(&held.by)
+        };
+        size_of::<Self>()
+            + rules.map(Rule::weight).sum::<usize>()
+            + http2.iter().map(host).sum::<usize>()
+            + groups.sum::<usize>()
+            + reserved.iter().flatten().map(held).sum::<usize>()
+            + unscoped.weight()
     }
 
     pub(crate) fn allow_rules(&self) -> &[Rule] {

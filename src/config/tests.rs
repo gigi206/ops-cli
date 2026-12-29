@@ -18610,6 +18610,169 @@ fn an_unreadable_shared_entry_is_said_once_for_every_app() {
     );
 }
 
+/// What the network policies of a project's apps take together is held to a bound, wherever an app
+/// copies them from: each list of the baseline it adds to, a group it names, the rules every app
+/// shares and the baseline those are added to. Past it every launch stops, the shell's as well, and
+/// the apps left are read without what the project gives them. A project nobody approved gives its
+/// apps no network, and what the user's own profiles take is not the project's.
+#[test]
+fn the_network_policies_of_a_projects_apps_are_held_to_a_bound() {
+    const APPS: usize = 170;
+    let parse = |text: &str| schema::parse(text.as_bytes()).expect("the config parses");
+    let apps = |own: &str| -> String {
+        let app = |n: usize| format!("[app.a{n:03}]\ncmd = [\"true\"]\n{own}");
+        (0..APPS).map(app).collect()
+    };
+    let said = |r: &Resolved| -> usize {
+        let of = |said: &[String]| said.iter().filter(|w| w.contains("MiB together")).count();
+        assert_eq!(of(&r.warnings), of(&r.refusals), "{:?}", r.refusals);
+        of(&r.refusals)
+    };
+    let taken = |r: &Resolved| -> usize {
+        (r.apps.values().filter_map(|app| app.network.as_ref()))
+            .map(NetworkPolicy::weight)
+            .sum()
+    };
+    // Each about a mebibyte, that every app copies.
+    let paths: Vec<String> = (0..100)
+        .map(|n| format!("\"h{n}.test/{}\"", "p".repeat(10_000)))
+        .collect();
+    let paths = paths.join(", ");
+    let hosts: Vec<String> = (0..3_500)
+        .map(|n| format!("\"h{n}.{}.test\"", ["a"; 100].join(".")))
+        .collect();
+    let reserved: String = (hosts.iter())
+        .map(|host| format!("[network.reserve.{host}]\nby = [\"git\"]\n"))
+        .collect();
+    let hosts = hosts.join(", ");
+    let over = |list: &str| format!("[network]\nmode = \"deny\"\n{list}\n");
+    let adds = "network = {}\n";
+    let shares = "[apps.network]\nallow = [\"x.test\"]\n";
+    let group = format!("[network.groups]\ng = [{paths}]\n");
+    let named = "network = { mode = \"deny\", allow = [\"@g\"] }\n";
+    for (shape, global, project) in [
+        ("allow", over(&format!("allow = [{paths}]")), apps(adds)),
+        ("deny", over(&format!("deny = [{paths}]")), apps(adds)),
+        ("mute", over(&format!("mute = [{paths}]")), apps(adds)),
+        ("http2", over(&format!("http2 = [{hosts}]")), apps(adds)),
+        (
+            "shared",
+            over(&format!("shared_credential = [[{hosts}]]")),
+            apps(adds),
+        ),
+        ("reserve", over(&reserved), apps(adds)),
+        ("group", group, apps(named)),
+        (
+            "for every app",
+            String::new(),
+            format!("{}[apps.network]\nallow = [{paths}]\n", apps("")),
+        ),
+        (
+            "over the baseline",
+            over(&format!("allow = [{paths}]")),
+            format!("{}{shares}", apps("")),
+        ),
+    ] {
+        let r = resolve_no_plugins(parse(&global), Some((parse(&project), TrustState::Trusted)));
+        assert_eq!(said(&r), 1, "{shape}: {:?}", r.refusals);
+        let room = (128 << 20) + 20 * r.network.weight();
+        assert!(taken(&r) <= room, "{shape}: {} of {room}", taken(&r));
+        assert_eq!(r.apps.len(), APPS, "{shape}");
+        let bare = r.apps.values().filter(|app| app.network.is_none()).count();
+        assert!((1..APPS).contains(&bare), "{shape}: {bare}");
+
+        let untrusted = Some((parse(&project), TrustState::Untrusted));
+        let r = resolve_no_plugins(parse(&global), untrusted);
+        assert_eq!(said(&r), 0, "{shape}: {:?}", r.refusals);
+    }
+
+    // The profiles name the group each on its own account, and the project names one app of them.
+    let global = format!("{}[network.groups]\ng = [{paths}]\n", apps(named));
+    for project in ["", "[app.a000.network]\nallow = [\"x.test\"]\n", shares] {
+        let project = Some((parse(project), TrustState::Trusted));
+        let r = resolve_no_plugins(parse(&global), project);
+        assert_eq!(said(&r), 0, "{:?}", r.refusals);
+        assert!(taken(&r) > 128 << 20, "{}", taken(&r));
+    }
+}
+
+/// Past the bound on the network policies of a project's apps, no later app is given what the
+/// project writes for it, however little: which ones are is told by their order alone.
+#[test]
+fn past_the_bound_on_app_policies_no_lighter_app_is_added_to() {
+    let parse = |text: &str| schema::parse(text.as_bytes()).expect("the config parses");
+    let heavy = crate::testutil::config_of_long_app_policies(200);
+    let network = "[app.z.network]\nmode = \"deny\"\nallow = [\"own.test\"]\n";
+    let light = format!("[app.z]\ncmd = [\"true\"]\n{network}");
+    // The rules every app shares, added to the baseline by those before it and to its own by `z`.
+    let long = heavy.lines().nth(1).expect("the shared rules");
+    let baseline = format!("[network]\nmode = \"deny\"\n{long}\n{light}");
+    let apps: String = (0..200)
+        .map(|n| format!("[app.a{n}]\ncmd = [\"true\"]\n"))
+        .collect();
+    let shares = format!("[apps.network]\nallow = [\"x.test\"]\n{apps}");
+    // The app's own table, after those of apps that each write a long one.
+    let named = "network = { mode = \"deny\", allow = [\"@g\"] }\n";
+    let group = format!(
+        "[network.groups]\ng = {}\n",
+        long.trim_start_matches("deny = ")
+    );
+    let app = |n: usize| format!("[app.a{n}]\ncmd = [\"true\"]\n{named}");
+    let own: String = (0..200).map(app).chain([light.clone()]).collect();
+    for (shape, global, project, kept) in [
+        ("shared", baseline, shares, Some(1)),
+        ("own", group, own, None),
+    ] {
+        let project = Some((parse(&project), TrustState::Trusted));
+        let r = resolve_no_plugins(parse(&global), project);
+        assert_eq!(r.refusals.len(), 1, "{shape}: {:?}", r.refusals);
+        let given = match &r.apps["z"].network {
+            Some(NetworkPolicy::Allowlist(policy)) => Some(policy.allow_rules().len()),
+            _ => None,
+        };
+        assert_eq!(given, kept, "{shape}");
+    }
+}
+
+/// The bound on the network policies of a project's apps leaves room for twenty that add to the
+/// baseline, whatever it weighs, and counts none of what an app's own profile held already: how long
+/// the user's own lists are does not refuse a project. Past those, each copy is drawn.
+#[test]
+fn twenty_apps_may_add_to_a_baseline_of_any_weight() {
+    let parse = |text: &str| schema::parse(text.as_bytes()).expect("the config parses");
+    let refused = |global: &str, project: &str| -> bool {
+        let project = Some((parse(project), TrustState::Trusted));
+        let r = resolve_no_plugins(parse(global), project);
+        let of = |held: &String| held.contains("MiB together");
+        assert_eq!(
+            r.refusals.len(),
+            r.refusals.iter().filter(|r| of(r)).count()
+        );
+        !r.refusals.is_empty()
+    };
+    // About ten mebibytes.
+    let paths: Vec<String> = (0..100)
+        .map(|n| format!("\"h{n}.test/{}\"", "p".repeat(100_000)))
+        .collect();
+    let long = format!(
+        "[network]\nmode = \"allow\"\ndeny = [{}]\n",
+        paths.join(", ")
+    );
+    let adds = |apps: usize| -> String {
+        let app = |n: usize| format!("[app.a{n}.network]\nallow = [\"h{n}.test\"]\n");
+        (0..apps).map(app).collect()
+    };
+    assert!(!refused(&long, &adds(20)));
+    assert!(refused(&long, &adds(40)));
+
+    let profile = |n: usize| {
+        let held = format!("mode = \"allow\"\ndeny = [{}]\n", paths.join(", "));
+        format!("[app.a{n}]\ncmd = [\"true\"]\n[app.a{n}.network]\n{held}")
+    };
+    let profiles: String = (0..20).map(profile).collect();
+    assert!(!refused(&profiles, &adds(20)));
+}
+
 /// `[apps] read_project_pool` is on for a trusted project that does not write it, and only there:
 /// a trusted `false` withdraws it, an untrusted project's silence grants nothing and says nothing,
 /// and a directory with no project config grants nothing.

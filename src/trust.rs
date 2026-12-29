@@ -1470,20 +1470,24 @@ mod tests {
     fn every_re_trust_after_a_write_sbx_composed_attests_to_that_text() {
         /// The files admitted to hash the path, and how many such calls each holds.
         const HASHES_THE_PATH: &[(&str, usize)] = &[];
-        /// The files that attest to bytes they hold, and how many such calls each holds: the
-        /// egress, proc and `[fs]` mask add paths, the proc-learn write, the shared removal path,
-        /// the tail of the four key-writing `sbx config` verbs, the review `sbx trust` and
-        /// `sbx config edit --trust` share, over the contents it showed, and the console's save.
+        /// The one call that records trust over bytes held: `attest`, which refuses contents whose
+        /// grants are not all listed.
+        const RECORDS: &[(&str, usize)] = &[("src/cli/trust.rs", 1)];
+        /// The files that go through it to attest to a text they composed, and how many such calls
+        /// each holds: the egress, proc and `[fs]` mask add paths, the proc-learn write, the shared
+        /// removal path, the tail of the four key-writing `sbx config` verbs, and the console's
+        /// save. The review `sbx trust`, `sbx config edit --trust` and the console share calls it
+        /// beside its own definition.
         const HASHES_ITS_OWN_TEXT: &[(&str, usize)] = &[
             ("src/main.rs", 5),
             ("src/cli/config/edit.rs", 1),
-            ("src/cli/trust.rs", 1),
             ("src/web/api.rs", 1),
         ];
 
         let root = format!("{}/", env!("CARGO_MANIFEST_DIR"));
         let mut reread: Vec<(String, usize)> = Vec::new();
         let mut attested: Vec<(String, usize)> = Vec::new();
+        let mut recorded: Vec<(String, usize)> = Vec::new();
         for file in crate::testutil::crate_sources() {
             if crate::testutil::is_test_only_source(&file) {
                 continue;
@@ -1501,11 +1505,16 @@ mod tests {
             }
             let writes = production.matches("trust::trust_written(").count();
             if writes > 0 {
-                attested.push((relative, writes));
+                recorded.push((relative.clone(), writes));
+            }
+            let attests = production.matches("trust::attest(").count();
+            if attests > 0 {
+                attested.push((relative, attests));
             }
         }
         reread.sort();
         attested.sort();
+        recorded.sort();
 
         let expect = |table: &[(&str, usize)]| {
             let mut v: Vec<(String, usize)> =
@@ -1518,6 +1527,12 @@ mod tests {
             expect(HASHES_THE_PATH),
             "a re-trust after a write sbx composed must hash that text (`trust_written`), never \
              read the file back; no verb blesses bytes sbx neither authored nor showed"
+        );
+        assert_eq!(
+            recorded,
+            expect(RECORDS),
+            "trust is recorded through `cli::trust::attest`, which refuses contents whose grants \
+             are not all listed"
         );
         assert_eq!(
             attested,
