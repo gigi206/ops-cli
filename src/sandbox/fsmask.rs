@@ -78,6 +78,28 @@ const MASK_WARN: usize = 64;
 /// the linked worktrees it reads.
 pub(crate) const MASK_MAX: usize = 256;
 
+/// How many looks a launch takes in all at the paths the host's git reads, those its configuration
+/// names and those its own files name, for every repository counted together ([`git_look`]). A path
+/// is walked one name at a time, each link it meets followed, whether or not anything is there, and
+/// again from its start for each `..` that climbs out of a directory it names; and a project
+/// chooses how many paths there are, how deep the directory they are read from lies, and what the
+/// links on the way name.
+const GIT_LOOKS_MAX: usize = 1 << 19;
+
+/// How many bytes of a path one look covers: the kernel goes through all of it again at each name.
+const GIT_LOOK_BYTES: usize = 64;
+
+/// How many looks following a link counts for besides, whose target is as long as the kernel takes.
+const GIT_LINK_LOOKS: usize = 64;
+
+/// How many looks having git expand a path counts for ([`git_expands`]), a process being started
+/// for it.
+const GIT_EXPAND_LOOKS: usize = 1024;
+
+/// How many of the looks at one gitlink's directory are not counted, what a path of ordinary length
+/// takes: a project may list [`GITLINK_MAX`] of them, checked out or not, and each is bounded there.
+const GITLINK_LOOKS: usize = 64;
+
 /// How many gitlinks a launch looks at in all, with a repository in their directory or not, those
 /// of every index it reads counted together, and how many the end of a session does. Each costs a
 /// look at a path, and an index within [`INDEX_MAX`] holds hundreds of thousands of them; the cage
@@ -550,6 +572,7 @@ fn expand_against(
     // link, or a `commondir` other than a linked worktree's, would have it answer from elsewhere:
     // refused first, and nothing is asked.
     let reach = Reach::with_git_global(&root, binds, data, &git_global(&root));
+    forget_includes_read();
     // A read-write bind holding the global git configuration leaves the carrier open whatever is
     // held, and nothing in it is held: said rather than refused, since the bind is a trusted grant.
     if git_protected(&root, policy.git_writable())
@@ -1619,7 +1642,10 @@ fn submodule_carrier(
         }
         let dot_git = dir.join(".git");
         let what = "a submodule's repository";
-        if let Some(reason) = git_link_on_the_way(reach, &dot_git, what, GIT_LINK_INSTEAD) {
+        let linked = git_looks_spared(GITLINK_LOOKS, || {
+            git_link_on_the_way(reach, &dot_git, what, GIT_LINK_INSTEAD)
+        });
+        if let Some(reason) = linked {
             refused.get_or_insert(reason);
             continue;
         }
@@ -2036,7 +2062,13 @@ fn git_hook_dirs(
         let canon = match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 absent = true;
-                git_absent_target(&path)
+                match git_absent_target(&path) {
+                    Ok(target) => target,
+                    Err(reason) => {
+                        refused.get_or_insert(reason);
+                        continue;
+                    }
+                }
             }
             Err(e) => {
                 refused.get_or_insert_with(|| {
@@ -2434,18 +2466,27 @@ impl GitWaited {
 thread_local! {
     /// What the questions of the span open on this thread have waited ([`GitAsking`]).
     static GIT_WAITED: std::cell::Cell<Option<GitWaited>> = const { std::cell::Cell::new(None) };
-    /// The paths each configuration file sets, as `git config --file` answered them in the
-    /// span open on this thread ([`git_include_files`]). The answer depends on the file alone, so
-    /// the files every repository includes, the global configuration's among them, are asked once
-    /// per span rather than once per repository. Emptied when that span opens and when it ends, so
-    /// a launch and the end of its session each read the files afresh.
-    static GIT_FILE_SETTINGS: std::cell::RefCell<Vec<(PathBuf, Option<Vec<u8>>)>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
+    /// What each included configuration file sets, as the expansion under way on this thread reads
+    /// it ([`included_settings`]). It depends on the file and on what the cage writes, and not on
+    /// the repository that includes the file, so one that every repository includes, the global
+    /// configuration's among them, is asked of git and read once rather than once per repository.
+    /// It is emptied with the names below.
+    static GIT_FILE_SETTINGS: std::cell::RefCell<HashMap<PathBuf, Rc<FileSettings>>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// What each include names ([`included_file`]), by the directory its file is in and its value
+    /// as spelled, in the expansion under way on this thread. It is emptied when an expansion
+    /// starts, since what the cage writes decides it, and with the ones below.
+    static GIT_INCLUDE_NAMES: std::cell::RefCell<HashMap<IncludeName, IncludedFile>> =
+        std::cell::RefCell::new(HashMap::new());
     /// Every file the configuration includes, whichever repository or file names it, found in the
     /// span open on this thread: what [`git_include_files`] counts. Emptied with the one above.
     static GIT_INCLUDED: std::cell::RefCell<HashSet<PathBuf>> =
         std::cell::RefCell::new(HashSet::new());
+    /// The looks taken in the expansion under way on this thread ([`git_look`]). Emptied with the
+    /// includes it read.
+    static GIT_LOOKS: std::cell::RefCell<GitLooks> = const {
+        std::cell::RefCell::new(GitLooks { taken: 0, past: None })
+    };
     /// What git made of each value it was asked to read as a path in the span open on this thread
     /// ([`git_expands`]). Emptied with the ones above.
     static GIT_EXPANDED: std::cell::RefCell<Vec<(Vec<u8>, Option<PathBuf>)>> = const {
@@ -2453,9 +2494,33 @@ thread_local! {
     };
 }
 
+/// An include as [`GIT_INCLUDE_NAMES`] files it: the directory of the file that sets it, `None` for
+/// a setting no file holds, and its value as spelled.
+type IncludeName = (Option<PathBuf>, String);
+
+/// The file an include names, canonical, `None` where there is nothing to hold or to follow, or the
+/// refusal it earns.
+type IncludedFile = Result<Option<PathBuf>, String>;
+
+/// The looks taken at the paths the host's git reads ([`GIT_LOOKS_MAX`]).
+#[derive(Default)]
+struct GitLooks {
+    taken: usize,
+    /// The path being looked at when they ran out.
+    past: Option<PathBuf>,
+}
+
+/// Forget the includes read for an expansion, which hold for what its cage writes alone, and the
+/// looks it took.
+fn forget_includes_read() {
+    GIT_LOOKS.take();
+    GIT_FILE_SETTINGS.with_borrow_mut(HashMap::clear);
+    GIT_INCLUDE_NAMES.with_borrow_mut(HashMap::clear);
+}
+
 /// Forget what a span kept of git's answers.
 fn forget_git_includes() {
-    GIT_FILE_SETTINGS.with_borrow_mut(Vec::clear);
+    forget_includes_read();
     GIT_INCLUDED.with_borrow_mut(HashSet::clear);
     GIT_EXPANDED.with_borrow_mut(Vec::clear);
 }
@@ -2547,7 +2612,9 @@ fn git_value_climb(reach: &Reach, value: &Path, base: Option<&Path>) -> Option<P
     for part in value.components() {
         match part {
             Component::ParentDir if depth > 0 => {
-                let climbed = git_absent_target(&named);
+                // With no looks left the launch is refused, over what the path leads to
+                // ([`git_link_on_the_way`]).
+                let climbed = git_absent_target(&named).ok()?;
                 if reach
                     .root_of(&climbed)
                     .is_some_and(|root| root != climbed.as_path())
@@ -2568,15 +2635,76 @@ fn git_value_climb(reach: &Reach, value: &Path, base: Option<&Path>) -> Option<P
 
 /// Where the kernel resolves `path`, which a path from git's configuration may name before it
 /// exists ([`crate::trust::kernel_resolution`]), or `path` resolved as far as it exists when the
-/// kernel answers nothing for it.
+/// kernel answers nothing for it. The refusal once there are no looks left ([`git_walk`]).
 ///
 /// What a mask is laid on, what the reach is asked about and what the launch creates must name the
 /// directory git will resolve. A path that climbs with `..` after a name that does not exist names
 /// it only once resolved, and read by its components it would be counted where it is spelled: in
 /// the project, for `<project>/../n/../x`, which lies beside it.
-fn git_absent_target(path: &Path) -> PathBuf {
-    crate::trust::kernel_resolution(path)
-        .unwrap_or_else(|| crate::trust::canonicalize_existing_prefix(path))
+fn git_absent_target(path: &Path) -> Result<PathBuf, String> {
+    let walked = if path.is_absolute() {
+        git_walk(path, |_, _| false)?.ok()
+    } else {
+        None
+    };
+    Ok(walked.unwrap_or_else(|| crate::trust::canonicalize_existing_prefix(path)))
+}
+
+/// Walk the resolution of the absolute `path`, which the host's git reads, as
+/// [`crate::trust::resolution_walk`] does, each name of it counted as looked at ([`git_look`]). The
+/// refusal once there are no looks left, whatever the walk had found.
+fn git_walk(
+    path: &Path,
+    mut stop: impl FnMut(&Path, bool) -> bool,
+) -> Result<Result<PathBuf, crate::trust::ResolutionStop>, String> {
+    git_look(path, 0, path)?;
+    let mut past = None;
+    let walked = crate::trust::resolution_walk(path, |at, link| {
+        past = git_look(at, if link { GIT_LINK_LOOKS } else { 0 }, path).err();
+        past.is_some() || stop(at, link)
+    });
+    past.map_or(Ok(walked), Err)
+}
+
+/// Count one look at `at`, one more for each [`GIT_LOOK_BYTES`] of it and `besides` more, against
+/// [`GIT_LOOKS_MAX`], for resolving `path`, which the host's git reads. The refusal once past it,
+/// and from then on, naming the path that was: a launch out of looks does not go on. Outside any
+/// span of questions to git nothing is counted, there being no launch to refuse.
+fn git_look(at: &Path, besides: usize, path: &Path) -> Result<(), String> {
+    if GIT_WAITED.get().is_none() {
+        return Ok(());
+    }
+    let past = GIT_LOOKS.with_borrow_mut(|looks| {
+        let more = 1 + at.as_os_str().len() / GIT_LOOK_BYTES + besides;
+        looks.taken = looks.taken.saturating_add(more);
+        (looks.taken > GIT_LOOKS_MAX)
+            .then(|| (looks.past.get_or_insert_with(|| path.to_path_buf())).clone())
+    });
+    past.map_or(Ok(()), |path| Err(git_looks_refusal(&path)))
+}
+
+/// What `look` answers, the first `spared` of the looks it takes not counted.
+fn git_looks_spared<T>(spared: usize, look: impl FnOnce() -> T) -> T {
+    let before = GIT_LOOKS.with_borrow(|looks| looks.taken);
+    let out = look();
+    GIT_LOOKS.with_borrow_mut(|looks| {
+        looks.taken = before.max(looks.taken.saturating_sub(spared));
+    });
+    out
+}
+
+/// The refusal of a launch out of looks, `path` being the one it ran out at ([`git_look`]).
+fn git_looks_refusal(path: &Path) -> String {
+    visible(&format!(
+        "the paths your git reads for this project take more to resolve than sbx spends on them: \
+         the files its configuration includes, the directories it runs hooks from, its submodules \
+         and its worktrees are too many, or their paths too long or read from too deep a \
+         directory, those of your global configuration counted. It stopped at `{}`. Remove what \
+         you do not use of the settings (`git config --show-origin --get-regexp \
+         'include|hookspath'` lists them), the submodules and the worktrees, then launch again. \
+         {GIT_WRITABLE_HINT}",
+        path.display()
+    ))
 }
 
 /// Where git runs hooks from for `repo` when `value` is its `core.hooksPath`, as the configuration
@@ -2663,6 +2791,8 @@ fn git_expands(repo: &GitRepo, value: &[u8]) -> Result<Option<PathBuf>, String> 
     let Some(git) = crate::store::resolve_git() else {
         return Ok(None);
     };
+    let named = Path::new(std::ffi::OsStr::from_bytes(value));
+    git_look(named, GIT_EXPAND_LOOKS, named)?;
     let value_shown = String::from_utf8_lossy(value);
     let question = format!("git config --type=path --default {value_shown}");
     let mut command = std::process::Command::new(&git);
@@ -2754,8 +2884,14 @@ const GIT_PATH_SETTINGS: [&str; 4] = [
 /// with the project can name any number: the mount budget would refuse the ones the cage writes
 /// only once all had been asked, and the others never. The hooks directories the included files name
 /// are bounded the same way, each value counted once: one answer of git's holds tens of thousands,
-/// and every one costs a resolution of a path the project chose. No mask is returned then, so that
-/// the budget does not refuse in words of its own what was refused for this.
+/// and every one costs a resolution of a path the project chose. What looking at the paths costs is
+/// bounded with them ([`git_look`]), whether or not a file is there, an include being looked at once
+/// however many entries, files and repositories give it. No mask is returned then, so that the
+/// budget does not refuse in words of its own what was refused for this.
+///
+/// What an included file sets is read once ([`GIT_FILE_SETTINGS`]) and followed again for every
+/// repository that includes it: a relative `core.hooksPath` in it names a directory of each work
+/// tree.
 fn git_include_files(
     reach: &Reach,
     repo: &GitRepo,
@@ -2763,115 +2899,157 @@ fn git_include_files(
 ) -> (Vec<Masked>, Vec<Vec<u8>>) {
     use std::os::unix::ffi::OsStrExt as _;
     let _asking = GitAsking::open();
+    let own = match host_git_config(repo, &GIT_PATH_SETTINGS) {
+        Ok(out) => out.unwrap_or_default(),
+        Err(reason) => {
+            refused.get_or_insert(reason);
+            Vec::new()
+        }
+    };
+    let too_many = |refused: &mut Option<String>, why: String| {
+        refused.get_or_insert_with(|| visible(&why));
+        (Vec::new(), Vec::new())
+    };
     let mut masks: Vec<Masked> = Vec::new();
-    // Each `core.hooksPath` git reads today, with the file that sets it, then those each included
-    // file sets itself.
-    let mut in_force: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut masked: HashSet<PathBuf> = HashSet::new();
+    // Every `core.hooksPath` an included file sets.
     let mut hooks: Vec<Vec<u8>> = Vec::new();
     let mut named: HashSet<Vec<u8>> = HashSet::new();
-    // The files whose own includes are still to be asked, each with its depth, and every file
-    // asked or queued, so a cycle of includes is asked once.
+    // The files whose own includes are still to be read, each with its depth, and every file
+    // read or queued, so a cycle of includes is read once.
     let mut pending: Vec<(PathBuf, usize)> = Vec::new();
-    let mut asked: Vec<PathBuf> = Vec::new();
-    let mut from: Option<(PathBuf, usize)> = None;
+    let mut asked: HashSet<PathBuf> = HashSet::new();
+    // The file under way and its depth: first the repository's own answer, whose hooks are read last.
+    let (mut from, mut depth) = (PathBuf::new(), 0);
+    let mut settings = Rc::new(FileSettings {
+        includes: include_entries(reach, repo, &own),
+        ..FileSettings::default()
+    });
     loop {
-        let answer = match &from {
-            None => host_git_config(repo, &GIT_PATH_SETTINGS),
-            Some((file, _)) => GIT_FILE_SETTINGS
-                .with_borrow(|known| {
-                    known
-                        .iter()
-                        .find(|(known, _)| known == file)
-                        .map(|(_, out)| out.clone())
-                })
-                .map_or_else(
-                    || {
-                        let answer = file_settings(repo, file);
-                        if let Ok(out) = &answer {
-                            GIT_FILE_SETTINGS.with_borrow_mut(|known| {
-                                known.push((file.clone(), out.clone()));
-                            });
-                        }
-                        answer
-                    },
-                    Ok,
-                ),
+        for value in &settings.hooks {
+            if !named.insert(value.clone()) {
+                continue;
+            }
+            hooks.push(value.clone());
+            if hooks.len() > MASK_MAX {
+                let why = format!(
+                    "the files that the configuration your git reads for `{}` includes set \
+                     `core.hooksPath` to more than {MASK_MAX} directories, more than sbx looks at \
+                     to protect them; the first past it is in `{}`. Remove the settings you do \
+                     not use, then launch again. {GIT_WRITABLE_HINT}",
+                    repo.work_tree.display(),
+                    from.display()
+                );
+                return too_many(refused, why);
+            }
+        }
+        if let Some(reason) = &settings.includes.refused {
+            refused.get_or_insert_with(|| reason.clone());
+        }
+        if GIT_LOOKS.with_borrow(|looks| looks.past.is_some()) {
+            return (Vec::new(), Vec::new());
+        }
+        for (file, pattern) in &settings.includes.files {
+            let followed = GIT_INCLUDED.with_borrow_mut(|included| {
+                included.insert(file.clone());
+                included.len()
+            });
+            if followed > MASK_MAX {
+                let why = format!(
+                    "the configuration your git reads for `{}` includes more than {MASK_MAX} \
+                     files, those of your global configuration and of the project's other \
+                     repositories counted, more than sbx follows to protect them; the first past \
+                     it is `{}`. Remove the includes you do not use (`git config --show-origin \
+                     --get-regexp include` lists them), then launch again. {GIT_WRITABLE_HINT}",
+                    repo.work_tree.display(),
+                    file.display()
+                );
+                return too_many(refused, why);
+            }
+            if reach.holds(file) && masked.insert(file.clone()) {
+                masks.push(Masked {
+                    path: file.clone(),
+                    is_dir: false,
+                    pattern: pattern.clone(),
+                    builtin: true,
+                });
+            }
+            if depth + 1 < GIT_INCLUDE_DEPTH && asked.insert(file.clone()) {
+                pending.push((file.clone(), depth + 1));
+            }
+        }
+        let Some(next) = pending.pop() else {
+            break;
         };
-        let depth = from.as_ref().map_or(0, |(_, depth)| *depth);
-        match answer {
-            Ok(Some(out)) => {
-                for (origin, value) in hooks_settings(&out) {
-                    if let Some((file, _)) = &from {
-                        if !named.insert(value.to_vec()) {
-                            continue;
-                        }
-                        hooks.push(value.to_vec());
-                        if hooks.len() > MASK_MAX {
-                            refused.get_or_insert_with(|| {
-                                visible(&format!(
-                                    "the files that the configuration your git reads for `{}` \
-                                     includes set `core.hooksPath` to more than {MASK_MAX} \
-                                     directories, more than sbx looks at to protect them; the \
-                                     first past it is in `{}`. Remove the settings you do not \
-                                     use, then launch again. {GIT_WRITABLE_HINT}",
-                                    repo.work_tree.display(),
-                                    file.display()
-                                ))
-                            });
-                            return (Vec::new(), Vec::new());
-                        }
-                    } else {
-                        let origin = origin.strip_prefix(b"file:").unwrap_or(origin);
-                        let origin = Path::new(std::ffi::OsStr::from_bytes(origin));
-                        in_force.push((
-                            crate::trust::canonicalize_existing_prefix(origin),
-                            value.to_vec(),
-                        ));
-                    }
-                }
-                for file in include_masks(reach, repo, &out, &mut masks, refused) {
-                    let followed = GIT_INCLUDED.with_borrow_mut(|included| {
-                        included.insert(file.clone());
-                        included.len()
-                    });
-                    if followed > MASK_MAX {
-                        refused.get_or_insert_with(|| {
-                            visible(&format!(
-                                "the configuration your git reads for `{}` includes more than \
-                                 {MASK_MAX} files, those of your global configuration and of the \
-                                 project's other repositories counted, more than sbx follows to \
-                                 protect them; the first past it is `{}`. Remove the includes you \
-                                 do not use (`git config --show-origin --get-regexp include` \
-                                 lists them), then launch again. {GIT_WRITABLE_HINT}",
-                                repo.work_tree.display(),
-                                file.display()
-                            ))
-                        });
-                        return (Vec::new(), Vec::new());
-                    }
-                    if depth + 1 < GIT_INCLUDE_DEPTH && !asked.contains(&file) {
-                        asked.push(file.clone());
-                        pending.push((file, depth + 1));
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(reason) => {
-                refused.get_or_insert(reason);
-            }
-        }
-        match pending.pop() {
-            Some(next) => from = Some(next),
-            None => break,
-        }
+        (from, depth) = next;
+        settings = included_settings(reach, repo, &from);
     }
     // Set outside any included file, the last one hides those before it whatever the conditions.
-    let own = in_force
-        .into_iter()
-        .rev()
-        .find(|(origin, _)| !asked.contains(origin));
-    hooks.extend(own.map(|(_, value)| value));
+    let mut included: HashMap<&[u8], bool> = HashMap::new();
+    let last = hooks_settings(&own).into_iter().rev().find(|(origin, _)| {
+        !*included.entry(origin).or_insert_with(|| {
+            let file = origin.strip_prefix(b"file:").unwrap_or(origin);
+            let file = Path::new(std::ffi::OsStr::from_bytes(file));
+            asked.contains(&crate::trust::canonicalize_existing_prefix(file))
+        })
+    });
+    hooks.extend(last.map(|(_, value)| value.to_vec()));
     (masks, hooks)
+}
+
+/// What a configuration file sets of [`GIT_PATH_SETTINGS`].
+#[derive(Default)]
+struct FileSettings {
+    /// The values it gives `core.hooksPath`, each once, one more than [`MASK_MAX`] at most.
+    hooks: Vec<Vec<u8>>,
+    includes: Includes,
+}
+
+/// What the include entries of one answer of git's name ([`include_entries`]).
+#[derive(Default)]
+struct Includes {
+    /// Every file that exists, canonical, held or not, each once with the setting that names it,
+    /// one more than [`MASK_MAX`] at most.
+    files: Vec<(PathBuf, String)>,
+    /// The first refusal an entry earns.
+    refused: Option<String>,
+}
+
+/// What the included configuration file `file` sets itself, asked of git and read once for the
+/// expansion whichever repositories include it ([`GIT_FILE_SETTINGS`]). A question git does not
+/// answer is kept as the refusal it earns.
+fn included_settings(reach: &Reach, repo: &GitRepo, file: &Path) -> Rc<FileSettings> {
+    if let Some(known) = GIT_FILE_SETTINGS.with_borrow(|known| known.get(file).cloned()) {
+        return known;
+    }
+    #[cfg(test)]
+    tests::FILES_READ.set(tests::FILES_READ.get() + 1);
+    let settings = Rc::new(match file_settings(repo, file) {
+        Ok(out) => {
+            let out = out.unwrap_or_default();
+            let mut once: HashSet<&[u8]> = HashSet::new();
+            FileSettings {
+                hooks: hooks_settings(&out)
+                    .into_iter()
+                    .map(|(_, value)| value)
+                    .filter(|value| once.insert(value))
+                    .take(MASK_MAX + 1)
+                    .map(<[u8]>::to_vec)
+                    .collect(),
+                includes: include_entries(reach, repo, &out),
+            }
+        }
+        Err(reason) => FileSettings {
+            includes: Includes {
+                refused: Some(reason),
+                ..Includes::default()
+            },
+            ..FileSettings::default()
+        },
+    });
+    GIT_FILE_SETTINGS
+        .with_borrow_mut(|known| known.insert(file.to_path_buf(), Rc::clone(&settings)));
+    settings
 }
 
 /// The [`GIT_PATH_SETTINGS`] the configuration file `file` sets itself, asked with `git config
@@ -2910,17 +3088,10 @@ fn file_settings(repo: &GitRepo, file: &Path) -> Result<Option<Vec<u8>>, String>
 /// git refuses to read the configuration at all.
 const GIT_INCLUDE_DEPTH: usize = 10;
 
-/// The masks the include entries `out` of `git config -z --show-origin --get-regexp` name, added to
-/// `masks`, and the refusals they earn ([`git_include_files`]). Returns every included file that
-/// exists, canonical, held or not, for its own includes to be asked; one more than [`MASK_MAX`] at
-/// most, the entries after it left unread, since that many refuse the launch.
-fn include_masks(
-    reach: &Reach,
-    repo: &GitRepo,
-    out: &[u8],
-    masks: &mut Vec<Masked>,
-    refused: &mut Option<String>,
-) -> Vec<PathBuf> {
+/// What the include entries `out` of `git config -z --show-origin --get-regexp` name. An entry
+/// given again is passed over, and each name is looked at once for the expansion
+/// ([`GIT_INCLUDE_NAMES`]).
+fn include_entries(reach: &Reach, repo: &GitRepo, out: &[u8]) -> Includes {
     // `-z` records: `file:<origin>` NUL `<key>` LF `<value>` NUL. Read exactly or not at all: a
     // name taken approximately would protect some other file than the one git includes. The origin
     // is the path of a config file and is read as the bytes it is, since it only places a relative
@@ -2934,115 +3105,128 @@ fn include_masks(
         ))
     };
     let mut fields = out.split(|&b| b == b'\0');
-    let mut found: Vec<PathBuf> = Vec::new();
+    let mut found = Includes::default();
+    let mut met: HashSet<(&[u8], &str)> = HashSet::new();
+    let mut listed: HashSet<PathBuf> = HashSet::new();
     while let (Some(origin), Some(entry)) = (fields.next(), fields.next()) {
+        // An entry costs a look however often it is given, and more for the path of the file that
+        // sets it, which git answers with each.
+        let named = entry
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(0, |at| at + 1);
+        let named = Path::new(std::ffi::OsStr::from_bytes(&entry[named..]));
+        if let Err(reason) = git_look(named, origin.len() / GIT_LOOK_BYTES, named) {
+            found.refused.get_or_insert(reason);
+            return found;
+        }
         // Listed by the same question, and read by [`hooks_settings`].
         if entry.starts_with(b"core.hookspath") {
             continue;
         }
         let Ok(entry) = std::str::from_utf8(entry) else {
-            refused.get_or_insert_with(|| unread("by a name that is not UTF-8"));
-            return Vec::new();
+            found
+                .refused
+                .get_or_insert_with(|| unread("by a name that is not UTF-8"));
+            found.files.clear();
+            return found;
         };
         let Some((key, value)) = entry.split_once('\n') else {
-            refused.get_or_insert_with(|| unread(&format!("entry `{entry}` with no value")));
+            found
+                .refused
+                .get_or_insert_with(|| unread(&format!("entry `{entry}` with no value")));
             continue;
         };
+        if !met.insert((origin, value)) {
+            continue;
+        }
         let base = origin
             .strip_prefix(b"file:")
             .and_then(|f| Path::new(std::ffi::OsStr::from_bytes(f)).parent())
             .map(Path::to_path_buf);
         let pattern = format!("{key} = {value}");
-        let what = format!("{GIT_CONFIG_READ} ({pattern})");
-        let value = match git_path_value(repo, value.as_bytes()) {
-            Ok(value) => value,
+        let name = (base, value.to_string());
+        let known = GIT_INCLUDE_NAMES.with_borrow(|known| known.get(&name).cloned());
+        let file = match known {
+            Some(file) => file,
+            None => {
+                let file = included_file(reach, repo, value, name.0.as_deref(), &pattern);
+                GIT_INCLUDE_NAMES.with_borrow_mut(|known| known.insert(name, file.clone()));
+                file
+            }
+        };
+        match file {
+            Ok(Some(file)) => {
+                if listed.insert(file.clone()) {
+                    found.files.push((file, pattern));
+                }
+                if found.files.len() > MASK_MAX {
+                    break;
+                }
+            }
+            Ok(None) => {}
             Err(reason) => {
-                refused.get_or_insert(reason);
-                continue;
+                found.refused.get_or_insert(reason);
             }
-        };
-        let path = match git_config_path(reach, &value, base.as_deref()) {
-            Ok(Some(path)) => path,
-            Ok(None) => continue,
-            Err(climbed) => {
-                refused.get_or_insert_with(|| git_climb_refusal(&climbed, &what));
-                continue;
-            }
-        };
-        if let Some(reason) = git_link_on_the_way(
-            reach,
-            &path,
-            &what,
-            "Name the file by a path with no link in it",
-        ) {
-            refused.get_or_insert(reason);
-            continue;
-        }
-        let canon = match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let canon = git_absent_target(&path);
-                if reach.written_elsewhere(&canon) {
-                    refused.get_or_insert_with(|| git_data_refusal(&what, &canon));
-                } else if reach.holds(&canon) {
-                    refused.get_or_insert_with(|| {
-                        visible(&format!(
-                            "git includes `{}` as configuration ({pattern}), and it does not \
-                             exist: the cage could create it and your git would read it. Create \
-                             it (empty is enough) or remove the include, then launch again. \
-                             {GIT_WRITABLE_HINT}",
-                            canon.display()
-                        ))
-                    });
-                }
-                continue;
-            }
-            Err(e) => {
-                refused.get_or_insert_with(|| {
-                    visible(&format!(
-                        "{pattern}: {}",
-                        git_unreadable("look at", &path, &e)
-                    ))
-                });
-                continue;
-            }
-            Ok(_) => match path.canonicalize() {
-                Ok(c) => c,
-                Err(e) => {
-                    refused.get_or_insert_with(|| {
-                        visible(&format!(
-                            "{pattern}: {}",
-                            git_unreadable("resolve", &path, &e)
-                        ))
-                    });
-                    continue;
-                }
-            },
-        };
-        if reach.written_elsewhere(&canon) {
-            refused.get_or_insert_with(|| git_data_refusal(&what, &canon));
-            continue;
-        }
-        // A directory is not a configuration file git can read; where the cage does not write,
-        // there is nothing to hold, though what the file includes may still be.
-        if canon.is_dir() {
-            continue;
-        }
-        if !found.contains(&canon) {
-            found.push(canon.clone());
-        }
-        if found.len() > MASK_MAX {
-            break;
-        }
-        if reach.holds(&canon) && !masks.iter().any(|m| m.path == canon) {
-            masks.push(Masked {
-                path: canon,
-                is_dir: false,
-                pattern,
-                builtin: true,
-            });
         }
     }
     found
+}
+
+/// The file the include `value` names, set by a file in `base` as `pattern` spells it: the refusals
+/// are [`git_include_files`]'s.
+fn included_file(
+    reach: &Reach,
+    repo: &GitRepo,
+    value: &str,
+    base: Option<&Path>,
+    pattern: &str,
+) -> IncludedFile {
+    #[cfg(test)]
+    tests::NAMES_LOOKED_AT.set(tests::NAMES_LOOKED_AT.get() + 1);
+    let what = format!("{GIT_CONFIG_READ} ({pattern})");
+    let value = git_path_value(repo, value.as_bytes())?;
+    let path = match git_config_path(reach, &value, base) {
+        Ok(Some(path)) => path,
+        Ok(None) => return Ok(None),
+        Err(climbed) => return Err(git_climb_refusal(&climbed, &what)),
+    };
+    if let Some(reason) = git_link_on_the_way(
+        reach,
+        &path,
+        &what,
+        "Name the file by a path with no link in it",
+    ) {
+        return Err(reason);
+    }
+    let unreadable = |verb: &str, e: &std::io::Error| {
+        visible(&format!("{pattern}: {}", git_unreadable(verb, &path, e)))
+    };
+    let canon = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let canon = git_absent_target(&path)?;
+            return if reach.written_elsewhere(&canon) {
+                Err(git_data_refusal(&what, &canon))
+            } else if reach.holds(&canon) {
+                Err(visible(&format!(
+                    "git includes `{}` as configuration ({pattern}), and it does not exist: the \
+                     cage could create it and your git would read it. Create it (empty is enough) \
+                     or remove the include, then launch again. {GIT_WRITABLE_HINT}",
+                    canon.display()
+                )))
+            } else {
+                Ok(None)
+            };
+        }
+        Err(e) => return Err(unreadable("look at", &e)),
+        Ok(_) => path.canonicalize().map_err(|e| unreadable("resolve", &e))?,
+    };
+    if reach.written_elsewhere(&canon) {
+        return Err(git_data_refusal(&what, &canon));
+    }
+    // A directory is not a configuration file git can read; where the cage does not write, there is
+    // nothing to hold, though what the file includes may still be.
+    Ok((!canon.is_dir()).then_some(canon))
 }
 
 /// The refusal a `commondir` in `repo`'s common directory earns where the cage writes, or `None`
@@ -5012,10 +5196,18 @@ fn git_file(
 /// meets is looked at, in the order the kernel meets them ([`crate::trust::resolution_stop`]): one
 /// the cage does not write is followed, and a link it writes that the resolution leads through
 /// still counts. `what` says what git reads there, and `instead` the form sbx holds in
-/// place.
+/// place. It is asked of every path git reads before anything else is, so a launch out of looks is
+/// refused here ([`git_walk`]).
 fn git_link_on_the_way(reach: &Reach, path: &Path, what: &str, instead: &str) -> Option<String> {
     use crate::trust::ResolutionStop;
-    match crate::trust::resolution_stop(path, |at, link| link && reach.holds(at))? {
+    if !path.is_absolute() {
+        return None;
+    }
+    let walked = match git_walk(path, |at, link| link && reach.holds(at)) {
+        Ok(walked) => walked,
+        Err(reason) => return Some(reason),
+    };
+    match walked.err()? {
         ResolutionStop::At(link) => Some(git_link_refusal(&link, what, instead)),
         ResolutionStop::TooManyLinks(link) => Some(visible(&format!(
             "`{}`: resolving the path to {what} meets more symbolic links than the kernel follows \
@@ -8596,15 +8788,9 @@ mod tests {
             }
             append_in_place(&root.join(".git/config"), &config);
             let reach = Reach::of(&root, &[], None);
-            let read = include_masks(
-                &reach,
-                &GitRepo::main(&root),
-                listed.as_bytes(),
-                &mut Vec::new(),
-                &mut None,
-            );
+            let read = include_entries(&reach, &GitRepo::main(&root), listed.as_bytes());
             assert_eq!(
-                read.len(),
+                read.files.len(),
                 MASK_MAX + 1,
                 "inside {inside}: an entry past the one that refuses is not read"
             );
@@ -8618,11 +8804,400 @@ mod tests {
                 "inside {inside}: {why}"
             );
             assert_eq!(
-                GIT_FILE_SETTINGS.with_borrow(Vec::len),
+                GIT_FILE_SETTINGS.with_borrow(HashMap::len),
                 0,
                 "inside {inside}: git was asked for what an included file includes"
             );
         }
+    }
+
+    thread_local! {
+        /// How many included files [`included_settings`] has asked git about on this thread.
+        pub(super) static FILES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How many names [`included_file`] has looked at on this thread.
+        pub(super) static NAMES_LOOKED_AT: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// What `run` has sbx ask git about and look at to find the files git includes.
+    fn include_cost<T>(run: impl FnOnce() -> T) -> (T, usize, usize) {
+        FILES_READ.set(0);
+        NAMES_LOOKED_AT.set(0);
+        let out = run();
+        (out, FILES_READ.get(), NAMES_LOOKED_AT.get())
+    }
+
+    /// An included file is read once however many repositories include it, and a name looked at once
+    /// however many entries give it. Counted rather than timed: an untrusted project brings its
+    /// `.git`, and the work was their product.
+    #[test]
+    fn an_include_costs_one_look_however_often_it_is_named() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping the cost of includes: no git on this host");
+            return;
+        };
+        let root = root.canonicalize().unwrap();
+        let shared = tmp.path().canonicalize().unwrap().join("shared.cfg");
+        let absent = "\tpath = /elsewhere/absent.cfg\n".repeat(500);
+        std::fs::write(&shared, format!("[include]\n{absent}")).unwrap();
+        assert!(git(&git_args![
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "one"
+        ]));
+        for tree in ["one", "two"] {
+            assert!(git(&git_args![
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                root.join(tree).as_os_str()
+            ]));
+        }
+        let twice = format!("\tpath = {}\n", shared.display()).repeat(2);
+        let named = format!("[includeIf \"onbranch:elsewhere\"]\n{twice}");
+        append_in_place(&root.join(".git/config"), &named);
+        let (e, files, names) = include_cost(|| expand(&root, &FsPolicy::default(), &[], None));
+        assert_eq!(e.refused, None);
+        assert_eq!((files, names), (1, 2), "one file, and two names");
+    }
+
+    /// Every step of resolving a path git's configuration names is counted, not the names it is
+    /// spelled with: the directory it is read from, each `..` that resolves the path so far again,
+    /// the links on the way, the process git expands it with, and each entry however often it is
+    /// given. Each row is a file outside the project that the configuration includes, with the
+    /// looks it takes at the least.
+    #[test]
+    fn a_path_git_names_counts_for_every_step_of_resolving_it() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping the looks at git's paths: no git on this host");
+            return;
+        };
+        let root = root.canonicalize().unwrap();
+        let near = tmp.path().canonicalize().unwrap();
+        let deep = near.join("d/".repeat(50));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir(near.join("a")).unwrap();
+        std::os::unix::fs::symlink(near.join("a"), near.join("link")).unwrap();
+        let taken = |at: &Path, settings: &str| {
+            let file = at.join("shared.cfg");
+            std::fs::write(&file, settings).unwrap();
+            assert!(git(&git_args![
+                "config",
+                "includeIf.onbranch:elsewhere.path",
+                file.as_os_str()
+            ]));
+            // The looks are kept for the span this opens.
+            let _asking = GitAsking::open();
+            let e = expand(&root, &FsPolicy::default(), &[], None);
+            assert_eq!(e.refused, None, "{settings}");
+            GIT_LOOKS.with_borrow(|looks| looks.taken)
+        };
+        let depth = near.components().count();
+        let climbs = format!("{}x", "a/../".repeat(20));
+        for (at, setting, least) in [
+            (&near, "[include]\npath = x", 2 * depth),
+            (&deep, "[include]\npath = x", 2 * (depth + 50)),
+            (&near, &format!("[include]\npath = {climbs}"), 20 * depth),
+            (
+                &deep,
+                &format!("[include]\npath = ../d/{climbs}"),
+                20 * (depth + 50),
+            ),
+            (&near, "[include]\npath = link/x", 2 * GIT_LINK_LOOKS),
+            (&near, "[include]\npath = ~/absent", GIT_EXPAND_LOOKS),
+            (
+                &near,
+                &format!("[include]\npath = /{}", "y".repeat(250)),
+                6 * 3,
+            ),
+            (&near, "[core]\nhooksPath = ../n/x", 2 * depth),
+            (
+                &near,
+                &format!("[core]\nhooksPath = ../{climbs}"),
+                20 * depth,
+            ),
+            (&near, "[core]\nhooksPath = ~/absent", GIT_EXPAND_LOOKS),
+        ] {
+            let empty = taken(at, "");
+            let once = taken(at, &format!("{setting}\n"));
+            assert!(
+                once >= empty + least,
+                "{setting} in `{}`: {} looks, {least} at the least",
+                at.display(),
+                once - empty
+            );
+            let (_, entry) = setting.split_once('\n').unwrap();
+            let again = taken(
+                at,
+                &format!("{setting}\n{}", format!("{entry}\n").repeat(50)),
+            );
+            assert!(
+                (once + 50..once + 50 * 20).contains(&again),
+                "{setting} given 50 times more: {} looks",
+                again - once
+            );
+        }
+
+        // Outside any span there is no launch to refuse, and nothing to count towards one.
+        git_absent_target(&deep).unwrap();
+        assert_eq!(GIT_LOOKS.with_borrow(|looks| looks.taken), 0);
+    }
+
+    /// Past the looks a launch takes at the paths git's configuration names, it is refused, naming
+    /// the path it stopped at, nothing after it being looked at and nothing it includes masked. Up
+    /// to them it goes on. The looks are counted for every work tree together.
+    #[test]
+    fn paths_that_take_more_looks_than_a_launch_has_refuse_it() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping the looks at git's paths: no git on this host");
+            return;
+        };
+        let root = root.canonicalize().unwrap();
+        let shared = tmp.path().canonicalize().unwrap().join("shared.cfg");
+        std::fs::write(&shared, "").unwrap();
+        let held = root.join("held.cfg");
+        std::fs::write(&held, "").unwrap();
+        // Behind a condition that does not hold: git reads nothing of it, so it answers whatever
+        // the file names.
+        assert!(git(&git_args![
+            "config",
+            "includeIf.onbranch:elsewhere.path",
+            shared.as_os_str()
+        ]));
+        // Paths of one cost: as many names, and as long.
+        let path = |i: usize| format!("{}/{i:04}", "/x".repeat(600));
+        let run = |setting: &str, paths: usize, again: usize| {
+            let (section, name) = setting.split_once('.').unwrap();
+            let given = format!("path = {}\n", held.display());
+            let mut settings = format!("[include]\n{}[{section}]\n", given.repeat(1 + again));
+            for i in 0..paths {
+                settings.push_str(&format!("{name} = {}\n", path(i)));
+            }
+            std::fs::write(&shared, settings).unwrap();
+            let _asking = GitAsking::open();
+            let (e, _, names) = include_cost(|| expand(&root, &FsPolicy::default(), &[], None));
+            let masked = e.readonly.iter().any(|m| m.path == held);
+            let taken = GIT_LOOKS.with_borrow(|looks| looks.taken);
+            (e.refused, masked, names, taken)
+        };
+        // The looks the launch takes with none of the paths, one more path, and one more of the
+        // include already given.
+        let costs = |setting: &str| {
+            let taken = |paths, again| run(setting, paths, again).3;
+            let one = (taken(20, 0) - taken(10, 0)) / 10;
+            (
+                taken(10, 0) - 10 * one,
+                one,
+                (taken(0, 50) - taken(0, 0)) / 50,
+            )
+        };
+        for setting in ["include.path", "core.hooksPath"] {
+            let (none, one, include) = costs(setting);
+            let most = (GIT_LOOKS_MAX - none) / one;
+            let (refused, masked, ..) = run(setting, most, 0);
+            assert_eq!((refused, masked), (None, true), "{setting}");
+            let refuses_at = |last: usize, paths: usize, again: usize| {
+                let (refused, masked, names, taken) = run(setting, paths, again);
+                let why = refused.unwrap_or_else(|| panic!("{setting}: refused"));
+                assert!(
+                    why.contains("take more to resolve")
+                        && why.contains(&format!("`{}`", path(last))),
+                    "{setting}: {why}"
+                );
+                assert!(!masked || setting == "core.hooksPath", "{setting}: masked");
+                assert!(names <= most + 3, "{setting}: {names} names looked at");
+                assert!(taken < GIT_LOOKS_MAX + 5000, "{setting}: {taken} looks");
+            };
+            refuses_at(most, most + 30, 0);
+            // The last path alone, the looks running out with the first quarter of them, where a
+            // link on the way is looked for, and with the third, where it is resolved.
+            for left in [one / 4, one * 3 / 4] {
+                let again = (GIT_LOOKS_MAX - none - (most - 1) * one - left) / include;
+                refuses_at(most - 1, most, again);
+            }
+        }
+
+        let (none, one, _) = costs("core.hooksPath");
+        let part = (GIT_LOOKS_MAX - none) / one * 2 / 3;
+        assert_eq!(run("core.hooksPath", part, 0).0, None);
+        assert!(git(&git_args![
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "one"
+        ]));
+        assert!(git(&git_args![
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            root.join("tree").as_os_str()
+        ]));
+        assert!(
+            run("core.hooksPath", part, 0).0.is_some(),
+            "each work tree looks at them"
+        );
+    }
+
+    /// A path the looks run out at is refused there and then, whether they do where a link on the
+    /// way is looked for or where the path is resolved, and not only by what is looked at after it.
+    #[test]
+    fn a_path_the_looks_run_out_at_is_refused_there() {
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        let reach = Reach::of(&root, &[], None);
+        let repo = GitRepo::main(&root);
+        let value = format!("/absent{}", "/x".repeat(100));
+        let hooks = |values: &[Vec<u8>]| {
+            let mut refused = None;
+            let masks = git_hook_dirs(&reach, &repo, values, &mut Vec::new(), &mut refused);
+            assert_eq!(masks.len(), 1, "`.git/hooks` alone: {masks:?}");
+            refused
+        };
+        let include = |entries: &str| {
+            let found = include_entries(&reach, &repo, entries.as_bytes());
+            assert!(found.files.is_empty(), "{:?}", found.files);
+            found.refused
+        };
+        let entry = format!("file:/c\0include.path\n{value}\0");
+        let value = [value.into_bytes()];
+        let _asking = GitAsking::open();
+        for (what, without, with) in [
+            (
+                "core.hooksPath",
+                &(|| hooks(&[])) as &dyn Fn() -> Option<String>,
+                &(|| hooks(&value)) as &dyn Fn() -> Option<String>,
+            ),
+            ("include.path", &|| include(""), &|| include(&entry)),
+        ] {
+            let taken = |look: &dyn Fn() -> Option<String>| {
+                forget_includes_read();
+                assert_eq!(look(), None, "{what}");
+                GIT_LOOKS.with_borrow(|looks| looks.taken)
+            };
+            let (before, one) = (taken(without), taken(with) - taken(without));
+            for left in [one / 4, one * 3 / 4, one] {
+                forget_includes_read();
+                GIT_LOOKS.with_borrow_mut(|looks| looks.taken = GIT_LOOKS_MAX - before - left);
+                let refused = with();
+                assert_eq!(
+                    refused.is_some_and(|why| why.contains("take more to resolve")),
+                    left < one,
+                    "{what}: {left} looks left of the {one} it takes"
+                );
+            }
+        }
+    }
+
+    /// Two files that include one relative name include two files, each read against the directory of
+    /// the file that sets it, and both are held.
+    #[test]
+    fn one_relative_include_in_two_directories_is_two_files() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping relative includes: no git on this host");
+            return;
+        };
+        let root = root.canonicalize().unwrap();
+        let included = ["a", "b"].map(|dir| {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            let file = root.join(dir).join("set.cfg");
+            std::fs::write(&file, "[include]\npath = more.cfg\n").unwrap();
+            std::fs::write(root.join(dir).join("more.cfg"), "").unwrap();
+            assert!(git(&git_args![
+                "config",
+                "--add",
+                "include.path",
+                file.as_os_str()
+            ]));
+            root.join(dir).join("more.cfg")
+        });
+        let e = expand(&root, &FsPolicy::default(), &[], None);
+        assert_eq!(e.refused, None);
+        for file in included {
+            assert!(e.readonly.iter().any(|m| m.path == file), "{file:?}");
+        }
+    }
+
+    /// A file two work trees include is followed for each of them: a relative `core.hooksPath` it
+    /// sets names a directory of each, and git runs hooks from both.
+    #[test]
+    fn a_hooks_path_of_a_shared_include_is_held_in_every_work_tree() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping a shared include: no git on this host");
+            return;
+        };
+        let root = root.canonicalize().unwrap();
+        let shared = tmp.path().canonicalize().unwrap().join("shared.cfg");
+        std::fs::write(&shared, "[core]\n\thooksPath = .husky\n").unwrap();
+        assert!(git(&git_args![
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "one"
+        ]));
+        assert!(git(&git_args![
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            root.join("tree").as_os_str()
+        ]));
+        assert!(git(&git_args![
+            "config",
+            "includeIf.onbranch:elsewhere.path",
+            shared.as_os_str()
+        ]));
+        let e = expand(&root, &FsPolicy::default(), &[], None);
+        assert_eq!(e.refused, None);
+        for tree in [root.clone(), root.join("tree")] {
+            let hooks = tree.join(".husky");
+            assert!(
+                e.readonly.iter().any(|m| m.path == hooks),
+                "{hooks:?}: {:?}",
+                e.readonly
+            );
+        }
+    }
+
+    /// What was read of the includes for one cage does not answer for another that writes more, in
+    /// one span of questions.
+    #[test]
+    fn an_include_is_judged_again_for_a_cage_that_writes_where_it_is() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping an include in a bind: no git on this host");
+            return;
+        };
+        let shared = tmp.path().canonicalize().unwrap().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let (first, absent) = (shared.join("first.cfg"), shared.join("absent.cfg"));
+        std::fs::write(
+            &first,
+            format!("[include]\n\tpath = {}\n", absent.display()),
+        )
+        .unwrap();
+        assert!(git(&git_args!["config", "include.path", first.as_os_str()]));
+        let _asking = GitAsking::open();
+        let alone = expand(&root, &FsPolicy::default(), &[], None);
+        assert_eq!(alone.refused, None);
+        let bind = crate::config::Bind {
+            path: shared,
+            writable: true,
+        };
+        let why = expand(&root, &FsPolicy::default(), &[bind], None)
+            .refused
+            .expect("a file the cage could create");
+        assert!(why.contains("absent.cfg"), "{why}");
     }
 
     /// The included files are counted over the whole span, once each: what the repositories before
@@ -10265,6 +10840,39 @@ mod tests {
             .as_deref()
             .expect("an unreadable configuration was read as one with nothing configured");
         assert!(why.contains("cannot be parsed"), "{why}");
+    }
+
+    /// Worktrees the cage added whose `commondir` take between them every look there is at the paths
+    /// git reads are named at the end of the session, each as one whose `commondir` is not git's,
+    /// and so is one that comes after them.
+    #[test]
+    fn worktrees_that_take_every_look_hide_none_at_the_end_of_a_session() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping the watch of the worktrees: no git on this host");
+            return;
+        };
+        let watch = GitWatch::start(&root, false, &[], None).expect("a carried repository");
+        for tree in [".wt/a", ".wt/b", ".wt/c"] {
+            assert!(git(&git_args!["worktree", "add", "-q", "--detach", tree]));
+        }
+        for tree in ["a", "b"] {
+            let file = root.join(".git/worktrees").join(tree).join("commondir");
+            std::fs::write(file, format!("{}\n", "/a/..".repeat(800))).unwrap();
+        }
+        // The looks are kept for the span this opens.
+        let _asking = GitAsking::open();
+        let found = watch.findings();
+        assert!(GIT_LOOKS.with_borrow(|looks| looks.past.is_some()));
+        for tree in [".wt/a", ".wt/b", ".wt/c"] {
+            let named = format!("{tree}` became a worktree");
+            let named = found.iter().find(|f| f.contains(&named));
+            let named = named.unwrap_or_else(|| panic!("{tree}: {found:#?}"));
+            assert!(
+                tree == ".wt/c" || named.contains("`commondir` is missing"),
+                "{named}"
+            );
+        }
     }
 
     /// The end of a session names a worktree that became one of the repository's where the cage
@@ -12248,6 +12856,33 @@ mod tests {
         );
     }
 
+    /// A gitlink of an ordinary path takes none of the looks a launch has at the paths git reads,
+    /// since a project may list thousands, and a long one what it costs beyond that.
+    #[test]
+    fn a_gitlink_takes_looks_only_for_a_long_path() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping the looks at gitlinks: no git on this host");
+            return;
+        };
+        let root = root.canonicalize().unwrap();
+        let taken = |paths: &[String]| {
+            add_gitlinks(&root, &git, paths);
+            let _asking = GitAsking::open();
+            let e = expand(&root, &FsPolicy::default(), &[], None);
+            assert_eq!(e.refused, None);
+            GIT_LOOKS.with_borrow(|looks| looks.taken)
+        };
+        let none = taken(&[]);
+        let ordinary: Vec<String> = (0..100).map(|i| format!("lib/{i}")).collect();
+        assert_eq!(taken(&ordinary), none);
+        let long: Vec<String> = (0..10)
+            .map(|i| format!("{}{i}", "d/".repeat(200)))
+            .collect();
+        let more = taken(&long) - none;
+        assert!(more > 10 * 200, "{more} looks");
+    }
+
     /// The bytes of a version 2 index of `count` gitlinks, named by their number on seven digits.
     fn gitlink_index(count: usize) -> Vec<u8> {
         let mut index = b"DIRC".to_vec();
@@ -14160,11 +14795,7 @@ mod tests {
         let tmp = TmpDir::new();
         let root = project(&tmp).canonicalize().unwrap();
         let reach = Reach::of(&root, &[], None);
-        let refusal = |out: &[u8]| {
-            let (mut masks, mut refused) = (Vec::new(), None);
-            include_masks(&reach, &GitRepo::main(&root), out, &mut masks, &mut refused);
-            refused
-        };
+        let refusal = |out: &[u8]| include_entries(&reach, &GitRepo::main(&root), out).refused;
         let root_bytes = {
             use std::os::unix::ffi::OsStrExt as _;
             root.as_os_str().as_bytes()
@@ -14191,11 +14822,7 @@ mod tests {
         let tmp = TmpDir::new();
         let root = project(&tmp).canonicalize().unwrap();
         let reach = Reach::of(&root, &[], None);
-        let refusal = |out: &[u8]| {
-            let (mut masks, mut refused) = (Vec::new(), None);
-            include_masks(&reach, &GitRepo::main(&root), out, &mut masks, &mut refused);
-            refused
-        };
+        let refusal = |out: &[u8]| include_entries(&reach, &GitRepo::main(&root), out).refused;
         let origin = b"file:/nowhere/pr\xffoj/.git/config";
         assert_eq!(
             refusal(&[&origin[..], b"\0include.path\n/elsewhere/inc.cfg\0"].concat()),
@@ -14221,17 +14848,14 @@ mod tests {
         let project = project.canonicalize().unwrap();
         let reach = Reach::of(&project, &[], None);
         let origin = [b"file:", project.as_os_str().as_bytes(), b"/.git/config"].concat();
-        let (mut masks, mut refused) = (Vec::new(), None);
-        include_masks(
+        let read = include_entries(
             &reach,
             &GitRepo::main(&project),
             &[&origin[..], b"\0include.path\n../inc.cfg\0"].concat(),
-            &mut masks,
-            &mut refused,
         );
-        assert_eq!(refused, None);
-        let held = project.join("inc.cfg");
-        assert!(masks.iter().any(|m| m.path == held), "{masks:?}");
+        assert_eq!(read.refused, None);
+        let named: Vec<&PathBuf> = read.files.iter().map(|(file, _)| file).collect();
+        assert_eq!(named, [&project.join("inc.cfg")]);
     }
 
     /// A file included as configuration whose path is not UTF-8 has its own includes asked of git
