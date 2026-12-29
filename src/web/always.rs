@@ -11,6 +11,7 @@
 //! replaces the one the global config gives it, so the rule of a project that takes its policy from
 //! there would have it stop asking, or lose its other rules, for one answer.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde_json::{Value as Json, json};
@@ -21,7 +22,7 @@ use crate::allowlist::{Decision, EgressPolicy, Slot};
 use crate::config::manage::{self, EgressList, ProcList, Scope};
 use crate::config::{self, LayersBelow, NetworkPolicy, Provenance, Resolved, launched};
 use crate::diag;
-use crate::proc_policy::{ProcMode, ProcPolicy, Verdict};
+use crate::proc_policy::{ProcMode, ProcPolicy, ProcRule, Verdict};
 use crate::sandbox::control::Proto;
 use crate::sandbox::netlearn::{decision, settles};
 use crate::sandbox::{
@@ -633,7 +634,7 @@ impl Asked {
 /// Whether `after` holds the posture of `now`, each of its rules and each of its settings.
 fn keeps_egress(now: &EgressPolicy, after: &EgressPolicy) -> bool {
     let held = |was: &[crate::allowlist::Rule], is: &[crate::allowlist::Rule]| {
-        let is: Vec<String> = is.iter().map(ToString::to_string).collect();
+        let is: HashSet<String> = is.iter().map(ToString::to_string).collect();
         was.iter().all(|rule| is.contains(&rule.to_string()))
     };
     now.default_action() == after.default_action()
@@ -651,8 +652,11 @@ fn keeps_programs(now: &ProcPolicy, after: &ProcPolicy) -> bool {
             (now.mode, after.mode),
             (ProcMode::Off | ProcMode::Observe, ProcMode::Enforce)
         );
-    mode && now.allow.iter().all(|rule| after.allow.contains(rule))
-        && now.deny.iter().all(|rule| after.deny.contains(rule))
+    let held = |was: &[ProcRule], is: &[ProcRule]| {
+        let is: HashSet<&ProcRule> = is.iter().collect();
+        was.iter().all(|rule| is.contains(rule))
+    };
+    mode && held(&now.allow, &after.allow) && held(&now.deny, &after.deny)
 }
 
 #[cfg(test)]
@@ -906,6 +910,35 @@ mod tests {
             assert!(why.contains(rule), "{why}");
             assert_eq!(desk.plan(None, false, &asked), json!({ "already": true }));
         }
+    }
+
+    /// The rules in force are the user's own, as many as they wrote: a rule offered from a request
+    /// is laid beside each of them.
+    #[test]
+    fn a_long_policy_is_kept_or_not_in_a_time_that_follows_it() {
+        const LONG: usize = 30_000;
+        let rule = |n: usize| crate::allowlist::classify(&format!("h{n}.test")).expect("a rule");
+        let egress =
+            |rules: &[crate::allowlist::Rule]| EgressPolicy::new(Vec::new(), rules.to_vec());
+        let programs = |rules: &[ProcRule]| ProcPolicy {
+            mode: ProcMode::Enforce,
+            deny: rules.to_vec(),
+            ..ProcPolicy::default()
+        };
+        let hosts: Vec<_> = (0..LONG).map(rule).collect();
+        let turned: Vec<_> = hosts.iter().rev().cloned().collect();
+        let names: Vec<_> = (0..LONG).map(|n| ProcRule::new(&format!("p{n}"))).collect();
+        let back: Vec<_> = names.iter().rev().cloned().collect();
+        let (kept, spent) = crate::testutil::time_of_this_thread(|| {
+            [
+                keeps_egress(&egress(&hosts), &egress(&turned)),
+                keeps_egress(&egress(&hosts), &egress(&turned[1..])),
+                keeps_programs(&programs(&names), &programs(&back)),
+                keeps_programs(&programs(&names), &programs(&back[1..])),
+            ]
+        });
+        assert_eq!(kept, [true, false, true, false]);
+        assert!(spent < std::time::Duration::from_secs(3), "{spent:?}");
     }
 
     #[test]
