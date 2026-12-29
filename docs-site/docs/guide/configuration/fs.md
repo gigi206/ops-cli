@@ -631,7 +631,8 @@ The rules, and why each one is there:
   file closes nothing. It is warned about in the same way, and the file stays open until the
   entry drops its `/`.
 - **An entry matching nothing is a warning**, never a failed launch: a profile may name a
-  file only some checkouts carry.
+  file only some checkouts carry. As with every warning about an entry, the launch names the first
+  five it is true of and counts the others.
 - **An entry that cannot be looked at stops the launch**, which is a different answer from
   matching nothing. The cage runs as your own uid and holds the project writable, so it can
   close a directory of its own and have the next launch read its masked path as absent: the
@@ -922,7 +923,8 @@ This is different, and it has seven named holes:
    ([below](#git)). A path committed once and removed since is not tracked any more, and is not
    warned about. Rotating the secret is what closes this one.
 5. **A name that is not UTF-8.** A wildcard is compared as text, so it matches no such name: `sbx`
-   warns at launch, and the path stays open. Close the directory it is in instead.
+   warns at launch, with how many there are in the directory, and those paths stay open. Close the
+   directory they are in instead.
 6. **A masked file you replace, for a moment.** The mask comes off with the old file and `sbx` puts
    it back on the new one ([above](#when-your-side-replaces-a-masked-file)). To change a secret
    without that moment, end the session first.

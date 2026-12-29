@@ -726,28 +726,12 @@ fn expand_against(
         .map(|m| m.path.clone())
         .collect();
     let denied_paths: HashSet<PathBuf> = out.denied.iter().map(|m| m.path.clone()).collect();
-    let mut covered: Vec<(&str, String)> = Vec::new();
-    let mut told: HashSet<(&str, String)> = HashSet::new();
-    out.denied.retain(|m| {
-        let hit = m.path.ancestors().skip(1).any(|a| denied_dirs.contains(a));
-        if hit && told.insert(("deny", m.pattern.clone())) {
-            covered.push(("deny", m.pattern.clone()));
-        }
-        !hit
+    drop_covered(&mut out.denied, "deny", &mut out.warnings, |path| {
+        path.ancestors().skip(1).any(|a| denied_dirs.contains(a))
     });
-    out.readonly.retain(|ro| {
-        let hit = ro.path.ancestors().any(|a| denied_paths.contains(a));
-        if hit && told.insert(("readonly", ro.pattern.clone())) {
-            covered.push(("readonly", ro.pattern.clone()));
-        }
-        !hit
+    drop_covered(&mut out.readonly, "readonly", &mut out.warnings, |path| {
+        path.ancestors().any(|a| denied_paths.contains(a))
     });
-    for (field, pattern) in covered {
-        out.warnings.push(format!(
-            "`[fs] {field}` entry `{pattern}` is already covered by a `[fs] deny` entry above it, \
-             which closes the whole path — this one adds nothing and is dropped"
-        ));
-    }
     // A submodule's repository is reopened only where the `modules` directories sbx holds are all
     // that cover it: a declared mask over it, or one of sbx's own that is not a `modules`
     // directory (a `core.hooksPath` naming `.git`), keeps it closed.
@@ -768,8 +752,8 @@ fn expand_against(
     out.reach = reach;
     out.pins = holding_dirs(&out);
 
-    guard_hard_links(&out.denied, "deny", &mut out.warnings);
-    guard_hard_links(&out.readonly, "readonly", &mut out.warnings);
+    guard_hard_links(&root, &out.denied, "deny", &mut out.warnings);
+    guard_hard_links(&root, &out.readonly, "readonly", &mut out.warnings);
     let closed: HashSet<&Path> = out
         .denied
         .iter()
@@ -922,6 +906,35 @@ fn holding_dirs(expanded: &Expanded) -> Vec<PathBuf> {
     // with its own: a pin laid after a deeper one would cover it.
     pins.sort_unstable_by_key(|dir| dir.as_os_str().as_bytes());
     pins.into_iter().map(Path::to_path_buf).collect()
+}
+
+/// Drop the masks of one list that a `[fs] deny` entry already `covers`, and warn once for each
+/// entry they come from, whatever it matched.
+fn drop_covered(
+    masks: &mut Vec<Masked>,
+    field: &str,
+    warnings: &mut Vec<String>,
+    covers: impl Fn(&Path) -> bool,
+) {
+    let mut said: HashSet<String> = HashSet::new();
+    let mut told = Told::of(field);
+    masks.retain(|m| {
+        let covered = covers(&m.path);
+        if covered && said.insert(m.pattern.clone()) {
+            told.tell(
+                "already covered by a `[fs] deny` entry, and dropped",
+                || {
+                    format!(
+                        "`[fs] {field}` entry `{}` is already covered by a `[fs] deny` entry above \
+                     it, which closes the whole path — this one adds nothing and is dropped",
+                        m.pattern
+                    )
+                },
+            );
+        }
+        !covered
+    });
+    told.finish(warnings);
 }
 
 /// How a built-in entry is named in a message, in place of the `[fs]` field a declared one comes
@@ -5207,7 +5220,7 @@ fn git_file(
                 out.push(masked);
             }
             Ok(None) => {}
-            Err(NotMasked::Warn(reason) | NotMasked::Refuse(reason)) => {
+            Err(NotMasked::Warn(_, reason) | NotMasked::Refuse(reason)) => {
                 refused.get_or_insert_with(|| format!("`{rel}`: {}", visible(&reason)));
             }
         },
@@ -5376,11 +5389,90 @@ fn git_unreadable(verb: &str, path: &Path, e: &std::io::Error) -> String {
     format!("{}. {GIT_WRITABLE_HINT}", unreadable_refusal(verb, path, e))
 }
 
+/// How many entries of a list one warning is given for, each on a line of its own, before the
+/// others are counted ([`Told`]).
+const ENTRIES_NAMED: usize = 5;
+
+/// How many paths a warning names before it counts the rest ([`named_paths`]).
+const PATHS_NAMED: usize = 4;
+
+/// The first [`PATHS_NAMED`] of `paths`, from the project where they are in it, and how many others
+/// there are of the `count` they are the first of.
+fn named_paths<P: AsRef<Path>>(
+    project: &Path,
+    paths: impl IntoIterator<Item = P>,
+    count: usize,
+) -> String {
+    let shown: Vec<String> = (paths.into_iter().take(PATHS_NAMED))
+        .map(|path| {
+            let path = path.as_ref();
+            format!("`{}`", path.strip_prefix(project).unwrap_or(path).display())
+        })
+        .collect();
+    match count.saturating_sub(PATHS_NAMED) {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
+/// The warnings about the entries of one `[fs]` list: one line for an entry and a cause, however
+/// many paths it is said of, and past [`ENTRIES_NAMED`] entries for a cause, how many more there
+/// are. A project nobody has approved chooses the entries and the names they are set against, and a
+/// line for each would put every other warning of the launch out of sight.
+struct Told<'a> {
+    field: &'a str,
+    lines: Vec<String>,
+    /// How many entries each cause was told of, by the words that count the ones past the first.
+    causes: Vec<(&'static str, usize)>,
+}
+
+impl<'a> Told<'a> {
+    fn of(field: &'a str) -> Self {
+        Told {
+            field,
+            lines: Vec::new(),
+            causes: Vec::new(),
+        }
+    }
+
+    /// Say `line` of one more entry. `others` says the same of the entries only counted, after
+    /// their number.
+    fn tell(&mut self, others: &'static str, line: impl FnOnce() -> String) {
+        let at = match self.causes.iter().position(|(cause, _)| *cause == others) {
+            Some(at) => at,
+            None => {
+                self.causes.push((others, 0));
+                self.causes.len() - 1
+            }
+        };
+        self.causes[at].1 += 1;
+        if self.causes[at].1 <= ENTRIES_NAMED {
+            self.lines.push(line());
+        }
+    }
+
+    /// Give the warnings, the counts last.
+    fn finish(self, warnings: &mut Vec<String>) {
+        warnings.extend(self.lines);
+        for (others, told) in self.causes {
+            let more = told.saturating_sub(ENTRIES_NAMED);
+            if more > 0 {
+                let entries = if more == 1 { "entry" } else { "entries" };
+                warnings.push(format!(
+                    "`[fs] {}`: {more} more {entries} {others}",
+                    self.field
+                ));
+            }
+        }
+    }
+}
+
 /// Why a candidate yielded no mask. The two are not interchangeable: one is a line the author can
 /// read and delete, the other stops the launch.
 enum NotMasked {
-    /// Reported, and the launch continues: the path is not there, or the entry cannot mean it.
-    Warn(String),
+    /// Reported, and the launch continues: the path is not there, or the entry cannot mean it. With
+    /// what is said of the entries past the ones reported ([`Told::tell`]).
+    Warn(&'static str, String),
     /// The launch stops.
     Refuse(String),
 }
@@ -5450,9 +5542,17 @@ enum Resolution {
     Inside(PathBuf, bool),
 }
 
-/// What [`Looked::matches`] finds in one directory: the paths whose name matches, each with what
-/// looking at it found when that is already known, and the paths whose name cannot be matched.
-type Matched = (Vec<(PathBuf, Option<Rc<Fact>>)>, Vec<PathBuf>);
+/// What [`Looked::matches`] finds in one directory.
+#[derive(Default)]
+struct Matched {
+    /// The paths whose name matches, each with what looking at it found when that is already known.
+    hits: Vec<(PathBuf, Option<Rc<Fact>>)>,
+    /// How many names cannot be matched, whatever the pattern.
+    unjudged: usize,
+    /// The paths of the first [`PATHS_NAMED`] of them: every wildcard over the directory finds the
+    /// same ones, and each says so.
+    first: Vec<PathBuf>,
+}
 
 /// Why [`Looked::matches`] does not say what a pattern matches in a directory.
 #[derive(Debug)]
@@ -5538,11 +5638,11 @@ impl Looked {
         }
     }
 
-    /// The paths of `dir` whose name matches `pattern`, and, apart from them, the paths whose name
-    /// cannot be matched at all; or why it does not say ([`Unmatched`]). Both lists are in path
-    /// order, so the warnings a launch prints never depend on the order the kernel handed the
-    /// directory back. The paths are spelled from `dir` as given, so a message names what the entry
-    /// wrote.
+    /// The paths of `dir` whose name matches `pattern`, and, apart from them, how many names cannot
+    /// be matched at all with the paths of the first; or why it does not say ([`Unmatched`]). Both
+    /// lists are in path order, so the warnings a launch prints never depend on the order the
+    /// kernel handed the directory back. The paths are spelled from `dir` as given, so a message
+    /// names what the entry wrote.
     fn matches(&mut self, root: &Path, dir: &Path, pattern: &str) -> Result<Matched, Unmatched> {
         use std::collections::hash_map::Entry;
         let key = self.work.walk(dir, dir_key)?;
@@ -5587,8 +5687,12 @@ impl Looked {
                     };
                     hits.push((path, Some(fact)));
                 }
-                let unjudged = listing.unjudged.iter().map(|n| dir.join(n)).collect();
-                Ok((hits, unjudged))
+                let first = listing.unjudged.iter().take(PATHS_NAMED);
+                Ok(Matched {
+                    hits,
+                    unjudged: listing.unjudged.len(),
+                    first: first.map(|name| dir.join(name)).collect(),
+                })
             }
         };
         if left == 0 {
@@ -5616,31 +5720,38 @@ fn dir_key(dir: &Path) -> PathBuf {
     dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
 }
 
-/// Match `pattern` in `dir` as it is read, keeping only the paths that match and the ones whose
+/// Match `pattern` in `dir` as it is read, keeping only the paths that match and the first whose
 /// name cannot be matched: a directory no other entry names is not worth more of the memory.
 ///
 /// The names [`matches_component`] cannot judge are kept apart because a Linux filename is
 /// arbitrary non-NUL bytes while the matcher compares `str`s: a name that is not valid UTF-8 can
 /// never match any pattern, so folding it into "did not match" would turn a path the entry could
-/// not cover into one it deliberately left out. The caller warns about each, which is the whole
+/// not cover into one it deliberately left out. The caller warns about them, which is the whole
 /// difference between a mask with a known gap and a mask that reports success it did not achieve.
 fn stream(dir: &Path, pattern: &str, work: &mut Work) -> Result<Matched, Unmatched> {
     let unread = |e: io::Error| Unmatched::Unread(Rc::new(e));
-    let (mut hits, mut unjudged) = (Vec::new(), Vec::new());
+    let mut found = Matched::default();
+    let mut first = BTreeSet::new();
     for entry in std::fs::read_dir(dir).map_err(unread)? {
         let entry = entry.map_err(unread)?;
         match entry.file_name().to_str() {
             Some(name) => {
                 if work.compare(pattern, name)? {
-                    hits.push((work.keep(entry.path())?, None));
+                    found.hits.push((work.keep(entry.path())?, None));
                 }
             }
-            None => unjudged.push(entry.path()),
+            None => {
+                found.unjudged += 1;
+                first.insert(entry.path());
+                if first.len() > PATHS_NAMED {
+                    first.pop_last();
+                }
+            }
         }
     }
-    hits.sort_by(|a, b| a.0.cmp(&b.0));
-    unjudged.sort();
-    Ok((hits, unjudged))
+    found.hits.sort_by(|a, b| a.0.cmp(&b.0));
+    found.first = first.into_iter().collect();
+    Ok(found)
 }
 
 /// Read `dir` into a [`Listing`] kept for the entries that name it, the names apart as [`stream`]
@@ -5686,9 +5797,10 @@ struct Links {
     through: Vec<(String, Vec<(PathBuf, PathBuf)>)>,
 }
 
-/// Resolve one list of entries into the paths it covers, warning on each entry that yields none and
-/// on each candidate the matcher could not judge. `looked` holds what the expansion has already
-/// read, shared by every list it resolves. The paths reached through a link are noted in `links`.
+/// Resolve one list of entries into the paths it covers, warning of the entries that yield none,
+/// that leave open a path they name or that meet names the matcher cannot judge ([`Told`]). `looked`
+/// holds what the expansion has already read, shared by every list it resolves. The paths reached
+/// through a link are noted in `links`.
 ///
 /// Entries that cost more than a launch spends on them ([`FS_WORK_MAX`]) refuse it, and cover
 /// nothing: what some of them closed before the work ran out is not what the list asks for, and
@@ -5706,6 +5818,7 @@ fn resolve_list(
     // The paths of `out`, so that a wildcard over a directory the cage filled is not a search
     // through every path before each one.
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut told = Told::of(field);
     for entry in entries {
         let costly = || {
             format!(
@@ -5719,11 +5832,11 @@ fn resolve_list(
         let dir_only = entry.ends_with('/');
         let mut through: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut unresolvable = false;
-        let (hits, unjudged) = match wildcard_dir(root, entry) {
-            None => (
-                vec![(root.join(entry.trim_end_matches('/')), None)],
-                Vec::new(),
-            ),
+        let found = match wildcard_dir(root, entry) {
+            None => Matched {
+                hits: vec![(root.join(entry.trim_end_matches('/')), None)],
+                ..Matched::default()
+            },
             Some((dir, pattern)) => match looked.matches(root, &dir, pattern) {
                 Ok(found) => found,
                 Err(Unmatched::Costly(Costly)) => {
@@ -5739,7 +5852,7 @@ fn resolve_list(
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                     ) =>
                 {
-                    (Vec::new(), Vec::new())
+                    Matched::default()
                 }
                 Err(Unmatched::Unread(e)) => {
                     refused.get_or_insert_with(|| {
@@ -5749,23 +5862,31 @@ fn resolve_list(
                         )
                     });
                     unresolvable = true;
-                    (Vec::new(), Vec::new())
+                    Matched::default()
                 }
             },
         };
         // A candidate the matcher could not compare against the pattern is reported, never dropped.
         // `[fs]` may only take access away, so its one intolerable failure mode is a quiet one: an
         // entry that covered three of four files reads exactly like one that covered all four.
-        for path in unjudged {
-            warnings.push(format!(
-                "`[fs] {field}` entry `{entry}`: `{}` has a name that is not valid UTF-8, so it \
-                 cannot be matched against the pattern — if the entry meant to close it, that path \
-                 stays open to the cage",
-                path.display()
-            ));
+        if found.unjudged > 0 {
+            told.tell("leaving open names that are not valid UTF-8", || {
+                let (names, them, stay) = match found.unjudged {
+                    1 => ("1 name that is".to_string(), "it", "that path stays"),
+                    many => (format!("{many} names that are"), "them", "those paths stay"),
+                };
+                format!(
+                    "`[fs] {field}` entry `{entry}`: {names} not valid UTF-8 cannot be matched \
+                     against the pattern — if the entry meant to close {them}, {stay} open to the \
+                     cage: {}",
+                    named_paths(root, &found.first, found.unjudged)
+                )
+            });
         }
         let mut matched = 0;
-        for (candidate, shared) in hits {
+        // By cause, how many paths the entry leaves open and why the first of them is.
+        let mut left: Vec<(&'static str, usize, String)> = Vec::new();
+        for (candidate, shared) in found.hits {
             let looked_here;
             let fact = match &shared {
                 Some(fact) => &**fact,
@@ -5783,7 +5904,7 @@ fn resolve_list(
             // defeat it, and the whole point of the entry is that the path not be reachable
             // ([`look`]). The first refusal is the one reported: they are all the same failure,
             // and a launch stops on any of them.
-            let found = match fact {
+            let resolved = match fact {
                 Fact::Absent => continue,
                 Fact::Unseen(e) => {
                     refused.get_or_insert_with(|| {
@@ -5795,9 +5916,9 @@ fn resolve_list(
                     unresolvable = true;
                     continue;
                 }
-                Fact::Seen(found) => found,
+                Fact::Seen(resolved) => resolved,
             };
-            match judge(found, &candidate, dir_only) {
+            match judge(resolved, &candidate, dir_only) {
                 Ok((path, is_dir)) => {
                     matched += 1;
                     if path == candidate {
@@ -5816,14 +5937,28 @@ fn resolve_list(
                         });
                     }
                 }
-                Err(NotMasked::Warn(reason)) => warnings.push(format!(
-                    "`[fs] {field}` entry `{entry}`: {reason} — that path stays open to the cage"
-                )),
+                Err(NotMasked::Warn(others, reason)) => {
+                    match left.iter_mut().find(|(cause, ..)| *cause == others) {
+                        Some((_, paths, _)) => *paths += 1,
+                        None => left.push((others, 1, reason)),
+                    }
+                }
                 Err(NotMasked::Refuse(reason)) => {
                     refused.get_or_insert(format!("`[fs] {field}` entry `{entry}`: {reason}"));
                     unresolvable = true;
                 }
             }
+        }
+        for (others, paths, first) in left {
+            told.tell(others, || match paths {
+                1 => format!(
+                    "`[fs] {field}` entry `{entry}`: {first} — that path stays open to the cage"
+                ),
+                many => format!(
+                    "`[fs] {field}` entry `{entry}`: {many} paths stay open to the cage in the \
+                     same way, of which the first: {first}"
+                ),
+            });
         }
         if !through.is_empty() {
             links.through.push((entry.clone(), through));
@@ -5832,12 +5967,15 @@ fn resolve_list(
         // config line the author may delete, which is the opposite of what happened. That entry
         // matched something it was not allowed to look at, and the launch is refusing over it.
         if matched == 0 && !unresolvable {
-            warnings.push(format!(
-                "`[fs] {field}` entry `{entry}` matches nothing in this project — nothing is closed \
-                 by it"
-            ));
+            told.tell("matching nothing in this project", || {
+                format!(
+                    "`[fs] {field}` entry `{entry}` matches nothing in this project — nothing is \
+                     closed by it"
+                )
+            });
         }
     }
+    told.finish(warnings);
     out
 }
 
@@ -5888,6 +6026,9 @@ fn resolve_candidate(root: &Path, candidate: &Path) -> Resolution {
     }
 }
 
+/// What is said of the entries past the ones reported whose path is a link to nothing.
+const LEADS_NOWHERE: &str = "leaving open a link that leads nowhere";
+
 /// What [`admit`] makes of a resolution: the canonical path to mask and whether it is a directory,
 /// or why the candidate yields no mask. A dangling link is a stale entry; a target behind a
 /// directory this launch may not traverse is the same answer as one hidden to defeat the mask, and
@@ -5899,32 +6040,46 @@ fn judge<'a>(
 ) -> Result<(&'a Path, bool), NotMasked> {
     match found {
         Resolution::Unresolved(e) if e.kind() == io::ErrorKind::NotFound => Err(NotMasked::Warn(
+            LEADS_NOWHERE,
             format!("cannot resolve `{}` ({e})", candidate.display()),
         )),
         Resolution::Unresolved(e) => Err(NotMasked::Refuse(unreadable_refusal(
             "resolve", candidate, e,
         ))),
-        Resolution::Outside(canon) => Err(NotMasked::Warn(format!(
-            "`{}` resolves to `{}`, outside the project — `[fs]` closes paths of the project it is \
-             declared in, and nothing else",
-            candidate.display(),
-            canon.display()
-        ))),
-        Resolution::Root => Err(NotMasked::Warn(
-            "names the project root itself, which would close the whole tree".to_string(),
+        Resolution::Outside(canon) => Err(NotMasked::Warn(
+            "leaving open what resolves outside the project",
+            format!(
+                "`{}` resolves to `{}`, outside the project — `[fs]` closes paths of the project \
+                 it is declared in, and nothing else",
+                candidate.display(),
+                canon.display()
+            ),
         )),
-        Resolution::Unstated(canon, e) if e.kind() == io::ErrorKind::NotFound => Err(
-            NotMasked::Warn(format!("cannot stat `{}` ({e})", canon.display())),
-        ),
+        Resolution::Root => Err(NotMasked::Warn(
+            "naming the project root itself, which would close the whole tree",
+            format!(
+                "`{}` is the project root itself, which would close the whole tree",
+                candidate.display()
+            ),
+        )),
+        Resolution::Unstated(canon, e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(NotMasked::Warn(
+                LEADS_NOWHERE,
+                format!("cannot stat `{}` ({e})", canon.display()),
+            ))
+        }
         Resolution::Unstated(canon, e) => {
             Err(NotMasked::Refuse(unreadable_refusal("stat", canon, e)))
         }
         Resolution::Inside(canon, is_dir) => {
             if dir_only && !is_dir {
-                return Err(NotMasked::Warn(format!(
-                    "`{}` is not a directory, but the entry ends in `/`",
-                    canon.display()
-                )));
+                return Err(NotMasked::Warn(
+                    "ending in `/` and leaving open what is no directory",
+                    format!(
+                        "`{}` is not a directory, but the entry ends in `/`",
+                        canon.display()
+                    ),
+                ));
             }
             Ok((canon, *is_dir))
         }
@@ -5942,29 +6097,43 @@ fn judge<'a>(
 /// alias is still *readable*, while a `readonly` alias is still *writable* — the re-bind refuses
 /// writes on the path it covers, and the second name reaches the same inode around it. Running
 /// this over `deny` alone left the more surprising of the two silent.
-fn guard_hard_links(masked: &[Masked], field: &str, warnings: &mut Vec<String>) {
+fn guard_hard_links(root: &Path, masked: &[Masked], field: &str, warnings: &mut Vec<String>) {
+    let leak = if field == "readonly" {
+        "the same file stays writable under every other name for it"
+    } else {
+        "the same content stays readable under every other name for it"
+    };
+    let mut linked: Vec<(&str, u64, Vec<&Path>)> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
     for m in masked.iter().filter(|m| !m.is_dir) {
         let Ok(meta) = std::fs::metadata(&m.path) else {
             continue;
         };
         if meta.nlink() > 1 {
-            let leak = if field == "readonly" {
-                "the same file stays writable under every other name for it"
-            } else {
-                "the same content stays readable under every other name for it"
-            };
-            warnings.push(format!(
-                "`[fs] {field}` covers `{}`, which has {} hard links — the mask covers this path, \
-                 and {leak}",
-                m.pattern,
-                meta.nlink()
-            ));
+            let at = *at.entry(&m.pattern).or_insert_with(|| {
+                linked.push((&m.pattern, meta.nlink(), Vec::new()));
+                linked.len() - 1
+            });
+            linked[at].2.push(&m.path);
         }
     }
+    let mut told = Told::of(field);
+    for (pattern, names, paths) in linked {
+        told.tell("covering a file that has hard links", || match paths[..] {
+            [_] => format!(
+                "`[fs] {field}` covers `{pattern}`, which has {names} hard links — the mask covers \
+                 this path, and {leak}"
+            ),
+            _ => format!(
+                "`[fs] {field}` covers {} files with hard links by `{pattern}` — the mask covers \
+                 these paths, and of each {leak}: {}",
+                paths.len(),
+                named_paths(root, &paths, paths.len())
+            ),
+        });
+    }
+    told.finish(warnings);
 }
-
-/// How many paths a message about spellings names before it counts the rest.
-const SPELLINGS_SHOWN: usize = 4;
 
 /// Refuse the launch for an entry whose mask is gone round by writing the path in another case, and
 /// warn of what sbx holds by itself and cannot hold there ([`super::spelling`]). `ask` is
@@ -6004,15 +6173,7 @@ fn guard_spellings(out: &mut Expanded, ask: impl Fn(Vec<PathBuf>) -> Spellings) 
     }
     // From the project where they are in it, since a long warning is cut at its end.
     let project = &out.reach.project;
-    let named = |paths: &[&Path]| {
-        let shown: Vec<String> = (paths.iter().take(SPELLINGS_SHOWN))
-            .map(|path| format!("`{}`", path.strip_prefix(project).unwrap_or(path).display()))
-            .collect();
-        match paths.len().saturating_sub(SPELLINGS_SHOWN) {
-            0 => shown.join(", "),
-            more => format!("{} and {more} more", shown.join(", ")),
-        }
-    };
+    let named = |paths: &[&Path]| named_paths(project, paths, paths.len());
     let mut warnings = Vec::new();
     if !loose.is_empty() {
         // One entry over git's directory holds its files wherever a directory is found under one
@@ -6104,6 +6265,7 @@ fn guard_links(
             .display()
             .to_string()
     };
+    let mut told = Told::of(field);
     for (entry, through) in &links.through {
         let mut open = through.iter().filter(|(link, target)| {
             !link.ancestors().any(|dir| closed.contains(dir))
@@ -6124,11 +6286,17 @@ fn guard_links(
             "put another file there, which your tools and the next launch would read. Replace the \
              link with what it leads to"
         };
-        warnings.push(format!(
-            "`[fs] {field}` entry `{entry}`: `{link}` is reached through a symbolic link that \
-             nothing holds in place: the cage can {so}: `{target}`{others}"
-        ));
+        told.tell(
+            "reached through a symbolic link that nothing holds in place",
+            || {
+                format!(
+                    "`[fs] {field}` entry `{entry}`: `{link}` is reached through a symbolic link \
+                     that nothing holds in place: the cage can {so}: `{target}`{others}"
+                )
+            },
+        );
     }
+    told.finish(warnings);
 }
 
 /// The repository the project's `.git` file names, for a look at its index alone, or `None` when it
@@ -6144,7 +6312,8 @@ fn pointed_repo(reach: &Reach) -> Option<GitRepo> {
     })
 }
 
-/// Warn when a masked path is tracked by git, and say what to do about it.
+/// Warn when a masked path is tracked by git, and say what to do about it: a line with its command
+/// for each of the first [`ENTRIES_NAMED`], and how many others there are.
 ///
 /// This is the one interaction that turns a mask into a broken workflow: git compares the worktree
 /// against its index, a masked file reads as modified and unreadable, and `git commit` then fails
@@ -6173,6 +6342,14 @@ fn guard_git_tracked(root: &Path, repo: &GitRepo, denied: &[Masked], warnings: &
     let Some(tracked) = git_tracked_paths(repo) else {
         return;
     };
+    // How many are tracked: one line for each of the first, which holds the command for it.
+    let mut found = 0;
+    let mut tell = |line: &dyn Fn() -> String| {
+        found += 1;
+        if found <= ENTRIES_NAMED {
+            warnings.push(line());
+        }
+    };
     for m in denied {
         // The index holds paths relative to the repository root, with `/` separators and no
         // trailing slash on a directory (git tracks files, so a masked directory matches by prefix).
@@ -6188,24 +6365,36 @@ fn guard_git_tracked(root: &Path, repo: &GitRepo, denied: &[Masked], warnings: &
                 .next()
                 .is_some_and(|t| t.starts_with(&prefix));
             if holds_tracked {
-                warnings.push(format!(
-                    "`[fs] deny` closes a directory git tracks files in, not what is committed of it, \
-                     which `git show` reads from git's objects: `{}`. And git in the cage reads \
-                     those files as deleted, so a `git add -A` there stages their removal, until \
-                     you run `git --literal-pathspecs ls-files -z -- {path} | xargs -0 git update-index \
-                     --skip-worktree` in this project: they stay closed and git leaves them alone",
-                    m.pattern
-                ));
+                tell(&|| {
+                    format!(
+                        "`[fs] deny` closes a directory git tracks files in, not what is committed \
+                         of it, which `git show` reads from git's objects: `{}`. And git in the \
+                         cage reads those files as deleted, so a `git add -A` there stages their \
+                         removal, until you run `git --literal-pathspecs ls-files -z -- {path} | \
+                         xargs -0 git update-index --skip-worktree` in this project: they stay \
+                         closed and git leaves them alone",
+                        m.pattern
+                    )
+                });
             }
         } else if tracked.contains(rel) {
-            warnings.push(format!(
-                "`[fs] deny` closes a file git tracks, not what is committed of it, which \
-                 `git show` reads from git's objects: `{}`. And every `git commit` in the cage \
-                 fails, not just one touching it, until you run `git update-index \
-                 --skip-worktree {path}` in this project: the file stays closed and commits succeed",
-                m.pattern
-            ));
+            tell(&|| {
+                format!(
+                    "`[fs] deny` closes a file git tracks, not what is committed of it, which \
+                     `git show` reads from git's objects: `{}`. And every `git commit` in the cage \
+                     fails, not just one touching it, until you run `git update-index \
+                     --skip-worktree {path}` in this project: the file stays closed and commits \
+                     succeed",
+                    m.pattern
+                )
+            });
         }
+    }
+    let more = found.saturating_sub(ENTRIES_NAMED);
+    if more > 0 {
+        warnings.push(format!(
+            "`[fs] deny` closes {more} more paths git tracks, each of which takes the same command"
+        ));
     }
 }
 
@@ -7959,6 +8148,232 @@ mod tests {
             e.warnings[0].contains("not valid UTF-8") && e.warnings[0].contains("stays open"),
             "the warning names the gap and its consequence: {}",
             e.warnings[0]
+        );
+    }
+
+    /// An entry warns once for each cause, with how many paths it is said of ahead of the first of
+    /// them, however many names of a directory it is set against and whichever way that directory is
+    /// read: a line for each name would be the product of the two, which a project nobody has
+    /// approved chooses.
+    #[test]
+    fn an_entry_warns_once_for_a_cause_however_many_paths_it_is_said_of() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        for dir in ["odd", "links"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        for i in 0..100 {
+            let name = [format!("k{i:02}").as_bytes(), b"\xe9"].concat();
+            std::fs::write(
+                root.join("odd").join(std::ffi::OsStr::from_bytes(&name)),
+                "",
+            )
+            .unwrap();
+        }
+        for i in 0..3 {
+            let link = |name: String| root.join("links").join(name);
+            std::os::unix::fs::symlink("gone", link(format!("gone{i}"))).unwrap();
+            std::os::unix::fs::symlink(tmp.path(), link(format!("out{i}"))).unwrap();
+            std::os::unix::fs::symlink("../notes.md", link(format!("file{i}"))).unwrap();
+        }
+        std::fs::write(root.join("notes.md"), "").unwrap();
+        let said = |deny: &[&str]| expand(&root, &policy(deny, &[]), &[], None).warnings;
+
+        // Read as it is matched, and kept for the entries that come after.
+        for deny in [&["odd/*.a"][..], &["odd/*.a", "odd/*.b", "odd/*.c"]] {
+            let warnings = said(deny);
+            let odd: Vec<&String> = (warnings.iter())
+                .filter(|w| w.contains("not valid UTF-8"))
+                .collect();
+            assert_eq!(odd.len(), deny.len(), "{warnings:#?}");
+            for (w, entry) in odd.iter().zip(deny) {
+                assert!(
+                    w.contains(&format!("`{entry}`: 100 names")) && w.ends_with("` and 96 more"),
+                    "{w}"
+                );
+                let at = |what: &str| w.find(what).unwrap_or_else(|| panic!("{what}: {w}"));
+                assert!(at("stay open to the cage") < at("odd/k00"), "{w}");
+                assert!(at("odd/k00") < at("odd/k03"), "{w}");
+            }
+        }
+
+        let Ok(found) = stream(&root.join("odd"), "*.a", &mut Work::default()) else {
+            panic!("the directory is not read");
+        };
+        assert_eq!((found.unjudged, found.first.len()), (100, PATHS_NAMED));
+
+        let warnings = said(&["links/*/"]);
+        assert_eq!(warnings.len(), 4, "{warnings:#?}");
+        for (what, first) in [
+            ("cannot resolve", "links/gone0`"),
+            ("outside the project", "links/out0`"),
+            ("is not a directory", "notes.md`"),
+        ] {
+            let w = warnings.iter().find(|w| w.contains(what)).expect(what);
+            assert!(
+                w.contains("3 paths stay open to the cage") && w.contains(first),
+                "{w}"
+            );
+        }
+        assert!(warnings[3].contains("matches nothing"), "{warnings:#?}");
+        let one = said(&["links/gone0"]);
+        assert!(
+            one[0].ends_with("that path stays open to the cage"),
+            "{one:#?}"
+        );
+    }
+
+    /// Past the first entries a cause is said of, the others are counted, for each list and each
+    /// cause apart, and a cause said of no more than those has no count.
+    #[test]
+    fn past_the_first_entries_a_cause_is_said_of_the_others_are_counted() {
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        let out = tmp.path().canonicalize().unwrap().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::create_dir(root.join("many")).unwrap();
+        let many = ENTRIES_NAMED + 2;
+        for i in 0..many {
+            let at = |what: &str| root.join(format!("many/{what}{i}"));
+            std::os::unix::fs::symlink(&out, at("out")).unwrap();
+            std::fs::write(root.join(format!("many/real{i}")), "").unwrap();
+            std::os::unix::fs::symlink(format!("real{i}"), at("link")).unwrap();
+            std::fs::write(at("hard"), "").unwrap();
+            std::fs::hard_link(at("hard"), at("second")).unwrap();
+        }
+        let entries = |what: &str, n: usize| -> Vec<String> {
+            (0..n).map(|i| format!("many/{what}{i}")).collect()
+        };
+        let said = |deny: &[String], readonly: &[String]| {
+            let list = |l: &[String]| l.to_vec();
+            let policy = FsPolicy {
+                deny: list(deny),
+                readonly: list(readonly),
+                ..FsPolicy::default()
+            };
+            let e = expand(&root, &policy, &[], None);
+            assert_eq!(e.refused, None);
+            e.warnings
+        };
+        for (what, cause, counted) in [
+            ("none", "matches nothing", "matching nothing"),
+            ("out", "outside the project", "outside the project"),
+            ("link", "through a symbolic link", "through a symbolic link"),
+            ("hard", "2 hard links", "hard links"),
+        ] {
+            for field in ["deny", "readonly"] {
+                let all = entries(what, many);
+                let list = |n: usize| match field {
+                    "deny" => said(&all[..n], &[]),
+                    _ => said(&[], &all[..n]),
+                };
+                let warnings = list(ENTRIES_NAMED);
+                let lines = warnings.iter().filter(|w| w.contains(cause)).count();
+                assert_eq!(lines, ENTRIES_NAMED, "{warnings:#?}");
+                assert!(
+                    !warnings.iter().any(|w| w.contains(" more ")),
+                    "{warnings:#?}"
+                );
+                for (n, more) in [(many - 1, "1 more entry "), (many, "2 more entries ")] {
+                    let warnings = list(n);
+                    let count = format!("`[fs] {field}`: {more}");
+                    let last: Vec<&String> = (warnings.iter())
+                        .filter(|w| w.contains(" more ") && w.contains(counted))
+                        .collect();
+                    assert!(
+                        last.len() == 1 && last[0].starts_with(&count),
+                        "{warnings:#?}"
+                    );
+                    let named = |i: usize| {
+                        let entry = format!("many/{what}{i}`");
+                        warnings.iter().any(|w| w.contains(&entry))
+                    };
+                    assert!((0..ENTRIES_NAMED).all(named), "{warnings:#?}");
+                    assert!(!(ENTRIES_NAMED..n).any(named), "{warnings:#?}");
+                }
+            }
+        }
+
+        // An entry a directory above covers, in either list; and two causes counted apart.
+        let mut deny = vec!["many".to_string()];
+        deny.extend(entries("real", many));
+        let warnings = said(&deny, &entries("hard", many));
+        let dropped = "2 more entries already covered";
+        for field in ["deny", "readonly"] {
+            let count = format!("`[fs] {field}`: {dropped}");
+            assert!(
+                warnings.iter().any(|w| w.starts_with(&count)),
+                "{warnings:#?}"
+            );
+        }
+        // One such entry says it once, whatever it matches, and in each list that holds it.
+        let twice = ["many".to_string(), "many/real*".to_string()];
+        let warnings = said(&twice, &twice[1..]);
+        for field in ["deny", "readonly"] {
+            let line = format!("`[fs] {field}` entry `many/real*` is already covered");
+            let lines = warnings.iter().filter(|w| w.starts_with(&line));
+            assert_eq!(lines.count(), 1, "{warnings:#?}");
+        }
+        let warnings = said(&[entries("none", many), entries("out", many)].concat(), &[]);
+        // What leads out of the project matches nothing in it either.
+        let nothing = 2 * many - ENTRIES_NAMED;
+        for count in [
+            "2 more entries leaving open what resolves outside the project".to_string(),
+            format!("{nothing} more entries matching nothing in this project"),
+        ] {
+            assert!(
+                warnings.iter().any(|w| w.ends_with(&count)),
+                "{warnings:#?}"
+            );
+        }
+    }
+
+    /// A wildcard over many files with a second name warns once, with their number, and one over
+    /// many files git tracks gives the command of the first and counts the others.
+    #[test]
+    fn a_wildcard_over_many_linked_or_tracked_files_warns_a_few_times() {
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        std::fs::create_dir(root.join("many")).unwrap();
+        let many = ENTRIES_NAMED + 2;
+        for i in 0..many {
+            let file = root.join(format!("many/{i}.key"));
+            std::fs::write(&file, "").unwrap();
+            std::fs::hard_link(&file, root.join(format!("many/{i}.other"))).unwrap();
+        }
+        let linked = |deny: &str| {
+            let warnings = expand(&root, &policy(&[deny], &[]), &[], None).warnings;
+            let linked = warnings.into_iter().filter(|w| w.contains("hard links"));
+            linked.collect::<Vec<_>>()
+        };
+        let all = linked("many/*.key");
+        assert_eq!(all.len(), 1, "{all:#?}");
+        assert!(
+            all[0].contains(&format!(
+                "covers {many} files with hard links by `many/*.key`"
+            )) && all[0].contains("`many/0.key`")
+                && all[0].ends_with(" and 3 more"),
+            "{all:#?}"
+        );
+        assert!(linked("many/0.key")[0].contains("which has 2 hard links"));
+
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping the files git tracks: no git on this host");
+            return;
+        };
+        for i in 0..many {
+            std::fs::write(root.join(format!("{i}.key")), "").unwrap();
+        }
+        assert!(git(&git_args!["add", "."]));
+        let warnings = expand(&root, &policy(&["[0-9].key"], &[]), &[], None).warnings;
+        let commands = warnings.iter().filter(|w| w.contains("--skip-worktree"));
+        assert_eq!(commands.count(), ENTRIES_NAMED, "{warnings:#?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("closes 2 more paths git tracks")),
+            "{warnings:#?}"
         );
     }
 
@@ -14776,9 +15191,7 @@ mod tests {
     /// More paths than a message shows are counted, and a launch refused already is not asked about.
     #[test]
     fn a_message_about_spellings_is_bounded_and_adds_nothing_to_a_refusal() {
-        let names: Vec<String> = (0..SPELLINGS_SHOWN + 3)
-            .map(|n| format!("/p/f{n}"))
-            .collect();
+        let names: Vec<String> = (0..PATHS_NAMED + 3).map(|n| format!("/p/f{n}")).collect();
         let twice: Vec<&str> = names.iter().map(String::as_str).collect();
         let many = || Expanded {
             readonly: names.iter().map(|name| at(name, false, true)).collect(),
