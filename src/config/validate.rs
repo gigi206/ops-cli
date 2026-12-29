@@ -890,10 +890,10 @@ pub(super) fn deny_rules_replaced(below: &NetworkPolicy, incoming: &NetworkPolic
     let NetworkPolicy::Allowlist(below) = below else {
         return Vec::new();
     };
+    let denied = denied_under(incoming);
     let kept = |rule: &Rule| match incoming {
         NetworkPolicy::Isolated => true,
-        NetworkPolicy::Shared => false,
-        NetworkPolicy::Allowlist(policy) => denied_by(policy, rule),
+        NetworkPolicy::Shared | NetworkPolicy::Allowlist(_) => denied.covers(rule),
     };
     below
         .deny_rules()
@@ -914,11 +914,12 @@ pub(super) fn reservations_replaced(
     let NetworkPolicy::Allowlist(below) = below else {
         return Vec::new();
     };
+    let denied = denied_under(incoming);
     let open = |rule: &Rule| match incoming {
         NetworkPolicy::Isolated => false,
         NetworkPolicy::Shared => true,
         NetworkPolicy::Allowlist(policy) => {
-            !denied_by(policy, rule) && super::grants::reservation_of(policy, rule).is_none()
+            !denied.covers(rule) && super::grants::reservation_of(policy, rule).is_none()
         }
     };
     let dropped = below.reserved().iter().map(|held| held.rule());
@@ -928,9 +929,13 @@ pub(super) fn reservations_replaced(
         .collect()
 }
 
-/// Whether a `deny` of `policy` covers `rule` whole ([`Rule::covers`]).
-pub(super) fn denied_by(policy: &crate::allowlist::EgressPolicy, rule: &Rule) -> bool {
-    deny_covering(policy, rule).is_some()
+/// The `deny` rules of `policy`, to ask which rules they cover whole ([`Rule::covers`]): none under
+/// a posture that reads no rule.
+pub(super) fn denied_under(policy: &NetworkPolicy) -> crate::allowlist::Covering<'_> {
+    crate::allowlist::Covering::of(match policy {
+        NetworkPolicy::Isolated | NetworkPolicy::Shared => &[],
+        NetworkPolicy::Allowlist(policy) => policy.deny_rules(),
+    })
 }
 
 /// The `deny` of `policy` that covers `rule` whole, the first of them.

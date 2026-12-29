@@ -9962,6 +9962,50 @@ fn the_entries_a_layer_leaves_behind_are_named_up_to_ten_and_counted_past_them()
     );
 }
 
+/// What a layer leaves behind of a list of thirty thousand hosts is told in a time that follows the
+/// list, whether the layer adds to it, writes it again whole, or puts one wider rule in its place:
+/// each app of a project asks it, on every command.
+#[test]
+fn a_long_list_is_set_against_the_layer_over_it_in_a_time_that_follows_it() {
+    let list = |suffix: &str| -> String {
+        let hosts = (0..30_000).map(|n| format!("\"t{n}.ads.test{suffix}\""));
+        hosts.collect::<Vec<_>>().join(", ")
+    };
+    let parse = |text: &str| schema::parse(text.as_bytes()).expect("the config parses");
+    let global = format!("[network]\nmode = \"allow\"\ndeny = [{}]\n", list(""));
+    let mut turned: Vec<String> = list("").split(", ").map(str::to_string).collect();
+    turned.reverse();
+    for (own, left) in [
+        ("[app.a.network]\nallow = [\"x.test\"]\n".to_string(), 0),
+        (
+            format!(
+                "[app.a.network]\nmode = \"allow\"\ndeny = [{}]\n",
+                turned.join(", ")
+            ),
+            0,
+        ),
+        (
+            "[app.a.network]\nmode = \"allow\"\ndeny = [\"*.ads.test\"]\n".into(),
+            0,
+        ),
+        (
+            format!(
+                "[app.a.network]\nmode = \"allow\"\ndeny = [{}]\n",
+                list("/x")
+            ),
+            1,
+        ),
+    ] {
+        let (global, project) = (parse(&global), Some((parse(&own), TrustState::Trusted)));
+        let (r, spent) =
+            crate::testutil::time_of_this_thread(|| resolve_no_plugins(global, project));
+        assert!(spent < std::time::Duration::from_secs(10), "{spent:?}");
+        let said = r.apps["a"].warnings.iter();
+        let said = said.filter(|w| w.contains("do not apply to this app"));
+        assert_eq!(said.count(), left, "{:?}", r.apps["a"].warnings);
+    }
+}
+
 /// A trusted project's `[network]` replaces the global one, rules included, and a `deny` rule it
 /// drops opens the host the global config closed: each is named, against the project, and the
 /// launch still runs as the project wrote it. That holds for a posture string and for a table

@@ -3092,6 +3092,7 @@ fn settle_bundles(resolved: &mut Resolved, fold: BundleFold) {
             continue;
         };
         let network = app.network.as_ref().unwrap_or(&resolved.network);
+        let denied = validate::denied_under(network);
         let closed = |entry: &String, slot: Slot| match (
             network,
             crate::allowlist::classify_in(entry, slot),
@@ -3099,7 +3100,7 @@ fn settle_bundles(resolved: &mut Resolved, fold: BundleFold) {
             (NetworkPolicy::Isolated, _) => true,
             (NetworkPolicy::Allowlist(policy), Ok(rule)) => {
                 let reserved = || super::grants::reservation_of(policy, &rule).is_some();
-                validate::denied_by(policy, &rule) || (slot == Slot::Reserve && reserved())
+                denied.covers(&rule) || (slot == Slot::Reserve && reserved())
             }
             _ => false,
         };

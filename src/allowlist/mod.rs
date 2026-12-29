@@ -994,6 +994,54 @@ pub(crate) fn domains_over(host: &str) -> impl Iterator<Item = &str> {
     std::iter::once(host).chain(above)
 }
 
+/// The rules of a list, looked up by what each covers ([`Rule::covers`]). A list may block tens of
+/// thousands of hosts, and every rule of another as long is asked about, for each app that lays its
+/// own over it.
+pub(crate) struct Covering<'a> {
+    same: HashSet<RuleIdentity<'a>>,
+    /// Those that may cover another than themselves, by the host each names and whether it names
+    /// what is below it too.
+    wide: HashMap<(bool, std::borrow::Cow<'a, str>), Vec<&'a Rule>>,
+}
+
+impl<'a> Covering<'a> {
+    pub(crate) fn of(rules: &'a [Rule]) -> Self {
+        let mut wide: HashMap<_, Vec<&Rule>> = HashMap::new();
+        for rule in rules {
+            let named = match rule.kind.host_reach() {
+                Some((HostReach::Exact(host), _)) => (false, host),
+                Some((HostReach::Below(domain), _)) => (true, domain.into()),
+                None => continue,
+            };
+            wide.entry(named).or_default().push(rule);
+        }
+        Covering {
+            same: rules.iter().map(Rule::identity).collect(),
+            wide,
+        }
+    }
+
+    /// Whether one of the rules covers `rule` whole.
+    pub(crate) fn covers(&self, rule: &Rule) -> bool {
+        if self.same.contains(&rule.identity()) {
+            return true;
+        }
+        let Some((reach, _)) = rule.kind.host_reach() else {
+            return false;
+        };
+        let (exact, host) = match &reach {
+            HostReach::Exact(host) => (Some(host.as_ref()), host.as_ref()),
+            HostReach::Below(domain) => (None, *domain),
+        };
+        let named = exact.map(|host| (false, host)).into_iter();
+        let named = named.chain(domains_over(host).map(|domain| (true, domain)));
+        named
+            .filter_map(|(below, host)| self.wide.get(&(below, host.into())))
+            .flatten()
+            .any(|held| held.covers(rule))
+    }
+}
+
 /// The `shared_credential` groups of a policy, looked up by the hosts they hold.
 ///
 /// A project writes any number of groups, of any number of hosts, and each is asked about once for

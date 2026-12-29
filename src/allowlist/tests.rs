@@ -3632,6 +3632,59 @@ fn a_rule_covers_another_only_where_the_two_show_it() {
     }
 }
 
+/// A list of rules looked up by what each covers answers as one asked rule by rule: for every rule
+/// of a pool that holds each kind, with a path, ports, verbs and a layer of its own, against every
+/// other of them.
+#[test]
+fn a_list_covers_what_one_of_its_rules_does() {
+    let pool = [
+        "bad.com",
+        "bad.com:*",
+        "bad.com:8443",
+        "bad.com/path",
+        "bad.com/path/*",
+        "api.bad.com",
+        "api.bad.com:443,8443",
+        "x.api.bad.com",
+        "evilbad.com",
+        "*.bad.com",
+        "*.bad.com:*",
+        "*.api.bad.com",
+        "*.com",
+        "{GET} bad.com",
+        "{*} bad.com",
+        "{*} *.bad.com",
+        "{POST} api.bad.com",
+        "http://bad.com",
+        "http://*.bad.com",
+        "tcp://bad.com:443",
+        "tcp://*.bad.com:443",
+        "1.2.3.4",
+        "*.1.2.3.4",
+        "tcp://1.2.3.4:22",
+        "1.2.3.4/v1",
+        "[2001:db8::1]:443",
+        "[2001:db8::1]:*",
+        "re:^https://bad",
+        "re:bad\\.com",
+    ]
+    .map(rule);
+    let mut covered = 0;
+    for held in &pool {
+        let list = Covering::of(std::slice::from_ref(held));
+        for asked in &pool {
+            let covers = held.covers(asked);
+            assert_eq!(list.covers(asked), covers, "{held} over {asked}");
+            covered += usize::from(covers && held != asked);
+        }
+    }
+    assert!(covered > 40, "{covered}");
+    for asked in &pool {
+        assert!(Covering::of(&pool).covers(asked), "{asked}");
+        assert!(!Covering::of(&[]).covers(asked), "{asked}");
+    }
+}
+
 /// Whether a deny refuses some of what an allow admits is told by the requests that both match,
 /// asked of the verdicts themselves over every pair of these rules. A `re:` pattern, on either
 /// side, is taken to refuse some of it whatever the requests say, save on a plane the deny does not
