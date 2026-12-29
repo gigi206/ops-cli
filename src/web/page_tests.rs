@@ -2777,6 +2777,37 @@ fn a_project_is_approved_and_the_approval_taken_back() {
     assert_eq!(stage.desk.trust_word(), "untrusted");
 }
 
+/// What every app of a project is given is one line of its review, which names the first of them and
+/// unfolds the names of all.
+#[test]
+fn a_grant_of_many_apps_is_one_line_that_holds_their_names() {
+    let Some(mut stage) = Stage::open(|desk| {
+        let app = |n: usize| format!("[app.a{n}]\ncmd = [\"x\"]\nbinds = [\"/srv/media\"]\n");
+        let apps: String = (1..=7).map(app).collect();
+        std::fs::write(
+            desk.config(),
+            apps + "[app.a8]\ncmd = [\"x\"]\nbinds = [\"/srv/own\"]\n",
+        )
+        .unwrap();
+    }) else {
+        return;
+    };
+    stage.browser.presses("Settings not approved");
+    stage.browser.reads("/srv/media");
+    let line = "[...document.querySelectorAll('.grants li')].filter((line) => line.innerText.includes('/srv/media'))";
+    assert_eq!(stage.browser.tells(&format!("{line}.length")), 1);
+    let said = format!("{line}[0].querySelector('.what').innerText.trim()");
+    assert_eq!(
+        stage.browser.tells(&said),
+        "binds /srv/media (ro) for a1, a2, a3, a4, a5 and 2 more"
+    );
+    stage.browser.presses("All 7 apps");
+    stage.browser.reads("a1, a2, a3, a4, a5, a6, a7");
+    let alone = "[...document.querySelectorAll('.grants .what')].some((what) => what.innerText.trim() === 'binds /srv/own (ro) for a8')";
+    stage.browser.until(alone);
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
 /// The last program taken out of the list a credential is held to gives it to every one: the list
 /// says so where it is emptied, and the file is left with no list, which a launch reads that way.
 #[test]

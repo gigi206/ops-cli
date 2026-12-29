@@ -84,6 +84,7 @@ sbx: .sbx.toml changed since it was trusted; trusting it grants:
   !! binds: /home/u/.aws (rw) — writable from the cage
   !  network: allow https://*.amazonaws.com — every subdomain
   !  app claude, forward: 1455 — host loopback port, reachable by every local user
+  !  apps claude and codex, binds: /srv/media (ro) — readable from the cage
      network: allow https://registry.npmjs.org
 --- .sbx.toml
 …
@@ -104,13 +105,14 @@ limit, a display, a device, an app whose home every project now shares, or an `e
 setting is marked `!` when it lets a credential travel further (a `shared_credential` group, a
 `websocket_secret` back to `warn`) or the cage hold more of your machine (a raised
 `max_connections` or `body_max_mb`), and listed unmarked when it keeps, silences or trusts more
-(`capture`, `mute`, `ca_roots`, `ask_notice`). An unmarked line
-is a grant with no shape that calls for more. A grant that only one app receives is named under
-that app. An app takes the project's `allow` rules narrowed to its own
-[`default_methods`](../networking/modes#default_methods-apps-only), and those are named once,
-for the project: one is named under the app only where it opens more there, such as another
-verb, or a host one of the app's own credentials goes to. The marks are heuristics over what is
-granted, not a verdict: none of them refuses anything.
+(`capture`, `mute`, `ca_roots`, `ask_notice`). An unmarked line is a grant with no shape that
+calls for more. A grant that only some apps receive is named under them, on one line for all of
+them: the first five by name and the rest as a count (the **Trust** page of the
+[console](web#trust) unfolds every name). An app takes the project's `allow` rules narrowed to
+its own [`default_methods`](../networking/modes#default_methods-apps-only), and those are named
+once, for the project: one is named under the app only where it opens more there, such as
+another verb, or a host one of the app's own credentials goes to. The marks are heuristics over
+what is granted, not a verdict: none of them refuses anything.
 
 A change that touches no security field (a comment, `timezone`) says so:
 `no security field changes`. When the contents do not resolve at all, the review says the

@@ -431,10 +431,14 @@ fn render_trust_review(
     out
 }
 
+/// How many apps the line of a grant names before it counts the rest: a project may give one thing
+/// to every app it declares.
+const APPS_NAMED: usize = 5;
+
 /// What an approval brings: its grants, one per line, most serious first, then each refusal a
 /// launch stops on once it is given. A grant is marked `!!` in the error hue for a
 /// [`config::Risk::High`] grant, `!` in the caution hue for a [`config::Risk::Notable`] one (two
-/// marks rather than two hues alone, so the difference survives a pipe), then the app it belongs
+/// marks rather than two hues alone, so the difference survives a pipe), then the apps it belongs
 /// to, the field, what is granted and why it is flagged. Every value a config wrote goes through
 /// [`visible`], since the config is the project's. A pure presenter.
 fn render_approval(approval: &Result<Approval, String>, pal: &style::Palette) -> String {
@@ -458,11 +462,12 @@ fn render_approval(approval: &Result<Approval, String>, pal: &style::Palette) ->
             config::Risk::Notable => format!("{}! {r}", pal.warn),
             config::Risk::Info => "  ".to_string(),
         };
-        let scope = g
-            .app
-            .as_ref()
-            .map(|app| format!("app {}, ", visible(app)))
-            .unwrap_or_default();
+        let named = visible(&diag::first_named(&g.apps, APPS_NAMED));
+        let scope = match g.apps.len() {
+            0 => String::new(),
+            1 => format!("app {named}, "),
+            _ => format!("apps {named}, "),
+        };
         let why = if g.why.is_empty() {
             String::new()
         } else {
@@ -1010,7 +1015,7 @@ mod tests {
     fn the_grants_lead_the_review_most_serious_first_and_say_why() {
         let p = style::Palette::plain();
         let grant = |app: Option<&str>, field, what: &str, risk, why: &str| config::Grant {
-            app: app.map(str::to_string),
+            apps: app.map(str::to_string).into_iter().collect(),
             field,
             what: what.to_string(),
             risk,
@@ -1039,6 +1044,10 @@ mod tests {
                 "",
             ),
         ];
+        let several = |count: usize| config::Grant {
+            apps: (1..=count).map(|n| format!("a{n}")).collect(),
+            ..grant(None, "forward", "1455", config::Risk::Info, "")
+        };
         let approval = |grants, stops: &[&str]| {
             Ok(Approval {
                 grants,
@@ -1061,6 +1070,13 @@ mod tests {
         assert_eq!(
             render_approval(&approval(vec![], &[]), &p),
             "  no security field changes\n"
+        );
+        // A grant many apps receive is one line, which names the first of them.
+        assert_eq!(
+            render_approval(&approval(vec![several(2), several(5), several(7)], &[]), &p),
+            "     apps a1 and a2, forward: 1455\n     \
+             apps a1, a2, a3, a4 and a5, forward: 1455\n     \
+             apps a1, a2, a3, a4, a5 and 2 more, forward: 1455\n"
         );
         // What stops is said where nothing is granted too, one line each, whatever the config wrote
         // in it.

@@ -1023,12 +1023,25 @@ function drawDiff(lines) {
   ]);
 }
 
+const fewOf = ({ names, more }) => `${names.join(", ")}${more ? ` and ${more} more` : ""}`;
+
 const RISKS = { high: "High", notable: "Notable", info: "Plain" };
+// A project may give one thing to every app it declares: its line names the first few, and holds
+// the names of all.
+const APPS_NAMED = 5;
 function drawGrants(grants) {
-  return h("ul", { class: "grants" }, grants.map((grant) => h("li", { class: grant.risk },
-    h("span", { class: "risk" }, RISKS[grant.risk]),
-    h("span", { class: "what" }, h("code", {}, grant.field), " ", grant.what, grant.app && ` for ${grant.app}`),
-    grant.why && h("small", {}, grant.why))));
+  const of = (apps) => apps.length > 0 && ` for ${fewOf({ names: apps.slice(0, APPS_NAMED), more: Math.max(0, apps.length - APPS_NAMED) })}`;
+  return h("ul", { class: "grants" }, grants.map(({ risk, field, what, apps, why }) => h("li", { class: risk },
+    h("span", { class: "risk" }, RISKS[risk]),
+    h("span", { class: "what" }, h("code", {}, field), " ", what, of(apps)),
+    why && h("small", {}, why),
+    apps.length > APPS_NAMED && everyApp(apps))));
+}
+// The names are written as the block is unfolded: a review may hold as many of these as rules.
+function everyApp(apps) {
+  const names = h("div", {});
+  return h("details", { class: "more", ontoggle: () => names.replaceChildren(h("span", {}, apps.join(", "))) },
+    h("summary", {}, `All ${apps.length} apps`), names);
 }
 const told = (title, lines, bad) => lines?.length > 0 && h("div", { class: bad ? "bad" : "" }, h("h3", {}, title), h("ul", {}, lines.map((line) => h("li", {}, line))));
 
@@ -4965,7 +4978,6 @@ async function findExposed(draft, slot, app) {
     return;
   }
   const { sets, left, already, unnamed, unread: closed, cut, passed_over: over } = said;
-  const some = ({ names, more }) => `${names.join(", ")}${more ? ` and ${more} more` : ""}`;
   const chosen = new Set(sets.flatMap(({ entries }) => entries.map(({ entry }) => entry)));
   const put = () => {
     slot.set([...[slot.get() ?? []].flat(), ...chosen]);
@@ -4993,14 +5005,14 @@ async function findExposed(draft, slot, app) {
     const go = button("Add to the unreadable files", add, true);
     const line = ({ entry, files, more }) => h("li", {}, h("label", {},
       h("input", { type: "checkbox", checked: chosen.has(entry), onchange: (e) => { chosen[e.target.checked ? "add" : "delete"](entry); status.replaceChildren(); go.disabled = !chosen.size; } }),
-      h("span", {}, h("code", {}, entry), (files.length > 1 || files[0] !== entry) && h("small", {}, `Closes ${some({ names: files, more })}`))));
+      h("span", {}, h("code", {}, entry), (files.length > 1 || files[0] !== entry) && h("small", {}, `Closes ${fewOf({ names: files, more })}`))));
     fill(
       sets.length > 0
         ? h("p", {}, "The sandbox sees the names of these files and cannot open them. Untick what it needs to read.")
         : !left.names.length && !unnamed.names.length && h("p", {}, already ? "Every file of these kinds that was found is closed already." : "No environment file, key or credential was found."),
       sets.map(({ kind, entries }) => h("section", {}, h("h3", {}, EXPOSED[kind][0]), h("p", { class: "help" }, EXPOSED[kind][1]), h("ul", { class: "ticks" }, entries.map(line)))),
-      left.names.length > 0 && h("div", { class: "notice" }, h("p", {}, `Still open: ${some(left)}. That is more than a sandbox can close file by file. Close whole folders instead, in `, h("b", {}, "Unreadable"), ": one entry each.")),
-      unnamed.names.length > 0 && h("div", { class: "notice" }, h("p", {}, `No entry can name ${some(unnamed)}. Rename what holds a wildcard, or close its folder.`)),
+      left.names.length > 0 && h("div", { class: "notice" }, h("p", {}, `Still open: ${fewOf(left)}. That is more than a sandbox can close file by file. Close whole folders instead, in `, h("b", {}, "Unreadable"), ": one entry each.")),
+      unnamed.names.length > 0 && h("div", { class: "notice" }, h("p", {}, `No entry can name ${fewOf(unnamed)}. Rename what holds a wildcard, or close its folder.`)),
       cut && h("div", { class: "notice" }, h("p", {}, "The project holds more files than are looked through: the deepest folders were left out.")),
       closed > 0 && h("div", { class: "notice" }, h("p", {}, `${count(closed, "folder")} could not be read.`)),
       already > 0 && (sets.length > 0 || left.names.length > 0 || unnamed.names.length > 0) && h("p", { class: "help" }, `${already === 1 ? "1 other file of these kinds is" : `${already} other files of these kinds are`} closed already.`),

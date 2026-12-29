@@ -407,6 +407,9 @@ label.button:has(:focus-visible) { outline: 2px solid var(--ink); outline-offset
 .verdict .grants .what { color: var(--stone-ink); }
 .grants small { grid-column: 2; color: var(--muted); font-size: 0.87rem; overflow-wrap: anywhere; }
 .verdict .grants small { color: var(--stone-muted); }
+.grants .more { grid-column: 2; border: 0; color: var(--muted); font-size: 0.87rem; overflow-wrap: anywhere; }
+.grants .more > summary { padding: 0.25rem 0; }
+.verdict .grants .more { color: var(--stone-muted); }
 
 /* Pages that are not forms. */
 .notice { border: 1px solid var(--line-strong); border-radius: var(--radius); padding: 0.9rem 1.05rem; margin-top: 1.3rem; background: var(--surface); display: grid; gap: 0.6rem; justify-items: start; }

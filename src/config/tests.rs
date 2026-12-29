@@ -18262,16 +18262,16 @@ fn apps_network_names_what_it_does_not_take() {
     );
 }
 
-/// Approving a project that adds `[apps.network]` names each shared rule on every app it reaches,
+/// Approving a project that adds `[apps.network]` names each shared rule with every app it reaches,
 /// so the review shows what the table opens before it is trusted.
 #[test]
-fn approving_apps_network_names_its_rules_on_every_app() {
+fn approving_apps_network_names_its_rules_with_every_app_they_reach() {
     let before = apps_network_fixture("[network]\nmode = \"deny\"\n");
     let after = apps_network_fixture(APPS_NETWORK_PROJECT);
     let granted = super::grants::grants(before, after);
     for app in ["denying", "asking", "denylisting", "inheriting"] {
         assert!(
-            granted.iter().any(|g| g.app.as_deref() == Some(app)
+            granted.iter().any(|g| g.apps.iter().any(|of| of == app)
                 && g.field == "network"
                 && g.what.contains("shared.example.com")),
             "`{app}`'s new rule is named: {granted:?}"
@@ -18280,7 +18280,7 @@ fn approving_apps_network_names_its_rules_on_every_app() {
     assert!(
         !granted
             .iter()
-            .any(|g| matches!(g.app.as_deref(), Some("closed" | "open"))
+            .any(|g| g.apps.iter().any(|of| of == "closed" || of == "open")
                 && g.what.contains("shared.example.com")),
         "an app the table leaves alone is granted nothing: {granted:?}"
     );

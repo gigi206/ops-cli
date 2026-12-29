@@ -39,6 +39,18 @@ pub(crate) fn visible(text: &str) -> String {
     out
 }
 
+/// `names` as a sentence lists them: the first `shown` by name and the rest as a count, `a, b and c`
+/// or `a, b, c and 4 more`. Empty where there are none.
+pub(crate) fn first_named<S: AsRef<str>>(names: &[S], shown: usize) -> String {
+    let named: Vec<&str> = names.iter().take(shown).map(AsRef::as_ref).collect();
+    match (named.split_last(), names.len().saturating_sub(shown)) {
+        (None, _) => String::new(),
+        (Some((last, [])), 0) => last.to_string(),
+        (Some((last, rest)), 0) => format!("{} and {last}", rest.join(", ")),
+        (Some(_), more) => format!("{} and {more} more", named.join(", ")),
+    }
+}
+
 /// [`visible`] for a path cited in a diagnostic: a path's components are whatever whoever named
 /// them chose, a line break or an escape sequence included.
 pub(crate) fn visible_path(path: &std::path::Path) -> String {
@@ -345,6 +357,22 @@ fn highlight(msg: &str, pal: &Palette) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_listed_up_to_a_count_and_counted_past_it() {
+        let names = ["a", "b", "c", "d", "e"];
+        for (given, shown, listed) in [
+            (0, 3, ""),
+            (1, 3, "a"),
+            (2, 3, "a and b"),
+            (3, 3, "a, b and c"),
+            (4, 3, "a, b, c and 1 more"),
+            (5, 3, "a, b, c and 2 more"),
+            (5, 1, "a and 4 more"),
+        ] {
+            assert_eq!(first_named(&names[..given], shown), listed);
+        }
+    }
 
     /// Every warning a config produced reaches the terminal through [`warn_config`], which filters
     /// it, and never through the unfiltered [`warn`].

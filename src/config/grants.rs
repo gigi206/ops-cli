@@ -38,10 +38,10 @@ pub(crate) enum Risk {
 }
 
 /// One thing the approval grants that the configuration before it did not.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Grant {
-    /// The app overlay the grant belongs to, or `None` for the baseline every launch gets.
-    pub(crate) app: Option<String>,
+    /// The app overlays the grant belongs to, by name, or none for the baseline every launch gets.
+    pub(crate) apps: Vec<String>,
     /// The configuration field, as the config spells it: `network`, `secret`, `binds`, …
     pub(crate) field: &'static str,
     /// What is granted, as the policy displays it: a rule, a path, a port, a key.
@@ -182,14 +182,15 @@ impl<'a> LeftOut<'a> {
 /// declares, ordered by risk.
 ///
 /// An app's grants are computed on the app as it launches — the baseline with the overlay folded on
-/// — and those the baseline already lists are left out, so a grant is named once, where it lands.
-/// One that weighs more under the app, a rule to a host its own credential goes to, is not the one
+/// — and those the baseline already lists are left out, so a grant is named once, where it lands,
+/// with every app it lands in: a project may declare any number of them over the same rules. One
+/// that weighs more under the app, a rule to a host its own credential goes to, is not the one
 /// the baseline lists, though it is written the same.
 pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
     let mut out = Vec::new();
     delta(&before, &after, None, &mut out);
-    let told = |g: &Grant| (g.field, g.what.clone(), g.risk, g.why.clone());
-    let baseline: HashSet<(&'static str, String, Risk, String)> = out.iter().map(told).collect();
+    let baseline: HashSet<Grant> = out.iter().cloned().collect();
+    let mut of_apps: HashMap<Grant, Vec<String>> = HashMap::new();
     let ((was_alone, was_apps, _), (now_alone, now_apps, _)) =
         (before.taken_apart(), after.taken_apart());
     let listed = ListedRules::of(&was_alone, &now_alone);
@@ -203,14 +204,19 @@ pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
         now.merge_app(app.clone());
         let mut own = Vec::new();
         let folded = Folded {
-            app: name,
             onto: (&was_alone, &now_alone),
             listed: &listed,
         };
         delta(&was, &now, Some(&folded), &mut own);
-        app_grants(name, old, app, &mut own);
-        out.extend(own.into_iter().filter(|g| !baseline.contains(&told(g))));
+        app_grants(old, app, &mut own);
+        for granted in own.into_iter().filter(|g| !baseline.contains(g)) {
+            let apps = of_apps.entry(granted).or_default();
+            if apps.last() != Some(name) {
+                apps.push(name.clone());
+            }
+        }
     }
+    out.extend((of_apps.into_iter()).map(|(granted, apps)| Grant { apps, ..granted }));
     sort_grants(&mut out);
     out
 }
@@ -221,12 +227,7 @@ pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
 /// The destructuring is exhaustive for the reason [`delta`]'s is. A field named `_` is one
 /// [`Resolved::merge_app`] folds, so [`delta`] compares it, or grants nothing: a provenance, a note,
 /// a refusal, or what the fold reads and does not keep.
-fn app_grants(
-    name: &String,
-    old: Option<&super::ResolvedApp>,
-    app: &super::ResolvedApp,
-    out: &mut Vec<Grant>,
-) {
+fn app_grants(old: Option<&super::ResolvedApp>, app: &super::ResolvedApp, out: &mut Vec<Grant>) {
     let super::ResolvedApp {
         cmd,
         contract,
@@ -277,7 +278,7 @@ fn app_grants(
         left_out: _,
         refusals: _,
     } = app;
-    let mut push = |field, what, risk, why| out.push(grant(Some(name), field, what, risk, why));
+    let mut push = |field, what, risk, why| out.push(grant(field, what, risk, why));
     if old.is_none_or(|old| old.cmd != *cmd) && !cmd.is_empty() {
         let why = "the command the app runs";
         push("cmd", cmd.join(" "), Risk::Info, why);
@@ -300,10 +301,10 @@ fn app_grants(
     }
 }
 
-/// A [`Grant`] built from its parts, the app borrowed as [`delta`] holds it.
-fn grant(app: Option<&String>, field: &'static str, what: String, risk: Risk, why: &str) -> Grant {
+/// A [`Grant`] built from its parts, of the baseline until [`grants`] names the apps it is of.
+fn grant(field: &'static str, what: String, risk: Risk, why: &str) -> Grant {
     Grant {
-        app: app.cloned(),
+        apps: Vec::new(),
         field,
         what,
         risk,
@@ -346,12 +347,11 @@ fn first_by<'a, T, K: Eq + Hash>(
     by
 }
 
-/// The app two compared configurations launch, and the two baselines it is folded onto.
+/// The two baselines the app of two compared configurations is folded onto.
 ///
 /// What the baselines grant is listed already ([`grants`]), so where the app keeps the lists of both
 /// as they are, a comparison that reads every pair of their entries is not made again for it.
 struct Folded<'a> {
-    app: &'a String,
     onto: (&'a Resolved, &'a Resolved),
     /// The `allow` rules the baseline's own grants name.
     listed: &'a ListedRules<'a>,
@@ -464,7 +464,6 @@ impl<'a> ListedRules<'a> {
 /// it. A field named `_` was weighed and grants nothing: it is free, a display affordance, the
 /// global layer's alone, or I/O the pure resolution leaves empty.
 fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut Vec<Grant>) {
-    let app = folded.map(|folded| folded.app);
     let Resolved {
         env,
         env_layer: _,
@@ -477,8 +476,8 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
         apps_share_install_pools_origin: _,
         apps_read_project_pool,
         apps_read_project_pool_origin: _,
-        // Each entry is already in the policy of every app it reaches, where the per-app pass
-        // below names it, so naming it here too would name it twice.
+        // Each entry is already in the policy of every app it reaches, so [`grants`] names it with
+        // those apps, and naming it here too would name it twice.
         apps_network: _,
         apps_network_origin: _,
         plugin,
@@ -544,7 +543,7 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
         refusals: _,
     } = after;
     let mut push = |field: &'static str, what: String, risk: Risk, why: &str| {
-        out.push(grant(app, field, what, risk, why))
+        out.push(grant(field, what, risk, why))
     };
 
     // The value is left to the diff, since a proxy's may carry a password.
@@ -964,19 +963,10 @@ pub(crate) fn mise_grants(
     let (now, unparsed) = tools(after);
     let mut out: Vec<Grant> = now
         .difference(&had)
-        .map(|tool| {
-            grant(
-                None,
-                "mise",
-                tool.clone(),
-                Risk::Info,
-                "installed for the cage",
-            )
-        })
+        .map(|tool| grant("mise", tool.clone(), Risk::Info, "installed for the cage"))
         .collect();
     out.extend(unparsed.into_iter().map(|file| {
         grant(
-            None,
             "mise",
             file,
             Risk::Notable,
@@ -988,10 +978,15 @@ pub(crate) fn mise_grants(
 
 /// Order grants most serious first, then baseline before apps, then by field and what, and drop
 /// a grant listed twice. The one order every list of grants is shown in.
+///
+/// Lists of apps are told apart by their first name and their length before anything else, since
+/// each grant of a review may hold the name of every app of the project.
 pub(crate) fn sort_grants(grants: &mut Vec<Grant>) {
-    grants.sort_by(|a, b| {
-        (a.risk, &a.app, a.field, &a.what).cmp(&(b.risk, &b.app, b.field, &b.what))
-    });
+    fn key(g: &Grant) -> (Risk, Option<&String>, usize, &str, &str, &str) {
+        let (first, count) = (g.apps.first(), g.apps.len());
+        (g.risk, first, count, g.field, &g.what, &g.why)
+    }
+    grants.sort_by(|a, b| key(a).cmp(&key(b)));
     grants.dedup();
 }
 
@@ -1594,9 +1589,8 @@ mod tests {
         ];
         for (at, (before, after, expected)) in cases.into_iter().enumerate() {
             let got = over(&before, &after);
-            let named: Vec<(Option<&str>, &str)> = (got.iter())
-                .map(|g| (g.app.as_deref(), g.what.as_str()))
-                .collect();
+            let named: Vec<(Option<&str>, &str)> =
+                (got.iter()).map(|g| (app_of(g), g.what.as_str())).collect();
             assert_eq!(named, expected, "case {at}");
         }
     }
@@ -1919,6 +1913,15 @@ mod tests {
         }
     }
 
+    /// The app a grant is of, where the fixture gives it to one at most.
+    fn app_of(grant: &Grant) -> Option<&str> {
+        match &grant.apps[..] {
+            [] => None,
+            [app] => Some(app),
+            apps => panic!("{apps:?} for {}", grant.what),
+        }
+    }
+
     /// The grants as `(field, what, risk)`, the shape the assertions read.
     fn seen(grants: &[Grant]) -> Vec<(&'static str, &str, Risk)> {
         grants
@@ -1951,7 +1954,7 @@ mod tests {
             let env = grants.iter().filter(|g| g.field == "env");
             env.map(|g| {
                 assert!(!format!("{g:?}").contains("hidden"), "{g:?}");
-                (g.app.clone(), g.what.clone(), g.risk)
+                (app_of(g).map(str::to_string), g.what.clone(), g.risk)
             })
             .collect()
         };
@@ -2102,7 +2105,7 @@ mod tests {
             ),
         ] {
             let got = over(&before, &after);
-            let got: Vec<_> = got.iter().map(|g| (g.app.as_deref(), &*g.what)).collect();
+            let got: Vec<_> = got.iter().map(|g| (app_of(g), &*g.what)).collect();
             assert_eq!(got, [(of, "mode = deny")], "{after}");
         }
     }
@@ -2439,7 +2442,7 @@ mod tests {
             };
             let of_app = over(&app(&narrow), &app(&wide));
             assert_eq!(seen(&of_app), [("network", what, risk)]);
-            assert_eq!(of_app[0].app.as_deref(), Some("demo"));
+            assert_eq!(app_of(&of_app[0]), Some("demo"));
         }
         // Over no network at all, the settings compared are those a network has unset.
         let none = "network = \"none\"\n";
@@ -2500,7 +2503,7 @@ mod tests {
             seen(&of_step),
             [("provision", "npm ci (tools)", Risk::Info)]
         );
-        assert_eq!(of_step[0].app.as_deref(), Some("demo"));
+        assert_eq!(app_of(&of_step[0]), Some("demo"));
         assert_eq!(grants(with.clone(), with.clone()), []);
         assert_eq!(grants(with, without), []);
     }
@@ -2571,11 +2574,49 @@ mod tests {
         let got = over(before, after);
         assert_eq!(
             got.iter()
-                .map(|g| (g.app.as_deref(), g.field, g.what.as_str()))
+                .map(|g| (app_of(g), g.field, g.what.as_str()))
                 .collect::<Vec<_>>(),
             vec![
                 (Some("demo"), "network", "shared"),
                 (None, "binds", "/srv/a (ro)"),
+            ]
+        );
+    }
+
+    /// One grant that several apps receive is one grant, of them all, and each app is in it once,
+    /// though two of its own lists give it. What weighs otherwise in one of them is a grant of
+    /// that app alone.
+    #[test]
+    fn a_grant_several_apps_receive_is_named_once_with_them_all() {
+        let of = |shared: &str, own: &str, deny: &str| {
+            let app = |name: &str, more: &str| {
+                format!(
+                    "[app.{name}]\ncmd = [\"x\"]\nnetwork.mode = \"deny\"\n\
+                     network.allow = [{own}]\nnetwork.deny = [{deny}]\n{more}"
+                )
+            };
+            let secret = "[app.c.secret.\"h.test\"]\nfrom = \"env://K\"\nheader = \"X-Key\"\n\
+                          type = \"raw\"\n";
+            format!("[apps.network]\ndeny = [{shared}]\n")
+                + &app("b", "")
+                + &app("a", "")
+                + &app("c", secret)
+        };
+        let before = of("\"no.test\"", "", "\"no.test\"");
+        let after = of("", "\"{GET} h.test\"", "");
+        let got = over(&before, &after);
+        let named: Vec<(Vec<&str>, &str, Risk)> = (got.iter())
+            .map(|g| {
+                let apps = g.apps.iter().map(String::as_str).collect();
+                (apps, g.what.as_str(), g.risk)
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (vec!["c"], "allow {GET} https://h.test", Risk::High),
+                (vec!["a", "b", "c"], "deny https://no.test", Risk::Notable),
+                (vec!["a", "b"], "allow {GET} https://h.test", Risk::Info),
             ]
         );
     }
@@ -2597,7 +2638,7 @@ mod tests {
         ] {
             let got = over(&of("", app), &of(&format!("\"{rule}\""), app));
             let named: Vec<(Option<&str>, Risk, &str)> = (got.iter())
-                .map(|g| (g.app.as_deref(), g.risk, g.why.as_str()))
+                .map(|g| (app_of(g), g.risk, g.why.as_str()))
                 .collect();
             let widened = "widens what an injected credential can do";
             let expected = [(Some("x"), Risk::High, widened), (None, Risk::Info, "")];
@@ -2690,7 +2731,7 @@ mod tests {
             let mut named: Vec<(bool, String, &str)> = (got.iter())
                 .filter_map(|g| {
                     let rule = g.what.strip_prefix("allow ")?.replace("https://", "");
-                    Some((g.app.is_some(), rule, g.why.as_str()))
+                    Some((!g.apps.is_empty(), rule, g.why.as_str()))
                 })
                 .collect();
             let mut expected: Vec<(bool, String, &str)> = (expected.iter())

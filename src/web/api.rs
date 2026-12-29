@@ -262,7 +262,7 @@ fn grants_json(grants: &[config::Grant]) -> Json {
         .iter()
         .map(|grant| {
             json!({
-                "app": grant.app.as_deref().map(diag::visible),
+                "apps": visible(&grant.apps),
                 "field": grant.field,
                 "what": diag::visible(&grant.what),
                 "risk": match grant.risk {
@@ -767,9 +767,7 @@ pub(super) fn outcome_of(
         }
         if let (Ok(before), Ok(after)) = (before, after) {
             stops = config::refusals_introduced(&before, &after);
-            let mut given = config::grants(before, after);
-            config::sort_grants(&mut given);
-            grants = grants_json(&given);
+            grants = grants_json(&config::grants(before, after));
         }
     }
     let parsed = text.parse::<toml_edit::DocumentMut>().ok();

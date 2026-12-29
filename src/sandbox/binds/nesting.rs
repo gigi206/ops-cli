@@ -80,20 +80,10 @@ fn structural_nesting_conflict(dest: &Path) -> Option<Nesting> {
 /// contains every one of them, and these notes reach `sbx config show`'s compact view.
 const NAMED_MOUNTS: usize = 3;
 
-/// `paths` as a note lists them: each in backquotes, the first [`NAMED_MOUNTS`] by name and the
-/// rest as a count. Pure.
+/// `paths` as a note lists them, each in backquotes. Pure.
 fn named_mounts(paths: &[&str]) -> String {
-    let named: Vec<String> = paths
-        .iter()
-        .take(NAMED_MOUNTS)
-        .map(|p| format!("`{p}`"))
-        .collect();
-    match (named.split_last(), paths.len().saturating_sub(NAMED_MOUNTS)) {
-        (None, _) => String::new(),
-        (Some((last, [])), 0) => last.clone(),
-        (Some((last, rest)), 0) => format!("{} and {last}", rest.join(", ")),
-        (Some(_), more) => format!("{} and {more} more", named.join(", ")),
-    }
+    let quoted: Vec<String> = paths.iter().map(|p| format!("`{p}`")).collect();
+    crate::diag::first_named(&quoted, NAMED_MOUNTS)
 }
 
 /// Whether a config bind at canonical `dest` is what the cage finds at that path, or `false` when a

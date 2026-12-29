@@ -213,9 +213,10 @@ sops files, and where what it grants can be told. When your last change was not 
 you pressed it, nothing is written: the page shows it, and you press again.
 
 Contents that came from elsewhere are approved on the **Trust** page, which shows the review
-[`sbx trust`](trust) prints: what they grant, and the lines that changed since the last approval. If a
-file changes between the review and the approval, nothing is approved. Once the project is approved,
-**Take back your approval** on the same page does what [`sbx untrust`](untrust) does.
+[`sbx trust`](trust) prints: what they grant, and the lines that changed since the last
+approval. A grant that more than five apps receive unfolds into the names of all of them. If a
+file changes between the review and the approval, nothing is approved. Once the project is
+approved, **Take back your approval** on the same page does what [`sbx untrust`](untrust) does.
 
 **Save only** writes without approving. If the project was trusted before, a launch then stops until
 its contents are approved again.
