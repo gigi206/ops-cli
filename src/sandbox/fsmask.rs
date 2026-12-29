@@ -813,7 +813,12 @@ fn expand_against(
 /// `rename` across its boundary is refused (`EXDEV`), which `mv` answers by copying. The one git
 /// command this reaches is `submodule absorbgitdirs`, which moves a submodule's repository into a
 /// held `.git` and is refused with nothing changed.
+///
+/// Each directory is looked at once, from the root down, and taken as what it is itself or as what
+/// the one above it is: a project chooses how deep its masks lie, and asking of each directory what
+/// every one above it is would cost the square of that depth.
 fn holding_dirs(expanded: &Expanded) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
     let read_only_dirs: HashSet<&Path> = expanded
         .readonly
         .iter()
@@ -821,32 +826,52 @@ fn holding_dirs(expanded: &Expanded) -> Vec<PathBuf> {
         .map(|m| m.path.as_path())
         .collect();
     let reopened: HashSet<&Path> = expanded.reopened.iter().map(PathBuf::as_path).collect();
-    // Read-only when the deepest of the read-only directories and the reopened repositories above
-    // it, itself included, is a read-only one, a directory that is both being read-only.
-    let read_only = |dir: &Path| {
-        dir.ancestors()
-            .find(|at| read_only_dirs.contains(at) || reopened.contains(at))
-            .is_some_and(|at| read_only_dirs.contains(at))
+    // Whether a directory says itself that it is read-only, one that is both a read-only directory
+    // and a reopened repository being so.
+    let says = |dir: &Path| {
+        #[cfg(test)]
+        tests::DIRS_LOOKED_AT.set(tests::DIRS_LOOKED_AT.get() + 1);
+        if read_only_dirs.contains(dir) {
+            Some(true)
+        } else {
+            reopened.contains(dir).then_some(false)
+        }
     };
-    let mut pins: BTreeSet<PathBuf> = BTreeSet::new();
+    // The directories passed, each with whether it is read-only: what the deepest one that says so
+    // says, itself included.
+    let mut passed: HashMap<&Path, bool> = HashMap::new();
+    let mut pins: Vec<&Path> = Vec::new();
     for m in expanded.denied.iter().chain(&expanded.readonly) {
         let Some(root) = expanded.reach.root_of(&m.path) else {
             continue;
         };
-        for dir in m
-            .path
-            .ancestors()
-            .skip(1)
-            .take_while(|d| *d != root && d.starts_with(root))
-        {
-            if !read_only(dir) && !reopened.contains(dir) {
-                pins.insert(dir.to_path_buf());
+        let mut between: Vec<&Path> = Vec::new();
+        let mut above = None;
+        for dir in (m.path.ancestors().skip(1)).take_while(|d| *d != root && d.starts_with(root)) {
+            above = passed.get(dir).copied();
+            if above.is_some() {
+                break;
+            }
+            between.push(dir);
+        }
+        if between.is_empty() {
+            continue;
+        }
+        let mut read_only =
+            above.unwrap_or_else(|| root.ancestors().find_map(says).unwrap_or(false));
+        for dir in between.into_iter().rev() {
+            let said = says(dir);
+            read_only = said.unwrap_or(read_only);
+            passed.insert(dir, read_only);
+            if said.is_none() && !read_only {
+                pins.push(dir);
             }
         }
     }
-    // Ordered component by component, so a directory comes before everything below it: a pin laid
-    // after a deeper one would cover it.
-    pins.into_iter().collect()
+    // Ordered by their bytes, so a directory comes before everything below it, whose path starts
+    // with its own: a pin laid after a deeper one would cover it.
+    pins.sort_unstable_by_key(|dir| dir.as_os_str().as_bytes());
+    pins.into_iter().map(Path::to_path_buf).collect()
 }
 
 /// How a built-in entry is named in a message, in place of the `[fs]` field a declared one comes
@@ -7793,6 +7818,99 @@ mod tests {
         let refusal = git_climb_refusal(&root.join(&odd), "the directory your git runs hooks from");
         assert!(refusal.contains("climbs with `..` out of"), "{refusal}");
         assert!(!refusal.lines().any(|l| l.starts_with(forged)), "{refusal}");
+    }
+
+    thread_local! {
+        /// How many directories [`holding_dirs`] asked whether they say they are read-only, on
+        /// this thread.
+        pub(super) static DIRS_LOOKED_AT: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// An expansion whose masks are `readonly`, each a file, or a directory when it ends in `/`,
+    /// with the repositories `reopened`, in a cage that writes `/p` and the bind `/b/in`.
+    fn masks_at(readonly: &[&str], reopened: &[&str]) -> Expanded {
+        let masked = |path: &&str| Masked {
+            path: PathBuf::from(path.trim_end_matches('/')),
+            is_dir: path.ends_with('/'),
+            pattern: path.to_string(),
+            builtin: false,
+        };
+        Expanded {
+            readonly: readonly.iter().map(masked).collect(),
+            reopened: reopened.iter().map(PathBuf::from).collect(),
+            reach: Reach {
+                project: PathBuf::from("/p"),
+                binds: vec![BindReach {
+                    path: PathBuf::from("/b/in"),
+                    writable: true,
+                    git_global: None,
+                }],
+                ..Reach::default()
+            },
+            ..Expanded::default()
+        }
+    }
+
+    /// The directories held above the masks, whichever order the masks come in: none at or under a
+    /// read-only one, those a reopened repository holds again, and none that is the repository or
+    /// the root itself.
+    #[test]
+    fn a_directory_above_a_mask_is_held_unless_a_read_only_one_covers_it() {
+        let rows: [(&[&str], &[&str], &[&str]); 8] = [
+            (
+                &["/p/a/b/f", "/p/a/c/f"],
+                &[],
+                &["/p/a", "/p/a/b", "/p/a/c"],
+            ),
+            (&["/p/f", "/elsewhere/a/f"], &[], &[]),
+            (&["/b/in/a/f"], &[], &["/b/in/a"]),
+            (&["/p/a/", "/p/a/b/c/f"], &[], &[]),
+            (
+                &["/p/a/m/", "/p/a/m/r/d/f"],
+                &["/p/a/m/r"],
+                &["/p/a", "/p/a/m/r/d"],
+            ),
+            (
+                &[
+                    "/p/m/",
+                    "/p/m/r/d/",
+                    "/p/m/r/d/e/f",
+                    "/p/m/r/g/f",
+                    "/p/m/s/f",
+                ],
+                &["/p/m/r"],
+                &["/p/m/r/g"],
+            ),
+            (&["/p/m/", "/p/m/r/", "/p/m/r/d/f"], &["/p/m/r"], &[]),
+            (&["/b/", "/b/in/a/f", "/b/in/a/g"], &[], &[]),
+        ];
+        for (readonly, reopened, held) in rows {
+            let held: Vec<PathBuf> = held.iter().map(PathBuf::from).collect();
+            let mut backwards = readonly.to_vec();
+            backwards.reverse();
+            for masks in [readonly, &backwards] {
+                let found = holding_dirs(&masks_at(masks, reopened));
+                assert_eq!(found, held, "{masks:?} {reopened:?}");
+            }
+        }
+    }
+
+    /// Holding the masks in place costs one look at each directory above them, however deep they
+    /// lie and however many lie in one: a project chooses both, and the work is done before the
+    /// mount budget refuses.
+    #[test]
+    fn each_directory_above_the_masks_is_looked_at_once() {
+        let deep = |depth: usize, name: &str| format!("/p{}/{name}", "/d".repeat(depth));
+        let masks = [deep(400, "f"), deep(400, "g"), deep(200, "h")];
+        let masks: Vec<&str> = masks.iter().map(String::as_str).collect();
+        DIRS_LOOKED_AT.set(0);
+        let held = holding_dirs(&masks_at(&masks, &[]));
+        assert_eq!(held.len(), 400);
+        assert_eq!(held[0], Path::new("/p/d"));
+        assert!(held.windows(2).all(|two| two[1].parent() == Some(&two[0])));
+        // `/p` and `/`, asked for what they say of the first directory, are the two more.
+        assert_eq!(DIRS_LOOKED_AT.get(), 402);
     }
 
     /// A `core.hooksPath` or an include that climbs with `..` out of a directory it names in the
