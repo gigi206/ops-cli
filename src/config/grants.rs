@@ -763,6 +763,9 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
                 .map(|name| format!("`{name}`"))
                 .collect();
             let mut why = "a declared operation".to_string();
+            if let Some(program) = task.project_program() {
+                why += &format!(", runs a file of the project (`{program}`)");
+            }
             if !open.is_empty() {
                 why += &format!(", may run an interpreter ({})", open.join(", "));
             }
@@ -1382,6 +1385,38 @@ mod tests {
             );
         }
         assert!(why(&open, &open).is_empty());
+    }
+
+    /// A task the review of a project shows says when its program is a file of the project, and not
+    /// for a bare name, nor for a path outside the project.
+    #[test]
+    fn a_task_whose_program_is_a_file_of_the_project_is_shown_as_such() {
+        let why = |program: &str| -> Vec<String> {
+            let after = format!("[task.t]\ncmd = [\"{program}\", \"release\"]\n");
+            let granted = over("", &after).into_iter();
+            granted.map(|g| g.why).collect()
+        };
+        for program in [
+            "./release.sh",
+            "scripts/release.sh",
+            "a/../release.sh",
+            "..tools/release.sh",
+        ] {
+            assert_eq!(
+                why(program),
+                [format!(
+                    "a declared operation, runs a file of the project (`{program}`)"
+                )]
+            );
+        }
+        for program in [
+            "make",
+            "/usr/bin/make",
+            "../release.sh",
+            "a/../../release.sh",
+        ] {
+            assert_eq!(why(program), ["a declared operation"], "{program}");
+        }
     }
 
     /// The grants as `(field, what, risk)`, the shape the assertions read.

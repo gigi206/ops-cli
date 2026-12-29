@@ -2852,6 +2852,35 @@ fn task_mounts(cage: &[Mount], shared_store_nix: &Path) -> Vec<Mount> {
     out
 }
 
+/// The launch's warning for each of `tasks` whose program is a file of `project` that `masks` leave
+/// the agent's cage free to replace ([`super::fsmask::Expanded::leaves_open`]), where the task is
+/// given what the agent is not ([`TaskSpec::given`]): whatever the agent puts there runs with it.
+///
+/// Told of the program alone. What a command reads in the project, a `Makefile` or a script an
+/// interpreter is handed, is as much the agent's to write, and which files those are is the
+/// command's to know.
+pub(crate) fn replaceable_programs(
+    tasks: &[TaskSpec],
+    project: &Path,
+    masks: &super::fsmask::Expanded,
+) -> Vec<String> {
+    let root = crate::trust::canonicalize_existing_prefix(project);
+    let warning = |task: &TaskSpec| {
+        let program = task.cmd.first().filter(|program| program.contains('/'))?;
+        let given = task.given();
+        if given.is_empty() || !masks.leaves_open(&root, &root.join(program)) {
+            return None;
+        }
+        Some(crate::diag::visible(&format!(
+            "task `{}` gives {} to `{program}`, the file of the project it runs, which the agent \
+             can replace: name it in `[fs] readonly`, or run a program a package installs",
+            task.name,
+            given.join(" and ")
+        )))
+    };
+    tasks.iter().filter_map(warning).collect()
+}
+
 /// The environment a task cage starts from: the agent cage's, filtered through [`KEPT_ENV`].
 fn task_env(cage: &[(String, String)]) -> Vec<(String, String)> {
     cage.iter()

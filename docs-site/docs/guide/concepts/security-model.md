@@ -313,6 +313,10 @@ The carriers are ordinary files, and they are executed by ordinary commands:
 | a script of the build or of the tests (`build.rs`, `setup.py`, `pyproject.toml`, `conftest.py`, `flake.nix`) | your next build or test |
 | the hooks, the servers, the commands or the instructions an agent is given by the project (`.claude/settings.json`, `.mcp.json`, `.claude/commands/`, `CLAUDE.md`, `AGENTS.md`) | an agent you start there without `sbx` |
 
+A [task](../tasks/) can run such a file during the session too, in a cage of its own but with
+the credentials you gave it: [what makes a task safe](../tasks/#what-makes-it-safe) says how to
+hold it.
+
 None of this is a hole in the cage. It is the cage doing its job, and the boundary being
 crossed later, by you. So the control that covers it is not an `sbx` setting: it is
 **reading the diff before running anything**, the review a patch from a stranger would

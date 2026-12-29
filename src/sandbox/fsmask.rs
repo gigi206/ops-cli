@@ -375,6 +375,21 @@ impl Expanded {
         (!reopened).then_some(Cover::ReadOnly(held))
     }
 
+    /// Whether the cage can put something else at the absolute `path` during the session: resolving
+    /// it goes through a name of the project at canonical `project` that no mount holds, the last
+    /// one included. A name is held when a mask covers it ([`Expanded::covering`]) or when it is a
+    /// directory above a mask ([`Expanded::pins`]). A link is not, unless its directory is: the mask
+    /// is on what it leads to.
+    pub(crate) fn leaves_open(&self, project: &Path, path: &Path) -> bool {
+        let open = |at: &Path| {
+            at != project
+                && at.starts_with(project)
+                && self.covering(at).is_none()
+                && !self.pins.iter().any(|pin| pin == at)
+        };
+        crate::trust::resolution_stop(path, |at, _| open(at)).is_some()
+    }
+
     /// How many binds this expansion costs: its masks, the directories that hold them in place and
     /// the submodules' repositories reopened inside them.
     fn count(&self) -> usize {
@@ -6859,6 +6874,60 @@ mod tests {
         assert!(matches!(denied, Some(Cover::Denied(_))), "{denied:?}");
         let sibling = out.covering(&root.join("certs/client.pem"));
         assert!(matches!(sibling, Some(Cover::ReadOnly(_))), "{sibling:?}");
+    }
+
+    /// A path the cage can replace is told from one a mount holds, a directory above it included:
+    /// a name no entry covers, one that is not there yet, a link whose own directory is not held,
+    /// and a `..` out of such a directory leave it open. Outside the project nothing is.
+    #[test]
+    fn a_path_of_the_project_is_left_open_unless_every_name_on_its_way_is_held() {
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        for dir in ["bin", "tools", "a"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        let outside = tmp.path().join("outside");
+        for file in [
+            root.join("bin/held"),
+            root.join("bin/free"),
+            root.join("tools/run"),
+            outside.clone(),
+        ] {
+            std::fs::write(file, "").unwrap();
+        }
+        for (link, target) in [
+            ("to-held", "bin/held"),
+            ("tools/inner", "run"),
+            ("tools/loose", "../bin/free"),
+            ("out", "../outside"),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+        }
+        let masks = expand(&root, &policy(&[], &["bin/held", "tools/"]), &[], None);
+        assert!(masks.refused.is_none(), "{:?}", masks.refused);
+        for (path, open) in [
+            ("bin/held", false),
+            ("tools/run", false),
+            ("tools/not-there-yet", false),
+            ("tools/inner", false),
+            ("../outside", false),
+            ("bin/free", true),
+            ("bin/not-there-yet", true),
+            ("to-held", true),
+            ("tools/loose", true),
+            ("out", true),
+            ("a/../bin/held", true),
+        ] {
+            assert_eq!(
+                masks.leaves_open(&root, &root.join(path)),
+                open,
+                "{path}: {masks:?}"
+            );
+        }
+        assert!(!masks.leaves_open(&root, &outside));
+        let none = Expanded::default();
+        assert!(none.leaves_open(&root, &root.join("bin/held")));
+        assert!(!none.leaves_open(&root, &outside));
     }
 
     /// The entry that decides comes back with the verdict, so a caller can name what to edit.

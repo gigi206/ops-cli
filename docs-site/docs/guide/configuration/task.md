@@ -191,6 +191,9 @@ spawn = ["ssh"]               # git may run ssh
 
 [task.release.exec.ssh]
 spawn = ["gpg"]               # ssh may run gpg
+
+[fs]
+readonly = ["Makefile"]       # make takes its recipes there, and the agent writes the project
 ```
 
 ## Where each one can be declared

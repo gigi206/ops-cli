@@ -2798,3 +2798,170 @@ fn a_declaration_is_shown_with_its_bounds_and_its_confinement() {
         "no supervision and no nonce are not said as one: {absent:?}"
     );
 }
+
+/// A task whose program the agent can replace is warned about at launch, by the name it is declared
+/// under and with what it is given that the agent is not, and one given nothing is not. A program
+/// that is a bare name, outside the project or held by `[fs]` earns no warning.
+#[test]
+fn a_task_that_runs_a_file_the_agent_can_replace_is_warned_about() {
+    use crate::sandbox::fsmask::{Expanded, expand};
+    let tmp = crate::testutil::TmpDir::new();
+    let root = tmp.path().join("proj");
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::write(root.join("scripts/release.sh"), "").unwrap();
+    let runs = |program: &str| TaskSpec {
+        cmd: vec![program.into(), "release".into()],
+        ..task()
+    };
+    let none = Expanded::default();
+    let warned = |task: TaskSpec, masks: &Expanded| replaceable_programs(&[task], &root, masks);
+    let secret = TaskSecret {
+        var: "TOKEN".into(),
+        sources: vec![],
+        encode: Encoding::Raw,
+        description: None,
+    };
+    let injection = crate::config::HeaderSecret {
+        by_other: crate::config::ByOther::Bare,
+        by: Vec::new(),
+        name: "api.test".into(),
+        description: None,
+        sources: vec![],
+        to: crate::allowlist::classify("api.test").expect("a valid rule"),
+        header: "Authorization".into(),
+        shape: crate::config::HeaderShape::new("Bearer ", false),
+        signer: None,
+        optional: false,
+    };
+    let script = "scripts/release.sh";
+
+    assert_eq!(warned(runs(script), &none), Vec::<String>::new());
+    let network = vec![crate::allowlist::classify("example.com").unwrap()];
+    for (task, given) in [
+        (
+            TaskSpec {
+                secrets: vec![secret.clone()],
+                ..runs(script)
+            },
+            "gives its credentials to",
+        ),
+        (
+            TaskSpec {
+                injections: vec![injection],
+                ..runs(script)
+            },
+            "gives its credentials to",
+        ),
+        (
+            TaskSpec {
+                network: network.clone(),
+                ..runs(script)
+            },
+            "gives its network to",
+        ),
+        (
+            TaskSpec {
+                unmask: vec!["prod.key".into()],
+                ..runs(script)
+            },
+            "gives the files it unmasks to",
+        ),
+        (
+            TaskSpec {
+                secrets: vec![secret],
+                network: network.clone(),
+                ..runs(script)
+            },
+            "gives its credentials and its network to",
+        ),
+    ] {
+        let said = warned(task, &none);
+        assert!(
+            matches!(&said[..], [one] if one.contains(&format!("task `db-query` {given} `scripts/release.sh`"))
+                && one.contains("`[fs] readonly`")),
+            "{given}: {said:?}"
+        );
+    }
+
+    let reaches = |program: &str| TaskSpec {
+        network: network.clone(),
+        ..runs(program)
+    };
+    let inside = root.join(script).to_str().unwrap().to_string();
+    for (program, open) in [
+        ("./scripts/release.sh", true),
+        ("scripts/not-there-yet", true),
+        (inside.as_str(), true),
+        ("release.sh", false),
+        ("/usr/bin/make", false),
+    ] {
+        let said = warned(reaches(program), &none);
+        assert_eq!(said.len(), usize::from(open), "{program}: {said:?}");
+    }
+    let held = expand(
+        &root,
+        &crate::config::fspolicy::FsPolicy {
+            readonly: vec![script.into()],
+            ..Default::default()
+        },
+        &[],
+        None,
+    );
+    assert_eq!(warned(reaches(script), &held), Vec::<String>::new());
+    assert_eq!(warned(reaches("scripts/other.sh"), &held).len(), 1);
+}
+
+/// The engine's own environment holds what the configuration wrote to a name a task inherits, so a
+/// `PATH` that starts in the project decides which program a task's `cmd` names.
+#[test]
+fn a_task_inherits_the_path_the_configuration_wrote() {
+    let written = "/home/u/proj/bin:/nix/store/base/bin";
+    let cage = SandboxSpec::new(
+        PathBuf::from("/home/u/proj"),
+        Vec::new(),
+        vec![
+            ("PATH".into(), written.into()),
+            ("EDITOR".into(), "vi".into()),
+        ],
+        NetPolicy::Isolated,
+        vec!["true".into()],
+    )
+    .expect("a valid spec");
+    let engine = TaskEngine::from_cage(
+        Path::new("/nonexistent/bwrap"),
+        &cage,
+        &crate::store::Layout::under(Path::new("/data")),
+        Path::new("/home/u/proj"),
+        Path::new("/home/u/proj"),
+        Vec::new(),
+        super::super::cgroup::Limits::default(),
+        "test",
+        None,
+        CageForwarder {
+            socat: PathBuf::from("/nonexistent/socat"),
+            shell: PathBuf::from("/nonexistent/bash"),
+        },
+        crate::sandbox::redact::MIN_LEN_DEFAULT,
+    );
+    assert_eq!(engine.base_env, [("PATH".to_string(), written.to_string())]);
+}
+
+/// The guide names the reserved variables a task takes from the agent's cage, each of them and no
+/// other: what a reader weighs before writing one beside a task.
+#[test]
+fn the_guide_names_the_reserved_variables_a_task_inherits() {
+    let page =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs-site/docs/guide/configuration/env.md");
+    let page = std::fs::read_to_string(page).expect("the page is readable");
+    let (_, rest) = page
+        .split_once("cage takes a few of them from it: ")
+        .expect("the page says which a task inherits");
+    let (listed, _) = rest.split_once(". ").expect("the list ends its sentence");
+    let named: BTreeSet<&str> = listed.split('`').skip(1).step_by(2).collect();
+    let inherited: BTreeSet<&str> = KEPT_ENV
+        .iter()
+        .copied()
+        .filter(|name| crate::config::is_reserved_env_key(name))
+        .collect();
+    assert_eq!(named, inherited);
+}

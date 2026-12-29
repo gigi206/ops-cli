@@ -26,7 +26,8 @@ A parameter with no `default` is **required**: a missing value is an error, neve
 substitution (`psql -c ""` is a different command than the one declared). An undeclared `{name}` in
 `cmd`, and a declared parameter no `cmd` element uses, are both refused at validation. Braces have
 no escape: an argument that needs some of its own (an `awk` program, a JSON document, a Go
-template) goes in a script that `cmd` runs.
+template) goes in a script that `cmd` runs, one
+[the agent cannot rewrite](./#what-makes-it-safe).
 A parameter name holds letters, digits, `_` or `-` (empty, braces and NUL refused), and a
 `match` pattern is anchored whole-value (`\A(?:…)\z`). In a project's `.sbx.toml` these patterns
 count, with the `re:` rules, in [what the file may hold](../concepts/trust#the-safety-gate).

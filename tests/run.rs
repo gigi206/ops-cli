@@ -12900,6 +12900,39 @@ fn fs_masks_close_a_project_path_while_its_name_stays_visible() {
     assert!(!p.join("stolen.key").exists());
 }
 
+/// A launch names the task whose program is a file of the project the agent can replace, and not one
+/// whose program `[fs] readonly` holds. From sbx's own configuration directory, which the cage is
+/// given read-only, it names neither.
+#[test]
+fn a_launch_warns_about_a_task_whose_program_the_agent_can_replace() {
+    let (_home, h) = control_plane_home("cpt");
+    let roots = [h.join(DATA_REL), h.join(STATE_REL), h.join(CONFIG_REL)];
+    let homes = [&*roots[0], &*roots[1], &*roots[2]];
+    let (project, config) = (h.join("project"), roots[2].join("sbx"));
+    for dir in [&project, &config] {
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+    }
+    probe_or_skip!("a task's program", probe_without_pins(&project, homes[0]));
+    std::fs::write(
+        config.join("sbx.toml"),
+        "[fs]\nreadonly = [\"tools/\"]\n\n\
+         [task.open]\ncmd = [\"./release.sh\"]\nnetwork = [\"example.com\"]\n\n\
+         [task.held]\ncmd = [\"./tools/release.sh\"]\nnetwork = [\"example.com\"]\n",
+    )
+    .unwrap();
+    for (from, warned) in [(&project, true), (&config, false)] {
+        let out = sh_with_roots(from, homes, "true", &[]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{from:?}: {said}");
+        assert_eq!(
+            said.contains("task `open` gives its network to `./release.sh`"),
+            warned,
+            "{from:?}: {said}"
+        );
+        assert!(!said.contains("task `held`"), "{from:?}: {said}");
+    }
+}
+
 #[test]
 fn a_task_reads_the_key_its_own_unmask_names_and_nothing_else() {
     // The invariant the whole `[task] unmask` field exists for: a masked path is closed in *every*

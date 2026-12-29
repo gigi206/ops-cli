@@ -107,6 +107,16 @@ overwrite the very binary a task is about to run. A task cage instead gets:
 - **nothing else**, a `[binds]` path, a Wayland or D-Bus socket, a granted device, the session's
   egress socket: none of them are in a task cage.
 
+**What the command reads in the project is the agent's to write.** The project is read-only in the
+task's cage and read-write in the agent's. So a program kept there, a script it is handed and what a
+build tool reads there, such as a `Makefile`, run as the agent last left them, with the task's
+credentials. Name such a file in [`[fs] readonly`](../configuration/fs#deny-and-readonly), which
+holds it for the session, or run
+[a program a package installs](execution#which-binaries-a-task-may-run) instead: a task's cage
+holds the packages and the project, and no other directory of yours. The launch warns when a task
+that is given a credential, a network or an `unmask` runs, as its program, a file of the project
+that nothing holds. It does not look at what that program reads in turn.
+
 **What crosses into the agent's cage is a client, not sbx.** Declaring a task binds the plane's
 socket into the sandbox, an agent that cannot reach it cannot invoke an operation. What is bound
 beside it is a small generated script that speaks the plane's protocol and refuses every other word,

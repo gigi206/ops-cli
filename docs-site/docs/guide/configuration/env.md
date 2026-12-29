@@ -81,8 +81,11 @@ when a config says it through `env` instead.
 ## The reserved names
 
 Some names are known to choose what the cage's programs load, run or reach. A config that
-applies may set them all the same: overriding `PATH` or `LD_PRELOAD` harms only the cage it
-is written for. Under [`[proc]`](proc) or [`[fs] scan`](fs#scan-closing-a-file-by-what-it-holds),
+applies may set them all the same: overriding `LD_PRELOAD` harms only the cage it is written for.
+A [task](../tasks/)'s cage takes a few of them from it: `PATH`, `NIX_LD`, `NIX_LD_LIBRARY_PATH`,
+`SSL_CERT_FILE` and `NIX_SSL_CERT_FILE`. With a directory of the project on `PATH`, the agent
+chooses the program a task's `cmd` names, which then runs with the task's credentials: where you
+declare tasks, leave such a directory out. Under [`[proc]`](proc) or [`[fs] scan`](fs#scan-closing-a-file-by-what-it-holds),
 one that names what sbx's own steps load weakens that filter, and the launch says so.
 
 Two readers treat them apart. [`sbx trust`](../cli/trust) lists every variable a project's approval

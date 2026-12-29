@@ -3911,6 +3911,13 @@ pub(super) fn build(
             .with_control_plane_pins(task_pins)
             .with_fences(fences(&brokers_up.reachable))
             .with_fs_scan(proc_lens.scan);
+            // The agent replaces nothing in a project it is given read-only.
+            if project_writable {
+                let (tasks, masks) = (&prep.cfg.tasks, &fs.masks);
+                for warning in crate::sandbox::task::replaceable_programs(tasks, &prep.cwd, masks) {
+                    crate::diag::warn(&warning);
+                }
+            }
             // Carry the session's `[fs]` masks into every task cage, so a denied path is closed
             // there too unless the task's own `unmask` names it. The decoys are the ones this
             // launch already staged: a task cage is derived from the agent's, and pointing it at a

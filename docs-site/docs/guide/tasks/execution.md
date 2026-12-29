@@ -26,6 +26,9 @@ Two are different:
 - an **inline `[flakes.<name>]`** flake builds in-cage to an out-link under the agent's `$HOME`,
   which a task cage does not have. Use a remote `flake:` reference, which builds host-side.
 
+A program kept in the project is not from such a tree either, since the agent writes the project:
+[what makes a task safe](./#what-makes-it-safe) says how to hold it.
+
 ## What the command may run: `spawn`
 
 sbx fixes the program a task runs. `spawn` declares what that program may run **beside itself**:
@@ -113,6 +116,9 @@ spawn = ["ssh"]
 [task.release.exec.ssh]
 spawn = ["gpg"]
 ```
+
+`make` takes its recipes from the project's `Makefile`, which the agent can write: hold that file
+with `[fs] readonly` ([why](./#what-makes-it-safe)).
 
 **This permits a chain without granting a shortcut**, which is the whole reason the form exists. To
 let `make → git → ssh → gpg` happen with one flat list you would have to write

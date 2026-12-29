@@ -871,6 +871,59 @@ pub(crate) struct TaskSpec {
     pub(crate) max_output_from: Ceiling,
 }
 
+impl TaskSpec {
+    /// What the task is given that the agent calling it is not, as a message names it: nothing for
+    /// a task that only runs a command over the project.
+    pub(crate) fn given(&self) -> Vec<&'static str> {
+        let TaskSpec {
+            name: _,
+            description: _,
+            cmd: _,
+            params: _,
+            secrets,
+            injections,
+            env: _,
+            env_allow: _,
+            stdout: _,
+            stderr: _,
+            timeout: _,
+            max_output: _,
+            network,
+            nonce: _,
+            packages: _,
+            output: _,
+            unmask,
+            spawn: _,
+            exec: _,
+            origin: _,
+            timeout_from: _,
+            max_output_from: _,
+        } = self;
+        [
+            (
+                !secrets.is_empty() || !injections.is_empty(),
+                "its credentials",
+            ),
+            (!network.is_empty(), "its network"),
+            (!unmask.is_empty(), "the files it unmasks"),
+        ]
+        .into_iter()
+        .filter_map(|(given, what)| given.then_some(what))
+        .collect()
+    }
+
+    /// The program the task runs when it names it by a path in the project it starts in: a relative
+    /// one, which is not a bare name looked up on its `PATH` and does not climb out of the project
+    /// as it is written.
+    pub(crate) fn project_program(&self) -> Option<&str> {
+        let program = self.cmd.first()?;
+        let relative = program.contains('/') && !program.starts_with('/');
+        let written = crate::proc_policy::lexical_path(program);
+        let inside = !std::path::Path::new(&*written).starts_with("..");
+        (relative && inside).then_some(program.as_str())
+    }
+}
+
 /// Where a ceiling came from, for display. An operation is genuinely composed of two layers — its
 /// own block plus whatever `[task.defaults]` it inherits — and naming only the block would let a
 /// reader go and edit a file that does not contain the value they are looking at.
