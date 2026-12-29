@@ -25,7 +25,7 @@ use crate::sandbox::{AddrRefusal, ip_refusal};
 
 /// How much attention one grant deserves, most first. Ordered so a sorted list leads with the
 /// grants a reviewer must not miss.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Risk {
     /// Hands the cage something that is hard to take back: a credential's new destination, a
     /// writable host path, an unfiltered network, a syscall back.
@@ -182,11 +182,13 @@ impl<'a> LeftOut<'a> {
 ///
 /// An app's grants are computed on the app as it launches — the baseline with the overlay folded on
 /// — and those the baseline already lists are left out, so a grant is named once, where it lands.
+/// One that weighs more under the app, a rule to a host its own credential goes to, is not the one
+/// the baseline lists, though it is written the same.
 pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
     let mut out = Vec::new();
     delta(&before, &after, None, &mut out);
-    let baseline: BTreeSet<(&'static str, String)> =
-        out.iter().map(|g| (g.field, g.what.clone())).collect();
+    let told = |g: &Grant| (g.field, g.what.clone(), g.risk, g.why.clone());
+    let baseline: HashSet<(&'static str, String, Risk, String)> = out.iter().map(told).collect();
     let ((was_alone, was_apps, _), (now_alone, now_apps, _)) =
         (before.taken_apart(), after.taken_apart());
     for (name, app) in &now_apps {
@@ -204,10 +206,7 @@ pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
         };
         delta(&was, &now, Some(&folded), &mut own);
         app_grants(name, old, app, &mut own);
-        out.extend(
-            own.into_iter()
-                .filter(|g| !baseline.contains(&(g.field, g.what.clone()))),
-        );
+        out.extend(own.into_iter().filter(|g| !baseline.contains(&told(g))));
     }
     sort_grants(&mut out);
     out
@@ -2481,6 +2480,31 @@ mod tests {
                 (None, "binds", "/srv/a (ro)"),
             ]
         );
+    }
+
+    /// A rule the baseline gains is weighed again under an app whose own credential goes to its
+    /// host, written alike or not: the baseline's line says nothing of that credential.
+    #[test]
+    fn a_rule_that_weighs_more_under_an_app_is_named_there_too() {
+        let of = |rule: &str, app: &str| {
+            format!(
+                "[network]\nmode = \"deny\"\nallow = [{rule}]\n[app.x]\ncmd = [\"x\"]\n{app}\
+                 [app.x.secret.\"h.test\"]\nfrom = \"env://K\"\nheader = \"X-Key\"\n\
+                 type = \"raw\"\n[app.y]\ncmd = [\"x\"]\n{app}"
+            )
+        };
+        for (rule, app) in [
+            ("{GET,HEAD} h.test", ""),
+            ("h.test", "network.default_methods = [\"*\"]\n"),
+        ] {
+            let got = over(&of("", app), &of(&format!("\"{rule}\""), app));
+            let named: Vec<(Option<&str>, Risk, &str)> = (got.iter())
+                .map(|g| (g.app.as_deref(), g.risk, g.why.as_str()))
+                .collect();
+            let widened = "widens what an injected credential can do";
+            let expected = [(Some("x"), Risk::High, widened), (None, Risk::Info, "")];
+            assert_eq!(named, expected, "{rule}");
+        }
     }
 
     #[test]
