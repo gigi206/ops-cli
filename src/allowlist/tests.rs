@@ -3730,6 +3730,31 @@ fn a_reservation_covers_hosts_and_ports_and_refuses_paths_and_patterns() {
     assert_eq!(policy.reserved_for("github.com", 22).count(), 1);
 }
 
+/// One verb set takes in another where it admits every verb the other does, the WebSocket opt-in and
+/// a `*` among named verbs included.
+#[test]
+fn a_verb_set_takes_in_the_ones_it_admits_every_verb_of() {
+    let named = ["*", "GET", "POST", "WS"];
+    let some = (1..1_u32 << named.len()).map(|chosen| {
+        let verbs = named.iter().enumerate();
+        let kept = verbs.filter(|(at, _)| chosen & (1 << at) != 0);
+        Methods::Only(kept.map(|(_, verb)| verb.to_string()).collect())
+    });
+    let sets: Vec<Methods> = [Methods::Unspecified, Methods::Any]
+        .into_iter()
+        .chain(some)
+        .collect();
+    for wide in &sets {
+        for narrow in &sets {
+            // `PUT` stands for every verb no set names.
+            let held = ["GET", "POST", "WS", "PUT"]
+                .iter()
+                .all(|verb| !narrow.admits(verb) || wide.admits(verb));
+            assert_eq!(wide.take_in(narrow), held, "{wide:?} over {narrow:?}");
+        }
+    }
+}
+
 /// Two rules are one where they match the same requests on the same plane, however each came to be:
 /// the kind, the host, the ports, the path, the pattern, the verbs or the scheme sets them apart,
 /// and the group or the built-in set one was read from does not.

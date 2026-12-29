@@ -105,8 +105,12 @@ setting is marked `!` when it lets a credential travel further (a `shared_creden
 `websocket_secret` back to `warn`) or the cage hold more of your machine (a raised
 `max_connections` or `body_max_mb`), and listed unmarked when it keeps, silences or trusts more
 (`capture`, `mute`, `ca_roots`, `ask_notice`). An unmarked line
-is a grant with no shape that calls for more. A grant that only one app receives is named under that app. The marks are
-heuristics over what is granted, not a verdict: none of them refuses anything.
+is a grant with no shape that calls for more. A grant that only one app receives is named under
+that app. An app takes the project's `allow` rules narrowed to its own
+[`default_methods`](../networking/modes#default_methods-apps-only), and those are named once,
+for the project: one is named under the app only where it opens more there, such as another
+verb, or a host one of the app's own credentials goes to. The marks are heuristics over what is
+granted, not a verdict: none of them refuses anything.
 
 A change that touches no security field (a comment, `timezone`) says so:
 `no security field changes`. When the contents do not resolve at all, the review says the

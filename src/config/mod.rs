@@ -44,8 +44,8 @@ pub(crate) use apps::{
 pub(crate) use below::LayersBelow;
 pub(crate) use gate::{applies_untrusted, is_trust_drop, untrusted_reason};
 pub(crate) use grants::{
-    Grant, Introduced, Risk, grants, mise_grants, refusals_introduced, reservation_of, rule_traits,
-    sort_grants,
+    CredentialHosts, Grant, Introduced, Risk, grants, mise_grants, refusals_introduced,
+    reservation_of, rule_traits, sort_grants,
 };
 pub(crate) use load::{
     BindSource, FILE_NAME_RULE, Repointable, SetAside, Source, TrustBy, apps_using_bundle, bundles,

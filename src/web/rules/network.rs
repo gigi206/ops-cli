@@ -21,7 +21,7 @@ use super::{fault, row, sentence};
 use crate::allowlist::{
     EgressPolicy, Layer, Methods, Ports, Rule, RuleKind, Slot, classify_in, path_read,
 };
-use crate::config::{self, HeaderSecret, NetworkPolicy, Source, launched};
+use crate::config::{self, CredentialHosts, NetworkPolicy, Source, launched};
 use crate::diag;
 
 /// The list an entry stands in.
@@ -74,7 +74,7 @@ struct Reading<'a> {
     list: List,
     reader: Reader,
     policy: Option<&'a EgressPolicy>,
-    secrets: &'a [HeaderSecret],
+    credentials: CredentialHosts<'a>,
 }
 
 /// What is told of a rule: a few words for its line, whether they call for a look, and each thing
@@ -92,7 +92,7 @@ pub(super) fn of_a_task(rule: &Rule) -> Told {
         list: List::Allow,
         reader: Reader::Task,
         policy: None,
-        secrets: &[],
+        credentials: CredentialHosts::of(&[]),
     };
     reading.told(rule)
 }
@@ -115,7 +115,7 @@ pub(super) fn describe(args: &Listed) -> Result<Vec<Json>, Response> {
             NetworkPolicy::Allowlist(policy) => Some(policy),
             _ => None,
         },
-        secrets: &layers.secrets,
+        credentials: CredentialHosts::of(&layers.secrets),
     };
     let named = args
         .rules
@@ -174,7 +174,7 @@ impl Reading<'_> {
         facts.push(("Connection", self.connection(rule)));
         if self.list == List::Allow {
             let reserved = (self.policy).and_then(|policy| config::reservation_of(policy, rule));
-            let (_, traits) = config::rule_traits(rule, reserved, self.secrets);
+            let (_, traits) = config::rule_traits(rule, reserved, &self.credentials);
             if !traits.is_empty() {
                 facts.push(("Worth a look", traits.join(", ")));
             }

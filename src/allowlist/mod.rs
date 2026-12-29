@@ -297,6 +297,20 @@ impl Methods {
         }
     }
 
+    /// Whether an **allow** with this method set admits every verb one with `other` does, as
+    /// [`Self::admits`] reads the two.
+    pub(crate) fn take_in(&self, other: &Methods) -> bool {
+        let every = |set: &Methods| match set {
+            Methods::Unspecified | Methods::Any => true,
+            Methods::Only(ms) => ms.iter().any(|m| m == "*"),
+        };
+        let named: &[String] = match other {
+            Methods::Only(ms) => ms,
+            Methods::Unspecified | Methods::Any => &[],
+        };
+        (every(self) || !every(other)) && named.iter().all(|m| self.admits(m))
+    }
+
     /// Whether a **deny** with this method set refuses some verb an allow with `allowed` admits.
     fn refuses_some_of(&self, allowed: &Methods) -> bool {
         match self {

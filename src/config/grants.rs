@@ -18,7 +18,8 @@ use std::hash::Hash;
 use super::manage::notes_beyond;
 use super::{GuiPolicy, NetworkPolicy, Resolved};
 use crate::allowlist::{
-    DefaultAction, EgressPolicy, Layer, Ports, Reservation, Rule, RuleIdentity, RuleKind,
+    DefaultAction, EgressPolicy, KindIdentity, Layer, Ports, Reservation, Rule, RuleIdentity,
+    RuleKind,
 };
 use crate::proc_policy::{ProcMode, ProcPolicy};
 use crate::sandbox::{AddrRefusal, ip_refusal};
@@ -191,6 +192,7 @@ pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
     let baseline: HashSet<(&'static str, String, Risk, String)> = out.iter().map(told).collect();
     let ((was_alone, was_apps, _), (now_alone, now_apps, _)) =
         (before.taken_apart(), after.taken_apart());
+    let listed = ListedRules::of(&was_alone, &now_alone);
     for (name, app) in &now_apps {
         let old = was_apps.get(name);
         let mut was = was_alone.clone();
@@ -203,6 +205,7 @@ pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
         let folded = Folded {
             app: name,
             onto: (&was_alone, &now_alone),
+            listed: &listed,
         };
         delta(&was, &now, Some(&folded), &mut own);
         app_grants(name, old, app, &mut own);
@@ -350,6 +353,108 @@ fn first_by<'a, T, K: Eq + Hash>(
 struct Folded<'a> {
     app: &'a String,
     onto: (&'a Resolved, &'a Resolved),
+    /// The `allow` rules the baseline's own grants name.
+    listed: &'a ListedRules<'a>,
+}
+
+/// The hosts credentials are injected for, to tell which rules reach one.
+pub(crate) struct CredentialHosts<'a> {
+    named: HashSet<&'a str>,
+    /// Each of them and every domain above it, which a `*.domain` rule reaches it from.
+    under: HashSet<&'a str>,
+}
+
+impl<'a> CredentialHosts<'a> {
+    pub(crate) fn of(secrets: &'a [super::HeaderSecret]) -> Self {
+        let hosts = secrets
+            .iter()
+            .filter_map(|secret| secret.to.concrete_host());
+        let named: HashSet<&str> = hosts.collect();
+        let above = |host: &'a str| host.match_indices('.').map(|(dot, _)| &host[dot + 1..]);
+        let under = named.iter().flat_map(|&host| above(host).chain([host]));
+        CredentialHosts {
+            under: under.collect(),
+            named,
+        }
+    }
+
+    /// Whether `rule` reaches one of them by name: names it, or is a `*.domain` it falls under.
+    fn reached_by(&self, rule: &Rule) -> bool {
+        match &rule.kind {
+            RuleKind::Host(host, _) | RuleKind::Url { host, .. } => {
+                self.named.contains(host.as_str())
+            }
+            RuleKind::Subdomain(domain, _) => self.under.contains(domain.as_str()),
+            RuleKind::Ip(..) | RuleKind::Regex { .. } => false,
+        }
+    }
+}
+
+/// An `allow` rule one policy holds and the one before it did not, as the review weighs it.
+struct OpenedRule<'a> {
+    rule: &'a Rule,
+    risk: Risk,
+    why: String,
+}
+
+/// The `allow` rules of `after` that `before` did not hold, less the built-in self-equip set, which
+/// is every policy's.
+fn opened_rules<'a>(
+    before: Option<&'a EgressPolicy>,
+    after: &'a EgressPolicy,
+    secrets: &'a [super::HeaderSecret],
+) -> impl Iterator<Item = OpenedRule<'a>> + use<'a> {
+    let had = before.map(EgressPolicy::allow_rules).unwrap_or_default();
+    let reserved = first_by(after.reserved(), |r| r.rule().kind.identity());
+    let credentials = CredentialHosts::of(secrets);
+    rules_absent_from(after.allow_rules(), had)
+        .filter(|rule| !rule.builtin)
+        .map(move |rule| {
+            let reserved = reserved.get(&rule.kind.identity()).copied();
+            let (risk, why) = rule_traits(rule, reserved, &credentials);
+            let why = why.join(", ");
+            OpenedRule { rule, risk, why }
+        })
+}
+
+/// The `allow` rules the grants of the baseline name, for an app that inherits one to be told from
+/// an app that opens one.
+///
+/// An app is launched with every baseline rule that names no verb narrowed to its own
+/// `default_methods`, so the rule it holds is another rule, and one the baseline's line already
+/// grants more than.
+struct ListedRules<'a>(HashMap<(KindIdentity<'a>, Layer), Vec<OpenedRule<'a>>>);
+
+impl<'a> ListedRules<'a> {
+    fn of(before: &'a Resolved, after: &'a Resolved) -> Self {
+        let mut listed: HashMap<_, Vec<_>> = HashMap::new();
+        if let Some((was, now)) = compared_policies(&before.network, &after.network) {
+            for opened in opened_rules(was, now, &after.secrets) {
+                let destination = Self::destination(opened.rule);
+                listed.entry(destination).or_default().push(opened);
+            }
+        }
+        ListedRules(listed)
+    }
+
+    /// What `rule` opens, whatever the verbs: a destination, on one plane.
+    fn destination(rule: &Rule) -> (KindIdentity<'_>, Layer) {
+        (rule.kind.identity(), rule.layer)
+    }
+
+    /// Whether a line of the baseline says what the one of `opened` would: the same destination on
+    /// the same plane, for every verb it admits, with the same mark and the same reasons. A rule
+    /// the baseline holds and does not name is not one of them, and neither is one that weighs
+    /// more under the app, whose credentials or reservations are its own.
+    fn say(&self, opened: &OpenedRule) -> bool {
+        let destination = Self::destination(opened.rule);
+        self.0.get(&destination).is_some_and(|listed| {
+            listed.iter().any(|line| {
+                line.rule.methods.take_in(&opened.rule.methods)
+                    && (line.risk, &line.why) == (opened.risk, &opened.why)
+            })
+        })
+    }
 }
 
 /// The grants of one resolution over another, field by field.
@@ -573,8 +678,7 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
         );
     }
 
-    let onto = folded.map(|Folded { onto, .. }| (&onto.0.network, &onto.1.network));
-    network_grants(&before.network, network, onto, secrets, &mut push);
+    network_grants(&before.network, network, folded, secrets, &mut push);
 
     if !*egress_stats && before.egress_stats {
         push(
@@ -892,12 +996,11 @@ pub(crate) fn sort_grants(grants: &mut Vec<Grant>) {
 }
 
 /// The grants of one network posture over another. Only a widening is a grant: moving to
-/// `isolated`, or off `shared`, takes reach away. `onto` is the postures of the two baselines, for
-/// an app ([`Folded`]).
+/// `isolated`, or off `shared`, takes reach away.
 fn network_grants(
     before: &NetworkPolicy,
     after: &NetworkPolicy,
-    onto: Option<(&NetworkPolicy, &NetworkPolicy)>,
+    folded: Option<&Folded>,
     secrets: &[super::HeaderSecret],
     push: &mut impl FnMut(&'static str, String, Risk, &str),
 ) {
@@ -926,28 +1029,34 @@ fn network_grants(
                     ),
                 );
             }
-            policy_grants(None, now, None, secrets, push)
         }
-        (NetworkPolicy::Allowlist(was), NetworkPolicy::Allowlist(now)) => {
-            let onto = match onto {
-                Some((NetworkPolicy::Allowlist(was), NetworkPolicy::Allowlist(now))) => {
-                    Some((&**was, &**now))
-                }
-                _ => None,
-            };
-            policy_grants(Some(was), now, onto, secrets, push)
-        }
+        (NetworkPolicy::Allowlist(_), NetworkPolicy::Allowlist(_)) => {}
+    }
+    if let Some((was, now)) = compared_policies(before, after) {
+        policy_grants(was, now, folded, secrets, push);
+    }
+}
+
+/// The two egress policies the grants of one posture over another are read off, the first `None`
+/// where there was no egress at all; or `None` where a posture that filters nothing says it all.
+fn compared_policies<'a>(
+    before: &'a NetworkPolicy,
+    after: &'a NetworkPolicy,
+) -> Option<(Option<&'a EgressPolicy>, &'a EgressPolicy)> {
+    match (before, after) {
+        (NetworkPolicy::Isolated, NetworkPolicy::Allowlist(now)) => Some((None, now)),
+        (NetworkPolicy::Allowlist(was), NetworkPolicy::Allowlist(now)) => Some((Some(was), now)),
+        _ => None,
     }
 }
 
 /// The grants of one egress policy over another (`None`: over no egress at all). The built-in
 /// self-equip set is every policy's, so its rules are not listed: it is something an approval
-/// grants only over no egress at all, which [`network_grants`] says in one line. `onto` is the
-/// policies of the two baselines, for an app that has one over each ([`Folded`]).
+/// grants only over no egress at all, which [`network_grants`] says in one line.
 fn policy_grants(
     before: Option<&EgressPolicy>,
     after: &EgressPolicy,
-    onto: Option<(&EgressPolicy, &EgressPolicy)>,
+    folded: Option<&Folded>,
     secrets: &[super::HeaderSecret],
     push: &mut impl FnMut(&'static str, String, Risk, &str),
 ) {
@@ -960,17 +1069,13 @@ fn policy_grants(
             "everything not denied is reachable",
         );
     }
-    let none = EgressPolicy::default();
-    let had = before.unwrap_or(&none);
-    let reserved = first_by(after.reserved(), |r| r.rule().kind.identity());
-    for rule in rules_absent_from(after.allow_rules(), had.allow_rules()) {
-        if rule.builtin {
-            continue;
-        }
-        let (risk, why) = rule_traits(rule, reserved.get(&rule.kind.identity()).copied(), secrets);
-        push("network", format!("allow {rule}"), risk, &why.join(", "));
+    let said = |opened: &OpenedRule| folded.is_some_and(|folded| folded.listed.say(opened));
+    for opened in opened_rules(before, after, secrets).filter(|opened| !said(opened)) {
+        let what = format!("allow {}", opened.rule);
+        push("network", what, opened.risk, &opened.why);
     }
-    for setting in after.settings_opened_from(had) {
+    let none = EgressPolicy::default();
+    for setting in after.settings_opened_from(before.unwrap_or(&none)) {
         let risk = if setting.widens {
             Risk::Notable
         } else {
@@ -987,9 +1092,15 @@ fn policy_grants(
                 "a refusal is lifted",
             );
         }
-        if onto.is_some_and(|(was, now)| reserve_alike(was, before) && reserve_alike(now, after)) {
+        let baselines = folded
+            .and_then(|Folded { onto, .. }| compared_policies(&onto.0.network, &onto.1.network));
+        if let Some((Some(was), now)) = baselines
+            && reserve_alike(was, before)
+            && reserve_alike(now, after)
+        {
             return;
         }
+        let reserved = first_by(after.reserved(), |r| r.rule().kind.identity());
         // What still reaches a destination once its reservation is lifted: a posture that does not
         // refuse by default (`allow` admits it, `ask` lets a person admit any program), or an
         // `allow` rule, the built-in self-equip set's included, reaching some of it for any verb,
@@ -1113,9 +1224,9 @@ pub(crate) fn reservation_of<'a>(policy: &'a EgressPolicy, rule: &Rule) -> Optio
 pub(crate) fn rule_traits(
     rule: &Rule,
     reserved: Option<&Reservation>,
-    secrets: &[super::HeaderSecret],
+    credentials: &CredentialHosts,
 ) -> (Risk, Vec<String>) {
-    let (risk, traits) = rule_risk(rule, secrets);
+    let (risk, traits) = rule_risk(rule, credentials);
     let only = reserved.map(|r| format!("only for {}", r.by().join(", ")));
     let why = traits.into_iter().map(str::to_string).chain(only);
     (risk, why.collect())
@@ -1124,17 +1235,13 @@ pub(crate) fn rule_traits(
 /// The risk of one newly allowed egress rule and every trait that earns it, most serious first: a
 /// rule can be a raw splice to a private address on a database port, and a reviewer reading only
 /// the first would not know the other two.
-fn rule_risk(rule: &Rule, secrets: &[super::HeaderSecret]) -> (Risk, Vec<&'static str>) {
+fn rule_risk(rule: &Rule, credentials: &CredentialHosts) -> (Risk, Vec<&'static str>) {
     let mut traits: Vec<(Risk, &'static str)> = Vec::new();
     let every_host = rule.opens_every_host();
     if every_host {
         traits.push((Risk::High, "matches every host"));
     }
-    if secrets
-        .iter()
-        .filter_map(|s| s.to.concrete_host())
-        .any(|host| reaches(rule, host))
-    {
+    if credentials.reached_by(rule) {
         traits.push((Risk::High, "widens what an injected credential can do"));
     }
     match rule.layer {
@@ -1173,15 +1280,6 @@ fn rule_risk(rule: &Rule, secrets: &[super::HeaderSecret]) -> (Risk, Vec<&'stati
         .min()
         .unwrap_or(Risk::Info);
     (risk, traits.into_iter().map(|(_, why)| why).collect())
-}
-
-/// Whether `rule` reaches `host` by name: names it, or is a `*.domain` it falls under.
-fn reaches(rule: &Rule, host: &str) -> bool {
-    match &rule.kind {
-        RuleKind::Host(h, _) | RuleKind::Url { host: h, .. } => h == host,
-        RuleKind::Subdomain(domain, _) => host == domain || host.ends_with(&format!(".{domain}")),
-        RuleKind::Ip(..) | RuleKind::Regex { .. } => false,
-    }
 }
 
 /// Whether a port set admits any port past [`EPHEMERAL_FROM`] or any of [`SERVICE_PORTS`].
@@ -2504,6 +2602,138 @@ mod tests {
             let widened = "widens what an injected credential can do";
             let expected = [(Some("x"), Risk::High, widened), (None, Risk::Info, "")];
             assert_eq!(named, expected, "{rule}");
+        }
+    }
+
+    /// The rules the baseline's lines name are not named again under an app that inherits them,
+    /// though its `default_methods` makes other rules of them. One is named under the app where it
+    /// is more than its line of the baseline: for a verb that line does not grant, on another
+    /// plane, to a destination a credential of the app goes to or a reservation of the app opens
+    /// to some, and where the baseline has no line for it, holding it already.
+    #[test]
+    fn an_app_repeats_no_rule_a_line_of_the_baseline_says() {
+        let app = |body: &str| format!("[app.x]\ncmd = [\"x\"]\n{body}");
+        let network = |allow: &str| format!("[network]\nmode = \"deny\"\nallow = [{allow}]\n");
+        let own = |allow: &str| format!("network.mode = \"deny\"\nnetwork.allow = [{allow}]\n");
+        let secret = "[app.x.secret.\"h.test\"]\nfrom = \"env://K\"\nheader = \"X-Key\"\n\
+                      type = \"raw\"\n";
+        let (none, held) = (network("\"a.test\""), network("\"a.test\", \"h.test\""));
+        let widened = "widens what an injected credential can do";
+        let verbs = "network.default_methods = [\"*\"]\n";
+        type Named<'a> = &'a [(bool, &'a str, &'a str)];
+        let cases: [(String, String, Named); 9] = [
+            (
+                none.clone() + &app(""),
+                network("\"a.test\", \"h.test\", \"*.w.test\", \"h.test/p\"") + &app(""),
+                &[
+                    (false, "*.w.test", "every subdomain"),
+                    (false, "h.test", ""),
+                    (false, "h.test/p", ""),
+                ],
+            ),
+            (
+                none.clone() + &app(secret),
+                held.clone() + &app(secret),
+                &[(true, "{GET,HEAD} h.test", widened), (false, "h.test", "")],
+            ),
+            (
+                held.clone() + &app(""),
+                held.clone() + &app(verbs),
+                &[(true, "a.test", ""), (true, "h.test", "")],
+            ),
+            (
+                none.clone() + &app(&own("")),
+                network("\"a.test\", \"{GET} h.test\"") + &app(&own("\"{GET,POST} h.test\"")),
+                &[(false, "{GET} h.test", ""), (true, "{GET,POST} h.test", "")],
+            ),
+            (
+                none.clone() + &app(&own("")),
+                held.clone() + &app(&own("\"{GET,WS} h.test\"")),
+                &[(false, "h.test", ""), (true, "{GET,WS} h.test", "")],
+            ),
+            (
+                none.clone() + &app(&own("")),
+                held.clone() + &app(&own("\"tcp://h.test:443\"")),
+                &[
+                    (true, "tcp://h.test:443", "raw TCP, not inspected"),
+                    (false, "h.test", ""),
+                ],
+            ),
+            (
+                none.clone() + &app(&own("")),
+                held.clone()
+                    + &app(&own(""))
+                    + "[app.x.network.reserve.\"h.test\"]\nby = [\"curl\"]\n",
+                &[
+                    (false, "h.test", ""),
+                    (true, "{GET,HEAD} h.test", "only for curl"),
+                ],
+            ),
+            (
+                none.clone() + &app(&own("")),
+                network("\"a.test\"")
+                    + "[network.reserve.\"h.test\"]\nby = [\"curl\"]\n"
+                    + &app(&own("\"{GET} h.test\"")),
+                &[
+                    (false, "h.test", "only for curl"),
+                    (true, "{GET} h.test", ""),
+                ],
+            ),
+            (
+                app(""),
+                held.clone() + &app(""),
+                &[(false, "a.test", ""), (false, "h.test", "")],
+            ),
+        ];
+        for (at, (before, after, expected)) in cases.into_iter().enumerate() {
+            let got = over(&before, &after);
+            let mut named: Vec<(bool, String, &str)> = (got.iter())
+                .filter_map(|g| {
+                    let rule = g.what.strip_prefix("allow ")?.replace("https://", "");
+                    Some((g.app.is_some(), rule, g.why.as_str()))
+                })
+                .collect();
+            let mut expected: Vec<(bool, String, &str)> = (expected.iter())
+                .map(|(app, rule, why)| (*app, rule.to_string(), *why))
+                .collect();
+            named.sort();
+            expected.sort();
+            assert_eq!(named, expected, "case {at}");
+        }
+    }
+
+    /// Which rules reach a host a credential goes to: the ones that name it, and every `*.domain`
+    /// it falls under, on a whole label.
+    #[test]
+    fn a_rule_reaches_a_credential_by_its_host_or_a_domain_above_it() {
+        let text = |host: &str| {
+            format!("[secret.\"{host}\"]\nfrom = \"env://K\"\nheader = \"X-Key\"\ntype = \"raw\"\n")
+        };
+        let secrets =
+            resolved(&(text("a.b.test") + &text("c.test/p")), TrustState::Trusted).secrets;
+        let hosts = CredentialHosts::of(&secrets);
+        let reached = |rule: &str| hosts.reached_by(&crate::allowlist::classify(rule).unwrap());
+        for rule in [
+            "a.b.test",
+            "a.b.test/x",
+            "tcp://a.b.test:22",
+            "*.a.b.test",
+            "*.b.test",
+            "*.test",
+            "c.test",
+            "*.c.test",
+        ] {
+            assert!(reached(rule), "{rule}");
+        }
+        for rule in [
+            "b.test",
+            "x.a.b.test",
+            "*.x.a.b.test",
+            "*.est",
+            "*.x.test",
+            "192.0.2.1",
+        ] {
+            assert!(!reached(rule), "{rule}");
         }
     }
 
