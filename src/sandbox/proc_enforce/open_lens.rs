@@ -610,12 +610,11 @@ pub(super) fn open_is_refused(
     // any other backing store that can stall, and this read is on the one thread every other open in
     // the cage is queued behind — the same failure shape the `O_PATH` probe closes for a FIFO, left
     // open here because bounding it needs a reader that can be abandoned rather than a ceiling.
-    let mut buf = Vec::with_capacity(policy.max_scan().min(meta.len() as usize + 1));
-    if let Err(e) = file
-        .by_ref()
-        .take(policy.max_scan() as u64)
-        .read_to_end(&mut buf)
-    {
+    //
+    // One byte past the ceiling, which is what tells a file that goes on from one that ends there.
+    let most = (policy.max_scan() as u64).saturating_add(1);
+    let mut buf = Vec::with_capacity(most.min(meta.len().saturating_add(1)) as usize);
+    if let Err(e) = file.by_ref().take(most).read_to_end(&mut buf) {
         return OpenOutcome::unexamined(path, &e);
     }
     let verdict = policy.verdict(&buf);

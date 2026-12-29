@@ -1914,6 +1914,49 @@ fn a_rewrite_that_restores_the_modification_time_is_scanned_again() {
     );
 }
 
+/// A file longer than the scan reads is judged on its start, and the report that says so is owed
+/// where the file came back clean: one that stops exactly at the ceiling was read whole.
+#[test]
+fn a_file_longer_than_the_scan_reads_is_reported() {
+    const CEILING: usize = 64;
+    let dir = TmpDir::new();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let lens = |ceiling: usize| {
+        let policy =
+            crate::open_policy::OpenPolicy::compile(&["sk-[A-Z]{12}".to_string()], ceiling);
+        OpenLens::new(ContentScan::new(policy.unwrap().unwrap(), root.clone()))
+    };
+    let padded = |before: usize| format!("{}sk-ABCDEFGHIJKL", ".".repeat(before));
+    let truncated = Some(super::open_lens::Uncovered::Truncated);
+    for (name, ceiling, content, refused, uncovered) in [
+        ("whole", CEILING, ".".repeat(CEILING), false, None),
+        (
+            "longer",
+            CEILING,
+            ".".repeat(CEILING + 1),
+            false,
+            Some(truncated),
+        ),
+        ("past", CEILING, padded(CEILING), false, Some(truncated)),
+        (
+            "before",
+            CEILING,
+            padded(0) + &padded(CEILING),
+            true,
+            Some(None),
+        ),
+        // The most a configuration can ask for.
+        ("unbounded", usize::MAX, padded(CEILING), true, Some(None)),
+    ] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, content).unwrap();
+        let path = file.to_str().unwrap();
+        let outcome = open_is_refused(&lens(ceiling), std::process::id(), libc::AT_FDCWD, path);
+        assert_eq!(outcome.refused, refused, "{name}");
+        assert_eq!(outcome.report.map(|r| r.uncovered), uncovered, "{name}");
+    }
+}
+
 /// The refusal a person reads is composed from the name the **cage** wrote, and a Linux path may
 /// carry a newline or an escape sequence. Both `diag::warn` sites in the open path put that name
 /// on a line that reaches the operator's terminal and the session log `sbx logs` reads, so an
