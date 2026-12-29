@@ -18126,6 +18126,80 @@ fn a_reservation_of_a_destination_already_allowed_lists_it_once() {
     assert_eq!(rules(&replaced), ["https://a.example.com"]);
 }
 
+/// Which keys of one table name a destination an earlier one reserves, whatever the plane each is
+/// written for, and which only look alike: another port, or what is below a domain beside the domain
+/// itself. Each is told once with the key it repeats, and the first of them holds.
+#[test]
+fn a_destination_two_keys_of_a_table_name_is_refused_under_the_second() {
+    let (groups, _) = make_groups(&[("g", &["a.test", "b.test", "c.test"])]);
+    let first = |key: &str| format!("it names the destination `{key}` already reserves");
+    for (keys, holds, repeats) in [
+        ("a.test tcp://a.test:443", "https://a.test", "a.test"),
+        ("a.test http://a.test:443", "https://a.test", "a.test"),
+        (
+            "10.0.0.1 tcp://10.0.0.1:443",
+            "https://10.0.0.1",
+            "10.0.0.1",
+        ),
+        (
+            "*.a.test tcp://*.a.test:443",
+            "https://*.a.test",
+            "*.a.test",
+        ),
+        (
+            "@g tcp://b.test:443",
+            "https://a.test https://b.test https://c.test",
+            "@g",
+        ),
+        ("*.a.test a.test", "https://*.a.test https://a.test", ""),
+        (
+            "a.test tcp://a.test:22",
+            "https://a.test tcp://a.test:22",
+            "",
+        ),
+    ] {
+        let table = |key: &str| format!("[reserve.\"{key}\"]\nby = [\"git\"]\n");
+        let tables: String = keys.split(' ').map(table).collect();
+        let (p, _, said) = reserve_policy(&format!("mode = \"deny\"\n{tables}"), &groups);
+        let held = p.reserved().iter().map(|held| held.rule().to_string());
+        assert_eq!(held.collect::<Vec<_>>().join(" "), holds, "{keys}");
+        let (_, second) = keys.split_once(' ').expect("two keys");
+        let second = format!("ignoring reserve entry `{second}` — {}", first(repeats));
+        let told = said.iter().filter(|said| said.contains(&second)).count();
+        let expected = usize::from(!repeats.is_empty());
+        assert_eq!((said.len(), told), (expected, expected), "{keys}: {said:?}");
+    }
+}
+
+/// A group is as long as the user made it, and a table may reserve it whole, allow it whole too, and
+/// name it twice: its rules are looked up among the others, each is opened once, and one group that
+/// repeats another says so once and not once for each of its rules.
+#[test]
+fn a_long_group_is_reserved_in_a_time_that_follows_it() {
+    const LONG: usize = 20_000;
+    let entry = |n: usize| crate::allowlist::classify(&format!("h{n}.test")).expect("a rule");
+    let group = |rules: Vec<_>| NetGroup { rules, dropped: 0 };
+    let groups = NetGroups::from([
+        ("g".to_string(), group((0..LONG).map(entry).collect())),
+        ("h".to_string(), group((0..LONG).rev().map(entry).collect())),
+    ]);
+    let ((p, _, refusals), spent) = crate::testutil::time_of_this_thread(|| {
+        reserve_policy(
+            "mode = \"deny\"\nallow = [\"@g\"]\n[reserve.\"@g\"]\nby = [\"git\"]\n\
+             [reserve.\"@h\"]\nby = [\"gh\"]\n",
+            &groups,
+        )
+    });
+    assert!(spent < std::time::Duration::from_secs(3), "{spent:?}");
+    assert_eq!((p.allow_rules().len(), p.reserved().len()), (LONG, LONG));
+    assert!(p.reserved().iter().all(|held| held.by() == ["git"]));
+    let [said] = &refusals[..] else {
+        panic!("{} refusals", refusals.len());
+    };
+    let what = "ignoring reserve entry `@h` — it names the destination `@g` already reserves";
+    assert!(said.contains(what), "{said}");
+}
+
 /// One destination holds one reservation: two spellings of it in one table are refused, and a
 /// mode-less overlay reserving it again replaces the layer below's rather than adding to it.
 #[test]

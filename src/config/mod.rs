@@ -130,7 +130,7 @@ use schema::{
     RawHostSecrets, RawInlineFlake, RawSecretDefaults, RawTask, RawTaskDefaults, RawTaskParam,
     RawTaskSecret, RawTaskSection, SecretFrom,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -5571,9 +5571,10 @@ fn parse_reservations(
     raw: BTreeMap<String, schema::RawReserve>,
     groups: &NetGroups,
 ) -> Vec<crate::allowlist::Reservation> {
-    let mut reserved: Vec<(String, crate::allowlist::Reservation)> = Vec::new();
-    for (entry, table) in raw {
-        let shown = crate::diag::visible(&entry);
+    let mut keys: Vec<(String, String)> = Vec::new();
+    let mut reserved: Vec<(usize, crate::allowlist::Reservation)> = Vec::new();
+    let mut reasons: Vec<(usize, String)> = Vec::new();
+    for (at, (entry, table)) in raw.into_iter().enumerate() {
         let bundle = folded.bundle(load::Folded::Reserve, &entry);
         let origin = load::entry_source(source_label, bundle);
         // A bundle writes its reservations at its top level, an app or a layer under `[network]`.
@@ -5582,9 +5583,9 @@ fn parse_reservations(
             None => "network.reserve",
         };
         warn_unknown_reserve_keys(warnings, &origin, under, &entry, &table);
-        let mut reasons = Vec::new();
+        keys.push((origin.into_owned(), crate::diag::visible(&entry)));
         match reservation_by(&table) {
-            Err(reason) => reasons.push(reason),
+            Err(reason) => reasons.push((at, reason)),
             Ok(by) => {
                 // Classified on its own so that each rule an `@group` expands to carries this `by`.
                 // A key that does not classify is refused there, under the `reserve` slot.
@@ -5594,39 +5595,49 @@ fn parse_reservations(
                     source_label,
                     folded,
                     Slot::Reserve,
-                    vec![entry.clone()],
+                    vec![entry],
                     groups,
                 );
                 for rule in rules {
                     match crate::allowlist::Reservation::new(rule, by.clone()) {
-                        Ok(reservation) => match reserved
-                            .iter()
-                            .find(|(_, earlier)| earlier.rule().kind == reservation.rule().kind)
-                        {
-                            Some((earlier, _)) => reasons.push(format!(
-                                "it names the destination `{}` already reserves; write the \
-                                 destination once",
-                                crate::diag::visible(earlier)
-                            )),
-                            None => reserved.push((entry.clone(), reservation)),
-                        },
-                        Err(reason) => reasons.push(reason),
+                        Ok(reservation) => reserved.push((at, reservation)),
+                        Err(reason) => reasons.push((at, reason)),
                     }
                 }
             }
         }
-        for reason in reasons {
-            let said = format!(
-                "{origin}: ignoring reserve entry `{shown}` — {reason} (a launch stops rather \
-                 than leave it open to every program)"
-            );
-            refusals.push(said.clone());
-            warnings.push(said);
+    }
+
+    // Looked up by destination: a group reserved whole is as long as the user made it.
+    let mut first: HashMap<crate::allowlist::KindIdentity, usize> = HashMap::new();
+    let mut again: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut stands = Vec::with_capacity(reserved.len());
+    for (n, (at, held)) in reserved.iter().enumerate() {
+        let one = *first.entry(held.rule().kind.identity()).or_insert(n);
+        stands.push(one == n);
+        if one != n {
+            again.insert((*at, reserved[one].0));
         }
     }
-    reserved
-        .into_iter()
-        .map(|(_, reservation)| reservation)
+    reasons.extend(again.into_iter().map(|(at, earlier)| {
+        let earlier = &keys[earlier].1;
+        let reason = format!(
+            "it names the destination `{earlier}` already reserves; write the destination once"
+        );
+        (at, reason)
+    }));
+    reasons.sort_by_key(|(at, _)| *at);
+    for (at, reason) in reasons {
+        let (origin, shown) = &keys[at];
+        let said = format!(
+            "{origin}: ignoring reserve entry `{shown}` — {reason} (a launch stops rather \
+             than leave it open to every program)"
+        );
+        refusals.push(said.clone());
+        warnings.push(said);
+    }
+    let kept = reserved.into_iter().zip(stands);
+    kept.filter_map(|((_, held), stands)| stands.then_some(held))
         .collect()
 }
 

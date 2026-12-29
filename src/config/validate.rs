@@ -1414,10 +1414,13 @@ pub(super) fn validate_network_table(
         NetworkPolicy::Allowlist(below) if amends_below => below.allow_rules(),
         _ => &[],
     };
-    for rule in reserved.iter().map(|r| r.rule()) {
-        if !allow.contains(rule) && !below.contains(rule) {
-            allow.push(rule.clone());
-        }
+    if !reserved.is_empty() {
+        let opened = allow.iter().chain(below).map(Rule::identity);
+        let opened: std::collections::HashSet<_> = opened.collect();
+        let more = reserved.iter().map(|r| r.rule());
+        let more = more.filter(|rule| !opened.contains(&rule.identity()));
+        let more: Vec<Rule> = more.cloned().collect();
+        allow.extend(more);
     }
     let deny = classify_entries(
         warnings,
