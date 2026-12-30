@@ -423,13 +423,14 @@ fn render_net_rules(
         } else {
             tag
         };
-        // Sanitised on the way out, not on the way in: the classifier refuses a control byte in a
+        // Escaped on the way out, not on the way in: the classifier refuses a control byte in a
         // rule, which is where that fact belongs, but this listing renders whatever a config file
         // holds and a file is not re-classified when it is read. A newline would put a rule on two
         // lines here and an escape sequence would repaint the rows around it, so the render does
-        // not rest on the writer's gate. The comparison that built `tag` above is on the declared
-        // text, because that is a decision rather than a rendering.
-        let text = crate::sandbox::sanitize(&rule.rule);
+        // not rest on the writer's gate. A character that reorders the line is shown for what it
+        // is, as `sbx config show` and a review show it. The comparison that built `tag` above is
+        // on the declared text, because that is a decision rather than a rendering.
+        let text = diag::visible(&rule.rule);
         match rule.kind {
             NetRuleKind::Allow => {
                 let _ = writeln!(o, "  {ok}allow{r} {n}{text}{r}  {dim}({tag}){r}");
@@ -730,8 +731,8 @@ fn render_inject(
     if !loaded.is_empty() {
         // The grammar that admitted the rule refuses a control byte but not a character that
         // reorders a line (U+202E), which a `re:` pattern may carry; standard output writes text as
-        // given, so the rule is rendered through the one sanitiser, as the listing renders it.
-        let rule = crate::sandbox::sanitize(rule);
+        // given, so the rule is written as the listing writes it.
+        let rule = diag::visible(rule);
         let time = held_for(held);
         let _ = writeln!(
             o,
@@ -1322,7 +1323,7 @@ mod tests {
         assert!(render_net_rules("deny", "", &[], 3, &p).contains("no rules match the filter"));
     }
 
-    /// A rule's text reaches the terminal through this listing, so it is sanitised on the way out.
+    /// A rule's text reaches the terminal through this listing, so it is escaped on the way out.
     ///
     /// The classifier refuses a control byte in a rule, which is where the fact belongs. This
     /// listing renders whatever a config file holds, and a file written by hand, by another tool
@@ -1336,7 +1337,7 @@ mod tests {
         let rules = [NetRuleView {
             kind: NetRuleKind::Allow,
             source: RuleSourceView::Config,
-            rule: "ctl.test/a\nb\u{1b}[31m".into(),
+            rule: "ctl.test/a\nb\u{1b}[31m\u{202e}".into(),
             group: None,
             catch_all: false,
             left: None,
@@ -1350,8 +1351,8 @@ mod tests {
             "no control byte may reach the terminal: {out:?}"
         );
         assert!(
-            out.contains("allow ctl.test/a b [31m  (config)"),
-            "the rule is still shown, with each control byte replaced: {out:?}"
+            out.contains(r"allow ctl.test/a\x0ab\x1b[31m\u{202e}  (config)"),
+            "the rule is still shown, each of these written for what it is: {out:?}"
         );
         assert_eq!(
             out.lines().filter(|l| l.contains("ctl.test")).count(),
@@ -1380,7 +1381,7 @@ mod tests {
         );
         assert!(!out.contains('\u{202e}'), "{out:?}");
         assert!(
-            out.starts_with("loaded allow rule `re:^https://a b` into 1 live session(s):"),
+            out.starts_with(r"loaded allow rule `re:^https://a\u{202e}b` into 1 live session(s):"),
             "{out:?}"
         );
     }

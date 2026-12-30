@@ -404,12 +404,12 @@ fn render_net_groups(
         for e in entries {
             // The entry is config text and reaches a terminal here. A name cannot carry a control
             // byte (the loader withholds a group whose name is not `[A-Za-z0-9._-]`), an entry can,
-            // so what is printed is cleaned: the entry by `sanitize`, as `warn_config` cleans the
-            // resolver's warning about it, and the reason by `diag::visible_lines`, which keeps a
-            // regex parser's caret drawing on its lines. The verdict is read off the entry as
-            // authored, as the resolver and `--json` read it: the cleaned text has its control
-            // characters turned to spaces and is cut short, so it can classify the other way.
-            let shown = crate::sandbox::sanitize(e);
+            // so what is printed is escaped: the entry by `diag::visible`, as `sbx net rules` shows
+            // the rule it makes, and the reason by `diag::visible_lines`, which keeps a regex
+            // parser's caret drawing on its lines. The verdict is read off the entry as authored,
+            // as the resolver and `--json` read it: the escaped text holds no control character, so
+            // it can classify the other way.
+            let shown = diag::visible(e);
             match net_group_entry_issue(e) {
                 None => {
                     let _ = writeln!(o, "  {shown}");
@@ -513,15 +513,15 @@ mod tests {
     }
 
     /// The flag beside an entry is the verdict the resolver and `--json` reach on the entry as
-    /// authored, not on the cleaned text the listing prints: that text has its control characters
-    /// turned to spaces and is cut short, and either can change how it classifies. What is printed
-    /// stays clean, the reason included, which quotes the authored entry back.
+    /// authored, not on the text the listing prints, whose characters that would alter a line are
+    /// written as escapes. What is printed holds none of them, the reason included, which quotes
+    /// the authored entry back.
     #[test]
     fn an_entry_is_flagged_as_the_resolver_reads_it_and_printed_clean() {
         use std::collections::BTreeMap;
-        // A tab the resolver refuses, which the cleaned text spells as a space it accepts.
+        // A tab, which the resolver refuses and a line may hold.
         let tab = "{GET}\thttps://tab.example".to_string();
-        // A valid regex longer than the cleaned text keeps: cut, its group is left open.
+        // A valid regex of any length is printed whole: cut, its group would be left open.
         let long = format!("re:^https://long\\.example/({})$", "a".repeat(600));
         // A malformed regex carrying a right-to-left override, which is no control character, so
         // the classifier gets past that check and quotes the pattern in its reason.
@@ -540,16 +540,23 @@ mod tests {
 
         let tab_line = out
             .lines()
-            .find(|l| l.starts_with("  {GET} https://tab.example"))
+            .find(|l| l.starts_with("  {GET}\thttps://tab.example"))
             .unwrap_or_else(|| panic!("the tab entry is listed:\n{out}"));
         assert!(tab_line.contains("control characters"), "{out}");
-        let long_line = format!("  {}", crate::sandbox::sanitize(&long));
+        let long_line = format!("  {long}");
         assert!(out.lines().any(|l| l == long_line), "{out}");
         assert!(out.contains("unclosed character class"), "{out}");
+        assert!(
+            out.lines()
+                .any(|l| l.starts_with("  re:^https://x\\u{202e}.example/[  (")),
+            "{out}"
+        );
         let stray: Vec<char> = out
             .chars()
             .filter(|&c| {
-                (c.is_control() && c != '\n') || diag::reorders(c) || diag::separates_lines(c)
+                (c.is_control() && !matches!(c, '\n' | '\t'))
+                    || diag::reorders(c)
+                    || diag::separates_lines(c)
             })
             .collect();
         assert!(stray.is_empty(), "{stray:?} reached the listing:\n{out}");
