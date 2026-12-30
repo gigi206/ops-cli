@@ -12011,6 +12011,33 @@ fn two_secrets_sharing_a_name_warn_and_both_survive() {
     assert!(w.contains("api.npmjs.org"), "and the second target: {w}");
 }
 
+/// Two credentials for one host take its name unless they are given one, so the warning tells them
+/// apart by the header each writes, and names the field that ends it.
+#[test]
+fn two_unnamed_secrets_of_one_host_are_told_apart_by_their_header() {
+    let mut a = raw_secret_from(vec!["env://A"]);
+    a.header = Some("Authorization".into());
+    let mut b = raw_secret_from(vec!["env://B"]);
+    b.header = Some("X-Tenant-Id".into());
+    let mut out = Vec::new();
+    let mut warnings = Vec::new();
+    for raw in [a, b] {
+        let secret = vhs("api.example.com", raw, &SecretDefaults::default()).unwrap();
+        upsert_secret(&mut out, &mut warnings, "global config", secret);
+    }
+    assert_eq!(out.len(), 2, "both credentials are kept");
+    let [warning] = &warnings[..] else {
+        panic!("the name clash warns once: {warnings:?}");
+    };
+    for told in [
+        "`Authorization` -> ",
+        "`X-Tenant-Id` -> ",
+        "a `name` of its own",
+    ] {
+        assert!(warning.contains(told), "{told}: {warning}");
+    }
+}
+
 /// Every message that heads a table by its name spells the header as TOML reads it: a name that is
 /// not a bare key is quoted, since `[exec.python3.14]` is a table `14` under `exec.python3`. A bare
 /// name is left as it is.

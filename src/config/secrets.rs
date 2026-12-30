@@ -223,12 +223,13 @@ pub(super) fn upsert_secret(
         None => {
             // Two credentials under one name are legal (the name is a label, not a key) but
             // ambiguous where the name is *rendered*: a redacted value prints `${name}`, so the
-            // reader could not tell which credential was withheld. Warn, naming both targets.
+            // reader could not tell which credential was withheld. Warn, naming both headers and
+            // targets: the two may differ by either alone.
             if let Some(clash) = out.iter().find(|s| s.name == secret.name) {
                 warnings.push(format!(
-                    "{source}: two secrets share the name `{}` ({} and {}) — a redacted value \
-                     names only the name, so give them distinct ones",
-                    secret.name, clash.to, secret.to
+                    "{source}: two secrets share the name `{}`, `{}` -> {} and `{}` -> {}: a \
+                     redacted value shows only the name, so give one of them a `name` of its own",
+                    secret.name, clash.header, clash.to, secret.header, secret.to
                 ));
             }
             out.push(secret);
