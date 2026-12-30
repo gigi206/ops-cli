@@ -3519,12 +3519,22 @@ mod tests {
         std::net::SocketAddr,
         rustls::pki_types::CertificateDer<'static>,
     ) {
-        use std::sync::atomic::Ordering;
-
         let ca = Arc::new(super::super::Ca::ephemeral().unwrap());
         let ca_der = ca.ca_cert_der();
         let mut cfg = super::super::ca::server_tls(ca);
         cfg.alpn_protocols = alpn;
+        (spawn_h2_upstream_under(cfg, conns, reply, trace), ca_der)
+    }
+
+    /// [`spawn_h2_upstream`] under a TLS configuration the test wrote.
+    fn spawn_h2_upstream_under(
+        cfg: rustls::ServerConfig,
+        conns: usize,
+        reply: UpstreamReply,
+        trace: Arc<H2Trace>,
+    ) -> std::net::SocketAddr {
+        use std::sync::atomic::Ordering;
+
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3554,7 +3564,7 @@ mod tests {
                 }
             });
         });
-        (addr, ca_der)
+        addr
     }
 
     /// A loopback HTTP/2 TLS upstream for one stream, which `answer` holds to do as it likes with:
@@ -5625,13 +5635,24 @@ mod tests {
         }
     }
 
+    /// The certificate a test upstream answers with.
+    #[derive(Clone, Copy)]
+    enum Presents {
+        /// The one for its name, by the authority the proxy trusts.
+        ItsOwn,
+        /// The one for its name, by an authority the proxy does not know.
+        AnUnknownAuthority,
+        /// One the trusted authority signed for another name.
+        AnotherName,
+    }
+
     /// One stream whose upstream cannot be opened, driven for real: what the client was told (status
     /// and reason token) and what was recorded (the log events, and the allow count). `alpn` is what
-    /// the test upstream offers, `trusted` whether the proxy trusts the CA that signed it, and
+    /// the test upstream offers, `presents` which certificate it answers with, and
     /// `listening` whether anything is behind the port at all.
     fn refused_upstream(
         alpn: Vec<Vec<u8>>,
-        trusted: bool,
+        presents: Presents,
         listening: bool,
     ) -> (
         StatusCode,
@@ -5643,9 +5664,16 @@ mod tests {
         let trace = Arc::new(H2Trace::default());
         let (port, upstream_ca) = match listening {
             true => {
-                let (addr, ca) =
-                    spawn_h2_upstream(1, alpn, UpstreamReply::grpc("PONG"), Arc::clone(&trace));
-                (addr.port(), ca)
+                let ca = super::super::Ca::ephemeral().unwrap();
+                let name = match presents {
+                    Presents::AnotherName => "other.test",
+                    Presents::ItsOwn | Presents::AnUnknownAuthority => "grpc.test",
+                };
+                let mut cfg = super::super::ca::server_tls_for(&ca, name);
+                cfg.alpn_protocols = alpn;
+                let reply = UpstreamReply::grpc("PONG");
+                let addr = spawn_h2_upstream_under(cfg, 1, reply, Arc::clone(&trace));
+                (addr.port(), ca.ca_cert_der())
             }
             // A port held only long enough to be sure nothing is behind it once released.
             false => {
@@ -5654,11 +5682,11 @@ mod tests {
                 (port, super::super::Ca::ephemeral().unwrap().ca_cert_der())
             }
         };
-        let trusted_ca = match trusted {
-            true => upstream_ca,
+        let trusted_ca = match presents {
+            Presents::ItsOwn | Presents::AnotherName => upstream_ca,
             // A different CA entirely: the upstream's certificate is real, just not one this
             // proxy has any reason to accept.
-            false => super::super::Ca::ephemeral().unwrap().ca_cert_der(),
+            Presents::AnUnknownAuthority => super::super::Ca::ephemeral().unwrap().ca_cert_der(),
         };
         let (ctx, stats, log, _dir) = relaying_ctx(trusted_ca);
 
@@ -5690,7 +5718,7 @@ mod tests {
     /// A stream that policy allowed but that never reached its host must leave a trace. It used to
     /// leave none: the allow is recorded only once the upstream is up, and these refusals answered
     /// the client without logging, so the one thing a reader could look for was absent. Each of the
-    /// four failures now surfaces exactly once, as an `error` carrying its own reason.
+    /// five failures now surfaces exactly once, as an `error` carrying its own reason.
     ///
     /// The two HTTP/2 ones are the reason this matters beyond bookkeeping. A peer that will not
     /// speak `h2` is a working, correctly certified server that simply does not do gRPC, and it can
@@ -5703,11 +5731,11 @@ mod tests {
         use crate::sandbox::control::LogVerdict;
         use std::sync::atomic::Ordering;
 
-        for (case, alpn, trusted, listening, expected, reached_tcp) in [
+        for (case, alpn, presents, listening, expected, reached_tcp) in [
             (
                 "nothing is listening",
                 vec![b"h2".to_vec()],
-                true,
+                Presents::ItsOwn,
                 false,
                 "upstream-unreachable",
                 0,
@@ -5715,7 +5743,15 @@ mod tests {
             (
                 "the certificate is not one this proxy trusts",
                 vec![b"h2".to_vec()],
-                false,
+                Presents::AnUnknownAuthority,
+                true,
+                "upstream-cert-rejected",
+                1,
+            ),
+            (
+                "the certificate is for another name",
+                vec![b"h2".to_vec()],
+                Presents::AnotherName,
                 true,
                 "upstream-cert-rejected",
                 1,
@@ -5723,7 +5759,7 @@ mod tests {
             (
                 "the upstream refuses the ALPN offer",
                 vec![b"http/1.1".to_vec()],
-                true,
+                Presents::ItsOwn,
                 true,
                 "upstream-http2-unsupported",
                 1,
@@ -5731,13 +5767,14 @@ mod tests {
             (
                 "the upstream ignores ALPN and negotiates nothing",
                 vec![],
-                true,
+                Presents::ItsOwn,
                 true,
                 "upstream-http2-unsupported",
                 1,
             ),
         ] {
-            let (status, reason, events, allow, trace) = refused_upstream(alpn, trusted, listening);
+            let (status, reason, events, allow, trace) =
+                refused_upstream(alpn, presents, listening);
             assert_eq!(status, StatusCode::BAD_GATEWAY, "{case}");
             assert_eq!(reason, expected, "what the client is told when {case}");
             assert_eq!(

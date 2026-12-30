@@ -60,6 +60,17 @@ pub(super) fn server_tls(ca: Arc<Ca>) -> ServerConfig {
         .with_cert_resolver(Arc::new(CertResolver::new(ca)))
 }
 
+/// A server configuration that presents the leaf `ca` mints for `host`, whatever name the client
+/// asks for: what a server holding one certificate does, where [`server_tls`] always has the one it
+/// is asked for.
+#[cfg(test)]
+pub(super) fn server_tls_for(ca: &Ca, host: &str) -> ServerConfig {
+    let leaf = ca.leaf_for(host).expect("a leaf for the name");
+    default_versions(ServerConfig::builder_with_provider(provider()))
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(leaf)))
+}
+
 /// An ephemeral certificate authority: a self-signed CA minted fresh for one proxy session,
 /// used to sign per-host leaf certificates on demand. The private key lives only in memory and
 /// is never written to the host; its certificate is trusted only inside the cage, so the

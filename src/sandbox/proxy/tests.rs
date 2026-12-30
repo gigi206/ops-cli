@@ -1,4 +1,4 @@
-use super::ca::{client_tls, server_tls};
+use super::ca::{client_tls, server_tls, server_tls_for};
 use super::splice::{SpliceGuard, splice_copy, splice_copy_with};
 use super::*;
 use crate::allowlist::{DefaultAction, EgressPolicy, classify};
@@ -163,16 +163,17 @@ fn read_declared_body(reader: &mut impl Read, head: &str) -> Vec<u8> {
     body
 }
 
-/// A one-shot loopback TLS "upstream": its own ephemeral CA mints a leaf for `host`; it accepts
-/// one connection, reads the request head and the body it declares, and replies with `response`.
-/// Returns its address, the CA the proxy must trust to validate it, and the join handle.
+/// A one-shot loopback TLS "upstream" whose certificate, minted by an ephemeral CA of its own, is
+/// for `host` alone; it accepts one connection, reads the request head and the body it declares,
+/// and replies with `response`. Returns its address, the CA the proxy must trust to validate it,
+/// and the join handle.
 fn spawn_upstream(
-    host: &'static str,
+    host: &str,
     response: &'static [u8],
 ) -> (SocketAddr, CertificateDer<'static>, thread::JoinHandle<()>) {
-    let ca = Arc::new(Ca::ephemeral().unwrap());
+    let ca = Ca::ephemeral().unwrap();
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(server_tls(ca));
+    let server_config = Arc::new(server_tls_for(&ca, host));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
@@ -201,7 +202,6 @@ fn spawn_upstream(
         let _ = tls.write_all(response);
         let _ = tls.flush();
     });
-    let _ = host;
     (addr, ca_der, handle)
 }
 
@@ -261,6 +261,21 @@ fn spawn_upstream_capturing(
     (addr, ca_der, head)
 }
 
+/// [`spawn_upstream_capturing`] whose certificate is for `host` alone. A handshake the proxy gives
+/// up reports an empty head.
+fn spawn_upstream_certified_for(
+    host: &str,
+    response: &'static [u8],
+) -> (
+    SocketAddr,
+    CertificateDer<'static>,
+    std::sync::mpsc::Receiver<String>,
+) {
+    let ca = Ca::ephemeral().unwrap();
+    let (addr, head, _body) = capture_one_request(server_tls_for(&ca, host), response);
+    (addr, ca.ca_cert_der(), head)
+}
+
 /// [`spawn_upstream_capturing`], handing back the request body too: the `Content-Length` bytes that
 /// followed the head, on the second channel.
 fn spawn_upstream_capturing_request(
@@ -273,7 +288,21 @@ fn spawn_upstream_capturing_request(
 ) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(server_tls(ca));
+    let (addr, head, body) = capture_one_request(server_tls(ca), response);
+    (addr, ca_der, head, body)
+}
+
+/// Accept one connection on loopback under `server_config`, report the head and the body of the
+/// request it carries on the two channels, and answer `response`.
+fn capture_one_request(
+    server_config: rustls::ServerConfig,
+    response: &'static [u8],
+) -> (
+    SocketAddr,
+    std::sync::mpsc::Receiver<String>,
+    std::sync::mpsc::Receiver<Vec<u8>>,
+) {
+    let server_config = Arc::new(server_config);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -320,7 +349,38 @@ fn spawn_upstream_capturing_request(
         let mut rest = Vec::new();
         let _ = tls.read_to_end(&mut rest);
     });
-    (addr, ca_der, rx, body_rx)
+    (addr, rx, body_rx)
+}
+
+/// How a request reaches the proxy from the cage, for what has to hold whichever the cage picks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// Inside TLS, through a `CONNECT` tunnel.
+    Tunnel,
+    /// As an absolute `https://` URL, on the proxy's own socket.
+    Absolute,
+}
+
+impl Way {
+    /// Send `request`, written in origin form, to `host:port` this way, and hand back the answer.
+    fn asks(
+        self,
+        ctx: Arc<ProxyCtx>,
+        proxy_ca: CertificateDer<'static>,
+        host: &str,
+        port: u16,
+        request: &[u8],
+    ) -> String {
+        let scheme = match self {
+            Way::Tunnel => return through_proxy(ctx, proxy_ca, host, host, port, request).unwrap(),
+            Way::Absolute => "https",
+        };
+        let target = 1 + request.iter().position(|b| *b == b' ').expect("a target");
+        let mut absolute = request[..target].to_vec();
+        absolute.extend(format!("{scheme}://{host}:{port}").bytes());
+        absolute.extend(&request[target..]);
+        through_cleartext(ctx, &absolute).unwrap()
+    }
 }
 
 /// Drive one HTTPS request through the proxy over a freshly bound UDS, returning the decrypted
@@ -9703,6 +9763,44 @@ fn a_forged_upstream_is_refused_with_502() {
         crate::sandbox::control::LogVerdict::Error
     );
     assert_eq!(events[0].reason, "upstream-cert-rejected");
+}
+
+/// A certificate for another name is refused, although the proxy trusts the authority that signed
+/// it: a rule admits a host, and what `other.test` can prove says nothing of `host.test`. The
+/// upstream is refused before the request is written, so it learns no credential either.
+#[test]
+fn an_upstream_certified_for_another_name_is_refused_with_502() {
+    for way in [Way::Tunnel, Way::Absolute] {
+        for certified in ["host.test", "other.test"] {
+            let (addr, upstream_ca, head) = spawn_upstream_certified_for(
+                certified,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+            let mut roots = RootCertStore::empty();
+            roots.add(upstream_ca).unwrap();
+            let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+            let proxy_ca_der = proxy_ca.ca_cert_der();
+            let ctx = Arc::new(
+                ProxyCtx::new(proxy_ca, policy(&["host.test:*"]))
+                    .unwrap()
+                    .with_upstream(Arc::new(client_tls(roots)))
+                    .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])))
+                    .with_injections(vec![injection("host.test:*", "Authorization", "Bearer s")]),
+            );
+            let request = b"GET / HTTP/1.1\r\nHost: host.test\r\nConnection: close\r\n\r\n";
+            let resp = way.asks(ctx, proxy_ca_der, "host.test", addr.port(), request);
+            let head = head.recv_timeout(UPSTREAM_WAIT).expect("a connection");
+            let case = format!("{way:?}, a certificate for {certified}: {resp:?}, {head:?}");
+            if certified == "host.test" {
+                assert!(resp.starts_with("HTTP/1.1 200"), "{case}");
+                assert!(head.contains("Authorization: Bearer s"), "{case}");
+            } else {
+                assert!(resp.starts_with("HTTP/1.1 502"), "{case}");
+                assert!(resp.contains("upstream-cert-rejected"), "{case}");
+                assert_eq!(head, "", "{case}: no request is written");
+            }
+        }
+    }
 }
 
 /// A name that does not resolve, for an *allowed* host, must be a clean 502 with a
