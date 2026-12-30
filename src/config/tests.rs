@@ -16199,6 +16199,8 @@ fn a_warning_is_a_trust_drop_by_its_close_not_by_a_value_it_quotes() {
 /// Every bare key comes before the first `[table]` header: a key written after one folds into that
 /// table, and the field would never reach its trust gate at all.
 const EVERY_GATED_FIELD: &str = "nixpkgs = \"nixos-25.05\"\n\
+     allow_insecure_http = true\n\
+     accepts_fresh_releases = [\"demo-tool\"]\n\
      network = \"shared\"\n\
      proc = \"enforce\"\n\
      notify = \"off\"\n\
@@ -16211,6 +16213,8 @@ const EVERY_GATED_FIELD: &str = "nixpkgs = \"nixos-25.05\"\n\
      [seccomp]\nallow = [\"userfaultfd\"]\n\
      [devices]\nallow = [\"/dev/kvm\"]\n\
      [ssh_agent]\nallow = [\"deploy@example\"]\n\
+     [open]\nhttps = [\"demo-browser\"]\n\
+     [service.demo]\ncmd = [\"demo-service\"]\n\
      [secret.\"api.example.com\"]\n\
      from = \"env://DEMO_API_KEY\"\nheader = \"x-api-key\"\ntype = \"raw\"\n\
      [task.build]\ncmd = [\"cargo\", \"build\"]\n";
@@ -16237,6 +16241,7 @@ const REFUSAL_REASONS: [(TrustState, &str); 2] = [
 /// `[devices]` has none — and that is what a user reads, so it is pinned rather than tidied.
 const GATED_REFUSALS: &[&str] = &[
     "`nixpkgs` override",
+    "`allow_insecure_http`",
     "`network` policy",
     "`proc` policy",
     "`notify` policy",
@@ -16249,6 +16254,9 @@ const GATED_REFUSALS: &[&str] = &[
     "`[seccomp]`",
     "`[devices]`",
     "`[ssh_agent]`",
+    "`[open]` URI handlers",
+    "`[service]` auxiliary processes",
+    "`accepts_fresh_releases`",
     "1 secret(s)",
     "1 task(s)",
 ];
@@ -16271,6 +16279,10 @@ fn every_trust_gated_project_field_names_itself_in_its_refusal() {
                 r.warnings
             );
         }
+        // What is refused is left out too, for the fields that run a program or lift a check.
+        assert!(r.open.is_empty() && r.service.is_empty(), "{state:?}");
+        assert!(!r.allow_insecure_http, "{state:?}");
+        assert!(r.accepts_fresh_releases.is_empty(), "{state:?}");
     }
 }
 
@@ -16308,6 +16320,9 @@ fn every_trust_gated_app_field_names_itself_in_its_refusal() {
             app.warnings
         );
     }
+    assert!(app.open.is_empty() && app.service.is_empty());
+    assert_eq!(app.allow_insecure_http, None);
+    assert!(app.accepts_fresh_releases.is_empty());
 }
 
 /// A trusted app, declaring one facet of every kind an untrusted layer may not override.
