@@ -1012,6 +1012,61 @@ fn every_example_keeps_each_value_it_writes() {
     );
 }
 
+/// No example narrows the reads of a host sbx opens whole by itself. Under a filtering posture such a
+/// rule closes nothing, and its reader takes the rest of the host for shut.
+#[test]
+fn no_example_narrows_the_reads_of_a_host_sbx_opens_by_itself() {
+    use crate::allowlist::{Decision, EgressPolicy};
+    fn allowed(value: &toml::Value, found: &mut Vec<String>) {
+        let Some(table) = value.as_table() else {
+            return;
+        };
+        for (key, value) in table {
+            match value.as_array() {
+                Some(rules) if key == "allow" => {
+                    found.extend(rules.iter().filter_map(|r| r.as_str().map(String::from)))
+                }
+                _ => allowed(value, found),
+            }
+        }
+    }
+    let own = EgressPolicy::new(crate::sandbox::builtin_allow_rules(), Vec::new());
+    let narrows = |rule: &str| {
+        let (verbs, to) = match rule.strip_prefix('{').and_then(|r| r.split_once("} ")) {
+            Some((verbs, to)) => (verbs, to),
+            None => ("GET", rule),
+        };
+        let reads = verbs.split(',').all(|v| matches!(v.trim(), "GET" | "HEAD"));
+        let to = to.strip_prefix("https://").unwrap_or(to);
+        let whole = |(host, _path)| own.explain(host, 443, "/", "GET");
+        let whole = to.split_once('/').map(whole);
+        reads && matches!(whole, Some(Decision::AllowedBy(_)))
+    };
+    assert!(narrows("github.com/acme/*") && narrows("{GET,HEAD} https://api.github.com/repos/*"));
+    assert!(!narrows("{POST} github.com/acme/*") && !narrows("github.com"));
+
+    let mut read = 0;
+    let mut offenders = Vec::new();
+    for (path, page) in guide_pages() {
+        for block in toml_blocks(&page) {
+            let Ok(doc) = block.parse::<toml::Table>() else {
+                // Two forms in one fence, or an elided body: prose, as above.
+                continue;
+            };
+            let mut rules = Vec::new();
+            allowed(&toml::Value::Table(doc), &mut rules);
+            read += rules.len();
+            let narrow = rules.iter().filter(|rule| narrows(rule));
+            offenders.extend(narrow.map(|rule| format!("{}: {rule}", path.display())));
+        }
+    }
+    assert!(read > 100, "the scan read {read} rule(s)");
+    assert!(
+        offenders.is_empty(),
+        "these examples narrow a host that stays open whole: {offenders:#?}"
+    );
+}
+
 /// The body of the section a heading line opens on a guide page: from the line after `heading`
 /// (the whole line, `### Scope`) to the next heading of its level or above, or to the end of the
 /// page; `None` when the page has no such line. A check confined to a section reads nothing past

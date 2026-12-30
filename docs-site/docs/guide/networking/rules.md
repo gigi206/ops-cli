@@ -134,14 +134,14 @@ A `/` in a rule makes it a `host[:port]/path` URL rule. By default it matches th
 path **exactly**:
 
 ```toml
-allow = ["github.com/orgs/acme"]   # /orgs/acme only, not /orgs/acme/teams
+allow = ["git.example.com/orgs/acme"]   # /orgs/acme only, not /orgs/acme/teams
 ```
 
 A trailing `/*` matches the path **and its whole subtree**, segment-aware:
 
 ```toml
-allow = ["github.com/orgs/acme/*"]  # /orgs/acme and everything under it…
-                                    # …but NOT /orgs/acme-corp (segment boundary)
+allow = ["git.example.com/orgs/acme/*"]  # /orgs/acme and everything under it…
+                                         # …but NOT /orgs/acme-corp (segment boundary)
 ```
 
 The URL host must be **concrete** (an exact host or an IP): a `*.domain` with a
@@ -674,16 +674,18 @@ allow = ["{*} api.anthropic.com"]
 The `{*}` matters when the agent runs as an app, which
 [reads by default](modes#default_methods-apps-only): a model call is a `POST`.
 
-**Read-only GitHub API access, writes forbidden, one path allowed to POST:**
+**The GitHub API, read anywhere and written on one path:**
 
 ```toml
 [network]
 mode  = "deny"
-allow = [
-  "{GET,HEAD} api.github.com/repos/*",
-  "{POST} api.github.com/repos/acme/proj/issues",
-]
+allow = ["{POST} api.github.com/repos/acme/proj/issues"]
 ```
+
+No rule is needed for the reads: `github.com` and `api.github.com` are in the
+[built-in set](modes#the-built-in-self-equip-set). A `{GET}` rule on a path of theirs would not
+narrow them either, and a [credential](../configuration/secret) declared for the host goes with
+every read of it. What must stay closed there takes a `deny`.
 
 **Broad access with a telemetry host blocked and a secret path fenced off:**
 

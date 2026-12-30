@@ -313,6 +313,9 @@ them explicitly. The whole set is shown in `sbx config` (and in
 [`sbx net rules --source builtin`](observability)), so it is never a silent
 allowance, and a `deny` rule can carve any of it back out.
 
+An `allow` rule adds to the set and never narrows it: with `github.com/acme/*` in your list, every
+other page of `github.com` can still be read. To keep part of one of these hosts closed, `deny` it.
+
 ---
 
 ## Mode inheritance
