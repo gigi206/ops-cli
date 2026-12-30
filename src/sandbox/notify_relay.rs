@@ -67,8 +67,9 @@
 //!   expiry past [`EXPIRY_MAX`] does; a lower urgency and a shorter lifetime are the ordinary case
 //!   and cross untouched.
 //! - **Other applications' notifications.** `Notify`'s `replaces_id` and `CloseNotification` are
-//!   checked against the ids the host daemon actually returned for this cage's own calls
-//!   ([`OwnedIds`]), so the cage can neither overwrite nor dismiss a notification it never raised,
+//!   checked against the ids the host daemon actually returned for this cage's own calls, for as
+//!   long as that daemon serves the bus ([`OwnedIds`]), so the cage can neither overwrite nor
+//!   dismiss a notification it never raised,
 //!   sbx's own refusal toasts included; and the host's signals cross back onto the private bus only
 //!   for those same ids, so the rest of the desktop's notification traffic is not a stream the cage
 //!   can subscribe to.
@@ -237,6 +238,16 @@ struct NotifyCall {
     expire_timeout: i32,
 }
 
+/// Which daemon answered a call, or sent a signal: the bus's own name for its connection, which no
+/// later connection is given. `None` where no daemon is behind the relay ([`MacQueue`],
+/// [`WindowsToasts`]), and where the bus names none.
+type Daemon = Option<String>;
+
+/// The daemon that sent `msg`. The bus writes the sender, so it is not the daemon's to choose.
+fn sent_by(msg: &Message) -> Daemon {
+    msg.header().sender().map(|name| name.to_string())
+}
+
 /// Where the relay forwards to: the host notifications daemon.
 ///
 /// A trait for the reason [`super::notify_sink::Sink`] is one. What this module is worth is its
@@ -249,8 +260,10 @@ struct NotifyCall {
 /// Boxed futures rather than a trait `async fn`: [`Served`] holds its host as a `dyn HostBus`, and a
 /// trait with an `async fn` cannot be made into one.
 trait HostBus: Send + Sync {
-    /// Forward a `Notify`, answering with the id the host daemon assigned to it.
-    fn notify(&self, call: NotifyCall) -> BoxFuture<'_, zbus::Result<u32>>;
+    /// Forward a `Notify`, answering with the id assigned to it and the daemon that assigned it.
+    fn notify(&self, call: NotifyCall) -> BoxFuture<'_, zbus::Result<(u32, Daemon)>>;
+    /// The daemon a call would reach now.
+    fn daemon(&self) -> BoxFuture<'_, Daemon>;
     /// Forward a `CloseNotification` for an id the host daemon handed out.
     fn close_notification(&self, id: u32) -> BoxFuture<'_, zbus::Result<()>>;
     /// Forward a `GetCapabilities`.
@@ -262,20 +275,31 @@ trait HostBus: Send + Sync {
 }
 
 impl HostBus for HostNotificationsProxy<'static> {
-    fn notify(&self, call: NotifyCall) -> BoxFuture<'_, zbus::Result<u32>> {
+    fn notify(&self, call: NotifyCall) -> BoxFuture<'_, zbus::Result<(u32, Daemon)>> {
         Box::pin(async move {
-            HostNotificationsProxy::notify(
-                self,
-                &call.app_name,
+            let args = (
+                call.app_name,
                 call.replaces_id,
-                &call.app_icon,
-                &call.summary,
-                &call.body,
+                call.app_icon,
+                call.summary,
+                call.body,
                 call.actions,
                 call.hints,
                 call.expire_timeout,
-            )
-            .await
+            );
+            // Not through the generated method, which gives the id and not whose answer it is.
+            let answer = self.inner().call_method("Notify", &args).await?;
+            Ok((answer.body().deserialize()?, sent_by(&answer)))
+        })
+    }
+
+    fn daemon(&self) -> BoxFuture<'_, Daemon> {
+        Box::pin(async move {
+            const BUS: &str = "org.freedesktop.DBus";
+            let at = "/org/freedesktop/DBus";
+            let bus = self.inner().connection();
+            let owner = bus.call_method(Some(BUS), at, Some(BUS), "GetNameOwner", &IFACE);
+            owner.await.ok()?.body().deserialize().ok()
         })
     }
 
@@ -322,7 +346,11 @@ impl MacQueue {
 }
 
 impl HostBus for MacQueue {
-    fn notify(&self, call: NotifyCall) -> BoxFuture<'_, zbus::Result<u32>> {
+    fn daemon(&self) -> BoxFuture<'_, Daemon> {
+        Box::pin(std::future::ready(None))
+    }
+
+    fn notify(&self, call: NotifyCall) -> BoxFuture<'_, zbus::Result<(u32, Daemon)>> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let written = super::lima_mac::queue_note(
             &self.dir,
@@ -332,7 +360,7 @@ impl HostBus for MacQueue {
             &call.body,
         );
         Box::pin(std::future::ready(match written {
-            Ok(true) => Ok(id),
+            Ok(true) => Ok((id, None)),
             Ok(false) => Err(zbus::Error::Failure(
                 "the Mac's notification queue is full".to_string(),
             )),
@@ -392,11 +420,15 @@ fn toast_texts(call: &NotifyCall) -> [&str; 3] {
 }
 
 impl HostBus for WindowsToasts {
-    fn notify(&self, call: NotifyCall) -> BoxFuture<'_, zbus::Result<u32>> {
+    fn daemon(&self) -> BoxFuture<'_, Daemon> {
+        Box::pin(std::future::ready(None))
+    }
+
+    fn notify(&self, call: NotifyCall) -> BoxFuture<'_, zbus::Result<(u32, Daemon)>> {
         // Refused past the toaster's ceiling, as a full queue refuses a note on the Mac: the app
         // hears an error it can retry.
         let raised = match locked(&self.toaster).raise(&toast_texts(&call)) {
-            Ok(()) => Ok(self.next.fetch_add(1, Ordering::Relaxed)),
+            Ok(()) => Ok((self.next.fetch_add(1, Ordering::Relaxed), None)),
             Err(Unraised::Busy) => Err(zbus::Error::Failure(
                 "Windows is still raising this cage's earlier toasts".to_string(),
             )),
@@ -470,14 +502,16 @@ impl HostSignal {
 /// any client that waits on its notification, stops listening at the close: an action relayed after
 /// it reaches nobody. Two streams raced in one `select!` hand over whichever is ready first, which
 /// is either.
-pub(super) type HostSignals = BoxStream<'static, Option<HostSignal>>;
+pub(super) type HostSignals = BoxStream<'static, Option<(Daemon, HostSignal)>>;
 
-/// The signals of the daemon that serves `host`, each reduced to its arguments.
+/// The signals of the daemon that serves `host`, each reduced to its arguments, with the daemon
+/// that sent it: one that takes the name over is heard on the same stream.
 pub(super) async fn signals_of(
     host: &HostNotificationsProxy<'static>,
 ) -> zbus::Result<HostSignals> {
     let signals = host.inner().receive_all_signals().await?;
-    Ok(signals.map(|msg| HostSignal::of(&msg)).boxed())
+    let of = |msg: Message| Some((sent_by(&msg), HostSignal::of(&msg)?));
+    Ok(signals.map(of).boxed())
 }
 
 /// Where the relay sends a cage's notifications.
@@ -519,50 +553,68 @@ fn relay_target(
 /// `replaces_id` on a foreign id overwrites it in place. Every id the cage names is checked here
 /// first.
 ///
-/// Takes [`locked`] rather than `lock().unwrap()`: this guards a decision rather than a record, so
-/// it owes that argument where it lives. Its mutations are a single `insert`/`remove` of a `u32`,
-/// which an unwind cannot leave half-applied, and panicking instead would end the thread serving the
-/// private bus — removing the check rather than tightening it. Poisoning cannot arise from this
-/// module in any case: nothing that can panic runs while the guard is held.
+/// The ids are the daemon's own count, and one that restarts, or gives way to another, begins it
+/// again: a number held from the last one then names a notification the new one gave to somebody
+/// else. So an id is held with the daemon that gave it, and is the cage's at that daemon alone.
+/// What is left is a daemon replaced between the question [`Served::is_ours`] asks and the call
+/// that follows it.
 ///
-/// The limit, since a set of numbers cannot see it: the ids are the *host daemon's*, and a daemon
-/// that restarts begins counting again. Ids this set still holds then name notifications the new
-/// daemon handed to somebody else, so the check that keeps the cage off a foreign notification
-/// reads them as the cage's own and lets it replace or close one. Following that needs a
-/// `NameOwnerChanged` subscription on the notifications bus name, emptying the set when the owner
-/// changes; the connection this relay already holds is where it would go. Not built here, and said
-/// rather than left for a reader to discover: the window is a daemon restart during one session,
-/// and what it costs is a foreign toast dismissed.
+/// Takes [`locked`] rather than `lock().unwrap()`: this guards a decision rather than a record, so
+/// it owes that argument where it lives. A mutation an unwind leaves half-applied would hold fewer
+/// ids than it should, never one the cage was not given, and panicking instead would end the thread
+/// serving the private bus — removing the check rather than tightening it. Poisoning cannot arise
+/// from this module in any case: nothing that can panic runs while the guard is held.
 #[derive(Default)]
-struct OwnedIds(Mutex<HashSet<u32>>);
+struct OwnedIds(Mutex<Owned>);
+
+/// What [`OwnedIds`] holds.
+#[derive(Default)]
+struct Owned {
+    /// The daemon that gave every id of `live`.
+    by: Daemon,
+    live: HashSet<u32>,
+}
 
 impl OwnedIds {
-    /// Record an id the host daemon just returned for one of this cage's `Notify` calls.
-    fn record(&self, id: u32) {
+    /// Record an id `by` just returned for one of this cage's `Notify` calls, and let go of those
+    /// another daemon gave.
+    fn record(&self, id: u32, by: Daemon) {
+        let mut owned = locked(&self.0);
+        if owned.by != by {
+            owned.live.clear();
+            owned.by = by;
+        }
         // `0` is the sentinel no notification has: a daemon answering it is kept out of the set,
         // where nothing could ever rule it gone.
         if id != 0 {
-            locked(&self.0).insert(id);
+            owned.live.insert(id);
         }
     }
 
-    /// Rule on a host `NotificationClosed` for `id`: whether it named one of this cage's own
+    /// Rule on a `NotificationClosed` for `id` from `by`: whether it named one of this cage's own
     /// notifications — and therefore crosses back onto the private bus — while dropping the id from
-    /// the live set either way. Keeps the set to the cage's *live* notifications, so a long-running
-    /// app does not accumulate ids for the whole launch, and so an id the host later recycles for
-    /// another application is not still claimed as the cage's.
+    /// the live set. Keeps the set to the cage's *live* notifications, so a long-running app does
+    /// not accumulate ids for the whole launch, and so an id the host later recycles for another
+    /// application is not still claimed as the cage's.
     ///
     /// One method rather than a test and a `forget` spelled out at the call site, because the order
     /// is the whole of it: forgetting first answers `false` for the cage's own notification, and the
     /// app never learns its own toast was dismissed.
-    fn closing(&self, id: u32) -> bool {
-        id != 0 && locked(&self.0).remove(&id)
+    fn closing(&self, id: u32, by: &Daemon) -> bool {
+        let mut owned = locked(&self.0);
+        owned.by == *by && owned.live.remove(&id)
     }
 
-    /// Whether `id` is one of this cage's own live notifications. `0` is never owned — in the
-    /// notifications spec it is the "not a replacement" sentinel, never a real id.
-    fn owns(&self, id: u32) -> bool {
-        id != 0 && locked(&self.0).contains(&id)
+    /// Whether `id` is one of this cage's own live notifications at the daemon `by`. `0` is never
+    /// owned — in the notifications spec it is the "not a replacement" sentinel, never a real id.
+    fn owns(&self, id: u32, by: &Daemon) -> bool {
+        let owned = locked(&self.0);
+        owned.by == *by && owned.live.contains(&id)
+    }
+
+    /// Whether some daemon gave `id` to this cage.
+    fn holds(&self, id: u32) -> bool {
+        locked(&self.0).live.contains(&id)
     }
 }
 
@@ -943,7 +995,7 @@ impl Served {
         // An id the relay never handed out is not the cage's to overwrite, so it is downgraded to the
         // spec's "no replacement" sentinel rather than refused: the app still gets its notification,
         // it just gets a new one instead of taking over somebody else's.
-        let replaces_id = if self.ours.owns(replaces_id) {
+        let replaces_id = if self.is_ours(replaces_id).await {
             replaces_id
         } else {
             0
@@ -959,7 +1011,7 @@ impl Served {
         // Cut before the markup is ruled on, so a tag the cut went through is not one any more.
         let body = bounded(without_controls(&self.redacted(body)), BODY_MAX);
         let body = self.relayed_body(body).await;
-        let id = self
+        let (id, by) = self
             .host
             .notify(NotifyCall {
                 app_name: bounded(relayed_app_name(&app_name), APP_IDENTITY_MAX),
@@ -973,17 +1025,24 @@ impl Served {
             })
             .await
             .map_err(|e| fdo::Error::Failed(format!("forward Notify: {e}")))?;
-        self.ours.record(id);
+        self.ours.record(id, by);
         Ok(id)
+    }
+
+    /// Whether `id` names one of the cage's own notifications at the daemon a call would reach now.
+    /// That daemon is asked for only for an id the cage was given.
+    async fn is_ours(&self, id: u32) -> bool {
+        self.ours.holds(id) && self.ours.owns(id, &self.host.daemon().await)
     }
 
     async fn close_notification(&self, id: u32) -> fdo::Result<()> {
         // Same rule as `replaces_id`: an id outside the set is either foreign — the cage must not
         // dismiss what it never raised — or one of the cage's own that the host has already closed
-        // (`OwnedIds::closing` dropped it then). Answered `Ok` rather than as an error because of
-        // the second case: an app closing a notification that has just expired must not start seeing
-        // failures, and closing an already-closed notification is a no-op on the host daemon too.
-        if !self.ours.owns(id) {
+        // (`OwnedIds::closing` dropped it then) or that went with its daemon. Answered `Ok` rather
+        // than as an error because of the last two: an app closing a notification that has just
+        // expired must not start seeing failures, and closing an already-closed notification is a
+        // no-op on the host daemon too.
+        if !self.is_ours(id).await {
             return Ok(());
         }
         self.host
@@ -1416,7 +1475,8 @@ async fn run(
     }
 }
 
-/// Pass `signal` on to the cage when it is about one of the cage's own notifications, answering
+/// Pass `signal`, which `by` sent, on to the cage when it is about one of the cage's own
+/// notifications, answering
 /// whether the relay can go on: `false` when it could not be written (see [`emit_bounded`]).
 ///
 /// The host daemon's signals are desktop-wide: they fire for every application on the user's
@@ -1430,17 +1490,24 @@ async fn run(
 /// click-to-focus and action buttons are precisely the owned ids.
 ///
 /// The id crosses verbatim, for the app to match the signal to its own notification. A closed one
-/// names nothing from here on, whoever raised it, so it leaves the set either way.
-async fn pass_on(private: &zbus::Connection, ours: &OwnedIds, signal: HostSignal) -> bool {
+/// names nothing from here on, so it leaves the set.
+async fn pass_on(
+    private: &zbus::Connection,
+    ours: &OwnedIds,
+    by: &Daemon,
+    signal: HostSignal,
+) -> bool {
     match signal {
         HostSignal::Token(id, token) => {
-            !ours.owns(id) || emit_bounded(private, "ActivationToken", &(id, token.as_str())).await
+            !ours.owns(id, by)
+                || emit_bounded(private, "ActivationToken", &(id, token.as_str())).await
         }
         HostSignal::Action(id, key) => {
-            !ours.owns(id) || emit_bounded(private, "ActionInvoked", &(id, key.as_str())).await
+            !ours.owns(id, by) || emit_bounded(private, "ActionInvoked", &(id, key.as_str())).await
         }
         HostSignal::Closed(id, reason) => {
-            !ours.closing(id) || emit_bounded(private, "NotificationClosed", &(id, reason)).await
+            !ours.closing(id, by)
+                || emit_bounded(private, "NotificationClosed", &(id, reason)).await
         }
     }
 }
@@ -1548,8 +1615,8 @@ async fn relay(
                     break;
                 }
                 match sig {
-                    Some(Some(signal)) => {
-                        if !pass_on(&private_conn, &ours, signal).await {
+                    Some(Some((by, signal))) => {
+                        if !pass_on(&private_conn, &ours, &by, signal).await {
                             break;
                         }
                     }
@@ -1650,6 +1717,8 @@ mod tests {
         closed: Arc<Mutex<Vec<u32>>>,
         /// What it answers `GetCapabilities` with, or, `None`, a failure.
         capabilities: Option<Vec<&'static str>>,
+        /// Which daemon it is.
+        daemon: Arc<Mutex<Daemon>>,
     }
 
     impl FakeHost {
@@ -1663,12 +1732,16 @@ mod tests {
     }
 
     impl HostBus for FakeHost {
-        fn notify(&self, call: NotifyCall) -> BoxFuture<'_, zbus::Result<u32>> {
+        fn daemon(&self) -> BoxFuture<'_, Daemon> {
+            Box::pin(std::future::ready(locked(&self.daemon).clone()))
+        }
+
+        fn notify(&self, call: NotifyCall) -> BoxFuture<'_, zbus::Result<(u32, Daemon)>> {
             let mut calls = locked(&self.calls);
             calls.push(call);
             let id = FIRST_ID + calls.len() as u32 - 1;
             drop(calls);
-            Box::pin(std::future::ready(Ok(id)))
+            Box::pin(std::future::ready(Ok((id, locked(&self.daemon).clone()))))
         }
 
         fn close_notification(&self, id: u32) -> BoxFuture<'_, zbus::Result<()>> {
@@ -1778,7 +1851,7 @@ mod tests {
         let first = notify(&served, 0);
         let second = notify(&served, first);
         assert!(first != 0 && second != 0 && first != second);
-        assert!(served.ours.owns(first) && served.ours.owns(second));
+        assert!(served.ours.owns(first, &None) && served.ours.owns(second, &None));
         assert_eq!(
             queued_notes(dir.path()).len(),
             2,
@@ -1841,7 +1914,7 @@ mod tests {
         let first = notify(&served, 0);
         let second = notify(&served, first);
         assert!(first != 0 && second != 0 && first != second);
-        assert!(ours.owns(first) && ours.owns(second));
+        assert!(ours.owns(first, &None) && ours.owns(second, &None));
         let caps = zbus::block_on(served.get_capabilities()).unwrap();
         assert!(!caps.iter().any(|c| c == "actions"), "{caps:?}");
         zbus::block_on(served.close_notification(first)).unwrap();
@@ -2077,10 +2150,10 @@ mod tests {
     #[test]
     fn a_daemon_answering_zero_leaves_nothing_in_the_set() {
         let ids = OwnedIds::default();
-        ids.record(0);
-        assert!(locked(&ids.0).is_empty());
-        ids.record(7);
-        assert!(ids.owns(7));
+        ids.record(0, None);
+        assert!(locked(&ids.0).live.is_empty());
+        ids.record(7, None);
+        assert!(ids.owns(7, &None));
     }
 
     /// A socket at the private bus's name that never serves the relay does not hold the teardown:
@@ -2515,28 +2588,70 @@ mod tests {
         );
     }
 
+    /// An id is the cage's at the daemon that gave it and at no other: once another has taken the
+    /// name over, the same number is somebody else's notification, which the cage can neither
+    /// replace, close nor follow. What that daemon gives the cage in turn is the cage's again.
+    #[test]
+    fn an_id_is_the_cages_only_at_the_daemon_that_gave_it() {
+        let host = FakeHost::default();
+        let [last, now] = [":1.7", ":1.9"].map(|name| Some(name.to_string()));
+        *locked(&host.daemon) = last.clone();
+        let served = served(&host);
+        let first = notify(&served, 0);
+        let second = notify(&served, 0);
+        assert!(served.ours.owns(first, &last));
+
+        *locked(&host.daemon) = now.clone();
+        zbus::block_on(served.close_notification(first)).expect("no failure for the app");
+        assert_eq!(host.closed(), Vec::<u32>::new(), "no close reaches it");
+        for id in [first, second] {
+            assert!(!served.ours.owns(id, &now), "nor does its signal cross");
+            assert!(!served.ours.closing(id, &now), "nor its close");
+        }
+
+        let third = notify(&served, first);
+        assert_eq!(host.replaced(), vec![0, 0, 0], "a replacement is a new one");
+        assert!(!served.ours.holds(second), "the last daemon's are let go");
+        assert!(served.ours.owns(third, &now) && !served.ours.owns(third, &last));
+        assert_eq!(notify(&served, third), third + 1);
+        assert_eq!(host.replaced(), vec![0, 0, 0, third]);
+        zbus::block_on(served.close_notification(third)).expect("closed");
+        assert_eq!(host.closed(), vec![third]);
+
+        // No daemon to be named is not the last one.
+        *locked(&host.daemon) = None;
+        zbus::block_on(served.close_notification(third)).expect("no failure for the app");
+        assert_eq!(host.closed(), vec![third]);
+    }
+
     #[test]
     fn owned_ids_admits_only_the_ids_the_relay_handed_out() {
         let ours = OwnedIds::default();
-        ours.record(7);
+        ours.record(7, None);
 
         // What the guard must permit: the cage replacing and closing its own notification.
-        assert!(ours.owns(7), "an id this relay returned is the cage's own");
+        assert!(
+            ours.owns(7, &None),
+            "an id this relay returned is the cage's own"
+        );
 
         // What it must refuse: a host-wide id the cage never obtained from us — `replaces_id` on one
         // of these overwrites another app's notification in place, sbx's own refusal toasts included.
         assert!(
-            !ours.owns(8),
+            !ours.owns(8, &None),
             "an id the relay never returned is not the cage's"
         );
         assert!(
-            !ours.owns(0),
+            !ours.owns(0, &None),
             "0 is the no-replacement sentinel, never an id"
         );
 
         // Once the host reports it closed the id names nothing, and may be recycled for someone else.
-        assert!(ours.closing(7), "the cage's own notification closing");
-        assert!(!ours.owns(7), "a closed id is no longer the cage's");
+        assert!(
+            ours.closing(7, &None),
+            "the cage's own notification closing"
+        );
+        assert!(!ours.owns(7, &None), "a closed id is no longer the cage's");
     }
 
     /// A host signal crosses into the cage only for a notification the cage itself raised.
@@ -2555,30 +2670,33 @@ mod tests {
     #[test]
     fn a_host_signal_crosses_into_the_cage_only_for_a_notification_the_cage_raised() {
         let ours = OwnedIds::default();
-        ours.record(FIRST_ID);
+        ours.record(FIRST_ID, None);
 
         // `ActionInvoked`: the cage's own button click crosses back; another application's does not.
-        assert!(ours.owns(FIRST_ID), "the cage's own notification");
+        assert!(ours.owns(FIRST_ID, &None), "the cage's own notification");
         assert!(
-            !ours.owns(FIRST_ID + 1),
+            !ours.owns(FIRST_ID + 1, &None),
             "a button clicked on another application's notification is not the cage's business"
         );
 
         // `NotificationClosed`: a foreign close is dropped, and the cage's own crosses back.
         assert!(
-            !ours.closing(FIRST_ID + 1),
+            !ours.closing(FIRST_ID + 1, &None),
             "the desktop closing someone else's notification must not reach the cage"
         );
         assert!(
-            ours.closing(FIRST_ID),
+            ours.closing(FIRST_ID, &None),
             "the cage must still learn that its own notification was dismissed"
         );
         // And once only: the id now names nothing and the host may recycle it for another app.
         assert!(
-            !ours.closing(FIRST_ID),
+            !ours.closing(FIRST_ID, &None),
             "a closed id is no longer the cage's"
         );
-        assert!(!ours.owns(FIRST_ID), "nor may it be replaced afterwards");
+        assert!(
+            !ours.owns(FIRST_ID, &None),
+            "nor may it be replaced afterwards"
+        );
     }
 
     /// The application name a relayed toast is announced under is written by the supervisor first.
@@ -2894,6 +3012,8 @@ mod tests {
     struct FakeDaemon {
         seen: Arc<std::sync::atomic::AtomicUsize>,
         stalled: bool,
+        /// The id each `Notify` replaces, and each `CloseNotification`, in order.
+        told: Mutex<Vec<(&'static str, u32)>>,
     }
 
     #[zbus::interface(name = "org.freedesktop.Notifications")]
@@ -2902,7 +3022,7 @@ mod tests {
         async fn notify(
             &self,
             _app_name: String,
-            _replaces_id: u32,
+            replaces_id: u32,
             _app_icon: String,
             _summary: String,
             _body: String,
@@ -2910,12 +3030,17 @@ mod tests {
             _hints: HashMap<String, OwnedVariant>,
             _expire_timeout: i32,
         ) -> u32 {
+            locked(&self.told).push(("replaces", replaces_id));
             let earlier = self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.stalled {
                 std::future::pending::<()>().await;
             }
             // A daemon's ids count up, so each notification can be told from the one before it.
             FIRST_ID + earlier as u32
+        }
+
+        async fn close_notification(&self, id: u32) {
+            locked(&self.told).push(("closes", id));
         }
 
         /// What a real daemon answers first, and what the relay asks at startup to tell a host with
@@ -2930,7 +3055,7 @@ mod tests {
         }
     }
 
-    fn fake_daemon(
+    async fn serve_daemon(
         address: &str,
         seen: &Arc<std::sync::atomic::AtomicUsize>,
         stalled: bool,
@@ -2938,14 +3063,23 @@ mod tests {
         let daemon = FakeDaemon {
             seen: Arc::clone(seen),
             stalled,
+            told: Mutex::default(),
         };
-        zbus::block_on(
-            connection::Builder::address(address)
-                .name(IFACE)
-                .serve_at(OBJECT, daemon)
-                .build(),
-        )
-        .expect("the fake daemon owns the name")
+        connection::Builder::address(address)
+            .name(IFACE)
+            .serve_at(OBJECT, daemon)
+            .build()
+            .await
+            .expect("the fake daemon owns the name")
+    }
+
+    /// [`serve_daemon`], from outside any task.
+    fn fake_daemon(
+        address: &str,
+        seen: &Arc<std::sync::atomic::AtomicUsize>,
+        stalled: bool,
+    ) -> zbus::Connection {
+        zbus::block_on(serve_daemon(address, seen, stalled))
     }
 
     /// A caged app's connection to the private bus at `sock`, once the relay owns the
@@ -3115,6 +3249,101 @@ mod tests {
                 "{dropped:?}"
             );
             assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+        });
+    }
+
+    /// A daemon that takes the notifications name over while the cage runs counts from the start,
+    /// so the ids the cage holds are those of other applications there. Driven through the relay's
+    /// own startup and two daemons in turn: the new one is told of no close, and of a replacement
+    /// as a new notification, and its signal for the number the cage held does not cross, while the
+    /// one for what it gave the cage does.
+    #[test]
+    fn a_daemon_that_takes_over_owes_the_cage_nothing_of_the_last_ones_ids() {
+        let dir = crate::testutil::TmpDir::new();
+        let (host, sock) = (dir.join("host"), dir.join("bus"));
+        let (Some(_host_bus), Some(_private_bus)) = (test_bus(&host), test_bus(&sock)) else {
+            skip_incapable!("skipping: no dbus-daemon on PATH");
+            return;
+        };
+        let host_address = bus_address(&host);
+        let count = || Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let last = fake_daemon(&host_address, &count(), false);
+        let _relay =
+            NotifyRelay::start_on(sock.clone(), Some(host_address.clone()), Default::default());
+
+        zbus::block_on(async {
+            let app = cage_app(&sock).await;
+            let rule = MatchRule::builder().msg_type(Type::Signal).interface(IFACE);
+            let rule = rule.build().expect("a well-formed rule");
+            let signals = MessageStream::for_match_rule(rule, &app, None).await;
+            let mut signals = signals.expect("the cage subscribes");
+            let raised = async |from: &zbus::Connection, replaces: u32| -> u32 {
+                let (name, _, icon, summary, body, actions, hints, expiry) = notify_args(64);
+                let args = (name, replaces, icon, summary, body, actions, hints, expiry);
+                let raised = from.call_method(Some(IFACE), OBJECT, Some(IFACE), "Notify", &args);
+                let raised = raised.await.expect("an answer");
+                raised.body().deserialize().expect("an id")
+            };
+            let held = raised(&app, 0).await;
+
+            let other = connection::Builder::address(host_address.as_str());
+            let other = other.build().await.expect("another application");
+            let bus = fdo::DBusProxy::new(&other).await.expect("the bus answers");
+            let name = zbus::names::BusName::try_from(IFACE).expect("a bus name");
+            last.close().await.expect("the last daemon goes");
+            let started = Instant::now();
+            while bus.name_has_owner(name.clone()).await.unwrap_or(true) {
+                assert!(started.elapsed() < SOCKET_WAIT, "the name is never freed");
+                async_io::Timer::after(POLL_INTERVAL).await;
+            }
+            let now = serve_daemon(&host_address, &count(), false).await;
+            assert_eq!(raised(&other, 0).await, held, "the count begins again");
+
+            // A click as a daemon tells it: the token, the action, then the close.
+            let clicked = async |id: u32| {
+                let (token, action, closed) = ((id, "t"), (id, "x"), (id, 2_u32));
+                let on = None::<&str>;
+                let told = now.emit_signal(on, OBJECT, IFACE, "ActivationToken", &token);
+                told.await.expect("the daemon emits");
+                let told = now.emit_signal(on, OBJECT, IFACE, "ActionInvoked", &action);
+                told.await.expect("the daemon emits");
+                let told = now.emit_signal(on, OBJECT, IFACE, "NotificationClosed", &closed);
+                told.await.expect("the daemon emits");
+            };
+            let closes = async |id: u32| {
+                app.call_method(Some(IFACE), OBJECT, Some(IFACE), "CloseNotification", &id)
+                    .await
+                    .expect("no failure for the app");
+            };
+            closes(held).await;
+            // The set still holds the last daemon's id here, and lets it go at the next answer.
+            clicked(held).await;
+            let given = raised(&app, held).await;
+            assert_ne!(given, held);
+            let given = raised(&app, given).await;
+            closes(given).await;
+            clicked(given).await;
+
+            for member in ["ActivationToken", "ActionInvoked", "NotificationClosed"] {
+                let crossed = next_signal(&mut signals).await;
+                assert_eq!(crossed.header().member().unwrap().as_str(), member);
+                let body = crossed.body();
+                let id: u32 = match member {
+                    "NotificationClosed" => body.deserialize::<(u32, u32)>().unwrap().0,
+                    _ => body.deserialize::<(u32, String)>().unwrap().0,
+                };
+                assert_eq!(id, given, "another application's {member} does not cross");
+            }
+            let daemon = now.object_server().interface::<_, FakeDaemon>(OBJECT).await;
+            let daemon = daemon.expect("the daemon's own object");
+            let told = locked(&daemon.get().await.told).clone();
+            let own = [("replaces", given - 1), ("closes", given)];
+            assert_eq!(told[..2], [("replaces", 0), ("replaces", 0)]);
+            assert_eq!(
+                told[2..],
+                own,
+                "the cage's own are still replaced and closed"
+            );
         });
     }
 

@@ -788,7 +788,7 @@ impl Clicks {
                             signal = signals.next().fuse() => signal,
                         };
                         match signal {
-                            Some(Some(signal)) => locked(&hears).take_in(signal),
+                            Some(Some((_, signal))) => locked(&hears).take_in(signal),
                             // One this has no use for, or that did not decode.
                             Some(None) => {}
                             // The connection is gone, and the sink will make another.
