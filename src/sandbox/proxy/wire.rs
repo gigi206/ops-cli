@@ -2452,6 +2452,22 @@ mod tests {
         );
     }
 
+    /// What follows a body in the same read is the client's next request, which nothing has judged:
+    /// it stays with the reader. The lengths are the ones where the last read holds both, and the
+    /// ones either side of a whole [`RELAY_CHUNK`].
+    #[test]
+    fn copy_exact_leaves_what_follows_the_body() {
+        for len in [0, 3, RELAY_CHUNK - 1, RELAY_CHUNK, RELAY_CHUNK + 1] {
+            let body = vec![b'b'; len];
+            let sent = [&body[..], b"NEXT"].concat();
+            let mut src = &sent[..];
+            let mut dst = Vec::new();
+            copy_exact(&mut src, &mut dst, len as u64).unwrap();
+            assert!(dst == body, "{len}: {} bytes were copied", dst.len());
+            assert_eq!(src, b"NEXT", "{len}");
+        }
+    }
+
     /// An interrupted read moved no byte, so the copy takes it again rather than ending the body
     /// there: a socket with a read timeout fails a read with `EINTR` when the process is stopped
     /// and continued, whatever its signal handlers.

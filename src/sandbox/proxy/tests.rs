@@ -352,6 +352,53 @@ fn capture_one_request(
     (addr, rx, body_rx)
 }
 
+/// A one-shot loopback upstream that answers `response` once it has read a request and the body it
+/// declares, then reads on until the proxy closes, and reports every byte it was sent. Over TLS,
+/// with the CA to trust, or in the clear.
+fn spawn_recording_upstream(
+    tls: bool,
+    response: &'static [u8],
+) -> (
+    SocketAddr,
+    CertificateDer<'static>,
+    std::sync::mpsc::Receiver<Vec<u8>>,
+) {
+    fn record(stream: impl Read + Write, response: &[u8]) -> Vec<u8> {
+        let mut br = BufReader::new(stream);
+        let mut sent = Vec::new();
+        while !sent.ends_with(b"\r\n\r\n") {
+            match br.read_until(b'\n', &mut sent) {
+                Ok(0) | Err(_) => return sent,
+                Ok(_) => {}
+            }
+        }
+        let body = read_declared_body(&mut br, &String::from_utf8_lossy(&sent));
+        sent.extend(body);
+        let _ = br.get_mut().write_all(response);
+        let _ = br.get_mut().flush();
+        let _ = br.read_to_end(&mut sent);
+        sent
+    }
+    let ca = Arc::new(Ca::ephemeral().unwrap());
+    let ca_der = ca.ca_cert_der();
+    let server_config = Arc::new(server_tls(ca));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let Some(sock) = accept_one(&listener) else {
+            return;
+        };
+        let _ = tx.send(if tls {
+            let conn = ServerConnection::new(server_config).unwrap();
+            record(StreamOwned::new(conn, sock), response)
+        } else {
+            record(sock, response)
+        });
+    });
+    (addr, ca_der, rx)
+}
+
 /// How a request reaches the proxy from the cage, for what has to hold whichever the cage picks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Way {
@@ -359,6 +406,8 @@ enum Way {
     Tunnel,
     /// As an absolute `https://` URL, on the proxy's own socket.
     Absolute,
+    /// As an absolute `http://` URL, on the proxy's own socket.
+    Clear,
 }
 
 impl Way {
@@ -374,6 +423,7 @@ impl Way {
         let scheme = match self {
             Way::Tunnel => return through_proxy(ctx, proxy_ca, host, host, port, request).unwrap(),
             Way::Absolute => "https",
+            Way::Clear => "http",
         };
         let target = 1 + request.iter().position(|b| *b == b' ').expect("a target");
         let mut absolute = request[..target].to_vec();
@@ -901,6 +951,9 @@ fn through_cleartext(ctx: Arc<ProxyCtx>, request: &[u8]) -> io::Result<String> {
     let mut resp = String::new();
     match sock.read_to_string(&mut resp) {
         Ok(_) => {}
+        // The proxy closed with bytes of the request unread, which Linux tells the peer as a reset
+        // once it has read everything sent before.
+        Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset => {}
         Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
         Err(e) => return Err(e),
     }
@@ -5594,6 +5647,42 @@ fn a_pipelined_second_request_is_judged_rather_than_carried() {
         "the pipelined second is refused, in order: {got:?}"
     );
     assert_eq!(upstream.heads().len(), 1, "and never egressed");
+}
+
+/// A body too long to be held is copied as it comes, and the copy ends where the body does: what
+/// the client wrote behind it is another request, which no check has seen. Each plane copies for
+/// itself.
+#[test]
+fn a_request_written_behind_a_long_body_is_not_carried_with_it() {
+    for way in [Way::Tunnel, Way::Absolute, Way::Clear] {
+        let (addr, upstream_ca, sent) = spawn_recording_upstream(
+            way != Way::Clear,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        );
+        let port = addr.port();
+        let clear = format!("http://host.test:{port}/allowed");
+        let allowed = ["host.test:*/allowed", &clear];
+        let (ctx, proxy_ca_der) = reuse_ctx_allowing(upstream_ca, true, vec![], &allowed);
+        let body = vec![b'b'; POOL_HOLD_MAX as usize + 1];
+        let mut request = format!(
+            "POST /allowed HTTP/1.1\r\nHost: host.test\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend(&body);
+        request.extend(b"GET /elsewhere HTTP/1.1\r\nHost: host.test\r\n\r\n");
+
+        let resp = way.asks(ctx, proxy_ca_der, "host.test", port, &request);
+        assert!(resp.contains("\r\n\r\nhello"), "{way:?}: {resp:?}");
+        let sent = sent.recv_timeout(UPSTREAM_WAIT).expect("a connection");
+        let head = 4 + sent.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert!(sent.starts_with(b"POST /allowed "), "{way:?}");
+        assert!(
+            sent[head..] == body,
+            "{way:?}: past the head, the body and nothing else: {:?}",
+            String::from_utf8_lossy(&sent[sent.len().saturating_sub(80)..])
+        );
+    }
 }
 
 /// A refused request ends the tunnel, and that is not politeness: its body was never read, so where
