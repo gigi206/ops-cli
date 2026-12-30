@@ -20,6 +20,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+mod examples;
 mod pointers;
 
 /// The guide's root, resolved from the crate rather than the working directory so the tests run

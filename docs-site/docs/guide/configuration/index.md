@@ -230,18 +230,21 @@ node = "nix:nodejs"
 mode  = "deny"
 allow = ["api.github.com", "*.nixos.org"]
 
-# a named agent launcher (security overlay)
-[app.review]
-cmd     = "claude"
-network = { mode = "deny", allow = ["api.anthropic.com"] }
+# a named launcher with a posture of its own (security overlay)
+[app.repl]
+cmd     = "node"
+network = "none"
 ```
 
 ```sh
 sbx trust                 # bless the security fields
 sbx config show           # verify the resolved result
 sbx run -- jq --version   # jq is on PATH
-sbx app run review        # launch the agent with its own posture
+sbx app run repl          # node, with no network at all
 ```
+
+An agent takes more than a command: its package, the hosts it downloads from and those it talks to.
+The [shipped profiles](../apps/catalog) carry them.
 
 ## Editing the config
 

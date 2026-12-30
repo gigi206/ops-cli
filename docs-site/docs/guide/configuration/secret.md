@@ -63,11 +63,13 @@ type   = "bearer"
 
 # several credentials to one host (an array of tables)
 [[secret."registry.example.com"]]
-key = "reg_a"
+key = "REG_A@env"      # read from $REG_A
+name = "registry-a"
 header = "X-A"
 type = "raw"
 [[secret."registry.example.com"]]
-key = "reg_b"
+key = "REG_B@env"
+name = "registry-b"
 header = "X-B"
 type = "raw"
 ```

@@ -107,7 +107,11 @@ type   = "bearer"
 from   = "env://EXAMPLE_TENANT"
 header = "X-Tenant-Id"
 type   = "raw"
+name   = "example-tenant"
 ```
+
+A redacted value names only its entry, and an entry is named after its host: give one of the two a
+`name` of its own.
 
 Each entry is keyed by `(host, header)` for deduplication, so give each a
 distinct header. (Two entries that both fall back to the same default `header`

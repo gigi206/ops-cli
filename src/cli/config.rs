@@ -38,6 +38,8 @@ use edit::{
 };
 use render::render_config;
 
+#[cfg(test)]
+pub(crate) use check::checked;
 pub(crate) use edit::LaunchRefusals;
 pub(super) use edit::key_file;
 

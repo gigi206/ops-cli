@@ -45,7 +45,7 @@ claude = "mise:aqua:anthropics/claude-code"
 
 [app.review.network]
 mode  = "deny"
-allow = ["api.anthropic.com"]
+allow = ["{*} https://api.anthropic.com"]
 
 [app.review.secret."api.anthropic.com"]
 from   = "env://ANTHROPIC_API_KEY"
@@ -341,8 +341,11 @@ lays the script out under `cmd:`, one indented line per script line, which is wh
 
 ## Examples by posture
 
-**A terminal agent, reaching one API.** The common case: an isolated home, a
-read-by-default allowlist, and a credential the cage never holds.
+**A terminal agent, reaching one API.** The common case: an isolated home, one host whose every
+method is open, and a credential the cage never holds. A provider's API takes `POST`, which a bare
+host does not open in an app: `api.anthropic.com` alone is `GET` and `HEAD`. The host the tool is
+downloaded from has to be admitted too, for its install: the shipped `claude-code` [bundle](bundles)
+carries both.
 
 ```toml
 [app.review]
@@ -353,7 +356,7 @@ claude = "mise:aqua:anthropics/claude-code"
 
 [app.review.network]
 mode  = "deny"
-allow = ["api.anthropic.com"]
+allow = ["{*} https://api.anthropic.com"]
 
 [app.review.secret."api.anthropic.com"]
 from   = "env://ANTHROPIC_API_KEY"
@@ -370,9 +373,12 @@ belongs to this one app, and the limits keep a runaway build off the host.
 cmd        = ["claude", "--dangerously-skip-permissions"]
 home_scope = "project"          # one home per project, not one shared home
 
+[app.builder.packages]
+claude = "mise:aqua:anthropics/claude-code"
+
 [app.builder.network]
 mode  = "deny"
-allow = ["api.anthropic.com", "{*} https://api.github.com", "tcp://github.com:22"]
+allow = ["{*} https://api.anthropic.com", "{*} https://api.github.com", "tcp://github.com:22"]
 
 [app.builder.ssh_agent]
 allow   = ["deploy@example"]
@@ -406,7 +412,7 @@ cmd  = "claude"
 proc = "enforce"
 
 [app.reviewer.task.fmt-check]
-cmd   = ["cargo", "fmt", "--check"]
+cmd   = ["rustfmt", "--check", "src/main.rs"]
 spawn = []
 ```
 
@@ -415,8 +421,9 @@ env, egress and credentials in; it must sit above the first `[table]` header.
 
 ```toml
 [app.my-agent]
-cmd = "claude"
-use = ["claude-code"]
+cmd     = "claude"
+use     = ["claude-code"]
+network = { mode = "deny" }   # the bundle's egress rules join a table of the app's own
 ```
 
 Then, whichever shape it is, the same three questions before launching it:

@@ -25,9 +25,9 @@ my-agent = "mise:npm:my-agent"
 
 [network]
 mode  = "deny"
-allow = ["{*} https://api.openrouter.ai"]
+allow = ["{*} https://openrouter.ai"]
 
-[secret."api.openrouter.ai"]
+[secret."openrouter.ai"]
 from   = "env://OPENROUTER_API_KEY"
 header = "Authorization"
 type   = "bearer"

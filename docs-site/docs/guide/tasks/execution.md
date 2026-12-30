@@ -35,8 +35,9 @@ sbx fixes the program a task runs. `spawn` declares what that program may run **
 
 ```toml
 [task.gh-issue]
-cmd   = ["gh", "issue", "list", "--repo", "{repo}"]
-spawn = ["git"]
+cmd    = ["gh", "issue", "list", "--repo", "{repo}"]
+params = { repo = "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" }
+spawn  = ["git"]
 ```
 
 What `git` may then run is [a section of its own](#what-each-program-may-run-in-turn-execprogram), naming it here would let the command run it directly instead.

@@ -114,6 +114,20 @@ fn check(cwd: &Path, strict: bool) -> Report {
     }
 }
 
+/// Every finding of `sbx config check --strict` on the project `cwd`, as one list, an app's under
+/// its name.
+#[cfg(test)]
+pub(crate) fn checked(cwd: &Path) -> Vec<String> {
+    let report = check(cwd, true);
+    let findings = report.errors.into_iter().chain(report.warnings);
+    findings
+        .map(|finding| match finding.app {
+            Some(app) => format!("{app}: {}", finding.message),
+            None => finding.message,
+        })
+        .collect()
+}
+
 /// What stops a launch of `resolved` and what one only warns about, the baseline's first and then
 /// each app's. `unloaded` names the profiles the load left out, whose apps `resolved` does not have.
 fn findings(resolved: Resolved, unloaded: Vec<String>) -> (Vec<Finding>, Vec<Finding>) {
