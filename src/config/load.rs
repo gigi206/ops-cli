@@ -6078,9 +6078,10 @@ mod tests {
         assert!(why.contains(&link.display().to_string()), "{why}");
     }
 
-    /// A link directly in the data directory or the trust store stops the launch where the cage
-    /// writes what it leads to, and nowhere else. One left deeper, where a cage writes, stops
-    /// nothing: every later launch would refuse over it.
+    /// A link directly in the data directory or the trust store, or anywhere in the global
+    /// configuration, stops the launch where the cage writes what it leads to, and nowhere else.
+    /// One left deeper in the data directory, where a cage writes, stops nothing: every later
+    /// launch would refuse over it.
     #[test]
     fn a_link_out_of_sbxs_directories_into_what_the_cage_writes_is_named() {
         use std::os::unix::fs::symlink;
@@ -6088,11 +6089,15 @@ mod tests {
         let top = tmp.path().canonicalize().unwrap();
         let (home, data) = (top.join("home"), top.join("data"));
         let (plain, trusted) = (top.join("share/sbx"), top.join("state/sbx/trusted"));
+        let config = top.join("config/sbx");
         for dir in [
             &home.join("engine"),
             &data.join("projects/p"),
             &plain,
             &trusted,
+            &config.join("apps"),
+            &config.join("bundles"),
+            &config.join("net-groups"),
         ] {
             std::fs::create_dir_all(dir).unwrap();
         }
@@ -6112,11 +6117,16 @@ mod tests {
         assert_eq!(replaceable_control_plane(&whole, |_| false), None);
         std::fs::remove_dir(data.join("engine")).unwrap();
 
-        // The data directory's own, the pointer of the default one beside it, a trust marker.
+        // The data directory's own, the pointer of the default one beside it, a trust marker, and a
+        // file in each directory the global configuration is read from.
         for (link, target) in [
             (data.join("engine"), home.join("engine")),
             (plain.join("storage.toml"), home.join("absent.toml")),
             (trusted.join("marker"), home.join("marker")),
+            (config.join("sbx.toml"), home.join("sbx.toml")),
+            (config.join("apps/demo.toml"), home.join("demo.toml")),
+            (config.join("bundles/tools.toml"), home.join("tools.toml")),
+            (config.join("net-groups/ci.toml"), home.join("ci.toml")),
         ] {
             symlink(&target, &link).unwrap();
             let why = replaceable_control_plane(&whole, |_| false).expect("the cage writes it");
