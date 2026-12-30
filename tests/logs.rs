@@ -1022,9 +1022,10 @@ fn a_feed_that_answers_without_a_cursor_is_still_a_recording_session() {
 }
 
 /// What makes a finished session's rows read as more than they are is said on standard error under
-/// `--json`, which writes no header: a record that stopped at its size cap, a pid that names two
+/// `--json`, which writes no header: a record that stopped before its session, a pid that names two
 /// recorded sessions, and a feed `--feed` asked for that recorded nothing. The other feeds that
-/// recorded nothing are not named there. Both views say it, and the stream stays objects alone.
+/// recorded nothing are not named there. Both views say it, and the stream stays objects alone. For
+/// a reader without `--json` they say in their own lines that the record stopped.
 #[test]
 fn what_a_record_lacks_is_said_beside_its_json() {
     let (dir, project) = (TmpDir::new("l"), TmpDir::new("p"));
@@ -1042,7 +1043,8 @@ fn what_a_record_lacks_is_said_beside_its_json() {
         )
         .unwrap();
     }
-    const CUT: &str = "outran the record's size cap";
+    const CUT: &str = "the record of session 7 stops before the session does, at its size cap or \
+                       where it could not be written, so its last events are missing";
     const REUSED: &str = "more than one session recorded under pid 7";
     const ASKED_FOR: &str = "logs: proc: ";
     for (args, said) in [
@@ -1073,6 +1075,17 @@ fn what_a_record_lacks_is_said_beside_its_json() {
             .collect();
         assert_eq!(rows.len(), 1, "{args:?}: {text}");
         assert!(text.contains("kept-200"), "the latest session: {text}");
+    }
+    let cut = CUT.replace("the record of session 7", "this record");
+    for (args, said) in [
+        (&["fs", "logs", "7"][..], format!("({cut})")),
+        (&["logs", "7"], format!("fs: {cut}")),
+    ] {
+        let mut view = common::isolated_sbx("");
+        view.args(args).current_dir(&canon);
+        let out = run_view(view.env("XDG_DATA_HOME", dir.path()));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(text.matches(&said).count(), 1, "{args:?}: {text}");
     }
 }
 

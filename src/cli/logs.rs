@@ -495,10 +495,10 @@ fn live_view<E>(
     }
 }
 
-/// Say on standard error what the header of a finished session's view says of its record, for a read
-/// under `--json`, which writes no header: that `pid` names more than one session and this is the
-/// latest, and that the record stopped at its size cap. The objects alone read as the whole of the
-/// one session there is.
+/// Say on standard error what the header of a finished session's view says of its record, for a
+/// read under `--json`, which writes no header: that `pid` names more than one session and this is
+/// the latest, and that the record stopped before the session did. The objects alone read as the
+/// whole of the one session there is.
 fn warn_of_record(verb: &str, pid: u32, reused: bool, truncated: bool) {
     if reused {
         diag::warn(&format!(
@@ -507,9 +507,18 @@ fn warn_of_record(verb: &str, pid: u32, reused: bool, truncated: bool) {
     }
     if truncated {
         diag::warn(&format!(
-            "{verb}: session {pid} outran the record's size cap, so its last events are missing"
+            "{verb}: {}",
+            cut_short(&format!("the record of session {pid}"))
         ));
     }
+}
+
+/// What a view says of `record`, one the session went on without.
+fn cut_short(record: &str) -> String {
+    format!(
+        "{record} stops before the session does, at its size cap or where it could not be written, \
+         so its last events are missing"
+    )
 }
 
 /// Say on standard error that `n` events of session `pid` were evicted before a read under `--json`
@@ -598,11 +607,7 @@ fn record_view<E: crate::sandbox::lens::Event>(
                 )?;
             }
             if record.truncated {
-                writeln!(
-                    out,
-                    "  {dim}(this session outran the record's size cap; its last events are \
-                     missing){r}"
-                )?;
+                writeln!(out, "  {dim}({}){r}", cut_short("this record"))?;
             }
             write_gaps(&mut out, "", &record.gaps, pal)?;
             if follow {
@@ -721,8 +726,8 @@ pub(crate) struct FeedRows {
 /// What a feed left on disk of a session that has ended.
 pub(crate) struct RecordRows {
     pub(crate) rows: Vec<Row>,
-    /// Whether the record was cut short by the size cap, which a view states rather than letting a
-    /// reader infer it from a tail that stops.
+    /// Whether the record was cut short, by the size cap or a failed write, which a view states
+    /// rather than letting a reader infer it from a tail that stops.
     pub(crate) cut: bool,
     /// What the feed did not see while the session ran.
     pub(crate) gaps: Vec<Gap>,
@@ -1556,14 +1561,10 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                 for (name, why) in &absent {
                     writeln!(out, "  {d}{name}: {why}{r}")?;
                 }
-                // A record that outran its cap shows true events and stops early; saying which feed
+                // A record that was cut short shows true events and stops early; saying which feed
                 // was cut is the only thing that separates that from a session that went quiet.
                 for name in &truncated {
-                    writeln!(
-                        out,
-                        "  {d}{name}: this session outran the record's size cap; its last events \
-                         are missing{r}"
-                    )?;
+                    writeln!(out, "  {d}{name}: {}{r}", cut_short("this record"))?;
                 }
                 for (name, n) in &evicted {
                     writeln!(

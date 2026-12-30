@@ -72,10 +72,10 @@ given explicitly is answered whichever project's session it is, because `sbx ses
 live session with its project beside it, so that is one you were shown and chose.
 
 `--follow` on a finished session says there is nothing writing the record any more and shows it
-once. A record that hit the size cap says its last events are missing, the way a live view says how
-many events fell off the ring. A PID the kernel wrapped round onto names more than one record; the
-newest is shown, and the view says that a choice was made. Under `--json` both are said on standard
-error.
+once. A record that stops before its session, at its size cap or where the disk took no more, says
+its last events are missing, the way a live view says how many events fell off the ring. A PID the
+kernel wrapped round onto names more than one record; the newest is shown, and the view says that a
+choice was made. Under `--json` both are said on standard error.
 
 `sbx logs` looks a session up across **every** feed's records, not just one: a launch with a broker
 and no `--observe` writes a broker record and no exec record, and resolving on a single feed would
@@ -128,7 +128,9 @@ resolved as the egress proxy starts, before an agent runs) but it is real, and i
 keeping the record is a choice rather than the default meaning of `observe`.
 
 The second reason is the disk. A session's record stops at 4 MiB and ends with a `truncated=` line
-saying so, which a busy egress session reaches sooner than a quiet one; a feed's directory keeps the
+saying so, which a busy egress session reaches sooner than a quiet one. One that could not be
+written, on a full disk for instance, stops there with the same line, and a warning names it on the
+launching terminal: a record that stopped is not taken up again. A feed's directory keeps the
 32 most recent finished sessions and drops the rest when a
 new session opens its own. A running session's record is never dropped, whatever its age.
 `sbx gc` does not sweep records: a sweep keyed on liveness would delete a record at the moment it

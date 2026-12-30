@@ -3255,7 +3255,7 @@ function drawActivity() {
     if (whole) {
       return [
         h("div", { class: "notice" }, h("p", {}, "This session has ended. This is what it left on disk."),
-          short.length > 0 && h("p", { class: "help" }, `The record is full before the end for: ${short.map((feed) => FEEDS[feed]).join(", ")}.`),
+          short.length > 0 && h("p", { class: "help" }, `The record stops before the session does, being full or not written, for: ${short.map((feed) => FEEDS[feed]).join(", ")}.`),
           left > 0 && h("p", { class: "help" }, "All of it is read with ", h("code", {}, `sbx logs ${pid}`), ", from the folder of its project.")),
         ...Object.entries(spoilt).map(([feed, reason]) => unread(`${FEEDS[feed]}: ${reason}`)),
       ];
@@ -3427,7 +3427,7 @@ function drawFiles() {
     redraw(notes, [missed, gaps, feed?.cut, feed?.state, more, all.length > 0, fits.length > 0, ended, whole], () => [
       unseen(gaps),
       missed > 0 && h("div", { class: "notice" }, h("p", {}, `${count(missed, "change")} went by before this page could read ${missed === 1 ? "it" : "them"}: a file may be missing here.`)),
-      feed?.cut && h("div", { class: "notice" }, h("p", {}, "The record is full before the end: what was written after that is not listed.")),
+      feed?.cut && h("div", { class: "notice" }, h("p", {}, "The record stops before the session does, being full or not written: what was done after that is not listed.")),
       more && h("div", { class: "notice" }, h("p", {}, `Only ${count(most, "file")} are listed: those something runs later, then the latest ones.`)),
       all.length > 0 && !fits.length && h("p", { class: "help" }, "No file matches."),
       !all.length && read && h("div", { class: "notice" }, h("p", {}, ended ? "No file it wrote is recorded." : "Nothing yet. A file shows here once it is written.")),

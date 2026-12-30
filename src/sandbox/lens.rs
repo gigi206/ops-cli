@@ -538,8 +538,9 @@ pub(crate) const RECORD_AMEND: &str = "amend ";
 /// with a `truncated=` line rather than silently stopping, so a reader is told the tail is missing.
 pub(crate) const RECORD_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// The note the writer appends when a session outruns [`RECORD_MAX_BYTES`], written once and read
-/// as the reader's own ceiling below. It is the only thing that may follow the cap.
+/// The note the writer ends a record with when the session goes on without it: past
+/// [`RECORD_MAX_BYTES`], or once a line could not be written. Written once, and counted in the
+/// reader's own ceiling below. It is the only thing that may follow the cap.
 const RECORD_TRUNCATED_NOTE: &[u8] = b"truncated=1\n";
 
 /// The largest record [`read_record_with`] will hold in memory.
@@ -648,10 +649,24 @@ pub(crate) struct Recorder {
     needles: crate::sandbox::notify_sink::Needles,
 }
 
-/// The open half of a [`Recorder`]: the file and how many bytes have gone into it.
+/// The open half of a [`Recorder`]: the file, where it is, and how many bytes have gone into it.
 struct OpenRecord {
     file: std::fs::File,
+    path: PathBuf,
     written: u64,
+}
+
+impl OpenRecord {
+    /// End the record on the note that says its tail is missing.
+    ///
+    /// A write that failed may have put part of its line there. That part is taken back first,
+    /// which leaves the room the note needs on a full disk, and the note goes where it was: the
+    /// file is not opened to append, so past what was cut it would stand behind a run of zeros.
+    fn end_early(mut self) -> io::Result<()> {
+        self.file.set_len(self.written)?;
+        io::Seek::seek(&mut self.file, io::SeekFrom::Start(self.written))?;
+        self.file.write_all(RECORD_TRUNCATED_NOTE)
+    }
 }
 
 impl Recorder {
@@ -691,6 +706,7 @@ impl Recorder {
         Some(Recorder {
             inner: Mutex::new(Some(OpenRecord {
                 file,
+                path: path.to_path_buf(),
                 written: header.len() as u64,
             })),
             needles,
@@ -728,7 +744,8 @@ impl Recorder {
     }
 
     /// Write one line, or close the record when it would outgrow [`RECORD_MAX_BYTES`] or the write
-    /// fails.
+    /// fails, on a note that says so. A write that fails is told on standard error too, once: it is
+    /// no choice of sbx's, and the note may meet the same failure.
     fn append(&self, line: String) {
         // Newline-terminated here rather than by each producer. Every writer formats a line, and
         // one of them formats it without the terminator (the task plane's, whose wire adds it at the
@@ -740,19 +757,34 @@ impl Recorder {
             false => line + "\n",
         };
         let mut g = locked(&self.inner);
-        let Some(open) = g.as_mut() else {
+        let Some(mut open) = g.take() else {
             return;
         };
-        if open.written + line.len() as u64 > RECORD_MAX_BYTES {
-            let _ = open.file.write_all(RECORD_TRUNCATED_NOTE);
-            *g = None;
-            return;
+        let failed = if open.written + line.len() as u64 > RECORD_MAX_BYTES {
+            let path = open.path.clone();
+            open.end_early().err().map(|e| (path, e))
+        } else {
+            match open.file.write_all(line.as_bytes()) {
+                Ok(()) => {
+                    open.written += line.len() as u64;
+                    *g = Some(open);
+                    None
+                }
+                Err(e) => {
+                    let path = open.path.clone();
+                    let _ = open.end_early();
+                    Some((path, e))
+                }
+            }
+        };
+        drop(g);
+        if let Some((path, e)) = failed {
+            crate::diag::warn(&format!(
+                "`{}`: this record could not be written ({e}), so it ends there, and what the \
+                 session does from now on is not in it",
+                crate::diag::visible_path(&path)
+            ));
         }
-        if open.file.write_all(line.as_bytes()).is_err() {
-            *g = None;
-            return;
-        }
-        open.written += line.len() as u64;
     }
 }
 
@@ -769,8 +801,9 @@ pub(crate) struct Record<E> {
     pub(crate) project: String,
     /// The `app=` header, for an `sbx app <name>` launch.
     pub(crate) app: Option<String>,
-    /// Whether the record ends on a `truncated=` line, meaning the session outran the cap and the
-    /// tail is missing. Surfaced by the reader the way an eviction gap is, never swallowed.
+    /// Whether the record ends on a `truncated=` line, meaning the session went on past the cap or
+    /// past a write that failed, and the tail is missing. Surfaced by the reader the way an
+    /// eviction gap is, never swallowed.
     pub(crate) truncated: bool,
     /// What the lens did not see while the session ran.
     pub(crate) gaps: Vec<Gap>,
@@ -2029,6 +2062,106 @@ mod tests {
             before,
             "a closed record must not accept another line"
         );
+    }
+
+    /// A record on a full disk ends on the note too, so that what is read back is not taken for the
+    /// whole session: the disk is a small one of its own here, and the line that does not fit is
+    /// cut by it part way.
+    #[test]
+    fn a_record_a_full_disk_stops_says_so() {
+        let tmp = crate::testutil::TmpDir::new();
+        if let Err(why) = crate::testutil::alone_with_mounts(
+            concat!(module_path!(), "::recorded_on_a_full_disk"),
+            tmp.path(),
+            "a record on a full disk",
+        ) {
+            skip_incapable!("skipping: {why}");
+        }
+    }
+
+    /// The body [`a_record_a_full_disk_stops_says_so`] runs alone, with a mount of its own to make;
+    /// anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone, in a user and mount namespace of the test that runs it"]
+    fn recorded_on_a_full_disk() {
+        crate::testutil::when_run_alone(|dir| {
+            let at = std::ffi::CString::new(dir.as_encoded_bytes()).map_err(io::Error::other)?;
+            // Three pages: one for the directory entry the kernel may count, and room for a few
+            // lines. SAFETY: every pointer is to a NUL-terminated string that outlives the call.
+            let mounted = unsafe {
+                libc::mount(
+                    c"none".as_ptr(),
+                    at.as_ptr(),
+                    c"tmpfs".as_ptr(),
+                    0,
+                    c"size=12k".as_ptr().cast(),
+                )
+            };
+            if mounted != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let path = Path::new(dir).join("record-1-2.log");
+            let record = Recorder::create(&path, "/p", None, needles(&[])).unwrap();
+            let line = |n: u32| format!("event seq={n} at={n} tail={}", "x".repeat(700));
+            (1..100).for_each(|n| record.record(&line(n)));
+
+            let read = read_record::<TestEvent>(&path)?;
+            let seen: Vec<u64> = read.events.iter().map(|e| e.seq).collect();
+            assert!(seen.len() > 2, "the disk held a few lines: {seen:?}");
+            assert_eq!(seen, (1..=seen.len() as u64).collect::<Vec<_>>());
+            let mut kept = String::from("project=/p\n");
+            (1..=seen.len() as u32).for_each(|n| kept += &(line(n) + "\n"));
+            let body = std::fs::read_to_string(&path)?;
+            assert_eq!(body, kept + "truncated=1\n");
+            assert!(read.truncated, "its tail is missing, and it is read so");
+            Ok(())
+        });
+    }
+
+    /// A record that could not be written is told of on standard error, once for all the lines that
+    /// follow, and with the file it is about. One that reached its cap is not: that is what sbx
+    /// keeps.
+    #[test]
+    fn a_record_that_cannot_be_written_is_told_of_once() {
+        let ran = crate::testutil::run_alone(concat!(module_path!(), "::recorded_nowhere"));
+        assert!(ran.ended_well(), "{ran:?}");
+        let told: Vec<&str> = ran
+            .stderr
+            .lines()
+            .filter(|l| l.contains("record"))
+            .collect();
+        assert_eq!(told.len(), 1, "{ran:?}");
+        assert!(
+            told[0].contains("record-9-9.log") && told[0].contains("could not be written"),
+            "{ran:?}"
+        );
+    }
+
+    /// The body [`a_record_that_cannot_be_written_is_told_of_once`] runs alone, for its own
+    /// standard error; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone, by the test that reads what it writes"]
+    fn recorded_nowhere() {
+        crate::testutil::when_run_alone(|_| {
+            let dir = crate::testutil::TmpDir::new();
+            let full = dir.path().join("record-8-8.log");
+            let capped = Recorder::create(&full, "/p", None, needles(&[])).unwrap();
+            locked(&capped.inner).as_mut().unwrap().written = RECORD_MAX_BYTES;
+            capped.record("event seq=1 at=1 tail=x");
+            // A file opened to be read refuses every write.
+            let path = dir.path().join("record-9-9.log");
+            std::fs::write(&path, "project=/p\n")?;
+            let shut = Recorder {
+                inner: Mutex::new(Some(OpenRecord {
+                    file: std::fs::File::open(&path)?,
+                    path,
+                    written: 11,
+                })),
+                needles: needles(&[]),
+            };
+            (1..4).for_each(|n| shut.record(&format!("event seq={n} at={n} tail=x")));
+            Ok(())
+        });
     }
 
     /// The identity lines are matching keys, compared against what a reader derives on its own. A
