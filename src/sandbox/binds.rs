@@ -1815,6 +1815,19 @@ fn project_pool(data_dir: &Path, project: &Path) -> Option<(String, PathBuf)> {
     Some((PROJECT_POOL.to_string(), base.join(pool)))
 }
 
+/// Whether the project at `cwd` has a mise pool of its own that a cage of `runtime` would be shown
+/// if the launch shared it ([`Overlay::share_project_pool`]): only a global app has a pool apart
+/// from it, and there is one only once `sbx run` has filled it.
+pub(crate) fn has_project_pool(data_dir: &Path, cwd: &Path, runtime: Runtime) -> bool {
+    let Ok(project) = canonicalize_project(cwd) else {
+        return false;
+    };
+    project_runtime(data_dir, &project, runtime)
+        .mise_project_src
+        .is_some()
+        && project_pool(data_dir, &project).is_some()
+}
+
 /// Hold the project's own mise pool open, every link on its path refused, as the source bubblewrap
 /// mounts at its shared destination, when `spec` mounts it there. `None` when it does not.
 ///

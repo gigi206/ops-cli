@@ -1651,11 +1651,13 @@ fn inline_flake_build<'a>(
                 inline_flake_names.join(", ")
             ));
         } else {
-            crate::diag::error(&format!(
-                "sbx: building inline flakes in-cage via nix build: {} (each flake's fetch \
-                 host must be in [network].allow under an allowlist)",
-                inline_flake_names.join(", ")
-            ));
+            if !prep.in_batch {
+                crate::diag::error(&format!(
+                    "sbx: building inline flakes in-cage via nix build, if not built yet: {} \
+                     (each flake's fetch host must be in [network].allow under an allowlist)",
+                    inline_flake_names.join(", ")
+                ));
+            }
             wraps.push((
                 WrapLayer::FlakeEquip,
                 Box::new(move |cmd| {
@@ -3858,9 +3860,9 @@ pub(super) fn build(
         ExitCode::FAILURE
     })?;
     let pins_home = binds::pins_the_home(&spec);
-    if (!config_binds.is_empty() || pins_home) && !super::cage::bwrap_binds_descriptors(&prep.bwrap)
-    {
-        for warning in mounted_by_path_warnings(&prep.bwrap, !config_binds.is_empty(), pins_home) {
+    if !super::cage::bwrap_binds_descriptors(&prep.bwrap) {
+        let without = WithoutBindFd::of(prep, runtime, &config_binds, pins_home);
+        for warning in without.warnings(&prep.bwrap) {
             crate::diag::warn(&warning);
         }
     }
@@ -4038,28 +4040,61 @@ fn unlaid_pins_error(unlaid: &[binds::ExtraBind]) -> String {
     )
 }
 
-/// The warnings a launch prints when its bubblewrap has no `--bind-fd`: one when `[bind]` sources
-/// are mounted by path (`binds_by_path`), one when `[open]` pins directories over the cage's home
-/// (`pins_home`). The bubblewrap is `SBX_BWRAP_BIN`, the copy under the data directory or the one
-/// on `PATH`, all placed by the environment, and `diag::warn` keeps line breaks, so its path is
-/// written the way [`crate::diag::visible_path`] writes it.
-fn mounted_by_path_warnings(bwrap: &Path, binds_by_path: bool, pins_home: bool) -> Vec<String> {
-    let bwrap = crate::diag::visible_path(bwrap);
-    let mut warnings = Vec::new();
-    if binds_by_path {
-        warnings.push(format!(
+/// What a launch does otherwise for a bubblewrap with no `--bind-fd`, each told by a warning.
+struct WithoutBindFd {
+    /// `[bind]` sources are mounted by path.
+    binds_by_path: bool,
+    /// `[open]` pins directories over the cage's home, mounted by path too.
+    pins_home: bool,
+    /// The project's own mise pool, which `[apps] read_project_pool` shares with this app, is left
+    /// out: it is mounted from a held descriptor or not at all.
+    pool_left_out: bool,
+}
+
+impl WithoutBindFd {
+    /// What this launch of `runtime` does otherwise, mounting `config_binds` and pinning the home's
+    /// directories when `pins_home`.
+    fn of(
+        prep: &Prepared,
+        runtime: binds::Runtime,
+        config_binds: &[crate::config::Bind],
+        pins_home: bool,
+    ) -> Self {
+        WithoutBindFd {
+            binds_by_path: !config_binds.is_empty(),
+            pins_home,
+            pool_left_out: prep.cfg.apps_read_project_pool
+                && binds::has_project_pool(prep.layout.data_dir(), &prep.cwd, runtime),
+        }
+    }
+
+    /// The warnings, naming `bwrap`. It is `SBX_BWRAP_BIN`, the copy under the data directory or
+    /// the one on `PATH`, all placed by the environment, and `diag::warn` keeps line breaks, so its
+    /// path is written the way [`crate::diag::visible_path`] writes it.
+    fn warnings(&self, bwrap: &Path) -> Vec<String> {
+        let bwrap = crate::diag::visible_path(bwrap);
+        let mut warnings = Vec::new();
+        if self.binds_by_path {
+            warnings.push(format!(
             "{bwrap} has no `--bind-fd`, so the `[bind]` sources are mounted by path: a cage that \
              can write a parent of one could replace that parent with a link before the mount"
         ));
-    }
-    if pins_home {
-        warnings.push(format!(
+        }
+        if self.pins_home {
+            warnings.push(format!(
             "{bwrap} has no `--bind-fd`, so the directories `[open]` pins over the cage's home are \
              mounted by path: a cage sharing this home that is still running could replace one \
              with a link before the mount"
         ));
+        }
+        if self.pool_left_out {
+            warnings.push(format!(
+                "{bwrap} has no `--bind-fd`, so `[apps] read_project_pool` has no effect: this app \
+             does not run the tools `sbx run` installed in the project"
+            ));
+        }
+        warnings
     }
-    warnings
 }
 
 /// Whether this launch runs behind the netns holder, and with what.

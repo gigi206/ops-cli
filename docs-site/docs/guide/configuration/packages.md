@@ -337,7 +337,8 @@ A tool `sbx run` has not installed yet is fetched by the app as before, and so i
 Unlike an app's pool, this one sits inside a home its cage can write. It is therefore never mounted
 by its path: the launch holds it open with every link on its path refused, bubblewrap mounts the
 object held (`--ro-bind-fd`), and the cage checks what it sees there against what was held before
-anything runs. On a bubblewrap without `--bind-fd` the pool is not shared at all.
+anything runs. On a bubblewrap without `--bind-fd` the pool is not shared at all, and the launch of
+a global app says so where there is one to share.
 
 This is a security field, [trusted-only](#why-the-tool-sources-are-trusted-only), and project-only
 like `[apps] share_install_pools`. What it gives up is that a tool the project's shell installed

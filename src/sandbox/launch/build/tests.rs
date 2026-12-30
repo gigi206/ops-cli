@@ -3053,7 +3053,12 @@ fn the_paths_a_launch_names_in_its_diagnostics_are_written_out() {
         dest: data.join("projects"),
         writable: false,
     }];
-    let by_path = mounted_by_path_warnings(&forged(Path::new("/opt/bwrap")), true, true);
+    let without = WithoutBindFd {
+        binds_by_path: true,
+        pins_home: true,
+        pool_left_out: true,
+    };
+    let by_path = without.warnings(&forged(Path::new("/opt/bwrap")));
     let rows = [
         (
             "a pin that cannot be created",
@@ -3098,6 +3103,11 @@ fn the_paths_a_launch_names_in_its_diagnostics_are_written_out() {
             by_path.get(1).cloned().unwrap_or_default(),
             "pins over the cage's home",
         ),
+        (
+            "bubblewrap, under [apps] read_project_pool",
+            by_path.get(2).cloned().unwrap_or_default(),
+            "`[apps] read_project_pool` has no effect",
+        ),
     ];
     let failed: Vec<_> = rows
         .into_iter()
@@ -3106,6 +3116,99 @@ fn the_paths_a_launch_names_in_its_diagnostics_are_written_out() {
         })
         .collect();
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The body [`an_inline_flake_is_announced_as_built_only_when_it_is_not_yet`] runs alone, to read
+/// what is printed; anywhere else it does nothing.
+#[test]
+#[ignore = "run alone, by the test that reads what it prints"]
+fn inline_flakes_announced() {
+    crate::testutil::when_run_alone(|dir| {
+        let userland = stand_in_userland(PathBuf::from("/bin/sh"), PathBuf::from("/bin/mise"));
+        let cfg = crate::testutil::resolved_channels(None, None);
+        let mut prep = stand_in_prepared(Path::new(dir), cfg, userland);
+        let pairs = [(
+            "path:/x#default".to_string(),
+            PathBuf::from("/x"),
+            PathBuf::from("/y"),
+            "tool".to_string(),
+        )];
+        for (in_batch, name) in [(false, "alone"), (true, "batched")] {
+            prep.in_batch = in_batch;
+            let mut wraps = Vec::new();
+            inline_flake_build(&prep, &pairs, &[name.to_string()], &mut wraps);
+            // The build is registered either way: only the line is left out.
+            crate::testutil::written(&format!("{name}: {} build(s)\n", wraps.len()))?;
+        }
+        Ok(())
+    });
+}
+
+/// The line of the inline flakes says that one already built is not built again, and a roll, which
+/// opens a cage per group, leaves it out as it does the line of the mise tools.
+#[test]
+fn an_inline_flake_is_announced_as_built_only_when_it_is_not_yet() {
+    let ran = crate::testutil::run_alone(concat!(module_path!(), "::inline_flakes_announced"));
+    assert!(ran.ended_well(), "{ran:?}");
+    for built in ["alone: 1 build(s)", "batched: 1 build(s)"] {
+        assert!(ran.stdout.contains(built), "{ran:?}");
+    }
+    let lines: Vec<&str> = ran
+        .stderr
+        .lines()
+        .filter(|line| line.contains("inline flakes"))
+        .collect();
+    assert!(
+        matches!(lines[..], [line] if line.contains("if not built yet: alone")),
+        "{ran:?}"
+    );
+}
+
+/// What a launch does otherwise without `--bind-fd` is told of that launch alone: its binds when it
+/// has some, and the project's pool when it could have been shared, which is with a global app,
+/// once `sbx run` has filled it, unless `[apps] read_project_pool` says no.
+#[test]
+fn a_launch_tells_only_what_it_does_without_bind_fd() {
+    let dir = TmpDir::new();
+    let cfg = crate::testutil::resolved_channels(None, None);
+    let userland = stand_in_userland(PathBuf::from("/bin/sh"), PathBuf::from("/bin/mise"));
+    let mut prep = stand_in_prepared(dir.path(), cfg, userland);
+    prep.cfg.apps_read_project_pool = true;
+    let app = binds::Runtime::GlobalApp("claude");
+    let told = |prep: &super::super::Prepared, runtime, binds: &[_], pins_home| {
+        let without = WithoutBindFd::of(prep, runtime, binds, pins_home);
+        (
+            without.binds_by_path,
+            without.pins_home,
+            without.pool_left_out,
+        )
+    };
+    let nothing = (false, false, false);
+    assert_eq!(told(&prep, app, &[], false), nothing, "no pool yet");
+    let bind = crate::config::Bind {
+        path: PathBuf::from("/a"),
+        writable: false,
+    };
+    assert_eq!(told(&prep, app, &[bind], false), (true, false, false));
+    assert_eq!(told(&prep, app, &[], true), (false, true, false));
+
+    let id = binds::project_runtime_id(&prep.cwd).unwrap();
+    let home = prep
+        .layout
+        .data_dir()
+        .join("projects")
+        .join(id)
+        .join("home");
+    std::fs::create_dir_all(home.join(".local/share/mise/installs")).unwrap();
+    assert_eq!(told(&prep, app, &[], false), (false, false, true));
+    for own in [
+        binds::Runtime::ProjectApp("claude"),
+        binds::Runtime::ProjectDefault,
+    ] {
+        assert_eq!(told(&prep, own, &[], false), nothing);
+    }
+    prep.cfg.apps_read_project_pool = false;
+    assert_eq!(told(&prep, app, &[], false), nothing);
 }
 
 /// Every withholding of a launch is announced as a trust drop, and only those: the resolution's own

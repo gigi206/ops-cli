@@ -5737,28 +5737,110 @@ fn a_net_learn_run_whose_cage_bubblewrap_refused_says_it_never_reached_its_comma
     );
 }
 
+/// A bubblewrap that takes no `--bind-fd` still launches, and the launch says what it does
+/// otherwise: the `[bind]` sources go by path, and the project's mise pool is not shared with a
+/// global app. The stand-in is the real bubblewrap with its help hidden, which is what the launch
+/// reads the option from.
+#[test]
+fn a_bubblewrap_without_bind_fd_is_told_and_does_not_stop_a_launch() {
+    let project = TmpDir::prefixed("r", "nofd-project");
+    let data = TmpDir::prefixed("r", "nofd-data");
+    let state = TmpDir::prefixed("r", "nofd-state");
+    let engine = TmpDir::prefixed("r", "nofd-engine");
+    let bound = TmpDir::prefixed("r", "nofd-bound");
+    std::fs::write(bound.path().join("file"), "bound").unwrap();
+    std::fs::write(
+        project.path().join(".sbx.toml"),
+        format!(
+            "binds = [{:?}]\n[apps]\nread_project_pool = true\n[network]\nmode = \"none\"\n\
+             [app.probe]\ncmd = [\"cat\", {:?}]\n",
+            bound.path().display().to_string(),
+            bound.path().join("file").display().to_string(),
+        ),
+    )
+    .unwrap();
+
+    probe_or_skip!(
+        "bubblewrap without --bind-fd e2e",
+        run_in(project.path(), data.path(), &["true"])
+    );
+    let Some(real) = common::bwrap_on_path() else {
+        skip_incapable!("skipping bubblewrap without --bind-fd e2e: no bwrap on PATH");
+        return;
+    };
+    let stand_in = bwrap_stand_in(
+        engine.path(),
+        &format!(
+            "[ \"$1\" = --help ] && exit 0\nexec {real} \"$@\"\n",
+            real = common::sh(&real),
+        ),
+    );
+    let trusted = sbx_in(
+        project.path(),
+        data.path(),
+        state.path(),
+        &["trust", "--yes", ".sbx.toml"],
+    );
+    assert!(
+        trusted.status.success(),
+        "sbx trust failed: {}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+    // The pool `sbx run` fills, which there is something to say about only once it exists.
+    for tree in project_trees(data.path()) {
+        std::fs::create_dir_all(tree.join("home/.local/share/mise/installs")).unwrap();
+    }
+    let probe = |bwrap: &Path| {
+        let out = sbx_session_in(project.path(), data.path(), state.path())
+            .env("SBX_BWRAP_BIN", bwrap)
+            .args(["app", "run", "probe"])
+            .output()
+            .expect("spawn sbx");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("bound"),
+            "{stderr}"
+        );
+        stderr
+    };
+    let said = probe(&stand_in);
+    for told in [
+        "the `[bind]` sources are mounted by path",
+        "`[apps] read_project_pool` has no effect",
+    ] {
+        assert_eq!(said.matches(told).count(), 1, "{told}: {said}");
+    }
+    let help = Command::new(&real).arg("--help").output();
+    if help.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--ro-bind-fd")) {
+        let said = probe(&real);
+        assert!(!said.contains("has no `--bind-fd`"), "{said}");
+    }
+}
+
 /// A bubblewrap stand-in, written in `dir`, that makes the real bubblewrap refuse the setup of the
 /// one cage that asks for a setup report, the learning cage's, by adding a bind with no source to
 /// that call. Every other call runs the real bubblewrap untouched. `None` when `PATH` holds no
 /// bubblewrap for it to run.
 fn bwrap_refusing_the_learning_cage(dir: &Path) -> Option<PathBuf> {
-    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|dir| dir.join("bwrap"))
-        .find(|candidate| candidate.is_file())?;
-    let stand_in = dir.join("bwrap");
-    std::fs::write(
-        &stand_in,
-        format!(
-            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = --json-status-fd ]; then\n    \
+    let real = common::bwrap_on_path()?;
+    Some(bwrap_stand_in(
+        dir,
+        &format!(
+            "for a in \"$@\"; do\n  if [ \"$a\" = --json-status-fd ]; then\n    \
              exec {real} --ro-bind /sbx-e2e-no-such-source /sbx-e2e-mnt \"$@\"\n  fi\ndone\n\
              exec {real} \"$@\"\n",
             real = common::sh(&real),
         ),
-    )
-    .unwrap();
+    ))
+}
+
+/// A program named `bwrap` in `dir` that runs `script`, a body for `sh`.
+fn bwrap_stand_in(dir: &Path, script: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
+    let stand_in = dir.join("bwrap");
+    std::fs::write(&stand_in, format!("#!/bin/sh\n{script}")).unwrap();
     std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
-    Some(stand_in)
+    stand_in
 }
 
 #[test]

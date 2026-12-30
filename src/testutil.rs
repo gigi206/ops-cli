@@ -1005,6 +1005,7 @@ impl Drop for Named {
 }
 
 /// How a process [`run_within`] ran ended, and what it wrote.
+#[derive(Debug)]
 pub(crate) struct Ran {
     pub(crate) status: std::process::ExitStatus,
     pub(crate) stdout: String,
