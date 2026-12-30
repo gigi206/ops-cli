@@ -241,6 +241,12 @@ pub(crate) fn try_flock_at(path: &Path, exclusive: bool) -> io::Result<Option<fs
     }
 }
 
+/// [`try_flock_at`], exclusive, on a lock file that may not be there: [`Attempt::Gone`] then, which
+/// is a lock nobody holds, and nothing is created. For a sweep that asks whether a tree is in use.
+pub(crate) fn try_flock_there(path: &Path) -> io::Result<Attempt<fs::File>> {
+    try_flock_in(path, true, Parent::Untouched)
+}
+
 /// What taking a lock does when the directory its file goes in is not there.
 #[derive(Clone, Copy)]
 enum Parent {

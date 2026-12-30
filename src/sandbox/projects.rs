@@ -226,12 +226,13 @@ fn reap_dead_trees(
 
     // A tree the recursive delete could not get past. Named rather than folded into the reclaimed
     // count, and its bytes deliberately excluded from `freed`: a removal can fail part-way, so what
-    // is left is neither the whole tree nor nothing, and a figure either way would be wrong.
+    // is left is neither the whole tree nor nothing, and a figure either way would be wrong. What
+    // is left at its name there is whole all the same ([`super::gc::reap_one`]).
     for (dir, error) in &report.failed {
         crate::diag::error(&format!(
-            "sbx projects rm: could not remove {}: {error}. What is left is neither the whole \
-             tree nor nothing — inspect it before retrying.",
-            crate::diag::visible_path(dir)
+            "sbx projects rm: could not remove {}: {error}. {}",
+            crate::diag::visible_path(dir),
+            REMOVAL_CUT_SHORT
         ));
     }
     // Whether the project of such a tree is gone is unknown: every sweep leaves it alone, and the
@@ -276,6 +277,10 @@ fn reap_dead_trees(
         && report.unlocked.is_empty()
         && report.stopped.is_none()
 }
+
+/// What `sbx projects rm` says of a tree it could not remove whole.
+const REMOVAL_CUT_SHORT: &str = "What is still at its name there is whole, and a launch can use it. \
+                                 Run this again once the cause is settled to remove the rest.";
 
 /// How the sweep of `sbx projects rm` holds a tree it comes to remove
 /// ([`super::gc::reap_dead_projects`]): its store lock, taken without waiting, and the sessions
@@ -1300,10 +1305,9 @@ pub(crate) fn projects_rm(
             // it reclaimed on every run.
             super::gc::ReapOneOutcome::Failed { dir, error } => {
                 crate::diag::error(&format!(
-                    "sbx projects rm: could not remove `{}`: {error}. \
-                     What is left is neither the whole tree nor nothing — inspect it before \
-                     retrying.",
-                    crate::diag::visible_path(&dir)
+                    "sbx projects rm: could not remove `{}`: {error}. {}",
+                    crate::diag::visible_path(&dir),
+                    REMOVAL_CUT_SHORT
                 ));
                 had_error = true;
             }

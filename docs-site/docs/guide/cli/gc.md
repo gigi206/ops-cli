@@ -35,8 +35,8 @@ See also: [`sbx store`](store) · [`sbx projects`](projects) · [Garbage collect
 - `--optimise`: deduplicates rather than collects: see [Deduplication](#deduplication) below.
 - `--all`: also collects the shared store: the closures no live project or locked
   channel revision still roots: under an exclusive lock, and sweeps the **unpacked distribution
-  images** nothing names any more and the **per-launch runtime files** of launches that are gone
-  (see below).
+  images** nothing names any more, the **per-launch runtime files** of launches that are gone
+  and what [an unfinished removal](#unfinished-removals) left (see below).
 
 Before it collects, `sbx gc` provisions what the project declares, as a launch does, so that the
 sweep keeps it. A package declared since the last launch is downloaded or built, in a dry run too,
@@ -67,8 +67,8 @@ and says which on stderr:
 - **this project's store**: the collection is refused outright, because a live sandbox
   holding this project cannot be ruled out. The same refusal appears when a sandbox really
   is running here: stop it first, see [`sbx session`](session).
-- **`--all`**: the per-launch runtime files and the distribution trees are left alone, for
-  the same reason. The **shared** store is still collected, because it is keyed by what the
+- **`--all`**: the per-launch runtime files, the distribution trees and what an unfinished
+  removal left stay where they are, for the same reason. The **shared** store is still collected, because it is keyed by what the
   nix roots hold rather than by which project is live.
 
 The verbs that only report are not gated: [`sbx projects`](projects) still lists every
@@ -192,6 +192,17 @@ So the finished ones are added together into one file per project (and app), and
 originals go. The totals are identical before and after; what changes is how many files
 hold them. A running session's file is left alone, since it is still being written.
 `sbx net stats --reset` remains the way to actually discard counters.
+
+## Unfinished removals
+
+[`sbx projects rm`](projects#rm) and [`sbx app rm --purge`](app#removing-an-app) empty large
+trees, and either can fail part-way or be cut short. Each first renames every directory at the top
+of the tree to `.sbx-removing-<number>`, then removes them there. So a directory still at its own
+name is whole, and a launch never takes a store path or a tool that is half gone for a complete one.
+
+What such a removal leaves is removed by the next launch of that project, which reads none of it,
+or by running the removal again. `sbx gc --all` counts what is left in every project and app, and
+`--prune` removes it. A tree a launch or a removal is working on is passed over.
 
 ## Distribution image trees
 

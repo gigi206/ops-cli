@@ -2970,6 +2970,13 @@ pub(super) fn build(
         Err(_) => None,
     };
 
+    // What a removal of this project's tree, or of an app's in it, set aside and did not finish
+    // with. Here because the store lock says no removal is still at it.
+    if let (Some(_), Ok((id, _))) = (&store_lock, &identity) {
+        let tree = crate::sandbox::projectstore::project_dir(&prep.layout, id);
+        crate::sandbox::gc::sweep_set_aside(&tree);
+    }
+
     // The project's marker, before anything is provisioned rather than after the seed. A
     // provisioner registers its out-links under `gcroots/projects/<id>/` from its first build,
     // and `sbx gc --prune` reads a project as gone when `projects/<id>` does not exist: between

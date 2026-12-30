@@ -185,6 +185,9 @@ sbx projects rm --dead --yes         # reap them
 sbx projects rm --dead --yes --gc    # + collect the freed shared-store closures
 ```
 
+A removal that could not finish names what stopped it and exits 1. What still has its own name in
+the tree is whole, and [the rest](gc#unfinished-removals) goes with the next removal or launch.
+
 The next launch in a removed tree's project sets it up again: its store is seeded from the shared
 one, and what was built into it is built again. What its homes held does not come back. The tree
 keeps the project's own home, and the home of each app launched there with

@@ -1045,12 +1045,21 @@ fn gc_all_leaves_a_distribution_tree_alone_when_the_registry_cannot_be_read() {
     let root = tree.join("roots/1234567890abcdef");
     std::fs::write(&root, b"x").unwrap();
 
+    // What an unfinished removal left is swept by the same pass, and waits with it.
+    let aside = fx
+        .data_home
+        .path()
+        .join("sbx/apps/demo")
+        .join(format!(".sbx-removing-{}", "0a".repeat(16)));
+    std::fs::create_dir_all(&aside).unwrap();
+
     let sessions = fx.data_home.path().join("sbx/sessions");
     std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
     let _ = std::fs::remove_dir_all(&sessions);
     std::fs::write(&sessions, b"not a directory").unwrap();
 
     let out = fx.run(&["gc", "--all", "--prune"]);
+    assert!(aside.is_dir(), "{}", text(&out));
     assert!(
         root.exists(),
         "the gcroot of a holder whose liveness was never established was dropped: {}",
@@ -1550,6 +1559,44 @@ fn gc_sweeps_dead_launch_runtime_files_but_never_on_a_dry_run() {
         "the sweep must never claim a `stats-*` name, whatever the pid:\n{}",
         text(&out)
     );
+}
+
+/// What a removal cut short left aside is counted by `sbx gc --all` and removed by `--prune`, in a
+/// project's tree and in an app's: nothing launches there any more to do it.
+#[test]
+fn gc_all_removes_what_an_unfinished_removal_left() {
+    let fx = Project::new("projects");
+    let sbx_data = fx.data_home.path().join("sbx");
+    let aside = ["projects/0123456789abcdef", "apps/demo"].map(|tree| {
+        let aside = sbx_data
+            .join(tree)
+            .join(format!(".sbx-removing-{}", "0a".repeat(16)));
+        std::fs::create_dir_all(aside.join("nix")).unwrap();
+        std::fs::write(aside.join("nix/f"), vec![b'x'; 8192]).unwrap();
+        aside
+    });
+    let home = sbx_data.join("apps/demo/home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let out = fx.run(&["gc", "--all"]);
+    assert!(
+        text(&out).contains("unfinished removals — 2 tree(s) left aside would be removed"),
+        "{}",
+        text(&out)
+    );
+    assert!(aside.iter().all(|dir| dir.join("nix/f").is_file()));
+
+    let out = fx.run(&["gc", "--all", "--prune"]);
+    assert!(
+        text(&out).contains("unfinished removals — 2 tree(s) left aside removed, "),
+        "{}",
+        text(&out)
+    );
+    assert!(aside.iter().all(|dir| !dir.exists()), "{}", text(&out));
+    assert!(home.is_dir(), "{}", text(&out));
+
+    let out = fx.run(&["gc", "--all", "--prune"]);
+    assert!(!text(&out).contains("unfinished"), "{}", text(&out));
 }
 
 /// Under `--all` a project store that was not swept does not fail a run that collected the shared

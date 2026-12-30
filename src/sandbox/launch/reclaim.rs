@@ -154,6 +154,19 @@ fn runtime_housekeeping(
         );
     }
 
+    // What `sbx projects rm` or `sbx app rm --purge` was removing when it was cut short: trees as
+    // large as a store or a home, which no launch reads.
+    let left = crate::sandbox::gc::sweep_all_set_aside(layout.data_dir(), prune);
+    if !left.is_empty() {
+        let bytes: u64 = left.iter().map(|(_, b)| b).sum();
+        let verb = if prune { "removed" } else { "would be removed" };
+        outln!(
+            "{h}sbx gc:{r} unfinished removals — {n}{}{r} tree(s) left aside {verb}, {n}{}{r} freed.",
+            left.len(),
+            crate::sandbox::human_bytes(bytes)
+        );
+    }
+
     let stale = crate::sandbox::gc::sweep_runtime_dirs(layout.data_dir(), prune);
     if stale.is_empty() {
         return;

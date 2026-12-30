@@ -970,8 +970,7 @@ pub(crate) fn reap_dead_projects(
         let bytes = measure(&dir);
         // Reclaimed is what the removal did, not what it was asked to do: the failure carries the
         // tree and its reason into `failed`, for the reason that field gives.
-        let lock = std::ffi::OsStr::new(super::projectstore::STORE_LOCK);
-        if let Err(e) = force_remove_dir_all_ending_with(&dir, Some(lock)) {
+        if let Err(e) = remove_project_tree(&dir) {
             failed.push((dir, e));
             continue;
         }
@@ -1079,6 +1078,16 @@ pub(crate) fn is_safe_tree_id(id: &str) -> bool {
         && comps.next().is_none()
 }
 
+/// Remove the project tree `dir`, whose store lock the caller holds, through
+/// [`set_aside_and_remove`]: a launch copies in no store path that is there already, and mise takes
+/// a tool's version for installed when its directory is there, so neither may meet part of one at
+/// its name. The marker outlives everything but the lock, so a tree whose removal was cut short is
+/// still told by its project, and the next sweep takes it.
+fn remove_project_tree(dir: &Path) -> io::Result<()> {
+    use super::projectstore::{PROJECT_MARKER, STORE_LOCK};
+    set_aside_and_remove(dir, &[PROJECT_MARKER, STORE_LOCK].map(std::ffi::OsStr::new))
+}
+
 /// Reap — or, in a dry run, measure — one named project tree. The caller supplies the id, so this
 /// needs no marker and no deadness check: it works on markerless trees too, and on trees a marker
 /// would call idle (the user named it, overriding the "keep" default). The only guard is the
@@ -1113,8 +1122,7 @@ pub(crate) fn reap_one(
         return ReapOneOutcome::Live;
     }
     let bytes = measure(&dir);
-    let lock = std::ffi::OsStr::new(super::projectstore::STORE_LOCK);
-    if prune && let Err(error) = force_remove_dir_all_ending_with(&dir, Some(lock)) {
+    if prune && let Err(error) = remove_project_tree(&dir) {
         return ReapOneOutcome::Failed { dir, error };
     }
     ReapOneOutcome::Tree { dir, bytes }
@@ -1604,7 +1612,8 @@ where
         };
         let bytes = tree_size(&dir);
         let carried_home = dir.join("home").is_dir();
-        match force_remove_dir_all_ending_with(&dir, guard.as_deref().and_then(Path::file_name)) {
+        let last = guard.as_deref().and_then(Path::file_name);
+        match set_aside_and_remove(&dir, last.as_slice()) {
             Ok(()) => removed.push(PurgedHome {
                 path: dir,
                 bytes,
@@ -1851,7 +1860,7 @@ pub(super) fn remove_child(dir: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<
     let is_dir = is_dir_at(dir, &c)?;
     if is_dir {
         // A link swapped in since the `fstatat` fails this open rather than being followed.
-        empty_dir(&open_dir_handle(Some(dir), &c)?, None)?;
+        empty_dir(&open_dir_handle(Some(dir), &c)?, &[])?;
     }
     unlink_at(dir, &c, is_dir)
 }
@@ -2758,16 +2767,30 @@ fn project_is_gone(path: &Path) -> io::Result<bool> {
 /// A symlink root is therefore *unlinked*, which is what "never followed" means for an entry, and
 /// reported as done: what the caller asked to remove is gone, and nothing outside was touched.
 pub(crate) fn force_remove_dir_all(path: &Path) -> io::Result<()> {
-    force_remove_dir_all_ending_with(path, None)
+    remove_tree(path, |root| empty_dir(root, &[]))
 }
 
-/// [`force_remove_dir_all`] that unlinks the root's entry `last`, when it is given and there, after
-/// every other entry of the tree. A lock file the caller holds for the removal stays at its name,
-/// where whoever opens it meets that hold and waits, until nothing else is left to remove.
-pub(crate) fn force_remove_dir_all_ending_with(
-    path: &Path,
-    last: Option<&std::ffi::OsStr>,
-) -> io::Result<()> {
+/// [`force_remove_dir_all`] for a tree some other program reads by the names in it: every directory
+/// the root holds leaves its name ([`set_entries_aside`]) before the first of them is emptied. A
+/// removal is thousands of steps, and one that fails or is cut short part-way then leaves nothing
+/// half-emptied where it would be taken for whole. What it leaves is removed by
+/// [`sweep_set_aside`], or by the next removal of the same tree. The renames are flushed before
+/// anything is removed, so a power cut cannot keep a removal and lose the rename it followed.
+///
+/// The entries of the root named in `last` keep their names, and are unlinked after every other one,
+/// in that order. A lock file the caller holds for the removal stays where whoever opens it meets
+/// that hold and waits, until nothing else is left to remove.
+fn set_aside_and_remove(path: &Path, last: &[&std::ffi::OsStr]) -> io::Result<()> {
+    remove_tree(path, |root| {
+        set_entries_aside(root)?;
+        super::atomicfile::sync_dir(&made_writable(root));
+        empty_dir(root, last)
+    })
+}
+
+/// Remove the tree `path`, its root opened once and handed to `empty`, which takes what it holds.
+/// The rest of [`force_remove_dir_all`]'s promise about the root is kept here.
+fn remove_tree(path: &Path, empty: impl FnOnce(&OwnedFd) -> io::Result<()>) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
 
     // `symlink_metadata` is the lstat: it reads the link itself where `metadata` would read its
@@ -2780,8 +2803,114 @@ pub(crate) fn force_remove_dir_all_ending_with(
         return std::fs::remove_file(path);
     }
     let root = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    empty_dir(&open_dir_handle(None, &root)?, last)?;
+    empty(&open_dir_handle(None, &root)?)?;
     std::fs::remove_dir(path)
+}
+
+/// Take every directory the directory `dir` holds from its name, by a rename within `dir`
+/// ([`move_up`]). A file is left where it is, a lock its holder counts on among them: removing it is
+/// one step.
+///
+/// The first that stays at its name, a mount point for one, is an error that names it, and no
+/// directory has lost anything by then: each is whole, at its name or aside.
+fn set_entries_aside(dir: &OwnedFd) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let names = std::fs::read_dir(made_writable(dir))?
+        .map(|entry| entry.map(|e| e.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    for name in names {
+        let entry = std::ffi::CString::new(name.as_bytes()).map_err(io::Error::other)?;
+        if is_dir_at(dir, &entry)? {
+            move_up(dir, &entry, dir).map_err(|e| {
+                let name = crate::diag::visible(&name.to_string_lossy());
+                io::Error::new(e.kind(), format!("cannot set `{name}` aside: {e}"))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// What the name [`move_up`] gives an entry begins with, before the number it draws.
+const SET_ASIDE: &str = ".sbx-removing-";
+
+/// Whether `name` is one [`move_up`] gives.
+fn is_set_aside(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(SET_ASIDE))
+        .is_some_and(|drawn| drawn.len() == 32 && drawn.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// What removals cut short left set aside in the project tree `tree`, and in the trees apps have in
+/// it ([`set_aside_and_remove`]). Best-effort: a directory that cannot be read has none to give.
+///
+/// A removal holds the tree's store lock from its first rename to its last unlink, so whoever holds
+/// that lock, shared or not, sees nothing a removal is still at.
+fn set_aside_under(tree: &Path) -> Vec<PathBuf> {
+    let mut roots = directories_in(&tree.join("apps"));
+    roots.push(tree.to_path_buf());
+    let entries = roots.iter().flat_map(|root| directories_in(root));
+    entries
+        .filter(|path| path.file_name().is_some_and(is_set_aside))
+        .collect()
+}
+
+/// The directories `dir` holds, no link followed, and none when it cannot be read.
+fn directories_in(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Remove what [`set_aside_under`] finds in the project tree `tree`, for a launch that holds its
+/// store lock. Said when there is any, since a store can take a while to go. Best-effort: a launch
+/// beside this one may be removing the same.
+pub(crate) fn sweep_set_aside(tree: &Path) {
+    let left = set_aside_under(tree);
+    if !left.is_empty() {
+        crate::diag::note("removing what an unfinished removal left of this project's tree");
+    }
+    for left in left {
+        let _ = force_remove_dir_all(&left);
+    }
+}
+
+/// Sweep — or, in a dry run, list — what removals cut short left set aside in every project's tree
+/// and in every app's global one, with the bytes each gives back. For the trees nothing launches in
+/// any more: a launch sweeps its own project's ([`sweep_set_aside`]).
+///
+/// A tree whose lock is held is passed over: a removal may be at it, or a launch sweeping it. The
+/// lock is the one the removal of such a tree holds, a project's store lock or the writer guard of
+/// an app's channel lock, and is not made where it is not there. What stays is not counted, as in
+/// [`sweep_distro_trees`].
+pub(crate) fn sweep_all_set_aside(data_dir: &Path, prune: bool) -> Vec<(PathBuf, u64)> {
+    use super::projectstore::{Attempt, STORE_LOCK, try_flock_there};
+    let projects = directories_in(&data_dir.join("projects"))
+        .into_iter()
+        .map(|tree| (tree.join(STORE_LOCK), tree));
+    let apps = directories_in(&data_dir.join("apps"))
+        .into_iter()
+        .map(|tree| (crate::store::app_channel_guard(&tree), tree));
+    let mut freed = Vec::new();
+    for (lock, tree) in projects.chain(apps) {
+        // Looked for before the lock is taken, so that a tree with nothing to sweep keeps no launch
+        // waiting, and again under it.
+        if set_aside_under(&tree).is_empty() {
+            continue;
+        }
+        let held = try_flock_there(&lock);
+        if !matches!(held, Ok(Attempt::Held(_) | Attempt::Gone)) {
+            continue;
+        }
+        for left in set_aside_under(&tree) {
+            let bytes = tree_size(&left);
+            if !prune || force_remove_dir_all(&left).is_ok() {
+                freed.push((left, bytes));
+            }
+        }
+    }
+    freed
 }
 
 /// Take everything the directory `dir` holds, leaving the directory itself: [`force_remove_dir_all`]
@@ -2798,8 +2927,8 @@ pub(crate) fn force_remove_dir_all_ending_with(
 /// ([`move_up`]). One that cannot be moved is gone down into where it is, as far as the process may
 /// open files.
 ///
-/// `last`, when given, names an entry of `dir` itself that is removed after every other one.
-fn empty_dir(dir: &OwnedFd, last: Option<&std::ffi::OsStr>) -> io::Result<()> {
+/// `last` names entries of `dir` itself that are removed after every other one, in that order.
+fn empty_dir(dir: &OwnedFd, last: &[&std::ffi::OsStr]) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
 
     /// A directory being emptied: its handle, the entries still to remove from it, and the name it
@@ -2821,10 +2950,13 @@ fn empty_dir(dir: &OwnedFd, last: Option<&std::ffi::OsStr>) -> io::Result<()> {
     };
 
     let mut root = read(dir.try_clone()?, None)?;
-    // Entries are taken from the end of `pending`, so the one to remove last goes to its front.
-    if let Some(at) = last.and_then(|last| root.pending.iter().position(|e| e == last)) {
-        let entry = root.pending.remove(at);
-        root.pending.insert(0, entry);
+    // Entries are taken from the end of `pending`, so those to remove last go to its front, each
+    // before the one it follows.
+    for last in last {
+        if let Some(at) = root.pending.iter().position(|e| e == last) {
+            let entry = root.pending.remove(at);
+            root.pending.insert(0, entry);
+        }
     }
     let mut stack = vec![root];
     while let Some(mut level) = stack.pop() {
@@ -2843,7 +2975,7 @@ fn empty_dir(dir: &OwnedFd, last: Option<&std::ffi::OsStr>) -> io::Result<()> {
             if stack.len() >= LEVELS_HELD {
                 // Moving a directory writes the `..` it holds, which its own mode must allow.
                 made_writable(&handle);
-                if let Some(name) = move_up(&level.handle, &name, dir) {
+                if let Ok(name) = move_up(&level.handle, &name, dir) {
                     stack[0].pending.push(name);
                     stack.push(level);
                     continue;
@@ -2875,17 +3007,19 @@ fn made_writable(handle: &OwnedFd) -> PathBuf {
     held
 }
 
-/// Move the entry `name` of the directory `from` into `to` and return the name it has there, or
-/// `None` when it stays where it is, on another filesystem for one. Both ends are resolved from a
+/// Move the entry `name` of the directory `from` into `to` and return the name it has there. An
+/// error leaves it where it is, on another filesystem for one. Both ends are resolved from a
 /// handle and no link is followed, so what a cage swaps in meanwhile is moved as the entry it is.
 /// The name is drawn at random and tried once: one that could be told beforehand would be taken by a
 /// cage that still writes there.
-fn move_up(from: &OwnedFd, name: &std::ffi::CStr, to: &OwnedFd) -> Option<std::ffi::OsString> {
+fn move_up(from: &OwnedFd, name: &std::ffi::CStr, to: &OwnedFd) -> io::Result<std::ffi::OsString> {
     use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
     let mut drawn = [0; 16];
-    SystemRandom::new().fill(&mut drawn).ok()?;
-    let up = format!(".sbx-removing-{:032x}", u128::from_ne_bytes(drawn));
-    let target = std::ffi::CString::new(up.as_str()).ok()?;
+    SystemRandom::new()
+        .fill(&mut drawn)
+        .map_err(|_| io::Error::other("no random number could be drawn"))?;
+    let up = format!("{SET_ASIDE}{:032x}", u128::from_ne_bytes(drawn));
+    let target = std::ffi::CString::new(up.as_str()).map_err(io::Error::other)?;
     // SAFETY: both descriptors are live directories and both names are NUL-terminated and valid for
     // the call.
     let done = unsafe {
@@ -2896,7 +3030,11 @@ fn move_up(from: &OwnedFd, name: &std::ffi::CStr, to: &OwnedFd) -> Option<std::f
             target.as_ptr(),
         )
     };
-    (done == 0).then(|| up.into())
+    if done == 0 {
+        Ok(up.into())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// What a tree occupies on disk: its allocated bytes and the number of distinct inodes it holds.
@@ -5533,7 +5671,7 @@ mod tests {
             let up = move_up(&from, c"dir", &to).expect("it is moved");
             assert!(tmp.path().join(&up).join("in").is_dir());
             assert!(!tmp.path().join("below/dir").exists());
-            assert_eq!(move_up(&from, c"dir", &to), None);
+            assert!(move_up(&from, c"dir", &to).is_err());
             names.insert(up);
         }
         assert_eq!(names.len(), 2);
@@ -6721,6 +6859,245 @@ done"#,
         drop(launch);
     }
 
+    /// Hang a filesystem of its own at the directory `at`, which no removal in this namespace can
+    /// then take, nor move.
+    fn mount_at(at: &Path) -> io::Result<()> {
+        let mounted = Command::new("mount")
+            .args(["-t", "tmpfs", "tmpfs"])
+            .arg(at)
+            .status()?;
+        assert!(mounted.success(), "a mount at {}", at.display());
+        Ok(())
+    }
+
+    /// A removal that stops part-way leaves nothing half-emptied at a name something reads: no
+    /// store path a launch would skip for being there, no version mise would take for installed.
+    /// The marker and the store lock are still there, so the next sweep knows the tree for a dead
+    /// project's and finishes it. Run in mounts of its own, where a mount point stops each removal
+    /// where the test puts it.
+    #[test]
+    fn a_removal_stopped_part_way_leaves_nothing_half_emptied_at_its_name() {
+        for entry in ["a_mount_deep_in_the_tree", "a_mount_at_the_top_of_the_tree"] {
+            let dir = TmpDir::new();
+            let ran = crate::testutil::alone_with_mounts(
+                &format!("{}::{entry}", module_path!()),
+                dir.path(),
+                entry,
+            );
+            if let Err(why) = ran {
+                skip_incapable!("skipping {entry}: {why}");
+            }
+        }
+    }
+
+    /// The names at the root of `tree`, sorted, those a removal set aside told as `aside`.
+    fn names_at(tree: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(tree)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .map(|name| match is_set_aside(&name) {
+                true => "aside".into(),
+                false => name.into_string().unwrap(),
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Run by [`a_removal_stopped_part_way_leaves_nothing_half_emptied_at_its_name`]; anywhere else
+    /// it does nothing.
+    #[test]
+    #[ignore = "run alone, as root of namespaces of its own"]
+    fn a_mount_deep_in_the_tree() {
+        crate::testutil::when_run_alone(|base| {
+            let base = Path::new(base);
+            let projects = base.join("projects");
+            let none = BTreeSet::new();
+            let sweep = |id: &str| {
+                let tree = projects.join(id);
+                std::fs::create_dir_all(tree.join("store/nix/store/abcd/lib"))?;
+                std::fs::create_dir_all(tree.join("apps/demo/mise/installs/jq/1.7.1/bin"))?;
+                std::fs::write(tree.join("tools.lock"), b"")?;
+                std::fs::write(tree.join("store.lock"), b"")?;
+                mount_at(&tree.join("store/nix/store/abcd/lib"))?;
+                io::Result::Ok(tree)
+            };
+
+            // Named, on a project that is still there.
+            let real = base.join("real");
+            std::fs::create_dir(&real)?;
+            make_tree(&projects, "aaaaaaaaaaaaaaaa", Some(&real));
+            let tree = sweep("aaaaaaaaaaaaaaaa")?;
+            let out = reap_one(&projects, "aaaaaaaaaaaaaaaa", &none, true, &tree_size);
+            assert!(matches!(out, ReapOneOutcome::Failed { .. }), "{out:?}");
+            let left = names_at(&tree);
+            assert!(
+                left.contains(&"aside".into())
+                    && ["project", "store.lock"]
+                        .iter()
+                        .all(|kept| left.contains(&(*kept).into()))
+                    && !left.contains(&"store".into())
+                    && !left.contains(&"apps".into()),
+                "{left:?}"
+            );
+
+            // A launch sweeps what is aside, once nothing hangs there, and takes nothing else.
+            let aside = set_aside_under(&tree);
+            let hung = aside
+                .iter()
+                .map(|at| at.join("nix/store/abcd/lib"))
+                .find(|at| at.is_dir())
+                .expect("the mount moved with what holds it");
+            assert!(Command::new("umount").arg(&hung).status()?.success());
+            std::fs::create_dir_all(tree.join("store/nix/store/efgh"))?;
+            sweep_set_aside(&tree);
+            let left = names_at(&tree);
+            assert!(!left.contains(&"aside".into()), "{left:?}");
+            assert!(tree.join("store/nix/store/efgh").is_dir() && tree.join("project").is_file());
+
+            // Swept, for a project that is gone: the next sweep still knows it for one.
+            make_tree(&projects, "dddddddddddddddd", Some(&base.join("gone")));
+            let tree = sweep("dddddddddddddddd")?;
+            let reap = || {
+                reap_dead_projects(
+                    &projects,
+                    &none,
+                    true,
+                    Markerless::Keep,
+                    &tree_size,
+                    &hold_as(&none),
+                )
+            };
+            let report = reap()?;
+            assert_eq!(report.failed.len(), 1);
+            assert!(!tree.join("store").exists() && !tree.join("apps").exists());
+            let report = reap()?;
+            assert_eq!(report.failed.len(), 1, "it is a dead project's no more");
+
+            // An app's trees, its global one and one in a project.
+            for tree in [base.join("apps/demo"), base.join("projects/p1/apps/demo")] {
+                let bin = tree.join("home/installs/jq/1.7.1/bin");
+                std::fs::create_dir_all(&bin)?;
+                std::fs::write(bin.with_file_name("jq"), b"")?;
+                mount_at(&bin)?;
+                let report = purge_app_homes(base, "demo", &|_| {}, &whole_locks());
+                assert!(
+                    report.failed.iter().any(|(dir, _)| *dir == tree),
+                    "{}: {:?}",
+                    tree.display(),
+                    report.failed
+                );
+                assert!(!tree.join("home").exists(), "{}", tree.display());
+                assert_eq!(set_aside_under(&tree).len(), 1);
+            }
+            Ok(())
+        });
+    }
+
+    /// Run by [`a_removal_stopped_part_way_leaves_nothing_half_emptied_at_its_name`]; anywhere else
+    /// it does nothing. A directory that cannot leave its name stops the removal before anything is
+    /// removed, and is named.
+    #[test]
+    #[ignore = "run alone, as root of namespaces of its own"]
+    fn a_mount_at_the_top_of_the_tree() {
+        crate::testutil::when_run_alone(|base| {
+            let projects = Path::new(base).join("projects");
+            make_tree(&projects, "aaaaaaaaaaaaaaaa", None);
+            let tree = projects.join("aaaaaaaaaaaaaaaa");
+            std::fs::create_dir(tree.join("home"))?;
+            mount_at(&tree.join("home"))?;
+            std::fs::write(tree.join("home/.profile"), b"")?;
+            std::fs::write(tree.join("tools.lock"), b"")?;
+            let out = reap_one(
+                &projects,
+                "aaaaaaaaaaaaaaaa",
+                &BTreeSet::new(),
+                true,
+                &tree_size,
+            );
+            let ReapOneOutcome::Failed { error, .. } = out else {
+                panic!("a mount point went: {out:?}");
+            };
+            assert!(error.to_string().contains("`home`"), "{error}");
+            assert!(tree.join("home/.profile").is_file() && tree.join("tools.lock").is_file());
+            let store = set_aside_under(&tree).pop().unwrap_or(tree.join("store"));
+            assert!(
+                store.join("nix/store/abcd/f").is_file(),
+                "the store is whole"
+            );
+            Ok(())
+        });
+    }
+
+    /// What a removal cut short set aside is swept wherever such a tree is, and nothing else: a name
+    /// close to one, and a file, are not its. A tree whose lock is held is passed over, by a dry run
+    /// too, and no lock file is made to ask.
+    #[test]
+    fn what_a_removal_set_aside_is_swept_once_nothing_holds_its_tree() {
+        use crate::sandbox::projectstore::{STORE_LOCK, flock_at};
+        let data = TmpDir::new();
+        let drawn = |digit: &str| format!("{SET_ASIDE}{}", digit.repeat(32));
+        let [project, global] = ["projects/p1", "apps/demo"].map(|at| data.path().join(at));
+        let nested = project.join("apps/demo");
+        let aside = [&project, &nested, &global].map(|tree| {
+            let aside = tree.join(drawn("a"));
+            mk_home(&aside);
+            aside
+        });
+        let kept = [
+            project.join(format!("{SET_ASIDE}{}", "a".repeat(31))),
+            project.join(format!("{SET_ASIDE}{}", "g".repeat(32))),
+            nested.join("home"),
+            global.join("home"),
+            data.path().join("projects").join(drawn("b")),
+        ];
+        kept.iter().for_each(|dir| mk_home(dir));
+        std::fs::write(project.join(drawn("c")), b"").unwrap();
+        let sweep = |prune| {
+            let mut paths: Vec<_> = sweep_all_set_aside(data.path(), prune)
+                .into_iter()
+                .inspect(|(path, bytes)| assert!(*bytes > 0, "{path:?}"))
+                .map(|(path, _)| path)
+                .collect();
+            paths.sort();
+            paths
+        };
+        let all = {
+            let mut all = aside.to_vec();
+            all.sort();
+            all
+        };
+
+        assert_eq!(sweep(false), all);
+        assert!(aside.iter().all(|dir| dir.is_dir()), "a dry run removes");
+        let locks = [
+            project.join(STORE_LOCK),
+            crate::store::app_channel_guard(&global),
+        ];
+        assert!(locks.iter().all(|lock| !lock.exists()), "a lock was made");
+
+        // Held as a removal holds it, or as a launch does.
+        let held = [
+            flock_at(&locks[0], false, None).unwrap(),
+            flock_at(&locks[1], true, None).unwrap(),
+        ];
+        for prune in [false, true] {
+            assert!(sweep(prune).is_empty(), "prune: {prune}");
+        }
+        drop(held);
+        let mut swept = Vec::new();
+        crate::testutil::once_forks_let_go(|| {
+            swept.extend(sweep(true));
+            swept.len() == all.len()
+        });
+        swept.sort();
+        assert_eq!(swept, all);
+        assert!(aside.iter().all(|dir| !dir.exists()));
+        assert!(kept.iter().all(|dir| dir.join("state").is_file()));
+        assert!(project.join(drawn("c")).is_file());
+        assert!(sweep(true).is_empty());
+    }
+
     /// The names unlinked from the directory `dir` while `remove` runs, in the order the kernel
     /// reported them.
     fn unlinked_in_order(dir: &Path, remove: impl FnOnce()) -> Vec<std::ffi::OsString> {
@@ -6800,10 +7177,9 @@ done"#,
             8,
             "every entry of the tree is reported: {unlinked:?}"
         );
-        assert_eq!(
-            unlinked.last().map(std::ffi::OsString::as_os_str),
-            Some(std::ffi::OsStr::new("store.lock")),
-            "the store lock was unlinked before the rest of the tree: {unlinked:?}"
+        assert!(
+            unlinked.ends_with(&["project".into(), "store.lock".into()]),
+            "the marker, then the store lock, go after the rest of the tree: {unlinked:?}"
         );
     }
 

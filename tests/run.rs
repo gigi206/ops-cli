@@ -10358,6 +10358,35 @@ fn sbx_projects_rm_dead_reaps_a_deleted_projects_tree() {
         "the marker must record the project's canonical path"
     );
 
+    // A removal of the tree cut short once every directory has left its name, with each file still
+    // at its own: the next launch sets the project up again, removes what was left, and runs.
+    let directories = || -> Vec<PathBuf> {
+        std::fs::read_dir(&tree)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_dir())
+            .collect()
+    };
+    for (n, dir) in directories().into_iter().enumerate() {
+        std::fs::rename(dir, tree.join(format!(".sbx-removing-{n:032x}"))).unwrap();
+    }
+    assert!(!tree.join("store").exists() && tree.join("store.lock").is_file());
+    let again = run_in(project.path(), data.path(), &["true"]);
+    let said = String::from_utf8_lossy(&again.stderr);
+    assert!(again.status.success(), "{said}");
+    assert!(
+        said.contains("removing what an unfinished removal left of this project's tree"),
+        "{said}"
+    );
+    assert!(tree.join("store/nix/store").is_dir(), "{said}");
+    let left = directories();
+    assert!(
+        !left
+            .iter()
+            .any(|dir| dir.to_string_lossy().contains(".sbx-removing-")),
+        "{left:?}"
+    );
+
     // Delete the project directory — but not its parent (the scratch root), so the reap treats it
     // as a deleted project, not an unmounted drive.
     std::fs::remove_dir_all(project.path()).unwrap();
