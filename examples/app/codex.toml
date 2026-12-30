@@ -79,6 +79,8 @@ forward = [1455]
 # shim (alsa-plugins + an asound.conf routing `default` → pulse), so an ALSA capture reaches the host
 # microphone — see docs-site/docs/guide/configuration/audio.md. A security field, trusted-only: the PulseAudio
 # bus exposes the microphone AND all system-audio output. Comment it out if you never use voice.
+# The network policy does not cover the sound server: a client can have it load a module that reaches
+# the network from the host. See "Sound server modules" in docs-site/docs/guide/configuration/audio.md.
 audio = true
 
 # Your host Codex config, mounted read-write at its real absolute path. `binds` is a security

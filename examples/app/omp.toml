@@ -77,6 +77,8 @@ exec omp "$@"
 # vocal portion is silently lost. `audio = true` provisions the PulseAudio client + the
 # ALSA->PulseAudio shim and binds the host socket, so the voice plays. A security field,
 # trusted-only: the PulseAudio bus exposes the microphone AND all system-audio output.
+# The network policy does not cover the sound server: a client can have it load a module that reaches
+# the network from the host. See "Sound server modules" in docs-site/docs/guide/configuration/audio.md.
 audio = true
 
 # Your host omp config, mounted read-write at its real absolute path. `binds` is a security field,

@@ -164,6 +164,8 @@ exec hermes-desktop --no-sandbox --ozone-platform=wayland --disable-dev-shm-usag
 gui = "wayland"
 gpu = true
 dbus = true
+# The network policy does not cover the sound server: a client can have it load a module that reaches
+# the network from the host. See "Sound server modules" in docs-site/docs/guide/configuration/audio.md.
 audio = true
 
 # --- The app's requirements come from its bundle --------------------------------------------------

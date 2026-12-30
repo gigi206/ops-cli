@@ -135,6 +135,8 @@ exec hermes "$@"
 # the host — see docs-site/docs/guide/configuration/audio.md. A security field, trusted-only: the PulseAudio bus
 # exposes the microphone AND all system-audio output. Comment it out if you never use voice mode.
 # (Local Whisper downloads its model on first use, from the Hugging Face hosts the bundle allows.)
+# The network policy does not cover the sound server: a client can have it load a module that reaches
+# the network from the host. See "Sound server modules" in docs-site/docs/guide/configuration/audio.md.
 audio = true
 
 # BROWSER TOOLSET — `gui = "offscreen"` is what makes Hermes' 12 `browser_*` tools (navigate,

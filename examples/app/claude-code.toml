@@ -34,6 +34,8 @@ contract = { arg = "--append-system-prompt-file" }
 # NOTE: `/voice` requires signing in with a Claude.ai account, which is this profile's default path
 # (no credential is baked in — see the [env] block below). It is NOT available if you instead
 # uncomment the API-key placeholder. Comment `audio` out if you never use voice dictation.
+# The network policy does not cover the sound server: a client can have it load a module that reaches
+# the network from the host. See "Sound server modules" in docs-site/docs/guide/configuration/audio.md.
 audio = true
 
 # Your host Claude config, mounted read-write at its real absolute path. `binds` is a
@@ -66,8 +68,8 @@ use = ["claude-code"]
 # (path-scoped to exactly that bucket, not the rest of GCS) — are method-scoped `{GET}`, so the
 # agent can only *read* from them, never POST/upload. The API, platform (account/connectivity
 # check), console and MCP proxy (JSON-RPC: POST/SSE/DELETE) hosts stay open to every verb. The agent
-# may run on untrusted project code, but it can only reach these. (If a future `claude-code` release
-# moves hosts or needs another verb, the proxy reports the refusal — add it; check ahead with `sbx
+# may run on untrusted project code, but its own traffic can only reach these. (If a future
+# `claude-code` release moves hosts or needs another verb, the proxy reports the refusal — add it; check ahead with `sbx
 # test net <url>`.) An app is read-by-default ({GET,HEAD}): the API/MCP hosts the agent POSTs to are
 # opened to all verbs with `{*}`; the pure download hosts stay `{GET}` (least privilege).
 #

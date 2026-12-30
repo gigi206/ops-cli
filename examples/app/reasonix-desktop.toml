@@ -111,6 +111,8 @@ gpu = true
 # `--password-store=gnome-libsecret` flag names.
 # Both are security fields, honored only because this profile lives in your trusted config dir;
 # `dbus` requires `gui = "wayland"`, which is set above.
+# The network policy does not cover the sound server: a client can have it load a module that reaches
+# the network from the host. See "Sound server modules" in docs-site/docs/guide/configuration/audio.md.
 audio = true
 dbus = true
 

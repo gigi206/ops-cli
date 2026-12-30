@@ -171,6 +171,8 @@ exec cursor --no-sandbox --ozone-platform=wayland --disable-dev-shm-usage \
 
 gui = "wayland"
 gpu = true
+# The network policy does not cover the sound server: a client can have it load a module that reaches
+# the network from the host. See "Sound server modules" in docs-site/docs/guide/configuration/audio.md.
 audio = true
 dbus = true
 

@@ -157,6 +157,8 @@ forward = [9119]
 # is NOT per-client isolated — it exposes the microphone AND all system-audio output — so this is
 # trusted-only. Comment it out if you never use voice mode. Must stay a top-level key (like
 # `forward`): written after a `[table]` header, TOML would fold it into that table and drop it.
+# The network policy does not cover the sound server: a client can have it load a module that reaches
+# the network from the host. See "Sound server modules" in docs-site/docs/guide/configuration/audio.md.
 audio = true
 
 # BROWSER TOOLSET — `gui = "offscreen"` is what makes Hermes' 12 `browser_*` tools (navigate,

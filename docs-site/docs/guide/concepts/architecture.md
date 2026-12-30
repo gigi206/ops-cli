@@ -238,9 +238,14 @@ and a refusal there is not a question anyone asked about the agent.
 ## Egress
 
 Under a filtering posture the cage lives in an **empty network namespace**, so it has no
-route to anything: its sole exit is a bound Unix socket to a host process that does have
-one. Filtering therefore holds by construction rather than by rule, and the rules only
-decide what that one process agrees to carry.
+route to anything: the sole exit of its own traffic is a bound Unix socket to a host process
+that does have one. Filtering therefore holds by construction rather than by rule, and the
+rules only decide what that one process agrees to carry. Some settings give the cage the
+socket of another host service beside it, and that process does not filter what the service
+does: the sound server of `audio = true` can load
+[modules](../configuration/audio#sound-server-modules) that reach the network, and the bytes
+of a [`tcp://` broker](../configuration/broker#the-honest-limits), whose endpoint the rules do
+admit, go straight to it.
 
 ```mermaid
 flowchart TB

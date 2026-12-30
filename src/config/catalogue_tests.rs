@@ -2566,6 +2566,29 @@ fn no_shipped_profile_sends_the_key_of_one_provider_to_another() {
     );
 }
 
+/// A profile that opens the host's sound server under a network policy says that the policy does not
+/// cover it: the server loads modules that reach the network from the host.
+#[test]
+fn a_shipped_profile_with_audio_says_what_its_network_policy_does_not_cover() {
+    let mut open = 0;
+    for path in shipped_files("examples/app") {
+        let profile = std::fs::read_to_string(&path).expect("read the profile");
+        let Some((before, _)) = profile.split_once("\naudio = true\n") else {
+            continue;
+        };
+        open += 1;
+        let comment = before.rsplit("\n").take_while(|line| line.starts_with('#'));
+        assert!(
+            comment
+                .into_iter()
+                .any(|line| line.contains("Sound server modules")),
+            "{} opens the sound server without saying so",
+            path.display()
+        );
+    }
+    assert!(open >= 5, "the scan read {open} profile(s) with audio");
+}
+
 /// Every shipped app's egress policy, by app name, as the loader resolves it with the shipped groups
 /// declared and the shipped bundles folded in: what a launch of that app hands its proxy before the
 /// built-in rules are unioned in.
