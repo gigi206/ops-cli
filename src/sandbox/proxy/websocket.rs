@@ -1364,6 +1364,22 @@ mod tests {
         let seeded = seed_outbound_pending(&mut upstream, &ordinary, &mut tee, &obs, true).unwrap();
         assert!(!seeded.followed.seen && seeded.crossed);
         assert_eq!(upstream, ordinary);
+
+        // A frame marked compressed where no compression was agreed is one the decoder cannot read,
+        // nor anything after it: `block` lets nothing cross that it no longer watches.
+        let mut unreadable = ordinary.clone();
+        unreadable[0] |= 0x40;
+        for blocking in [true, false] {
+            let mut tee = FrameTee::new(None, &[needle()], None, false);
+            let mut upstream = Vec::new();
+            let seeded =
+                seed_outbound_pending(&mut upstream, &unreadable, &mut tee, &obs, blocking)
+                    .unwrap();
+            assert!(seeded.followed.blinded && !seeded.followed.seen);
+            assert_eq!(seeded.crossed, !blocking);
+            let sent = if blocking { &[][..] } else { &unreadable };
+            assert_eq!(upstream, sent, "blocking: {blocking}");
+        }
     }
 
     /// Under `block`, the first frame of a compressed message that carries a declared secret is

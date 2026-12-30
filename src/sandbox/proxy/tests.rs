@@ -13093,56 +13093,70 @@ fn one_capture(
 #[test]
 fn a_secret_leaving_through_a_websocket_crosses_or_not_by_the_configured_posture() {
     use crate::allowlist::WebsocketSecret;
-    use crate::sandbox::control::{LOG_RING_CAP, LogRing};
     const LEAK: &[u8] = br#"{"send":"SECRET-VALUE-0123456789"}"#;
+    let sent = ws_frame(0x1, LEAK, Some(CAGE_MASK));
+    let received = tunnel_carrying(WebsocketSecret::Warn, &sent);
+    assert!(received == sent, "`warn` relays the frame: {received:?}");
+    let received = tunnel_carrying(WebsocketSecret::Block, &sent);
+    assert!(received.is_empty(), "`block` relays nothing: {received:?}");
+}
 
-    // The two postures, driven through the same tunnel: what changes is whether the frame the cage
-    // sent reaches the far side. The upstream reports what it received, so this measures the
-    // relay rather than what came back.
-    for (posture, must_reach) in [
-        (WebsocketSecret::Warn, true),
-        (WebsocketSecret::Block, false),
-    ] {
-        let (addr, upstream_ca, got) = spawn_listening_ws_upstream();
-        let mut roots = RootCertStore::empty();
-        roots.add(upstream_ca).unwrap();
-        let upstream_cfg = Arc::new(client_tls(roots));
-        let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
-        let proxy_ca_der = proxy_ca.ca_cert_der();
-        let ctx = Arc::new(
-            ProxyCtx::new(
-                proxy_ca,
-                policy(&["{WS} upstream.test:*"]).with_websocket_secret(posture),
-            )
-            .unwrap()
-            .with_upstream(upstream_cfg)
-            .with_events(crate::sandbox::proxy::events::for_log(
-                Arc::new(LogRing::new(LOG_RING_CAP)),
-                None,
-            ))
-            .unwrap()
-            .with_redactions(vec![SecretNeedle::named(
-                "demo-token",
-                b"SECRET-VALUE-0123456789".to_vec(),
-            )])
-            .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
-        );
+/// The same posture decides once the frame reader has lost its place: past that, a secret would
+/// cross unseen, so `block` ends the tunnel where `warn` relays it, and both say so. The run is a
+/// process of its own, whose error stream is read for that warning.
+#[test]
+fn a_websocket_the_frame_reader_lost_goes_on_or_not_by_the_configured_posture() {
+    let ran = crate::testutil::run_alone(concat!(
+        module_path!(),
+        "::a_websocket_carrying_a_frame_the_reader_cannot_follow"
+    ));
+    assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+    let warned = "the WebSocket frame decoder for `upstream.test` lost the framing on the \
+                  cage → upstream direction";
+    let told = ran.stderr.matches(warned).count();
+    assert_eq!(told, 2, "once for each tunnel: {}", ran.stderr);
+}
 
-        let received =
-            ws_send_from_cage(ctx, proxy_ca_der, "upstream.test", addr.port(), LEAK, got);
-        // Compared against the frame as it goes on the wire, not against the payload: a client
-        // frame is masked, so the plaintext appears nowhere in what the upstream receives. The
-        // proxy relays byte for byte, so what crossed is exactly the frame that was sent.
-        let sent = ws_frame(0x1, LEAK, Some(CAGE_MASK));
-        let carried = received.windows(sent.len()).any(|w| w == sent);
-        assert_eq!(
-            carried,
-            must_reach,
-            "{posture:?}: the frame carrying the secret {} have reached the upstream, and it {}",
-            if must_reach { "must" } else { "must not" },
-            if carried { "did" } else { "did not" }
-        );
-    }
+/// What [`a_websocket_the_frame_reader_lost_goes_on_or_not_by_the_configured_posture`] runs alone.
+/// The frame is marked compressed on a tunnel where no compression was agreed, and carries no
+/// secret: losing the reader is the only reason to stop it.
+#[test]
+#[ignore = "run alone, by the test that reads what it warns"]
+fn a_websocket_carrying_a_frame_the_reader_cannot_follow() {
+    use crate::allowlist::WebsocketSecret;
+    crate::testutil::when_run_alone(|_| {
+        let mut sent = ws_frame(0x1, br#"{"send":"nothing"}"#, Some(CAGE_MASK));
+        sent[0] |= 0x40;
+        let received = tunnel_carrying(WebsocketSecret::Warn, &sent);
+        assert!(received == sent, "`warn` relays the frame: {received:?}");
+        let received = tunnel_carrying(WebsocketSecret::Block, &sent);
+        assert!(received.is_empty(), "`block` relays nothing: {received:?}");
+        Ok(())
+    });
+}
+
+/// What the upstream of a WebSocket receives when the cage sends `frame` through it under
+/// `posture`, with one secret configured.
+fn tunnel_carrying(posture: crate::allowlist::WebsocketSecret, frame: &[u8]) -> Vec<u8> {
+    let (addr, upstream_ca, got) = spawn_listening_ws_upstream();
+    let mut roots = RootCertStore::empty();
+    roots.add(upstream_ca).unwrap();
+    let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+    let proxy_ca_der = proxy_ca.ca_cert_der();
+    let ctx = Arc::new(
+        ProxyCtx::new(
+            proxy_ca,
+            policy(&["{WS} upstream.test:*"]).with_websocket_secret(posture),
+        )
+        .unwrap()
+        .with_upstream(Arc::new(client_tls(roots)))
+        .with_redactions(vec![SecretNeedle::named(
+            "demo-token",
+            b"SECRET-VALUE-0123456789".to_vec(),
+        )])
+        .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
+    );
+    ws_send_from_cage(ctx, proxy_ca_der, "upstream.test", addr.port(), frame, got)
 }
 
 /// End to end: an upstream that reflects a configured secret inside a WebSocket frame is
@@ -13155,23 +13169,26 @@ fn a_secret_leaving_through_a_websocket_crosses_or_not_by_the_configured_posture
 ///
 /// Teeth: this ctx captures NOTHING. The scan must not ride on `[network] capture`, which is a
 /// debugging convenience a user turns on and off — a security check that followed it would be
-/// absent exactly when it was needed.
+/// absent exactly when it was needed. And `block` changes nothing on the way back: what it stops is
+/// a secret leaving, and closing the tunnel here would only lose the frame.
 #[test]
 fn a_secret_reflected_into_a_websocket_frame_is_reported_on_its_event() {
-    reports_a_reflected_secret(0);
+    use crate::allowlist::WebsocketSecret;
+    reports_a_reflected_secret(0, WebsocketSecret::Warn);
+    reports_a_reflected_secret(0, WebsocketSecret::Block);
 }
 
 /// The same report for a tunnel whose opening has left the log: what the proxy logged since then
 /// has taken its place there, and the sighting brings the exchange back.
 #[test]
 fn a_secret_crossing_a_websocket_the_log_no_longer_lists_is_reported_on_its_event() {
-    reports_a_reflected_secret(5);
+    reports_a_reflected_secret(5, crate::allowlist::WebsocketSecret::Warn);
 }
 
 /// What the two tests above assert, `since` requests having been logged between the tunnel's
-/// opening and the frame, in a log that keeps two.
+/// opening and the frame, in a log that keeps two, under `posture`.
 #[cfg(test)]
-fn reports_a_reflected_secret(since: usize) {
+fn reports_a_reflected_secret(since: usize, posture: crate::allowlist::WebsocketSecret) {
     use crate::sandbox::control::{LogRing, LogVerdict, Proto, SecretWay};
     const LEAK: &[u8] = br#"{"echo":"SECRET-VALUE-0123456789"}"#;
     let (hand, handed) = std::sync::mpsc::channel::<Arc<ProxyCtx>>();
@@ -13196,16 +13213,19 @@ fn reports_a_reflected_secret(since: usize) {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let log = Arc::new(LogRing::new(2));
     let ctx = Arc::new(
-        ProxyCtx::new(proxy_ca, policy(&["{WS} upstream.test:*"]))
-            .unwrap()
-            .with_upstream(upstream_cfg)
-            .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
-            .unwrap()
-            .with_redactions(vec![SecretNeedle::named(
-                "demo-token",
-                b"SECRET-VALUE-0123456789".to_vec(),
-            )])
-            .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
+        ProxyCtx::new(
+            proxy_ca,
+            policy(&["{WS} upstream.test:*"]).with_websocket_secret(posture),
+        )
+        .unwrap()
+        .with_upstream(upstream_cfg)
+        .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+        .unwrap()
+        .with_redactions(vec![SecretNeedle::named(
+            "demo-token",
+            b"SECRET-VALUE-0123456789".to_vec(),
+        )])
+        .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
     hand.send(ctx.clone()).unwrap();
 
@@ -13214,8 +13234,8 @@ fn reports_a_reflected_secret(since: usize) {
     up.join().unwrap();
     assert_eq!(
         relayed,
-        ws_frame(0x1, LEAK, None),
-        "the frame reaches the cage exactly as it was sent: this reports, it never rewrites"
+        ws_frame(0x1, LEAK, None).repeat(2),
+        "both frames reach the cage exactly as they were sent: this reports, it never rewrites"
     );
 
     // The sighting amends the tunnel's event, so a follow reader sees it without waiting for the
@@ -13715,8 +13735,9 @@ fn capturing_ws_ctx(
     (ctx, store)
 }
 
-/// A WebSocket upstream that REFLECTS a secret back inside a frame: it accepts the upgrade and
-/// pushes one text frame carrying `payload`. The shape the leak tripwire exists for — a
+/// A WebSocket upstream that REFLECTS a secret back inside a frame: it accepts the upgrade with a
+/// text frame carrying `payload` behind its `101`, and pushes the same frame again once the cage
+/// has sent one, when the tunnel is being relayed. The shape the leak tripwire exists for — a
 /// cooperating or compromised far side echoing a credential into the tunnel. `meanwhile` runs once
 /// the request is read, which the proxy has logged by then, and before anything is answered.
 #[cfg(test)]
@@ -13758,6 +13779,8 @@ fn spawn_leaking_ws_upstream(
         let _ = tls.flush();
         let mut buf = [0u8; 256];
         let _ = tls.read(&mut buf);
+        let _ = tls.write_all(&ws_frame(0x1, payload, None));
+        let _ = tls.flush();
     });
     (addr, ca_der, handle)
 }
@@ -14092,7 +14115,7 @@ fn a_learned_credential_crosses_its_own_services_websocket_when_the_host_writes_
     );
 }
 
-/// Drive one tunnel in which the cage sends `payload` as a frame, and hand back what the upstream
+/// Drive one tunnel in which the cage sends `frame`, and hand back what the upstream
 /// received.
 #[cfg(test)]
 fn ws_send_from_cage(
@@ -14100,7 +14123,7 @@ fn ws_send_from_cage(
     proxy_ca: CertificateDer<'static>,
     connect_host: &str,
     connect_port: u16,
-    payload: &[u8],
+    frame: &[u8],
     upstream_got: std::sync::mpsc::Receiver<Vec<u8>>,
 ) -> Vec<u8> {
     let dir = TmpDir::new();
@@ -14136,8 +14159,7 @@ fn ws_send_from_cage(
     tls.flush().unwrap();
     let head = read_head_until_blank(&mut tls).unwrap();
     assert!(head.contains("101 Switching Protocols"), "{head:?}");
-    tls.write_all(&ws_frame(0x1, payload, Some(CAGE_MASK)))
-        .unwrap();
+    tls.write_all(frame).unwrap();
     tls.flush().unwrap();
     // Closed right behind the frame, so the upstream's read ends and the test does not wait on a
     // tunnel that has no reason to close. The close travels the same stream as the frame, so the
