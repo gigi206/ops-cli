@@ -304,15 +304,7 @@ async fn accept_streams<T>(
                         // anywhere — no stat, no log line, no notice. `Blocked` rather than
                         // `Error`: its own documentation files the splice cap there, and this is
                         // that cap's h2 twin, not a downstream failure.
-                        ctx.push_log(
-                            Proto::Https,
-                            connect_host,
-                            port,
-                            Some(req.method().as_str()),
-                            Some(req.uri().path()),
-                            LogVerdict::Blocked,
-                            "http2-stream-cap",
-                        );
+                        log_excess(&req, connect_host, port, ctx);
                         let _ = refuse(respond, StatusCode::TOO_MANY_REQUESTS, "http2-stream-cap");
                         continue;
                     }
@@ -342,6 +334,21 @@ async fn accept_streams<T>(
         while inflight.next().await.is_some() {}
     })
     .await;
+}
+
+/// Record the stream `req` opens as one refused for being past [`MAX_STREAMS`], under the method
+/// and the target [`stream`] records a request it refuses before deciding it.
+fn log_excess<B>(req: &Request<B>, host: &str, port: u16, ctx: &ProxyCtx) {
+    let target = req.uri().path_and_query().map_or("/", |p| p.as_str());
+    ctx.push_log(
+        Proto::Https,
+        host,
+        port,
+        super::logged_method(req.method().as_str()),
+        Some(target),
+        LogVerdict::Blocked,
+        "http2-stream-cap",
+    );
 }
 
 /// Handle one h2 stream: decode it, enforce the verdict + SSRF exactly like the HTTP/1.1 path,
@@ -5522,6 +5529,41 @@ mod tests {
                 "{expects:?}"
             );
         }
+    }
+
+    /// A stream past the cap is recorded as a request refused before it is decided is: with its
+    /// query, and without a method where the one it wrote is the log's name for a WebSocket.
+    #[test]
+    fn a_stream_past_the_cap_is_recorded_under_what_it_asked_for() {
+        use crate::sandbox::control::{LOG_RING_CAP, LogRing};
+        let log = Arc::new(LogRing::new(LOG_RING_CAP));
+        let ca = Arc::new(super::super::Ca::ephemeral().unwrap());
+        let ctx = ProxyCtx::new(ca, EgressPolicy::default())
+            .unwrap()
+            .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+            .unwrap();
+        for method in ["POST", "WS"] {
+            let req = Request::builder()
+                .method(method)
+                .uri("https://grpc.test/pkg.Svc/Method?a=1")
+                .body(())
+                .unwrap();
+            log_excess(&req, "grpc.test", 443, &ctx);
+        }
+        drop(crate::sandbox::proxy::events::Settle(ctx.events.clone()));
+        let events = log.snapshot(None, None, false).events;
+        let recorded: Vec<_> = events
+            .iter()
+            .map(|e| (e.method.as_deref(), e.path.as_deref(), e.reason.as_str()))
+            .collect();
+        let target = Some("/pkg.Svc/Method?a=1");
+        assert_eq!(
+            recorded,
+            [
+                (Some("POST"), target, "http2-stream-cap"),
+                (None, target, "http2-stream-cap"),
+            ]
+        );
     }
 
     /// A request's trailers are held to the values declared by the time they come, and not only to
