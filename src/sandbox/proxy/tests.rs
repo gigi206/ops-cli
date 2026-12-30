@@ -9490,6 +9490,40 @@ fn a_manual_rule_decides_an_ask_without_parking() {
     );
 }
 
+/// An answer remembered for an address decides the next request to it as one for a name does. The
+/// address here is a private one, on a port of its own: the answer names it exactly, so an allow
+/// opens it.
+#[test]
+fn an_answer_remembered_for_an_address_decides_the_next_request_to_it() {
+    use crate::sandbox::control::{ManualRules, Verdict};
+    const REQUEST: &[u8] = b"GET /v1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    for (verdict, answer) in [
+        (Verdict::Allow, "200 OK"),
+        (Verdict::Deny, "denied-by-rule"),
+    ] {
+        let (addr, upstream_ca, _head) = spawn_upstream_certified_for(
+            "127.0.0.1",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(upstream_ca).unwrap();
+        let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+        let proxy_ca_der = proxy_ca.ca_cert_der();
+        let manual = Arc::new(ManualRules::new());
+        manual
+            .remember(verdict, "127.0.0.1", addr.port(), Held::Session)
+            .unwrap();
+        let asking = EgressPolicy::default().with_default(DefaultAction::Ask);
+        let ctx = ProxyCtx::new(proxy_ca, asking)
+            .unwrap()
+            .with_upstream(Arc::new(client_tls(roots)))
+            .with_manual(manual);
+        let ctx = Arc::new(ctx);
+        let got = Way::Absolute.asks(ctx, proxy_ca_der, "127.0.0.1", addr.port(), REQUEST);
+        assert!(got.contains(answer), "{verdict:?}: {got}");
+    }
+}
+
 /// A `--session` allow lives in the overlay, whose rules are folded into the config policy under
 /// every posture ([`effective_policy`]). A deny wins over any allow of the folded policy, so loading
 /// an overlay allow for a config-denied host must not let it through — the load-bearing security

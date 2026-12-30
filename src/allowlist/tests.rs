@@ -2820,6 +2820,26 @@ fn a_secret_to_rule_is_l7_by_construction() {
     assert_eq!(host_port_rule("h", 443).layer, Layer::L7);
 }
 
+/// What a live answer remembers is the rule its own text reads as, for a name and for an address of
+/// either family however the request spelled it. Were it not, the rule could be let go of only by
+/// the text it is listed under, and a listed IPv6 address would read as another one.
+#[test]
+fn a_remembered_destination_is_the_rule_its_text_reads_as() {
+    for (host, port, text) in [
+        ("H.test", 8443, "https://h.test:8443"),
+        ("1.2.3.4", 443, "https://1.2.3.4"),
+        ("1.2.3.4", 8443, "https://1.2.3.4:8443"),
+        ("2001:db8::1", 443, "https://2001:db8::1"),
+        ("2001:DB8:0::1", 8443, "https://[2001:db8::1]:8443"),
+    ] {
+        let remembered = host_port_rule(host, port);
+        assert_eq!(remembered.to_string(), text);
+        assert_eq!(remembered, rule(text), "{host}:{port}");
+        assert!(rule_matches(&remembered, host, port, "/v1"), "{text}");
+        assert!(!rule_matches(&remembered, host, port - 1, "/v1"), "{text}");
+    }
+}
+
 /// Port 0 is not a port, and the three surfaces that read one say so alike.
 ///
 /// A rule's port went through `parse_port` and was refused; a `tcp://` target was refused with its

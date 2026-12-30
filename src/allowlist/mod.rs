@@ -2909,7 +2909,9 @@ pub(crate) fn names_destination(rule: &Rule, host: &str, port: u16) -> bool {
 /// An exact-host rule scoped to a single port — what a live `ask` decision remembers: exactly the
 /// `host:port` the answered request named, so re-running *that* request is decided without re-asking
 /// and nothing wider is opened. The host is canonicalized the same way the matcher canonicalizes a
-/// request host, so the remembered rule and a later request compare equal. (Deliberately *not*
+/// request host, so the remembered rule and a later request compare equal. An address makes the
+/// rule [`classify`] reads in the same text, so the rule is let go of under any spelling of it and
+/// is listed under one that reads back as itself. (Deliberately *not*
 /// `classify(host)`, which defaults to the https port {443} and would fail to match a request that
 /// asked on a non-standard port — the very reason it reached `ask`.)
 pub(crate) fn host_port_rule(host: &str, port: u16) -> Rule {
@@ -2919,8 +2921,12 @@ pub(crate) fn host_port_rule(host: &str, port: u16) -> Rule {
     // safe because a live `ask` overlay is never run through `apply_default_methods` (that rewrites
     // a config-resolved *app* policy, not the runtime ask rules). Inspected ([`Layer::L7`]): an `ask`
     // park only ever happens on the MITM path, so the remembered rule is an L7 host rule.
+    let (host, ports) = (canonical_host(host), Ports::Ranges(vec![(port, port)]));
     Rule {
-        kind: RuleKind::Host(canonical_host(host), Ports::Ranges(vec![(port, port)])),
+        kind: match host.parse() {
+            Ok(address) => RuleKind::Ip(address, ports),
+            Err(_) => RuleKind::Host(host, ports),
+        },
         methods: Methods::Unspecified,
         layer: Layer::L7,
         group: None,
