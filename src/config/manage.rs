@@ -1297,6 +1297,7 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
             }
         };
     }
+    let held = doc.clone();
     let created = put_value(&mut doc, key, scalar_value(val))?;
     // A natural type the field does not take passes the gate when the file already held a value
     // of that type at `key`, a drop the gate leaves to the loader. The string form is then written
@@ -1312,7 +1313,10 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
     }
     if let Err(natural) = admit_edit(&before, &doc, key, shape) {
         let natural = Refused::of(&before, &doc, shape, natural);
-        // The natural type broke the layer — write the value as a string instead.
+        // The natural type broke the layer — write the value as a string instead, over the document
+        // as the file holds it: a text the file already says, in whatever quotes, is then found
+        // there and left as it is.
+        doc = held;
         put_value(&mut doc, key, Value::from(val))?;
         if let Err(detail) = admit_edit(&before, &doc, key, shape) {
             let string = Refused::of(&before, &doc, shape, detail);
@@ -13468,6 +13472,31 @@ mod tests {
         }
         let written = set(&global, "network.groups.g", group).unwrap();
         assert_eq!(written.notes, [inline_group_ignored(&shown, "g")]);
+    }
+
+    /// A value the file already says is left as its author wrote it, one that reads as a number or
+    /// a boolean in a field of text included: nothing is written, so an approval still stands.
+    #[test]
+    fn a_text_that_reads_as_a_number_is_found_in_whatever_quotes_it_is_written() {
+        let tmp = crate::testutil::TmpDir::new();
+        for (text, value) in [
+            ("'8080'", "8080"),
+            ("\"\"\"8080\"\"\"", "8080"),
+            ("\"\\u0038080\"", "8080"),
+            ("\"8080\"", "8080"),
+            ("'true'", "true"),
+        ] {
+            let file = format!("[env]\nPORT = {text}  # the service's\n");
+            let p = doc_at(tmp.path(), &file);
+            let written = set(&p, "env.PORT", value).unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert_eq!(written.outcome, SetOutcome::Unchanged, "{file}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), file);
+        }
+        // Another value is still written, as text.
+        let p = doc_at(tmp.path(), "[env]\nPORT = '8080'\n");
+        let written = set(&p, "env.PORT", "8081").unwrap();
+        assert_eq!(written.outcome, SetOutcome::Updated);
+        assert_eq!(written.text, "[env]\nPORT = \"8081\"\n");
     }
 
     /// A write to a key whose value the load drops for its type, in a file that already held such a
