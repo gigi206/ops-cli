@@ -85,8 +85,9 @@ its reach even under a [`[seccomp]`](seccomp) relaxation that lets it mount a cg
 filesystem; [the enforcement stack](../concepts/enforcement#cgroup-v2-resource-limits-anti-dos)
 explains the step that places it there.
 
-The memory ceiling is honestly **per-cage**, not host-global (N concurrent cages can
-sum past total RAM); the task cap is the clean host-wide anti-DoS guarantee.
+Both ceilings are **per cage**, not for the whole machine: N cages running at once can add up past
+its RAM, and to N times `tasks_max`. What the task cap guarantees is that a fork bomb stops inside
+the cage that started it.
 
 ## When a session runs out of memory
 

@@ -329,14 +329,14 @@ The default profile:
 |---|---|---|
 | Memory throttle | `MemoryHigh=80%` | reclaim / throttle threshold, a heavy build slows under pressure and survives, rather than being killed |
 | Memory ceiling | `MemoryMax=90%` | a hard **per-cage** OOM ceiling |
-| Task cap | `TasksMax=16384` | the host-wide anti-DoS win, any finite bound defeats a fork-bomb, while the cap sits far above any real `make -j` |
+| Task cap | `TasksMax=16384` | a hard **per-cage** ceiling on processes and threads: any finite bound stops a fork bomb inside its own cage, while the cap sits far above any real `make -j` |
 
 There is **no `CPUQuota`** by design: CPU saturation is self-resolving through the
 scheduler, and a hard quota would mostly just slow legitimate builds.
 
-**The memory ceiling is per-cage, not host-global.** `MemoryMax=90%` bounds one
-cage relative to total RAM, so *N* concurrent cages can sum past it. The clean
-host-wide guarantee is the **task cap**; the memory ceiling is per-cage protection.
+**Both ceilings are per cage, not for the whole machine.** `MemoryMax=90%` bounds one
+cage relative to total RAM and `TasksMax=16384` the processes of one cage, so *N* cages
+running at once can add up past either.
 
 ### Which cages run inside a scope
 

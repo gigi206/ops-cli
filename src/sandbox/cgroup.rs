@@ -41,15 +41,16 @@ const MEMORY_HIGH: &str = "80%";
 /// its own scope* here, rather than consuming host RAM without bound. Set well
 /// above the throttle threshold so a legitimate toolchain build, which throttles
 /// at `MEMORY_HIGH` and rarely climbs further, is not killed. The bound is
-/// per-cage, not host-global — several concurrent cages each capped relative to
-/// total RAM can still sum past it; the unambiguous host-wide anti-DoS win of the
-/// set is the task cap, which a fork-bomb cannot evade.
+/// per-cage, not host-global: several concurrent cages each capped relative to
+/// total RAM can still sum past it.
 const MEMORY_MAX: &str = "90%";
 /// Task (process + thread) cap. A fork-bomb needs orders of magnitude more than
 /// any real build, so a generous cap stops the DoS without touching even a wide
 /// parallel `make -j` with threaded linkers on a many-core host. This is the
-/// clearest anti-DoS win of the set: any finite bound defeats a fork-bomb, while
-/// the cost of setting it too high is negligible.
+/// clearest anti-DoS win of the set: any finite bound stops a fork-bomb inside
+/// the cage that started it, while the cost of setting it too high is
+/// negligible. It is per-cage like the memory ceiling, and several cages add up
+/// the same way.
 ///
 /// It is also the deepest *chain* a cage can build, one process per level, which is what
 /// [`crate::observe::MAX_DEPTH`] is measured against.
