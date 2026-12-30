@@ -7007,6 +7007,65 @@ fn a_logged_path_has_its_secret_query_redacted_at_push() {
     );
 }
 
+/// A WebSocket handshake refused before it is decided is recorded as one whichever way it came, as
+/// its verdict would be: for a value it carries, for a `Host` that is not its destination, for a
+/// framing no two readers agree on, for a target that is none or that two readers would split. The
+/// cleartext plane opens no WebSocket and records the `GET`.
+#[test]
+fn a_handshake_refused_before_its_verdict_is_recorded_as_a_websocket() {
+    use crate::sandbox::control::{LOG_RING_CAP, LogRing};
+    for way in [Way::Tunnel, Way::Absolute, Way::Clear] {
+        let (this, twice) = (
+            "host.test:8443",
+            "Content-Length: 0\r\nContent-Length: 0\r\n",
+        );
+        for (target, host, more, reason) in [
+            (
+                "/chat",
+                this,
+                "X-A: s3cret-token-value\r\n",
+                "outbound-secret",
+            ),
+            ("/chat", "other.test:8443", "", "host-mismatch"),
+            ("/chat", this, twice, "bad-request:dup-content-length"),
+            ("/chat#part", this, "", "bad-request"),
+            // Behind the port of an absolute-form target, a port there is none of.
+            ("9999/chat", this, "", "bad-request"),
+        ] {
+            let ca = Arc::new(Ca::ephemeral().unwrap());
+            let der = ca.ca_cert_der();
+            let log = Arc::new(LogRing::new(LOG_RING_CAP));
+            let ctx = Arc::new(
+                ProxyCtx::new(ca, policy(&["{*,WS} host.test:*"]))
+                    .unwrap()
+                    .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+                    .unwrap()
+                    .with_redactions(vec![SecretNeedle::named(
+                        "test-secret",
+                        b"s3cret-token-value".to_vec(),
+                    )])
+                    .with_resolver(Box::new(|_| panic!("nothing of this is decided"))),
+            );
+            let request = format!(
+                "GET {target} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\n{more}\r\n"
+            );
+            let got = way.asks(ctx, der, "host.test", 8443, request.as_bytes());
+            assert!(got.contains(reason), "{way:?}, {target}: {got:?}");
+            let events = log.snapshot(None, None, false).events;
+            let recorded: Vec<_> = events
+                .iter()
+                .map(|e| (e.method.as_deref(), e.reason.as_str()))
+                .collect();
+            let named = match way {
+                Way::Clear => "GET",
+                Way::Tunnel | Way::Absolute => "WS",
+            };
+            assert_eq!(recorded, [(Some(named), reason)], "{way:?}, {target}");
+        }
+    }
+}
+
 /// `with_control` turns the stderr park notices on, but honors a policy that silenced them
 /// (`[network] ask_notice = false`) — and the union with the built-in set must preserve that. The
 /// supervisor, which prints the notice, reads the same setting the proxy does.

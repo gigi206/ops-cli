@@ -2942,6 +2942,12 @@ fn admit_absolute_form(
         method,
         target,
     } = req;
+    // What each refusal here is logged under. On the plane that decides a WebSocket handshake as
+    // one, that is the name its verdict carries too.
+    let named = match plane {
+        Plane::HttpsForward if is_websocket_upgrade(head) => Some("WS"),
+        _ => logged_method(method),
+    };
     // 1. Parse the absolute-form `<scheme>host[:port]/path` target into (host, port, path). The host
     //    is canonicalized by the parser; the path is canonicalized inside the plane's explainer.
     let (host, port, path) = match allowlist::parse_url_target(target) {
@@ -2951,7 +2957,7 @@ fn admit_absolute_form(
                 plane.proto(),
                 "",
                 0,
-                logged_method(method),
+                named,
                 Some(target),
                 crate::sandbox::control::LogVerdict::Blocked,
                 "bad-request",
@@ -2975,7 +2981,7 @@ fn admit_absolute_form(
             plane.proto(),
             &host,
             port,
-            logged_method(method),
+            named,
             Some(&path),
             crate::sandbox::control::LogVerdict::Blocked,
             "bad-request",
@@ -2992,7 +2998,7 @@ fn admit_absolute_form(
                 plane.proto(),
                 &host,
                 port,
-                Some(method),
+                named,
                 Some(&path),
                 crate::sandbox::control::LogVerdict::Blocked,
                 refusal.reason,
@@ -3014,7 +3020,7 @@ fn admit_absolute_form(
             plane.proto(),
             &host,
             port,
-            Some(method),
+            named,
             Some(&path),
             StatKind::Blocked,
             "host-mismatch",
@@ -3037,7 +3043,7 @@ fn admit_absolute_form(
             plane.proto(),
             &host,
             port,
-            Some(method),
+            named,
             Some(&path),
             StatKind::Blocked,
             "outbound-secret",
