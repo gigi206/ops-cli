@@ -159,7 +159,42 @@ impl What {
     /// What a rule that lets it through is made of, or what the page is told where none does.
     fn opened(&self) -> Result<Asked, Json> {
         let (_, ruled, _) = self.refusal();
-        if ruled { self.asked() } else { Err(Json::Null) }
+        if ruled {
+            return self.asked();
+        }
+        let Some(why) = self.set_elsewhere() else {
+            return Err(Json::Null);
+        };
+        Err(match self.asked() {
+            Ok(asked) if asked.never_reached() => always::none(always::NEVER_REACHED),
+            Err(said) if !said.is_null() => said,
+            _ => why,
+        })
+    }
+
+    /// Of what a guard stopped, what the page is told where the settings have a say in it all the
+    /// same: no rule is offered, and it is not said that none would do.
+    fn set_elsewhere(&self) -> Option<Json> {
+        let What::Request { reason, .. } = self else {
+            return None;
+        };
+        Some(match reason.as_str() {
+            "ssrf-blocked" => always::none_but_at(
+                "one that names this exact host opens a private address, and none opens a \
+                 link-local one",
+                "network",
+            ),
+            "ip-literal" => always::none_but_at(
+                "a `tcp://` rule would open this address raw, and sbx would read nothing of what \
+                 goes through",
+                "network",
+            ),
+            "by-mismatch" => always::none(
+                "the settings hold this address for the programs they name, in \
+                 `[network.reserve]` or with the credential for it",
+            ),
+            _ => return None,
+        })
     }
 
     /// What a rule for this is made of, or, where the rules of the project have none for it, what the
@@ -183,10 +218,6 @@ impl What {
                 });
             }
         };
-        let proto = Proto::parse(proto);
-        if !matches!(proto, Proto::Https | Proto::Http) {
-            return Err(Json::Null);
-        }
         let (not_its_own, section) = match Plane::parse(plane.as_deref().unwrap_or_default()) {
             Plane::Agent => ("", ""),
             Plane::Task => (
@@ -205,6 +236,10 @@ impl What {
         };
         if !not_its_own.is_empty() {
             return Err(always::none_but_at(not_its_own, section));
+        }
+        let proto = Proto::parse(proto);
+        if !matches!(proto, Proto::Https | Proto::Http) {
+            return Err(Json::Null);
         }
         if !is_request_host(host) {
             return Err(always::none("no rule can name its host"));
@@ -413,21 +448,31 @@ mod tests {
             true => LogVerdict::Deny,
             false => LogVerdict::Blocked,
         };
-        logged("api.test", verdict, proto, port, method, reason, plane)
+        logged(
+            "api.test",
+            verdict,
+            proto,
+            port,
+            Some(method),
+            reason,
+            plane,
+        )
     }
 
     /// The line of one to `host` that was let through.
     fn passed(host: &str, proto: Proto, port: u16, method: &str, plane: Plane) -> Json {
         let allow = LogVerdict::Allow;
-        logged(host, allow, proto, port, method, "allowed", plane)
+        logged(host, allow, proto, port, Some(method), "allowed", plane)
     }
 
+    /// The line of what was asked with `method`, or of a connection that was stopped before any
+    /// request was read on it.
     fn logged(
         host: &str,
         verdict: LogVerdict,
         proto: Proto,
         port: u16,
-        method: &str,
+        method: Option<&str>,
         reason: &str,
         plane: Plane,
     ) -> Json {
@@ -436,8 +481,8 @@ mod tests {
             false,
             host,
             port,
-            Some(method),
-            Some("/v1"),
+            method,
+            method.map(|_| "/v1"),
             verdict,
             reason,
             proto,
@@ -585,7 +630,7 @@ mod tests {
     fn what_no_rule_decides_is_explained_and_nothing_is_offered() {
         let desk = Desk::new();
         desk.approved(REFUSES);
-        for reason in ["outbound-secret", "ssrf-blocked", "host-mismatch"] {
+        for reason in ["outbound-secret", "host-mismatch"] {
             let about = request(Proto::Https, 443, "GET", reason, Plane::Agent);
             let said = desk.refused(None, &about);
             assert_eq!(said["why"], reason_in_words(reason));
@@ -593,6 +638,94 @@ mod tests {
                 (&said["rule"], &said["session"]),
                 (&Json::Null, &Json::Null)
             );
+        }
+    }
+
+    /// A guard stopped it, and the settings are what the guard goes by: that no rule is offered is
+    /// not that none would do.
+    #[test]
+    fn what_a_guard_stopped_and_the_settings_can_open_is_told_apart() {
+        let desk = Desk::new();
+        desk.approved(REFUSES);
+        let asks = |(reason, proto, method), plane, host: &str| {
+            let stopped = LogVerdict::Blocked;
+            let about = [logged(host, stopped, proto, 443, method, reason, plane)];
+            let said = desk.refused(None, &about[0]);
+            let sorted = &desk.several("sort", None, &about)["items"][0];
+            assert_eq!(said["rule"], sorted["rule"], "{said}");
+            assert_eq!(said["session"], Json::Null, "{said}");
+            assert!(said["rule"]["rule"].is_null(), "{said}");
+            let all = desk.several("lay", None, &about);
+            assert_eq!(all, said["rule"], "{said}");
+            said["rule"].clone()
+        };
+        let (network, get) = (Some("network"), Some("GET"));
+        for (host, line, says, section) in [
+            (
+                "api.test",
+                ("ssrf-blocked", Proto::Https, get),
+                "names this exact host",
+                network,
+            ),
+            (
+                "10.0.0.5",
+                ("ssrf-blocked", Proto::Http, get),
+                "names this exact host",
+                network,
+            ),
+            (
+                "api.test",
+                ("ssrf-blocked", Proto::Tcp, None),
+                "names this exact host",
+                network,
+            ),
+            (
+                "192.0.2.7",
+                ("ip-literal", Proto::Https, None),
+                "`tcp://` rule",
+                network,
+            ),
+            (
+                "2001:db8::7",
+                ("ip-literal", Proto::Https, None),
+                "`tcp://` rule",
+                network,
+            ),
+            (
+                "api.test",
+                ("by-mismatch", Proto::Https, get),
+                "`[network.reserve]`",
+                None,
+            ),
+            (
+                "api.test",
+                ("by-mismatch", Proto::Https, None),
+                "`[network.reserve]`",
+                None,
+            ),
+            (
+                "api.test",
+                ("by-mismatch", Proto::Tcp, None),
+                "`[network.reserve]`",
+                None,
+            ),
+        ] {
+            let told = asks(line, Plane::Agent, host);
+            assert!(
+                told["why"].as_str().unwrap().contains(says),
+                "{line:?}: {told}"
+            );
+            assert_eq!(told["at"]["section"].as_str(), section, "{line:?}: {told}");
+            // What a task reaches is set with the task, whatever stopped it.
+            let task = asks(line, Plane::Task, host);
+            assert_eq!(task["at"]["section"], "tasks", "{line:?}: {task}");
+            // No rule of any kind opens these.
+            for never in ["169.254.169.254", "fe80::1"] {
+                if line.1 != Proto::Tcp {
+                    let told = asks(line, Plane::Agent, never);
+                    assert_eq!(told["why"], always::NEVER_REACHED, "{line:?}: {told}");
+                }
+            }
         }
     }
 
@@ -889,7 +1022,7 @@ mod tests {
             LogVerdict::Deny,
             Proto::Https,
             port,
-            method,
+            Some(method),
             reason,
             Plane::Agent,
         );

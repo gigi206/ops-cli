@@ -436,9 +436,11 @@ it:
 - When a `deny` rule names it, no rule beats that one: the page names it, and leads to the settings
   that hold it.
 - When one of the [guards](../networking/observability#sbx-net-stats) stopped it, whatever the rules
-  say, or when it was allowed and then failed, the page says so and offers no rule. It offers none
-  either for a link-local address, which is where a cloud machine reads its credentials, nor for a
-  multicast or unspecified one: no rule opens these.
+  say, or when it was allowed and then failed, the page says so and offers no rule. Where the
+  settings have a say in what the guard stops, it says which: a rule that names the exact host opens
+  a private address, a `tcp://` rule an address with no name, and an address can be held for other
+  programs. It offers no rule either for a link-local address, which is where a cloud machine reads
+  its credentials, nor for a multicast or unspecified one: no rule opens these.
 - What a [task](../tasks/) asked for is set with the task, so no rule of the project is offered for
   it. Nor is one for a request of an image build, or for a line that does not say who asked, which
   is what a session started by an earlier sbx records.

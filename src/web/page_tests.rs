@@ -1190,12 +1190,7 @@ fn what_was_refused_is_explained_and_let_through_from_its_line() {
         return;
     };
     let machine = machine.unwrap();
-    for (host, verdict, reason) in [
-        ("api.test", LogVerdict::Deny, "denied-default"),
-        ("leak.test", LogVerdict::Blocked, "outbound-secret"),
-        ("held.test", LogVerdict::Deny, "supervisor-denied"),
-        ("example.com", LogVerdict::Allow, "allowed"),
-    ] {
+    let logs = |host, verdict, reason| {
         machine.log.push(
             false,
             host,
@@ -1209,7 +1204,11 @@ fn what_was_refused_is_explained_and_let_through_from_its_line() {
             RpcKind::None,
             Plane::Agent,
         );
-    }
+    };
+    logs("api.test", LogVerdict::Deny, "denied-default");
+    logs("leak.test", LogVerdict::Blocked, "outbound-secret");
+    logs("held.test", LogVerdict::Deny, "supervisor-denied");
+    logs("example.com", LogVerdict::Allow, "allowed");
     within(
         &mut stage.browser,
         std::process::id(),
@@ -1254,6 +1253,22 @@ fn what_was_refused_is_explained_and_let_through_from_its_line() {
         ),
         "Close"
     );
+    stage.browser.presses("Close");
+
+    // One that a rule can still open is not said to be closed to all of them.
+    logs("inner.test", LogVerdict::Blocked, "ssrf-blocked");
+    stage
+        .browser
+        .until(&format!("Boolean({})", why("inner.test")));
+    stage.browser.clicks(&why("inner.test"));
+    stage.browser.reads(
+        "No rule is offered: one that names this exact host opens a private address, and none \
+         opens a link-local one.",
+    );
+    stage
+        .browser
+        .until("!document.querySelector('dialog').innerText.includes('No rule lets it through')");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
     stage.browser.presses("Close");
 
     stage.browser.clicks(&why("api.test"));

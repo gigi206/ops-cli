@@ -32,6 +32,10 @@ use crate::sandbox::{
 use crate::session::Session;
 use crate::trust::{ConfigRead, TrustState};
 
+/// Why no rule is offered for an address the proxy never connects to ([`Asked::never_reached`]).
+pub(super) const NEVER_REACHED: &str = "no rule opens a link-local address, which is where a cloud \
+     machine reads its credentials, nor a multicast or unspecified one";
+
 /// The launches a rule is for.
 pub(super) struct Launches<'a> {
     pub(super) project: &'a Path,
@@ -292,10 +296,7 @@ impl<'a> Ground<'a> {
         let app = self.launches.app;
         let file = self.found.place.file.as_path();
         if allow && asked.never_reached() {
-            return Err(Unsaved::because(
-                "no rule opens a link-local address, which is where a cloud machine reads its \
-                 credentials, nor a multicast or unspecified one",
-            ));
+            return Err(Unsaved::because(NEVER_REACHED));
         }
         if asked.decided(&at.policy, allow) {
             return Ok(Laid::Already(asked.allowed_by(&at.policy)));
@@ -409,7 +410,7 @@ impl Asked {
 
     /// Whether this is for an address the proxy refuses to connect to whatever rule names it. What
     /// a name stands for is not known here.
-    fn never_reached(&self) -> bool {
+    pub(super) fn never_reached(&self) -> bool {
         let Asked::Requests { host, .. } = self else {
             return false;
         };
