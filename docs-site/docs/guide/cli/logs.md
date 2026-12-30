@@ -63,7 +63,7 @@ The tokens are each feed's own, not a vocabulary invented here:
 | `ssh` | `list`, `sign`, `refuse` |
 | `broker` | `forward`, `answer`, `refuse`, `withhold`: what `sbx` observed, with the plugin's own reason appended; a `withhold` was sent to the host resource and its answer kept from the cage, a `refuse` was never sent, except for [an answer stopped on its way into the cage](../configuration/broker#the-honest-limits) |
 | `signer` | `sign`, `refuse`: what `sbx` observed of one request's credential, with the plugin's own account appended |
-| `task` | `exit=<n>`, or `refused` |
+| `task` | `exit=<n>`, `refused`, or `cut` when the session ended before the invocation did |
 
 A `net` line ends with what is known by then of what followed the decision: the HTTP status the
 upstream answered, and, where a launch asks who holds a connection, `by` and the program. A `secret`

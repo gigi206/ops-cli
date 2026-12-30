@@ -1326,7 +1326,9 @@ pub(super) const PAGES: &[Page] = &[
             At most **4** detached invocations run at once, separately from the session's call quota:\n\
             each holds a cage, a proxy and a scope of its own, and the quota bounds how many are ever\n\
             started rather than how many run together. Detached or not, an invocation dies with its\n\
-            session — the plane that runs it is part of it.",
+            session — the plane that runs it is part of it. The session stops it, waits a second at\n\
+            most for it to end, and warns of one that takes longer, which `sbx logs` shows as `cut`\n\
+            when the session keeps a record.",
     },
     Page {
         path: &["task", "result"],

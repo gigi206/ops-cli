@@ -1,6 +1,74 @@
 use super::*;
 use crate::testutil::TmpDir;
 
+/// What still runs of a session's tasks as it ends is over before what a task writes to is taken
+/// away: here the record of what was signed, for an invocation that lasts as long as that record.
+#[test]
+fn the_tasks_of_a_session_end_before_the_records_they_write_to() {
+    use crate::sandbox::{signer_control, task_control};
+    let tmp = TmpDir::new();
+    let (data, pid) = (tmp.path(), std::process::id());
+    let (_ring, signer_feed) =
+        signer_control::stand_up_feed(&crate::store::Layout::under(data), None);
+    let record = signer_control::signer_control_socket(data, pid);
+    let host = task_control::log_socket(data, pid);
+    let [held, early, over] = ["held", "early", "over"].map(|name| data.join(name));
+    assert!(signer_feed.is_some() && record.exists());
+    // The launcher leaves a process holding the pipes of the invocation, which looks for the task
+    // plane once the record is gone.
+    let body = format!(
+        "{{ : > '{}'\nwhile [ -e '{}' ]; do sleep 0.01; done\n\
+         [ ! -e '{}' ] || : > '{}'\n: > '{}'; }} &\nwait\n",
+        held.display(),
+        record.display(),
+        host.display(),
+        early.display(),
+        over.display()
+    );
+    let tasks = vec![crate::config::TaskSpec {
+        cmd: vec!["/nonexistent/program".into()],
+        params: Vec::new(),
+        ..task_control::tests::probe_task()
+    }];
+    let Some(plane) = task_control::tests::plane_at(data, pid, tasks, Some(&body)) else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
+    let started = task_control::client::run_detached(
+        &host,
+        "probe",
+        &Default::default(),
+        &Default::default(),
+    )
+    .expect("a running plane answers");
+    assert_eq!(started.error, None);
+    let there = |path: &Path| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        path.exists()
+    };
+    assert!(there(&held), "the launcher ran");
+
+    drop(LaunchGuard {
+        egress: None,
+        ssh_agent: None,
+        brokers: Vec::new(),
+        broker_feed: None,
+        signer_feed,
+        forward: None,
+        notify: None,
+        theme: None,
+        portal: None,
+        notify_sink: None,
+        proc_enforce: None,
+        task: Some(plane),
+    });
+    assert!(!record.exists() && there(&over));
+    assert!(!early.exists(), "the record went before the tasks did");
+}
+
 /// The zone a cage ends up in, held against a database that really is on disk.
 ///
 /// The config layer already refused the shapes that are not zone names; what only this side can

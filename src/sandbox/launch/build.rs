@@ -464,7 +464,8 @@ pub(super) struct LaunchGuard {
     /// The task control plane (`[task.*]` declared), when one is serving. Its two listeners are host
     /// threads — one reachable from the cage to invoke a task, one host-only carrying the invocation
     /// log — so it must outlive the cage; its presence forces the supervised path (a live parent, and
-    /// an exec-replaced launch would leave nobody serving). Dropping it removes both sockets.
+    /// an exec-replaced launch would leave nobody serving). Dropping it stops the invocations still
+    /// running, waits a moment for them, records them and removes both sockets.
     pub(super) task: Option<crate::sandbox::task_control::TaskPlane>,
 }
 
@@ -492,8 +493,14 @@ impl Drop for LaunchGuard {
         // The inner guards' Drops unlink the proxy/forwarder artifacts and close the listeners.
         // Taking them here runs those Drops explicitly (and reads the fields, so the RAII holds
         // are not flagged as unused — their whole purpose is to stay alive until this drop).
-        // First: stop announcing and say what was dropped. Before the lenses below are torn down,
-        // so a refusal decided in the last moments still finds a live delivery thread.
+        // First: what still runs of the tasks is stopped, and leaves its line. Its refusals, its
+        // requests and what is signed for it go to the resources below, which are therefore still
+        // there.
+        if let Some(task) = self.task.take() {
+            drop(task);
+        }
+        // Then stop announcing and say what was dropped. Before the lenses below are torn down, so
+        // a refusal decided in the last moments still finds a live delivery thread.
         if let Some(notify) = self.notify_sink.take() {
             notify.notifier.finish();
         }
@@ -535,11 +542,6 @@ impl Drop for LaunchGuard {
         }
         if let Some(proc_enforce) = self.proc_enforce.take() {
             drop(proc_enforce);
-        }
-        // Last: the task plane's Drop unlinks both sockets, and an invocation may still have been
-        // running when the cage ended.
-        if let Some(task) = self.task.take() {
-            drop(task);
         }
     }
 }

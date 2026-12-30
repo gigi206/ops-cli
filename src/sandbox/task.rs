@@ -33,7 +33,7 @@ use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -135,7 +135,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// The exit code a stopped invocation reports. `128 + SIGKILL` is what a command killed mid-run
 /// produces anyway; a stop that lands *before* the command starts reports the same, so one event has
 /// one answer whichever side of the spawn it arrives on.
-const STOPPED_EXIT: i32 = 128 + libc::SIGKILL;
+pub(super) const STOPPED_EXIT: i32 = 128 + libc::SIGKILL;
 
 /// How long [`TaskEngine::stop`] waits for a stop it requested to actually take effect.
 ///
@@ -250,6 +250,9 @@ pub(crate) struct TaskEngine {
     /// knows when a command actually starts and ends; a registry kept beside it would be a second
     /// account of the same fact, and the two would drift.
     running: Arc<Mutex<BTreeMap<u64, Running>>>,
+    /// Whether the session is ending ([`TaskEngine::end`]), after which nothing is entered in
+    /// `running`. Set and read under the lock of `running`.
+    ending: Arc<AtomicBool>,
     /// The in-cage programs that give a networked task a route out. Not optional: any task may
     /// declare `network`, and one that does with no forwarder would find the proxy socket bound, the
     /// proxy variables set, and nothing listening on the port they name.
@@ -534,6 +537,7 @@ impl TaskEngine {
             forwarder,
             output_held: Arc::new(Mutex::new(BTreeSet::new())),
             running: Arc::new(Mutex::new(BTreeMap::new())),
+            ending: Arc::new(AtomicBool::new(false)),
             notify: None,
             fs_masks: None,
             fs_scan: None,
@@ -1709,6 +1713,9 @@ impl TaskEngine {
     fn enter(&self, id: u64, task: &str, detached: bool) -> Result<RunGuard, String> {
         match self.running.lock() {
             Ok(mut running) => {
+                if self.ending.load(Ordering::Relaxed) {
+                    return Err("this session is ending, and runs nothing more".to_string());
+                }
                 // Ids come from one monotonic counter, so a repeat is a caller's mistake; admitted,
                 // it would replace the live entry, and the earlier invocation's guard would then
                 // remove the later one's on its way out, leaving it unseen and unstoppable.
@@ -1806,6 +1813,25 @@ impl TaskEngine {
             std::thread::sleep(POLL_INTERVAL);
         }
         StopOutcome::Stopping
+    }
+
+    /// Stop every invocation because the session ends, let none start any more, and wait at most
+    /// `within` for them to leave the registry: one deadline for all of them. The ones that have
+    /// not.
+    pub(crate) fn end(&self, within: Duration) -> Vec<RunningView> {
+        {
+            let mut running = locked(&self.running);
+            self.ending.store(true, Ordering::Relaxed);
+            running.values_mut().for_each(|entry| entry.stop = true);
+        }
+        let deadline = Instant::now() + within;
+        loop {
+            let left = self.running();
+            if left.is_empty() || Instant::now() >= deadline {
+                return left;
+            }
+            super::cagewait::nap(POLL_INTERVAL, deadline);
+        }
     }
 
     /// Whether invocation `id` is still in the registry — the one fact that tells a stop that
@@ -3049,6 +3075,7 @@ impl TaskEngine {
             config_root: PathBuf::from("/nonexistent"),
             output_held: Arc::new(Mutex::new(BTreeSet::new())),
             running: Arc::new(Mutex::new(BTreeMap::new())),
+            ending: Arc::new(AtomicBool::new(false)),
             tasks,
             limits: super::cgroup::Limits::default(),
             slug: "inventory".to_string(),

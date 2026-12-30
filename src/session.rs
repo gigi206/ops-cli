@@ -298,7 +298,7 @@ const TERMINALS_LOOKED_AT: Duration = Duration::from_millis(100);
 
 /// How long the process that supervises a cage has, once the cage was killed, to put away what the
 /// session left on the host and to say what it found there.
-const PUT_AWAY_WITHIN: Duration = Duration::from_secs(5);
+pub(crate) const PUT_AWAY_WITHIN: Duration = Duration::from_secs(5);
 
 /// How long that process has after a SIGTERM of its own, on which it gives a terminal back.
 const GIVEN_BACK_WITHIN: Duration = Duration::from_secs(1);

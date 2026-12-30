@@ -97,9 +97,10 @@ which is the contract `mute` already had.
 `sbx net logs` is a **live, multi-session** view and is unchanged: it globs the sessions that are
 running. A finished session's egress record is read through `sbx logs <id>`.
 
-The **task plane** is the simple case: an invocation is recorded once, when it finishes, and nothing
-ever revises it. `sbx task logs` is the live view, like `sbx net logs`: it reads the planes of a
-running session, so a finished one's invocations are read through `sbx logs <id>` as well.
+The **task plane** is the simple case: an invocation is recorded once, when it finishes or when its
+session [ends before it does](../cli/task#--detach), and nothing ever revises it. `sbx task logs` is
+the live view, like `sbx net logs`: it reads the planes of a running session, so a finished one's
+invocations are read through `sbx logs <id>` as well.
 
 ## Discarding one
 

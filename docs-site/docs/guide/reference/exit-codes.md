@@ -184,8 +184,8 @@ request itself to refuse.
 
 [`sbx task run`](../cli/task#run) exits **125** when it refuses the invocation and runs
 nothing: an unknown operation, a value outside its declared bound, a variable not in
-`env_allow`, or an exhausted session quota. 125 rather than 2, so a refusal stays
-distinguishable from the wrapped command exiting 2 on its own.
+`env_allow`, an exhausted session quota, or a session that is ending. 125 rather than 2, so a
+refusal stays distinguishable from the wrapped command exiting 2 on its own.
 
 ## `sbx session attach` has two failures of its own
 

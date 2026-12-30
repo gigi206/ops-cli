@@ -1067,12 +1067,14 @@ fn task_row(e: crate::sandbox::task_control::LogEntry) -> Row {
     Row {
         at_epoch_ms: e.started_epoch_ms,
         feed: "task",
-        token: match e.refused.is_some() {
-            true => "refused".to_string(),
-            false => format!("exit={}", e.exit),
+        token: match (e.refused.is_some(), e.cut) {
+            (true, _) => "refused".to_string(),
+            (_, true) => "cut".to_string(),
+            _ => format!("exit={}", e.exit),
         },
         subject: match e.refused {
             Some(reason) => format!("{}  ({reason})", e.task),
+            None if e.cut => format!("{}  (the session ended before it did)", e.task),
             None => e.task,
         },
         about: None,
@@ -1964,6 +1966,35 @@ mod tests {
             .map(|f| f.name)
             .collect();
         assert_eq!(built, FEED_NAMES);
+    }
+
+    /// An invocation the session ended before has no exit code to show: nothing saw it end, and the
+    /// one its line carries is that of an invocation that was stopped. A record whose lines do not
+    /// say whether the session ended first is of invocations that ended by themselves.
+    #[test]
+    fn a_task_the_session_ended_before_shows_no_exit_code() {
+        let row = |head: &str, tail: &str| {
+            let line = format!(
+                "event seq=4 cur=1 at=1785445489004 started=1785445489000 redacted=0 \
+                 truncated=0 timed_out=0 detached=1 elapsed_ms=4 {head} task=slow-count{tail}"
+            );
+            let entry = crate::sandbox::task_control::LogEntry::from_line(&line);
+            let row = task_row(entry.expect("the line reads"));
+            assert_eq!(row.at_epoch_ms, 1785445489000, "placed where it started");
+            (row.token, row.subject)
+        };
+        let told = |token: &str, subject: &str| (token.to_string(), subject.to_string());
+        assert_eq!(
+            row("exit=137 stopped=1 cut=1", ""),
+            told("cut", "slow-count  (the session ended before it did)")
+        );
+        for seen in ["exit=137 stopped=1 cut=0", "exit=137 stopped=1"] {
+            assert_eq!(row(seen, ""), told("exit=137", "slow-count"), "{seen}");
+        }
+        assert_eq!(
+            row("exit=-1 stopped=0 cut=0", " refused=no such task"),
+            told("refused", "slow-count  (no such task)")
+        );
     }
 
     /// `--feed` narrows the read before it happens, so the refusal that follows it may only speak

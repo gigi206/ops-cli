@@ -92,7 +92,7 @@ fn too_deep(rel: &Path) -> bool {
 /// How long the observer goes on, once the cage has ended, with what the kernel has told it and it
 /// has not reported yet. The launch waits for it, and what is left to do is the cage's to choose: a
 /// directory renamed is one call for the cage, and the listing of all it holds for the observer.
-const LAST_READ: Duration = Duration::from_secs(1);
+pub(super) const LAST_READ: Duration = Duration::from_secs(1);
 
 /// The inotify event mask installed on every watched directory. `IN_ONLYDIR` makes an accidental
 /// `add_watch` on a non-directory fail closed; `IN_EXCL_UNLINK` drops events for an already-unlinked

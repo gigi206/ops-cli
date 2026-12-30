@@ -82,7 +82,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::task::{TaskEngine, TaskOutcome};
 use crate::config::TaskParam;
@@ -262,9 +262,13 @@ pub(crate) struct LogEntry {
     pub(crate) redacted: usize,
     pub(crate) truncated: bool,
     pub(crate) timed_out: bool,
-    /// Whether `sbx task stop` ended it, or its caller going away — recorded separately from
-    /// `timed_out` because they are different events with the same effect.
+    /// Whether `sbx task stop` ended it, its caller going away, or the end of its session —
+    /// recorded separately from `timed_out` because they are different events with the same effect.
     pub(crate) stopped: bool,
+    /// Whether the session ended before it did ([`TaskPlane::end`]): it was told to stop, and what
+    /// became of it is not known. `stopped` is set with it, and `exit` is what a stopped invocation
+    /// reports, for a reader that does not know this field.
+    pub(crate) cut: bool,
     pub(crate) elapsed_ms: u64,
     /// A refusal reason, when the invocation never ran.
     pub(crate) refused: Option<String>,
@@ -293,7 +297,7 @@ impl LogEntry {
     fn to_line(&self) -> String {
         let mut line = format!(
             "event seq={} cur={} at={} started={} exit={} redacted={} truncated={} timed_out={} \
-             stopped={} detached={} elapsed_ms={} task={}",
+             stopped={} cut={} detached={} elapsed_ms={} task={}",
             self.seq,
             self.cursor,
             self.at_epoch_ms,
@@ -303,6 +307,7 @@ impl LogEntry {
             u8::from(self.truncated),
             u8::from(self.timed_out),
             u8::from(self.stopped),
+            u8::from(self.cut),
             u8::from(self.detached),
             self.elapsed_ms,
             // The one head field the cage names. `sanitize` bounds it and strips its control
@@ -369,6 +374,7 @@ impl LogEntry {
             truncated: flag("truncated"),
             timed_out: flag("timed_out"),
             stopped: flag("stopped"),
+            cut: flag("cut"),
             elapsed_ms: num(&fields, "elapsed_ms").unwrap_or(0),
             refused,
             detached: flag("detached"),
@@ -456,6 +462,35 @@ struct Inner {
     /// [`cursor`](LogEntry::cursor), and therefore the head a reader is handed to come back with.
     /// Counted rather than read off the last entry so that an eviction cannot walk it backwards.
     appended: u64,
+    /// Whether the session has ended ([`TaskLog::seal`]), after which nothing is appended.
+    sealed: bool,
+}
+
+impl Inner {
+    /// Append `entry`, stamped, evicting the oldest when the ring is full. As it was appended, or
+    /// `None` once the log is sealed.
+    fn append(&mut self, mut entry: LogEntry) -> Option<&LogEntry> {
+        if self.sealed {
+            return None;
+        }
+        entry.at_epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        entry.started_epoch_ms = entry
+            .at_epoch_ms
+            .saturating_sub(u128::from(entry.elapsed_ms));
+        self.appended += 1;
+        entry.cursor = self.appended;
+        if self.entries.len() == LOG_CAPACITY {
+            // No lifetime eviction counter is kept: what a reader is told is the gap between its
+            // own cursor and the window it is handed, which `since` computes from the oldest
+            // entry still held. A running total answers a question nobody asks here.
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+        self.entries.back()
+    }
 }
 
 impl TaskLog {
@@ -481,34 +516,40 @@ impl TaskLog {
     /// from the finish and the duration. It is the stamp a time-ordered view sorts on — an
     /// invocation belongs where it *began*, not where it happened to end, or a slow one reads as
     /// having been provoked by whatever ran while it was still going.
-    fn push(&self, mut entry: LogEntry) {
+    fn push(&self, entry: LogEntry) {
         let recorded = {
             let mut inner = locked(&self.inner);
-            entry.at_epoch_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            entry.started_epoch_ms = entry
-                .at_epoch_ms
-                .saturating_sub(u128::from(entry.elapsed_ms));
-            inner.appended += 1;
-            entry.cursor = inner.appended;
-            if inner.entries.len() == LOG_CAPACITY {
-                // No lifetime eviction counter is kept: what a reader is told is the gap between its
-                // own cursor and the window it is handed, which `since` computes from the oldest
-                // entry still held. A running total answers a question nobody asks here.
-                inner.entries.pop_front();
-            }
+            let appended = inner.append(entry);
             // Cloned only when there is a record to write, and formatted below rather than here: the
             // lock this holds is the one a reader waits on, and a `write(2)` under it would put that
             // reader behind the disk.
-            let recorded = self.record.as_ref().map(|_| entry.clone());
-            inner.entries.push_back(entry);
-            recorded
+            appended.filter(|_| self.record.is_some()).cloned()
         };
         if let (Some(record), Some(entry)) = (&self.record, recorded) {
             record.record(&entry.to_line());
         }
+    }
+
+    /// Record the invocations `left` running as the session ends, and nothing after them. The ones
+    /// recorded: each invocation leaves one line, so one whose own is in keeps it, and one that
+    /// ends after this leaves no other.
+    fn seal(&self, left: &[super::task::RunningView]) -> Vec<LogEntry> {
+        let cut: Vec<LogEntry> = {
+            let mut inner = locked(&self.inner);
+            let known: Vec<u64> = inner.entries.iter().map(|e| e.seq).collect();
+            let unsaid = left.iter().filter(|run| !known.contains(&run.id));
+            let cut = unsaid
+                .filter_map(|run| inner.append(cut_short(run)).cloned())
+                .collect();
+            inner.sealed = true;
+            cut
+        };
+        for entry in &cut {
+            if let Some(record) = &self.record {
+                record.record(&entry.to_line());
+            }
+        }
+        cut
     }
 
     /// Record a refusal that a caller can provoke again and again — once.
@@ -651,10 +692,48 @@ pub(crate) struct TaskPlane {
     /// The generated in-cage client's host path — bound read-only at [`TASK_SHIM_INCAGE`].
     shim: PathBuf,
     dir: PathBuf,
+    /// What runs the invocations and the log they leave a line in, once the plane serves.
+    served: Option<(Arc<TaskEngine>, Arc<TaskLog>)>,
+}
+
+/// How long the end of a session waits for the invocations it stops to be over and recorded. The
+/// process that ends it is given [`PUT_AWAY_WITHIN`](crate::session::PUT_AWAY_WITHIN) for
+/// everything it puts away, the two other waits of its own included.
+const ENDED_WITHIN: Duration = Duration::from_secs(1);
+
+const _: () = assert!(
+    ENDED_WITHIN.as_millis()
+        + super::fs_watch::LAST_READ.as_millis()
+        + super::control::LINGER_MAX.as_millis()
+        < crate::session::PUT_AWAY_WITHIN.as_millis()
+);
+
+impl TaskPlane {
+    /// Stop what still runs, and record what has not ended `within` that time: this process ends,
+    /// and its invocations with it.
+    fn end(&self, within: Duration) {
+        let Some((engine, log)) = &self.served else {
+            return;
+        };
+        let cut = log.seal(&engine.end(within));
+        if cut.is_empty() {
+            return;
+        }
+        let named: Vec<String> = cut
+            .iter()
+            .map(|run| format!("`{}` ({})", run.task, run.seq))
+            .collect();
+        crate::diag::warn(&format!(
+            "the session ended before these invocations of its tasks did: {} — what became of them \
+             is not known",
+            named.join(", ")
+        ));
+    }
 }
 
 impl Drop for TaskPlane {
     fn drop(&mut self) {
+        self.end(ENDED_WITHIN);
         let _ = std::fs::remove_file(&self.cage_socket);
         let _ = std::fs::remove_file(&self.log_socket);
         let _ = std::fs::remove_file(&self.shim);
@@ -670,9 +749,9 @@ const INCARNATION: &str = "incarnation";
 
 /// Read one session's task record back: the invocations it holds, in the order they were appended.
 ///
-/// The plane's log is append-only — an invocation is recorded once, when it finishes, and nothing
-/// ever revises it — so the file needs nothing beyond the shared record shape and this lens's own
-/// line parser.
+/// The plane's log is append-only — an invocation is recorded once, when it finishes or when its
+/// session ends before it does, and nothing ever revises it — so the file needs nothing beyond the
+/// shared record shape and this lens's own line parser.
 pub(crate) fn read_record(path: &Path) -> io::Result<super::lens::Record<LogEntry>> {
     super::lens::read_record_with(path, LogEntry::from_line)
 }
@@ -774,11 +853,12 @@ pub(crate) fn start(
 ) -> io::Result<TaskPlane> {
     let dir = claim_task_dir(data_dir, pid)?;
     // The guard comes first, so whatever fails below takes back what the plane put on disk.
-    let plane = TaskPlane {
+    let mut plane = TaskPlane {
         cage_socket: dir.join("control.sock"),
         log_socket: log_socket(data_dir, pid),
         shim: shim_path(data_dir, pid),
         dir,
+        served: None,
     };
     // A leftover from a crashed session would make the bind fail; the directory is per-pid and
     // owner-only, so removing a stale socket here is safe.
@@ -806,6 +886,7 @@ pub(crate) fn start(
 
     let cage_listener = UnixListener::bind(&plane.cage_socket)?;
     let log_listener = UnixListener::bind(&plane.log_socket)?;
+    plane.served = Some((Arc::clone(&engine), Arc::clone(&log)));
 
     {
         let engine = Arc::clone(&engine);
@@ -1171,9 +1252,31 @@ fn finished(id: u64, name: &str, outcome: &TaskOutcome, detached: bool) -> LogEn
         truncated: outcome.truncated,
         timed_out: outcome.timed_out,
         stopped: outcome.stopped,
+        cut: false,
         elapsed_ms: outcome.elapsed_ms,
         refused: None,
         detached,
+    }
+}
+
+/// The log entry of an invocation the session ended before.
+fn cut_short(run: &super::task::RunningView) -> LogEntry {
+    LogEntry {
+        seq: run.id,
+        // Stamped as it is appended, as for every entry.
+        cursor: 0,
+        at_epoch_ms: 0,
+        started_epoch_ms: 0,
+        task: sanitize(&run.task),
+        exit: super::task::STOPPED_EXIT,
+        redacted: 0,
+        truncated: false,
+        timed_out: false,
+        stopped: true,
+        cut: true,
+        elapsed_ms: run.elapsed_ms,
+        refused: None,
+        detached: run.detached,
     }
 }
 
@@ -1411,6 +1514,7 @@ fn refusal(id: u64, task: &str, reason: &str) -> LogEntry {
         truncated: false,
         timed_out: false,
         stopped: false,
+        cut: false,
         elapsed_ms: 0,
         refused: Some(sanitize(reason)),
         detached: false,

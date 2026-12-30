@@ -1389,6 +1389,143 @@ fn a_finishing_foreground_invocation_is_never_reported_as_one_that_never_ran() {
     }
 }
 
+/// What still runs as the session ends is stopped, and leaves its one line in the record of the
+/// session, the only account left of it: its own when it ends in time, and otherwise the plane's,
+/// which says that nothing saw its end. Whichever it is, what comes after adds none, and no
+/// invocation starts any more. The one whose end nothing saw is named on the standard error of the
+/// session.
+#[test]
+fn what_runs_as_the_session_ends_is_stopped_and_leaves_one_line() {
+    if client_programs().is_none() {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    }
+    let body = concat!(module_path!(), "::sessions_end_on_what_runs");
+    let ran = crate::testutil::run_alone(body);
+    assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+    let named = |task: &str| {
+        let warned = |line: &&str| line.contains("the session ended before") && line.contains(task);
+        ran.stderr.lines().filter(warned).count()
+    };
+    assert_eq!(named("`outlasts` ("), 1, "{}", ran.stderr);
+    assert_eq!(named("`in-time` ("), 0, "{}", ran.stderr);
+}
+
+/// The body of [`what_runs_as_the_session_ends_is_stopped_and_leaves_one_line`]: a session that
+/// ends writes on the standard error of the process.
+///
+/// The launcher of the second shape leaves a process holding the pipes until the gate is open, as
+/// what a command started can outlive the command. The plane is ended once that process is there.
+#[test]
+#[ignore = "run alone by `what_runs_as_the_session_ends_is_stopped_and_leaves_one_line`"]
+fn sessions_end_on_what_runs() {
+    crate::testutil::when_run_alone(|_| {
+        sessions_end();
+        Ok(())
+    });
+}
+
+fn sessions_end() {
+    let [bash, socat, head] = client_programs().expect("what runs this has looked for them");
+    let lingers = "dir=\"${0%/*}\"\n\
+                   { : > \"$dir/held\"\n\
+                   while [ -d \"$dir\" ] && [ ! -e \"$dir/gate\" ]; do sleep 0.01; done; } &\n\
+                   wait\n";
+    let long = Duration::from_secs(60);
+    // By `end` in the time given, or as the plane is dropped.
+    for (what, body, within) in [
+        ("in-time", "exec sleep 20\n", Some(long)),
+        ("outlasts", lingers, Some(Duration::ZERO)),
+        ("dropped", "exec sleep 20\n", None),
+    ] {
+        let data = TmpDir::new();
+        let launcher = stand_in(data.path(), &bash, body);
+        let task = TaskSpec {
+            name: what.into(),
+            ..probe_task()
+        };
+        let engine =
+            super::super::task::TaskEngine::inventory_only(vec![task]).with_launcher(launcher);
+        let programs = ClientPrograms {
+            bash: &bash,
+            socat: &socat,
+            head: &head,
+        };
+        let record = crate::sandbox::lens::RecordWiring::new(
+            Path::new("/work/shop"),
+            None,
+            Default::default(),
+        )
+        .expect("a path that is text has a record");
+        let plane = start(
+            data.path(),
+            std::process::id(),
+            engine,
+            &programs,
+            Some(&record),
+        )
+        .expect("start");
+        let host = plane.log_socket.clone();
+        let params = BTreeMap::from([("sql".to_string(), AWKWARD.to_string())]);
+        let detach = || client::run_detached(&host, what, &params, &BTreeMap::new());
+        let id = detach().expect("a running plane answers").id;
+        assert!(id > 0, "{what}: it was admitted");
+
+        let mut cut = false;
+        if let Some(within) = within {
+            cut = within.is_zero();
+            let held = data.path().join("held");
+            eventually(|| (!cut || held.exists()).then_some(())).expect("the launcher ran");
+            let begun = std::time::Instant::now();
+            plane.end(within);
+            assert_eq!(read_status(&host).expect("status").len(), usize::from(cut));
+            assert!(begun.elapsed() < long, "{what}: no wait past the last one");
+            let after = detach().expect("the plane still answers");
+            let why = after.error.unwrap_or_default();
+            assert!(why.contains("this session is ending"), "{what}: {why}");
+            std::fs::write(data.path().join("gate"), "").expect("open the gate");
+            eventually(|| read_status(&host).expect("status").is_empty().then_some(()))
+                .expect("it is over once nothing holds its pipes");
+        }
+        drop(plane);
+
+        let ended = std::fs::read_dir(tasks_dir(data.path()))
+            .expect("the plane's directory")
+            .map(|entry| entry.expect("an entry").path())
+            .find(|path| path.is_file() && path.file_name().unwrap() != SWEEP_LOCK)
+            .expect("the session left a record");
+        let lines = read_record(&ended).expect("the record").events;
+        let told: Vec<_> = lines.iter().map(|e| (e.seq, e.stopped, e.exit)).collect();
+        assert_eq!(told, [(id, true, 137)], "{what}: {lines:?}");
+        assert_eq!(lines[0].task, what);
+        assert!(lines[0].detached && lines[0].refused.is_none(), "{what}");
+        if within.is_some() {
+            assert_eq!(lines[0].cut, cut, "{what}: {lines:?}");
+        }
+    }
+}
+
+/// An invocation that is over leaves its line before it leaves the registry, so one the end of the
+/// session finds in both is told by its own line alone.
+#[test]
+fn an_invocation_that_left_its_line_is_not_cut_short() {
+    let log = TaskLog::new();
+    log.push(entry(7, "probe", 0));
+    let run = |id| super::super::task::RunningView {
+        id,
+        task: "probe".into(),
+        elapsed_ms: 12,
+        pid: None,
+        stopping: true,
+        detached: false,
+    };
+    let cut = log.seal(&[run(7), run(8)]);
+    assert_eq!(cut.iter().map(|e| e.seq).collect::<Vec<_>>(), [8]);
+    log.push(entry(8, "probe", 0));
+    let held = |id| log.entry(id).map(|e| (e.cut, e.exit));
+    assert_eq!((held(7), held(8)), (Some((false, 0)), Some((true, 137))));
+}
+
 /// An attached invocation ends with its caller. Left to run, it would hold a session's place and
 /// the operation's output directory until its timeout, for an answer nobody is left to read, and
 /// a cage has no way to stop it. The caller here is the cage's own client: killed with all it runs,
@@ -2905,6 +3042,7 @@ fn entry(id: u64, task: &str, exit: i32) -> LogEntry {
         truncated: false,
         timed_out: false,
         stopped: false,
+        cut: false,
         elapsed_ms: 12,
         refused: None,
         detached: false,
@@ -3009,6 +3147,7 @@ fn an_entry_survives_the_round_trip_through_its_own_wire_line() {
     written.started_epoch_ms = 1_785_445_486_229;
     written.elapsed_ms = 3021;
     written.stopped = true;
+    written.cut = true;
     written.detached = true;
     written.refused = Some("parameter `sql` does not match a=b".to_string());
 

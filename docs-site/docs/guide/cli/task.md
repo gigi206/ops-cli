@@ -351,7 +351,13 @@ caller reaching the plane from the cage opens as many connections as it likes. A
 of the two ceilings you met, and [`status`](#status) shows what was holding it.
 
 **It dies with its session.** The plane that runs a detached invocation is part of the session
-process, so closing the session ends it. Detaching frees the *terminal*, not the session.
+process, so closing the session stops it. Detaching frees the *terminal*, not the session.
+
+The end of the session waits up to one second for what it stops, so that the
+[record](../configuration/observe) of a session that keeps one holds a line for it. An invocation
+that takes longer is recorded as `cut`, with no exit code, and named in a warning. A detached
+session writes that warning to its log. A session whose `sbx` is killed first, or ended along with
+its terminal, can write neither: [`sbx session stop`](session#stop) leaves it the time to.
 
 With `--json` the start is its own small document: nothing has run yet, so there is no exit code to
 report:

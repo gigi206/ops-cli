@@ -945,6 +945,7 @@ fn engine_with_pool(pool: &Path, tasks: Vec<TaskSpec>) -> TaskEngine {
         )),
         output_held: Arc::new(Mutex::new(BTreeSet::new())),
         running: Arc::new(Mutex::new(BTreeMap::new())),
+        ending: Default::default(),
     }
 }
 
