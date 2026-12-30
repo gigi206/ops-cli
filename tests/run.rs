@@ -10504,6 +10504,7 @@ fn a_secret_is_resolved_host_side_and_never_enters_the_cage() {
     std::fs::write(
         project.path().join(".sbx.toml"),
         "[network]\nmode = \"deny\"\nallow = [\"cache.nixos.org\"]\n\n\
+         [observe]\nrecord = true\n\n\
          [secret.\"cache.nixos.org\"]\nfrom = \"env://SBX_E2E_SECRET\"\n\
          header = \"Authorization\"\ntype = \"bearer\"\n",
     )
@@ -10565,10 +10566,50 @@ fn a_secret_is_resolved_host_side_and_never_enters_the_cage() {
         !cage_env.contains("SBX_E2E_SECRET"),
         "the secret's source variable leaked into the cage env: {cage_env}"
     );
+    let said = String::from_utf8_lossy(&env_out.stderr);
+    assert!(!said.contains(secret_value), "the launch says it: {said}");
     assert!(
         !cage_env.contains(secret_value),
         "the secret value leaked into the cage env"
     );
+
+    // A cage that learned the value elsewhere puts it on a command line, which the session records:
+    // what is kept on disk names the secret in its place, in the record and in every other file the
+    // launch wrote.
+    let command = format!("sh -c 'sleep 2; : {secret_value}'; echo done");
+    let recorded = sbx()
+        .args(["run", "--observe", "--", "sh", "-c", &command])
+        .current_dir(project.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env("XDG_STATE_HOME", state.path())
+        .env("SBX_E2E_SECRET", secret_value)
+        .output()
+        .expect("spawn sbx run");
+    let said = String::from_utf8_lossy(&recorded.stderr);
+    assert!(recorded.status.success(), "{said}");
+    let mut records = String::new();
+    let mut dirs = vec![data.path().to_path_buf(), state.path().to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let kind = entry.file_type().unwrap();
+            // What nix put in a store is what it downloaded.
+            if kind.is_dir() && entry.file_name() != "nix" {
+                dirs.push(entry.path());
+            } else if kind.is_file() {
+                let Ok(held) = std::fs::read(entry.path()) else {
+                    continue;
+                };
+                let held = String::from_utf8_lossy(&held);
+                assert!(!held.contains(secret_value), "{:?}", entry.path());
+                if entry.file_name().to_string_lossy().starts_with("record-") {
+                    records.push_str(&held);
+                }
+            }
+        }
+    }
+    let line = records.lines().find(|line| line.contains("sleep 2"));
+    let line = line.unwrap_or_else(|| panic!("the command is not recorded: {records}"));
+    assert!(line.contains(": ${cache.nixos.org}"), "{line}");
 }
 
 #[test]
@@ -10662,6 +10703,21 @@ fn a_resolver_plugin_resolves_a_secret_host_side_and_never_enters_the_cage() {
     assert!(
         !cage_env.contains("github/token"),
         "the secret's locator leaked into the cage env: {cage_env}"
+    );
+
+    // The plugin is what gave it: one that refuses stops the launch.
+    std::fs::write(&exec, "#!/bin/sh\nexit 7\n").unwrap();
+    let refused = sbx_in(
+        project.path(),
+        data.path(),
+        state.path(),
+        &["run", "--", "true"],
+    );
+    assert!(!refused.status.success(), "the plugin was not asked");
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        said.contains("the `myscheme` resolver plugin failed"),
+        "{said}"
     );
 }
 
