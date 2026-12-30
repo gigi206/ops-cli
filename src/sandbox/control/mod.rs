@@ -5236,7 +5236,7 @@ mod tests {
 
     /// The reason a decision is logged with, and the name of a credential seen crossing a tunnel,
     /// reach the ring from the proxy as well ([`crate::sandbox::proxy::events`]), and the proxy is
-    /// the process an attacker may hold once it runs apart. So the door holds them to what it holds
+    /// the process an attacker may hold. So the door holds them to what it holds
     /// the host, method and path to, and the event line keeps the reason to one token of its own: a
     /// reason carrying a line break or a space cannot paint the operator's terminal, write a second
     /// row, or restate a field of its own.

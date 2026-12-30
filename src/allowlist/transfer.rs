@@ -1,12 +1,11 @@
 //! The egress policy as bytes: the form it crosses a process boundary in.
 //!
-//! The proxy is to run in a process of its own, holding nothing it does not need, and the policy is
-//! one of the things it is handed at start. That hand-over is a serialization, and a serialization
-//! can drop a field in silence — `Rule`'s own equality ignores two of them, `group` and `builtin`,
-//! the second of which the SSRF guard reads. So the proxy already receives its policy through this
-//! form today, decoded from the bytes [`EgressPolicy::encode`] produced, rather than as the value
-//! the launch built: a field this form loses is lost on every launch, where the suites that drive
-//! real cages see it, instead of on the day the proxy moves.
+//! The proxy runs in a process of its own, holding nothing it does not need, and the policy is one
+//! of the things it is handed at start. That hand-over is a serialization, and a serialization can
+//! drop a field in silence: `Rule`'s own equality ignores two of them, `group` and `builtin`, the
+//! second of which the SSRF guard reads. A test that joins the proxy and its supervisor within one
+//! process decodes the bytes [`EgressPolicy::encode`] produced as well, rather than taking the
+//! value the launch built, so a field this form loses is lost there too.
 //!
 //! JSON through `serde_json`, already a dependency. A `re:` rule crosses as its pattern and is
 //! compiled again on arrival by the same call the grammar makes; a pattern that no longer compiles

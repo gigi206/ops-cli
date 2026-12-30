@@ -1,10 +1,9 @@
 //! A credential state as it crosses from the launch to the egress proxy.
 //!
-//! The proxy is to run in a process of its own, and its credentials are handed to it at start and
-//! again at every re-resolution. Like its policy ([`crate::allowlist::EgressPolicy::encode`]), it
-//! already receives them through this form today, decoded from the bytes the launch encoded: a
-//! field the form drops is dropped on every launch and every refresh, where the suites see it,
-//! rather than on the day the proxy moves.
+//! The proxy runs in a process of its own ([`super::super::child`]), and its credentials are handed
+//! to it at start and again at every re-resolution, as the bytes this module writes and reads. A
+//! field this form dropped would be lost on every launch and every refresh, and a test that joins
+//! both ends within one process sends the same bytes, so the suites would see it.
 //!
 //! Two things do not cross as bytes. A needle's searcher and failure table are rebuilt on arrival
 //! from its value, the way a `re:` rule's automaton is. And a signer's running plugin is not data:

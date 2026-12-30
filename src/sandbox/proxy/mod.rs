@@ -692,7 +692,7 @@ fn handle_client(mut client: UnixStream, ctx: &ProxyCtx) -> io::Result<()> {
     //    There is deliberately no ceiling on how many requests one tunnel may carry. A cap would
     //    bound nothing: these requests are served one after another by the single thread this
     //    connection already holds, and an in-cage caller that wanted more of sbx's time would get it
-    //    faster by opening connections — which is what [`MAX_CONCURRENT_CONNS`] is for.
+    //    faster by opening connections — which is what `[network] max_connections` is for.
     let mut reused = false;
     loop {
         if reused {
@@ -1978,8 +1978,8 @@ const IDENTITY_ENCODINGS: [(&str, &str); 2] = [
 /// long the only option, because the relay could not tell the end of a message from the end of a
 /// socket and needed the close to know where to stop. `true` says nothing at all, which under
 /// HTTP/1.1 is the request to keep the connection open — the proxy then knows where the response
-/// ends on its own, and the connection can carry a later request. Neither value reaches the client:
-/// its own leg is closed after one response either way (see [`force_close_in_head`]).
+/// ends on its own, and the connection can carry a later request. Neither value reaches the client,
+/// whose own leg is decided apart ([`ClientLeg`]).
 ///
 /// Each `(header, value)` in `injections` is **strip-and-replace**d: every client-supplied copy of
 /// that header — over all spellings (case- and `_`/`-`-insensitive, see [`header_name_eq`]) — is
@@ -2075,7 +2075,7 @@ fn reserialize_request(
 ///
 /// The client *write* timeout is deliberately left untouched, so a stalled in-cage reader still
 /// cannot pin a proxy thread indefinitely, and a response whose framing is known ends at its own
-/// last byte without waiting for anything. Residual (bounded by `MAX_CONCURRENT_CONNS`,
+/// last byte without waiting for anything. Residual (bounded by `[network] max_connections`,
 /// same-tenant): an upstream that neither sends nor closes while its client has gone away can hold a
 /// thread until it does — the accepted cost of not killing a genuinely idle stream, as for the L4
 /// splice.
@@ -2151,17 +2151,11 @@ fn relay_response_body<R: Read, W: Write>(
 /// actually got; it is still counted, because those bytes did cross to the cage.
 ///
 /// A head the upstream cuts short is relayed as far as it arrived and reported incomplete, never an
-/// error: the caller then delimits the rest by the close, which is what this path did throughout
-/// before it framed anything. A head that runs past [`HEAD_MAX`] arrives here the same way, and it
-/// is relayed the same way, on purpose. Such a head has no terminator yet, so the `Connection`
-/// rewrite below declines it (`rewrite_client_connection` returns an unterminated head untouched —
-/// dropping a header line out of a head whose remainder the client is still going to read as body
-/// would re-attach that remainder to the wrong header). The cage therefore sees the upstream's own
-/// hop-by-hop `Connection` on a leg sbx closes anyway: `final_head` is false, so the framing is
-/// [`BodyFraming::ToEof`] and `persistent` is false. That is a stale header on a closing connection,
-/// not a framing sbx got wrong — and the alternatives are worse: refusing the response would drop a
-/// large-but-legitimate head (which is exactly what the tolerant read exists to keep serving), and
-/// stopping the relay at the cap would hand the cage a head cut off mid-line.
+/// error: the caller then delimits the rest by the close. It has no terminator, so the `Connection`
+/// rewrite below declines it, and the cage sees the upstream's own hop-by-hop `Connection` on a leg
+/// sbx closes anyway. A head that runs past [`HEAD_MAX`] is not relayed at all
+/// ([`NoFinalHead::HeadTooLarge`]): what is left of it would cross as a body, and the two are
+/// masked apart.
 ///
 /// `client_leg` decides what the relayed head says about the **client's** connection, which the
 /// `Connection` header makes a per-hop question: it is sbx's statement about its own leg, never a

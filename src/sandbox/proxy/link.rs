@@ -15,7 +15,7 @@
 //! not confirm it says so rather than reporting a rule it cannot vouch for. The whole overlay rather
 //! than the change, so a push that went unconfirmed is repaired by the next one.
 //!
-//! **What the proxy says is an account.** Once it runs apart it may be what an attacker controls,
+//! **What the proxy says is an account.** The proxy may be what an attacker controls,
 //! and a proxy that confirms a rule it then ignores cannot be told apart from one that honours it.
 //! What the confirmation buys is the ordering an honest proxy owes the operator; what binds a
 //! compromised one is the supervisor's own check of every connection it makes on the proxy's behalf.

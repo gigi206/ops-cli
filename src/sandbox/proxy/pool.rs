@@ -140,7 +140,7 @@ impl std::ops::Deref for RecordTally {
 const MAX_PER_KEY: usize = 4;
 
 /// Parked connections across every key. Each is a host fd held with no thread behind it, so this is
-/// what bounds the pool the way `MAX_CONCURRENT_CONNS` bounds connection threads.
+/// what bounds the pool the way `[network] max_connections` bounds connection threads.
 const MAX_PARKED: usize = 64;
 
 /// What partitions the pool: a connection is offered only to a request going to the same host and

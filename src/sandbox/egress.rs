@@ -1113,10 +1113,9 @@ pub(crate) fn start(
     let splices_any = policy.splices_any();
     let wants_ca_roots = policy.ca_roots();
 
-    // The proxy is handed its policy as the bytes it will receive once it runs in a process of its
-    // own, not as the value built above: everything the launch did to the policy is done by now,
-    // and a field the encoding drops is then dropped on every launch rather than on the day the
-    // proxy moves. See [`crate::allowlist::EgressPolicy::encode`].
+    // The proxy runs in a process of its own and is handed its policy as bytes. They are written
+    // here, once everything the launch does to the policy is done: see
+    // [`crate::allowlist::EgressPolicy::encode`].
     let bytes = policy.encode()?;
     // The supervisor answers every connection the proxy asks for from its own copy of the policy,
     // decoded from these same bytes: the two copies cannot differ by anything the launch did to the

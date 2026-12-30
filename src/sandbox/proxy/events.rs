@@ -21,8 +21,8 @@
 //! the applying side keeps the correspondence to the ring's. A proxy can therefore amend only the
 //! events it logged itself. The time an event carries is the supervisor's, taken when it is applied.
 //!
-//! **The applying side reads data the proxy chose.** Once the proxy runs apart, it may be the thing
-//! an attacker controls, so what arrives here is an account, not a verdict: it is bounded on arrival
+//! **The applying side reads data the proxy chose.** The proxy may be the thing an attacker
+//! controls, so what arrives here is an account, not a verdict: it is bounded on arrival
 //! and never trusted for more than what it says. The decisions that bind — which host the proxy may
 //! reach — are taken by the supervisor itself, and so is the plane an event is recorded under: which
 //! proxy this is, is not the proxy's to say.

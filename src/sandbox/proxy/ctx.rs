@@ -188,8 +188,8 @@ pub(crate) struct ProxyCtx {
 impl ProxyCtx {
     /// Build the context from the session CA and the launch's resolved egress policy. The policy
     /// is augmented with the built-in self-equip allow-set (regardless of trust). The server
-    /// config advertises no ALPN, so the client speaks HTTP/1.1 and every request is re-checked
-    /// as its own CONNECT — nothing multiplexes past the filter.
+    /// config advertises no ALPN, so the client speaks HTTP/1.1: a tunnel carries one request after
+    /// another, each decided on its own, and nothing multiplexes past the filter.
     ///
     /// `link` is the proxy's end of the link to the supervisor, which the launch serves with a judge
     /// over the same policy bytes this one was decoded from ([`super::child`]). `ram` is the host's

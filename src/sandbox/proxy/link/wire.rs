@@ -14,11 +14,11 @@
 //! anything is sent, never cut.
 //!
 //! **Up, from the proxy**: the document alone, at most [`MAX_UP`] bytes, and one descriptor beside
-//! one message, the connection whose program the proxy asks the supervisor to name. Once the proxy
-//! runs apart it may be what an attacker controls, so the supervisor reads with room for that one
-//! and no more: a message that carries more is refused and what it carried closed, one that carries
-//! a descriptor with any other question is refused by its reader ([`super::read_proxy`]), and so is
-//! one longer than the supervisor reads, even when what it did read would parse.
+//! one message, the connection whose program the proxy asks the supervisor to name. The proxy may
+//! be what an attacker controls, so the supervisor reads with room for that one and no more: a
+//! message that carries more is refused and what it carried closed, one that carries a descriptor
+//! with any other question is refused by its reader ([`super::read_proxy`]), and so is one longer
+//! than the supervisor reads, even when what it did read would parse.
 
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};

@@ -325,18 +325,16 @@ pub(super) fn permitted(
 
 /// Open one TCP connection to `ip:port`, bounded by `timeout`.
 ///
-/// The bound is the whole point, and it is what every caller here was missing. `TcpStream::connect`
-/// has no deadline of its own: a destination that drops SYN silently -- a firewall configured to
-/// blackhole rather than reject, which is the common shape -- holds the calling thread for the
-/// kernel's own retry schedule, which is on the order of two minutes. These are the proxy's
-/// synchronous planes, so that thread is one of a bounded pool serving the cage; enough such
-/// requests and the pool is gone, and every later egress attempt is refused with the connection cap
-/// while nothing is actually connected.
+/// The supervisor opens every upstream connection, for the plane that asked for it whichever it is
+/// ([`super::link::Judge`]). The bound is the whole point. `TcpStream::connect` has no deadline of
+/// its own: a destination that drops SYN silently (a firewall configured to blackhole rather than
+/// reject, which is the common shape) holds the calling thread for the kernel's own retry schedule,
+/// which is on the order of two minutes. That thread answers one of a bounded number of questions
+/// from the proxy, whose own thread waits for the answer: enough such requests and every later one
+/// is refused while nothing is actually connected.
 ///
-/// `ctx.timeout` is the right bound because it is already what the sockets below get for reads and
-/// writes: a caller that would not wait this long for a byte has no reason to wait longer for the
-/// handshake that precedes it. The asynchronous h2 plane already wraps its own connect in
-/// `tokio::time::timeout(ctx.timeout, ..)`; this is that rule for the three synchronous ones.
+/// The judge passes the timeout the proxy's sockets get for reads and writes: a caller that would
+/// not wait this long for a byte has no reason to wait longer for the handshake that precedes it.
 pub(super) fn dial_bounded(
     ip: IpAddr,
     port: u16,

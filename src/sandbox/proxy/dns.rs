@@ -16,8 +16,9 @@ use crate::sandbox::locks::locked;
 /// A host name resolver, injectable so tests can map a name to a fixed address deterministically.
 pub(super) type Resolver = Box<dyn Fn(&str) -> io::Result<Vec<IpAddr>> + Send + Sync>;
 
-/// A [`Resolver`] held where more than one side resolves with it: the one a test injects reaches the
-/// supervisor, which resolves for every connection it opens, and the proxy's HTTP/2 plane.
+/// A [`Resolver`] as the supervisor holds it, which resolves for every connection it opens
+/// ([`super::link::Judge`]): shared, so that one a test puts in its place is taken up by the next
+/// question while the questions before it end with the one they began with.
 pub(super) type SharedResolver = Arc<dyn Fn(&str) -> io::Result<Vec<IpAddr>> + Send + Sync>;
 
 fn default_resolve(host: &str) -> io::Result<Vec<IpAddr>> {

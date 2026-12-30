@@ -1,18 +1,18 @@
 //! The supervisor's own answer to the question the proxy puts before every upstream connection: may
 //! this request reach its host, at which addresses, and through which connection.
 //!
-//! The proxy decides every request against its policy, and once it runs apart it may be what an
-//! attacker controls. So it does not resolve a name or open a connection itself: it asks. The judge
-//! answers from the supervisor's own copy of everything that decision reads, through the same
-//! functions the proxy decided with: the policy, decoded from the same bytes the proxy's is and
-//! unioned with the built-in rules the same way; the `--session` overlay as the supervisor sent it;
-//! the allows an operator gave to parked requests, each one request's. An honest proxy therefore
-//! hears the verdict it reached itself, and a compromised one gets no connection its policy would
-//! not give. The bound is the host and port the policy admits, not the method or the path: those
-//! are the proxy's to report, and a proxy that lies about them reaches only a host and port some
-//! request to them could have reached. Nor is it the number of connections: an operator's allow is
-//! taken by the next check for the host and port it was given for, the parked request's own when
-//! the proxy is honest, and lasts for every connection that check names while the check is kept
+//! The proxy decides every request against its policy, and it may be what an attacker controls. So
+//! it does not resolve a name or open a connection itself: it asks. The judge answers from the
+//! supervisor's own copy of everything that decision reads, through the same functions the proxy
+//! decided with: the policy, decoded from the same bytes the proxy's is and unioned with the
+//! built-in rules the same way; the `--session` overlay as the supervisor sent it; the allows an
+//! operator gave to parked requests, each one request's. An honest proxy therefore hears the
+//! verdict it reached itself, and a compromised one gets no connection its policy would not give.
+//! The bound is the host and port the policy admits, not the method or the path: those are the
+//! proxy's to report, and a proxy that lies about them reaches only a host and port some request to
+//! them could have reached. Nor is it the number of connections: an operator's allow is taken by
+//! the next check for the host and port it was given for, the parked request's own when the proxy
+//! is honest, and lasts for every connection that check names while the check is kept
 //! ([`GRANT_TTL`]), since an honest proxy dials again when a handshake fails or a reused connection
 //! turns out dead. A proxy that lies there opens more connections to the host and port the operator
 //! allowed, and to nothing else; one connection already carries whatever it sends over the socket

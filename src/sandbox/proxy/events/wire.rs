@@ -9,8 +9,8 @@
 //! doc_len: u32 LE | pieces: u32 LE | doc (JSON) | pieces × (len: u32 LE | bytes)
 //! ```
 //!
-//! The supervisor reads what the proxy chose to write, and once the proxy runs apart that may be
-//! what an attacker controls. So a frame is bounded before anything is allocated for it
+//! The supervisor reads what the proxy chose to write, and the proxy may be what an attacker
+//! controls. So a frame is bounded before anything is allocated for it
 //! ([`MAX_FRAME`]), a piece count other than the one the document's event takes refuses the frame,
 //! and a frame that cannot be read ends the channel: past it, the reader cannot know where the next
 //! one starts.

@@ -757,7 +757,7 @@ fn websocket_throughput() {
 
 /// What one small request costs, and where the cost sits.
 ///
-/// Six figures, each isolating one layer:
+/// Seven figures, each isolating one layer:
 ///
 /// 1. **direct TLS, no proxy** — one handshake and the exchange, the floor for an inspected design.
 /// 2. **cleartext through the proxy** — the whole forwarding path with no TLS at all: parsing, the
@@ -773,6 +773,8 @@ fn websocket_throughput() {
 ///    proxy, which is what an in-cage client crosses. It forks per connection and the client leg is
 ///    one connection per request, so this cost is fixed per request no matter what the upstream leg
 ///    does.
+/// 7. **the same, on one reused client tunnel** — (5) with the client leg's handshake paid once for
+///    the whole run.
 ///
 /// The gap between (2) and (3) prices connection setup on this path, and (4) minus (5) prices the
 /// upstream half of it. On loopback those gaps are CPU alone; against a real host each avoided
