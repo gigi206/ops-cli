@@ -2116,9 +2116,12 @@ pub(crate) fn prune_app_tools(
 pub(crate) struct ToolSpecs(std::collections::BTreeMap<String, Option<Vec<String>>>);
 
 impl ToolSpecs {
-    /// Adds what a file asks of `tool`, `None` when it cannot be told.
+    /// Adds what a file asks of `tool`, `None` when it cannot be told. The `[options]` a name may
+    /// carry are no part of the tool's, and may change which entry a version names.
     fn ask(&mut self, tool: &str, versions: Option<Vec<String>>) {
-        self.add(super::inspect::mise_key(tool), versions);
+        let (tool, options) = super::packages::split_options(tool);
+        let versions = versions.filter(|_| options.is_none());
+        self.add(super::inspect::mise_key(&tool), versions);
     }
 
     fn add(&mut self, key: String, versions: Option<Vec<String>>) {
@@ -2134,6 +2137,13 @@ impl ToolSpecs {
         for (key, versions) in other.0 {
             self.add(key, versions);
         }
+    }
+
+    /// The tools asked for, in whatever version, each by its
+    /// [`mise_key`](super::inspect::mise_key), which
+    /// [`InstalledTool::is`](super::inspect::InstalledTool::is) compares as it does a token.
+    pub(crate) fn tools(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
     }
 
     /// The specs of the tool `key`, or `None` when no file asks for it or it is unknown.
@@ -4678,6 +4688,21 @@ mod tests {
             specs.known(&crate::sandbox::inspect::mise_key("github-vinhnx-vt-code")),
             Some(&["1.0.0".to_string()][..])
         );
+
+        // Options a name carries are not in the name the tool is installed under. They may change
+        // what a version names, so its versions are left alone as unknown ones are.
+        std::fs::write(
+            at("options.toml"),
+            "[tools]\n\"github:demo/tool[bin=demo]\" = \"1.0.0\"\njq = \"1.7.1\"\n",
+        )
+        .unwrap();
+        let specs = project_mise_tool_specs(&at("options.toml")).unwrap();
+        let [tool, jq] = ["github:demo/tool", "jq"].map(crate::sandbox::inspect::mise_key);
+        let mut asked = vec![tool.as_str(), jq.as_str()];
+        asked.sort();
+        assert_eq!(specs.tools().collect::<Vec<_>>(), asked);
+        assert_eq!(specs.known(&tool), None);
+        assert_eq!(specs.known(&jq), Some(&["1.7.1".to_string()][..]));
 
         std::fs::write(at("broken.toml"), "[tools\n").unwrap();
         crate::testutil::make_fifo(&at("fifo"));

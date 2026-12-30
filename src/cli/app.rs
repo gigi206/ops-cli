@@ -2856,9 +2856,12 @@ fn project_tool_specs(
     layout: &store::Layout,
     id: &str,
 ) -> std::io::Result<Option<sandbox::ToolSpecs>> {
-    let Some(project) = project_of_tree(layout.data_dir(), id)? else {
-        return Ok(None);
-    };
+    let project = project_of_tree(layout.data_dir(), id)?;
+    project.map(|dir| mise_files_ask_for(&dir)).transpose()
+}
+
+/// What the mise files of the project at `project` ask for.
+fn mise_files_ask_for(project: &Path) -> std::io::Result<sandbox::ToolSpecs> {
     // The files the config adds are read whatever its verdict: a version kept for a file no launch
     // reads is the side a sweep that deletes errs on.
     let config = project.join(crate::config::PROJECT_CONFIG);
@@ -2877,7 +2880,7 @@ fn project_tool_specs(
     for file in crate::trust::mise_files_looked_for(&config, &declared) {
         specs.extend(sandbox::project_mise_tool_specs(&file)?);
     }
-    Ok(Some(specs))
+    Ok(specs)
 }
 
 /// The directory of the project the tree `id` belongs to, or `None` when it is gone, or when the
@@ -3612,6 +3615,8 @@ struct ProjectConfigs {
     /// As it stands, when that is not the same: what the layers below declare and its approval would
     /// replace.
     standing: Option<config::Resolved>,
+    /// What its mise files ask for, which the cages of an app launched there look for in its home.
+    asked: sandbox::ToolSpecs,
 }
 
 /// Why the tools declared for a home cannot be told.
@@ -3640,7 +3645,9 @@ impl<'a> Declared<'a> {
         }
     }
 
-    /// The `mise:` tokens declared for app `name` in `home`.
+    /// The `mise:` tokens declared for app `name` in `home`, and the tools the mise files of the
+    /// projects it serves ask for: a home of a project is where a launch installs them, and one
+    /// that the global home holds is taken from there.
     ///
     /// A project that is gone launches nothing that would miss a tool of the global home, so it
     /// does not hold back the home the others share.
@@ -3678,6 +3685,7 @@ impl<'a> Declared<'a> {
             for configured in std::iter::once(&read.approved).chain(&read.standing) {
                 tokens.extend(declared_mise_tokens(configured, name));
             }
+            tokens.extend(read.asked.tools().map(str::to_string));
         }
         Ok(tokens)
     }
@@ -3687,13 +3695,14 @@ impl<'a> Declared<'a> {
             let read = project_of_tree(self.data_dir, id)?.map(|dir| {
                 let (approved, verdict) = config::load_approved(&dir);
                 let stands = matches!(verdict, None | Some(crate::trust::TrustState::Trusted));
-                ProjectConfigs {
+                std::io::Result::Ok(ProjectConfigs {
                     standing: (!stands).then(|| config::load(&dir)),
+                    asked: mise_files_ask_for(&dir)?,
                     approved,
                     dir,
-                }
+                })
             });
-            self.projects.insert(id.to_string(), read);
+            self.projects.insert(id.to_string(), read.transpose()?);
         }
         Ok(self.projects.get(id).and_then(Option::as_ref))
     }

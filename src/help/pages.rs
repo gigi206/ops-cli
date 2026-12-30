@@ -2918,8 +2918,9 @@ pub(super) const PAGES: &[Page] = &[
             dropped from that home's `mise/config.toml` `[tools]` so a later launch does not\n\
             re-equip it. It previews by default — listing what would go, with sizes — and applies\n\
             only with `--yes`. Every home the app has (the global one and any per-project ones) is\n\
-            covered. Declared tools, the app's login/session state, and any `nix:`/`deb:`/`flake:`\n\
-            build are left untouched. To remove the whole home instead, see `sbx app rm --purge`.\n\
+            covered. Declared tools, those the mise files of a home's projects ask for, the app's\n\
+            login/session state, and any `nix:`/`deb:`/`flake:` build are left untouched. To\n\
+            remove the whole home instead, see `sbx app rm --purge`.\n\
             \n\
             `--drop <entry>` also takes one entry of each home, named relative to the home exactly\n\
             as `sbx app show` lists it (`.rustup`, `.local/share/pnpm`). Nothing about the name is\n\

@@ -2265,6 +2265,70 @@ fn prune_stale_keeps_what_a_neighbour_with_nothing_installed_asks_for() {
     );
 }
 
+/// The home of `demo-app` after a launch in the project of `fx`: its global one, or that of the
+/// project.
+fn home_after_a_launch(fx: &Project, global: bool) -> std::path::PathBuf {
+    let tree = fx.data_home.path().join("sbx/projects/testproj");
+    let home = if global {
+        // What says the app was launched in the project: its pool there.
+        std::fs::create_dir_all(tree.join("apps/demo-app/mise/plugins")).unwrap();
+        fx.app_home("demo-app")
+    } else {
+        std::fs::create_dir_all(&tree).unwrap();
+        tree.join("apps/demo-app/home")
+    };
+    std::fs::write(tree.join("project"), fx.proj.path().as_os_str().as_bytes()).unwrap();
+    home
+}
+
+/// A tool the project's mise file asks for is no leftover of a home that serves the project, though
+/// no `[packages]` names it: the next launch would look for it there. `show` does not list it as
+/// undeclared, and `prune` keeps it, until no file asks. A file that is there and cannot be read
+/// leaves the home as it is.
+#[test]
+fn prune_keeps_in_a_home_the_tools_a_projects_mise_file_asks_for() {
+    for global in [true, false] {
+        let fx = Project::new("app");
+        fx.write_profile("demo-app", "cmd = \"demo\"\n");
+        let home = home_after_a_launch(&fx, global);
+        let installs = home.join(".local/share/mise/installs");
+        let hold = |tool: &str| {
+            std::fs::create_dir_all(installs.join(tool).join("1.0.0")).unwrap();
+            std::fs::write(installs.join(tool).join("1.0.0/bin"), "x").unwrap();
+        };
+        let held = |tool: &str| installs.join(tool).exists();
+        let asks = fx.proj.path().join("mise.toml");
+        let prune = || fx.run(&["app", "prune", "demo-app", "--yes"]);
+
+        for asked in [
+            "\"aqua:demo/keep\" = \"1.0.0\"",
+            "\"aqua:demo/keep[exe=demo]\" = \"latest\"",
+        ] {
+            hold("aqua-demo-keep");
+            hold("aqua-demo-other");
+            std::fs::write(&asks, "[tools\n").unwrap();
+            let out = prune();
+            assert!(!out.status.success(), "{asked}, {global}: {}", text(&out));
+            assert!(text(&out).contains("mise.toml"), "{}", text(&out));
+            assert!(held("aqua-demo-keep") && held("aqua-demo-other"));
+
+            std::fs::write(&asks, format!("[tools]\n{asked}\n")).unwrap();
+            let shown = text(&fx.run_ok(&["app", "show", "demo-app"]));
+            assert!(shown.contains("aqua-demo-other"), "{asked}: {shown}");
+            assert!(!shown.contains("aqua-demo-keep"), "{asked}: {shown}");
+            let out = prune();
+            assert!(out.status.success(), "{asked}, {global}: {}", text(&out));
+            assert!(held("aqua-demo-keep"), "{asked}, {global}: {}", text(&out));
+            assert!(!held("aqua-demo-other"), "{asked}: {}", text(&out));
+        }
+
+        std::fs::remove_file(&asks).unwrap();
+        let out = prune();
+        assert!(out.status.success(), "{global}: {}", text(&out));
+        assert!(!held("aqua-demo-keep"), "{global}: {}", text(&out));
+    }
+}
+
 /// A launch looks for the tools of its project's mise file in the app's home: a per-project home
 /// holds them, and a global app takes one from its home before it installs its own. A version that
 /// file asks for is kept in either, though the home's own record names another; without the file, the
@@ -2277,16 +2341,7 @@ fn prune_stale_keeps_in_a_home_what_a_projects_mise_file_asks_for() {
             "demo-app",
             "cmd = \"demo\"\n\n[packages]\nkeep = \"mise:aqua:demo/keep\"\n",
         );
-        let tree = fx.data_home.path().join("sbx/projects/testproj");
-        let home = if global {
-            // What says the app was launched in the project: its pool there.
-            std::fs::create_dir_all(tree.join("apps/demo-app/mise/plugins")).unwrap();
-            fx.app_home("demo-app")
-        } else {
-            std::fs::create_dir_all(&tree).unwrap();
-            tree.join("apps/demo-app/home")
-        };
-        std::fs::write(tree.join("project"), fx.proj.path().as_os_str().as_bytes()).unwrap();
+        let home = home_after_a_launch(&fx, global);
         let tool = home.join(".local/share/mise/installs/aqua-demo-keep");
         for version in ["1.0.0", "2.0.0"] {
             std::fs::create_dir_all(tool.join(version)).unwrap();

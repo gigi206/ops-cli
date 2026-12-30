@@ -627,12 +627,14 @@ as an empty one. Under `--all` that refuses the whole sweep, since naming the ap
 needs the answer the registry could not give. The preview never asks the registry, so it
 keeps working.
 
-A home is swept against what the cages that use it are given: the packages of the app and those
-of the baseline it runs over, in the working directory and in the projects the home serves. The
-home an app has in one project is read against that project's configuration, wherever the command
-runs; its global home against those of all the projects it was launched in, approved or not. A home
-whose project is gone, or not named by its tree, is left alone and named in a note, and
-[`sbx projects rm`](projects#rm) removes it with the tree. A project that is gone does not hold
+A home is swept against what the cages that use it are given: the packages of the app and those of
+the baseline it runs over, in the working directory and in the projects the home serves. The home an
+app has in one project is read against that project's configuration, wherever the command runs; its
+global home against those of all the projects it was launched in, approved or not. The tools the
+mise files of those projects ask for count as declared too, since a launch there looks for them in
+that home; a mise file that cannot be read leaves the home alone, named, and the command exits
+non-zero. A home whose project is gone, or not named by its tree, is left alone and named in a note,
+and [`sbx projects rm`](projects#rm) removes it with the tree. A project that is gone does not hold
 back the global home.
 
 Which tools are undeclared is read from the configuration, so the sweep is **left alone
