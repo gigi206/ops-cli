@@ -854,6 +854,15 @@ async fn relay(
             return;
         }
     };
+    // A client that announced `Expect: 100-continue` holds its body back until it is told to go on.
+    // The request is permitted and on its way by now, so it is told here, as on the HTTP/1.1
+    // planes, and the upstream is not asked the same question ([`forbidden_request_header`]).
+    let held_back = |v: &http::HeaderValue| v.as_bytes().eq_ignore_ascii_case(b"100-continue");
+    if parts.headers.get_all("expect").iter().any(held_back) {
+        let mut go_on = Response::new(());
+        *go_on.status_mut() = StatusCode::CONTINUE;
+        let _ = respond.send_informational(go_on);
+    }
     // Pump the request body (client → upstream) concurrently; it owns only h2 stream state (plus an
     // `Arc` sink), so it is `'static` and spawnable.
     //
@@ -2032,6 +2041,8 @@ fn forbidden_request_header(name: &str) -> bool {
             | "proxy-authorization"
             | "transfer-encoding"
             | "upgrade"
+            // Answered to the client by [`relay`] itself, as on the HTTP/1.1 planes.
+            | "expect"
     )
 }
 
@@ -3669,6 +3680,24 @@ mod tests {
     where
         F: std::future::Future<Output = T>,
     {
+        holding_the_h2_stream_of(grpc_request(&[]), ctx, port, window, client)
+    }
+
+    /// [`holding_an_h2_stream_granting`], for the stream `request` opens.
+    fn holding_the_h2_stream_of<T, F>(
+        request: Request<()>,
+        ctx: &ProxyCtx,
+        port: u16,
+        window: u32,
+        client: impl FnOnce(
+            h2::client::ResponseFuture,
+            h2::SendStream<Bytes>,
+            tokio::task::JoinHandle<()>,
+        ) -> F,
+    ) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
         use std::time::Duration;
         let _settle = super::super::events::Settle(ctx.events.clone());
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -3687,7 +3716,7 @@ mod tests {
                 let driven = tokio::spawn(async move {
                     let _ = conn.await;
                 });
-                let (answer, body) = send.send_request(grpc_request(&[]), false).unwrap();
+                let (answer, body) = send.send_request(request, false).unwrap();
                 client(answer, body, driven).await
             };
             let proxy = async {
@@ -5448,6 +5477,50 @@ mod tests {
                 format!("Bearer {value}"),
             )],
             needles: vec![SecretNeedle::named("declared", value.as_bytes().to_vec())],
+        }
+    }
+
+    /// A client that holds its body back until it is told to go on is told once its request is
+    /// permitted and on its way, and the upstream is not asked the same question. One that said
+    /// nothing of the kind hears only the answer.
+    #[test]
+    fn a_client_that_waits_to_be_told_to_go_on_is_told() {
+        for (expects, told) in [
+            (Some("100-continue"), Some(StatusCode::CONTINUE)),
+            (Some("100-Continue"), Some(StatusCode::CONTINUE)),
+            (Some("something-else"), None),
+            (None, None),
+        ] {
+            let trace = Arc::new(H2Trace::default());
+            let alpn = vec![b"h2".to_vec()];
+            let (addr, upstream_ca) =
+                spawn_h2_upstream(1, alpn, UpstreamReply::grpc("pong"), Arc::clone(&trace));
+            let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+            let extra: Vec<_> = expects.iter().map(|value| ("expect", *value)).collect();
+            let (interim, status) = holding_the_h2_stream_of(
+                grpc_request(&extra),
+                &ctx,
+                addr.port(),
+                65_535,
+                |mut answer, mut body, _driven| async move {
+                    if told.is_none() {
+                        body.send_data(Bytes::from_static(b"ping"), true).unwrap();
+                    }
+                    let interim = std::future::poll_fn(|cx| answer.poll_informational(cx)).await;
+                    if told.is_some() {
+                        body.send_data(Bytes::from_static(b"ping"), true).unwrap();
+                    }
+                    (interim, answer.await.unwrap().status())
+                },
+            );
+            let interim = interim.map(|told| told.unwrap().status());
+            assert_eq!((interim, status), (told, StatusCode::OK), "{expects:?}");
+            let seen = trace.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "{expects:?}");
+            assert!(
+                !seen[0].headers.iter().any(|(name, _)| name == "expect"),
+                "{expects:?}"
+            );
         }
     }
 
