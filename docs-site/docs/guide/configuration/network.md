@@ -965,7 +965,8 @@ program reaching either is refused with a `403` whose `X-Sbx-Egress-Reason` is `
 [`sbx net logs`](../networking/observability#which-program-made-the-request) shows the refusal with
 the program that made it, which is the name to write. [`sbx test net`](../cli/test#sbx-test-net)
 names the programs a destination is reserved for. The rest of `*.example.com` stays open to
-every program: the wider `allow` does not reopen a reserved destination.
+every program: the wider `allow` does not reopen a reserved destination. Under
+[`ask`](../networking/ask), a request for it from another program is refused without asking you.
 
 A reservation is also the rule that opens its destination to the programs it names. Its key
 joins the `allow` list, so the `tcp://` entry above needs no `allow` line of its own. A `deny`

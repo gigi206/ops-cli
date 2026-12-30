@@ -14787,6 +14787,123 @@ fn a_reservation_refuses_only_the_destination_it_covers() {
     assert!(!refused("open.host.test"));
 }
 
+/// Runs `work` against a proxy under `ask` whose `locked.test` is reserved for `gh`, letting go
+/// whatever a person is asked, and tells how many times one was, with what the proxy logged and
+/// counted. The reservation's own rule leaves `POST` out, which is how a request no rule decides
+/// reaches a reserved destination.
+fn asked_of_a_reserved_destination<T>(
+    work: impl FnOnce(Arc<ProxyCtx>, CertificateDer<'static>) -> T,
+) -> (T, usize, Vec<String>, crate::sandbox::egress_stats::Counts) {
+    use crate::sandbox::control::{LOG_RING_CAP, LogRing, PendingState, Verdict};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let ca = Arc::new(Ca::ephemeral().unwrap());
+    let ca_der = ca.ca_cert_der();
+    let state = Arc::new(PendingState::new());
+    let log = Arc::new(LogRing::new(LOG_RING_CAP));
+    let dir = TmpDir::new();
+    let stats = Arc::new(crate::sandbox::egress_stats::EgressStats::new(
+        dir.join("stats"),
+        std::path::Path::new("/t"),
+        None,
+    ));
+    let reserved = classify("{GET}locked.test:*").unwrap();
+    let ctx = ProxyCtx::new(
+        ca,
+        policy(&["{GET}locked.test:*"])
+            .with_default(DefaultAction::Ask)
+            .with_reserved(vec![
+                crate::allowlist::Reservation::new(reserved, vec!["gh".to_string()]).unwrap(),
+            ]),
+    )
+    .unwrap()
+    .with_resolver(Box::new(|_| Err(io::Error::other("nothing to resolve"))))
+    .with_events(crate::sandbox::proxy::events::for_log(
+        log.clone(),
+        Some(stats.clone()),
+    ))
+    .unwrap()
+    .with_pending_silent(state.clone());
+    let settle = super::events::Settle(ctx.events.clone());
+    let stop = AtomicBool::new(false);
+    let (done, asked) = thread::scope(|scope| {
+        let answerer = scope.spawn(|| {
+            let mut asked = 0;
+            while !stop.load(SeqCst) {
+                if let Some(row) = state.list().first() {
+                    state.answer_like(row.seq, Verdict::Allow);
+                    asked += 1;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            asked
+        });
+        let done = work(Arc::new(ctx), ca_der);
+        stop.store(true, SeqCst);
+        (done, answerer.join().unwrap())
+    });
+    drop(settle);
+    let events = log.snapshot(None, None, false).events;
+    let told = events.iter().map(|e| e.reason.to_string()).collect();
+    let counted = stats.snapshot().get("locked.test").copied();
+    (done, asked, told, counted.unwrap_or_default())
+}
+
+/// Under `ask`, a destination reserved for other programs is refused without asking, in the words of
+/// any reserved destination and on both planes that ask: no answer would open it.
+#[test]
+fn a_reserved_destination_is_refused_without_asking() {
+    let head = "Host: locked.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    for tunneled in [true, false] {
+        let (resp, asked, told, counted) = asked_of_a_reserved_destination(|ctx, ca| {
+            if tunneled {
+                let request = format!("POST / HTTP/1.1\r\n{head}");
+                through_proxy(
+                    ctx,
+                    ca,
+                    "locked.test",
+                    "locked.test",
+                    443,
+                    request.as_bytes(),
+                )
+            } else {
+                let request = format!("POST https://locked.test/ HTTP/1.1\r\n{head}");
+                through_cleartext(ctx, request.as_bytes())
+            }
+        });
+        let resp = resp.unwrap();
+        for part in [" 403 ", BY_MISMATCH, RESERVED_MESSAGE] {
+            assert!(resp.contains(part), "tunneled: {tunneled}, {part}: {resp}");
+        }
+        assert_eq!(asked, 0, "tunneled: {tunneled}");
+        assert_eq!(told, [BY_MISMATCH], "tunneled: {tunneled}");
+        assert_eq!(
+            (counted.blocked, counted.total()),
+            (1, 1),
+            "tunneled: {tunneled}"
+        );
+    }
+}
+
+/// A program the reservation names is one an answer opens the destination to, so a person is asked.
+#[test]
+fn a_program_a_reservation_names_is_still_asked_about() {
+    for (program, asks) in [("/usr/bin/gh", 1), ("/usr/bin/curl", 0)] {
+        let who = Who::named_as(named(program));
+        let (decided, asked, ..) = asked_of_a_reserved_destination(|ctx, _| {
+            decide_https(
+                &ctx,
+                "locked.test",
+                443,
+                "/",
+                "POST",
+                AskPosture::Park(&who),
+            )
+            .is_ok()
+        });
+        assert_eq!((decided, asked), (asks == 1, asks), "{program}");
+    }
+}
+
 /// A reserved destination is refused inside the tunnel with `by-mismatch`, though a wider `allow`
 /// rule covers it, and before any upstream is asked for: the port names nothing.
 #[test]

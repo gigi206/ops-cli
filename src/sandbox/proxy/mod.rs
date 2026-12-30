@@ -769,6 +769,9 @@ enum PolicyRefusal {
     /// An `ask`-undecided host a live decision allowed, for a client that was gone by then
     /// ([`Who::left`]).
     AskedAbandoned,
+    /// An `ask`-undecided host held for other programs ([`refused_by_reservation`]), which no answer
+    /// would open to this one: refused without asking.
+    Reserved,
     /// An `ask`-undecided host on a transport that cannot park one. Only the HTTP/2 path produces
     /// it, and it names that transport in its reason token so the refusal reads as the documented
     /// limitation it is rather than as an ordinary deny. See [`AskPosture::RefuseUnsupported`].
@@ -811,6 +814,7 @@ impl PolicyRefusal {
             Self::DeniedDefault => "denied-default",
             Self::AskedDenied => "asked-denied",
             Self::AskedAbandoned => "asked-abandoned",
+            Self::Reserved => BY_MISMATCH,
             Self::Http2AskUnsupported => "http2-ask-unsupported",
         }
     }
@@ -841,6 +845,7 @@ impl PolicyRefusal {
                                      as one that no longer waits does, so it was not sent"
                     .to_string()
             }
+            Self::Reserved => RESERVED_MESSAGE.to_string(),
             // Reached only by the HTTP/2 path, which frames a status and a reason token and sends no
             // body — so this sentence has no writer today. It is spelled anyway: the enum's contract
             // is that every refusal can say what it is, and a variant that cannot would be a trap
@@ -1001,6 +1006,20 @@ fn decide_https(
             let AskPosture::Park(who) = ask else {
                 return refuse(PolicyRefusal::Http2AskUnsupported);
             };
+            // The reservation is also asked after the verdict, by the plane. Asked here as well
+            // because the verdict is a person's: one put to them for nothing would be answered, and
+            // a rule saved with the answer, for a request that is refused all the same.
+            if refused_by_reservation(
+                ctx,
+                who,
+                super::control::Proto::Https,
+                host,
+                port,
+                Some(method),
+                Some(path),
+            ) {
+                return Err(PolicyRefusal::Reserved);
+            }
             // Masked before it is parked, for the reason the logging branch masks before pushing: a
             // parked request is printed by `sbx net pending` (and by the park notice), so a token
             // riding in a query, or sent as the method, would reach the operator's terminal — and a `--json` capture — in
@@ -1816,9 +1835,9 @@ const RESERVED_MESSAGE: &str =
 /// [`BY_MISMATCH`] block with the program it named, and answered by the plane in its own framing.
 ///
 /// Asked after the allow, on every plane: the reservation's rule is among the `allow` rules, so
-/// reaching here says nothing about who may have it. Asks who holds the connection only when a
-/// reservation covers the destination. The policy is the launch's: a `--session` overlay adds rules
-/// and never reservations.
+/// reaching here says nothing about who may have it. Asked before a person is, too, for a request no
+/// rule decides ([`decide_https`]). Asks who holds the connection only when a reservation covers the
+/// destination. The policy is the launch's: a `--session` overlay adds rules and never reservations.
 fn refused_by_reservation(
     ctx: &ProxyCtx,
     who: &Who,
