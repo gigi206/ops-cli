@@ -128,7 +128,9 @@ allow = [
 # BYOK: real key read on the HOST, injected by the egress proxy — never in the cage. In the
 # cage the placeholders let the CLI start and issue the request; the proxy strips them and
 # substitutes the real keys on the wire to the matching hosts. Uncomment the pair matching the
-# ONE provider `allow` opens. (The Anthropic [secret] uses `x-api-key` with `type = "raw"`, not
+# ONE provider `allow` opens. The placeholder is `OPENAI_API_KEY` for every OpenAI-compatible
+# provider, since that is the name OpenClaude reads; each `from` names the HOST variable of the
+# provider the key is sent to. (The Anthropic [secret] uses `x-api-key` with `type = "raw"`, not
 # bearer.)
 [env]
 # OpenAI-compatible BYOK mode (uncomment together with the ONE host in `allow` and its [secret]).
@@ -140,7 +142,7 @@ allow = [
 #ANTHROPIC_API_KEY = "sk-ant-sbx-placeholder-replaced-by-the-egress-proxy"
 
 #[secret."openrouter.ai"]
-#from = "env://OPENAI_API_KEY"
+#from = "env://OPENROUTER_API_KEY"
 #header = "Authorization"
 #type = "bearer"
 #[secret."api.openai.com"]
@@ -148,7 +150,7 @@ allow = [
 #header = "Authorization"
 #type = "bearer"
 #[secret."api.deepseek.com"]
-#from = "env://OPENAI_API_KEY"
+#from = "env://DEEPSEEK_API_KEY"
 #header = "Authorization"
 #type = "bearer"
 #[secret."api.anthropic.com"]

@@ -2529,6 +2529,43 @@ fn no_shipped_package_is_frozen_at_the_version_it_names() {
     );
 }
 
+/// The variable a shipped `[secret]` block reads on the host, commented out or not, is sent to the
+/// hosts of one domain. One that two providers' blocks read hands the key of the first to the second, for a person
+/// who has it in their shell and uncomments the other.
+#[test]
+fn no_shipped_profile_sends_the_key_of_one_provider_to_another() {
+    use std::collections::BTreeMap;
+    let mut sent: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for path in shipped_files("examples/app") {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let profile = std::fs::read_to_string(&path).expect("read the profile");
+        let mut to = None;
+        for line in profile.lines() {
+            let line = line.trim_start_matches(['#', ' ']);
+            if line.starts_with('[') {
+                let host = line.strip_prefix("[secret.\"");
+                to = host.and_then(|rest| rest.split_once("\"]")).map(|(h, _)| h);
+            }
+            let from = line
+                .strip_prefix("from")
+                .map(|v| v.trim_start_matches([' ', '=']));
+            if let (Some(host), Some(from)) = (to, from.and_then(|v| v.strip_prefix("\"env://")))
+                && let Some((variable, _)) = from.split_once('"')
+            {
+                let hosts = sent.entry(variable.to_string()).or_default();
+                let dot = host.rmatch_indices('.').nth(1).map_or(0, |(at, _)| at + 1);
+                hosts.insert(host[dot..].to_string(), name.clone());
+            }
+        }
+    }
+    assert!(sent.len() > 15, "the scan read {} variable(s)", sent.len());
+    let shared: Vec<_> = sent.iter().filter(|(_, hosts)| hosts.len() > 1).collect();
+    assert!(
+        shared.is_empty(),
+        "a variable is sent to more than one domain, each here with a profile that does: {shared:#?}"
+    );
+}
+
 /// Every shipped app's egress policy, by app name, as the loader resolves it with the shipped groups
 /// declared and the shipped bundles folded in: what a launch of that app hands its proxy before the
 /// built-in rules are unioned in.
