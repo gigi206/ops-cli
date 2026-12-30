@@ -821,6 +821,15 @@ mod tests {
             TcpListener::bind(("127.0.0.1", port)).is_err(),
             "the port must be held by the running forwarder"
         );
+        // It is held on `127.0.0.1` alone. Every other address of `127.0.0.0/8` is this machine's
+        // too, so one that answers is a listener on more than it: on every interface.
+        let elsewhere = TcpStream::connect(("127.0.0.2", port));
+        assert_eq!(
+            elsewhere
+                .expect_err("the port is open past the loopback")
+                .kind(),
+            io::ErrorKind::ConnectionRefused
+        );
         drop(guard);
     }
 
