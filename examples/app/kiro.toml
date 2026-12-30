@@ -145,7 +145,6 @@ dbus = true
 # it would be silently ignored.
 #binds = [
 #    { path = "~/.local/share/kiro-cli", mode = "rw" },
-#    { path = "~/.aws", mode = "rw" },
 #]
 
 # --- The agent's requirements come from its bundle ------------------------------------------------
