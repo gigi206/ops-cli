@@ -10587,6 +10587,12 @@ fn a_secret_is_resolved_host_side_and_never_enters_the_cage() {
         .expect("spawn sbx run");
     let said = String::from_utf8_lossy(&recorded.stderr);
     assert!(recorded.status.success(), "{said}");
+    // The feed on the terminal names it as well.
+    assert!(!said.contains(secret_value), "{said}");
+    assert!(
+        said.contains("[sbx:exec] sh -c sleep 2; : ${cache.nixos.org}"),
+        "{said}"
+    );
     let mut records = String::new();
     let mut dirs = vec![data.path().to_path_buf(), state.path().to_path_buf()];
     while let Some(dir) = dirs.pop() {

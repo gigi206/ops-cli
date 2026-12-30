@@ -116,7 +116,10 @@ lenses, each read from another terminal:
   via inotify: read with [`sbx fs logs`](fs#logs).
 
 On a **non-interactive foreground run** the process events are *also* echoed inline to **stderr** as
-`[sbx:exec]` lines (the file feed is never inline: it is far too chatty for a run's output).
+`[sbx:exec]` lines (the file feed is never inline: it is far too chatty for a run's output). A
+command line that holds a credential the launch resolved shows it as `${NAME}`, the way
+[a session's record](../configuration/observe#why-it-is-off-by-default) does: what is written to
+stderr often ends up in a file or in a build's log. `sbx proc logs` shows the line as it ran.
 
 - Scope: observation runs on any launch: a non-interactive run, an **interactive terminal**, or a
   **detached** (`--detach`) one. Only the inline stderr echo is limited, to a non-interactive

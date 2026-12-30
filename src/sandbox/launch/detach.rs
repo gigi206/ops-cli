@@ -135,7 +135,7 @@ fn detached_child(
     // terminal through build/register so provisioning progress and any error are seen live.
     redirect_stdin_to_null();
 
-    let (spec, guard, record, store_lock) = match build(&prep, runtime, cmd) {
+    let (spec, guard, feeds, store_lock) = match build(&prep, runtime, cmd) {
         Ok(v) => v,
         // `build` already printed the cause to the terminal; close the pipe (no readiness byte)
         // so the parent reports failure.
@@ -201,8 +201,8 @@ fn detached_child(
     // Enable process observation (best-effort). A detached session has no terminal for an inline
     // feed, so the ring + control socket `sbx proc logs` reads are the ONLY way to watch it — and,
     // like a guard, the observer needs a live parent, so it forces the supervised path below even
-    // with no guard (a would-be exec-replace becomes fork+wait). `inline` is false: nothing streams
-    // to the redirected stderr (the session log).
+    // with no guard (a would-be exec-replace becomes fork+wait). `inline` is not given: nothing
+    // streams to the redirected stderr (the session log).
     let (exec_poll, fs) = observation_flags(&prep.cfg, observe);
     let observer = (exec_poll || fs).then(|| {
         crate::sandbox::observe_feed::Observation::start(
@@ -210,8 +210,8 @@ fn detached_child(
             &spec.workdir,
             exec_poll,
             fs,
-            false,
-            record.as_ref(),
+            None,
+            feeds.record.as_ref(),
         )
     });
 

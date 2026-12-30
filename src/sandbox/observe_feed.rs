@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use super::fs_control::{self, FS_RING_CAP, FsRing, fs_control_dir, fs_control_socket};
 use super::fs_watch::FsWatcher;
+use super::notify_sink::Needles;
 use super::proc_control::{self, EXEC_RING_CAP, ExecRing, proc_control_dir, proc_control_socket};
 use crate::observe::{self, ProcInfo, is_plumbing};
 
@@ -183,17 +184,18 @@ pub(crate) fn relay_lines(input: impl std::io::Read, mut out: impl std::io::Writ
 }
 
 /// A running exec-activity observer. The thread pushes each newly-seen cage process into the shared
-/// exec ring and — when `inline` — also echoes it to stderr. It stops and is joined on drop (mirroring
-/// the relay guards), so it never outlives the supervised wait.
+/// exec ring and, on the foreground non-tty path, also echoes it to stderr. It stops and is joined
+/// on drop (mirroring the relay guards), so it never outlives the supervised wait.
 pub(crate) struct ExecObserver {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl ExecObserver {
-    /// Start observing the cage rooted at `root` (the supervisor's own pid), pushing each new process
-    /// into `ring`. With `inline`, each event is also written to stderr (the foreground non-tty feed);
-    /// an interactive or detached session leaves it `false` and reads the ring out-of-band instead.
+    /// Start observing the cage rooted at `root` (the supervisor's own pid), pushing each new
+    /// process into `ring`. With `inline`, each event is also written to stderr (the foreground
+    /// non-tty feed), where the launch's credentials it holds are named ([`shown_inline`]); an
+    /// interactive or detached session leaves it `None` and reads the ring out-of-band instead.
     ///
     /// An error when the thread cannot start (the user at the limit of the processes it may run,
     /// or no memory for its stack), rather than the panic in the supervisor `std::thread::spawn`
@@ -202,14 +204,14 @@ impl ExecObserver {
         root: u32,
         interval: Duration,
         ring: Arc<ExecRing>,
-        inline: bool,
+        inline: Option<Needles>,
     ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        let color = inline && std::io::IsTerminal::is_terminal(&std::io::stderr());
+        let color = inline.is_some() && std::io::IsTerminal::is_terminal(&std::io::stderr());
         let handle = std::thread::Builder::new()
             .name("sbx-exec-feed".to_string())
-            .spawn(move || run_loop(root, interval, &flag, color, &ring, inline))?;
+            .spawn(move || run_loop(root, interval, &flag, color, &ring, inline.as_ref()))?;
         Ok(ExecObserver {
             stop,
             handle: Some(handle),
@@ -290,7 +292,7 @@ fn newly_running<'t>(
 }
 
 /// The poll loop: each tick, snapshot the cage's descendants, record each process
-/// [`newly_running`] reports (into the ring, and to stderr when `inline`), then sleep in short
+/// [`newly_running`] reports (into the ring, and to stderr with `inline`), then sleep in short
 /// slices so a stop is honoured promptly.
 fn run_loop(
     root: u32,
@@ -298,7 +300,7 @@ fn run_loop(
     stop: &AtomicBool,
     color: bool,
     ring: &ExecRing,
-    inline: bool,
+    inline: Option<&Needles>,
 ) {
     let pal = crate::style::Palette::for_stream(color);
     let mut seen: BTreeMap<u32, String> = BTreeMap::new();
@@ -308,17 +310,27 @@ fn run_loop(
         for (pid, info) in newly_running(&table, root, &mut seen, own) {
             let cmd = command_of(info);
             ring.push(pid, &cmd);
-            if inline {
+            if let Some(needles) = inline {
                 // One `\n`-terminated line per event. Inline runs only on the non-tty foreground
                 // path (an interactive terminal reads `sbx proc logs`/`live` instead), so no
                 // raw-mode `\r` framing is needed — plain newlines are correct here.
                 // Verbatim, never through the span painter: `cmd` is the agent's own argv, and a
                 // backtick pair inside it is command text, not markup.
+                let cmd = shown_inline(&cmd, needles);
                 errln!("{}[sbx:exec]{} {}", pal.dim, pal.reset, cmd);
             }
         }
         sleep_interruptible(interval, stop);
     }
+}
+
+/// `cmd` as the inline feed writes it: a value of `needles` is named in its place, as in the
+/// session's record ([`super::lens::Recorder`]). This feed is written where standard error goes,
+/// which on the one path it takes is often a file or the log of a build, kept and read by others.
+fn shown_inline(cmd: &str, needles: &Needles) -> String {
+    let needles = super::locks::read_locked(needles);
+    let plain = super::redact::Placeholder::Plain;
+    super::redact::redact_cut_string(cmd, &needles, &plain).0
 }
 
 /// An assembled observation session: both lenses (exec and filesystem), each with its ring, control
@@ -343,13 +355,14 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
-    /// Enable observation for the current supervisor: stand up the exec lens (an exec ring served on a
-    /// `<data>/proc/` socket, plus a `/proc` poll rooted on this process's own pid) and the filesystem
-    /// lens (an fs ring served on a `<data>/fs/` socket, plus an inotify watch of `project`). `inline`
-    /// echoes each *exec* event to stderr (the foreground non-tty feed); the out-of-band rings + sockets
-    /// are populated regardless, so `sbx proc logs`/`sbx fs logs` can watch any observed session —
-    /// including a detached one, which has no terminal for an inline feed at all. The filesystem feed is
-    /// never inline (it is far too chatty for a run's stderr).
+    /// Enable observation for the current supervisor: stand up the exec lens (an exec ring served
+    /// on a `<data>/proc/` socket, plus a `/proc` poll rooted on this process's own pid) and the
+    /// filesystem lens (an fs ring served on a `<data>/fs/` socket, plus an inotify watch of
+    /// `project`). `inline`, the launch's credentials, echoes each *exec* event to stderr (the
+    /// foreground non-tty feed), each of them named there ([`shown_inline`]); the out-of-band rings
+    /// and sockets are populated regardless, so `sbx proc logs`/`sbx fs logs` watch any observed
+    /// session — including a detached one, which has no terminal for an inline feed at all. The
+    /// filesystem feed is never inline (it is far too chatty for a run's stderr).
     ///
     /// Best-effort and lens-independent: observation is not a security boundary here (that is the later
     /// seccomp user-notification path), so a failure to stand up one lens warns and leaves the other
@@ -359,7 +372,7 @@ impl Observation {
         project: &Path,
         exec_poll: bool,
         fs: bool,
-        inline: bool,
+        inline: Option<Needles>,
         record: Option<&super::lens::RecordWiring>,
     ) -> Self {
         let pid = std::process::id();
@@ -656,7 +669,7 @@ mod tests {
             .expect("sh runs");
         let ring = Arc::new(ExecRing::new(EXEC_RING_CAP));
         let observer =
-            ExecObserver::start(parent.id(), OBSERVE_POLL_INTERVAL, Arc::clone(&ring), false)
+            ExecObserver::start(parent.id(), OBSERVE_POLL_INTERVAL, Arc::clone(&ring), None)
                 .expect("the observer starts");
         // The parent's one child is the wrapper, listed before its own children, so the first
         // event is the wrapper's, under whichever command line the tick caught: between the fork
@@ -672,6 +685,26 @@ mod tests {
         // SAFETY: a signal to the wrapper, a process this test started and has just seen running.
         unsafe { libc::kill(became.pid as libc::pid_t, libc::SIGKILL) };
         parent.wait().expect("the parent is reaped");
+    }
+
+    /// The inline feed names a credential the launch knows, whole or cut short by the length a line
+    /// is held to, and shows everything else as it is.
+    #[test]
+    fn the_inline_feed_names_a_credential_in_its_place() {
+        let needles = Needles::default();
+        let line = "curl -H 'X-Key: sk-abcdefghijklmnop' https://a.test";
+        assert_eq!(shown_inline(line, &needles), line);
+        let known =
+            crate::sandbox::proxy::SecretNeedle::named("API_KEY", b"sk-abcdefghijklmnop".to_vec());
+        super::super::notify_sink::publish_needles(&needles, &[known]);
+        let named = "curl -H 'X-Key: ${API_KEY}' https://a.test";
+        assert_eq!(shown_inline(line, &needles), named);
+        let cut = format!("curl sk-abcdefg{}", super::super::lens::CUT);
+        let shown = shown_inline(&cut, &needles);
+        assert_eq!(
+            shown,
+            format!("curl ${{API_KEY}}{}", super::super::lens::CUT)
+        );
     }
 
     /// Observation stood up where no thread can start, and a lens socket served there, run alone
@@ -708,7 +741,7 @@ mod tests {
                 &project,
                 true,
                 true,
-                false,
+                None,
                 None,
             ));
             let socket = dir.join("lens.sock");

@@ -482,7 +482,7 @@ fn launch_foreground(
     cmd: Vec<OsString>,
     observe: bool,
 ) -> ExitCode {
-    let (spec, guard, record, store_lock) = match build(prep, runtime, cmd) {
+    let (spec, guard, feeds, store_lock) = match build(prep, runtime, cmd) {
         Ok(v) => v,
         Err(code) => return code,
     };
@@ -526,7 +526,7 @@ fn launch_foreground(
         // needs a live parent for the cage's lifetime, so observation forces supervision even with no
         // guard. The observer roots on this supervisor's own pid — the cage is its descendant in host
         // pid-space — and its socket + poll thread are torn down on drop, before the guard is
-        // released. `inline` is true here: this is the non-tty foreground path, the one place the
+        // released. `inline` is given here: this is the non-tty foreground path, the one place the
         // `[sbx:exec]` feed streams to stderr (as well as into the ring `sbx proc logs` reads).
         maybe_guard => {
             let observer = (exec_poll || fs).then(|| {
@@ -535,8 +535,8 @@ fn launch_foreground(
                     &spec.workdir,
                     exec_poll,
                     fs,
-                    true,
-                    record.as_ref(),
+                    Some(feeds.needles),
+                    feeds.record.as_ref(),
                 )
             });
             let code = run_supervised(&prep.bwrap, &spec, &prep.cfg.limits, &mut beside);
@@ -1041,8 +1041,8 @@ fn launch_pty_supervised(
         && matches!(prep.cfg.gui, crate::config::GuiPolicy::Wayland))
     .then(|| launch_display_name(&runtime, &cmd));
 
-    let (spec, guard, record, store_lock) = match build(prep, runtime, cmd) {
-        Ok((s, g, rec, lock)) => (s.with_private_tty(), g, rec, lock),
+    let (spec, guard, feeds, store_lock) = match build(prep, runtime, cmd) {
+        Ok((s, g, feeds, lock)) => (s.with_private_tty(), g, feeds, lock),
         Err(code) => return code,
     };
 
@@ -1065,8 +1065,8 @@ fn launch_pty_supervised(
             &spec.workdir,
             exec_poll,
             fs,
-            false,
-            record.as_ref(),
+            None,
+            feeds.record.as_ref(),
         )
     });
 

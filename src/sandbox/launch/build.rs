@@ -2907,14 +2907,22 @@ fn task_socket(prep: &Prepared, extra_binds: &mut Vec<binds::ExtraBind>) -> Task
     }
 }
 
-/// What [`build()`] hands its caller: the cage's spec, the guard of what must outlive the cage, the
-/// wiring of its session record, and the project's store lock, which the caller lets go when it
-/// records the session ([`super::cage::register`]), or holds until a cage no session records has
-/// ended.
+/// What a session's feeds are written by: to disk and, on the path that has one, inline.
+pub(super) struct Feeds {
+    /// The wiring of the session's record.
+    pub(super) record: Option<crate::sandbox::lens::RecordWiring>,
+    /// The credentials the launch resolved, each named in place of its value.
+    pub(super) needles: crate::sandbox::notify_sink::Needles,
+}
+
+/// What [`build()`] hands its caller: the cage's spec, the guard of what must outlive the cage,
+/// what the session's feeds are written by, and the project's store lock, which the caller lets go
+/// when it records the session ([`super::cage::register`]), or holds until a cage no session
+/// records has ended.
 pub(super) type Built = (
     SandboxSpec,
     Option<LaunchGuard>,
-    Option<crate::sandbox::lens::RecordWiring>,
+    Feeds,
     Option<crate::sandbox::projectstore::ProjectStoreLock>,
 );
 
@@ -4008,7 +4016,11 @@ pub(super) fn build(
     };
     #[cfg(debug_assertions)]
     debug_dump_spec(&spec, guard.as_ref());
-    Ok((spec, guard, record, store_lock))
+    let feeds = Feeds {
+        record,
+        needles: Arc::clone(&notify_wiring.needles),
+    };
+    Ok((spec, guard, feeds, store_lock))
 }
 
 /// The refusal a launch prints when control-plane pins have no host mount to land on. Each pin is
