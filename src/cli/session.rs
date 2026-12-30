@@ -472,17 +472,16 @@ pub(crate) fn last_header_at(
     pid: u32,
 ) -> std::io::Result<(Option<sandbox::SessionHeader>, u64)> {
     let mut found = (None, 0);
-    each_header(path, pid, 0, |header, lines| {
+    each_header(path, pid, 0..u64::MAX, |header, lines| {
         found = (Some(header), lines.end);
         true
     })?;
     Ok(found)
 }
 
-/// Hand `each` the headers of the sessions of `pid` in the log at `path` in turn, from the offset
-/// `from` on, with
-/// where each stands: from the start of its line to the start of the next one. It goes on for as
-/// long as `each` answers `true`.
+/// Hand `each` the headers of the sessions of `pid` that the log at `path` holds in full `within`
+/// these offsets, in turn, with where each stands: from the start of its line to the start of the
+/// next one. It goes on for as long as `each` answers `true`.
 ///
 /// A header that names another pid is a line some session printed, the log it read for one: sbx
 /// writes a session's header in the log of its own pid.
@@ -493,15 +492,16 @@ pub(crate) fn last_header_at(
 pub(crate) fn each_header(
     path: &Path,
     pid: u32,
-    from: u64,
+    within: std::ops::Range<u64>,
     mut each: impl FnMut(sandbox::SessionHeader, std::ops::Range<u64>) -> bool,
 ) -> std::io::Result<()> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let mut file = std::fs::File::open(path)?;
-    file.seek(SeekFrom::Start(from))?;
+    file.seek(SeekFrom::Start(within.start))?;
+    let mut file = file.take(within.end.saturating_sub(within.start));
     let mut chunk = vec![0u8; LOG_CHUNK as usize];
-    let (mut at, mut carry, mut dropping) = (from, Vec::new(), false);
-    let mut line_start = from;
+    let (mut at, mut carry, mut dropping) = (within.start, Vec::new(), false);
+    let mut line_start = within.start;
     loop {
         let n = file.read(&mut chunk)?;
         if n == 0 {

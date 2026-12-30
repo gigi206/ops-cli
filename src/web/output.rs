@@ -5,6 +5,7 @@
 //! holds how far it has read, as it does for the feeds ([`super::journal`]).
 
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -19,6 +20,10 @@ use crate::{diag, sandbox};
 
 /// The most of a log one answer reads, its end: a session prints as much as it likes.
 const READ_MAX: u64 = 256 * 1024;
+
+/// The most of a log searched for the headers of its sessions, at each end of what is asked for: a
+/// session can also make its log longer than anything it wrote there.
+const SOUGHT_MAX: u64 = 64 * 1024 * 1024;
 
 /// The longest escape sequence taken out as one. Past it, what follows the escape is text: a
 /// sequence that never ends must not hold back all the session prints after it.
@@ -73,7 +78,7 @@ fn ended(data_dir: &Path, args: &Past, path: &Path) -> Answer {
     let mut project = args.project.as_deref().and_then(|p| project_key(p).ok());
     let mut from = args.from;
     if from.is_none() {
-        let found = each_header(path, pid, 0, |header, lines| match header.launched {
+        let found = headers(path, pid, 0, |header, lines| match header.launched {
             Some(launched) if launched.ticks == ticks => {
                 from = Some(lines.end);
                 project = Some(launched.project);
@@ -93,6 +98,34 @@ fn ended(data_dir: &Path, args: &Past, path: &Path) -> Answer {
     let (text, cut) = read.map_or((None, false), |(text, cut)| (Some(text), cut));
     let session = project.and_then(|project| finished::known(data_dir, &project, pid, ticks));
     Ok(json!({ "ended": true, "session": session, "text": text, "next": null, "cut": cut }))
+}
+
+/// [`each_header`] from the offset `from` to the end of the log, for an answer a person waits for.
+///
+/// Past twice [`SOUGHT_MAX`], the start and the end of it alone are searched. The session of a header
+/// between them is missed: its output is not found, and is taken for more of the one before. That
+/// takes a pid given again after a session that printed that much.
+pub(super) fn headers(
+    path: &Path,
+    pid: u32,
+    from: u64,
+    mut each: impl FnMut(sandbox::SessionHeader, Range<u64>) -> bool,
+) -> io::Result<()> {
+    let len = std::fs::metadata(path)?.len();
+    let parts = match len.saturating_sub(from) > 2 * SOUGHT_MAX {
+        true => [from..from + SOUGHT_MAX, len - SOUGHT_MAX..len],
+        false => [from..len, len..len],
+    };
+    let mut on = true;
+    for part in parts {
+        if on {
+            each_header(path, pid, part, |header, lines| {
+                on = each(header, lines);
+                on
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Where a log is read from.
@@ -133,7 +166,7 @@ pub(super) fn read_ended(path: &Path, pid: u32, from: u64) -> io::Result<(String
     use std::os::unix::fs::FileExt as _;
     let log = std::fs::File::open(path)?;
     let mut until = log.metadata()?.len();
-    each_header(path, pid, from, |_, lines| {
+    headers(path, pid, from, |_, lines| {
         until = until.min(lines.start);
         false
     })?;
@@ -470,6 +503,55 @@ mod tests {
             let (_, none) = ask(data.path(), pid, start, &Json::Null);
             assert_eq!((&none["text"], &none["ended"]), (&Json::Null, &json!(true)));
         }
+    }
+
+    /// A session can make its log as long as it likes without a byte of it on the disk. What is told
+    /// of it is its end, found in the time it takes to search the two ends.
+    #[test]
+    fn a_log_of_any_length_is_answered_for_by_its_two_ends() {
+        let data = TmpDir::new();
+        let (me, log) = detached(data.path(), true);
+        let header = |ticks: u64| {
+            let launched = sandbox::Launched {
+                ticks,
+                app: None,
+                project: "/work/shop".to_string(),
+            };
+            sandbox::session_header(me.pid, 2, Some(&launched)) + "\n"
+        };
+        let told = |ticks: &str| {
+            let ask = || ask(data.path(), me.pid, ticks, &Json::Null);
+            let ((status, told), took) = crate::testutil::time_of_this_thread(ask);
+            assert_eq!(status, 200, "{told}");
+            assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+            (told["text"].clone(), told["cut"].clone())
+        };
+        let one_then_nothing_up_to = |len: u64| {
+            let _ = std::fs::remove_file(&log);
+            print(&log, &(header(1) + "one\n"));
+            let long = std::fs::OpenOptions::new().write(true).open(&log);
+            long.unwrap().set_len(len).unwrap();
+        };
+        one_then_nothing_up_to(32 << 30);
+        print(&log, "\nlast\n");
+        assert_eq!(told("1"), (json!("last\n"), json!(true)));
+
+        print(&log, &(header(2) + "two\n"));
+        assert_eq!(told("1"), (json!("last\n"), json!(true)));
+        assert_eq!(told("2"), (json!("two\n"), json!(false)));
+        let mut met = 0;
+        let one = |_, _| {
+            met += 1;
+            false
+        };
+        headers(&log, me.pid, 0, one).unwrap();
+        assert_eq!(met, 1, "the end is searched for one who had enough");
+
+        // One no longer than its two ends is read through, with what lies across the middle of it.
+        one_then_nothing_up_to(SOUGHT_MAX - 9);
+        print(&log, &format!("\n{}two\n", header(2)));
+        assert_eq!(told("2"), (json!("two\n"), json!(false)));
+        assert_eq!(told("1").1, json!(true));
     }
 
     /// Nothing comes after what a session wrote last, so nothing of it is held back.

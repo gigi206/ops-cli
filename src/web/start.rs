@@ -22,7 +22,6 @@ use super::terminal::{self, Size, Terminals};
 use super::volume::Kept;
 use super::{live, output};
 use crate::cli::app::launch_args;
-use crate::cli::session::last_header_at;
 use crate::config::view::display_argv;
 use crate::{config, diag, sandbox, session};
 
@@ -272,8 +271,13 @@ fn came_of(data_dir: &Path, project: &Path, ended: &Ended) -> Answer {
 /// the log of another, and is not read.
 fn printed(data_dir: &Path, pid: u32, launched: SystemTime) -> Json {
     let log = sandbox::detach_log_path(data_dir, pid);
-    let read = last_header_at(&log, pid).ok().and_then(|(header, at)| {
-        let started = UNIX_EPOCH.checked_add(Duration::from_secs(header?.started))?;
+    let mut last = None;
+    let found = output::headers(&log, pid, 0, |header, lines| {
+        last = Some((header.started, lines.end));
+        true
+    });
+    let read = found.ok().and(last).and_then(|(started, at)| {
+        let started = UNIX_EPOCH.checked_add(Duration::from_secs(started))?;
         (started <= launched).then(|| output::read_ended(&log, pid, at).ok())?
     });
     let (text, cut) = read.map_or((None, false), |(text, cut)| (Some(text), cut));
@@ -458,11 +462,25 @@ mod tests {
         let over = bench.came(&begun["id"], "over");
         assert_eq!(over["run"]["came"]["printed"], "bye\n");
 
-        // Another session is given the pid, and prints to the same log. What runs in a session can
-        // print such a line as well, with a time no clock holds.
         let pid = over["run"]["came"]["pid"].as_u64().unwrap();
         let log = sandbox::detach_log_path(&bench.data(), pid as u32);
         let own = std::fs::read_to_string(&log).unwrap();
+        // It can make its log as long as it likes, and the page is told the end of that.
+        let long = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
+        long.set_len(32 << 30).unwrap();
+        let printing = std::fs::OpenOptions::new().append(true).open(&log);
+        std::io::Write::write_all(&mut printing.unwrap(), b"\nlast\n").unwrap();
+        let told = || bench.came(&begun["id"], "over");
+        let (over, took) = crate::testutil::time_of_this_thread(told);
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        let came = &over["run"]["came"];
+        assert_eq!(
+            (&came["printed"], &came["cut"]),
+            (&json!("last\n"), &json!(true))
+        );
+
+        // Another session is given the pid, and prints to the same log. What runs in a session can
+        // print such a line as well, with a time no clock holds.
         for started in [99_999_999_999, u64::MAX] {
             let another = format!("=== sbx session {pid} started={started} ===\nof another\n");
             std::fs::write(&log, own.clone() + &another).unwrap();

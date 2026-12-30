@@ -536,7 +536,9 @@ what runs it: a `package.json`, a `Makefile`, a CI workflow, a git hook kept in 
 
 **Read what it prints**, in a [detached session](session#logs), shows its output as it comes, with
 the same search and the same limit of lines. A long output opens on its end, and the page says that
-earlier output is not shown. A session that has a terminal prints on it, and has no output here.
+earlier output is not shown. A log is named by the pid of its session, and the system may give that
+pid to another one later: once a session has ended, the first and the last 64 MiB of the log are
+searched for where its own output starts and stops. A session that has a terminal prints on it, and has no output here.
 
 The page shows text. Colours, cursor moves and window titles are left out, and a line the program
 writes again, such as a progress bar, is shown as it was written last. The screen of a full-screen
