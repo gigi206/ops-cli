@@ -85,9 +85,7 @@ mod roll;
 mod session;
 
 use build::{LaunchGuard, build};
-use cage::{
-    Beside, NotStarted, SetupReport, exec, register, run_supervised, supervise, try_run_status,
-};
+use cage::{Beside, NotStarted, exec, register, run_supervised, supervise, try_run_status};
 use detach::launch_detached;
 use session::{launch_display_name, render_gui_stop_hint};
 
@@ -106,8 +104,10 @@ pub(crate) use roll::{
 };
 pub(crate) use session::{attach, end_session, stop};
 // Re-exported at the width they had as one file: `pub(super)` on a child would now mean "visible in
-// `launch`", and these four are read from `sandbox` itself.
-pub(in crate::sandbox) use cage::{cage_command, status_code};
+// `launch`", and these are read from `sandbox` itself.
+pub(in crate::sandbox) use cage::{
+    SetupReport, cage_command, cage_command_with, setup_refused, status_code,
+};
 pub(in crate::sandbox) use reclaim::{session_housekeeping, shared_store_gc};
 // The supervisor tests build `/bin/sh` scripts around fixture paths and quote them the same way,
 // and `sbx config` quotes a command's words with it for display.
@@ -912,10 +912,8 @@ fn launch_foreground_learning(
 /// say no, and neither runner can, since every way a cage fails to start ends in a code the command
 /// could have chosen.
 ///
-/// **bubblewrap's report** (`setup`, [`SetupReport`]): no `exit-code` from it, and a code in
-/// `1..=127`, is a setup it refused, a program it could not run, or the netns holder failing before
-/// it ran bubblewrap at all (125, 127). A code of 128 or more is a signal that may have cut the
-/// report short, and a report that could not be read says nothing, so both stand as a run.
+/// **bubblewrap's report** (`setup`, [`SetupReport`]), as [`setup_refused`] reads it. What that
+/// does not tell stands as a run.
 ///
 /// **The exec record**, under `--proc-learn`: the supervisor decides the `execve` the shim makes of
 /// the command, and records it, so a cage that got there holds at least one target. An empty record
@@ -936,10 +934,9 @@ fn reached_its_command(
     learn_exec: bool,
     execs: Option<&super::proclearn::Record>,
 ) -> bool {
-    let setup_never_finished = setup == Some(false) && (1..=127).contains(&code);
     let nothing_recorded =
         learn_exec && code != 0 && execs.is_none_or(|record| record.targets.is_empty());
-    !(setup_never_finished || nothing_recorded)
+    !(setup_refused(code, setup) || nothing_recorded)
 }
 
 /// What one learning launch recorded, snapshotted from the guard before it is dropped: the egress

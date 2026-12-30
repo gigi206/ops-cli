@@ -1375,6 +1375,9 @@ impl TaskEngine {
     /// Run the assembled cage, capturing both streams up to the task's ceiling and killing it at the
     /// timeout. Returns the raw (unsubstituted) bytes — substitution is the caller's next step, so
     /// there is exactly one place it can be forgotten.
+    ///
+    /// A cage that never got as far as the command is an error and not an outcome: its code and
+    /// what it wrote are bubblewrap's, which a caller would read as the command's own.
     fn exec(
         &self,
         spec: &SandboxSpec,
@@ -1386,7 +1389,9 @@ impl TaskEngine {
         // The same assembly a launch makes, rather than a second spelling of it: a task cage never
         // carries a netns dummy, so the holder step the shared form adds is a no-op here — and stays
         // correct rather than silently absent if one ever does.
-        let cage = super::launch::cage_command(&self.bwrap, spec, &self.limits)?;
+        let report = super::launch::SetupReport::new()?;
+        let status = Some(report.write_end());
+        let cage = super::launch::cage_command_with(&self.bwrap, spec, &self.limits, status)?;
         // A stop that arrived while the credentials were resolving is honored by not starting the
         // command at all — the earliest point at which it can be, and the only one where "stopped"
         // means nothing ran.
@@ -1446,9 +1451,13 @@ impl TaskEngine {
         let streams = join_readers(out_reader, err_reader);
         let (status, timed_out, stopped) = waited?;
         let ((stdout, out_cut), (stderr, err_cut)) = streams?;
+        let exit = super::launch::status_code(status);
+        if super::launch::setup_refused(exit, report.finished_setup()) {
+            return Err(never_started(exit, &stderr));
+        }
         Ok(RawOutput {
             launched: true,
-            exit: super::launch::status_code(status),
+            exit,
             stdout,
             stderr,
             stdout_cut: out_cut,
@@ -1601,7 +1610,7 @@ impl TaskEngine {
 impl TaskEngine {
     /// The in-cage `bin` directories for `task`'s declared mise tools, or `None` when it declares
     /// none. A tool the pool does not hold contributes nothing rather than a dangling path entry:
-    /// the command then fails with a plain "not found", which is what actually happened.
+    /// the command is then not found, which is what actually happened.
     ///
     /// A tool the pool records as something else than `task` declares refuses the invocation. The
     /// pool has one directory of shims for all its tools ([`super::taskpool::PoolBins::other`]), so
@@ -2764,6 +2773,20 @@ pub(super) fn spawn_launcher(mut command: Command) -> io::Result<std::process::C
     let child = command.spawn();
     drop(command);
     child
+}
+
+/// The error of a cage that ended with `code` before its command started, saying the last thing
+/// `stderr` holds: bubblewrap stops on what it says there, and a wrapper may have written first.
+fn never_started(code: i32, stderr: &[u8]) -> io::Error {
+    let said = String::from_utf8_lossy(stderr);
+    let last = said.lines().map(str::trim).rfind(|line| !line.is_empty());
+    io::Error::other(format!(
+        "the task's cage ended before its command started: {}",
+        last.map_or_else(
+            || format!("exit code {code}, and no reason given"),
+            str::to_string
+        )
+    ))
 }
 
 /// One stream as a reader kept it: the bytes, and whether the stream was cut.

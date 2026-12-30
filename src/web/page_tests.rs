@@ -3443,7 +3443,7 @@ fn a_task_of_a_session_is_run_followed_and_stopped_from_the_page() {
         // It waits for the file named as its table, then says what it was given.
         let cage = format!(
             "table=${{@: -1}}\nuntil [ -e {}/\"${{table%%$'\\n'*}}\" ]; do sleep 0.05; done\n\
-             printf '%s=%s;' \"${{@: -2}}\"\n[ \"$table\" = users ] || {{ echo broken >&2; exit 3; }}",
+             printf '%s=%s;' \"${{@: -2}}\"\n[ \"$table\" = users ] || {{ echo broken >&2; ends 3; }}",
             desk.project().display()
         );
         let mut quiet = task("quiet");

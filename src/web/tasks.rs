@@ -422,7 +422,7 @@ pub(super) mod tests {
         let go = machine.data.path().join("go");
         let cage = format!(
             "until [ -e {} ]; do sleep 0.05; done\nprintf '\\033[32m%s|\\033[0m' \"${{@: -2}}\"\n\
-             printf broken >&2\nexit 3",
+             printf broken >&2\nends 3",
             go.display()
         );
         let Some(_plane) = offers(&machine, vec![task("dump")], &cage) else {

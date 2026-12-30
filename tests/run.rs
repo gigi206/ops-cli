@@ -13190,7 +13190,9 @@ fn a_task_reads_the_key_its_own_unmask_names_and_nothing_else() {
          [task.readkey]\ncmd = [\"cat\", \"prod.key\"]\nunmask = [\"prod.key\"]\n\n\
          [task.readcert]\ncmd = [\"cat\", \"{cert}\"]\n\
          params = { cert = '^certs/[a-z]+\\.pem$' }\nunmask = [\"certs/a.pem\"]\n\n\
-         [task.blind]\ncmd = [\"cat\", \"prod.key\"]\n",
+         [task.blind]\ncmd = [\"cat\", \"prod.key\"]\n\n\
+         [task.fails]\ncmd = [\"sh\", \"-c\", \"exit 7\"]\n\n\
+         [task.absent]\ncmd = [\"sbx-no-such-program\"]\n",
     )
     .unwrap();
 
@@ -13253,6 +13255,10 @@ fn a_task_reads_the_key_its_own_unmask_names_and_nothing_else() {
         !still_masked.contains("CERT-B"),
         "a path the task did not unmask stays closed to it too: {still_masked}"
     );
+
+    // The code of a command that ran is its own; one that never started is refused.
+    let codes = in_cage("sbx task run fails; echo \"[$?]\"; sbx task run absent; echo \"[$?]\"");
+    assert!(codes.contains("[7]") && codes.contains("[125]"), "{codes}");
 }
 
 /// A file `[fs] scan` closes to the agent is closed to a task as well, whether or not the task

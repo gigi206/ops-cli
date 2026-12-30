@@ -110,11 +110,13 @@ the agent), but it is worth stating on its own: `output` is a channel to the age
 leaves there is chosen with that in mind. A file the agent must not read does not belong in `{out}`.
 
 **It is emptied just before the command starts.** A predictable path is only honest if what sits
-there is *this* invocation's work; otherwise a caller reads the previous artifact and cannot tell. An
-invocation refused or failing before its command starts, on a credential that does not resolve for
-instance, leaves the previous artifact in place. If you want to keep an artifact, copy it out. For the same reason, a second invocation of the same task is
-**refused** while the first still holds the directory, whether it comes from the same session or from
-another session of the same project: two would interleave in one place.
+there is *this* invocation's work; otherwise a caller reads the previous artifact and cannot tell.
+An invocation refused or failing before that, on a credential that does not resolve for instance,
+leaves the previous artifact in place. One whose cage cannot be set up, or does not have the
+command, fails after it, and leaves the directory empty. If you want to keep an artifact, copy it
+out. For the same reason, a second invocation of the same task is **refused** while the first still
+holds the directory, whether it comes from the same session or from another session of the same
+project: two would interleave in one place.
 
 **It is a real directory, never a tmpfs.** A tmpfs is RAM: a 300 MiB dump would be 300 MiB of memory,
 and the cage's own cgroup would kill it. The directory lives under the project's runtime tree, so

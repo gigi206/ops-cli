@@ -1929,6 +1929,51 @@ fn a_session_scan_supervises_a_task_that_declares_no_spawn() {
     assert!(!plain.iter().any(|arg| arg == shim), "{plain:?}");
 }
 
+/// What ends before the command started is an error, saying the last thing that was said: the
+/// caller would read its code as the command's own. What bubblewrap reported an end of is the
+/// command's, whatever its code, and so is what a signal ended, which can cut that report short.
+#[test]
+fn a_cage_that_never_started_is_no_outcome_of_the_command() {
+    let Some(bash) = crate::pathfind::find_on_path("bash") else {
+        skip_incapable!("skipping: bash is not on PATH");
+        return;
+    };
+    let mut bare = task();
+    (bare.network, bare.secrets, bare.injections) = (Vec::new(), Vec::new(), Vec::new());
+    (bare.params, bare.cmd) = (Vec::new(), vec!["psql".to_string()]);
+    let ended = |body: &str| {
+        let root = crate::testutil::TmpDir::new();
+        let launcher = crate::sandbox::task_control::tests::stand_in(root.path(), &bash, body);
+        let engine = engine_with_store(root.path(), &["psql"], vec![bare.clone()])
+            .with_launcher(launcher)
+            .with_tree(root.path(), root.path().to_path_buf());
+        let nothing = BTreeMap::new();
+        engine.run(&bare.name, &nothing, &nothing, next_invocation())
+    };
+    let before = "the task's cage ended before its command started: ";
+    for (body, why) in [
+        (
+            "echo a wrapper >&2; echo 'bwrap: no room' >&2; echo >&2; exit 1",
+            "bwrap: no room",
+        ),
+        ("exit 127", "exit code 127, and no reason given"),
+    ] {
+        match ended(body) {
+            Err(TaskError::Io(e)) => assert_eq!(e.to_string(), format!("{before}{why}")),
+            other => panic!("{body}: {other:?}"),
+        }
+    }
+    for (body, exit) in [
+        ("ends 1", 1),
+        ("ends 127", 127),
+        ("ends 0", 0),
+        ("kill -KILL $$", 137),
+        ("exit 128", 128),
+    ] {
+        assert_eq!(ended(body).expect(body).exit, exit, "{body}");
+    }
+}
+
 /// And a task that declares none gets no writable path at all — the property the whole task cage
 /// rests on, which the new mount must not quietly relax.
 #[test]

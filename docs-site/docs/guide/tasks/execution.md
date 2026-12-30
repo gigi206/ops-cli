@@ -312,8 +312,8 @@ Three things to know:
   project a global app launches in.
 - **It is filled best-effort.** A tool that will not install warns at launch and does not abort the
   session, one task's missing tool should not take the agent down with it. `sbx task list` then
-  flags that task with `missing-tools=…`, and a command the pool does not hold fails with a plain
-  "not found".
+  flags that task with `missing-tools=…`, and a command the pool does not hold is not found when you
+  invoke it.
 - **The pool is shared by the config's tasks**, even though `packages` is declared per task: the
   field scopes what goes on a task's `PATH`, not what exists on disk. Every task is trusted config,
   so this is a scoping convenience, not a boundary.

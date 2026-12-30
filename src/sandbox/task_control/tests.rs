@@ -807,10 +807,18 @@ fn client_programs() -> Option<[PathBuf; 3]> {
     Some([bash?, socat?, head?])
 }
 
-/// The script `body` in `dir`, standing in for bubblewrap.
-fn stand_in(dir: &Path, bash: &Path, body: &str) -> PathBuf {
+/// The script `body` in `dir`, standing in for bubblewrap. It ends as a command that failed does by
+/// `ends <code>`, which reports the code where bubblewrap would: a plain `exit <code>` is a cage
+/// that was never set up.
+pub(crate) fn stand_in(dir: &Path, bash: &Path, body: &str) -> PathBuf {
     let launcher = dir.join("launcher");
-    let script = format!("#!{}\n{body}\n", bash.display());
+    let script = format!(
+        "#!{}\n_before= _status=\nfor _arg; do\n\
+         [ \"$_before\" = --json-status-fd ] && _status=$_arg; _before=$_arg\ndone\n\
+         ends() {{ printf '{{ \"exit-code\": %s }}\\n' \"$1\" >&\"$_status\"; exit \"$1\"; }}\n\
+         {body}\n",
+        bash.display()
+    );
     crate::testutil::write_executable(&launcher, &script);
     launcher
 }
@@ -2549,6 +2557,45 @@ fn the_client_names_an_empty_inventory() {
     );
 }
 
+/// A cage bubblewrap refused is not the command failing: the caller is refused, and told which
+/// invocation it was, and the log of the host holds what bubblewrap said. That can name a path of
+/// the host, which the caller is not told. A detached run is asked for on the host, and its result
+/// says it there.
+#[test]
+fn a_cage_that_was_never_set_up_is_told_apart_from_the_command_failing() {
+    let said = "bwrap: Can't create file /home/someone/certs/b.pem: Read-only file system";
+    let body = format!("echo \"{said}\" >&2; exit 1");
+    let Some((_data, plane, script)) = plane_and_client_with_launcher(vec![probe_task()], &body)
+    else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
+    let out = run_client(
+        &script,
+        &["task", "run", "probe", "-p", &format!("sql={AWKWARD}")],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(125), "{err}");
+    assert!(err.contains("sbx could not run the operation"), "{err}");
+    assert!(err.contains("sbx task logs"), "{err}");
+    assert!(!err.contains("bwrap"), "{err}");
+
+    let host = plane.log_socket.clone();
+    let params = BTreeMap::from([("sql".to_string(), AWKWARD.to_string())]);
+    let started =
+        client::run_detached(&host, "probe", &params, &BTreeMap::new()).expect("it starts");
+    assert_eq!(started.error, None, "the command is what fails");
+    let logged = || {
+        let log = read_log(&host).expect("the log");
+        log.iter().filter(|line| line.contains(said)).count()
+    };
+    let both = eventually(|| Some(logged()).filter(|&of| of == 2));
+    assert_eq!(both, Some(2), "{:?}", read_log(&host));
+    let answer = || client::result(&host, started.id).expect("an answer").error;
+    let told = eventually(|| answer().filter(|why| why.contains(said)));
+    assert!(told.is_some(), "{:?}", answer());
+}
+
 // The load-bearing one. A parameter carrying a newline and a multi-byte character reaches the
 // plane byte-identical — proven by the plane itself, which admits the invocation only against
 // its declared choice. A desynchronised stream would instead come back as a protocol complaint.
@@ -2560,7 +2607,7 @@ fn an_awkward_parameter_crosses_the_wire_byte_identical() {
     // wording is the host's -- `systemd-run` names the program under a scope, a bare
     // `Command::spawn` names nothing without one -- so the assertion measured the user manager.
     let Some((_data, _plane, script)) =
-        plane_and_client_with_launcher(vec![probe_task()], "echo '<<STDERR-MARKER>>' >&2; exit 7")
+        plane_and_client_with_launcher(vec![probe_task()], "echo '<<STDERR-MARKER>>' >&2; ends 7")
     else {
         skip_incapable!("skipping: bash, socat or head is not on PATH");
         return;

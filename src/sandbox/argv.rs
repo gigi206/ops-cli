@@ -1800,7 +1800,8 @@ mod tests {
                 && (code.contains("Command::new(")
                     || crate::testutil::calls_function(&code, "argv::compose(")
                     || crate::testutil::calls_function(&code, "argv::compose_with(")
-                    || crate::testutil::calls_function(&code, "cage_command("))
+                    || crate::testutil::calls_function(&code, "cage_command(")
+                    || crate::testutil::calls_function(&code, "cage_command_with("))
         }
 
         let root = format!("{}/", env!("CARGO_MANIFEST_DIR"));
@@ -1837,13 +1838,15 @@ mod tests {
             // `compose_with` is `compose` with bubblewrap's setup report asked for, the same
             // compile of the filters behind either name.
             let composes = calls("argv::compose(") || calls("argv::compose_with(");
+            // Likewise the shared launch command.
+            let launches = calls("cage_command(") || calls("cage_command_with(");
             // What each kind owes. A cage run through the shared launch command owes that call,
             // which carries the filters and the scope; a composed list owes the call that compiles
             // the filters, and the scope's own call too where the kind says so; a file that only
             // reads the list owes nothing, and spawning bubblewrap is what would make it something
             // else.
             let honoured = if RUNS_THE_SHARED_LAUNCH_COMMAND.contains(&relative.as_str()) {
-                calls("cage_command(")
+                launches
             } else if SPAWNS_THE_COMPOSED_LIST_IN_A_SCOPE.contains(&relative.as_str()) {
                 // The scope is entered through `limited`, which hands its launcher the variables it
                 // finds the service manager by. Entered through `wrapped`, the launcher is started
@@ -1854,7 +1857,7 @@ mod tests {
             } else if HANDS_THE_PATH_ON.contains(&relative.as_str()) {
                 // Nothing to check in the text: the claim is that no cage starts here, and the
                 // two calls above are what starting one looks like.
-                !composes && !calls("cage_command(")
+                !composes && !launches
             } else {
                 !spawns
             };

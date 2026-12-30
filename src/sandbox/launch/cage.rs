@@ -222,14 +222,14 @@ pub(super) fn run_status(
 pub(super) struct NotStarted;
 
 /// What bubblewrap says, on `--json-status-fd`, about whether it set a cage up: the pipe a runner
-/// hands it ([`try_run_status`], [`supervise`]) and reads once the cage has been reaped.
+/// hands it ([`try_run_status`], [`supervise`], a task's) and reads once the cage has been reaped.
 ///
 /// bubblewrap writes `exit-code` only when its setup reached the `execvp` of the cage's argv and
 /// that call succeeded; a setup it refused, and a program it could not run, end in its own `die`
 /// with no such line ([`crate::sandbox::argv::compose_with`]). That is the one signal on the host
 /// side that tells a cage bubblewrap never finished from a command that ran and failed: both end in
 /// a code the command could have chosen.
-pub(super) struct SetupReport {
+pub(in crate::sandbox) struct SetupReport {
     read: std::fs::File,
     write: std::fs::File,
 }
@@ -238,7 +238,7 @@ impl SetupReport {
     /// A fresh pipe, both ends close-on-exec. The read end is non-blocking: it is read once the
     /// cage is reaped, and never to its end, since this process keeps a copy of the write end, and
     /// so does any process that forked while it was open.
-    pub(super) fn new() -> io::Result<SetupReport> {
+    pub(in crate::sandbox) fn new() -> io::Result<SetupReport> {
         use std::os::fd::FromRawFd;
         let mut ends = [0 as libc::c_int; 2];
         // SAFETY: `pipe2` fills the two-element array it is handed.
@@ -263,14 +263,14 @@ impl SetupReport {
     }
 
     /// The end bubblewrap is handed.
-    pub(super) fn write_end(&self) -> &std::fs::File {
+    pub(in crate::sandbox) fn write_end(&self) -> &std::fs::File {
         &self.write
     }
 
     /// Whether bubblewrap set the cage up, read after the cage was reaped: `Some(true)` when it
     /// reported an `exit-code`, `Some(false)` when it reported none, `None` when the pipe could not
     /// be read and so says nothing either way.
-    pub(super) fn finished_setup(&self) -> Option<bool> {
+    pub(in crate::sandbox) fn finished_setup(&self) -> Option<bool> {
         use std::io::Read as _;
         // Far above the two short lines bubblewrap writes, and a bound on a pipe anything could fill.
         const MAX: u64 = 64 * 1024;
@@ -282,6 +282,18 @@ impl SetupReport {
         }
         Some(reports_exit_code(&String::from_utf8_lossy(&text)))
     }
+}
+
+/// Whether a cage that ended with `code` never got as far as its command, by what bubblewrap
+/// reported of it (`setup`, [`SetupReport::finished_setup`]).
+///
+/// No `exit-code` from bubblewrap, and a code in `1..=127`, is a setup it refused, a program it
+/// could not run, or a wrapper failing before it ran bubblewrap at all (the netns holder's 125 and
+/// 127, the scope's 1). A code of 128 or more is a signal, a timeout's kill included, that may have
+/// cut the report short, and a report that could not be read says nothing: neither tells that the
+/// command did not run.
+pub(in crate::sandbox) fn setup_refused(code: i32, setup: Option<bool>) -> bool {
+    setup == Some(false) && (1..=127).contains(&code)
 }
 
 /// Whether bubblewrap's `--json-status-fd` output holds the `exit-code` it writes only for a cage it
@@ -533,7 +545,7 @@ pub(in crate::sandbox) fn cage_command(
 /// [`cage_command`], with bubblewrap reporting on `status` whether it set the cage up
 /// ([`crate::sandbox::argv::compose_with`]). The flag is bubblewrap's own, so it is written before
 /// either wrapper, and its descriptor crosses both like the others.
-fn cage_command_with(
+pub(in crate::sandbox) fn cage_command_with(
     bwrap: &Path,
     spec: &SandboxSpec,
     limits: &crate::sandbox::cgroup::Limits,

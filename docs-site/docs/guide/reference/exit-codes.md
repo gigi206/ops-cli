@@ -185,8 +185,15 @@ request itself to refuse.
 [`sbx task run`](../cli/task#run) exits **125** when it refuses the invocation and runs
 nothing: an unknown operation, a value outside its declared bound, a variable not in
 `env_allow`, a tool the [pool](../tasks/execution#the-task-tool-pool) holds at another version, an
-exhausted session quota, or a session that is ending. 125 rather than 2, so a refusal stays
-distinguishable from the wrapped command exiting 2 on its own.
+exhausted session quota, or a session that is ending. An operation sbx could not start is a 125 too:
+a credential that does not resolve, a cage that cannot be set up, or a command that cage does not
+have. 125 rather than 2, so a refusal stays distinguishable from the wrapped command exiting 2 on
+its own.
+
+A command the cage does not have is **127** instead when the operation declares a `network`, or when
+the session has an
+[`[fs] scan`](../configuration/fs#scan-closing-a-file-by-what-it-holds): a program of sbx's starts
+the command there, and answers for it as a shell does.
 
 ## `sbx session attach` has two failures of its own
 
