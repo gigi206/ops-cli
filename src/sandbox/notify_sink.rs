@@ -3030,7 +3030,7 @@ mod tests {
 
         let opened: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
         let noted = Arc::clone(&opened);
-        console_control::serve(data.path(), move |token| {
+        console_control::serve(data.path(), None, move |token| {
             noted.lock().unwrap().push(token.map(str::to_string));
         })
         .expect("the console listens");
@@ -3219,7 +3219,7 @@ mod tests {
         let offered = Arc::clone(&daemon.offered);
         let _daemon = serve_daemon(&address, daemon);
         let data = crate::testutil::TmpDir::new();
-        console_control::serve(data.path(), |_| ()).expect("the console listens");
+        console_control::serve(data.path(), None, |_| ()).expect("the console listens");
         let mut sink = DesktopSink {
             data_dir: Some(data.path().to_path_buf()),
             ..DesktopSink::connect_to(Some(&address), app_name("kiro@demo-app[4242]"))

@@ -212,8 +212,9 @@ fn answer_clicks(
     data: &Path,
     open: impl Fn(&str, Option<&str>) + Send + Sync + 'static,
 ) -> std::io::Result<()> {
+    let beside = console.state.kept().beside();
     let console = Arc::clone(console);
-    crate::sandbox::console_control::serve(data, move |token| {
+    crate::sandbox::console_control::serve(data, beside, move |token| {
         if let Some(link) = link(&console.gate) {
             open(&format!("{link}&page=requests"), token);
         }

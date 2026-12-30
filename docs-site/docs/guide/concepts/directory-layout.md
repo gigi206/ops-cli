@@ -36,7 +36,8 @@ all live here. [`sbx store`](../cli/store) reports its size and inode count.
 With a volume, the plain directory keeps `storage.toml`, naming the image (`sbx-storage.btrfs`
 beside that directory by default), and `.storage-offered`, an empty file that records that the
 first launch has settled where the data lives. Without `storage.toml`, sbx no longer knows about
-the volume.
+the volume. The plain directory also holds, in `web/`, the socket of a running
+[`sbx web`](../cli/web): in the volume, it would keep it from being detached.
 On a fresh install that can mount one, the first interactive launch puts it in a compressed
 volume that sbx mounts by itself, and [`sbx storage`](../cli/storage) moves an existing one there
 whole; [`SBX_DATA_DIR`](../reference/environment-variables#sbx_data_dir) relocates it for a
@@ -68,7 +69,7 @@ The important subtrees:
 | `broker/` | per-launch broker-plugin sockets and their record |
 | `signer/` | per-launch signer-plugin record sockets |
 | `ssh-agent/` | per-launch ssh-agent fence sockets and their record |
-| `web/` | the socket each running [`sbx web`](../cli/web) is asked to open its page through, when a [notification](../configuration/notify#what-waits-for-your-answer) is clicked |
+| `web/` | the socket each running [`sbx web`](../cli/web) is asked to open its page through, when a [notification](../configuration/notify#what-waits-for-your-answer) is clicked; in a volume, a link to the one the plain directory keeps |
 | `forward/` | per-launch inbound port-forward sockets |
 | `distro/` | unpacked distribution root filesystems (one per image digest) |
 | `portal/` | per-launch in-cage desktop portal state |

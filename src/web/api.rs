@@ -425,6 +425,11 @@ impl State {
         State { kept, ..self }
     }
 
+    /// Where the data is, as this console found it.
+    pub(super) fn kept(&self) -> &Kept {
+        &self.kept
+    }
+
     /// The same, which found its data in `data_dir`.
     #[cfg(test)]
     pub(super) fn reading(self, data_dir: Option<PathBuf>) -> Self {

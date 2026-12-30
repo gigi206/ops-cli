@@ -129,6 +129,12 @@ impl Kept {
         self.base.as_deref().filter(|_| self.image.is_none())
     }
 
+    /// The plain directory, while the data is kept in a volume: what is written there does not go
+    /// with it.
+    pub(super) fn beside(&self) -> Option<&Path> {
+        self.base.as_deref().filter(|_| self.image.is_some())
+    }
+
     /// Where the data is now, when that is not `data_dir`, the directory the console found.
     pub(super) fn moved(&self, data_dir: Option<&Path>) -> Option<Moved> {
         let unknown = |e: io::Error| Some(Moved::Unknown(e.to_string()));
@@ -340,6 +346,21 @@ pub(super) mod tests {
             base,
             image,
         )
+    }
+
+    /// The plain directory is told beside a volume alone: with none, it is where the data is.
+    #[test]
+    fn the_plain_directory_is_beside_the_data_only_with_a_volume() {
+        for followed in [false, true] {
+            let (_bench, base, image) = bench(|base, image| {
+                if followed {
+                    storage::write_pointer(base, image).unwrap();
+                }
+            });
+            let kept = Kept::under(base.clone(), written, able);
+            assert_eq!(kept.image(), followed.then_some(image.as_path()));
+            assert_eq!(kept.beside(), followed.then_some(base.as_path()));
+        }
     }
 
     fn act(bench: &Bench, of: Json) -> (u16, Json) {

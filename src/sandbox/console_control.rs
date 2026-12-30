@@ -14,13 +14,17 @@
 //! network of the host would reach. A cage that is shown the directory all the same is refused by the
 //! PID namespace it connects from ([`super::peer`]), and what can be asked opens a tab at most, once
 //! in [`OPENS_EVERY`].
+//!
+//! A socket that listens keeps the filesystem it is bound on from being unmounted. Where the data
+//! is in a volume, which the console itself is asked to detach, the socket is bound under the plain
+//! data directory beside it, and the data directory holds a link to it ([`serve`]).
 
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::control::socket_pids;
+use super::control::pids_named_in;
 use super::lens;
 use super::locks::locked;
 
@@ -53,23 +57,48 @@ pub(crate) fn console_control_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("web")
 }
 
-/// Listen for the sessions of `data_dir` for as long as this process runs, and `open` the page of
-/// what waits when one asks. `open` is given the token the desktop made for the click, which lets
-/// the browser come to the front.
-///
-/// A console is interrupted, not ended, so its socket outlives it. Those of the consoles that are gone
-/// are cleared here.
-pub(crate) fn serve(
-    data_dir: &Path,
-    open: impl Fn(Option<&str>) + Send + Sync + 'static,
-) -> io::Result<()> {
+/// The pids of the consoles that left a socket in `dir`, or a link to one bound beside the data
+/// ([`serve`]), those of consoles that are gone included.
+fn console_pids(dir: &Path) -> Vec<u32> {
+    use std::os::unix::fs::FileTypeExt as _;
+    pids_named_in(dir, |kind| kind.is_socket() || kind.is_symlink())
+}
+
+/// The directory of `data_dir` a console binds its socket in, made and rid of what the consoles
+/// that are gone left there: one is interrupted, not ended, so its socket outlives it.
+fn ready_dir(data_dir: &Path) -> io::Result<PathBuf> {
     let dir = console_control_dir(data_dir);
     lens::ensure_control_dir(&dir)?;
-    for pid in socket_pids(&dir) {
+    for pid in console_pids(&dir) {
         if !crate::session::pid_is_live(pid) {
             let _ = std::fs::remove_file(lens::control_socket(&dir, pid));
         }
     }
+    Ok(dir)
+}
+
+/// Whether `a` and `b` lead to the same directory, by whatever names.
+fn is_one_dir(a: &Path, b: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let (a, b) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+/// Listen for the sessions of `data_dir` for as long as this process runs, and `open` the page of
+/// what waits when one asks. `open` is given the token the desktop made for the click, which lets
+/// the browser come to the front.
+///
+/// `beside` is the plain data directory where `data_dir` is a volume. The socket is bound there,
+/// and `data_dir` is given a link to it, so that the volume can be detached while the console runs,
+/// and clicks are heard again once it is mounted. A plain directory whose path is too long for a
+/// socket leaves it in the volume, which is then busy for as long as the console runs. One that is
+/// `data_dir` under another name needs no link.
+pub(crate) fn serve(
+    data_dir: &Path,
+    beside: Option<&Path>,
+    open: impl Fn(Option<&str>) + Send + Sync + 'static,
+) -> io::Result<()> {
+    let named = lens::control_socket(&ready_dir(data_dir)?, std::process::id());
     let opened: Mutex<Option<Instant>> = Mutex::new(None);
     let answer = move |line: &str| {
         if line == PING {
@@ -85,8 +114,28 @@ pub(crate) fn serve(
         }
         "ok\n".to_string()
     };
-    let socket = lens::control_socket(&dir, std::process::id());
-    lens::bind_and_serve(&socket, |listener| lens::serve(listener, answer))
+    let answer = std::sync::Arc::new(answer);
+    let listen = |at: &Path| {
+        let answer = std::sync::Arc::clone(&answer);
+        lens::bind_and_serve(at, move |listener| {
+            lens::serve(listener, move |line| answer(line))
+        })
+    };
+    if let Some(beside) = beside {
+        let kept = ready_dir(beside).and_then(|dir| {
+            if is_one_dir(&dir, &console_control_dir(data_dir))? {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            let socket = lens::control_socket(&dir, std::process::id());
+            listen(&socket)?;
+            Ok(socket)
+        });
+        if let Ok(socket) = kept {
+            let _ = std::fs::remove_file(&named);
+            return std::os::unix::fs::symlink(socket, named);
+        }
+    }
+    listen(&named)
 }
 
 /// Whether `token` can be one: it is handed on in a line, then in the environment of a program.
@@ -116,7 +165,7 @@ pub(crate) fn open_requests(data_dir: &Path, token: Option<&str>) -> bool {
 fn one_hears(data_dir: &Path, line: &str) -> bool {
     let dir = console_control_dir(data_dir);
     let until = Instant::now() + ASKED_WITHIN;
-    let pids = socket_pids(&dir).into_iter().rev();
+    let pids = console_pids(&dir).into_iter().rev();
     pids.take_while(|_| Instant::now() < until)
         .any(|pid| hears(&lens::control_socket(&dir, pid), line).is_ok_and(|heard| heard))
 }
@@ -144,7 +193,7 @@ mod tests {
     fn console(data_dir: &Path) -> Opened {
         let opened = Opened::default();
         let noted = Arc::clone(&opened);
-        serve(data_dir, move |token| {
+        serve(data_dir, None, move |token| {
             locked(&noted).push(token.map(str::to_string));
         })
         .expect("the socket is bound");
@@ -209,6 +258,96 @@ mod tests {
         let _opened = console(data.path());
         assert!(!gone.exists());
         assert!(runs.exists());
+    }
+
+    /// A console that serves the sessions of a volume hears their clicks, and does not keep the
+    /// volume from being detached.
+    #[test]
+    fn a_console_leaves_the_volume_its_data_is_in_free() {
+        let dir = TmpDir::new();
+        if let Err(why) = crate::testutil::alone_with_mounts(
+            concat!(module_path!(), "::a_volume_goes_and_comes_back"),
+            dir.path(),
+            "the volume of a console",
+        ) {
+            skip_incapable!("skipping: {why}");
+        }
+    }
+
+    /// The body of [`a_console_leaves_the_volume_its_data_is_in_free`], a mount of its own standing
+    /// for the volume.
+    #[test]
+    #[ignore = "run alone, in a user and mount namespace of the test that runs it"]
+    fn a_volume_goes_and_comes_back() {
+        crate::testutil::when_run_alone(|dir| {
+            let dir = Path::new(dir);
+            let (plain, kept, volume) = (dir.join("plain"), dir.join("kept"), dir.join("volume"));
+            std::fs::create_dir(&kept)?;
+            std::fs::create_dir(&volume)?;
+            let c_path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_encoded_bytes());
+            let (from, at) = (c_path(&kept)?, c_path(&volume)?);
+            let told = |rc: libc::c_int| match rc {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            };
+            let mount = || {
+                let (none, no_data) = (std::ptr::null(), std::ptr::null());
+                // SAFETY: NUL-terminated strings that outlive the call, no type and no data,
+                // neither of which a bind reads.
+                told(unsafe {
+                    libc::mount(from.as_ptr(), at.as_ptr(), none, libc::MS_BIND, no_data)
+                })
+            };
+            mount()?;
+            serve(&volume, Some(&plain), |_| {})?;
+            assert!(one_runs(&volume));
+            // SAFETY: a NUL-terminated string that outlives the call.
+            told(unsafe { libc::umount2(at.as_ptr(), 0) })?;
+            assert!(!one_runs(&volume));
+            mount()?;
+            assert!(one_runs(&volume));
+            Ok(())
+        });
+    }
+
+    /// The link of a console outlives a volume that is detached and mounted again, and the one of a
+    /// console that is gone is cleared with its socket.
+    #[test]
+    fn a_console_is_found_by_a_link_beside_the_data_it_serves() {
+        let tmp = TmpDir::new();
+        let (plain, volume) = (tmp.path().join("plain"), tmp.path().join("volume"));
+        let own = std::process::id();
+        for dir in [&plain, &volume] {
+            let dir = ready_dir(dir).unwrap();
+            let gone = lens::control_socket(&dir, i32::MAX as u32);
+            match dir.starts_with(&plain) {
+                true => drop(UnixListener::bind(gone).unwrap()),
+                false => std::os::unix::fs::symlink("/gone", gone).unwrap(),
+            }
+        }
+        // One of the same pid, which is live again, is written over.
+        let named = lens::control_socket(&console_control_dir(&volume), own);
+        std::os::unix::fs::symlink("/gone", &named).unwrap();
+        serve(&volume, Some(&plain), |_| {}).unwrap();
+        assert!(one_runs(&volume));
+        let socket = lens::control_socket(&console_control_dir(&plain), own);
+        assert_eq!(std::fs::read_link(&named).unwrap(), socket);
+        for dir in [&plain, &volume] {
+            assert_eq!(console_pids(&console_control_dir(dir)), [own], "{dir:?}");
+        }
+        // The data beside itself, under its own name or another, has the socket alone.
+        let other = tmp.path().join("other");
+        std::os::unix::fs::symlink(&plain, &other).unwrap();
+        for beside in [&plain, &other] {
+            serve(&plain, Some(beside), |_| {}).unwrap();
+            assert!(std::fs::read_link(&socket).is_err(), "{beside:?}");
+            assert!(one_runs(&plain), "{beside:?}");
+        }
+        // Where none can be bound beside it, the console listens in the data all the same.
+        let long = tmp.path().join("a".repeat(120));
+        serve(&volume, Some(&long), |_| {}).unwrap();
+        assert!(std::fs::read_link(&named).is_err());
+        assert!(one_runs(&volume));
     }
 
     /// A token that could end the line or the environment it is handed on in is left out, and the

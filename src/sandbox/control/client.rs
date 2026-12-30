@@ -143,20 +143,19 @@ pub(crate) fn session_pending(
 /// pid source (the socket glob), distinct from the session registry — a launch may have a control
 /// socket before, or without, a registry record.
 pub(crate) fn session_pids(data_dir: &Path) -> Vec<u32> {
-    socket_pids(&control_dir(data_dir))
+    use std::os::unix::fs::FileTypeExt as _;
+    pids_named_in(&control_dir(data_dir), |kind| kind.is_socket())
 }
 
-/// The pids of the control sockets in `dir`, sorted, those of processes that ended included.
-pub(crate) fn socket_pids(dir: &Path) -> Vec<u32> {
+/// The pids the control sockets of `dir` are named after, sorted, those of processes that ended
+/// included. Only an entry whose own type `is_one` is counted, no link being followed.
+pub(crate) fn pids_named_in(dir: &Path, is_one: fn(&std::fs::FileType) -> bool) -> Vec<u32> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut pids: Vec<u32> = entries
         .flatten()
-        .filter(|e| {
-            use std::os::unix::fs::FileTypeExt as _;
-            e.file_type().is_ok_and(|t| t.is_socket())
-        })
+        .filter(|e| e.file_type().is_ok_and(|kind| is_one(&kind)))
         .filter_map(|e| pid_from_socket(&e.file_name().to_string_lossy()))
         .collect();
     pids.sort_unstable();
@@ -1330,13 +1329,16 @@ mod tests {
         }
     }
 
-    /// Only sockets are sessions: a file that merely carries the name is passed over.
+    /// Only sockets are sessions: a file that merely carries the name is passed over, and so is a
+    /// link to the socket of one.
     #[test]
     fn only_a_socket_is_listed_as_a_session() {
         let data = crate::testutil::TmpDir::new();
         std::fs::create_dir(control_dir(data.path())).unwrap();
         std::fs::write(control_socket(data.path(), 7), b"").unwrap();
-        let _listener = UnixListener::bind(control_socket(data.path(), 9)).unwrap();
+        let session = control_socket(data.path(), 9);
+        let _listener = UnixListener::bind(&session).unwrap();
+        std::os::unix::fs::symlink(&session, control_socket(data.path(), 8)).unwrap();
         assert_eq!(session_pids(data.path()), vec![9]);
     }
 

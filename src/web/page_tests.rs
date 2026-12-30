@@ -1955,24 +1955,30 @@ fn the_overview_names_what_waits_and_what_no_rule_is_about() {
 }
 
 /// A click on the notification of a question opens the page of what waits, whichever project the
-/// session is of.
+/// session is of. With the data in a volume, what hears it is beside the volume, not in it.
 #[test]
 fn a_clicked_notification_opens_the_page_of_what_waits() {
     let mut machine = None;
     let Some(mut stage) = Stage::on(|desk| {
         let machine = machine.insert(Machine::on(&desk.config_dir()));
-        machine.data.path().into()
+        let (image, data) = (desk.project().join("v.btrfs"), machine.data.path());
+        std::fs::write(&image, data.to_str().unwrap()).unwrap();
+        crate::storage::write_pointer(&desk.data_dir(), &image).unwrap();
+        data.into()
     }) else {
         return;
     };
     let machine = machine.unwrap();
     let _waiting = machine.request("GET", "/v1");
     let (hand, handed) = std::sync::mpsc::channel();
-    answer_clicks(&stage.console, machine.data.path(), move |link, token| {
+    let data = machine.data.path();
+    answer_clicks(&stage.console, data, move |link, token| {
         let _ = hand.send((link.to_string(), token.map(str::to_string)));
     })
     .unwrap();
-    let data = machine.data.path();
+    let hears = format!("web/control-{}.sock", std::process::id());
+    let socket = std::fs::read_link(data.join(&hears)).unwrap();
+    assert_eq!(socket, stage.desk.data_dir().join(&hears));
     assert!(crate::sandbox::console_control::open_requests(
         data,
         Some("front")

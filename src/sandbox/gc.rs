@@ -5642,7 +5642,8 @@ mod tests {
         let web = root.join("web");
         std::fs::create_dir_all(&web).unwrap();
         std::fs::write(web.join("control-1.sock"), b"x").unwrap();
-        std::fs::write(web.join("control-2.sock"), b"x").unwrap();
+        // In a volume it is a link, which leads nowhere once the console is gone.
+        std::os::unix::fs::symlink("/gone", web.join("control-2.sock")).unwrap();
         // The filesystem lens's log socket, and the `[fs]` mask decoys — a directory holding a
         // mode-000 file, which the removal has to cope with rather than trip on.
         std::fs::write(fs.join("control-1.sock"), b"x").unwrap();
@@ -5698,7 +5699,7 @@ mod tests {
         );
         assert!(!signer.join("control-2.sock").exists());
         assert!(signer.join("control-1.sock").exists());
-        assert!(!web.join("control-2.sock").exists());
+        assert!(web.join("control-2.sock").symlink_metadata().is_err());
         assert!(web.join("control-1.sock").exists());
         assert!(
             !fs.join("mask-2").exists(),
