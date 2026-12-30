@@ -27,7 +27,10 @@
 )]
 
 use super::capture::CapBuf;
-use super::inject::{CredentialSet, HeaderLookup, RequestFacts, pairs_for as injection_values};
+use super::inject::{
+    CredentialSet, Credentials, HeaderLookup, RequestFacts, ResponseMask,
+    pairs_for as injection_values,
+};
 use super::link::{Asked, Checked};
 use super::ssrf::{ConnectRefusal, ip_refusal};
 use super::{
@@ -420,10 +423,11 @@ async fn stream(
     // never self-trip on an injected credential (parity with the HTTP/1.1 `carries_secret`).
     //
     // The state read here is the stream's one credential state, carried into [`relay`] rather than
-    // read again there: the head and its trailers are scanned, the credential injected and the
-    // response masked under one resolution, as on the HTTP/1.1 planes, even when a re-resolution
-    // lands while the stream waits on the supervisor below. The generation the pool keys this
-    // stream's connection by is read with it, for the reason
+    // read again there: the head is scanned and the credential injected under one resolution, as on
+    // the HTTP/1.1 planes, even when a re-resolution lands while the stream waits on the supervisor
+    // below. What comes later, the request's trailers and the response, is searched for the values
+    // declared since as well. The generation the pool keys this stream's connection by is read with
+    // it, for the reason
     // [`Credentials::snapshot_with_generation`](super::Credentials::snapshot_with_generation) gives.
     let (creds, generation) = ctx.credentials.snapshot_with_generation();
     if !creds.needles.is_empty() && head_carries_secret(&req, &creds.needles, connect_host) {
@@ -591,7 +595,8 @@ async fn relay(
     // Asked once for the stream, as on the HTTP/1.1 planes. It decides two things that must agree:
     // whether the response is scanned for a reflected credential, and whether the request asks for a
     // response the scan can read at all (`Accept-Encoding: identity`).
-    let masks_reflection = creds.masks_reflection_for(host);
+    let mut mask = ResponseMask::of(&ctx.credentials, creds, host);
+    let masks_reflection = mask.is_some();
     // The wait either half of this stream gives a peer that grants no window, and what is named if
     // it runs out. Built once so both directions hold the same bound.
     let capacity_bound = CapacityBound {
@@ -864,12 +869,12 @@ async fn relay(
         sink
     });
     // What the head was held to, carried into the pump so the trailers of the same request are held
-    // to it too: the strip of the names sbx injected, and the tripwire under the stream's one
-    // credential state. See [`RequestTrailers`].
+    // to it too: the strip of the names sbx injected, and the tripwire, which by then may know of
+    // values declared since. See [`RequestTrailers`].
     let tripped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let trailer_rules = RequestTrailers {
         injected: injected.iter().map(|(h, _)| h.clone()).collect(),
-        creds: Arc::clone(creds),
+        creds: Arc::clone(&ctx.credentials),
         dest: host.to_string(),
         tripped: Arc::clone(&tripped),
     };
@@ -950,7 +955,7 @@ async fn relay(
     // Capture the response head, rendered from the framed status + headers. Teed ahead of the
     // reflection masking below, like the HTTP/1.1 path: the capture masks its own buffers at filing
     // time, so what is stored is masked either way, and what the cage receives is decided by
-    // `masks_reflection` alone.
+    // `mask` alone.
     if let Some(c) = &capture {
         c.push_response(&capture_response_head(rparts.status, &rparts.headers));
     }
@@ -959,8 +964,9 @@ async fn relay(
     // planes' question asked of the same function (`CredentialSet::masks_reflection_for`), so
     // parity here is structural rather than maintained by hand; the answer was taken once at the
     // head of this stream, because the request head it also decides went out long before this.
-    if masks_reflection {
-        redact_header_map(&mut rparts.headers, &creds.needles);
+    if let Some(mask) = &mut mask {
+        mask.catch_up();
+        redact_header_map(&mut rparts.headers, mask.needles());
     }
 
     let mut out = Response::builder().status(rparts.status);
@@ -996,11 +1002,11 @@ async fn relay(
         .map(|c| c.response_sink());
     let ended = if response_ends {
         Ok(())
-    } else if masks_reflection {
+    } else if let Some(mask) = &mut mask {
         relay_body_redacting(
             &mut up_body,
             &mut client_send_body,
-            &creds.needles,
+            mask,
             res_sink,
             Arc::clone(&flow.down),
             &capacity_bound,
@@ -1251,8 +1257,9 @@ async fn next_frame(
 struct RequestTrailers {
     /// The names sbx injected into the head, which the trailers may not carry either.
     injected: Vec<String>,
-    /// The stream's one credential state, whose needles the head was scanned for.
-    creds: Arc<CredentialSet>,
+    /// The live credentials, whose needles are read when the trailers come: a request can run for
+    /// hours past its head.
+    creds: Arc<Credentials>,
     /// The host the request is bound for, which decides which needles apply.
     dest: String,
     /// Set when the trailers carried a secret and the request was reset rather than finished. The
@@ -1309,8 +1316,7 @@ async fn relay_body(
             // is not one to clean up and finish. Its head and body have already gone, so what is
             // withheld is its end: the upstream half is reset and the trailers never leave.
             if let Some(rules) = &request
-                && !rules.creds.needles.is_empty()
-                && trailers_carry_secret(&trailers, &rules.creds.needles, &rules.dest)
+                && trailers_carry_secret(&trailers, &rules.creds.snapshot().needles, &rules.dest)
             {
                 rules
                     .tripped
@@ -1403,7 +1409,7 @@ fn strip_trailers(trailers: http::HeaderMap, injected: Option<&[String]>) -> htt
 async fn relay_body_redacting(
     src: &mut h2::RecvStream,
     dst: &mut h2::SendStream<Bytes>,
-    needles: &[SecretNeedle],
+    mask: &mut ResponseMask,
     cap: Option<Arc<CapBuf>>,
     bytes: Arc<std::sync::atomic::AtomicU64>,
     bound: &CapacityBound,
@@ -1423,10 +1429,11 @@ async fn relay_body_redacting(
         // prebuilt searchers, and the no-match frame, which is nearly every frame (the premise of a
         // reflection backstop is that reflection is rare), relays exactly as the unmasked path
         // relays it: the `Bytes` split under flow control, no copy at all.
+        mask.catch_up();
         let found = |n: &SecretNeedle| n.find_in_stream(&chunk, 0).is_some();
-        let sent = if needles.iter().any(found) {
+        let sent = if mask.needles().any(found) {
             let mut buf = chunk.to_vec();
-            redact_in_place(&mut buf, needles);
+            redact_in_place(&mut buf, mask.needles());
             send_granted(dst, Bytes::from(buf), bound, way).await
         } else {
             send_granted(dst, chunk, bound, way).await
@@ -1442,7 +1449,8 @@ async fn relay_body_redacting(
     match src.trailers().await.map_err(RelayEnd::source)? {
         Some(trailers) => {
             let mut trailers = strip_trailers(trailers, None);
-            redact_header_map(&mut trailers, needles);
+            mask.catch_up();
+            redact_header_map(&mut trailers, mask.needles());
             dst.send_trailers(trailers)
         }
         None => dst.send_data(Bytes::new(), true),
@@ -1493,6 +1501,9 @@ fn head_carries_secret(
 /// tripwire ([`head_carries_secret`]) asked of the field section that follows the body, over the
 /// same rendering of its fields.
 fn trailers_carry_secret(trailers: &http::HeaderMap, needles: &[SecretNeedle], dest: &str) -> bool {
+    if needles.is_empty() {
+        return false;
+    }
     let mut blob = Vec::new();
     push_fields(&mut blob, trailers);
     carries_secret(&blob, needles, dest)
@@ -1512,19 +1523,23 @@ fn push_fields(blob: &mut Vec<u8>, fields: &http::HeaderMap) {
 /// Mask every configured secret value out of each header value in `headers` (an equal-length run
 /// of `*`, so it stays a valid header value) — for a reflected secret in a response header or
 /// trailer of an injection-target host.
-fn redact_header_map(headers: &mut http::HeaderMap, needles: &[SecretNeedle]) {
+fn redact_header_map<'a>(
+    headers: &mut http::HeaderMap,
+    needles: impl IntoIterator<Item = &'a SecretNeedle> + Clone,
+) {
     for value in headers.values_mut() {
         // A value carrying nothing to mask is left exactly as it arrived: the copy and the
         // `HeaderValue` round trip below are the price of changing a value, and almost no value of
         // almost any response has to change.
         if !needles
-            .iter()
+            .clone()
+            .into_iter()
             .any(|n| n.find_in(value.as_bytes(), 0).is_some())
         {
             continue;
         }
         let mut bytes = value.as_bytes().to_vec();
-        redact_in_place(&mut bytes, needles);
+        redact_in_place(&mut bytes, needles.clone());
         if let Ok(v) = http::HeaderValue::from_bytes(&bytes) {
             *value = v;
         }
@@ -2483,8 +2498,11 @@ mod tests {
                 let mut src = req.into_body();
                 let ended = match redacting {
                     true => {
-                        relay_body_redacting(&mut src, &mut dst, &[], None, counted, &bound, "test")
-                            .await
+                        let mut mask = ResponseMask::against(&[]);
+                        relay_body_redacting(
+                            &mut src, &mut dst, &mut mask, None, counted, &bound, "test",
+                        )
+                        .await
                     }
                     false => {
                         relay_body(&mut src, &mut dst, None, None, counted, &bound, "test").await
@@ -5408,6 +5426,123 @@ mod tests {
             vec![vec![("x-checksum".to_string(), "abc123".to_string())]],
             "and reaches the upstream"
         );
+    }
+
+    /// The live state of a proxy whose one declared credential, for `grpc.test`, is `value`.
+    fn holding(value: &str) -> Arc<Credentials> {
+        let set = declared(value);
+        Arc::new(Credentials::new(
+            set.injections,
+            set.needles,
+            crate::sandbox::redact::MIN_LEN_DEFAULT,
+            Vec::new(),
+        ))
+    }
+
+    /// What a re-resolution of [`holding`]'s credential to `value` installs.
+    fn declared(value: &str) -> CredentialSet {
+        CredentialSet {
+            injections: vec![crate::sandbox::proxy::HeaderInjection::fixed(
+                crate::allowlist::classify("grpc.test:*").unwrap(),
+                "authorization",
+                format!("Bearer {value}"),
+            )],
+            needles: vec![SecretNeedle::named("declared", value.as_bytes().to_vec())],
+        }
+    }
+
+    /// A request's trailers are held to the values declared by the time they come, and not only to
+    /// those its head was scanned for: a stream can run for hours between the two. Here the second
+    /// value is installed by the supervisor's resolver, after the head was scanned.
+    #[test]
+    fn a_requests_trailers_are_searched_for_a_value_declared_since_its_head() {
+        for carried in ["declared-value-1", "declared-value-2"] {
+            let trace = Arc::new(H2Trace::default());
+            let alpn = vec![b"h2".to_vec()];
+            let (addr, upstream_ca) =
+                spawn_h2_upstream(1, alpn, UpstreamReply::grpc(""), Arc::clone(&trace));
+            let live = holding("declared-value-1");
+            let installs = Arc::clone(&live);
+            let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+            let ctx = ctx
+                .with_shared_credentials(live)
+                .with_resolver(Box::new(move |_| {
+                    installs.replace(declared("declared-value-2"));
+                    Ok(vec![IpAddr::from([127, 0, 0, 1])])
+                }));
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("x-carried", carried.parse().unwrap());
+            let sent = Outgoing {
+                request: grpc_request(&[]),
+                body: None,
+                trailers: Some(trailers),
+            };
+            let answer =
+                through_h2_proxy_sending(&ctx, "grpc.test", addr.port(), vec![sent], &trace)
+                    .remove(0);
+            assert_eq!(
+                (answer.status, answer.header("x-sbx-egress-reason")),
+                (StatusCode::FORBIDDEN, Some("outbound-secret")),
+                "{carried}"
+            );
+        }
+    }
+
+    /// A response is masked against the values declared by the time each part of it comes: its
+    /// head, each frame and its trailers. The credential is replaced before each of them, by the
+    /// server, which then sends back every value so far, and goes on once the client has what it
+    /// sent.
+    #[test]
+    fn each_part_of_a_response_is_masked_against_the_values_declared_since() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let live = holding("declared-value-1");
+        let installs = Arc::clone(&live);
+        let had = Arc::new(AtomicUsize::new(0));
+        let received = Arc::clone(&had);
+        let (addr, upstream_ca) = spawn_h2_upstream_answering(65_535, move |_, mut respond| {
+            let next = move |n: usize| {
+                installs.replace(declared(&format!("declared-value-{n}")));
+                let so_far: Vec<String> = (1..=n).map(|n| format!("declared-value-{n}")).collect();
+                so_far.join(" ")
+            };
+            let had = async move |parts: usize| {
+                while received.load(Ordering::SeqCst) < parts {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            };
+            async move {
+                let head = Response::builder()
+                    .header("x-echo", next(2))
+                    .body(())
+                    .unwrap();
+                let mut body = respond.send_response(head, false).unwrap();
+                had(1).await;
+                body.send_data(Bytes::from(next(3)), false).unwrap();
+                had(2).await;
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("x-echoed", next(4).parse().unwrap());
+                body.send_trailers(trailers).unwrap();
+            }
+        });
+        let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+        let ctx = ctx.with_shared_credentials(live);
+        let (head, body, trailers) =
+            holding_an_h2_stream(&ctx, addr.port(), |answer, mut sent, _driven| async move {
+                sent.send_data(Bytes::new(), true).unwrap();
+                let (head, mut body) = answer.await.unwrap().into_parts();
+                had.fetch_add(1, Ordering::SeqCst);
+                let mut got = Vec::new();
+                while let Some(frame) = body.data().await {
+                    got.extend_from_slice(&frame.unwrap());
+                    had.fetch_add(1, Ordering::SeqCst);
+                }
+                (head.headers, got, body.trailers().await.unwrap().unwrap())
+            });
+        let masked = |n: usize| vec!["*".repeat("declared-value-1".len()); n].join(" ");
+        assert_eq!(head["x-echo"], masked(2).as_str());
+        assert_eq!(String::from_utf8_lossy(&body), masked(3));
+        assert_eq!(trailers["x-echoed"], masked(4).as_str());
     }
 
     /// The strip has to cover the *spellings* of the injected header, not just its name, and this

@@ -667,17 +667,10 @@ pub(super) fn serve_tunneled_request(
     // scanned for a reflected credential, and whether the request asks for a response the scan can
     // read at all (`Accept-Encoding: identity`). Asking twice would let the two drift apart, which
     // is a scan running over bytes it cannot match.
-    let masks_reflection = creds.masks_reflection_for(connect_host);
+    let mut mask = ResponseMask::of(&ctx.credentials, &creds, connect_host);
+    let masks_reflection = mask.is_some();
 
     if ws_upgrade {
-        // The heads of this exchange are masked by the same rule an ordinary response's head is —
-        // the upgrade is the one exchange whose bytes cannot be masked once it is open, so the
-        // handshake is where the question has to be asked rather than after it.
-        let head_masking: &[SecretNeedle] = if masks_reflection {
-            &creds.needles
-        } else {
-            &[]
-        };
         // Released here for the same reason it is released before the response relay below, and more
         // sharply: `held` is `None` on this path, so the reservation covers no buffer at all, and
         // the relay it would otherwise be carried into runs for the life of the WebSocket — a
@@ -693,7 +686,10 @@ pub(super) fn serve_tunneled_request(
             upstream,
             &inner,
             &injected,
-            head_masking,
+            // The heads of this exchange are masked by the same rule an ordinary response's head
+            // is. The upgrade is the one exchange whose bytes cannot be masked once it is open, so
+            // the handshake is where the question has to be asked rather than after it.
+            mask,
             ctx,
             port,
             &itarget,
@@ -946,12 +942,6 @@ pub(super) fn serve_tunneled_request(
     //     answers and why the scoping is what it is belong to `CredentialSet::masks_reflection_for`,
     //     which every inspected plane asks. What is this plane's is the placement: decided here
     //     because the mask covers the head as much as the body, and the head is relayed first.
-    let head_masking: &[SecretNeedle] = if masks_reflection {
-        &creds.needles
-    } else {
-        &[]
-    };
-
     // 9c. Read the response head, relay it, and decide from it where the body ends, so the relay
     //     stops at the end of the message instead of waiting for the upstream to close. Buffering is
     //     what makes that possible and is also the hazard: the reader below already holds body bytes
@@ -969,7 +959,7 @@ pub(super) fn serve_tunneled_request(
         br.get_mut(),
         &flow.down,
         capture.as_ref(),
-        head_masking,
+        mask.as_mut(),
         &imethod,
         // The client's leg is offered a further request only when the client's own request left it
         // open to one. Everything else about reuse is decided from the response, but this half of it
@@ -1008,7 +998,7 @@ pub(super) fn serve_tunneled_request(
 
     // 10. The body is teed on the way through, ahead of the reflection masking: the capture does its
     //     own masking at filing time (over whole buffers), so what is stored is masked either way,
-    //     and what the cage receives is decided by `masks_reflection` alone (the head above was
+    //     and what the cage receives is decided by `mask` alone (the head above was
     //     masked under the same decision). Counted upstream→client (`down`) through the body; the
     //     head was counted as it was relayed.
     let RelayedBody {
@@ -1020,8 +1010,7 @@ pub(super) fn serve_tunneled_request(
         &framing,
         &flow.down,
         capture.as_ref(),
-        masks_reflection,
-        &creds.needles,
+        mask.as_mut(),
     )?;
     drop(up_br);
 

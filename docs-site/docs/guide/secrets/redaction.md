@@ -88,6 +88,14 @@ whose response ended before its trailers arrived is reset all the same, with no
 log line. An HTTP/1.1 request's trailers never leave: the proxy re-frames a
 chunked body without them.
 
+### A value that has been replaced
+
+A credential can be [resolved again](injection#when-the-upstream-refuses-the-credential) during a
+session, when the service it is for refuses it. `sbx` stops sending the old value and goes on
+watching for it, on the way out and on the way in: the service may honour it until it expires, and a
+host that kept it may return it later. The 32 most recently replaced values are watched for this
+way. A response still running when the new value is installed is masked against it from then on.
+
 ## Inbound: mask a secret a target reflects back
 
 The one place a configured secret can legitimately re-enter the cage is a

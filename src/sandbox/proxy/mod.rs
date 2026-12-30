@@ -242,7 +242,7 @@ pub(crate) use inject::{
     CredentialRefresh, CredentialSet, Credentials, Form, HeaderInjection, Resolved, SecretNeedle,
     Signed, Signer,
 };
-use inject::{SignRefusal, pairs_for as injection_values};
+use inject::{ResponseMask, SignRefusal, pairs_for as injection_values};
 use pool::{PoolKey, UpstreamTls};
 use splice::splice_l4;
 pub(crate) use ssrf::{AddrRefusal, ip_refusal, names_exact_host};
@@ -2089,7 +2089,7 @@ struct RelayedBody {
 /// Relay a response body from `up` to `out`: counted, teed to the capture, and redacted when the
 /// host is one an injection targets.
 ///
-/// One definition rather than two, and the reason is the `masks_reflection` branch. Both inspected
+/// One definition rather than two, and the reason is the branch on `mask`. Both inspected
 /// planes wrote this block themselves — the counting reader, the tee, and the choice between
 /// `pump_redacting` and `pump_to_eof` — which put a **security decision** in two places. A fix
 /// landing on one of them is exactly the shape of defect this proxy's history is full of, and
@@ -2098,7 +2098,7 @@ struct RelayedBody {
 ///
 /// The tee is ahead of the redaction on purpose: the capture masks its own buffers at filing time,
 /// over whole buffers, so what is stored is masked either way and what the *cage* receives is
-/// decided by `masks_reflection` alone. The head above it is masked under the same decision, taken
+/// decided by `mask` alone. The head above it is masked under the same decision, taken
 /// once by the caller because it covers head and body alike.
 fn relay_response_body<R: Read, W: Write>(
     up: &mut BufReader<R>,
@@ -2106,17 +2106,15 @@ fn relay_response_body<R: Read, W: Write>(
     framing: &BodyFraming,
     down: &Arc<AtomicU64>,
     capture: Option<&CaptureGuard>,
-    masks_reflection: bool,
-    needles: &[SecretNeedle],
+    mask: Option<&mut ResponseMask>,
 ) -> io::Result<RelayedBody> {
     let mut framed = FramedBody::new(&mut *up, framing);
     {
         let counted = CountingReader::new(&mut framed, down.clone());
         let mut response = tee_response(counted, capture);
-        if masks_reflection {
-            pump_redacting(&mut response, out, needles)?;
-        } else {
-            pump_to_eof(&mut response, out)?;
+        match mask {
+            Some(mask) => pump_redacting(&mut response, out, mask)?,
+            None => pump_to_eof(&mut response, out)?,
         }
     }
     let ended_as_framed = framed.ended_as_framed();
@@ -2131,7 +2129,7 @@ fn relay_response_body<R: Read, W: Write>(
 /// upstream sent it** with whether it was terminated. Bytes the buffered reader pulled past the head
 /// stay in it for the body relay.
 ///
-/// `redactions` is the response-side reflection backstop, non-empty only for a host an injection
+/// `mask` is the response-side reflection backstop, given only for a host an injection
 /// targets: an echo or debug endpoint reflects the injected credential in a header of its own as
 /// readily as in a body, so the head is masked before it is written to the client. The masking is
 /// equal-length, so the framing the caller parses is unaffected either way — and it parses the
@@ -2169,7 +2167,7 @@ fn relay_response_head<R: BufRead, W: Write>(
     client: &mut W,
     down: &AtomicU64,
     capture: Option<&CaptureGuard>,
-    redactions: &[SecretNeedle],
+    mut mask: Option<&mut ResponseMask>,
     request_method: &str,
     client_leg: &ClientLeg,
 ) -> io::Result<RelayedHead> {
@@ -2243,7 +2241,7 @@ fn relay_response_head<R: BufRead, W: Write>(
             ClientLeg::MayReuse { idle } if persistent => offer_reuse_in_head(&head, *idle),
             ClientLeg::Close | ClientLeg::MayReuse { .. } => force_close_in_head(&head),
         };
-        write_head_to_client(wire, client, down, redactions)?;
+        write_head_to_client(wire, client, down, mask.as_deref_mut())?;
         if interim {
             client.flush().ok();
             continue;
@@ -2277,11 +2275,12 @@ fn write_head_to_client<W: Write>(
     wire: Vec<u8>,
     client: &mut W,
     down: &AtomicU64,
-    redactions: &[SecretNeedle],
+    mask: Option<&mut ResponseMask>,
 ) -> io::Result<()> {
     let mut wire = without_refusal_reason(&wire);
-    if !redactions.is_empty() {
-        redact_in_place(&mut wire, redactions);
+    if let Some(mask) = mask {
+        mask.catch_up();
+        redact_in_place(&mut wire, mask.needles());
     }
     client.write_all(&wire)?;
     down.fetch_add(wire.len() as u64, Ordering::Relaxed);
@@ -2482,21 +2481,9 @@ fn pump_to_eof<R: Read, W: Write>(r: &mut R, w: &mut W) -> io::Result<()> {
 fn pump_redacting<R: Read, W: Write>(
     r: &mut R,
     w: &mut W,
-    needles: &[SecretNeedle],
+    mask: &mut ResponseMask,
 ) -> io::Result<()> {
-    // Rounded up, so that the most ever held says no more of the longest secret than its order of
-    // size.
-    let most = needles
-        .iter()
-        .map(|n| n.as_bytes().len())
-        .max()
-        .map_or(0, usize::next_power_of_two);
-    // A credential is one line: it is refused at resolution with a control character in it, and one
-    // learned from a header holds none. A needle's type does not say so, and one that spans lines
-    // is not finished with at the end of a line.
-    let one_line = !needles
-        .iter()
-        .any(|n| memchr::memchr2(b'\r', b'\n', n.as_bytes()).is_some());
+    let (mut most, mut one_line) = what_is_held(mask);
     // One window, reused for the whole stream: the carry sits at its head and each read is appended
     // behind it, so a body of any length costs the allocations below and no more. Draining the
     // emitted prefix shifts only the carry, which is `most` bytes at the longest.
@@ -2524,7 +2511,10 @@ fn pump_redacting<R: Read, W: Write>(
         };
         window.extend_from_slice(&buf[..n]);
         masked.extend_from_slice(&buf[..n]);
-        for found in occurrences(&window, needles, SecretNeedle::find_in_stream) {
+        if mask.catch_up() {
+            (most, one_line) = what_is_held(mask);
+        }
+        for found in occurrences(&window, mask.needles(), SecretNeedle::find_in_stream) {
             masked[found].fill(b'*');
         }
         // Everything before what is held is finished with, whatever the next read brings.
@@ -2537,6 +2527,22 @@ fn pump_redacting<R: Read, W: Write>(
     w.write_all(&masked)?;
     w.flush().ok();
     Ok(())
+}
+
+/// The two facts about the values of `mask` that decide how much [`pump_redacting`] holds back:
+/// the order of size of the longest, rounded up so that the most ever held says no more of it, and
+/// whether each is a single line.
+///
+/// A credential is one line: it is refused at resolution with a control character in it, and one
+/// learned from a header holds none. A needle's type does not say so, and one that spans lines is
+/// not finished with at the end of a line.
+fn what_is_held(mask: &ResponseMask) -> (usize, bool) {
+    let longest = mask.needles().map(|n| n.as_bytes().len()).max();
+    let spans_lines = |n: &SecretNeedle| memchr::memchr2(b'\r', b'\n', n.as_bytes()).is_some();
+    (
+        longest.map_or(0, usize::next_power_of_two),
+        !mask.needles().any(spans_lines),
+    )
 }
 
 /// How many bytes at the end of `window` [`pump_redacting`] keeps for the next read: the last
@@ -2577,8 +2583,11 @@ fn needle_prefix_suffix<'a>(
 /// Replace every occurrence of every needle in `buf` with an equal-length run of `*`, in place.
 /// Equal length is the invariant the streaming framing relies on; an empty or over-long needle is
 /// skipped (the empty needle is screened out at resolution, but guard here too).
-pub(crate) fn redact_in_place(buf: &mut [u8], needles: &[SecretNeedle]) {
-    mask_each(buf, needles.iter());
+pub(crate) fn redact_in_place<'a>(
+    buf: &mut [u8],
+    needles: impl IntoIterator<Item = &'a SecretNeedle>,
+) {
+    mask_each(buf, needles);
 }
 
 /// Replace every occurrence of every needle that masks the **operator's record** of an exchange

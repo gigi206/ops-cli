@@ -3247,8 +3247,9 @@ fn a_value_learned_on_two_services_masks_the_record_of_each() {
 
 /// A logged or parked path is masked with every value the launch has carried, as a capture is, not
 /// with the live set alone. What a cage can produce is a token it signed in with that newer learned
-/// tokens pushed out of the live set. A declared value a re-resolution replaced is one sbx issued
-/// and the cage never held; it is masked the same way, since the history holds it. Both shapes are
+/// tokens pushed out of the live set. A declared value is one sbx issued and the cage never held;
+/// replaced so often that the live set no longer keeps it either, it is masked the same way, since
+/// the history holds it. Both shapes are
 /// checked before the verdict.
 #[test]
 fn a_value_retired_from_the_live_set_is_still_masked_in_a_logged_path() {
@@ -3264,13 +3265,15 @@ fn a_value_retired_from_the_live_set_is_still_masked_in_a_logged_path() {
         credentials.observe("Authorization", &format!("Bearer {LEARNED}"), "api.test"),
         "the learned needle is the premise of this test"
     );
-    credentials.replace(CredentialSet {
-        injections: Vec::new(),
-        needles: vec![SecretNeedle::named(
-            "token",
-            b"declared-new-value-0123456789".to_vec(),
-        )],
-    });
+    for n in 0..=super::inject::RETIRED_MAX {
+        credentials.replace(CredentialSet {
+            injections: Vec::new(),
+            needles: vec![SecretNeedle::named(
+                "token",
+                format!("declared-new-value-{n}").into_bytes(),
+            )],
+        });
+    }
     let live = |value: &str| {
         credentials
             .snapshot()
@@ -3293,7 +3296,7 @@ fn a_value_retired_from_the_live_set_is_still_masked_in_a_logged_path() {
     }
     assert!(
         !live(DECLARED),
-        "the re-resolution retired the declared value"
+        "the re-resolutions pushed the declared value out"
     );
     let ctx = ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), EgressPolicy::default())
         .unwrap()
@@ -3675,7 +3678,7 @@ fn a_one_request_leg_states_its_own_close_over_an_upstream_that_offered_reuse() 
         &mut client,
         &down,
         None,
-        &[],
+        None,
         "GET",
         &ClientLeg::Close,
     )
@@ -3726,7 +3729,7 @@ fn a_status_line_without_a_readable_code_is_not_offered_for_another_request() {
             &mut client,
             &down,
             None,
-            &[],
+            None,
             "GET",
             &ClientLeg::MayReuse {
                 idle: Duration::from_secs(30),
@@ -3787,7 +3790,7 @@ fn a_response_head_carrying_a_control_byte_is_neither_framed_nor_offered_again()
             &mut client,
             &down,
             None,
-            &[],
+            None,
             "GET",
             &ClientLeg::MayReuse {
                 idle: Duration::from_secs(30),
@@ -3868,7 +3871,7 @@ fn every_relayed_head_is_counted_including_an_interim_one() {
             &mut client,
             &down,
             None,
-            &needles,
+            Some(&mut ResponseMask::against(&needles)),
             "GET",
             &ClientLeg::Close,
         )
@@ -3927,7 +3930,7 @@ fn an_upstream_that_only_sends_interim_heads_is_cut_off() {
         &mut client,
         &down,
         None,
-        &[],
+        None,
         "GET",
         &ClientLeg::Close,
     )
@@ -12419,7 +12422,7 @@ fn pump_redacting_masks_a_match_straddling_read_boundaries() {
         chunk: 1,
     };
     let mut out = Vec::new();
-    pump_redacting(&mut r, &mut out, &needles).unwrap();
+    pump_redacting(&mut r, &mut out, &mut ResponseMask::against(&needles)).unwrap();
     assert_eq!(
         out, b"xx******yy",
         "a secret split across reads is still masked, length preserved"
@@ -12450,7 +12453,7 @@ fn a_value_that_begins_another_does_not_hide_it() {
                 chunk,
             };
             let mut out = Vec::new();
-            pump_redacting(&mut r, &mut out, &needles).unwrap();
+            pump_redacting(&mut r, &mut out, &mut ResponseMask::against(&needles)).unwrap();
             assert_eq!(
                 String::from_utf8_lossy(&out),
                 masked,
@@ -12493,8 +12496,14 @@ fn an_interrupted_upstream_read_neither_ends_the_relay_nor_loses_a_byte() {
                     );
                     let mut out = Vec::new();
                     let down = Arc::new(AtomicU64::new(0));
+                    let mut mask = masks.then(|| ResponseMask::against(&needles));
                     let relayed = relay_response_body(
-                        &mut up, &mut out, &framing, &down, None, masks, &needles,
+                        &mut up,
+                        &mut out,
+                        &framing,
+                        &down,
+                        None,
+                        mask.as_mut(),
                     )
                     .unwrap_or_else(|e| {
                         panic!("an interrupted read ended the relay (framing {kind}): {e}")
@@ -12548,6 +12557,150 @@ impl Write for PerWrite {
     }
 }
 
+/// A state holding one declared credential for `upstream.test`, whose value is `value`.
+fn declared(value: &str) -> super::inject::CredentialSet {
+    super::inject::CredentialSet {
+        injections: vec![injection(
+            "upstream.test:*",
+            "Authorization",
+            &format!("Bearer {value}"),
+        )],
+        needles: vec![SecretNeedle::named("declared", value.as_bytes().to_vec())],
+    }
+}
+
+/// [`declared`], as the live state of a proxy.
+fn holding(value: &str) -> Arc<Credentials> {
+    let set = declared(value);
+    Arc::new(Credentials::new(
+        set.injections,
+        set.needles,
+        crate::sandbox::redact::MIN_LEN_DEFAULT,
+        Vec::new(),
+    ))
+}
+
+/// A credential's value is searched for once another has replaced it, and its successor as soon as
+/// it is installed. On every plane a request that began under the first has both masked in its
+/// answer, in the head and in the body; so has the next one, which began under the second; and a
+/// request carrying the first is refused still.
+///
+/// The successor is installed by the supervisor's resolver, so after the first request took its
+/// state and before its answer.
+#[test]
+fn a_replaced_value_is_masked_and_refused_still_and_its_successor_at_once() {
+    const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nX-Echo: declared-value-1, declared-value-2\r\n\
+        Content-Length: 34\r\nConnection: close\r\n\r\ndeclared-value-1, declared-value-2";
+    for way in [Way::Tunnel, Way::Absolute, Way::Clear] {
+        let (ports, upstream_ca) = match way {
+            Way::Clear => {
+                let port = || spawn_plain_upstream(ANSWER).0.port();
+                ([port(), port()], None)
+            }
+            _ => {
+                let (addr, ca, _) = spawn_keepalive_upstream(ANSWER);
+                ([addr.port(); 2], Some(ca))
+            }
+        };
+        let mut roots = RootCertStore::empty();
+        if let Some(ca) = upstream_ca {
+            roots.add(ca).unwrap();
+        }
+        let open = ports.map(|port| format!("http://upstream.test:{port}"));
+        let live = holding("declared-value-1");
+        let (installs, first) = (Arc::clone(&live), std::sync::atomic::AtomicBool::new(true));
+        let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+        let ca_der = proxy_ca.ca_cert_der();
+        let entries = ["upstream.test:*", &open[0], &open[1]];
+        let ctx = ProxyCtx::new(proxy_ca, policy(&entries))
+            .unwrap()
+            .with_upstream(Arc::new(client_tls(roots)))
+            .with_shared_credentials(Arc::clone(&live))
+            .with_resolver(Box::new(move |_| {
+                if first.swap(false, Ordering::SeqCst) {
+                    installs.replace(declared("declared-value-2"));
+                }
+                Ok(vec![IpAddr::from([127, 0, 0, 1])])
+            }));
+        let ctx = Arc::new(ctx);
+        let asks = |port: u16, carrying: &str| {
+            let request = format!(
+                "GET /echo HTTP/1.1\r\nHost: upstream.test:{port}\r\n{carrying}Connection: close\r\n\r\n"
+            );
+            way.asks(
+                Arc::clone(&ctx),
+                ca_der.clone(),
+                "upstream.test",
+                port,
+                request.as_bytes(),
+            )
+        };
+
+        let masked = format!("{0}, {0}", "*".repeat("declared-value-1".len()));
+        for (port, began) in ports.into_iter().zip(["the first", "the second"]) {
+            let answer = asks(port, "");
+            assert!(
+                answer.contains(&format!("X-Echo: {masked}\r\n")),
+                "{way:?}, a request begun under {began} value, its head: {answer:?}"
+            );
+            assert!(
+                answer.ends_with(&format!("\r\n\r\n{masked}")),
+                "{way:?}, a request begun under {began} value, its body: {answer:?}"
+            );
+        }
+        let answer = asks(ports[0], "X-Try: declared-value-1\r\n");
+        assert!(
+            answer.contains("outbound-secret"),
+            "{way:?}: the replaced value leaves the cage: {answer:?}"
+        );
+    }
+}
+
+/// A response that runs past a re-resolution is masked against the value it installs, from the next
+/// read on. The value is much longer than any searched for before it, and most of it comes in the
+/// read before its end, so what is held back between two reads has to follow.
+#[test]
+fn a_running_response_is_masked_against_a_value_declared_since() {
+    const LONGER: &str = "a-declared-value-that-is-much-longer-than-the-first";
+
+    /// A response whose second part comes once `live` has been given its next value.
+    struct Refreshed {
+        live: Arc<Credentials>,
+        parts: Events,
+    }
+    impl Read for Refreshed {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.parts.at == 1 {
+                self.live.replace(declared(LONGER));
+            }
+            self.parts.read(buf)
+        }
+    }
+
+    let live = holding("short-one");
+    let mut mask = ResponseMask::of(&live, &live.snapshot(), "upstream.test").unwrap();
+    let mut response = Refreshed {
+        live,
+        parts: Events {
+            parts: vec![
+                b"first: short-one; ".to_vec(),
+                format!("then: {}", &LONGER[..45]).into_bytes(),
+                format!("{}, short-one", &LONGER[45..]).into_bytes(),
+            ],
+            at: 0,
+        },
+    };
+    let mut out = Vec::new();
+    pump_redacting(&mut response, &mut out, &mut mask).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        format!(
+            "first: *********; then: {}, *********",
+            "*".repeat(LONGER.len())
+        )
+    );
+}
+
 /// A streaming response to a credential-injected host reaches the cage event by event, exactly as it
 /// would with no secret to mask.
 ///
@@ -12581,7 +12734,7 @@ fn a_streaming_response_is_not_held_back_by_the_secret_scan() {
             at: 0,
         },
         &mut relayed,
-        &[SecretNeedle::named("api_key", key.clone())],
+        &mut ResponseMask::against(&[SecretNeedle::named("api_key", key.clone())]),
     )
     .unwrap();
 
@@ -12592,7 +12745,7 @@ fn a_streaming_response_is_not_held_back_by_the_secret_scan() {
             at: 0,
         },
         &mut control,
-        &[],
+        &mut ResponseMask::against(&[]),
     )
     .unwrap();
 
@@ -12663,8 +12816,10 @@ fn the_pieces_a_masked_response_arrives_in_say_nothing_of_the_secrets() {
             &BodyFraming::ToEof,
             &Arc::new(AtomicU64::new(0)),
             None,
-            true,
-            &[SecretNeedle::named("token", secret.to_vec())],
+            Some(&mut ResponseMask::against(&[SecretNeedle::named(
+                "token",
+                secret.to_vec(),
+            )])),
         )
         .expect("the response is relayed");
         assert_eq!(
@@ -12718,7 +12873,7 @@ fn a_secret_is_masked_wherever_a_read_cuts_it() {
                     at: 0,
                 },
                 &mut out,
-                &[SecretNeedle::named("token", secret.to_vec())],
+                &mut ResponseMask::against(&[SecretNeedle::named("token", secret.to_vec())]),
             )
             .unwrap();
             assert_eq!(
@@ -12847,7 +13002,12 @@ fn a_response_cut_by_an_error_is_delivered_up_to_it_masked() {
     };
     let needles = [SecretNeedle::named("test-secret", b"SECRET".to_vec())];
     let (mut masked, mut plain) = (Vec::new(), Vec::new());
-    let ended = pump_redacting(&mut cut(), &mut masked, &needles).map_err(|e| e.kind());
+    let ended = pump_redacting(
+        &mut cut(),
+        &mut masked,
+        &mut ResponseMask::against(&needles),
+    )
+    .map_err(|e| e.kind());
     assert_eq!(ended, Err(io::ErrorKind::ConnectionReset));
     assert_eq!(masked, b"one line\nand ******, unended");
     pump_to_eof(&mut cut(), &mut plain).expect_err("the same error");
@@ -12863,7 +13023,7 @@ fn pump_redacting_passes_clean_bytes_through_unchanged() {
         chunk: 4,
     };
     let mut out = Vec::new();
-    pump_redacting(&mut r, &mut out, &needles).unwrap();
+    pump_redacting(&mut r, &mut out, &mut ResponseMask::against(&needles)).unwrap();
     assert_eq!(
         out, b"nothing to see here",
         "a stream without a secret is untouched"

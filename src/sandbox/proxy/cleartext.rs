@@ -62,7 +62,8 @@ pub(super) fn handle_cleartext(
     // decides two things that must agree: whether the response is scanned for a reflected
     // credential, and whether the request asks for a response the scan can read at all
     // (`Accept-Encoding: identity`).
-    let masks_reflection = creds.masks_reflection_for(&host);
+    let mut mask = ResponseMask::of(&ctx.credentials, &creds, &host);
+    let masks_reflection = mask.is_some();
 
     // 5. The verdict — cleartext is strictly opt-in, so only an explicit `http://` allow rule permits
     //    it (`explain_clear` never consults the default action or parks; deny wins layer-agnostically).
@@ -299,11 +300,6 @@ pub(super) fn handle_cleartext(
     //    host no injection targets, so that host reflecting it back is not masked. Masking every
     //    host's response instead would scan every body of every allowed request, which is the cost
     //    the scoping decision exists to avoid.
-    let head_masking: &[SecretNeedle] = if masks_reflection {
-        &creds.needles
-    } else {
-        &[]
-    };
     let mut up_br = BufReader::new(upstream);
     let RelayedHead {
         head: resp_head,
@@ -315,7 +311,7 @@ pub(super) fn handle_cleartext(
         &mut client,
         &flow.down,
         capture.as_ref(),
-        head_masking,
+        mask.as_mut(),
         method,
         // One request per connection on this plane, so the client is told `close` in sbx's own
         // words rather than in whatever the upstream chose to answer.
@@ -358,8 +354,7 @@ pub(super) fn handle_cleartext(
         &framing,
         &flow.down,
         capture.as_ref(),
-        masks_reflection,
-        &creds.needles,
+        mask.as_mut(),
     )?;
     Ok(())
 }

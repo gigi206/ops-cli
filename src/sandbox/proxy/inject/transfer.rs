@@ -233,6 +233,7 @@ struct NeedleWire {
     bytes: Vec<u8>,
     observed: bool,
     dest: Option<Vec<String>>,
+    retired: bool,
 }
 
 impl SetWire {
@@ -436,12 +437,14 @@ impl NeedleWire {
             fail: _,
             observed,
             dest,
+            retired,
         } = needle;
         NeedleWire {
             name: name.clone(),
             bytes: bytes.clone(),
             observed: *observed,
             dest: dest.clone(),
+            retired: *retired,
         }
     }
 
@@ -451,10 +454,12 @@ impl NeedleWire {
             bytes,
             observed,
             dest,
+            retired,
         } = self;
         SecretNeedle {
             observed,
             dest,
+            retired,
             ..SecretNeedle::named(name, bytes)
         }
     }
@@ -548,6 +553,7 @@ mod tests {
             ],
             needles: vec![
                 SecretNeedle::named("declared", b"fixed-secret-value".to_vec()),
+                SecretNeedle::named("declared", b"the-value-before-it".to_vec()).into_retired(),
                 SecretNeedle::learned(
                     "observed:authorization",
                     b"an-app-own-token-value".to_vec(),
@@ -635,10 +641,11 @@ mod tests {
             fail,
             observed,
             dest,
+            retired,
         } = a;
         assert_eq!(
-            (name, bytes, observed, dest),
-            (&b.name, &b.bytes, &b.observed, &b.dest)
+            (name, bytes, observed, dest, retired),
+            (&b.name, &b.bytes, &b.observed, &b.dest, &b.retired)
         );
         assert_eq!(fail, &b.fail, "the failure table is rebuilt from the value");
         assert_eq!(finder.needle(), b.finder.needle(), "and so is the searcher");

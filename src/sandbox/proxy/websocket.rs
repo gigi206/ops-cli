@@ -259,12 +259,12 @@ fn refuse_upgrade(
 /// declined upgrade is captured like any other response (head and body); an accepted one is captured
 /// up to and including the `101` and filed there — see the `101` branch for why it cannot wait.
 ///
-/// `redactions` is the response-side reflection backstop, non-empty only for a host an injection
-/// targets — the same set [`relay_response_head`] applies to every other relayed head. Both
+/// `mask` is the response-side reflection backstop, given only for a host an injection
+/// targets — the same one [`relay_response_head`] applies to every other relayed head. Both
 /// handshake answers pass through it, because an upstream that echoes the injected credential in a
 /// header of its own does so as readily here as anywhere else. It reaches no further than the heads:
 /// the frames past a `101` are a byte-exact pipe by design, and this function's own contract. When
-/// it is non-empty the handshake is forwarded asking for [`IDENTITY_ENCODINGS`], so a declined
+/// it is given the handshake is forwarded asking for [`IDENTITY_ENCODINGS`], so a declined
 /// upgrade's body reaches the mask uncompressed — the invariant every other plane keeps.
 ///
 /// `port` and `target` are the exchange's own, carried in for one purpose: naming the `error` line
@@ -275,7 +275,7 @@ pub(super) fn relay_upgrade(
     mut upstream: UpstreamTls,
     inner: &Head,
     injected: &[(String, String)],
-    redactions: &[SecretNeedle],
+    mut mask: Option<ResponseMask>,
     ctx: &ProxyCtx,
     port: u16,
     target: &str,
@@ -286,10 +286,10 @@ pub(super) fn relay_upgrade(
     down: Arc<AtomicU64>,
 ) -> io::Result<()> {
     // Forward the handshake with its upgrade headers preserved (a handshake carries no body). A
-    // non-empty `redactions` is the one question the caller already asked — this exchange's response
+    // `mask` is the one question the caller already asked — this exchange's response
     // will be scanned — so the handshake goes up asking for `identity`, or the scan below would run
     // over bytes it cannot read.
-    let handshake = reserialize_upgrade(inner, injected, !redactions.is_empty());
+    let handshake = reserialize_upgrade(inner, injected, mask.is_some());
     upstream.write_all(&handshake)?;
     up.fetch_add(handshake.len() as u64, Ordering::Relaxed);
     upstream.flush().ok();
@@ -346,7 +346,7 @@ pub(super) fn relay_upgrade(
                         target,
                     );
                 }
-                write_head_to_client(head, br.get_mut(), &down, redactions)?;
+                write_head_to_client(head, br.get_mut(), &down, mask.as_mut())?;
                 br.get_mut().flush()?;
             }
             _ => break head,
@@ -412,7 +412,7 @@ pub(super) fn relay_upgrade(
             force_close_in_head(&resp_head),
             br.get_mut(),
             &down,
-            redactions,
+            mask.as_mut(),
         )?;
         // Capture the head, then tee the body like any other response. The guard files when this
         // handler returns.
@@ -429,10 +429,9 @@ pub(super) fn relay_upgrade(
         let mut body = tee_response(counted, capture);
         // Teed ahead of the masking, as on every other plane: the capture masks its own buffers at
         // filing time, so what is stored is masked either way.
-        if redactions.is_empty() {
-            pump_to_eof(&mut body, br.get_mut())?;
-        } else {
-            pump_redacting(&mut body, br.get_mut(), redactions)?;
+        match &mut mask {
+            Some(mask) => pump_redacting(&mut body, br.get_mut(), mask)?,
+            None => pump_to_eof(&mut body, br.get_mut())?,
         }
         finish_tls(br.get_mut());
         return Ok(());
@@ -447,7 +446,7 @@ pub(super) fn relay_upgrade(
     // stand — rewriting the `Connection: Upgrade` out of it would undo the switch the two peers just
     // agreed — but it is masked like any other head sbx relays. The masking is equal-length, so what
     // the client parses is the head the upstream sent.
-    write_head_to_client(resp_head.clone(), br.get_mut(), &down, redactions)?;
+    write_head_to_client(resp_head.clone(), br.get_mut(), &down, mask.as_mut())?;
     br.get_mut().flush()?;
     // Capture the handshake and file it here rather than letting the guard file on return: a
     // WebSocket tunnel can stay open for hours and the log event carries exactly one amendment, so a

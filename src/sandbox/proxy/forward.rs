@@ -115,7 +115,8 @@ pub(super) fn handle_https_forward(
     // Asked once for the exchange, like the tunneled plane. It decides two things that must agree:
     // whether the response is scanned for a reflected credential, and whether the request asks for a
     // response the scan can read at all (`Accept-Encoding: identity`).
-    let masks_reflection = creds.masks_reflection_for(&host);
+    let mut mask = ResponseMask::of(&ctx.credentials, &creds, &host);
+    let masks_reflection = mask.is_some();
 
     // 5. The verdict — the SAME `https` decision a `CONNECT` to this host gets ([`decide_https`]):
     //    same rules, same denial shapes, same parking for an undecided host. Only the answer differs,
@@ -639,11 +640,6 @@ pub(super) fn handle_https_forward(
     //     A reflected secret is masked only for a response from an injection-target host, by the
     //     same question the tunneled plane asks (`CredentialSet::masks_reflection_for`); it is
     //     decided before the head is read, because the masking covers the head as much as the body.
-    let head_masking: &[SecretNeedle] = if masks_reflection {
-        &creds.needles
-    } else {
-        &[]
-    };
     let mut up_br = BufReader::new(&mut upstream);
     let RelayedHead {
         head: resp_head,
@@ -655,7 +651,7 @@ pub(super) fn handle_https_forward(
         &mut client,
         &flow.down,
         capture.as_ref(),
-        head_masking,
+        mask.as_mut(),
         method,
         // This plane's client leg is the proxy's own listening socket, spoken in cleartext and
         // served one request at a time — there is nothing on it to keep alive, whatever the
@@ -692,8 +688,7 @@ pub(super) fn handle_https_forward(
         &framing,
         &flow.down,
         capture.as_ref(),
-        masks_reflection,
-        &creds.needles,
+        mask.as_mut(),
     )?;
     drop(up_br);
     // 11. Whether this connection may carry another request — the same three answers as the tunneled

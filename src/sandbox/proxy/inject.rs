@@ -581,6 +581,9 @@ pub(crate) struct SecretNeedle {
     /// stays correct: the cage never holds a declared value in the first place, so its appearance
     /// anywhere — destination included — is a leak.
     dest: Option<Vec<String>>,
+    /// Whether a **declared** value has been replaced by a re-resolution. Nothing injects it any
+    /// more, and it is searched for as before: see [`RETIRED_MAX`].
+    retired: bool,
 }
 
 impl SecretNeedle {
@@ -599,6 +602,7 @@ impl SecretNeedle {
             fail,
             observed: false,
             dest: None,
+            retired: false,
         }
     }
 
@@ -647,6 +651,19 @@ impl SecretNeedle {
     /// Whether this needle was learned from traffic rather than declared.
     pub(crate) fn is_observed(&self) -> bool {
         self.observed
+    }
+
+    /// Whether this needle is a declaration's value that a re-resolution has since replaced.
+    fn is_retired(&self) -> bool {
+        self.retired
+    }
+
+    /// This needle, once the declaration it came from has another value.
+    fn into_retired(self) -> Self {
+        Self {
+            retired: true,
+            ..self
+        }
     }
 
     /// Whether the outbound tripwire scans for this needle on a request bound for `host`.
@@ -782,6 +799,9 @@ impl fmt::Debug for SecretNeedle {
 /// the *same* resolved plaintexts — a needle set that does not match the values being injected is
 /// worse than none, since the stale value stays tripwired while the live one crosses unwatched.
 /// Holding them together makes that pairing structural instead of a rule someone must remember.
+///
+/// The needles say more than the injections do in one way: once [`Credentials::replace`] has
+/// installed the set, they hold the values it replaced as well, up to [`RETIRED_MAX`] of them.
 pub(crate) struct CredentialSet {
     pub(crate) injections: Vec<HeaderInjection>,
     pub(crate) needles: Vec<SecretNeedle>,
@@ -826,6 +846,87 @@ impl CredentialSet {
                 .injections
                 .iter()
                 .any(|inj| super::names_exact_host(host, Some(&inj.rule)))
+    }
+}
+
+/// What one response is masked against, from its head to its last byte: the values its exchange
+/// began under, and every declared one installed since.
+///
+/// A response can stream for hours past the refresh that replaced a credential, and the host it
+/// comes from is sent the new value by every request after it. It reflects that one as readily as
+/// the one this exchange carried, so the set is read again as the response goes
+/// ([`Self::catch_up`]) rather than once at its head.
+///
+/// It only grows. A value the response is already searched for may be half read when the set in
+/// force lets go of it, and the half still to come would cross unmasked.
+pub(crate) struct ResponseMask {
+    live: std::sync::Arc<Credentials>,
+    began: std::sync::Arc<CredentialSet>,
+    /// The set last read, held so that another cannot be found at its address.
+    seen: std::sync::Arc<CredentialSet>,
+    since: Vec<SecretNeedle>,
+}
+
+impl ResponseMask {
+    /// The mask of a response from `host` to an exchange that `began` under one set of `live`, or
+    /// `None` where such a response is relayed as it comes
+    /// ([`CredentialSet::masks_reflection_for`]).
+    pub(crate) fn of(
+        live: &std::sync::Arc<Credentials>,
+        began: &std::sync::Arc<CredentialSet>,
+        host: &str,
+    ) -> Option<Self> {
+        began.masks_reflection_for(host).then(|| Self {
+            live: live.clone(),
+            began: began.clone(),
+            seen: began.clone(),
+            since: Vec::new(),
+        })
+    }
+
+    /// A mask of `needles` alone, for a test of the relay itself.
+    #[cfg(test)]
+    pub(crate) fn against(needles: &[SecretNeedle]) -> Self {
+        let live = std::sync::Arc::new(Credentials::new(
+            Vec::new(),
+            needles.to_vec(),
+            crate::sandbox::redact::MIN_LEN_DEFAULT,
+            Vec::new(),
+        ));
+        let began = live.snapshot();
+        Self {
+            live,
+            seen: began.clone(),
+            began,
+            since: Vec::new(),
+        }
+    }
+
+    /// Take in the declared values installed since the last call, and tell whether there are any.
+    /// Asked after a read and before it is searched, so that a value is known by the time the host
+    /// can have sent it back. An unchanged set costs one pointer comparison.
+    ///
+    /// A value the cage has sent for itself since is not taken: it holds that one already, and it
+    /// can send as many as it likes, each of which would be searched for until the response ends.
+    /// A declared value is replaced once in [`MIN_REFRESH_GAP`] at the most.
+    pub(crate) fn catch_up(&mut self) -> bool {
+        let latest = self.live.snapshot();
+        if std::sync::Arc::ptr_eq(&latest, &self.seen) {
+            return false;
+        }
+        let held = self.since.len();
+        for needle in latest.needles.iter().filter(|n| !n.is_observed()) {
+            if !self.needles().any(|n| n.as_bytes() == needle.as_bytes()) {
+                self.since.push(needle.clone());
+            }
+        }
+        self.seen = latest;
+        self.since.len() > held
+    }
+
+    /// The values to mask.
+    pub(crate) fn needles(&self) -> impl Iterator<Item = &SecretNeedle> + Clone {
+        self.began.needles.iter().chain(&self.since)
     }
 }
 
@@ -987,14 +1088,20 @@ impl Credentials {
         // un-tripwired on the way out, unmasked on the way back, and unmasked in the capture. It is
         // carried across, minus anything the new declared set already covers.
         let mut needles = set.needles;
-        let learned: Vec<SecretNeedle> = current
+        let (learned, declared): (Vec<SecretNeedle>, Vec<SecretNeedle>) = current
             .needles
             .iter()
-            .filter(|n| n.is_observed())
             .filter(|n| !needles.iter().any(|kept| kept.as_bytes() == n.as_bytes()))
             .cloned()
-            .collect();
+            .partition(SecretNeedle::is_observed);
+        // The declared values this set replaces are kept beside it, the newest last. Those replaced
+        // before them make room first, and one that is in force again is not among them.
+        let (mut retired, replaced): (Vec<SecretNeedle>, Vec<SecretNeedle>) =
+            declared.into_iter().partition(SecretNeedle::is_retired);
+        retired.extend(replaced.into_iter().map(SecretNeedle::into_retired));
+        retired.drain(..retired.len().saturating_sub(RETIRED_MAX));
         needles.extend(learned);
+        needles.extend(retired);
         self.record_masking(&needles);
         *current = std::sync::Arc::new(CredentialSet {
             injections: set.injections,
@@ -1121,6 +1228,19 @@ impl Credentials {
         kept
     }
 }
+
+/// How many declared values [`Credentials::replace`] goes on searching requests and responses for
+/// once they have been replaced.
+///
+/// A value stops being sent when another takes its place, and nothing else about it changes. The
+/// service it is for may honour it until it expires, a host that kept it may return it later, and
+/// the cage may hold it from there. What was refused on the way out and masked on the way in is
+/// therefore refused and masked still.
+///
+/// Far fewer than [`NEEDLE_HISTORY_MAX`], which bounds what a record is masked with once the
+/// exchange is over: each of these is searched for in every request head and in every read of a
+/// response from an injected host, while they are relayed.
+pub(crate) const RETIRED_MAX: usize = 32;
 
 /// How many needle values [`Credentials::masking_needles`] keeps: the live ones plus the retired
 /// ones. A ceiling rather than an unbounded union because every needle is scanned over every
@@ -1845,9 +1965,8 @@ mod tests {
     /// way back, and the capture stopped masking it at filing. One `401` from any host carrying a
     /// refreshable declared credential was enough to trigger it.
     ///
-    /// The *previous* declared value leaves the live set the moment the new one lands, so it is no
-    /// longer scanned for on the wire. A traffic capture filed afterwards is still masked against
-    /// it, through [`Credentials::masking_needles`].
+    /// The *previous* declared value is no longer injected once the new one lands, and it is still
+    /// searched for, as [`RETIRED_MAX`] says.
     #[test]
     fn a_learned_credential_survives_a_re_resolution_and_a_declared_one_is_replaced() {
         let creds = default_creds(
@@ -1894,11 +2013,12 @@ mod tests {
             values.contains(&b"declared-value-v2".to_vec()),
             "the re-resolved declared value is in force"
         );
-        assert!(
-            !values.contains(&b"declared-value-v1".to_vec()),
-            "and it replaced the value it re-resolved, rather than piling up beside it"
+        assert_eq!(
+            retired(&creds),
+            ["declared-value-v1"],
+            "and the one it replaced is known for what it is"
         );
-        assert_eq!(values.len(), 2);
+        assert_eq!(values.len(), 3);
 
         // A second re-resolution does not duplicate what it carried across.
         creds.replace(CredentialSet {
@@ -1908,7 +2028,8 @@ mod tests {
                 b"declared-value-v3".to_vec(),
             )],
         });
-        assert_eq!(creds.snapshot().needles.len(), 2, "carried once, not twice");
+        assert_eq!(creds.snapshot().needles.len(), 4, "carried once, not twice");
+        assert_eq!(retired(&creds), ["declared-value-v1", "declared-value-v2"]);
 
         // ...and a re-resolution that happens to produce the same bytes as a learned needle keeps
         // one of them, not two scanning for the same value.
@@ -1919,7 +2040,108 @@ mod tests {
                 b"app-own-token-abcdefgh".to_vec(),
             )],
         });
-        assert_eq!(creds.snapshot().needles.len(), 1);
+        let set = creds.snapshot();
+        let own = set
+            .needles
+            .iter()
+            .filter(|n| n.as_bytes() == b"app-own-token-abcdefgh");
+        assert_eq!(own.count(), 1);
+    }
+
+    /// The replaced values `creds` still searches for, the oldest first.
+    fn retired(creds: &Credentials) -> Vec<String> {
+        creds
+            .snapshot()
+            .needles
+            .iter()
+            .filter(|n| n.is_retired())
+            .map(|n| String::from_utf8(n.as_bytes().to_vec()).unwrap())
+            .collect()
+    }
+
+    /// Install `values` as the whole declared state of `creds`.
+    fn re_resolved(creds: &Credentials, values: &[&str]) {
+        creds.replace(CredentialSet {
+            injections: Vec::new(),
+            needles: values
+                .iter()
+                .map(|value| SecretNeedle::named("declared", value.as_bytes().to_vec()))
+                .collect(),
+        });
+    }
+
+    /// The replaced values a state goes on searching for are the newest, whatever number of times
+    /// a credential is replaced, and one that comes back into force is no longer one of them.
+    #[test]
+    fn the_newest_replaced_values_are_kept_and_one_in_force_again_is_not_among_them() {
+        let creds = default_creds(Vec::new(), Vec::new());
+        let value = |n: usize| format!("declared-value-{n}");
+        for n in 0..=RETIRED_MAX + 1 {
+            re_resolved(&creds, &["static-value", &value(n)]);
+        }
+        let newest: Vec<String> = (1..=RETIRED_MAX).map(value).collect();
+        assert_eq!(retired(&creds), newest);
+
+        re_resolved(&creds, &["static-value", &value(1)]);
+        let mut left: Vec<String> = (2..=RETIRED_MAX + 1).map(value).collect();
+        assert_eq!(retired(&creds), left);
+
+        re_resolved(&creds, &["static-value", "another-value"]);
+        left.remove(0);
+        left.push(value(1));
+        assert_eq!(retired(&creds), left, "replaced again, it is the newest");
+    }
+
+    /// What a response is masked against grows with the declared values installed while it runs,
+    /// and never shrinks: neither when more of them come than a state keeps, nor when the value a
+    /// cage sent for itself is pushed out. What the cage sends for itself meanwhile is not taken
+    /// in.
+    #[test]
+    fn a_response_mask_takes_in_what_is_declared_since_and_lets_go_of_nothing() {
+        let creds = std::sync::Arc::new(default_creds(
+            vec![HeaderInjection::fixed(
+                crate::allowlist::classify("api.example.com").unwrap(),
+                "authorization".to_string(),
+                "Bearer declared-value-0".to_string(),
+            )],
+            vec![SecretNeedle::named(
+                "declared",
+                b"declared-value-0".to_vec(),
+            )],
+        ));
+        assert!(creds.observe("authorization", "Bearer first-own-token-000", "own.test"));
+        let began = creds.snapshot();
+        assert!(ResponseMask::of(&creds, &began, "other.test").is_none());
+        let mut mask = ResponseMask::of(&creds, &began, "api.example.com").unwrap();
+        let shown = |mask: &ResponseMask| -> Vec<String> {
+            mask.needles()
+                .map(|n| String::from_utf8(n.as_bytes().to_vec()).unwrap())
+                .collect()
+        };
+        let mut expected = vec![
+            "declared-value-0".to_string(),
+            "first-own-token-000".to_string(),
+        ];
+        assert!(!mask.catch_up(), "nothing was installed");
+        assert_eq!(shown(&mask), expected);
+
+        for n in 0..=OBSERVE_MAX {
+            let own = format!("Bearer later-own-token-{n:03}");
+            assert!(creds.observe("authorization", &own, "own.test"));
+        }
+        assert!(!mask.catch_up(), "none of these was declared");
+        assert!(
+            std::sync::Arc::ptr_eq(&mask.seen, &creds.snapshot()),
+            "the set read is known again, so that it is not gone through at every read"
+        );
+        for n in 1..=RETIRED_MAX + 2 {
+            let value = format!("declared-value-{n}");
+            re_resolved(&creds, &[&value]);
+            assert!(mask.catch_up(), "{value} is taken in");
+            expected.push(value);
+        }
+        assert!(!mask.catch_up(), "and taken in once");
+        assert_eq!(shown(&mask), expected);
     }
 
     // The formed header value carries the plaintext secret, so its `Debug` must never leak it — the
@@ -2220,7 +2442,7 @@ mod tests {
             std::mem::take(&mut *self.asked.lock().unwrap())
         }
 
-        /// The values in force, which are the ones watched for.
+        /// The values in force, which are the ones watched for beside those they replaced.
         fn in_force(&self) -> Vec<String> {
             let set = self.creds.snapshot();
             let values: Vec<_> = set
@@ -2231,6 +2453,7 @@ mod tests {
             let watched: Vec<_> = set
                 .needles
                 .iter()
+                .filter(|n| !n.is_retired())
                 .map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned())
                 .collect();
             assert_eq!(values, watched, "what is injected is what is watched for");
