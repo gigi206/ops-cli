@@ -472,7 +472,8 @@ fn task_list(args: &[OsString]) -> ExitCode {
     }
     if table.missing {
         diag::warn(
-            "an operation with MISSING TOOLS will fail at exec — the tool pool does not hold them",
+            "an operation with MISSING TOOLS is refused or fails at exec — the tool pool lacks one \
+             that it declares",
         );
     }
     ExitCode::SUCCESS

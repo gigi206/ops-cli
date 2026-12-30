@@ -1233,8 +1233,9 @@ pub(super) const PAGES: &[Page] = &[
             guessing which session to *run* in would use the wrong credential.\n\
             \n\
             A `MISSING TOOLS` column marks an operation whose declared `packages` are not in the tool\n\
-            pool. The pool is filled best-effort at launch, so that operation will fail at exec —\n\
-            this is where it shows before you invoke it.\n\
+            pool as declared. The pool is filled best-effort at launch: that operation is refused when\n\
+            the pool holds another version of the tool and fails at exec otherwise, and this is where\n\
+            it shows before you invoke it.\n\
             \n\
             A `DECLARED IN` column says which config holds each operation's `[task.<name>]` block —\n\
             `global`, `project`, `app:<name>` or `bundle:<name>`, the same `kind:name` spelling\n\

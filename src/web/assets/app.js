@@ -3667,7 +3667,7 @@ function drawTasks() {
       try {
         const task = await call("task", { ...about, task: name });
         inside.replaceChildren(...[
-          missing && h("div", { class: "notice" }, h("p", {}, "It fails until the tools it needs are installed: ", h("code", {}, missing), ".")),
+          missing && h("div", { class: "notice" }, h("p", {}, "It fails until the tools it needs are installed as it declares them: ", h("code", {}, missing), ".")),
           drawTaskFacts(task),
           drawTaskForm(about, name, task, ran),
         ].filter(Boolean));

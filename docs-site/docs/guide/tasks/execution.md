@@ -279,8 +279,12 @@ What sbx does with it:
 
 A version is honoured as declared: `mise:node@22` uses that version, a bare `mise:node` takes what
 mise resolved for it. Changing the declared version re-pins the pool even when the old install is
-still on disk, so what runs is always what the declaration says. A tool whose runtime is another tool
-(an `npm:` CLI needs node) means declaring both: the pool holds what you ask for, nothing implicit.
+still on disk. An invocation is
+[refused](../reference/exit-codes#a-refused-operation-exits-125) when the pool holds a tool of the
+task at another version, or with other options: another task asks for it that way, or another launch
+of the project filled the pool since. So what runs is always what the declaration says. A tool whose
+runtime is another tool (an `npm:` CLI needs node) means declaring both: the pool holds what you ask
+for, nothing implicit.
 
 The project's own mise files are not the task's to read. The project is the task cage's working
 directory, so the cage names it to mise as ignored (`MISE_IGNORED_CONFIG_PATHS`): neither a pool
@@ -308,7 +312,8 @@ Three things to know:
   project a global app launches in.
 - **It is filled best-effort.** A tool that will not install warns at launch and does not abort the
   session, one task's missing tool should not take the agent down with it. `sbx task list` then
-  flags that task with `missing-tools=…`, and invoking it fails with a plain "not found".
+  flags that task with `missing-tools=…`, and a command the pool does not hold fails with a plain
+  "not found".
 - **The pool is shared by the config's tasks**, even though `packages` is declared per task: the
   field scopes what goes on a task's `PATH`, not what exists on disk. Every task is trusted config,
   so this is a scoping convenience, not a boundary.

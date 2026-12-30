@@ -135,8 +135,9 @@ nothing running, and the listing still exits
 
 A column that reads the same on every line is not information: it is the noise that makes a listing
 unreadable. `MISSING TOOLS` appears when an operation declares
-[`packages`](../tasks/execution#the-task-tool-pool) the pool does not hold: that operation will
-fail at exec, and the pool is filled best-effort, so this is where you find out before invoking it.
+[`packages`](../tasks/execution#the-task-tool-pool) the pool does not hold as declared: that
+operation is refused when the pool holds another version of the tool, and fails at exec otherwise.
+The pool is filled best-effort, so this is where you find out before invoking it.
 
 What a declaration chose is written as text, here as in [`secrets`](#secrets) and [`show`](#show):
 a control character, or a character that reorders a line, in a tool token, a destination path or a

@@ -160,11 +160,15 @@ pub(crate) struct PoolBins {
     /// install directories.
     pub(crate) bins: Vec<PathBuf>,
     /// Declared tokens with no matching install — reported, never silently skipped, so a caller
-    /// learns the task will fail before invoking it.
+    /// learns the task will be refused, or fail, before invoking it.
     pub(crate) missing: Vec<String>,
     /// Those of [`missing`](Self::missing) that are installed as asked and that mise's config does
     /// not record, so no shim runs them.
     unrecorded: Vec<String>,
+    /// Those of [`missing`](Self::missing) the pool records as something else, each with what it
+    /// records: another version of the tool, or other options. The tool's shim runs that one, and
+    /// the shims directory holds it whichever token put it on a `PATH`.
+    pub(crate) other: Vec<(String, String)>,
 }
 
 /// The in-cage directory a task's `PATH` gets: **mise's shims**, not the install directories.
@@ -188,6 +192,22 @@ fn shims_incage() -> PathBuf {
 struct Recorded {
     spec: String,
     options: std::collections::BTreeMap<String, String>,
+}
+
+impl Recorded {
+    /// The token that asks for this entry of the tool filed under `key`.
+    fn token(&self, key: &str) -> String {
+        let options: Vec<String> = self
+            .options
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        let options = match options.is_empty() {
+            true => String::new(),
+            false => format!("[{}]", options.join(",")),
+        };
+        format!("{key}{options}@{}", self.spec)
+    }
 }
 
 /// What the pool's global config records for each tool, by the key mise files it under —
@@ -387,13 +407,15 @@ pub(crate) fn bins_for(pool: &Path, tokens: &[String]) -> PoolBins {
             .iter()
             .find(|t| t.is(&request.key))
             .is_some_and(|t| realizes(t, request.version.as_deref()));
-        let pinned = recorded
-            .get(&request.key)
-            .is_some_and(|entry| request.recorded_in(entry));
+        let entry = recorded.get(&request.key);
+        let pinned = entry.is_some_and(|entry| request.recorded_in(entry));
         if realized && pinned {
             satisfied = true;
         } else {
             out.missing.push(token.clone());
+            if let Some(entry) = entry.filter(|_| !pinned) {
+                out.other.push((token.clone(), entry.token(&request.key)));
+            }
             if realized {
                 out.unrecorded.push(token.clone());
             }
@@ -460,8 +482,7 @@ pub(crate) fn ensure(
         crate::diag::warn(&format!(
             "the task tool pool holds one version and one set of options per tool, so \
              `{dropped}` cannot be installed beside `{kept}` — the pool is filled for `{kept}`, \
-             and every task declaring `{dropped}` will fail to find it until the declarations \
-             agree"
+             and a task declaring `{dropped}` is refused until the declarations agree"
         ));
     }
     let missing = bins_for(pool, &fillable).missing;
@@ -1041,6 +1062,54 @@ mod tests {
             bins_for(&pool, &["ripgrep".to_string()]).bins,
             vec![PathBuf::from("/opt/sbx/task-mise/shims")]
         );
+    }
+
+    /// The shims directory holds every tool of the pool, so a tool the pool records at another
+    /// version, or with other options, is told apart from one it does not hold: another token of
+    /// the same declaration puts that directory on the `PATH`, and the shim there runs what is
+    /// recorded.
+    #[test]
+    fn a_tool_the_pool_holds_as_something_else_is_told_from_one_it_does_not_hold() {
+        let base = TmpDir::new();
+        let pool = base.join("task-mise");
+        for (munged, version) in [("node", "24.4.1"), ("gh", "2.62.0"), ("tool", "1.0.0")] {
+            realize(&pool, munged, None, &[version]);
+        }
+        std::fs::write(
+            pool.join("config/config.toml"),
+            "[tools]\nnode = \"24\"\ngh = \"latest\"\nabsent = \"3\"\n\
+             \"ubi:owner/tool\" = { version = \"1.0.0\", exe = \"a\", matching = \"musl\" }\n",
+        )
+        .unwrap();
+        let held = |tokens: &[&str]| {
+            let tokens: Vec<String> = tokens.iter().map(|t| t.to_string()).collect();
+            bins_for(&pool, &tokens)
+        };
+        let other = |token: &str, held: &str| (token.to_string(), held.to_string());
+
+        let mixed = held(&["node@22", "gh"]);
+        assert_eq!(
+            mixed.bins,
+            [shims_incage()],
+            "`gh` puts the shims on the `PATH`"
+        );
+        assert_eq!(mixed.missing, ["node@22"]);
+        assert_eq!(mixed.other, [other("node@22", "node@24")]);
+        assert_eq!(
+            held(&["node", "ubi:owner/tool[exe=b]@1.0.0"]).other,
+            [
+                other("node", "node@24"),
+                other(
+                    "ubi:owner/tool[exe=b]@1.0.0",
+                    "ubi:owner/tool[exe=a,matching=musl]@1.0.0"
+                )
+            ],
+            "with no other tool to put the shims there as well"
+        );
+        // Not held, or recorded as asked and not installed: nothing else answers in its place.
+        for alone in ["jq@1.7", "absent@3", "node@24", "gh"] {
+            assert_eq!(held(&[alone]).other, [], "{alone}");
+        }
     }
 
     /// A version is honoured as declared: an explicit one the pool lacks is *missing*, never quietly

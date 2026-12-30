@@ -949,6 +949,68 @@ fn engine_with_pool(pool: &Path, tasks: Vec<TaskSpec>) -> TaskEngine {
     }
 }
 
+/// A task runs the tools it declares or none: one the pool records at another version refuses the
+/// invocation, which names both, even where another tool of the task is held as declared. A tool
+/// the pool does not hold at all is left for the command not to find.
+#[test]
+fn a_task_whose_tool_the_pool_holds_at_another_version_is_refused() {
+    let base = crate::testutil::TmpDir::new();
+    let pool = base.join("task-mise");
+    for install in ["node/24.4.1", "gh/2.62.0"] {
+        std::fs::create_dir_all(pool.join("installs").join(install)).unwrap();
+    }
+    std::fs::create_dir_all(pool.join("config")).unwrap();
+    let record = |node: &str| {
+        let recorded = format!("[tools]\nnode = \"{node}\"\ngh = \"latest\"\n");
+        std::fs::write(pool.join("config/config.toml"), recorded).unwrap();
+    };
+    record("24");
+    let mut declared = task();
+    declared.name = "report".into();
+    declared.cmd = vec!["gh".into()];
+    declared.params = Vec::new();
+    let with = |packages: &[&str]| {
+        let packages = packages.iter().map(|p| p.to_string()).collect();
+        let tasks = vec![TaskSpec {
+            packages,
+            ..declared.clone()
+        }];
+        let engine = engine_with_pool(&pool, tasks);
+        let nothing = BTreeMap::new();
+        let admitted = engine.admit("report", &nothing, &nothing, 7, false);
+        admitted.map(|admitted| {
+            let path = admitted.cage_env.iter().rfind(|(name, _)| name == "PATH");
+            path.unwrap().1.contains("/task-mise/shims")
+        })
+    };
+    for packages in [&["node@22", "gh"][..], &["node@22"]] {
+        let refused = with(packages).unwrap_err();
+        assert!(matches!(refused, TaskError::Refused(_)), "{refused}");
+        assert_eq!(
+            refused.to_string(),
+            "task `report`: the project's task tool pool was filled for another declaration of \
+             `node@22` (it holds `node@24`)"
+        );
+    }
+    assert!(
+        with(&["node@24", "gh"]).unwrap(),
+        "both are held as declared"
+    );
+    assert!(
+        with(&["jq", "gh"]).unwrap(),
+        "`jq` is not found in the shims"
+    );
+    assert!(!with(&["jq"]).unwrap());
+
+    // The install cage wrote what the pool records, which stays inside its quotation marks.
+    record("24`).\\nid 9");
+    let refused = with(&["node@22"]).unwrap_err().to_string();
+    assert!(
+        refused.ends_with("(it holds `node@24\\x60).\\x0aid 9`)"),
+        "{refused}"
+    );
+}
+
 /// The same synthetic engine, rooted at a real data directory — what a test needs when the path
 /// under exercise writes a per-invocation file under `<data>`.
 fn engine_at(data: &Path, tasks: Vec<TaskSpec>) -> TaskEngine {
@@ -2406,7 +2468,7 @@ fn a_task_declaring_a_tool_gets_the_pool_read_only_and_on_its_path() {
     );
 
     let mut env = engine.base_env.clone();
-    prepend_path(&mut env, &engine.pool_bins(&task).unwrap());
+    prepend_path(&mut env, &engine.pool_bins(&task).unwrap().unwrap());
     assert_eq!(
         env.iter()
             .find(|(k, _)| k == "PATH")
@@ -2452,7 +2514,7 @@ fn a_task_declaring_no_tool_gets_no_pool_mount() {
             .any(|m| m.dest() == Path::new(super::super::taskpool::POOL_INCAGE)),
         "a task with no declared tool must not see the pool"
     );
-    assert!(engine.pool_bins(&task).is_none());
+    assert!(engine.pool_bins(&task).unwrap().is_none());
 }
 
 /// The union across tasks is what the pool must hold, deduplicated — one install for a tool two
@@ -2489,7 +2551,7 @@ fn a_tool_absent_from_the_pool_is_reported_not_papered_over() {
         engine.missing_packages(&task),
         vec!["absent-tool".to_string()]
     );
-    assert!(engine.pool_bins(&task).is_none());
+    assert!(engine.pool_bins(&task).unwrap().is_none());
 }
 
 // A credential's every spelling is a needle under the variable's own name, so a value that

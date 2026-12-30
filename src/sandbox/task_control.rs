@@ -1004,9 +1004,10 @@ fn serve_cage(
     if command == "LIST" {
         for task in engine.tasks() {
             let params: Vec<&str> = task.params.iter().map(|p| p.name.as_str()).collect();
-            // A task whose declared tools are not in the pool will fail at exec. Say so here, where
-            // a caller is choosing what to invoke, rather than let it discover a "not found" later:
-            // the pool is filled best-effort, so this is the field that carries that consequence.
+            // A task whose declared tools are not in the pool is refused or fails at exec. Say so
+            // here, where a caller is choosing what to invoke, rather than let it discover that
+            // later: the pool is filled best-effort, so this is the field that carries that
+            // consequence.
             // Folded like the description: a mise token is held to no whitespace and no control
             // character, which lets a character that reorders the line through.
             let missing = engine.missing_packages(task);

@@ -106,7 +106,7 @@ pub(super) fn offered(data_dir: &Path, args: &OnSession) -> Answer {
             json!({
                 "name": row.name,
                 "description": diag::visible(&description),
-                // The tools it declares that are not installed: it fails until they are.
+                // The tools not installed as it declares them: it fails until they are.
                 "missing": fields.get("missing-tools").map(|tools| diag::visible(tools)),
             })
         })

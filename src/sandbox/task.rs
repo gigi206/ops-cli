@@ -828,7 +828,7 @@ impl TaskEngine {
         push_sbx_owned_env(
             &mut cage_env,
             name,
-            self.pool_bins(task).as_deref(),
+            self.pool_bins(task)?.as_deref(),
             &self.project,
             task.output,
         );
@@ -1596,17 +1596,41 @@ impl TaskEngine {
     }
 }
 
-/// The in-cage `bin` directories for `task`'s declared mise tools, or `None` when it declares none.
-/// A tool the pool does not hold contributes nothing rather than a dangling path entry: the command
-/// then fails with a plain "not found", which is what actually happened.
 impl TaskEngine {
-    fn pool_bins(&self, task: &TaskSpec) -> Option<Vec<PathBuf>> {
-        let (pool, _) = self.pool.as_ref()?;
+    /// The in-cage `bin` directories for `task`'s declared mise tools, or `None` when it declares
+    /// none. A tool the pool does not hold contributes nothing rather than a dangling path entry:
+    /// the command then fails with a plain "not found", which is what actually happened.
+    ///
+    /// A tool the pool records as something else than `task` declares refuses the invocation. The
+    /// pool has one directory of shims for all its tools ([`super::taskpool::PoolBins::other`]), so
+    /// another tool of the declaration would put that one within reach under the declared name, and
+    /// the command would run a version nobody asked it to.
+    fn pool_bins(&self, task: &TaskSpec) -> Result<Option<Vec<PathBuf>>, TaskError> {
+        let Some((pool, _)) = &self.pool else {
+            return Ok(None);
+        };
         if task.packages.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let bins = super::taskpool::bins_for(pool, &task.packages).bins;
-        (!bins.is_empty()).then_some(bins)
+        let held = super::taskpool::bins_for(pool, &task.packages);
+        if !held.other.is_empty() {
+            // What the pool records is text of the install cage, and is quoted as such. It comes
+            // last, where a reader that cuts the sentence cuts it.
+            let other: Vec<String> = held
+                .other
+                .iter()
+                .map(|(token, held)| {
+                    let held = crate::plugins::quoted_list(std::slice::from_ref(held));
+                    format!("`{token}` (it holds {held})")
+                })
+                .collect();
+            return Err(TaskError::refused(format!(
+                "task `{}`: the project's task tool pool was filled for another declaration of {}",
+                task.name,
+                other.join(", ")
+            )));
+        }
+        Ok((!held.bins.is_empty()).then_some(held.bins))
     }
 
     /// The host directory holding every output-declaring task's directory for this project.
