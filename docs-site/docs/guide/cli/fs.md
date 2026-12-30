@@ -202,7 +202,9 @@ Honest limits:
   names.
 - Two of them are the kernel's watch limit (`fs.inotify.max_user_watches`), which a very large
   project tree can reach, and an event queue that overflowed because the agent wrote faster than
-  `sbx` could read.
+  `sbx` could read. A third is what the agent wrote last: once the command has ended, `sbx` goes on
+  for a second at the most with the changes it has not reported yet, so that the session ends
+  whatever the agent left it to go through.
 - inotify needs read access to a directory to watch it, and the directory's owner, the agent
   included, can take that away and still write in it. Such a directory is not watched, and that is
   surfaced with a one-time warning naming the first one met. So is an observer that stops for good

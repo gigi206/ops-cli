@@ -45,9 +45,10 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use super::fs_control::{FsKind, FsRing};
 
@@ -88,6 +89,11 @@ fn too_deep(rel: &Path) -> bool {
     rel.as_os_str().len() > PATH_LEN_MAX || rel.components().count() > DEPTH_MAX
 }
 
+/// How long the observer goes on, once the cage has ended, with what the kernel has told it and it
+/// has not reported yet. The launch waits for it, and what is left to do is the cage's to choose: a
+/// directory renamed is one call for the cage, and the listing of all it holds for the observer.
+const LAST_READ: Duration = Duration::from_secs(1);
+
 /// The inotify event mask installed on every watched directory. `IN_ONLYDIR` makes an accidental
 /// `add_watch` on a non-directory fail closed; `IN_EXCL_UNLINK` drops events for an already-unlinked
 /// open file (noise). The reported changes are a completed write (`IN_CLOSE_WRITE`), a create/move-in
@@ -109,10 +115,11 @@ const WATCH_MASK: u32 = libc::IN_CLOSE_WRITE
     | libc::IN_EXCL_UNLINK;
 
 /// A running filesystem-write observer. The thread drains inotify events and pushes each observed
-/// change into the shared fs ring. It stops and is joined on drop (mirroring the exec observer), so it
-/// never outlives the supervised wait.
+/// change into the shared fs ring. On drop it reports what was written up to then, for
+/// [`LAST_READ`] at the most, and is joined (mirroring the exec observer), so it never outlives the
+/// supervised wait.
 pub(crate) struct FsWatcher {
-    stop: Arc<AtomicBool>,
+    ends: Arc<OnceLock<Instant>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -139,26 +146,26 @@ impl FsWatcher {
         }
         // SAFETY: a fresh descriptor the call returned, owned here and closed once, on drop.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let ends = Arc::new(OnceLock::new());
         let mut watcher = Watcher {
             fd,
             root: root.canonicalize()?,
             wd_paths: HashMap::new(),
             ring,
             warned: Warned::new(),
+            ends: Arc::clone(&ends),
         };
         // Initial walk: add watches only, emit no events (the pre-existing project is not "written by
         // the agent"). A new directory *after* start rescans-and-emits to catch the create race.
         watcher.walk_root(false);
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
         // Started by the builder rather than `std::thread::spawn`, whose failure to start a thread
         // is a panic in the supervisor: here it is an error, which the caller warns of.
         let handle = std::thread::Builder::new()
             .name("sbx-fs-watch".to_string())
-            .spawn(move || watcher.event_loop(&flag))?;
+            .spawn(move || watcher.event_loop())?;
         Ok(FsWatcher {
-            stop,
+            ends,
             handle: Some(handle),
         })
     }
@@ -166,7 +173,7 @@ impl FsWatcher {
 
 impl Drop for FsWatcher {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.ends.set(Instant::now() + LAST_READ);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -299,22 +306,30 @@ fn add_watch(inotify: BorrowedFd<'_>, dir: BorrowedFd<'_>) -> io::Result<i32> {
 }
 
 /// The inotify watch set for one project tree: the fd, the root every event is reported relative to,
-/// the watch-descriptor map the kernel's ids resolve through, the ring events land in, and the
-/// one-time warning latches.
+/// the watch-descriptor map the kernel's ids resolve through, the ring events land in, the
+/// one-time warning latches, and when it has to end.
 ///
-/// The five travel together through every step of a watch — adding a subtree, resolving one event,
+/// They travel together through every step of a watch — adding a subtree, resolving one event,
 /// walking a read buffer, running the loop — because they are one thing. Naming it is what retires
-/// the `#[allow(clippy::too_many_arguments)]` the event handler used to need, and all five already
-/// moved into the watch thread together.
+/// the `#[allow(clippy::too_many_arguments)]` the event handler used to need, and all of them
+/// already moved into the watch thread together.
 struct Watcher {
     fd: OwnedFd,
     root: PathBuf,
     wd_paths: HashMap<i32, PathBuf>,
     ring: Arc<FsRing>,
     warned: Warned,
+    /// By when the watch has to be over, set once the cage has ended.
+    ends: Arc<OnceLock<Instant>>,
 }
 
 impl Watcher {
+    /// Whether the time left to the watch once the cage had ended is over. Asked before each event
+    /// and each entry of a directory, the two a cage can make as many of as it likes.
+    fn out_of_time(&self) -> bool {
+        self.ends.get().is_some_and(|by| Instant::now() >= *by)
+    }
+
     /// Walk the root itself, at start-up. Separate from [`Watcher::add_tree`] because
     /// `self.add_tree(&self.root, ..)` would borrow `self` two ways; this clones the root once.
     fn walk_root(&mut self, emit: bool) {
@@ -327,7 +342,8 @@ impl Watcher {
     /// pushed for every entry found — used when a directory appears *after* start, so a file created in it
     /// before its watch was installed is still reported (the inotify create race); the initial walk passes
     /// `false` so the pre-existing project is not replayed as writes. On a watch-descriptor exhaustion the
-    /// walk stops and warns once; the directories already watched keep working.
+    /// walk stops and warns once; the directories already watched keep working. It stops too, for the
+    /// loop to say so, when the watch is [out of time](Self::out_of_time).
     ///
     /// A symlink is never traversed. Each directory is held by a descriptor opened one component at a
     /// time from the root with every link refused ([`super::cagedir::hold_beneath`]), and the watch
@@ -347,6 +363,9 @@ impl Watcher {
     fn add_tree(&mut self, start: &Path, emit: bool) {
         let mut stack = vec![start.to_path_buf()];
         while let Some(dir) = stack.pop() {
+            if self.out_of_time() {
+                return;
+            }
             let Ok(rel) = dir.strip_prefix(&self.root) else {
                 continue;
             };
@@ -393,6 +412,9 @@ impl Watcher {
                 }
             };
             for entry in entries {
+                if self.out_of_time() {
+                    return;
+                }
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(e) => {
@@ -474,11 +496,12 @@ impl Watcher {
         }
     }
 
-    /// Parse one read buffer of packed inotify events and handle each. The header is copied out with an
-    /// unaligned read, so the buffer's alignment is irrelevant.
+    /// Parse one read buffer of packed inotify events and handle each, as far as there is
+    /// [time](Self::out_of_time) for. The header is copied out with an unaligned read, so the buffer's
+    /// alignment is irrelevant.
     fn parse_buffer(&mut self, buf: &[u8]) {
         let mut off = 0;
-        while off + EVENT_HEADER <= buf.len() {
+        while off + EVENT_HEADER <= buf.len() && !self.out_of_time() {
             // SAFETY: `off + EVENT_HEADER <= buf.len()`, and `read_unaligned` copies the header out
             // regardless of the buffer's alignment.
             let ev: libc::inotify_event = unsafe {
@@ -495,47 +518,45 @@ impl Watcher {
         }
     }
 
-    /// The background event loop: poll the inotify fd (with a short timeout so a stop is honoured
-    /// promptly), drain and handle every pending event, and repeat until stopped. The fd closes with
-    /// the watcher (which removes all watches), on a panic as on a return.
+    /// The background event loop: poll the inotify fd (with a short timeout so an end is honoured
+    /// promptly), drain and handle every pending event, and repeat until the cage has ended. What it
+    /// wrote before that is drained one last time, for as long as there is
+    /// [time](Self::out_of_time) for. The fd closes with the watcher (which removes all watches), on
+    /// a panic as on a return.
     ///
     /// A failure that ends the loop is said, there and in the feed: the session goes on, and the feed
-    /// would otherwise read as a record of everything written after it.
-    fn event_loop(&mut self, stop: &AtomicBool) {
+    /// would otherwise read as a record of everything written after it. So is an end that left
+    /// something unread.
+    fn event_loop(&mut self) {
         let mut buf = vec![0u8; 16 * 1024];
-        let stopped = 'watch: loop {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let mut pfd = libc::pollfd {
-                fd: self.fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one valid pollfd, waited up to 250 ms so the stop flag is re-checked promptly.
-            let r = unsafe { libc::poll(&mut pfd, 1, 250) };
-            match after_poll(r, io::Error::last_os_error(), pfd.revents) {
-                Polled::Again => continue,
-                Polled::Stop(cause) => break cause,
-                Polled::Drain => {}
-            }
-            // Drain every buffered event before polling again.
-            loop {
-                // SAFETY: read into our owned buffer; the fd is non-blocking, so an empty queue returns
-                // EAGAIN and ends the drain.
-                let n = unsafe {
-                    libc::read(
-                        self.fd.as_raw_fd(),
-                        buf.as_mut_ptr() as *mut libc::c_void,
-                        buf.len(),
-                    )
+        let stopped = loop {
+            // Read before the drain, which then has everything the cage wrote when it is set.
+            let ending = self.ends.get().is_some();
+            if !ending {
+                let mut pfd = libc::pollfd {
+                    fd: self.fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
                 };
-                match after_read(n, io::Error::last_os_error()) {
-                    Read::Events(n) => self.parse_buffer(&buf[..n]),
-                    Read::Again => {}
-                    Read::Drained => break,
-                    Read::Stop(cause) => break 'watch cause,
+                // SAFETY: one valid pollfd, waited up to 250 ms so an end is honoured promptly.
+                let r = unsafe { libc::poll(&mut pfd, 1, 250) };
+                match after_poll(r, io::Error::last_os_error(), pfd.revents) {
+                    Polled::Again => continue,
+                    Polled::Stop(cause) => break cause,
+                    Polled::Drain => {}
                 }
+            }
+            match self.drain(&mut buf) {
+                Drain::Empty if ending => return,
+                Drain::Empty => {}
+                Drain::OutOfTime => {
+                    return say(
+                        &self.ring,
+                        "the session ended before filesystem observation had caught up with it — \
+                         some of the last writes are missing from the file feed",
+                    );
+                }
+                Drain::Stop(cause) => break cause,
             }
         };
         say(
@@ -546,12 +567,46 @@ impl Watcher {
             ),
         );
     }
+
+    /// Handle every event waiting, reading them through `buf`.
+    fn drain(&mut self, buf: &mut [u8]) -> Drain {
+        loop {
+            if self.out_of_time() {
+                return Drain::OutOfTime;
+            }
+            // SAFETY: read into our owned buffer; the fd is non-blocking, so an empty queue returns
+            // EAGAIN and ends the drain.
+            let n = unsafe {
+                libc::read(
+                    self.fd.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            match after_read(n, io::Error::last_os_error()) {
+                Read::Events(n) => self.parse_buffer(&buf[..n]),
+                Read::Again => {}
+                Read::Drained => return Drain::Empty,
+                Read::Stop(cause) => return Drain::Stop(cause),
+            }
+        }
+    }
+}
+
+/// How a drain of the event queue ended.
+enum Drain {
+    /// Every event was handled.
+    Empty,
+    /// The watch had to end first ([`Watcher::out_of_time`]).
+    OutOfTime,
+    /// The descriptor cannot be read any more; the cause, for the warning.
+    Stop(String),
 }
 
 /// What the event loop does after a `poll`.
 #[derive(Debug, PartialEq, Eq)]
 enum Polled {
-    /// Nothing to read, a timeout, or a signal: check the stop flag and poll again.
+    /// Nothing to read, a timeout, or a signal: check for an end and poll again.
     Again,
     /// Events are waiting.
     Drain,
@@ -665,7 +720,6 @@ mod tests {
     use super::super::fs_control::FsEvent;
     use super::*;
     use crate::testutil::TmpDir;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn classify_maps_each_reportable_mask() {
@@ -818,7 +872,107 @@ mod tests {
             wd_paths: HashMap::new(),
             ring: ring.clone(),
             warned: Warned::new(),
+            ends: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Whether the feed says that the session ended before the observer had caught up.
+    fn says_it_fell_behind(ring: &FsRing) -> bool {
+        let gaps = ring.snapshot(None).gaps;
+        gaps.iter().any(|gap| gap.said.contains("had caught up"))
+    }
+
+    /// What the cage wrote just before it ended is in the feed: the queue is read once more after
+    /// the end, up to its last event, and nothing is said to be missing.
+    #[test]
+    fn the_last_writes_of_a_session_are_reported() {
+        let project = TmpDir::new();
+        let root = project.path().canonicalize().unwrap();
+        let ring = Arc::new(FsRing::new(100));
+        let mut watcher = bare_watcher(&root, &ring);
+        watcher.walk_root(false);
+        std::fs::create_dir(root.join("late")).unwrap();
+        std::fs::write(root.join("late").join("f.txt"), b"z").unwrap();
+        watcher
+            .ends
+            .set(Instant::now() + Duration::from_secs(600))
+            .unwrap();
+        watcher.event_loop();
+        let events = ring.snapshot(None).events;
+        assert!(events.iter().any(|e| e.path == "late/f.txt"), "{events:?}");
+        assert!(!says_it_fell_behind(&ring));
+    }
+
+    /// Past its time the observer reads nothing more, neither an event nor a directory, and says
+    /// that something may be missing.
+    #[test]
+    fn an_observer_out_of_time_stops_and_says_so() {
+        let project = TmpDir::new();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("d")).unwrap();
+        std::fs::write(root.join("d").join("f.txt"), b"z").unwrap();
+        let ring = Arc::new(FsRing::new(100));
+        let mut watcher = bare_watcher(&root, &ring);
+        watcher.walk_root(false);
+        let watched = watcher.wd_paths.len();
+        std::fs::write(root.join("e.txt"), b"z").unwrap();
+        let mut buf = vec![0u8; 4096];
+        // SAFETY: read into our owned buffer, as the drain does.
+        let n = unsafe { libc::read(watcher.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        let waiting = &buf[..usize::try_from(n).expect("an event waits")];
+
+        watcher.ends.set(Instant::now()).unwrap();
+        watcher.parse_buffer(waiting);
+        std::fs::create_dir(root.join("d").join("deeper")).unwrap();
+        watcher.wd_paths.clear();
+        watcher.add_tree(&root.join("d"), true);
+        assert!(watcher.wd_paths.is_empty(), "{watched} watched before");
+        watcher.event_loop();
+        assert!(ring.snapshot(None).events.is_empty());
+        assert!(says_it_fell_behind(&ring));
+    }
+
+    /// The end of the time is met between two entries of a directory as well: how many it holds is
+    /// the cage's to choose.
+    #[test]
+    fn an_observer_does_not_finish_a_wide_directory_out_of_time() {
+        const WIDE: usize = 20_000;
+        let project = TmpDir::new();
+        let root = project.path().canonicalize().unwrap();
+        for n in 0..WIDE {
+            std::fs::File::create(root.join(format!("f{n}"))).unwrap();
+        }
+        let ring = Arc::new(FsRing::new(WIDE));
+        let mut watcher = bare_watcher(&root, &ring);
+        let soon = Instant::now() + Duration::from_millis(1);
+        watcher.ends.set(soon).unwrap();
+        watcher.walk_root(true);
+        let listed = ring.snapshot(None).events.len();
+        assert!(listed < WIDE, "the whole directory was listed");
+    }
+
+    /// The end of a session is not held up by what the cage left the observer to do: a directory
+    /// renamed is listed again whole, so a loop of renames leaves hours of it in the queue.
+    #[test]
+    fn the_end_of_a_session_does_not_wait_for_what_is_left_to_observe() {
+        let project = TmpDir::new();
+        let root = project.path().canonicalize().unwrap();
+        let (here, there) = (root.join("a"), root.join("b"));
+        std::fs::create_dir(&here).unwrap();
+        for n in 0..3_000 {
+            std::fs::File::create(here.join(format!("f{n}"))).unwrap();
+        }
+        let ring = Arc::new(FsRing::new(100));
+        let watcher = FsWatcher::start(&root, ring.clone()).unwrap();
+        for _ in 0..3_000 {
+            std::fs::rename(&here, &there).unwrap();
+            std::fs::rename(&there, &here).unwrap();
+        }
+        let ended = Instant::now();
+        drop(watcher);
+        let waited = ended.elapsed();
+        assert!(says_it_fell_behind(&ring), "all of it was read: {waited:?}");
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
     }
 
     /// The escape this pins: the watcher reaches a directory by its path up to a poll period after
@@ -972,11 +1126,15 @@ mod tests {
             let named = Path::new("shut\nevent seq=9");
             watcher.warned.warn_unwatched_once(&ring, named, &denied);
         }
+        let ends = Arc::new(OnceLock::from(Instant::now()));
+        watcher.ends = ends;
+        watcher.event_loop();
+        watcher.ends = Arc::new(OnceLock::new());
         // A descriptor whose other end is gone ends the loop, as an inotify one gone bad would.
         let (end, other) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(other);
         watcher.fd = end.into();
-        watcher.event_loop(&AtomicBool::new(false));
+        watcher.event_loop();
         for n in 0..=cap {
             ring.push(FsKind::Write, &format!("f{n}"));
         }
@@ -986,6 +1144,7 @@ mod tests {
             "watch limit reached",
             "directories deep",
             "could not be watched",
+            "had caught up",
             "observation stopped",
         ];
         let tells = |gaps: &[lens::Gap], by: &str| {
