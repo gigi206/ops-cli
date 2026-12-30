@@ -378,6 +378,24 @@ impl ProcPolicy {
         self.decide_chain(caller, exec_path, &[], &[])
     }
 
+    /// The rules that could decide `program` and that [`decide`](ProcPolicy::decide) did not
+    /// compare it with, because it is a name alone and each of them holds a path. None where it is
+    /// a path, or where a rule compared has the last word.
+    pub(crate) fn left_out(&self, caller: &[String], program: &str) -> Vec<&ProcRule> {
+        if self.deny.iter().any(|rule| rule.names(program)) {
+            return Vec::new();
+        }
+        let admitted = match &self.graph {
+            Some(graph) => caller.last().and_then(|c| graph.node(c)),
+            None => Some(&self.allow),
+        };
+        // One that admits what runs already changes nothing.
+        let admitted = admitted.filter(|_| self.decide(caller, program) != Verdict::Allow);
+        let program = ProcRule::new(program);
+        let rules = self.deny.iter().chain(admitted.into_iter().flatten());
+        rules.filter(|rule| rule.meets(&program)).collect()
+    }
+
     /// Decide one exec target for a caller addressed by its chain of programs, innermost **last**,
     /// folding in a live `--session` overlay's extra allow/deny rules on top of this config policy.
     /// **Deny wins across both sets**: an overlay `deny` cuts a config-allowed target, and a config
@@ -1132,6 +1150,45 @@ mod tests {
                 "{caller:?}"
             );
         }
+    }
+
+    /// What a name alone is not compared with is named where it could change the verdict, and there
+    /// only: not a rule about another program, nor one whose answer a rule compared already gives.
+    #[test]
+    fn a_name_alone_leaves_out_the_path_rules_that_could_decide_it() {
+        let rules = |list: &[&str]| -> Vec<String> { list.iter().map(|r| r.to_string()).collect() };
+        let left = |mode, allow: &[&str], deny: &[&str], program: &str| -> Vec<String> {
+            let policy = ProcPolicy::new(mode, &rules(allow), &rules(deny));
+            let left = policy.left_out(&[], program);
+            left.iter().map(|rule| rule.as_str().to_string()).collect()
+        };
+        let deny = [
+            "/usr/bin/curl",
+            "/usr/bin/git",
+            "/nix/*/c?rl",
+            "/opt/*",
+            "wget",
+        ];
+        assert_eq!(
+            left(ProcMode::Enforce, &[], &deny, "curl"),
+            ["/usr/bin/curl", "/nix/*/c?rl", "/opt/*"]
+        );
+        let none: [&str; 0] = [];
+        assert_eq!(left(ProcMode::Enforce, &[], &deny, "/usr/bin/curl"), none);
+        assert_eq!(left(ProcMode::Enforce, &[], &deny, "wget"), none);
+
+        let allow = ["/usr/bin/git", "sh", "/bin/sh"];
+        assert_eq!(left(ProcMode::Ask, &allow, &[], "git"), ["/usr/bin/git"]);
+        assert_eq!(left(ProcMode::Ask, &allow, &[], "sh"), none);
+        assert_eq!(left(ProcMode::Enforce, &allow, &[], "git"), none);
+
+        // Under a caller graph, what the caller itself may run.
+        let node = vec![ProcRule::new("/usr/bin/cc")];
+        let policy = ProcPolicy::confined(CallerGraph {
+            callers: [("/bin/make".to_string(), node)].into(),
+        });
+        let from = |caller: &str| policy.left_out(&[caller.to_string()], "cc").len();
+        assert_eq!((from("/bin/make"), from("/bin/sh")), (1, 0));
     }
 
     #[test]

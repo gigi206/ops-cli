@@ -1950,6 +1950,27 @@ fn test_proc_reports_the_verdict_the_policy_would_reach() {
     assert!(allowed.contains("ALLOWED"), "{allowed}");
 }
 
+/// A rule written as a path is not compared with a name typed alone, so the verdict on the name
+/// says which one was left out, and the verdict on the path has nothing to add.
+#[test]
+fn test_proc_names_the_path_rule_a_bare_name_was_not_compared_with() {
+    let p = Project::new("tproc");
+    p.write_project("[proc]\nmode = \"enforce\"\ndeny = [\"/usr/bin/curl\"]\n");
+    assert!(p.run(&["trust", "--yes"]).status.success());
+    for (program, verdict, told) in [
+        ("curl", "ALLOWED", true),
+        ("/usr/bin/curl", "DENIED", false),
+        ("git", "ALLOWED", false),
+    ] {
+        let out = p.run(&["test", "proc", program]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(verdict), "{program}: {said}");
+        let warned = String::from_utf8_lossy(&out.stderr);
+        let names = warned.contains("could decide `curl`: `/usr/bin/curl` — give the full");
+        assert_eq!(names, told, "{program}: {warned}");
+    }
+}
+
 #[test]
 fn test_proc_reflects_the_trust_gate_like_a_launch_would() {
     // An untrusted project's `[proc]` is dropped at load, so the tester must report the baseline

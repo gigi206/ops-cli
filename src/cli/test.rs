@@ -1028,6 +1028,21 @@ fn proc_test(args: &[OsString]) -> ExitCode {
              chain with `--caller <path>` (outermost first) to ask the question a real exec asks",
         );
     }
+    // A real `execve` carries a path, and a name typed here carries none.
+    let left_out: Vec<String> = policy
+        .left_out(&caller, program)
+        .iter()
+        .map(|rule| format!("`{}`", crate::open_policy::quoted(rule.as_str())))
+        .collect();
+    if !left_out.is_empty() {
+        diag::warn(&format!(
+            "a name alone is not compared with a rule that holds a path, and this policy has one \
+             that could decide `{}`: {} — give the full in-cage path, which is what a real exec \
+             carries",
+            diag::visible(program),
+            diag::first_named(&left_out, 5)
+        ));
+    }
     ExitCode::SUCCESS
 }
 

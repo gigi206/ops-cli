@@ -127,7 +127,7 @@ without a verdict: nothing is refused there, a program a `deny` rule names inclu
 
 | Option | Meaning |
 |---|---|
-| `<program>` | the exec target to test, as the supervisor sees it: a basename (`curl`) or a full in-cage path (`/nix/store/…/bin/git`) |
+| `<program>` | the exec target to test: a full in-cage path (`/nix/store/…/bin/git`), as the supervisor sees it, or a name alone (`curl`), which only the rules without a `/` are compared with |
 | `-a, --app <name>` | test against that app's effective policy (baseline + overlay) |
 | `--caller <path>` | one link of the chain leading to the exec, outermost first; repeatable |
 
@@ -146,6 +146,10 @@ proc: enforce (denylist — everything not denied runs)
 on **who** runs it. Under one, a verdict asked without a caller answers a different question than
 a real exec does, so the tester says as much rather than letting an unexpected `DENIED` be read as
 the policy's answer.
+
+A real exec carries a path, so a rule such as `/usr/bin/curl` decides it and says nothing of the
+name `curl` typed here. When the policy has such a rule for the name you gave, and it could change
+the verdict, the tester names it and asks for the full path.
 
 ### What it cannot tell you
 

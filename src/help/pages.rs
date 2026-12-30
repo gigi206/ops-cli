@@ -3080,7 +3080,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<program>",
-                "the exec target to test, as the supervisor would see it: a basename (`curl`) or a full in-cage path (`/nix/store/…/bin/git`)",
+                "the exec target to test: a full in-cage path (`/nix/store/…/bin/git`), as the supervisor would see it, or a name alone (`curl`), which only the rules without a `/` are compared with",
             ),
             (
                 "-a, --app <name>",
@@ -3100,9 +3100,10 @@ pub(super) const PAGES: &[Page] = &[
             What it cannot answer is the part that needs a live process. On a real `execve` the\n\
             supervisor resolves the target through the calling process's own `/proc` entry, follows\n\
             a `#!` line and a dynamic loader's argument to the program they really run, and decides\n\
-            each of them; a target it cannot read is decided by the mode's default. Here the program\n\
-            is taken as given, so this answers what the *rules* say, not what a particular exec\n\
-            would resolve to.",
+            each of them; a target it cannot read is refused as soon as the policy holds a rule. Here\n\
+            the program is taken as given, so this answers what the *rules* say, not what a\n\
+            particular exec would resolve to. A rule that holds a path is not compared with a name\n\
+            typed alone: one that could change the verdict is named.",
     },
     // ---- net subcommands ----------------------------------------------------------
     Page {
