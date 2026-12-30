@@ -17029,6 +17029,39 @@ fn the_opt_in_admits_plaintext_on_every_fetching_backend() {
     }
 }
 
+/// A flake reference has more than one way to name a transport nothing protects, and each is
+/// refused without the switch, admitted with it, and named by the refusal: `http` and the `git`
+/// protocol, alone or composed into another scheme, in either case, and `http` followed by one
+/// slash. One over TLS or `ssh` is admitted without it, whatever its query holds.
+#[test]
+fn a_flake_over_a_transport_nothing_protects_needs_the_opt_in() {
+    for (value, transport) in [
+        ("flake:git://h/r#x", "git"),
+        ("flake:git+git://h/r#x", "git"),
+        ("flake:GIT://h/r", "git"),
+        ("flake:git:/h/r", "git"),
+        ("flake:http://h/x.tar.gz", "http"),
+        ("flake:http:/h/x.tar.gz", "http"),
+        ("flake:tarball+http:/h/x.tar.gz", "http"),
+        ("flake:hg+http://h/r", "http"),
+    ] {
+        let err = parse_backend(value, false).expect_err(value);
+        let said = format!("This source is plaintext `{transport}://`");
+        assert!(err.contains(&said), "`{value}`: {err}");
+        assert!(err.contains("allow_insecure_http"), "`{value}`: {err}");
+        assert!(parse_backend(value, true).is_ok(), "`{value}` with it");
+    }
+    for value in [
+        "flake:git+ssh://git@h/r",
+        "flake:git+https://h/r?ref=http",
+        "flake:https://h/x.tar.gz",
+        "flake:github:o/r",
+        "flake:gitlab:o/r#git",
+    ] {
+        assert!(parse_backend(value, false).is_ok(), "`{value}`");
+    }
+}
+
 #[test]
 fn the_opt_in_widens_the_scheme_and_nothing_else() {
     // The switch is about transport. Everything the validators refused for another reason stays

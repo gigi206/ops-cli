@@ -861,7 +861,8 @@ the launch goes on in silence: no answer is not evidence.
 Everything in the table above assumes the bytes arrived over TLS. Six source forms require it:
 `deb:`, `appimage:`, `tarball:`, `binary:`, the `apt:` index a `deb:` locator tracks, and a remote
 `flake:` reference. A `http://` URL in any of them is refused when the config is read, before
-anything is fetched.
+anything is fetched. So is a `flake:` over `git://`, the protocol git speaks with neither encryption
+nor authentication; one over `git+ssh://` is accepted.
 
 That refusal has one exception, and it is deliberate: an internal server that publishes over
 plaintext. Nothing in the shipped catalogue needs it, and a public vendor URL has no reason to be

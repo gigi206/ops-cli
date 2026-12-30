@@ -737,9 +737,11 @@ pub(super) fn parse_backend(value: &str, allow_insecure_http: bool) -> Result<Ba
         // point a mistyped `.zip` at a switch that does not fix it. Re-asking with the opt-in on
         // answers exactly the question worth answering: was the transport the *only* thing wrong?
         Err(reason) if !allow_insecure_http && classify_backend(value, true).is_ok() => {
+            let reference = value.strip_prefix("flake:");
+            let transport = reference.and_then(plaintext_transport).unwrap_or("http");
             Err(format!(
-                "{reason}. This source is plaintext `http://`, which sbx refuses by default; \
-                 set `allow_insecure_http = true` to admit it"
+                "{reason}. This source is plaintext `{transport}://`, which sbx refuses by \
+                 default; set `allow_insecure_http = true` to admit it"
             ))
         }
         Err(reason) => Err(reason),
@@ -917,11 +919,9 @@ fn is_injection_free_url(url: &str) -> bool {
 /// keeps checking the rest exactly as it did. `https://` is always admissible; `http://` only when
 /// the resolved config opted in with [`Resolved::allow_insecure_http`].
 ///
-/// **One definition, six validators.** Each of them used to spell `strip_prefix("https://")` itself,
-/// which is how a rule drifts on one path and not the others: `is_valid_flake_ref` never had the
-/// check at all and accepted `git+http://` while its five siblings refused plaintext. A single entry
-/// point is what makes the opt-in mean the same thing everywhere it is honored — and what makes
-/// widening it a decision taken once rather than five times.
+/// One definition for every validator that takes a plain URL, so the opt-in means the same thing
+/// wherever it is honored. A `flake:` reference spells its transport inside a scheme of its own and
+/// is judged by [`plaintext_transport`].
 fn strip_fetch_scheme(url: &str, allow_insecure_http: bool) -> Option<&str> {
     url.strip_prefix("https://").or_else(|| {
         allow_insecure_http
@@ -1169,8 +1169,9 @@ pub(crate) fn names_a_local_flake_source(reference: &str) -> bool {
 /// One predicate for every place a reference reaches a host-side build: the declaration, the locked
 /// url `nix flake metadata` answers before it is pinned, and the lock line read back. It holds the
 /// shape alone, never the declaration's charset: a locked url carries a `%`-encoded `narHash` that
-/// no declaration spells. Plaintext `http://` is not part of it either: the declaration refuses it
-/// unless `allow_insecure_http` admits it, a setting the lock reader does not have.
+/// no declaration spells. A plaintext transport ([`plaintext_transport`]) is not part of it either:
+/// the declaration refuses it unless `allow_insecure_http` admits it, a setting the lock reader
+/// does not have.
 pub(crate) fn names_a_remote_flake(reference: &str) -> bool {
     let flake = reference
         .split_once('#')
@@ -1182,6 +1183,20 @@ pub(crate) fn names_a_remote_flake(reference: &str) -> bool {
         && !flake
             .split(['/', '?', '&', '='])
             .any(|s| s == "." || s == "..")
+}
+
+/// The transport `reference` is fetched over when it is one that neither encrypts nor
+/// authenticates: `http`, or `git`, the protocol of a `git://` address.
+///
+/// Read from the scheme, whose last part names the transport (`git+http:`, `tarball+http:`), and
+/// not from what follows it: nix fetches `http:/host/x.tar.gz`, with one slash, as it does the
+/// ordinary spelling.
+fn plaintext_transport(reference: &str) -> Option<&'static str> {
+    let (scheme, _) = reference.split_once(':')?;
+    let transport = scheme.rsplit('+').next()?;
+    ["http", "git"]
+        .into_iter()
+        .find(|plain| transport.eq_ignore_ascii_case(plain))
 }
 
 /// Whether `flake` begins with a URI scheme and its `:`, before any `/`: a letter, then letters,
@@ -1226,19 +1241,12 @@ fn leads_with_a_scheme(flake: &str) -> bool {
 /// capitalised spellings on their own, an unsupported input or a git remote helper that does not
 /// exist, and the refusal does not lean on that staying true.
 fn is_valid_flake_ref(reference: &str, allow_insecure_http: bool) -> bool {
-    let lower = reference.to_ascii_lowercase();
     if reference.is_empty() || reference.starts_with('-') || !names_a_remote_flake(reference) {
         return false;
     }
-    // Plaintext transport, refused in the same shape the local schemes above are — a bare
-    // `http://…` ref and the `+http://` composed forms (`git+http:`, `tarball+http:`). `https://`
-    // and `+https://` do not match either test, the `s` sitting where the `:` must be. Measured
-    // rather than assumed: nix accepts both composed http forms and fetches them, so this refusal
-    // is what stands between an approved config and a source anyone on the path can rewrite.
-    // The five sibling backends have required HTTPS since they were written; this validator is the
-    // one that never did, which is why the opt-in below arrives here as a widening rather than as
-    // the removal of a check it already had.
-    if !allow_insecure_http && (lower.starts_with("http://") || lower.contains("+http://")) {
+    // nix takes these forms and fetches them, so this refusal is what stands between an approved
+    // config and a source anyone on the path can rewrite.
+    if !allow_insecure_http && plaintext_transport(reference).is_some() {
         return false;
     }
     reference.chars().all(|c| {

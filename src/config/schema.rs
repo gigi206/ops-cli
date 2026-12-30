@@ -227,8 +227,9 @@ pub(crate) struct RawConfig {
     /// Whether a package source may be fetched over plaintext `http://`
     /// (`allow_insecure_http = true`). Unset, every backend that fetches an artefact requires
     /// `https://`: `deb:`, `appimage:`, `tarball:`, `binary:`, the `apt:` index a `deb:` locator
-    /// tracks, and a remote `flake:` reference. Set, all six accept plaintext — one switch, because
-    /// the property it names belongs to the network the host sits on, not to a backend.
+    /// tracks, and a remote `flake:` reference, which is refused over `git://` as well and may take
+    /// `ssh`. Set, all six accept plaintext — one switch, because the property it names belongs to
+    /// the network the host sits on, not to a backend.
     ///
     /// It exists for the one case the refusal cannot serve: an internal server that publishes over
     /// http. Nothing in the shipped catalogue uses it, and nothing should — a public vendor URL has
