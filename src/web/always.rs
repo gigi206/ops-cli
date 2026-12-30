@@ -324,7 +324,7 @@ fn under(launches: &Launches, file: &Path, text: String) -> Result<Under, Unsave
 
 /// What a launch of `app` runs under, with the addresses sbx opens by itself, which only a `deny`
 /// closes.
-fn at_launch(layers: Resolved, app: Option<&str>) -> Resolved {
+pub(super) fn at_launch(layers: Resolved, app: Option<&str>) -> Resolved {
     let mut policy = launched(layers, app);
     if let NetworkPolicy::Allowlist(egress) = &mut policy.network {
         **egress = union_with_builtin((**egress).clone());

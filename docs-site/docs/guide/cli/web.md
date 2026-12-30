@@ -189,6 +189,10 @@ approval has nothing to compare with until you review them.
   among them, so a change that alters nothing here may still refuse something later.
 - The rules as saved are compared with the change. What a session answered at the time does not
   count: it may have run under other rules, or you may have answered for them.
+- Both are read as a launch reads them, with
+  [the addresses `sbx` opens by itself](../networking/modes#the-built-in-self-equip-set): a change is
+  told of one of those only when a `deny` closes it, or no longer does. What building an
+  [image](../configuration/distro) asked for is told as refused where a session would ask you.
 - What a [guard](../networking/observability#sbx-net-stats) stopped is left out, since no rule
   changes it, and so is what a [task](../tasks/network) asked for, which has rules of its own.
 

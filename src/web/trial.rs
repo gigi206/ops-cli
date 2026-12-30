@@ -10,11 +10,12 @@ use std::path::Path;
 
 use serde_json::{Value as Json, json};
 
+use super::always::at_launch;
 use super::api::{self, Answer, Edit, Target, project_key};
 use super::http::Response;
 use super::live::{SAYS_WITHIN, at_once, live_sessions, silence};
-use crate::allowlist::{Decision, L4Decision};
-use crate::config::{NetworkPolicy, Resolved, launched};
+use crate::allowlist::{Decision, L4Decision, Rule};
+use crate::config::{NetworkPolicy, Resolved};
 use crate::diag;
 use crate::sandbox::control::{
     LogEvent, LogVerdict, Plane, Proto, control_dir, control_socket, read_log_within, read_record,
@@ -47,6 +48,14 @@ impl Fate {
     }
 }
 
+/// A rule as the page names it. One that sbx brings is told apart: no file holds it.
+fn named(rule: &Rule) -> String {
+    match rule.builtin {
+        true => format!("{rule} (built-in)"),
+        false => rule.to_string(),
+    }
+}
+
 /// What a launch under `policy` makes of the request `of`, and the rule that decides it.
 fn fate(policy: &Resolved, of: &LogEvent) -> (Fate, Option<String>) {
     let egress = match &policy.network {
@@ -58,7 +67,7 @@ fn fate(policy: &Resolved, of: &LogEvent) -> (Fate, Option<String>) {
     if of.proto == Proto::Tcp
         && let L4Decision::Splice(rule) = egress.l4_decision(to.0, to.1)
     {
-        return (Fate::Allowed, Some(rule.to_string()));
+        return (Fate::Allowed, Some(named(rule)));
     }
     // A raw connection has neither, and is judged by its host.
     let (method, path) = match of.proto {
@@ -69,11 +78,13 @@ fn fate(policy: &Resolved, of: &LogEvent) -> (Fate, Option<String>) {
         ),
     };
     match decision(egress, of.proto, to, path, method) {
-        Decision::DeniedBy(rule) => (Fate::Refused, Some(rule.to_string())),
+        Decision::DeniedBy(rule) => (Fate::Refused, Some(named(rule))),
         Decision::DeniedDefault => (Fate::Refused, None),
+        // The commands that build an image are refused what a session would ask about.
+        Decision::Ask if of.plane == Plane::Build => (Fate::Refused, None),
         Decision::Ask => (Fate::Asked, None),
         _ if of.proto == Proto::Tcp => (Fate::Read, None),
-        Decision::AllowedBy(rule) => (Fate::Allowed, Some(rule.to_string())),
+        Decision::AllowedBy(rule) => (Fate::Allowed, Some(named(rule))),
         Decision::AllowedDefault => (Fate::Allowed, None),
     }
 }
@@ -126,7 +137,7 @@ impl Tried {
             return;
         }
         let [before, after] =
-            [&settings.before, &settings.after].map(|of| launched(of.clone(), app));
+            [&settings.before, &settings.after].map(|of| at_launch(of.clone(), app));
         let mut asked = 0;
         for of in events.iter().filter(decided) {
             match of.plane {
@@ -351,7 +362,8 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "demo GET api.test/v1 allowed asked - x2",
+                "demo GET api.test/v1 allowed refused - x1",
+                "demo GET api.test/v1 allowed asked - x1",
                 "demo CONNECT tcp://raw.test:443 allowed read - x1",
                 "demo GET http://new.test/v1 refused allowed {GET,HEAD} http://new.test x1",
             ]
@@ -361,6 +373,49 @@ mod tests {
             (&json!(4), &json!(1))
         );
         assert_eq!(said["cut"], false);
+    }
+
+    /// An address sbx opens by itself is open under every mode that filters, until a `deny` closes
+    /// it, and no change is told of it before.
+    #[test]
+    fn an_address_sbx_opens_by_itself_is_judged_as_a_launch_judges_it() {
+        let own = "GET cache.nixos.org/v1";
+        let with = |rule: &str| format!("[network]\nmode = \"deny\"\n{rule}\n");
+        let shut = with("deny = [\"cache.nixos.org\"]");
+        let cases = [
+            (
+                with(""),
+                shut.clone(),
+                vec![format!(
+                    "demo {own} allowed refused https://cache.nixos.org x1"
+                )],
+            ),
+            (
+                shut,
+                with(""),
+                vec![format!(
+                    "demo {own} refused allowed {{GET,HEAD}} https://cache.nixos.org (built-in) x1"
+                )],
+            ),
+            (with(""), with("allow = [\"cache.nixos.org\"]"), vec![]),
+            (with("").replace("deny", "allow"), with(""), vec![]),
+            (
+                with("").replace("deny", "allow"),
+                with("").replace("deny", "ask"),
+                vec![],
+            ),
+        ];
+        for (saved, text, told) in cases {
+            let desk = Desk::new();
+            desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+            desk.approved(&saved);
+            let machine = Machine::on(&desk.project());
+            let log = &machine.log;
+            asked(log, "GET", "cache.nixos.org", Proto::Https, Plane::Agent);
+            let (said, lines) = tried(&desk, &machine, &text);
+            assert_eq!(lines, told, "{saved} -> {text}");
+            assert_eq!(said["requests"], 1);
+        }
     }
 
     /// A refusal a `mute` rule keeps out of the log was one all the same, and a change may let it
