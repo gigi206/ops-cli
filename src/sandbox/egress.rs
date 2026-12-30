@@ -966,7 +966,7 @@ pub(crate) fn start(
     // come from the same resolved values, so they cannot disagree with the injections. A
     // relative `sops` file resolves against the project root (the `.sbx.toml`'s directory). A
     // plugin-backed source runs its resolver host-side under `bwrap` (never inside the cage).
-    let (injections, redactions, resolved, withdrawn) = {
+    let (injections, watched, resolved, withdrawn) = {
         let kept = resolve_or_deny(
             secrets,
             project_root,
@@ -980,25 +980,17 @@ pub(crate) fn start(
         // whose declarations are all required — the case that used to have its own branch here.
         let withdrawn = kept.denied.clone();
         policy.deny_also(kept.denied);
-        (
-            kept.injections,
-            kept.redactions,
-            kept.declarations,
-            withdrawn,
-        )
+        (kept.injections, kept.watched, kept.declarations, withdrawn)
     };
 
     // Taken here because `resolved` is about to move into the refresher.
     let authenticated = announced(&resolved);
 
     // The supervisor's copy of the credential state, which the refresher compares a re-resolution
-    // against and replaces. Re-resolution repeats exactly this call, which is why the inputs are
-    // cloned rather than re-derived — the floor among them: a refresh that consulted different
-    // sources, or scanned to a different depth, than the launch did would silently change what the
-    // cage authenticates as and what it is watched for.
+    // against and replaces ([`renewing`]).
     let credentials = std::sync::Arc::new(super::proxy::Credentials::new(
         injections,
-        redactions,
+        watched.concat(),
         redact_min_len,
         policy
             .shared_credential()
@@ -1006,30 +998,15 @@ pub(crate) fn start(
             .map(|group| group.to_vec())
             .collect(),
     ));
-    // Armed over the declarations the set above was actually built from, which under
-    // [`Unresolved::DenyDestination`] is a subset of what the launch declared. Handing it every
-    // declaration instead would break both halves of the refresh contract: [`resolve_injections`]
-    // pairs a declaration with the standing injection at the same index, so a set shorter than the
-    // declarations mis-pairs every entry past the first denial; and its `?` would abort the whole
-    // re-resolution on the credential that already failed once, taking the ones that resolved with
-    // it. A denied destination stays denied for the life of the run, so the credential scoped to it
-    // is not one a refresh has anything to do with.
     let refresh = (!resolved.is_empty()).then(|| {
-        let (secrets, root, bwrap, brokers) = (
-            resolved,
-            project_root.to_path_buf(),
-            bwrap.to_path_buf(),
-            // The brokers as they stand now, kept for every later refresh. A refresh that ran after
-            // the launch guard tore them down resolves against a socket that is gone and fails,
-            // which is the fail-closed direction: the alternative — dropping the grant and letting
-            // the resolver reach the raw resource — is the one that must not exist.
-            brokers.to_vec(),
-        );
-        let refresh = super::proxy::CredentialRefresh::new(
+        let refresh = renewing(
             credentials.clone(),
-            Box::new(move |standing| {
-                resolve_injections(&secrets, &root, &bwrap, redact_min_len, &brokers, standing)
-            }),
+            watched,
+            resolved,
+            project_root,
+            bwrap,
+            redact_min_len,
+            brokers,
         );
         // A refresh resolves a value this launch has not seen, and an announcement is redacted
         // against the notifier's set alone. Wired here, where both exist, so the set follows the
@@ -1441,61 +1418,70 @@ fn announced(resolved: &[HeaderSecret]) -> Vec<String> {
     resolved.iter().map(|s| s.to.to_string()).collect()
 }
 
-/// Resolve each declared header secret into a proxy injection plus the outbound-redaction needles,
-/// reading every source host-side. Fail-closed: a missing or empty source, or one carrying a
-/// header-splitting byte, aborts the whole launch (so a partially-resolved set is never used). The
-/// needles derive from the same resolved values as the injections, so a launch with no secrets
-/// yields no needles (and can never raise a surprise `outbound-secret` refusal).
+/// How the credentials of `credentials` are re-resolved for the rest of the run, `watched` being what
+/// is watched for each.
 ///
-/// `min_len` is the launch's redaction floor (`[redact] min_len`): a shorter value is injected but
-/// not scanned for. Below it the injection still applies — only the leak tripwire is skipped, and
-/// loudly (a silent skip would be a false-confidence trap).
+/// Armed over `declarations`, those the set was actually built from ([`Kept::declarations`]), which
+/// under [`Unresolved::DenyDestination`] is a subset of what the launch declared: a declaration is
+/// found by its credential's position in the set, so the full list would mis-pair every entry past
+/// the first denial. A denied destination stays denied for the life of the run, so the credential
+/// scoped to it is not one a refresh has anything to do with.
 ///
-/// `standing` is the set this one replaces, empty at launch and the live one on a refresh. It is the
-/// only thing here that is *running* rather than resolved: see [`resolve_one`] for what is reused
-/// out of it and on what condition.
-///
-/// The caller must pass the declarations that set was built from rather than every declaration the
-/// launch made, because the two are read positionally. A launch that denied an unresolvable
-/// destination ([`Unresolved::DenyDestination`]) holds a set shorter than its own list, and passes
-/// the declarations behind it ([`Kept::declarations`]); handing it the full list would pair every
-/// entry past the first denial with another declaration's credential, and would re-resolve the one
-/// that already failed, whose error aborts the rest.
-fn resolve_injections(
-    secrets: &[HeaderSecret],
+/// Every input is the launch's own, cloned rather than re-derived, the floor among them: a refresh
+/// that consulted different sources, or scanned to a different depth, than the launch did would
+/// silently change what the cage authenticates as and what it is watched for. The brokers are kept
+/// as they stand now. A refresh that ran after the launch guard tore them down resolves against a
+/// socket that is gone and fails, which is the fail-closed direction: the alternative — dropping the
+/// grant and letting the resolver reach the raw resource — is the one that must not exist.
+fn renewing(
+    credentials: std::sync::Arc<super::proxy::Credentials>,
+    watched: Vec<Vec<SecretNeedle>>,
+    declarations: Vec<HeaderSecret>,
     project_root: &Path,
     bwrap: &Path,
     min_len: usize,
     brokers: &[super::broker::Reachable],
-    standing: &[HeaderInjection],
-) -> io::Result<(Vec<HeaderInjection>, Vec<SecretNeedle>)> {
-    let mut injections = Vec::with_capacity(secrets.len());
-    let mut redactions = Vec::new();
-    for (i, secret) in secrets.iter().enumerate() {
-        // Positional, on the alignment this function's contract asks its caller for — and checked
-        // rather than trusted: `resolve_one` reuses nothing whose plugin name and key do not also
-        // match, so a mis-paired entry costs a fresh signer process rather than the wrong one.
-        let (injection, needles) = resolve_one(
-            secret,
-            project_root,
-            bwrap,
-            min_len,
-            brokers,
-            standing.get(i),
-        )
-        .map_err(|e| {
-            // Named here rather than at the launch site: this error is also what a mid-session
-            // refresh reports, and the site that prints it knows only that the proxy would not
-            // stand up — not which declaration is behind it.
-            io::Error::other(format!(
-                "{} — `sbx config show` lists the declaration",
-                credential_failure(secret, &e)
-            ))
-        })?;
-        injections.push(injection);
-        redactions.extend(needles);
-    }
-    Ok((injections, redactions))
+) -> super::proxy::CredentialRefresh {
+    let (root, bwrap) = (project_root.to_path_buf(), bwrap.to_path_buf());
+    let brokers = brokers.to_vec();
+    super::proxy::CredentialRefresh::new(
+        credentials,
+        watched,
+        Box::new(move |at, standing| {
+            let declared = &declarations[at];
+            resolve_again(declared, &root, &bwrap, min_len, &brokers, standing)
+        }),
+    )
+}
+
+/// Re-resolve the credential `secret` declares, whose value in force `standing` carries: how a
+/// refresh asks for one, as the launch did ([`resolve_one`]). `standing` is the only thing here that
+/// is *running* rather than resolved: see there for what is reused out of it and on what condition.
+///
+/// The error names the declaration: the site that prints it is the refresh's, which knows a
+/// credential by its position.
+fn resolve_again(
+    secret: &HeaderSecret,
+    project_root: &Path,
+    bwrap: &Path,
+    min_len: usize,
+    brokers: &[super::broker::Reachable],
+    standing: &HeaderInjection,
+) -> io::Result<super::proxy::Resolved> {
+    resolve_one(
+        secret,
+        project_root,
+        bwrap,
+        min_len,
+        brokers,
+        Some(standing),
+    )
+    .map_err(|e| {
+        io::Error::other(format!(
+            "{} — `sbx config show` lists the declaration",
+            credential_failure(secret, &e)
+        ))
+    })
 }
 
 /// What a launch does when a credential it declared cannot be resolved.
@@ -1567,17 +1553,16 @@ fn resolve_or_deny(
     unresolved: Unresolved,
 ) -> io::Result<Kept> {
     let mut injections = Vec::with_capacity(secrets.len());
-    let mut redactions = Vec::new();
+    let mut watched = Vec::with_capacity(secrets.len());
     let mut declarations = Vec::with_capacity(secrets.len());
     let mut denied = Vec::new();
     for secret in secrets {
-        // No standing set: this path runs at launch, where there is nothing to reuse. A refresh
-        // keeps the aborting form, which is what a live proxy swapping credentials in place needs —
-        // over the declarations collected here, which are the ones it can still answer for.
+        // No standing credential: this path runs at launch, where there is nothing to reuse. A
+        // refresh asks for one at a time ([`resolve_again`]), of the declarations collected here.
         match resolve_one(secret, project_root, bwrap, min_len, brokers, None) {
             Ok((injection, needles)) => {
                 injections.push(injection);
-                redactions.extend(needles);
+                watched.push(needles);
                 declarations.push(secret.clone());
             }
             Err(e) if secret.optional || unresolved == Unresolved::DenyDestination => {
@@ -1602,7 +1587,7 @@ fn resolve_or_deny(
     }
     Ok(Kept {
         injections,
-        redactions,
+        watched,
         declarations,
         denied,
     })
@@ -1610,17 +1595,17 @@ fn resolve_or_deny(
 
 /// What survived a [`resolve_or_deny`] pass, and what the failures cost.
 ///
-/// `injections` and `declarations` are one set described twice — the resolved credential and the
-/// declaration it came from — and they are returned together because their **alignment** is what
-/// the refresh path depends on. [`resolve_injections`] reads the standing injection at a
-/// declaration's own index, so re-resolving against the launch's full declaration list would pair
-/// each one past the first denial with another's credential. Pairing them here, where the denials
-/// are known, is what keeps that index meaningful without a second identity to key on.
+/// `injections`, `watched` and `declarations` are one set described three times — the resolved
+/// credential, what is watched for it, and the declaration it came from — and they are returned
+/// together because their **alignment** is what the refresh path depends on: it knows a credential
+/// by its position alone. Re-resolving against the launch's full declaration list would pair each
+/// one past the first denial with another's credential. Pairing them here, where the denials are
+/// known, is what keeps that position meaningful without a second identity to key on.
 struct Kept {
     /// The credentials that resolved, in declaration order.
     injections: Vec<HeaderInjection>,
-    /// The outbound-redaction needles those credentials produced.
-    redactions: Vec<SecretNeedle>,
+    /// The outbound-redaction needles of each of `injections`, same length and same order.
+    watched: Vec<Vec<SecretNeedle>>,
     /// The declarations behind `injections`, same length and same order.
     declarations: Vec<HeaderSecret>,
     /// The destinations of the credentials that did not resolve, to deny for the run.
@@ -4110,8 +4095,8 @@ mod tests {
     /// their `to` agrees. [`reusable_signer`] is not shown a destination and so cannot tell such a
     /// pair apart, while the process it hands back was told its own at a handshake it cannot be
     /// given twice. So a caller reading the standing set at the wrong index gets a live signer
-    /// bound to the other declaration's host, and gets it without a refusal. The alignment
-    /// [`resolve_injections`] asks its caller for is the only thing standing between the two.
+    /// bound to the other declaration's host, and gets it without a refusal. The alignment of
+    /// [`Kept`] is the only thing standing between the two.
     #[test]
     fn a_running_signer_is_kept_on_its_plugin_and_key_alone_not_on_its_destination() {
         let first = standing_signer_for("first.test", "demo-sigv4", "the-key");
@@ -4137,6 +4122,19 @@ mod tests {
     /// tests that read one need a root that is not an ancestor of their temporary files.
     const THROWAWAY_ROOT: &str = "/nonexistent/sbx-throwaway-project";
 
+    /// What a launch that refuses an unresolvable credential injects and watches for.
+    fn resolve_injections(
+        secrets: &[HeaderSecret],
+        project_root: &Path,
+        bwrap: &Path,
+        min_len: usize,
+        brokers: &[crate::sandbox::broker::Reachable],
+    ) -> io::Result<(Vec<HeaderInjection>, Vec<SecretNeedle>)> {
+        let abort = Unresolved::Abort;
+        let kept = resolve_or_deny(secrets, project_root, bwrap, min_len, brokers, abort)?;
+        Ok((kept.injections, kept.watched.concat()))
+    }
+
     /// Resolve at [`THROWAWAY_ROOT`]: a file source is checked against it and found outside, and
     /// only a relative `sops` source would read it; the sops tests below pass their own root
     /// explicitly.
@@ -4148,7 +4146,6 @@ mod tests {
             Path::new(THROWAWAY_ROOT),
             Path::new(UNUSED_BWRAP),
             crate::sandbox::redact::MIN_LEN_DEFAULT,
-            &[],
             &[],
         )
     }
@@ -4588,7 +4585,6 @@ mod tests {
             Path::new(UNUSED_BWRAP),
             crate::sandbox::redact::MIN_LEN_DEFAULT,
             &[],
-            &[],
         )
         .unwrap();
         assert_eq!(injs[0].value(), "Bearer fallback-token-value");
@@ -5021,8 +5017,8 @@ mod tests {
 
     /// The declarations a denying pass keeps are the ones its injections were built from.
     ///
-    /// [`resolve_injections`] reads the standing injection at a declaration's own index, so this
-    /// alignment is what every later refresh rests on. Were the refresh armed over the launch's
+    /// [`renewing`] finds a declaration by its credential's position in the set, so this alignment is
+    /// what every later refresh rests on. Were the refresh armed over the launch's
     /// full list instead, each declaration past the denial would meet another destination's
     /// credential — and since [`reusable_signer`] keeps a running plugin on its name and key rather
     /// than on the destination, two declarations naming one signer for one value would hand the
@@ -5047,54 +5043,79 @@ mod tests {
                 "the declaration at an index and the credential at it name one destination"
             );
         }
+        assert_eq!(kept.watched.len(), kept.injections.len());
+        for (at, watched) in kept.watched.iter().enumerate() {
+            let value = kept.injections[at].value();
+            let of_this = |needle: &SecretNeedle| value.as_bytes().ends_with(needle.as_bytes());
+            assert!(!watched.is_empty() && watched.iter().all(of_this), "{at}");
+        }
     }
 
     /// A refresh under a denying launch answers for what resolved, and is not held back by what did
-    /// not.
-    ///
-    /// The refresh closure is [`resolve_injections`], which is `?`-propagating. Armed over the
-    /// launch's full declaration list it would re-resolve the credential that already failed once
-    /// and fail on it again, and a refresher that errors stops for good — so every credential that
-    /// resolved would keep its launch value and never be re-resolved again, on a source that has
-    /// nothing to do with it. Arming it over the kept declarations is what carries the launch's
-    /// per-destination isolation into the life of the run.
+    /// not: armed as the launch arms it ([`renewing`]), each credential is asked of the source of
+    /// its own declaration, and the one that never resolved is asked of none. Nor does a source that
+    /// fails afterwards hold back the others: its credential keeps the value in force, and goes on
+    /// being watched for it.
     #[test]
     fn a_refresh_under_a_denying_launch_is_not_held_back_by_the_credential_that_failed() {
         let _lock = env_lock();
         let (_guards, secrets) = a_set_with_one_unreadable_credential();
         let kept = resolve_or_deny_at_root(&secrets);
-
-        // The refresh exactly as the launch arms it: the kept declarations, against the live set.
-        let (again, _needles) = resolve_injections(
-            &kept.declarations,
-            Path::new("/"),
+        let min_len = crate::sandbox::redact::MIN_LEN_DEFAULT;
+        let credentials = std::sync::Arc::new(crate::sandbox::proxy::Credentials::new(
+            kept.injections,
+            kept.watched.concat(),
+            min_len,
+            Vec::new(),
+        ));
+        let refresh = renewing(
+            credentials.clone(),
+            kept.watched,
+            kept.declarations,
+            Path::new(THROWAWAY_ROOT),
             Path::new(UNUSED_BWRAP),
-            crate::sandbox::redact::MIN_LEN_DEFAULT,
+            min_len,
             &[],
-            &kept.injections,
         )
-        .expect("a refresh must answer for the credentials that resolved");
+        .with_gap(std::time::Duration::ZERO);
+        let in_force = || {
+            let set = credentials.snapshot();
+            let values: Vec<_> = set
+                .injections
+                .iter()
+                .map(|i| i.value().to_owned())
+                .collect();
+            let watched: Vec<_> = set
+                .needles
+                .iter()
+                .map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned())
+                .collect();
+            (values, watched)
+        };
+        let of = |first: &str, last: &str| {
+            (
+                vec![format!("Bearer {first}"), format!("Bearer {last}")],
+                vec![first.to_owned(), last.to_owned()],
+            )
+        };
         assert_eq!(
-            again.len(),
-            kept.injections.len(),
-            "a refresh replaces the live set entry for entry"
+            in_force(),
+            of("first-credential-value", "last-credential-value")
         );
 
-        // The same call over the launch's full list is the one that cannot work, and the reason the
-        // two are not interchangeable.
-        let err = resolve_injections(
-            &secrets,
-            Path::new("/"),
-            Path::new(UNUSED_BWRAP),
-            crate::sandbox::redact::MIN_LEN_DEFAULT,
-            &[],
-            &kept.injections,
-        )
-        .expect_err("the unreadable credential is still unreadable")
-        .to_string();
-        assert!(
-            err.contains("SBX_TEST_EGRESS_DENY_ABSENT"),
-            "the refusal must name the source that failed: {err}"
+        let _new = EnvVar::set("SBX_TEST_EGRESS_DENY_LAST", "last-credential-renewed");
+        assert!(refresh.on_refusal(&[1]), "the credential at the end");
+        assert_eq!(
+            in_force(),
+            of("first-credential-value", "last-credential-renewed")
+        );
+
+        let _gone = EnvVar::unset("SBX_TEST_EGRESS_DENY_LAST");
+        let _newer = EnvVar::set("SBX_TEST_EGRESS_DENY_FIRST", "first-credential-renewed");
+        assert!(refresh.on_refusal(&[0]), "whatever became of the other");
+        assert_eq!(
+            in_force(),
+            of("first-credential-renewed", "last-credential-renewed")
         );
     }
 
@@ -5457,7 +5478,6 @@ mod tests {
             &bwrap,
             crate::sandbox::redact::MIN_LEN_DEFAULT,
             &[],
-            &[],
         )
         .unwrap();
         assert_eq!(injs[0].value(), "Bearer ghp-from-the-plugin");
@@ -5545,7 +5565,6 @@ mod tests {
             Path::new(UNUSED_BWRAP),
             8,
             &[],
-            &[],
         )
         .unwrap();
         assert!(
@@ -5558,15 +5577,8 @@ mod tests {
         );
 
         // Lowered to 5, both sides admit it — the same value, the same step.
-        let (_, lowered) = resolve_injections(
-            &[wire],
-            Path::new("/"),
-            Path::new(UNUSED_BWRAP),
-            5,
-            &[],
-            &[],
-        )
-        .unwrap();
+        let (_, lowered) =
+            resolve_injections(&[wire], Path::new("/"), Path::new(UNUSED_BWRAP), 5, &[]).unwrap();
         assert_eq!(lowered.len(), 1, "the wire now scans for it");
         assert_eq!(lowered[0].as_bytes(), b"abcde");
         let task_needles = crate::sandbox::task::credential_needles(&task, "abcde", 5);
@@ -5598,15 +5610,8 @@ mod tests {
             description: None,
         };
 
-        let (_, wire_needles) = resolve_injections(
-            &[wire],
-            Path::new("/"),
-            Path::new(UNUSED_BWRAP),
-            8,
-            &[],
-            &[],
-        )
-        .unwrap();
+        let (_, wire_needles) =
+            resolve_injections(&[wire], Path::new("/"), Path::new(UNUSED_BWRAP), 8, &[]).unwrap();
         assert!(
             wire_needles.is_empty(),
             "the plaintext is under the floor, so neither spelling is scanned for"

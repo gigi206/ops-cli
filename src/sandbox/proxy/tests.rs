@@ -6204,6 +6204,114 @@ fn two_requests_carrying_the_same_credential_share_a_connection() {
     assert_eq!(upstream.connections(), 1);
 }
 
+/// Install `Bearer after` for `upstream.test` in the proxy's copy of the credentials on the first
+/// call of the supervisor's resolver: during the first request's check, after that request took its
+/// snapshot.
+fn replaced_during_the_first_check(ctx: &ProxyCtx) {
+    let installs = Arc::clone(&ctx.credentials);
+    let first = std::sync::atomic::AtomicBool::new(true);
+    ctx.link
+        .judge()
+        .expect("a test proxy carries its own judge")
+        .set_resolver(Arc::new(move |_| {
+            if first.swap(false, Ordering::SeqCst) {
+                installs.replace(super::inject::CredentialSet {
+                    injections: vec![injection(
+                        "upstream.test:*",
+                        "Authorization",
+                        "Bearer after",
+                    )],
+                    needles: Vec::new(),
+                });
+            }
+            Ok(vec![IpAddr::from([127, 0, 0, 1])])
+        }));
+}
+
+/// What the proxy answers to an absolute-form `GET` of `path` on `upstream.test`.
+fn forwarded(ctx: &ProxyCtx, port: u16, path: &str) -> String {
+    let bytes = format!(
+        "GET https://upstream.test:{port}/{path} HTTP/1.1\r\nHost: upstream.test:{port}\r\n\r\n"
+    )
+    .into_bytes();
+    let head = parse_head(&bytes).unwrap();
+    let (method, target) = request_line_parts(&head.request_line).unwrap();
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let who = Who::nobody();
+    handle_https_forward(client, &head, &bytes, &method, &target, ctx, &who).unwrap();
+    let mut got = String::new();
+    peer.read_to_string(&mut got).unwrap();
+    got
+}
+
+/// A late `401` says nothing about the value in force: it answers a request that carried the one a
+/// re-resolution has replaced since. Asking the source again would find the value already installed,
+/// and take that for the proof it has nothing newer. The next refusal, of the value in force, is
+/// asked about.
+///
+/// `sends` makes two requests through the proxy, one after the other.
+fn a_late_refusal_asks_for_nothing(
+    sends: impl FnOnce(Arc<ProxyCtx>, CertificateDer<'static>, u16),
+) {
+    let (addr, upstream_ca, upstream) =
+        spawn_keepalive_upstream(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+    let before = vec![injection(
+        "upstream.test:*",
+        "Authorization",
+        "Bearer before",
+    )];
+    let (ctx, proxy_ca_der) = reuse_ctx(upstream_ca, true, before.clone());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked = Arc::clone(&calls);
+    let supervisors = Arc::new(Credentials::new(
+        before,
+        Vec::new(),
+        crate::sandbox::redact::MIN_LEN_DEFAULT,
+        Vec::new(),
+    ));
+    let refresh = CredentialRefresh::answering(supervisors, move |_| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        let refreshed = injection("upstream.test:*", "Authorization", "Bearer refreshed");
+        Ok((vec![refreshed], Vec::new()))
+    });
+    let ctx = Arc::into_inner(ctx).expect("held here alone");
+    let ctx = Arc::new(ctx.with_refresh(Arc::new(refresh)));
+    replaced_during_the_first_check(&ctx);
+    sends(Arc::clone(&ctx), proxy_ca_der, addr.port());
+    let heads = upstream.heads();
+    for (at, value) in ["Bearer before", "Bearer after"].into_iter().enumerate() {
+        assert!(
+            heads[at].contains(value),
+            "request {at} must carry {value}: {heads:?}"
+        );
+    }
+    assert_eq!(heads.len(), 2, "{heads:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the second refusal alone");
+    let set = ctx.credentials.snapshot();
+    assert_eq!(set.injections[0].value(), "Bearer refreshed");
+}
+
+/// [`a_late_refusal_asks_for_nothing`], through a tunnel.
+#[test]
+fn a_late_refusal_of_a_replaced_value_asks_for_nothing_in_a_tunnel() {
+    a_late_refusal_asks_for_nothing(|ctx, proxy_ca_der, port| {
+        let request: &[u8] = b"GET / HTTP/1.1\r\nHost: upstream.test\r\n\r\n";
+        let requests = [request, request];
+        through_proxy_repeatedly(ctx, proxy_ca_der, "upstream.test", port, &requests).unwrap();
+    });
+}
+
+/// [`a_late_refusal_asks_for_nothing`], for requests in absolute form.
+#[test]
+fn a_late_refusal_of_a_replaced_value_asks_for_nothing_when_forwarded() {
+    a_late_refusal_asks_for_nothing(|ctx, _, port| {
+        for path in ["one", "two"] {
+            let got = forwarded(&ctx, port, path);
+            assert!(got.starts_with("HTTP/1.1 401"), "{got:?}");
+        }
+    });
+}
+
 /// A re-resolution landing while a request waits on the supervisor's check does not let the
 /// connection that request parks be offered to one carrying the value the re-resolution installed.
 ///
@@ -6216,8 +6324,6 @@ fn two_requests_carrying_the_same_credential_share_a_connection() {
 /// check: after that request took its snapshot and before its key is built.
 #[test]
 fn a_re_resolution_during_a_requests_check_does_not_share_its_connection_across_values() {
-    use super::inject::CredentialSet;
-
     let (addr, upstream_ca, upstream) =
         spawn_keepalive_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
     let (ctx, proxy_ca_der) = reuse_ctx(
@@ -6229,24 +6335,7 @@ fn a_re_resolution_during_a_requests_check_does_not_share_its_connection_across_
             "Bearer before",
         )],
     );
-    let installs = Arc::clone(&ctx.credentials);
-    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    ctx.link
-        .judge()
-        .expect("a test proxy carries its own judge")
-        .set_resolver(Arc::new(move |_| {
-            if first.swap(false, Ordering::SeqCst) {
-                installs.replace(CredentialSet {
-                    injections: vec![injection(
-                        "upstream.test:*",
-                        "Authorization",
-                        "Bearer after",
-                    )],
-                    needles: Vec::new(),
-                });
-            }
-            Ok(vec![IpAddr::from([127, 0, 0, 1])])
-        }));
+    replaced_during_the_first_check(&ctx);
     through_proxy_repeatedly(
         ctx,
         proxy_ca_der,
@@ -6287,8 +6376,6 @@ fn a_re_resolution_during_a_requests_check_does_not_share_its_connection_across_
 /// absolute-form plane, whose pool key is built the same way from its own snapshot.
 #[test]
 fn a_re_resolution_during_a_forwarded_requests_check_does_not_share_its_connection_across_values() {
-    use super::inject::CredentialSet;
-
     let (addr, upstream_ca, upstream) =
         spawn_keepalive_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
     let (ctx, _) = reuse_ctx(
@@ -6300,45 +6387,9 @@ fn a_re_resolution_during_a_forwarded_requests_check_does_not_share_its_connecti
             "Bearer before",
         )],
     );
-    let installs = Arc::clone(&ctx.credentials);
-    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    ctx.link
-        .judge()
-        .expect("a test proxy carries its own judge")
-        .set_resolver(Arc::new(move |_| {
-            if first.swap(false, Ordering::SeqCst) {
-                installs.replace(CredentialSet {
-                    injections: vec![injection(
-                        "upstream.test:*",
-                        "Authorization",
-                        "Bearer after",
-                    )],
-                    needles: Vec::new(),
-                });
-            }
-            Ok(vec![IpAddr::from([127, 0, 0, 1])])
-        }));
+    replaced_during_the_first_check(&ctx);
     for path in ["one", "two"] {
-        let port = addr.port();
-        let request = format!(
-            "GET https://upstream.test:{port}/{path} HTTP/1.1\r\nHost: upstream.test:{port}\r\n\r\n"
-        );
-        let bytes = request.into_bytes();
-        let head = parse_head(&bytes).unwrap();
-        let (method, target) = request_line_parts(&head.request_line).unwrap();
-        let (client, mut peer) = UnixStream::pair().unwrap();
-        handle_https_forward(
-            client,
-            &head,
-            &bytes,
-            &method,
-            &target,
-            &ctx,
-            &Who::nobody(),
-        )
-        .unwrap();
-        let mut got = String::new();
-        peer.read_to_string(&mut got).unwrap();
+        let got = forwarded(&ctx, addr.port(), path);
         assert!(
             got.ends_with("hello"),
             "the {path} request was answered: {got:?}"
@@ -11123,20 +11174,17 @@ fn run_with_refresh(
     // The supervisor's copy, apart from the proxy's: what the test reads afterwards is what the
     // proxy installed from the set it was handed back.
     let supervisors = Arc::new(Credentials::decode(credentials.encode().unwrap()).unwrap());
-    let refresh = Arc::new(CredentialRefresh::new(
-        supervisors,
-        Box::new(move |_| {
-            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok((
-                vec![injection(
-                    "host.test:*",
-                    "Authorization",
-                    "Bearer refreshed",
-                )],
-                Vec::new(),
-            ))
-        }),
-    ));
+    let refresh = Arc::new(CredentialRefresh::answering(supervisors, move |_| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok((
+            vec![injection(
+                "host.test:*",
+                "Authorization",
+                "Bearer refreshed",
+            )],
+            Vec::new(),
+        ))
+    }));
 
     let ctx = Arc::new(
         ProxyCtx::new(proxy_ca, policy(&["host.test:*"]))

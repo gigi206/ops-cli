@@ -307,9 +307,9 @@ enum ToSupervisor {
         method: String,
         path: String,
     },
-    /// An injection target refused the credential it was given: re-resolve, if the supervisor's
-    /// bounds allow. Answered under the same `id`.
-    Refresh { id: u64 },
+    /// An injection target refused the credentials at these positions of the set in force:
+    /// re-resolve, if the supervisor's bounds allow. Answered under the same `id`.
+    Refresh { id: u64, refused: Vec<usize> },
     /// Everything the proxy reported before the flush the supervisor asked for as `id` is applied.
     Flushed { id: u64 },
     /// May the request `asked` connect? Answered under the same `id`, which the connections that
@@ -443,10 +443,11 @@ impl Link {
         }
     }
 
-    /// Ask the supervisor to re-resolve the credentials, and wait for the set it hands back: nothing
-    /// when it declined, found nothing new, or cannot answer.
-    pub(crate) fn refresh(&self) -> Option<Transfer> {
-        match self.ask(|id| ToSupervisor::Refresh { id }) {
+    /// Ask the supervisor to re-resolve the credentials at the positions `refused` of the set in
+    /// force, and wait for the set it hands back: nothing when it declined, found nothing new, or
+    /// cannot answer.
+    pub(crate) fn refresh(&self, refused: Vec<usize>) -> Option<Transfer> {
+        match self.ask(|id| ToSupervisor::Refresh { id, refused }) {
             Some(Reply::Refreshed(set)) => set,
             _ => None,
         }
@@ -1041,7 +1042,7 @@ fn read_proxy(side: &Arc<SupervisorSide>, socket: &wire::Socket) -> io::Result<(
                 method,
                 path,
             } => serve_park(side, id, &host, port, &method, &path),
-            ToSupervisor::Refresh { id } => serve_refresh(side, id),
+            ToSupervisor::Refresh { id, refused } => serve_refresh(side, id, &refused),
             ToSupervisor::Flushed { id } => {
                 let mut heard = locked(&side.heard);
                 heard.flushed = heard.flushed.max(id.min(heard.flushes));
@@ -1320,15 +1321,16 @@ fn refuse(side: &SupervisorSide, id: u64, refusal: ConnectRefusal) {
     let _ = send(side, ToProxy::Refused { id, refusal });
 }
 
-/// Hand a refresh the proxy asked for to the refresh thread, or decline at once: nothing to
-/// re-resolve, the refresher's bounds refuse it ([`CredentialRefresh::start`]), or no refresh thread
+/// Hand a refresh the proxy asked for, the credentials at the positions `refused` having been
+/// refused, to the refresh thread, or decline at once: nothing to re-resolve, the refresher's bounds
+/// refuse it ([`CredentialRefresh::start`]), or no refresh thread
 /// could be started.
-fn serve_refresh(side: &SupervisorSide, id: u64) {
+fn serve_refresh(side: &SupervisorSide, id: u64, refused: &[usize]) {
     let Some(refresh) = &side.refresh else {
         refreshed(side, id, None);
         return;
     };
-    let Some(started) = refresh.start() else {
+    let Some(started) = refresh.start(refused) else {
         refreshed(side, id, None);
         return;
     };
@@ -1798,13 +1800,10 @@ mod tests {
         let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&runs);
         let value = value.to_string();
-        let refresh = CredentialRefresh::new(
-            credentials,
-            Box::new(move |_| {
-                let run = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                Ok((vec![injection(format!("Bearer {value}-{run}"))], Vec::new()))
-            }),
-        );
+        let refresh = CredentialRefresh::answering(credentials, move |_| {
+            let run = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Ok((vec![injection(format!("Bearer {value}-{run}"))], Vec::new()))
+        });
         (Arc::new(refresh), runs)
     }
 
@@ -1814,7 +1813,7 @@ mod tests {
         let (tx, rx) = channel();
         let link = Arc::clone(link);
         std::thread::spawn(move || {
-            let _ = tx.send(link.refresh().map(injected));
+            let _ = tx.send(link.refresh(vec![0]).map(injected));
         });
         rx.recv_timeout(ANSWER_WAIT)
             .expect("the supervisor answers a refresh")
@@ -1875,25 +1874,25 @@ mod tests {
         let released = Mutex::new(released);
         let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&runs);
-        let refresh = CredentialRefresh::new(
+        let refresh = CredentialRefresh::answering(
             Arc::new(Credentials::new(
                 vec![injection("Bearer old")],
                 Vec::new(),
                 crate::sandbox::redact::MIN_LEN_DEFAULT,
                 Vec::new(),
             )),
-            Box::new(move |_| {
+            move |_| {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let _ = entered.send(());
                 let _ = locked(&released).recv();
                 Ok((vec![injection("Bearer new")], Vec::new()))
-            }),
+            },
         )
         .with_gap(Duration::ZERO);
         let link = Arc::new(refreshing(Arc::new(refresh)).0);
         let first = {
             let link = Arc::clone(&link);
-            std::thread::spawn(move || link.refresh().map(injected))
+            std::thread::spawn(move || link.refresh(vec![0]).map(injected))
         };
         running
             .recv_timeout(ANSWER_WAIT)
@@ -1902,7 +1901,7 @@ mod tests {
         {
             let link = Arc::clone(&link);
             std::thread::spawn(move || {
-                let _ = tx.send(link.refresh().is_none());
+                let _ = tx.send(link.refresh(vec![0]).is_none());
             });
         }
         assert_eq!(
@@ -1937,17 +1936,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(refresh_on(&Arc::new(link)), None, "no thread, no refresh");
-        assert!(refresh.start().is_some(), "and the next one is admitted");
+        assert!(
+            refresh.start(&[0]).is_some(),
+            "and the next one is admitted"
+        );
 
         let panicking = Arc::new(
-            CredentialRefresh::new(
+            CredentialRefresh::answering(
                 Arc::new(super::super::inject::Credentials::new(
-                    Vec::new(),
+                    vec![super::super::inject::HeaderInjection::fixed(
+                        crate::allowlist::classify("api.test").unwrap(),
+                        "authorization",
+                        "Bearer old",
+                    )],
                     Vec::new(),
                     crate::sandbox::redact::MIN_LEN_DEFAULT,
                     Vec::new(),
                 )),
-                Box::new(|_| panic!("a resolver that panics")),
+                |_| panic!("a resolver that panics"),
             )
             .with_gap(Duration::ZERO),
         );
@@ -1956,7 +1962,7 @@ mod tests {
         {
             let link = Arc::clone(&link);
             std::thread::spawn(move || {
-                let _ = tx.send(link.refresh().is_none());
+                let _ = tx.send(link.refresh(vec![0]).is_none());
             });
         }
         assert_eq!(
@@ -1964,7 +1970,10 @@ mod tests {
             Ok(true),
             "a panicking source is answered, not left waiting"
         );
-        assert!(panicking.start().is_some(), "and the next one is admitted");
+        assert!(
+            panicking.start(&[0]).is_some(),
+            "and the next one is admitted"
+        );
     }
 
     /// A process a refresh starts lives as long as the link, not as long as the refresh: a signer
@@ -1984,14 +1993,14 @@ mod tests {
         };
         let child: Arc<Mutex<Option<std::process::Child>>> = Arc::default();
         let slot = Arc::clone(&child);
-        let refresh = CredentialRefresh::new(
+        let refresh = CredentialRefresh::answering(
             Arc::new(Credentials::new(
                 vec![injection("Bearer old")],
                 Vec::new(),
                 crate::sandbox::redact::MIN_LEN_DEFAULT,
                 Vec::new(),
             )),
-            Box::new(move |_| {
+            move |_| {
                 let mut sleep = std::process::Command::new("sleep");
                 sleep.arg("120");
                 // SAFETY: the hook runs between fork and exec and calls `prctl` alone, which is
@@ -2006,7 +2015,7 @@ mod tests {
                 }
                 *locked(&slot) = Some(sleep.spawn()?);
                 Ok((vec![injection("Bearer new")], Vec::new()))
-            }),
+            },
         );
         let (link, _supervisor, (proxy_reader, supervisor_reader)) = start(
             default_judge(),
@@ -2174,11 +2183,11 @@ mod tests {
         {
             let link = Arc::clone(&link);
             std::thread::spawn(move || {
-                let _ = tx.send(link.refresh().map(Transfer::into_parts));
+                let _ = tx.send(link.refresh(vec![0]).map(Transfer::into_parts));
             });
         }
         let asked = supervisor.recv_up().unwrap().unwrap();
-        let Ok(ToSupervisor::Refresh { id }) = serde_json::from_slice(&asked) else {
+        let Ok(ToSupervisor::Refresh { id, .. }) = serde_json::from_slice(&asked) else {
             panic!("the proxy asked for a refresh");
         };
         let (_read, write) = std::io::pipe().unwrap();
@@ -2260,15 +2269,15 @@ mod tests {
             crate::sandbox::redact::MIN_LEN_DEFAULT,
             Vec::new(),
         ));
-        let refresh = CredentialRefresh::new(
-            Arc::clone(&credentials),
-            Box::new(move |_| Ok((vec![injection("Bearer new")], Vec::new()))),
-        )
+        let refresh = CredentialRefresh::answering(Arc::clone(&credentials), move |_| {
+            Ok((vec![injection("Bearer new")], Vec::new()))
+        })
         .with_gap(Duration::ZERO);
         let (supervisor, _reader, proxy) = supervised();
         let serve = |id| {
             let (jobs, queued) = channel();
-            jobs.send((id, refresh.start().expect("admitted"))).unwrap();
+            jobs.send((id, refresh.start(&[0]).expect("admitted")))
+                .unwrap();
             drop(jobs);
             run_refreshes(&supervisor.side, &refresh, &queued);
         };
@@ -2979,6 +2988,15 @@ mod tests {
                 })
                 .boxed()
         };
+        // None, a few that repeat, some past any set, and more than any set holds.
+        let positions = || {
+            let at = prop_oneof![4 => 0usize..3, 1 => any::<usize>()];
+            prop_oneof![
+                4 => proptest::collection::vec(at, 0..6),
+                1 => Just((0..5_000).collect::<Vec<usize>>()),
+            ]
+            .boxed()
+        };
         let doc = |message: &ToSupervisor| serde_json::to_string(message).unwrap();
         prop_oneof![
             any::<u64>().prop_map(move |version| {
@@ -2997,7 +3015,11 @@ mod tests {
                     (Asks::Park, id, doc(&park))
                 }
             ),
-            id().prop_map(move |id| (Asks::Refresh, id, doc(&ToSupervisor::Refresh { id }))),
+            (id(), positions()).prop_map(move |(id, refused)| (
+                Asks::Refresh,
+                id,
+                doc(&ToSupervisor::Refresh { id, refused })
+            )),
             (id(), asked()).prop_map(move |(id, asked)| (
                 Asks::Check,
                 id,

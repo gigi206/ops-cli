@@ -292,7 +292,7 @@ These bounds keep this narrow:
 Unless the cap drops it, a remembered value survives a re-resolution. That matters
 because a declared credential can be **re-resolved** mid-session, when the destination
 answers `401` and says the value it was given is no longer accepted. A re-resolution
-speaks for every declaration and replaces what they produced; it speaks for nothing the
+speaks for the declarations and replaces what they produced; it speaks for nothing the
 cage obtained on its own, so what was learned is carried across rather than discarded
 with the value it had nothing to do with.
 

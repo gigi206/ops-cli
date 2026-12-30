@@ -239,8 +239,8 @@ pub(crate) use inject::NEEDLE_HISTORY_MAX;
 #[cfg(test)]
 pub(crate) use inject::windows_in;
 pub(crate) use inject::{
-    CredentialRefresh, CredentialSet, Credentials, Form, HeaderInjection, SecretNeedle, Signed,
-    Signer,
+    CredentialRefresh, CredentialSet, Credentials, Form, HeaderInjection, Resolved, SecretNeedle,
+    Signed, Signer,
 };
 use inject::{SignRefusal, pairs_for as injection_values};
 use pool::{PoolKey, UpstreamTls};
@@ -1721,19 +1721,15 @@ fn injected_names(injected: &[(String, String)]) -> Vec<&str> {
     injected.iter().map(|(name, _)| name.as_str()).collect()
 }
 
-/// Whether any credential this request carried is one a `401` says something about — the gate on
-/// spending a resolver run. See [`HeaderInjection::refreshable`].
-fn any_refreshable(creds: &CredentialSet, ids: &[usize]) -> bool {
-    ids.iter().any(|&i| creds.injections[i].refreshable())
-}
-
 /// Record a request's FINAL status on its `allow` event, and act on a `401`.
 ///
 /// A `401` from a host this request carried a credential to is the destination itself saying the
 /// value is no longer accepted — the one signal worth re-resolving on, and a truer one than any
-/// declared expiry. Gated on a *refreshable* injection, so a refusal from a host sbx injects nothing
-/// into can never make an in-cage agent drive sbx's resolver, and a host whose credential is signed
-/// per request never spends a resolver run on a value that cannot be stale.
+/// declared expiry. Gated on an injection that can be renewed and has not been since
+/// ([`inject::refused_in_force`]), so a refusal from a host sbx injects nothing into can never make
+/// an in-cage agent drive sbx's resolver, a host whose credential is signed per request never spends
+/// a resolver run on a value that cannot be stale, and a late answer to a request that carried the
+/// value before is not taken for a refusal of the one in force.
 ///
 /// Each inspected plane still decides *when* it holds a final status, because they read it from
 /// different places: the two HTTP/1.1 planes parse a status line and skip the interim `1xx` they
@@ -1750,8 +1746,8 @@ fn note_final_status(
     code: u16,
 ) {
     ctx.set_status(seq, code);
-    if code == 401 && any_refreshable(creds, injected_ids) {
-        ctx.credential_refused();
+    if code == 401 {
+        ctx.credentials_refused(creds, injected_ids);
     }
 }
 

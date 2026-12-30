@@ -160,13 +160,22 @@ launching a sandboxed plugin:
 
 - a refusal within 30 seconds of the last attempt is ignored, and so is one that
   arrives while a re-resolution is still running;
-- a resolver that **errors** stops the mechanism for the session, since a broken
-  source is not a stale one and retrying only repeats the failure;
-- a resolver that returns **the same value** stops it too: the upstream just
-  refused that value, so re-sending it would only be refused again.
+- a refused credential whose source **errors** is given up for the session, since
+  a broken source is not a stale one and retrying only repeats the failure;
+- a refused credential whose source returns **the same value** is given up too: the
+  upstream just refused that value, so re-sending it would only be refused again.
+  It is taken up again if its source turns out to hold a new value when another
+  credential is refused.
+
+Giving one credential up says nothing about the others, which go on being
+re-resolved. A warning names the destination and the header of the one given up,
+and never its value: it stays in force, so its requests go on being refused. To
+start again from its source, end the session and launch another.
 
 A `401` from a host carrying no injection is never a signal. Otherwise any
-allowed destination, including one the agent chose, could drive the resolver.
+allowed destination, including one the agent chose, could drive the resolver. Nor
+is a `401` that answers a request sent with a value replaced since: it says
+nothing about the one in use now.
 
 A credential formed by a [signer plugin](../plugins/signer) is not
 refreshed at all: there is no token to renew, only a key the plugin computes

@@ -4942,9 +4942,9 @@ mod tests {
             let scope = inject_host.to_string();
             // The supervisor's copy, apart from the proxy's: what the test reads afterwards is what
             // the proxy installed from the set it was handed back.
-            let refresh = Arc::new(CredentialRefresh::new(
+            let refresh = Arc::new(CredentialRefresh::answering(
                 Arc::new(Credentials::decode(credentials.encode().unwrap()).unwrap()),
-                Box::new(move |_| {
+                move |_| {
                     seen.fetch_add(1, Ordering::SeqCst);
                     Ok((
                         vec![HeaderInjection::fixed(
@@ -4954,7 +4954,7 @@ mod tests {
                         )],
                         Vec::new(),
                     ))
-                }),
+                },
             ));
             let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
             let ctx = ctx
@@ -5074,6 +5074,64 @@ mod tests {
             Some("Bearer admitted"),
             "the stream injects from the state its head was scanned under: {seen:?}"
         );
+    }
+
+    /// A late `401` on this plane says nothing about the value in force, as on the two HTTP/1.1
+    /// ones: the stream it answers carried the one a re-resolution has replaced since.
+    #[test]
+    fn a_late_refusal_of_a_replaced_value_asks_for_nothing_on_the_h2_plane() {
+        use crate::sandbox::proxy::inject::CredentialSet;
+        use crate::sandbox::proxy::{CredentialRefresh, Credentials, HeaderInjection};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let bearer = |value: &str| {
+            let rule = crate::allowlist::classify("grpc.test:*").unwrap();
+            vec![HeaderInjection::fixed(rule, "authorization", value)]
+        };
+        let trace = Arc::new(H2Trace::default());
+        let refuses = UpstreamReply {
+            status: StatusCode::UNAUTHORIZED,
+            ..UpstreamReply::grpc("")
+        };
+        let (addr, upstream_ca) =
+            spawn_h2_upstream(1, vec![b"h2".to_vec()], refuses, Arc::clone(&trace));
+        let held = || {
+            let floor = crate::sandbox::redact::MIN_LEN_DEFAULT;
+            Arc::new(Credentials::new(
+                bearer("Bearer before"),
+                Vec::new(),
+                floor,
+                Vec::new(),
+            ))
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::clone(&calls);
+        let refresh = CredentialRefresh::answering(held(), move |_| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Ok((bearer("Bearer refreshed"), Vec::new()))
+        });
+        let credentials = held();
+        let installs = Arc::clone(&credentials);
+        let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+        let ctx = ctx
+            .with_shared_credentials(Arc::clone(&credentials))
+            .with_refresh(Arc::new(refresh))
+            .with_resolver(Box::new(move |_| {
+                installs.replace(CredentialSet {
+                    injections: bearer("Bearer after"),
+                    needles: Vec::new(),
+                });
+                Ok(vec![IpAddr::from([127, 0, 0, 1])])
+            }));
+
+        let request = grpc_request(&[]);
+        let answer = through_h2_proxy(&ctx, "grpc.test", addr.port(), request, None, &trace);
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+        let carried = trace.seen_one();
+        assert_eq!(carried.header("authorization"), Some("Bearer before"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing to ask about");
+        let set = credentials.snapshot();
+        assert_eq!(set.injections[0].value(), "Bearer after");
     }
 
     /// Two streams of one tunnel that carry different values of the same credential do not share

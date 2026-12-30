@@ -106,7 +106,7 @@ pub(crate) struct ProxyCtx {
     pub(super) timeout: Duration,
     /// The live credential state: the injections to apply and the needles to scan for, as one
     /// unit. Shared between the connection threads, and replaced whole when the supervisor hands
-    /// back a re-resolved set ([`Self::credential_refused`]).
+    /// back a re-resolved set ([`Self::credentials_refused`]).
     pub(super) credentials: Arc<Credentials>,
     /// This proxy's end of what the supervisor tells it: the live `--session` rules it folds into
     /// its policy for every decision ([`effective_policy`]), pushed whole and confirmed before the
@@ -756,14 +756,15 @@ impl ProxyCtx {
         self
     }
 
-    /// Ask the supervisor to re-resolve the credentials, since an injection target refused the one
-    /// it was given, and install the set it hands back.
+    /// Ask the supervisor to re-resolve the credentials an injection target refused, and install the
+    /// set it hands back. `carried` are the positions, in the set `sent`, of those the refused
+    /// request carried.
     ///
-    /// Called only for a `401` from a host that actually carries an injection: an unrelated refusal
-    /// says nothing about our credential, and spending a resolver run on it would let any allowed
-    /// host drive sbx's resolver. Whether to re-resolve is the supervisor's decision, under bounds
-    /// it holds ([`super::inject::CredentialRefresh::start`]), so this is safe to call on every
-    /// such response;
+    /// Nothing is asked when it carried none, or none a refusal still says something about
+    /// ([`super::inject::refused_in_force`]): an unrelated refusal says nothing about our credential,
+    /// and spending a resolver run on it would let any allowed host drive sbx's resolver. Whether to
+    /// re-resolve is the supervisor's decision, under bounds it holds
+    /// ([`super::inject::CredentialRefresh::start`]), so this is safe to call on every such response;
     /// nothing comes back when it declines, or when the launch has nothing to refresh.
     ///
     /// The request that met the `401` is already lost: its head has been relayed to the cage by the
@@ -772,8 +773,16 @@ impl ProxyCtx {
     ///
     /// A signer the new set keeps is asked through the conversation already open with it
     /// ([`super::inject::CredentialSet::decode_over`]).
-    pub(super) fn credential_refused(&self) {
-        if let Some(set) = self.link.refresh().and_then(|handed| {
+    pub(super) fn credentials_refused(
+        &self,
+        sent: &super::inject::CredentialSet,
+        carried: &[usize],
+    ) {
+        let refused = super::inject::refused_in_force(sent, &self.credentials.snapshot(), carried);
+        if refused.is_empty() {
+            return;
+        }
+        if let Some(set) = self.link.refresh(refused).and_then(|handed| {
             super::inject::CredentialSet::decode_over(handed, &self.credentials.snapshot()).ok()
         }) {
             self.credentials.replace(set);
@@ -1216,18 +1225,15 @@ mod wiring_tests {
         ));
         let proxys = Arc::new(Credentials::decode(supervisors.encode().unwrap()).unwrap());
         let before = conversation(&proxys.snapshot(), 1);
-        let refresh = Arc::new(CredentialRefresh::new(
-            supervisors,
-            Box::new(move |standing| {
-                Ok((
-                    vec![
-                        HeaderInjection::fixed(rule("fixed.test"), "Authorization", "Bearer new"),
-                        standing[1].clone(),
-                    ],
-                    Vec::new(),
-                ))
-            }),
-        ));
+        let refresh = Arc::new(CredentialRefresh::answering(supervisors, move |standing| {
+            Ok((
+                vec![
+                    HeaderInjection::fixed(rule("fixed.test"), "Authorization", "Bearer new"),
+                    standing[1].clone(),
+                ],
+                Vec::new(),
+            ))
+        }));
         let ctx = ProxyCtx::new(
             Arc::new(crate::sandbox::proxy::ca::Ca::ephemeral().unwrap()),
             EgressPolicy::default(),
@@ -1235,7 +1241,7 @@ mod wiring_tests {
         .unwrap()
         .with_shared_credentials(Arc::clone(&proxys))
         .with_refresh(refresh);
-        ctx.credential_refused();
+        ctx.credentials_refused(&proxys.snapshot(), &[0]);
         let after = proxys.snapshot();
         assert_eq!(
             after.injections[0].value(),

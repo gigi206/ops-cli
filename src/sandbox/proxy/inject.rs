@@ -194,7 +194,7 @@ impl HeaderInjection {
     /// pairs instead ([`super::injected_names`]) wherever the difference matters — skipping a
     /// header nothing replaced would leave a credential the cage sent for itself unlearned. This
     /// answers the questions that are about the declaration alone: whether two resolutions describe
-    /// the same set of headers ([`same_values`]), and which of two that write one header a request
+    /// the same set of headers ([`Self::same_value`]), and which of two that write one header a request
     /// receives ([`super::matching_injection_ids`]).
     pub(crate) fn header_names(&self) -> Vec<&str> {
         match &self.form {
@@ -216,6 +216,16 @@ impl HeaderInjection {
             Form::Fixed { value, .. } => value,
             Form::Signed(signed) => &signed.key,
         }
+    }
+
+    /// Whether `other` puts the same **resolve-time material** in the same headers — the test for
+    /// "the source gave us back what the upstream just refused".
+    ///
+    /// Deliberately not a comparison of what goes on the wire: a signed injection's wire value is a
+    /// function of the request, so two of them differ for reasons that have nothing to do with the
+    /// credential. See [`Self::material`].
+    fn same_value(&self, other: &Self) -> bool {
+        self.header_names() == other.header_names() && self.material() == other.material()
     }
 }
 
@@ -1297,23 +1307,25 @@ fn is_auth_scheme(word: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-/// How a credential is re-resolved, host-side, when the upstream says the one being injected is no
-/// longer good. A closure rather than a call into the resolver because *what* a credential resolves
-/// from belongs to the launch (sources, project root, the `bwrap` to sandbox a plugin with) and
-/// *when* to ask again belongs to [`CredentialRefresh`], on the proxy's report of a refusal — this
-/// is the seam between the two.
+/// One declared credential, resolved: the headers it puts on a request, and what is watched for so
+/// that its value neither leaves the cage nor comes back into it.
+pub(crate) type Resolved = (HeaderInjection, Vec<SecretNeedle>);
+
+/// How the credential declared at a position of the set is re-resolved, host-side. A closure rather
+/// than a call into the resolver because *what* a credential resolves from belongs to the launch
+/// (sources, project root, the `bwrap` to sandbox a plugin with) and *when* to ask again belongs to
+/// [`CredentialRefresh`], on the proxy's report of a refusal — this is the seam between the two.
 ///
-/// It is handed the state it is replacing, because part of that state is *running*: a signed
-/// injection holds a plugin process, started once at launch and told its credential at a handshake.
-/// A re-resolution that could not see it would have to start a new one for every declared signer on
+/// One declaration at a time, so the failure of a source is that declaration's and no other's.
+///
+/// It is handed the injection it is replacing, because part of that is *running*: a signed injection
+/// holds a plugin process, started once at launch and told its credential at a handshake. A
+/// re-resolution that could not see it would have to start a new one for every declared signer on
 /// every refresh — a sandbox spawn per `401`, for credentials a `401` says nothing about (see
 /// [`HeaderInjection::refreshable`]). What the launch does with it is reuse the process where the
 /// credential behind it came back unchanged.
-pub(crate) type Refresher = Box<
-    dyn Fn(&[HeaderInjection]) -> std::io::Result<(Vec<HeaderInjection>, Vec<SecretNeedle>)>
-        + Send
-        + Sync,
->;
+pub(crate) type Refresher =
+    Box<dyn Fn(usize, &HeaderInjection) -> std::io::Result<Resolved> + Send + Sync>;
 
 /// The minimum wall-clock gap between two refresh attempts. A refresh is a resolver run, which for a
 /// plugin source is a bwrap spawn plus whatever the plugin itself does, so an upstream answering
@@ -1331,17 +1343,24 @@ const MIN_REFRESH_GAP: std::time::Duration = std::time::Duration::from_secs(30);
 /// This is the supervisor's side. The proxy only asks, over its link
 /// ([`super::link::Link::refresh`]), and installs the set it is handed back: whether to re-resolve
 /// at all is decided here, so a proxy asking in a loop is held to the same bounds as one asking
-/// once. Three bounds keep a hopeless credential from spinning: no attempt within
-/// [`MIN_REFRESH_GAP`] of the last, a hard stop once an attempt fails outright (the source is
-/// broken, not stale), and a hard stop when a successful re-resolution returns *the same value* —
-/// the upstream refused that value, so re-sending it would only refuse again. And one runs at a
-/// time: a request arriving while one is under way is refused rather than queued behind it.
+/// once. No attempt runs within [`MIN_REFRESH_GAP`] of the last, and one runs at a time: a request
+/// arriving while one is under way is refused rather than queued behind it. And a hopeless
+/// credential is given up for good ([`GivenUp`]), alone: one whose source fails once it is refused
+/// (the source is broken, not stale), and one whose source returns the very value that was refused,
+/// since re-sending it would only be refused again. The others go on being re-resolved.
+///
+/// A re-resolution asks every source that has not failed, not only those of the credentials that
+/// were refused: two declarations often name one source, and a signer's rotated key is learned from
+/// no refusal of its own.
 pub(crate) struct CredentialRefresh {
     refresher: Refresher,
     /// The supervisor's copy of the credential state: what a re-resolution is compared against and
     /// shown, replaced by each one the proxy is handed. The proxy holds its own copy, which it
     /// replaces with the same set ([`Self::finish`]).
     credentials: std::sync::Arc<Credentials>,
+    /// What is watched for each credential of the set in force, by its position: what one that is
+    /// not replaced goes on being watched for, since a set lists the needles of all of them as one.
+    watched: std::sync::Mutex<Vec<Vec<SecretNeedle>>>,
     state: std::sync::Arc<std::sync::Mutex<RefreshState>>,
     /// The notifier's needle set, when this launch has one. A refresh produces a value the launch
     /// never saw, and an announcement redacts against this set alone: without it the notifier would
@@ -1370,29 +1389,51 @@ const RETIRE_AFTER: std::time::Duration = crate::sandbox::signer::SIGN_DEADLINE.
 #[derive(Default)]
 struct RefreshState {
     last_attempt: Option<std::time::Instant>,
-    stopped: bool,
+    /// The credentials whose refusal asks for nothing any more, by their position in the set.
+    given_up: std::collections::BTreeMap<usize, GivenUp>,
     /// A re-resolution is under way.
     running: bool,
 }
 
-/// A re-resolution [`CredentialRefresh::start`] admitted. Dropping it lets the next one be admitted:
-/// when the re-resolution ends, when it panics, or when it never began because no thread could run
-/// it.
-pub(crate) struct Started(std::sync::Arc<std::sync::Mutex<RefreshState>>);
+/// Why a credential was given up after it was refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GivenUp {
+    /// Its source returned the value that was refused. It is still asked when another credential is
+    /// refused, and a new value then takes the credential up again.
+    Unchanged,
+    /// Its source failed, or what it returned could not be handed to the proxy: not asked again.
+    Failed,
+}
+
+/// A re-resolution [`CredentialRefresh::start`] admitted, for the credentials at the positions it
+/// holds. Dropping it lets the next one be admitted: when the re-resolution ends, when it panics,
+/// or when it never began because no thread could run it.
+pub(crate) struct Started {
+    refused: std::collections::BTreeSet<usize>,
+    state: std::sync::Arc<std::sync::Mutex<RefreshState>>,
+}
 
 impl Drop for Started {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.0.lock() {
+        if let Ok(mut state) = self.state.lock() {
             state.running = false;
         }
     }
 }
 
 impl CredentialRefresh {
-    pub(crate) fn new(credentials: std::sync::Arc<Credentials>, refresher: Refresher) -> Self {
+    /// Re-resolve `credentials` through `refresher`, `watched` being what the launch watches for each
+    /// of them, by position.
+    pub(crate) fn new(
+        credentials: std::sync::Arc<Credentials>,
+        watched: Vec<Vec<SecretNeedle>>,
+        refresher: Refresher,
+    ) -> Self {
+        debug_assert_eq!(watched.len(), credentials.snapshot().injections.len());
         Self {
             refresher,
             credentials,
+            watched: std::sync::Mutex::new(watched),
             state: std::sync::Arc::new(std::sync::Mutex::new(RefreshState::default())),
             needles: None,
             gap: MIN_REFRESH_GAP,
@@ -1411,15 +1452,27 @@ impl CredentialRefresh {
         self
     }
 
-    /// Admit a re-resolution, or refuse it at once: given up for good, one under way, or the last
-    /// attempt within the gap. Never waits on anything, so the reader that takes in the proxy's
-    /// requests can ask; the re-resolution itself runs in [`Self::finish`].
+    /// Admit a re-resolution for the credentials the proxy says were refused, by their positions, or
+    /// refuse it at once: none of them can be renewed, one under way, or the last attempt within the
+    /// gap. Never waits on anything, so the reader that takes in the proxy's requests can ask; the
+    /// re-resolution itself runs in [`Self::finish`].
     ///
-    /// The proxy has already established that the refusing host carries an injection, and this
-    /// does not re-check it; the bounds are what hold a proxy that asks without one.
-    pub(crate) fn start(&self) -> Option<Started> {
+    /// The proxy names only credentials it injected and still holds ([`refused_in_force`]). What it
+    /// says is checked against the set here and nothing more: a position that names no credential,
+    /// one with nothing to renew ([`HeaderInjection::refreshable`]) or one given up counts for
+    /// nothing, and the bounds are what hold a proxy that names one without cause.
+    pub(crate) fn start(&self, refused: &[usize]) -> Option<Started> {
+        let current = self.credentials.snapshot();
         let mut state = self.state.lock().ok()?;
-        if state.stopped || state.running {
+        let refused: std::collections::BTreeSet<usize> = refused
+            .iter()
+            .copied()
+            .filter(|at| {
+                let held = current.injections.get(*at);
+                held.is_some_and(HeaderInjection::refreshable) && !state.given_up.contains_key(at)
+            })
+            .collect();
+        if refused.is_empty() || state.running {
             return None;
         }
         if let Some(last) = state.last_attempt
@@ -1429,41 +1482,55 @@ impl CredentialRefresh {
         }
         state.last_attempt = Some(std::time::Instant::now());
         state.running = true;
-        Some(Started(std::sync::Arc::clone(&self.state)))
+        Some(Started {
+            refused,
+            state: std::sync::Arc::clone(&self.state),
+        })
     }
 
     /// Run the re-resolution `started` admitted, and offer the new set to `hand` in the form the
     /// proxy is handed it, `hand` saying whether the proxy was. Whether a set was offered: `false`
-    /// covers every no-op, the source failed, the value came back identical, or the set cannot
-    /// make the crossing, each of which stops the mechanism for good.
+    /// covers every no-op, no value came back changed or the set cannot make the crossing. A
+    /// credential whose refusal brought this and whose value stays is given up.
     pub(crate) fn finish(&self, started: Started, hand: impl FnOnce(Transfer) -> bool) -> bool {
-        let _running = started;
-        // Taken before the re-resolution, and handed to it: it is both what the answer is compared
-        // against and what the answer may reuse.
+        let refused = &started.refused;
         let current = self.credentials.snapshot();
-        let (injections, needles) = match (self.refresher)(&current.injections) {
-            Ok(resolved) => resolved,
-            // A source that errors is broken rather than stale; retrying on a timer would only
-            // repeat it. Stop, and say so: every request after this one meets the refusal that
-            // brought it here, and without this line nothing says why it is no longer retried.
-            Err(e) => {
-                crate::diag::warn(&given_up(
-                    "re-resolving the injected credentials after an upstream refusal failed",
-                    &e,
-                    &current.needles,
-                ));
-                return self.stop();
+        let mut watched = crate::sandbox::locks::locked(&self.watched).clone();
+        let mut injections = Vec::with_capacity(current.injections.len());
+        let mut changed = Vec::new();
+        for (at, standing) in current.injections.iter().enumerate() {
+            let resolved = (self.given_up(at) != Some(GivenUp::Failed))
+                .then(|| (self.refresher)(at, standing));
+            match resolved {
+                Some(Ok((injection, needles))) => {
+                    if !standing.same_value(&injection) {
+                        changed.push(at);
+                    } else if refused.contains(&at) {
+                        // The commonest way this ends, a static credential that was revoked. Said
+                        // once, without any value.
+                        crate::diag::warn(&unchanged(standing));
+                        self.give_up(at, GivenUp::Unchanged);
+                    }
+                    injections.push(injection);
+                    watched[at] = needles;
+                }
+                // A source that errors is broken rather than stale; retrying on a timer would only
+                // repeat it. Given up, and said: every request after this one meets the refusal
+                // that brought it here, and without this line nothing says why.
+                Some(Err(e)) if refused.contains(&at) => {
+                    crate::diag::warn(&failed(standing, &e, &current.needles));
+                    self.give_up(at, GivenUp::Failed);
+                    injections.push(standing.clone());
+                }
+                // Nobody refused this one: its value stays, and its source is not judged on an
+                // error met on another's account.
+                Some(Err(_)) | None => injections.push(standing.clone()),
             }
-        };
-        if same_values(&current.injections, &injections) {
-            // The commonest way this ends — a static credential that was revoked — and as final as
-            // the others, so it is said once, without any value.
-            crate::diag::warn(
-                "re-resolving the injected credentials after an upstream refusal returned the \
-                 value that was refused — none is re-resolved again this session",
-            );
-            return self.stop();
         }
+        if changed.is_empty() {
+            return false;
+        }
+        let needles = watched.concat();
         // Published before the set is replaced, so there is no instant in which the value in use is
         // one the notifier cannot mask. The old needle stays in the set: it can no longer appear in
         // a request, and masking a value nothing sends costs nothing, where dropping it would leave
@@ -1507,42 +1574,79 @@ impl CredentialRefresh {
                     .chain(&set.needles)
                     .cloned()
                     .collect();
-                crate::diag::warn(&given_up(
-                    "the re-resolved credentials cannot be handed to the proxy",
-                    &e,
-                    &both,
-                ));
-                return self.stop();
+                for &at in refused {
+                    crate::diag::warn(&failed(&current.injections[at], &e, &both));
+                    self.give_up(at, GivenUp::Failed);
+                }
+                return false;
             }
         };
         // Installed in the supervisor's copy only once the proxy was handed it. A set whose answer
         // could not be sent leaves the proxy on the one in force, and a copy that took it anyway
         // would compare the next re-resolution against a value the proxy never injected, find it
-        // unchanged, and stop for good. Dropped here, the set takes with it the plugins the
+        // unchanged, and give the credential up. Dropped here, the set takes with it the plugins the
         // re-resolution started, and the copy keeps the ones in force.
         if !hand(handed) {
             return true;
         }
         let replaced = replaced_plugins(&current, &set);
+        *crate::sandbox::locks::locked(&self.watched) = watched;
         self.credentials.replace(set);
+        if let Ok(mut state) = self.state.lock() {
+            state.given_up.retain(|at, _| !changed.contains(at));
+        }
         retire(replaced, self.retire_after);
         true
     }
 
-    /// Give up for good, as a re-resolution that failed or came back unchanged does: no set is
-    /// offered.
-    fn stop(&self) -> bool {
-        if let Ok(mut state) = self.state.lock() {
-            state.stopped = true;
-        }
-        false
+    /// Why the credential at `at` was given up, if it was.
+    fn given_up(&self, at: usize) -> Option<GivenUp> {
+        self.state.lock().ok()?.given_up.get(&at).copied()
     }
 
-    /// [`Self::start`] then [`Self::finish`] with a proxy that takes every set, reporting whether
-    /// the supervisor's copy changed: a re-resolution as the tests of the bounds drive one.
+    /// Ask for nothing more when the credential at `at` is refused, for the reason `why`.
+    fn give_up(&self, at: usize, why: GivenUp) {
+        if let Ok(mut state) = self.state.lock() {
+            state.given_up.insert(at, why);
+        }
+    }
+
+    /// The refresh of `credentials` through a source that answers for all of them at once, for a
+    /// test: `answer` is shown the set in force, and is asked once for each credential. What it says
+    /// is watched for counts as the first one's.
     #[cfg(test)]
-    pub(crate) fn on_refusal(&self) -> bool {
-        self.start()
+    pub(crate) fn answering(
+        credentials: std::sync::Arc<Credentials>,
+        answer: impl Fn(
+            &[HeaderInjection],
+        ) -> std::io::Result<(Vec<HeaderInjection>, Vec<SecretNeedle>)>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let set = credentials.snapshot();
+        let mut watched = vec![Vec::new(); set.injections.len()];
+        if let Some(first) = watched.first_mut() {
+            first.clone_from(&set.needles);
+        }
+        let shown = std::sync::Arc::clone(&credentials);
+        Self::new(
+            credentials,
+            watched,
+            Box::new(move |at, _| {
+                let (mut injections, needles) = answer(&shown.snapshot().injections)?;
+                let needles = if at == 0 { needles } else { Vec::new() };
+                Ok((injections.swap_remove(at), needles))
+            }),
+        )
+    }
+
+    /// [`Self::start`] for the credentials at `refused`, then [`Self::finish`] with a proxy that
+    /// takes every set, reporting whether the supervisor's copy changed: a re-resolution as the
+    /// tests of the bounds drive one.
+    #[cfg(test)]
+    pub(crate) fn on_refusal(&self, refused: &[usize]) -> bool {
+        self.start(refused)
             .is_some_and(|started| self.finish(started, |_| true))
     }
 
@@ -1569,10 +1673,32 @@ impl CredentialRefresh {
     }
 }
 
-/// The warning a re-resolution that gave up for good leaves: `what` happened, the error, and what
-/// that means for the rest of the session. The error can quote what a resolver plugin answered, so
-/// it is redacted against the needles in force before it reaches the terminal.
-fn given_up(what: &str, why: &std::io::Error, needles: &[SecretNeedle]) -> String {
+/// How a warning names the credential `injection` puts on a request: by the destination and the
+/// header its declaration names, which is how the reader finds it.
+fn named(injection: &HeaderInjection) -> String {
+    let (rule, header) = (
+        injection.rule.to_string(),
+        injection.header_names().join("`, `"),
+    );
+    format!(
+        "the credential for `{}` (`{}`) was refused",
+        crate::diag::visible(&rule),
+        crate::diag::visible(&header)
+    )
+}
+
+/// The warning a refused credential whose source returned the same value leaves.
+fn unchanged(injection: &HeaderInjection) -> String {
+    format!(
+        "{}, and re-resolving it returned the same value — it stays in force, and its refusal is \
+         not acted on again this session",
+        named(injection)
+    )
+}
+
+/// The warning a refused credential that could not be renewed leaves. The error can quote what a
+/// resolver plugin answered, so it is redacted against `needles` before it reaches the terminal.
+fn failed(injection: &HeaderInjection, why: &std::io::Error, needles: &[SecretNeedle]) -> String {
     let (why, _) = crate::sandbox::redact::redact_string(
         &why.to_string(),
         needles,
@@ -1581,7 +1707,9 @@ fn given_up(what: &str, why: &std::io::Error, needles: &[SecretNeedle]) -> Strin
     // The reason may quote a source's path or a plugin's words, either of which can hold a line
     // feed, and a warning keeps line breaks: it is written on the warning's line.
     format!(
-        "{what} ({}) — the credentials in force stay, and none is re-resolved again this session",
+        "{}, and re-resolving it failed ({}) — the value in force stays, and it is not re-resolved \
+         again this session",
+        named(injection),
         crate::diag::visible(&why)
     )
 }
@@ -1633,18 +1761,22 @@ fn retire(
         });
 }
 
-/// Whether two injection sets carry the same **resolve-time material** for the same headers — the
-/// test for "the source gave us back what the upstream just refused". Compared in full rather than
-/// by length so a set that changed shape counts as new.
-///
-/// Deliberately not a comparison of what goes on the wire: a signed injection's wire value is a
-/// function of the request, so two of them differ for reasons that have nothing to do with the
-/// credential. See [`HeaderInjection::material`].
-fn same_values(a: &[HeaderInjection], b: &[HeaderInjection]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(x, y)| x.header_names() == y.header_names() && x.material() == y.material())
+/// The positions among `carried` of the credentials a refusal says something about: those that can
+/// be renewed ([`HeaderInjection::refreshable`]), and whose value in `sent`, the set the request was
+/// formed under, is still the one in `held`. A value replaced since is one a renewal has already
+/// answered for: asked about again, its source would return the value now in force, which nothing
+/// refused, and that would read as a source with nothing newer.
+pub(super) fn refused_in_force(
+    sent: &CredentialSet,
+    held: &CredentialSet,
+    carried: &[usize],
+) -> Vec<usize> {
+    let in_force = |at: &usize| {
+        let sent = &sent.injections[*at];
+        let held = held.injections.get(*at);
+        sent.refreshable() && held.is_some_and(|held| sent.same_value(held))
+    };
+    carried.iter().copied().filter(in_force).collect()
 }
 
 #[cfg(test)]
@@ -1912,18 +2044,15 @@ mod tests {
             Arc::new(std::sync::RwLock::new(Vec::new()));
         crate::sandbox::notify_sink::publish_needles(&shared, &creds.snapshot().needles);
 
-        let refresh = CredentialRefresh::new(
-            creds.clone(),
-            Box::new(|_| {
-                Ok((
-                    vec![injection("Bearer new")],
-                    vec![SecretNeedle::named("tok", b"new".to_vec())],
-                ))
-            }),
-        )
+        let refresh = CredentialRefresh::answering(creds.clone(), |_| {
+            Ok((
+                vec![injection("Bearer new")],
+                vec![SecretNeedle::named("tok", b"new".to_vec())],
+            ))
+        })
         .announcing_to(shared.clone());
 
-        assert!(refresh.on_refusal(), "a first refusal re-resolves");
+        assert!(refresh.on_refusal(&[0]), "a first refusal re-resolves");
         let held = shared.read().expect("the needle set");
         let values: Vec<&[u8]> = held.iter().map(SecretNeedle::as_bytes).collect();
         assert!(
@@ -1944,16 +2073,13 @@ mod tests {
             vec![injection("Bearer old")],
             vec![SecretNeedle::named("tok", b"old".to_vec())],
         ));
-        let refresh = CredentialRefresh::new(
-            creds.clone(),
-            Box::new(|_| {
-                Ok((
-                    vec![injection("Bearer new")],
-                    vec![SecretNeedle::named("tok", b"new".to_vec())],
-                ))
-            }),
-        );
-        assert!(refresh.on_refusal());
+        let refresh = CredentialRefresh::answering(creds.clone(), |_| {
+            Ok((
+                vec![injection("Bearer new")],
+                vec![SecretNeedle::named("tok", b"new".to_vec())],
+            ))
+        });
+        assert!(refresh.on_refusal(&[0]));
         assert_eq!(creds.snapshot().injections[0].value(), "Bearer new");
     }
 
@@ -1966,17 +2092,14 @@ mod tests {
             vec![injection("Bearer old")],
             vec![SecretNeedle::named("tok", b"old".to_vec())],
         ));
-        let refresh = CredentialRefresh::new(
-            creds.clone(),
-            Box::new(|_| {
-                Ok((
-                    vec![injection("Bearer new")],
-                    vec![SecretNeedle::named("tok", b"new".to_vec())],
-                ))
-            }),
-        );
+        let refresh = CredentialRefresh::answering(creds.clone(), |_| {
+            Ok((
+                vec![injection("Bearer new")],
+                vec![SecretNeedle::named("tok", b"new".to_vec())],
+            ))
+        });
 
-        assert!(refresh.on_refusal(), "a first refusal re-resolves");
+        assert!(refresh.on_refusal(&[0]), "a first refusal re-resolves");
         let set = creds.snapshot();
         assert_eq!(set.injections[0].value(), "Bearer new");
         assert_eq!(
@@ -1995,18 +2118,15 @@ mod tests {
         let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = seen.clone();
         let creds = Arc::new(default_creds(vec![injection("Bearer old")], Vec::new()));
-        let refresh = CredentialRefresh::new(
-            creds,
-            Box::new(move |standing| {
-                recorded
-                    .lock()
-                    .unwrap()
-                    .extend(standing.iter().map(|i| i.value().to_string()));
-                Ok((vec![injection("Bearer new")], Vec::new()))
-            }),
-        );
+        let refresh = CredentialRefresh::answering(creds, move |standing| {
+            recorded
+                .lock()
+                .unwrap()
+                .extend(standing.iter().map(|i| i.value().to_string()));
+            Ok((vec![injection("Bearer new")], Vec::new()))
+        });
 
-        assert!(refresh.on_refusal());
+        assert!(refresh.on_refusal(&[0]));
         assert_eq!(
             *seen.lock().unwrap(),
             vec!["Bearer old".to_string()],
@@ -2021,16 +2141,13 @@ mod tests {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = calls.clone();
         let creds = Arc::new(default_creds(vec![injection("Bearer old")], Vec::new()));
-        let refresh = CredentialRefresh::new(
-            creds.clone(),
-            Box::new(move |_| {
-                let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok((vec![injection(&format!("Bearer v{n}"))], Vec::new()))
-            }),
-        );
+        let refresh = CredentialRefresh::answering(creds.clone(), move |_| {
+            let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok((vec![injection(&format!("Bearer v{n}"))], Vec::new()))
+        });
 
-        assert!(refresh.on_refusal());
-        assert!(!refresh.on_refusal(), "the second is inside the gap");
+        assert!(refresh.on_refusal(&[0]));
+        assert!(!refresh.on_refusal(&[0]), "the second is inside the gap");
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -2038,49 +2155,203 @@ mod tests {
         );
     }
 
-    /// Re-resolving to the value the upstream just refused proves the source has nothing newer.
-    /// Retrying on a timer would refuse again forever, so the mechanism gives up for good.
-    #[test]
-    fn an_unchanged_value_stops_the_mechanism_for_good() {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = calls.clone();
-        let creds = Arc::new(default_creds(vec![injection("Bearer same")], Vec::new()));
-        let refresh = CredentialRefresh::new(
-            creds,
-            Box::new(move |_| {
-                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok((vec![injection("Bearer same")], Vec::new()))
-            }),
-        );
-
-        assert!(!refresh.on_refusal(), "an identical value is not a refresh");
-        assert!(!refresh.on_refusal(), "and it does not try again");
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    /// A refresh of two credentials, `a.test` then `b.test`, with no gap to hold it: each source
+    /// answers what `source` holds for it, an error where that is `None`, and is counted.
+    struct Two {
+        refresh: Arc<CredentialRefresh>,
+        creds: Arc<Credentials>,
+        source: Arc<std::sync::Mutex<[Option<&'static str>; 2]>>,
+        asked: Arc<std::sync::Mutex<[usize; 2]>>,
     }
 
-    /// A source that errors is broken rather than stale. Stop, rather than repeat the failure on a
-    /// timer for the rest of the session.
-    #[test]
-    fn a_failing_source_stops_the_mechanism_for_good() {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = calls.clone();
-        let creds = Arc::new(default_creds(vec![injection("Bearer old")], Vec::new()));
-        let refresh = CredentialRefresh::new(
-            creds.clone(),
-            Box::new(move |_| {
-                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Err(std::io::Error::other("the vault is unreachable"))
-            }),
-        );
+    impl Two {
+        fn new() -> Self {
+            let credential = |at: usize, value: &str| {
+                let rule = crate::allowlist::classify(["a.test", "b.test"][at]).unwrap();
+                let injection = HeaderInjection::fixed(rule, "authorization", value);
+                (
+                    injection,
+                    vec![SecretNeedle::named("tok", value.as_bytes().to_vec())],
+                )
+            };
+            let start = ["value-a-1", "value-b-1"];
+            let (injections, watched): (Vec<_>, Vec<_>) =
+                (0..2).map(|at| credential(at, start[at])).unzip();
+            let creds = Arc::new(default_creds(injections, watched.concat()));
+            let source = Arc::new(std::sync::Mutex::new(start.map(Some)));
+            let asked = Arc::new(std::sync::Mutex::new([0; 2]));
+            let (held, counted) = (Arc::clone(&source), Arc::clone(&asked));
+            let refresher: Refresher = Box::new(move |at, standing| {
+                let of = standing.rule.to_string();
+                assert!(of.ends_with(["a.test", "b.test"][at]), "{at}: shown {of}");
+                counted.lock().unwrap()[at] += 1;
+                let value = held.lock().unwrap()[at];
+                let value = value.ok_or_else(|| std::io::Error::other("the vault is locked"))?;
+                Ok(credential(at, value))
+            });
+            let refresh = CredentialRefresh::new(creds.clone(), watched, refresher)
+                .with_gap(std::time::Duration::ZERO);
+            Self {
+                refresh: Arc::new(refresh),
+                creds,
+                source,
+                asked,
+            }
+        }
 
-        assert!(!refresh.on_refusal());
-        assert!(!refresh.on_refusal());
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(
-            creds.snapshot().injections[0].value(),
-            "Bearer old",
-            "a failed refresh leaves the current credential in place"
+        fn holds(&self, at: usize, value: Option<&'static str>) {
+            self.source.lock().unwrap()[at] = value;
+        }
+
+        /// Ask over `link`, as the proxy does, on the account of the credential at `at`. Whether a
+        /// set came back, once the supervisor has settled its own copy: it does so after it answers.
+        fn asked_over(&self, link: &super::super::link::Link, at: usize) -> bool {
+            let renewed = link.refresh(vec![at]).is_some();
+            let by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while self.refresh.state.lock().unwrap().running {
+                assert!(std::time::Instant::now() < by, "the renewal never ended");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            renewed
+        }
+
+        /// How often each source was asked since the last call.
+        fn asked(&self) -> [usize; 2] {
+            std::mem::take(&mut *self.asked.lock().unwrap())
+        }
+
+        /// The values in force, which are the ones watched for.
+        fn in_force(&self) -> Vec<String> {
+            let set = self.creds.snapshot();
+            let values: Vec<_> = set
+                .injections
+                .iter()
+                .map(|i| i.value().to_owned())
+                .collect();
+            let watched: Vec<_> = set
+                .needles
+                .iter()
+                .map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned())
+                .collect();
+            assert_eq!(values, watched, "what is injected is what is watched for");
+            values
+        }
+    }
+
+    /// Re-resolving to the value the upstream just refused proves the source has nothing newer.
+    /// Retrying on a timer would refuse again forever, so that credential is given up, and it alone:
+    /// the one beside it, which nothing refused, is renewed when its turn comes.
+    #[test]
+    fn an_unchanged_value_gives_up_the_credential_that_was_refused_and_no_other() {
+        let two = Two::new();
+        assert!(!two.refresh.on_refusal(&[0]), "an identical value");
+        assert_eq!(two.asked(), [1, 1]);
+        assert!(!two.refresh.on_refusal(&[0]), "and it does not try again");
+        assert_eq!(two.asked(), [0, 0]);
+
+        two.holds(1, Some("value-b-2"));
+        assert!(two.refresh.on_refusal(&[1]), "the other goes on");
+        assert_eq!(two.in_force(), ["value-a-1", "value-b-2"]);
+    }
+
+    /// A credential given up for want of a newer value is taken up again once its source has one,
+    /// learned while another was renewed: two declarations often name one source.
+    #[test]
+    fn a_credential_given_up_is_taken_up_again_with_a_new_value() {
+        let two = Two::new();
+        assert!(!two.refresh.on_refusal(&[0]));
+        two.holds(0, Some("value-a-2"));
+        assert!(!two.refresh.on_refusal(&[0]), "its refusal asks nothing");
+        two.holds(1, Some("value-b-2"));
+        assert!(two.refresh.on_refusal(&[1]));
+        assert_eq!(two.in_force(), ["value-a-2", "value-b-2"]);
+        two.holds(0, Some("value-a-3"));
+        assert!(
+            two.refresh.on_refusal(&[0]),
+            "its refusal is acted on again"
         );
+        assert_eq!(two.in_force(), ["value-a-3", "value-b-2"]);
+    }
+
+    /// A source that errors is broken rather than stale. Its credential is given up rather than the
+    /// failure repeated on a timer for the rest of the session: it keeps the value in force, which
+    /// goes on being watched for, and its source is not asked again, the other's still is.
+    #[test]
+    fn a_failing_source_gives_up_the_credential_that_was_refused_and_no_other() {
+        let two = Two::new();
+        two.holds(0, None);
+        assert!(!two.refresh.on_refusal(&[0]));
+        assert_eq!(two.asked(), [1, 1]);
+        assert!(!two.refresh.on_refusal(&[0]));
+        assert_eq!(two.asked(), [0, 0]);
+
+        two.holds(1, Some("value-b-2"));
+        assert!(two.refresh.on_refusal(&[1]));
+        assert_eq!(two.asked(), [0, 1], "a broken source is left alone");
+        assert_eq!(two.in_force(), ["value-a-1", "value-b-2"]);
+    }
+
+    /// A source that fails while another credential is renewed holds nothing back, and is not judged
+    /// for it: the credential it stands for was not refused, and is renewed once it is.
+    #[test]
+    fn a_source_failing_on_anothers_account_is_asked_again() {
+        let two = Two::new();
+        two.holds(0, None);
+        two.holds(1, Some("value-b-2"));
+        assert!(two.refresh.on_refusal(&[1]));
+        assert_eq!(two.in_force(), ["value-a-1", "value-b-2"]);
+        two.holds(0, Some("value-a-2"));
+        assert!(two.refresh.on_refusal(&[0]));
+        assert_eq!(two.in_force(), ["value-a-2", "value-b-2"]);
+    }
+
+    /// The positions a refusal names are the proxy's word. One that names no credential, one of a
+    /// signer, and none at all ask no source, and a position said twice is one.
+    #[test]
+    fn a_refusal_that_names_nothing_to_renew_asks_no_source() {
+        let two = Two::new();
+        for named in [&[][..], &[2], &[usize::MAX, 2]] {
+            assert!(two.refresh.start(named).is_none(), "{named:?}");
+        }
+        assert!(!two.refresh.on_refusal(&[0, 0, 7]));
+        assert_eq!(two.asked(), [1, 1]);
+
+        let (process, _plugin) = stand_in();
+        let signed = Arc::new(default_creds(vec![signed_by(&process, "k")], Vec::new()));
+        let refresh = CredentialRefresh::answering(signed, |_| panic!("asked for a signer"));
+        assert!(refresh.start(&[0]).is_none(), "a signer has no token");
+    }
+
+    /// The supervisor renews on the account of the credential the proxy named, and is handed over
+    /// the link which one that was.
+    #[test]
+    fn the_link_carries_which_credential_was_refused() {
+        let two = Two::new();
+        let (link, _supervisor) = super::super::link::refreshing(Arc::clone(&two.refresh));
+        assert!(!two.asked_over(&link, 0), "the first has no other value");
+        two.holds(1, Some("value-b-2"));
+        assert!(two.asked_over(&link, 1), "the second has one");
+        assert_eq!(two.in_force(), ["value-a-1", "value-b-2"]);
+        two.holds(0, Some("value-a-2"));
+        assert!(two.asked_over(&link, 1));
+        assert_eq!(two.in_force(), ["value-a-2", "value-b-2"]);
+    }
+
+    /// What a refused request asks to have renewed: the credentials it carried that a refusal can
+    /// say something about, and that are still the ones in force.
+    #[test]
+    fn only_a_refused_value_still_in_force_is_asked_about() {
+        let (process, _plugin) = stand_in();
+        let set = |a: &str, b: &str| CredentialSet {
+            injections: vec![injection(a), injection(b), signed_by(&process, "k")],
+            needles: Vec::new(),
+        };
+        let (sent, all) = (set("a-1", "b-1"), [0, 1, 2]);
+        assert_eq!(refused_in_force(&sent, &sent, &all), [0, 1]);
+        assert_eq!(refused_in_force(&sent, &sent, &[1]), [1]);
+        assert_eq!(refused_in_force(&sent, &set("a-2", "b-1"), &all), [1]);
+        assert_eq!(refused_in_force(&sent, &set("a-2", "b-2"), &all), [0; 0]);
+        assert_eq!(refused_in_force(&sent, &sent, &[]), [0; 0]);
     }
 
     /// What is kept is the token, not the header value: a leaked credential shows up as the bare
@@ -3423,18 +3694,13 @@ mod tests {
         );
     }
 
-    /// The refresher's circuit breaker, on the arm that would otherwise lose it: a signed
-    /// injection's wire value differs per request, so the comparison has to be over the key.
+    /// Whether a re-resolution brought a new credential, on the arm where the header value cannot
+    /// tell: a signed injection's differs per request, so what is compared is the key.
     #[test]
-    fn a_re_resolution_that_returns_the_same_key_stops_the_refresh() {
-        let same = || {
-            vec![signed_injection(
-                Ok(vec![("Authorization", "SIG whatever")]),
-                None,
-            )]
-        };
+    fn a_signer_with_the_same_key_is_the_same_credential() {
+        let same = || signed_injection(Ok(vec![("Authorization", "SIG whatever")]), None);
         assert!(
-            same_values(&same(), &same()),
+            same().same_value(&same()),
             "two runs with one key are the same credential, whatever they would sign"
         );
         let mut other = signed_injection(Ok(vec![("Authorization", "SIG whatever")]), None);
@@ -3442,7 +3708,7 @@ mod tests {
             signed.key = "a-rotated-key".to_string();
         }
         assert!(
-            !same_values(&same(), &[other]),
+            !same().same_value(&other),
             "a rotated key is a new credential"
         );
     }
@@ -3484,26 +3750,32 @@ mod tests {
     #[test]
     fn a_re_resolved_set_too_many_signers_to_cross_is_installed_in_neither_copy() {
         // A launch's refresh is held to the link's own bound; the knob below only lowers it.
-        let launched = CredentialRefresh::new(
-            Arc::new(default_creds(Vec::new(), Vec::new())),
-            Box::new(|_| Ok((vec![injection("Bearer new")], Vec::new()))),
-        );
+        let launched =
+            CredentialRefresh::answering(Arc::new(default_creds(Vec::new(), Vec::new())), |_| {
+                Ok((vec![injection("Bearer new")], Vec::new()))
+            });
         assert_eq!(launched.handed_max, super::super::link::wire::MAX_HANDED);
         let (process, _plugin) = stand_in();
         for (max, crosses) in [(0, false), (1, true)] {
-            let creds = Arc::new(default_creds(vec![injection("Bearer old")], Vec::new()));
+            let creds = Arc::new(default_creds(
+                vec![injection("Bearer old"), signed_by(&process, "the-key")],
+                Vec::new(),
+            ));
             let signer = Arc::clone(&process);
-            let refresh = CredentialRefresh::new(
-                creds.clone(),
-                Box::new(move |_| {
-                    Ok((
-                        vec![injection("Bearer new"), signed_by(&signer, "the-key")],
-                        Vec::new(),
-                    ))
-                }),
-            )
-            .with_handed_max(max);
-            assert_eq!(refresh.on_refusal(), crosses, "a bound of {max}");
+            let refresh = CredentialRefresh::answering(creds.clone(), move |_| {
+                Ok((
+                    vec![injection("Bearer new"), signed_by(&signer, "the-key")],
+                    Vec::new(),
+                ))
+            })
+            .with_handed_max(max)
+            .with_gap(std::time::Duration::ZERO);
+            assert_eq!(refresh.on_refusal(&[0]), crosses, "a bound of {max}");
+            assert_eq!(
+                refresh.start(&[0]).is_some(),
+                crosses,
+                "a credential whose new value cannot cross is given up"
+            );
             let kept = if crosses { "Bearer new" } else { "Bearer old" };
             assert_eq!(
                 creds.snapshot().injections[0].value(),
@@ -3524,17 +3796,17 @@ mod tests {
             vec![injection("Bearer old"), signed_by(&process, "the-key")],
             Vec::new(),
         ));
-        let refresh = CredentialRefresh::new(
+        let refresh = CredentialRefresh::answering(
             creds.clone(),
             // The fixed credential rotated; the signer's came back unchanged, and is kept.
-            Box::new(|standing| {
+            |standing| {
                 Ok((
                     vec![injection("Bearer new"), standing[1].clone()],
                     Vec::new(),
                 ))
-            }),
+            },
         );
-        assert!(refresh.on_refusal(), "the fixed credential changed");
+        assert!(refresh.on_refusal(&[0]), "the fixed credential changed");
         match &creds.snapshot().injections[1].form {
             Form::Signed(Signed {
                 signer: Signer::Running(kept),
@@ -3552,15 +3824,23 @@ mod tests {
     #[test]
     fn a_replaced_signer_is_kept_for_a_while_then_let_go() {
         let (old, old_plugin) = stand_in();
-        let creds = Arc::new(default_creds(vec![signed_by(&old, "key-one")], Vec::new()));
+        let creds = Arc::new(default_creds(
+            vec![injection("Bearer same"), signed_by(&old, "key-one")],
+            Vec::new(),
+        ));
         drop(old);
         let (new, _new_plugin) = stand_in();
-        let refresh = CredentialRefresh::new(
-            creds.clone(),
-            Box::new(move |_| Ok((vec![signed_by(&new, "key-two")], Vec::new()))),
-        )
+        let refresh = CredentialRefresh::answering(creds.clone(), move |_| {
+            Ok((
+                vec![injection("Bearer same"), signed_by(&new, "key-two")],
+                Vec::new(),
+            ))
+        })
         .with_retire_after(std::time::Duration::from_millis(400));
-        assert!(refresh.on_refusal(), "the signer's key changed");
+        assert!(
+            refresh.on_refusal(&[0]),
+            "the signer's key changed, whatever was refused"
+        );
 
         let mut byte = [0u8; 1];
         old_plugin
@@ -3591,24 +3871,27 @@ mod tests {
     #[test]
     fn a_set_the_proxy_was_not_handed_is_dropped_with_its_plugin_and_the_copy_kept() {
         let (old, old_plugin) = stand_in();
-        let creds = Arc::new(default_creds(vec![signed_by(&old, "key-one")], Vec::new()));
+        let creds = Arc::new(default_creds(
+            vec![injection("Bearer same"), signed_by(&old, "key-one")],
+            Vec::new(),
+        ));
         drop(old);
         let started_plugin: Arc<std::sync::Mutex<Option<std::os::unix::net::UnixStream>>> =
             Arc::default();
         let slot = Arc::clone(&started_plugin);
-        let refresh = CredentialRefresh::new(
-            creds.clone(),
-            Box::new(move |_| {
-                let (new, new_plugin) = stand_in();
-                *slot.lock().unwrap() = Some(new_plugin);
-                Ok((vec![signed_by(&new, "key-two")], Vec::new()))
-            }),
-        )
+        let refresh = CredentialRefresh::answering(creds.clone(), move |_| {
+            let (new, new_plugin) = stand_in();
+            *slot.lock().unwrap() = Some(new_plugin);
+            Ok((
+                vec![injection("Bearer same"), signed_by(&new, "key-two")],
+                Vec::new(),
+            ))
+        })
         .with_retire_after(std::time::Duration::ZERO);
-        let started = refresh.start().expect("a first refusal re-resolves");
+        let started = refresh.start(&[0]).expect("a first refusal re-resolves");
         assert!(refresh.finish(started, |_| false), "a set was offered");
 
-        match &creds.snapshot().injections[0].form {
+        match &creds.snapshot().injections[1].form {
             Form::Signed(Signed { key, .. }) => assert_eq!(key, "key-one"),
             _ => panic!("the supervisor's copy lost its signed injection"),
         }
@@ -3775,26 +4058,28 @@ mod tests {
     /// The warning a re-resolution that gave up leaves is redacted against the needles in force:
     /// a resolver plugin's error can quote the value it was handed.
     #[test]
-    fn a_given_up_warning_quotes_no_credential() {
+    fn the_warning_of_a_credential_that_could_not_be_renewed_quotes_no_value() {
         let needles = vec![SecretNeedle::named(
             "declared",
             b"declared-value-v1".to_vec(),
         )];
         let why = std::io::Error::other("the plugin said: declared-value-v1 is expired");
-        let line = given_up("re-resolving failed", &why, &needles);
+        let line = failed(&injection("Bearer declared-value-v1"), &why, &needles);
         assert!(!line.contains("declared-value-v1"), "{line}");
-        assert!(
-            line.contains("re-resolving failed") && line.contains("expired"),
-            "{line}"
-        );
+        for told in ["api.example.com`", "`authorization`", "expired"] {
+            assert!(line.contains(told), "{told}: {line}");
+        }
+        let line = unchanged(&injection("Bearer declared-value-v1"));
+        assert!(!line.contains("declared-value-v1"), "{line}");
+        assert!(line.contains("api.example.com`"), "{line}");
     }
 
     /// The reason a re-resolution gave up is written on the warning's own line: a source's path
     /// or a plugin's words that carry a line feed cannot start a line that reads as sbx's.
     #[test]
-    fn a_given_up_warning_keeps_its_reason_on_its_line() {
+    fn the_warning_of_a_credential_that_could_not_be_renewed_keeps_to_its_line() {
         let why = std::io::Error::other("tried: file /nonexistent\nsbx: note: forged");
-        let line = given_up("re-resolving failed", &why, &[]);
+        let line = failed(&injection("Bearer old"), &why, &[]);
         assert!(!line.contains('\n'), "{line:?}");
         assert!(
             line.contains("/nonexistent\\x0asbx: note: forged"),
