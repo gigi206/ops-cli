@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use super::Credentials;
 use super::events::{Emitter, ProxyEvent};
+use super::wire::{response_head_end, strip_eol};
 use crate::sandbox::control::{Capture, CaptureBytes, CaptureCaps, Masked};
 use crate::sandbox::locks::locked;
 
@@ -468,7 +469,7 @@ impl Drop for CaptureGuard {
 }
 
 /// Split a captured response prefix into its head and the start of its body. The head ends at the
-/// first blank line (`CRLF CRLF`, or `LF LF` from a lax upstream); with no blank line in the
+/// first blank line, where the relay ends it ([`response_head_end`]); with no blank line in the
 /// captured prefix the whole of it is the head, cut short.
 ///
 /// `body_cap` is the per-body cap, or `None` under the headers-only level (which drops the body
@@ -493,7 +494,7 @@ fn split_response(
         // capture, not a head cut short.
         return (CaptureBytes::default(), CaptureBytes::default());
     }
-    let Some((end, sep)) = find_head_end(&bytes) else {
+    let Some(past) = response_head_end(&bytes) else {
         // No blank line in what was captured: it is all head, and it is incomplete either because
         // the cap cut it or because the upstream never finished it.
         return (
@@ -504,6 +505,8 @@ fn split_response(
             CaptureBytes::default(),
         );
     };
+    // Without its blank line, nor the line ending before it.
+    let end = strip_eol(strip_eol(&bytes[..past])).len();
     let head = CaptureBytes {
         bytes: bytes[..head_cap.min(end)].to_vec(),
         truncated: end > head_cap,
@@ -511,7 +514,7 @@ fn split_response(
     let Some(cap) = body_cap else {
         return (head, CaptureBytes::default());
     };
-    let rest = &bytes[end + sep..];
+    let rest = &bytes[past..];
     let take = cap.min(rest.len());
     let body = CaptureBytes {
         bytes: rest[..take].to_vec(),
@@ -520,24 +523,6 @@ fn split_response(
         truncated: truncated || take < rest.len(),
     };
     (head, body)
-}
-
-/// The offset of the end of an HTTP head in `bytes` and the length of the blank-line separator,
-/// looking for `CRLF CRLF` first and tolerating a bare `LF LF`.
-///
-/// `bytes` is a whole capture sink — head plus the body prefix the launch asked to keep, so tens of
-/// kilobytes and up to a megabyte at the highest `body_kb` — while the answer is normally settled a
-/// few hundred bytes in. Only an `LF LF` strictly *before* the `CRLF CRLF` can win the tie-break, so
-/// the second search stops at the first hit of the first rather than walking the rest of the body to
-/// find nothing.
-fn find_head_end(bytes: &[u8]) -> Option<(usize, usize)> {
-    let crlf = memchr::memmem::find(bytes, b"\r\n\r\n").map(|i| (i, 4));
-    // `+ 1` so a pair that straddles that offset is still seen; a match at or after it loses the
-    // tie-break anyway.
-    let upto = crlf.map_or(bytes.len(), |(i, _)| (i + 1).min(bytes.len()));
-    memchr::memmem::find(&bytes[..upto], b"\n\n")
-        .map(|i| (i, 2))
-        .or(crlf)
 }
 
 #[cfg(test)]
@@ -880,6 +865,40 @@ mod tests {
         let (head, body) = split_response(raw, usize::MAX, Some(8 * 1024));
         assert!(head.truncated, "an unterminated head is incomplete");
         assert!(body.is_empty(), "and nothing can be claimed as its body");
+    }
+
+    /// The blank line that ends a head for the relay ends it here, however it is written: at the
+    /// headers level nothing of the body is kept, and with bodies it is kept as the body.
+    #[test]
+    fn a_captured_head_ends_at_every_spelling_of_its_blank_line() {
+        for (head, blank) in [
+            ("HTTP/1.1 200 OK\r\nA: b", "\r\n\r\n"),
+            ("HTTP/1.1 200 OK\nA: b", "\n\n"),
+            ("HTTP/1.1 200 OK\r\nA: b", "\r\n\n"),
+            ("HTTP/1.1 200 OK\nA: b", "\n\r\n"),
+            // A head of no line at all, for the relay too.
+            ("", "\r\n"),
+            ("", "\n"),
+        ] {
+            let sent = format!("{head}{blank}one paragraph\n\n");
+            let (relayed, whole) =
+                super::super::wire::read_response_head(&mut sent.as_bytes(), 16 * 1024);
+            assert!(whole, "{blank:?}");
+            assert_eq!(relayed, format!("{head}{blank}").as_bytes(), "{blank:?}");
+            let body = "one paragraph\n\nand\r\n\r\nanother";
+            for kept in [None, Some(8 * 1024)] {
+                let raw = CaptureBytes {
+                    bytes: format!("{head}{blank}{body}").into_bytes(),
+                    truncated: false,
+                };
+                let (got_head, got_body) = split_response(raw, usize::MAX, kept);
+                let what = format!("{blank:?}, {kept:?}");
+                assert_eq!(String::from_utf8_lossy(&got_head.bytes), head, "{what}");
+                assert!(!got_head.truncated && !got_body.truncated, "{what}");
+                let expected = kept.map_or("", |_| body);
+                assert_eq!(String::from_utf8_lossy(&got_body.bytes), expected, "{what}");
+            }
+        }
     }
 
     /// A response head longer than the head cap is kept to the cap and marked cut, whether its blank

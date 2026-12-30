@@ -740,10 +740,25 @@ pub(crate) fn read_response_head<R: BufRead>(r: &mut R, max: usize) -> (Vec<u8>,
         if buf.len() > max {
             return (buf, false);
         }
-        if matches!(&buf[start..], b"\r\n" | b"\n") {
+        if is_blank_line(&buf[start..]) {
             return (buf, true);
         }
     }
+}
+
+/// Whether `line`, its ending included, is the empty one that ends a response's head.
+fn is_blank_line(line: &[u8]) -> bool {
+    matches!(line, b"\r\n" | b"\n")
+}
+
+/// Where the head of the response `bytes` opens with ends, for a reader that holds what follows it
+/// as well: where [`read_response_head`] ends it, or `None` where that one finds no end.
+pub(super) fn response_head_end(bytes: &[u8]) -> Option<usize> {
+    let mut end = 0;
+    bytes.split_inclusive(|&b| b == b'\n').find_map(|line| {
+        end += line.len();
+        is_blank_line(line).then_some(end)
+    })
 }
 
 /// Where an HTTP/1.1 response body ends, decided from the response head (RFC 9112 §6.3).
