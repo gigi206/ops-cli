@@ -949,7 +949,13 @@ fn follow_log(path: &Path, mut pos: u64, data_dir: &Path, id: u32) -> ExitCode {
     }
 }
 
-/// Copy whatever the log has gained since `pos` to `out`, advancing `pos` by what was delivered.
+/// Copy what the log has gained since `pos` to `out`, a chunk at a time, advancing `pos` by what
+/// was delivered.
+///
+/// It stops where the log ended as the drain began. The cage writes the log, as fast as it likes: a
+/// drain that read on to the end would not return while the cage outran it, and one that held what
+/// it read before writing it would hold whatever was written while its reader was paused, in memory
+/// no limit of the cage's covers. What came after that end is the next drain's.
 ///
 /// Best-effort on the *read* side: a transient read failure skips one poll rather than ending the
 /// follow, and the log is append-only so a later poll picks up everything that was missed. A
@@ -961,20 +967,32 @@ fn drain_log<W: std::io::Write>(path: &Path, pos: &mut u64, out: &mut W) -> std:
     let Ok(mut file) = std::fs::File::open(path) else {
         return Ok(());
     };
-    if file.metadata().map(|m| m.len()).unwrap_or(0) <= *pos {
+    let end = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if end <= *pos || file.seek(SeekFrom::Start(*pos)).is_err() {
         return Ok(());
     }
-    if file.seek(SeekFrom::Start(*pos)).is_err() {
-        return Ok(());
+    match copy_log(file.take(end - *pos), &mut Delivered { out, pos }) {
+        Err(CopyFailed::Write(e)) => Err(e),
+        Ok(()) | Err(CopyFailed::Read(_)) => Ok(()),
     }
-    let mut buf = Vec::new();
-    if file.read_to_end(&mut buf).is_err() {
-        return Ok(());
+}
+
+/// `out`, with `pos` moved by each write it takes.
+struct Delivered<'a, W> {
+    out: &'a mut W,
+    pos: &'a mut u64,
+}
+
+impl<W: std::io::Write> std::io::Write for Delivered<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let taken = self.out.write(buf)?;
+        *self.pos += taken as u64;
+        Ok(taken)
     }
-    out.write_all(&buf)?;
-    out.flush()?;
-    *pos += buf.len() as u64;
-    Ok(())
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
 }
 
 /// The code a reading ends with once a write of the log to standard output has failed. The failure
@@ -1455,6 +1473,55 @@ mod tests {
         // A log that is not there is not a delivery failure: the follow keeps polling for it.
         let mut pos = 0u64;
         assert!(drain_log(&dir.join("no-such.log"), &mut pos, &mut ClosedPipe).is_ok());
+    }
+
+    /// A stdout stand-in that notes the largest write it takes, and has the log grow by `grows` at
+    /// the first one, as a cage that goes on writing does.
+    struct Watched {
+        log: std::path::PathBuf,
+        grows: Vec<u8>,
+        took: Vec<u8>,
+        largest: usize,
+    }
+
+    impl std::io::Write for Watched {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let grows = std::mem::take(&mut self.grows);
+            let log = std::fs::OpenOptions::new().append(true).open(&self.log);
+            log?.write_all(&grows)?;
+            self.largest = self.largest.max(buf.len());
+            self.took.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A drain of a long backlog holds one chunk of it at a time, and ends where the log ended when
+    /// it began: what the cage wrote meanwhile is delivered by the next one.
+    #[test]
+    fn a_drain_holds_one_chunk_and_ends_where_the_log_ended_as_it_began() {
+        let dir = crate::testutil::TmpDir::new();
+        let path = dir.join("4242.log");
+        let backlog: Vec<u8> = (0..5 * LOG_CHUNK).map(|n| (n % 251) as u8).collect();
+        std::fs::write(&path, &backlog).unwrap();
+        let mut out = Watched {
+            log: path.clone(),
+            grows: vec![b'x'; 3 * LOG_CHUNK as usize],
+            took: Vec::new(),
+            largest: 0,
+        };
+
+        let mut pos = 0u64;
+        drain_log(&path, &mut pos, &mut out).unwrap();
+        assert_eq!(pos, backlog.len() as u64, "the drain ends where it began");
+        assert!(out.took == backlog, "{} bytes delivered", out.took.len());
+        assert!(out.largest <= LOG_CHUNK as usize, "held {}", out.largest);
+
+        drain_log(&path, &mut pos, &mut out).unwrap();
+        assert_eq!(pos, 8 * LOG_CHUNK, "the next one delivers the rest");
+        assert_eq!(out.took.len() as u64, pos);
     }
 
     /// A log that hands out its steps in order: bytes, or the error a read of it returns.
