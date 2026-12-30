@@ -51,18 +51,19 @@
 //!
 //! ## Relaxing the denylist — `[seccomp] allow`
 //!
-//! The denylist is mandatory by default, but a **trusted** config (global or a trusted
-//! project) can re-permit a specific denied syscall so a tool that genuinely needs it — a
-//! debugger (`ptrace`), a profiler (`perf_event_open`), a runtime using `userfaultfd`, or
-//! nested-container tooling (`unshare`/`mount`) — can run in the cage. The grammar is
-//! **uniform**: a bare syscall name (`ptrace`, `unshare`, `mount`) lifts the whole syscall,
-//! while `clone`/`ioctl`/`socket` — the three *argument-filtered* entries — additionally accept a
-//! `:selector` (`clone:newns`, `ioctl:tioclinux`, `socket:vsock`) that lifts only one sub-rule and
-//! leaves the rest denied. An empty or absent `allow` list reproduces the mandatory baseline exactly.
-//! Loosening is trusted-only (an untrusted project's `[seccomp]` is dropped), and each token
-//! that reopens a real escape surface (`clone`→userns, `ioctl`→terminal injection or a line
-//! discipline, `socket`→a way out `[network]` does not see, `umount2`→tearing down a mount a nested
-//! namespace made) is surfaced with a [`Caution`] the resolver turns into a warning.
+//! The denylist is mandatory by default, but a **trusted** config (global or a trusted project) can
+//! re-permit a specific denied syscall so a tool that genuinely needs it — a debugger (`ptrace`), a
+//! profiler (`perf_event_open`), a runtime using `userfaultfd`, or nested-container tooling
+//! (`unshare`/`mount`) — can run in the cage. The grammar is **uniform**: a bare syscall name
+//! (`ptrace`, `unshare`, `mount`) lifts the whole syscall, while `clone`/`ioctl`/`socket` — the
+//! three *argument-filtered* entries — additionally accept a `:selector` (`clone:newns`,
+//! `ioctl:tioclinux`, `socket:vsock`) that lifts only one sub-rule and leaves the rest denied. An
+//! empty or absent `allow` list reproduces the mandatory baseline exactly. Loosening is
+//! trusted-only (an untrusted project's `[seccomp]` is dropped), and each token that reopens a real
+//! escape surface (`clone`→userns, `ioctl`→terminal injection or a line discipline, `socket`→a way
+//! out `[network]` does not see, `umount2`→tearing down a mount a nested namespace made,
+//! `keyctl`→the login session's keys) is surfaced with a [`Caution`] the resolver turns into a
+//! warning.
 //!
 //! ## The helpers' own filters
 //!
@@ -118,6 +119,9 @@ const SYS_OPEN_TREE_ATTR: i64 = 467;
 const CLONE_NEWUSER: u64 = 0x1000_0000;
 /// `clone`/`unshare` flag for a new mount namespace.
 const CLONE_NEWNS: u64 = 0x0002_0000;
+/// The namespace flags `clone` is refused for, each with the `:selector` that lifts it alone, which
+/// is the end of the flag's own name (`CLONE_NEWNS`).
+const DENIED_CLONE_FLAGS: [(&str, u64); 2] = [("newuser", CLONE_NEWUSER), ("newns", CLONE_NEWNS)];
 /// `ioctl` request that injects bytes into a terminal's input queue.
 const TIOCSTI: u64 = 0x5412;
 /// `ioctl` request that drives the Linux console (selection, also injection-capable).
@@ -363,8 +367,9 @@ fn eperm_rules(policy: &SeccompPolicy) -> Rules {
     // namespace — and only for a flag the policy has not lifted. If the whole syscall is lifted, or
     // every namespace flag is, clone is left entirely allowed (no entry).
     if !policy.whole.contains(&libc::SYS_clone) {
-        let clone_rules: Vec<SeccompRule> = [CLONE_NEWUSER, CLONE_NEWNS]
+        let clone_rules: Vec<SeccompRule> = DENIED_CLONE_FLAGS
             .into_iter()
+            .map(|(_, flag)| flag)
             .filter(|f| !policy.clone_flags.contains(f))
             .map(arg0_has_flag)
             .collect();
@@ -390,6 +395,11 @@ fn eperm_rules(policy: &SeccompPolicy) -> Rules {
 /// The families of system call this cage still refuses with `EPERM`, in a form a process inside it
 /// can act on, or empty when a relaxation has lifted them all.
 ///
+/// A family is worded by what its calls are for (a debugger, a nested container), so the wording
+/// holds only while every one of them is refused: with `ptrace` lifted, a debugger works, and what
+/// is left of the family says nothing of one. A family lifted in part is therefore told by the
+/// calls still refused, by name.
+///
 /// For the in-cage contract. A refusal here arrives as a permission error on a call the program
 /// was entitled to make on an ordinary host, so a process reads it as a broken installation and
 /// goes looking for what to fix: the same misreading a failed `ping` produces one plane over, and
@@ -399,37 +409,53 @@ fn eperm_rules(policy: &SeccompPolicy) -> Rules {
 /// person.
 ///
 /// Derived from [`eperm_rules`], the same set the filter is compiled from, so a `[seccomp] allow`
-/// that lifts a syscall drops its family here rather than leaving the document asserting a refusal
-/// this cage no longer makes. The `ENOSYS` calls and the socket families are deliberately left out:
-/// what they answer is what a kernel without the call or the family answers, so a caller falls back
-/// and carries on, and a fallback that works is not a fact worth spending a reader's attention on.
-pub(crate) fn refused_families(policy: &SeccompPolicy) -> Vec<&'static str> {
+/// that lifts a syscall changes what is said here rather than leaving the document asserting a
+/// refusal this cage no longer makes. The `ENOSYS` calls and the socket families are deliberately
+/// left out: what they answer is what a kernel without the call or the family answers, so a caller
+/// falls back and carries on, and a fallback that works is not a fact worth spending a reader's
+/// attention on.
+pub(crate) fn refused_families(policy: &SeccompPolicy) -> Vec<String> {
     let rules = eperm_rules(policy);
-    let mut out: Vec<&'static str> = Vec::new();
-    let mut push = |family: &'static str| {
-        if !out.contains(&family) {
-            out.push(family);
+    // Every denied call, by family, and what of it is still refused.
+    let mut families: Vec<(&'static str, Vec<Option<String>>)> = Vec::new();
+    let mut tell = |family: &'static str, call: String, refused: bool| {
+        let call = refused.then_some(call);
+        match families.iter_mut().find(|(known, _)| *known == family) {
+            Some((_, calls)) => calls.push(call),
+            None => families.push((family, vec![call])),
         }
     };
     for (name, nr) in eperm_unconditional_named() {
-        if rules.contains_key(&nr) {
-            push(family_of(name).unwrap_or(OTHER_PRIVILEGED));
-        }
+        let family = family_of(name).unwrap_or(OTHER_PRIVILEGED);
+        tell(family, format!("`{name}`"), rules.contains_key(&nr));
     }
     // The two argument-filtered calls carry their family in the rule rather than in the name:
     // `clone` is denied only for the namespace flags left unlifted, `ioctl` only for the requests
     // left unlifted, so the whole syscall being present says nothing on its own.
-    if rules.contains_key(&libc::SYS_clone) {
-        push(NAMESPACES);
+    for (selector, flag) in DENIED_CLONE_FLAGS {
+        let refused = rules.contains_key(&libc::SYS_clone) && !policy.clone_flags.contains(&flag);
+        let named = selector.to_ascii_uppercase();
+        tell(NAMESPACES, format!("`clone` with `CLONE_{named}`"), refused);
     }
-    if rules.contains_key(&libc::SYS_ioctl) {
-        for denied in &DENIED_IOCTLS {
-            if !policy.ioctl_reqs.contains(&denied.request) {
-                push(denied.family);
+    for denied in &DENIED_IOCTLS {
+        let refused =
+            rules.contains_key(&libc::SYS_ioctl) && !policy.ioctl_reqs.contains(&denied.request);
+        let named = denied.selector.to_ascii_uppercase();
+        tell(denied.family, format!("`ioctl` with `{named}`"), refused);
+    }
+    families
+        .into_iter()
+        .filter_map(|(family, calls)| {
+            let whole = calls.iter().all(Option::is_some);
+            let left: Vec<String> = calls.into_iter().flatten().collect();
+            match left.as_slice() {
+                [] => None,
+                _ if whole => Some(family.to_string()),
+                [only] => Some(format!("the call {only}")),
+                [first @ .., last] => Some(format!("the calls {} and {last}", first.join(", "))),
             }
-        }
-    }
-    out
+        })
+        .collect()
 }
 
 /// Which family a denied syscall belongs to, phrased as what a caller was trying to do rather than
@@ -789,6 +815,10 @@ pub(crate) enum Caution {
     /// of any family made without the calls that are filtered and watched. The two other calls act
     /// on a ring, and only this one makes it.
     Ring,
+    /// Reopens the kernel's keyrings (`keyctl`, `add_key`, `request_key`). A process is handed the
+    /// session keyring of the one that started it, so the cage's is the one of the login session
+    /// `sbx` was launched from, with the keys kept in it.
+    Keyring,
     /// Reopens tearing down a mount (`umount2`). The cage's own mounts are out of its reach: the
     /// cage holds no capability, and a nested namespace receives them locked.
     Unmount,
@@ -815,6 +845,9 @@ impl Caution {
                 "making an io_uring (it opens files `[fs] scan` does not see, and makes any kind \
                  of socket, those `[network]` neither rules nor logs included)"
             }
+            Caution::Keyring => {
+                "the kernel keyring of the login session sbx runs in, and the keys kept there"
+            }
             Caution::Unmount => {
                 "tearing down a mount (only one made in a nested namespace: the cage's own, \
                  control-plane pins and `[fs]` masks among them, stay locked)"
@@ -837,11 +870,16 @@ pub(crate) fn resolve_allow(token: &str) -> Result<(Allow, Option<Caution>), Str
     }
     if let Some((name, selector)) = token.split_once(':') {
         return match name {
-            "clone" => match selector {
-                "newuser" => Ok((Allow::CloneFlag(CLONE_NEWUSER), Some(Caution::Userns))),
-                "newns" => Ok((Allow::CloneFlag(CLONE_NEWNS), None)),
-                other => Err(format!(
-                    "unknown clone flag `{other}` (expected `newuser` or `newns`)"
+            "clone" => match DENIED_CLONE_FLAGS
+                .iter()
+                .find(|(name, _)| *name == selector)
+            {
+                Some((_, flag)) => {
+                    let caution = (*flag == CLONE_NEWUSER).then_some(Caution::Userns);
+                    Ok((Allow::CloneFlag(*flag), caution))
+                }
+                None => Err(format!(
+                    "unknown clone flag `{selector}` (expected `newuser` or `newns`)"
                 )),
             },
             "ioctl" => match DENIED_IOCTLS.iter().find(|d| d.selector == selector) {
@@ -877,6 +915,7 @@ pub(crate) fn resolve_allow(token: &str) -> Result<(Allow, Option<Caution>), Str
                 let caution = match name {
                     "umount2" => Some(Caution::Unmount),
                     "io_uring_setup" => Some(Caution::Ring),
+                    "keyctl" | "add_key" | "request_key" => Some(Caution::Keyring),
                     // clone3 cannot be argument-filtered (its flags live behind a struct pointer a
                     // cBPF cannot read), so lifting it reopens unfiltered namespace creation.
                     "clone3" => Some(Caution::Userns),
@@ -941,11 +980,9 @@ impl SeccompPolicy {
         for nr in &self.whole {
             out.push(denied_name(*nr).unwrap_or("unknown").to_string());
         }
-        for f in &self.clone_flags {
-            if *f == CLONE_NEWUSER {
-                out.push("clone:newuser".to_string());
-            } else if *f == CLONE_NEWNS {
-                out.push("clone:newns".to_string());
+        for (name, flag) in DENIED_CLONE_FLAGS {
+            if self.clone_flags.contains(&flag) {
+                out.push(format!("clone:{name}"));
             }
         }
         for denied in &DENIED_IOCTLS {
@@ -1053,9 +1090,7 @@ mod tests {
     ///
     /// The baseline names the families a process actually meets, and a `[seccomp] allow` that
     /// lifts a family drops it: the document would otherwise assert a refusal this cage no longer
-    /// makes, which is the class of false fact it exists to prevent. `ptrace` is the family to
-    /// exercise because it takes three tokens to lift, so a per-syscall check would keep claiming
-    /// the refusal after the first.
+    /// makes, which is the class of false fact it exists to prevent.
     #[test]
     fn the_families_named_in_the_contract_follow_the_filter() {
         let base = refused_families(&SeccompPolicy::default());
@@ -1064,9 +1099,9 @@ mod tests {
             "the debugger family is on the mandatory denylist: {base:?}"
         );
         assert!(
-            base.contains(&NAMESPACES)
-                && base.contains(&TERMINAL_INJECTION)
-                && base.contains(&LINE_DISCIPLINE),
+            [NAMESPACES, TERMINAL_INJECTION, LINE_DISCIPLINE]
+                .iter()
+                .all(|family| base.iter().any(|said| said == family)),
             "the two argument-filtered calls carry families of their own: {base:?}"
         );
         // One request lifted takes its own family out, and no other's.
@@ -1074,7 +1109,8 @@ mod tests {
         one.allow(Allow::IoctlReq(TIOCSETD));
         let after = refused_families(&one);
         assert!(
-            after.contains(&TERMINAL_INJECTION) && !after.contains(&LINE_DISCIPLINE),
+            after.iter().any(|said| said == TERMINAL_INJECTION)
+                && !after.iter().any(|said| said == LINE_DISCIPLINE),
             "{after:?}"
         );
 
@@ -1093,9 +1129,106 @@ mod tests {
             "a lifted family must leave the document with it: {after:?}"
         );
         assert!(
-            after.contains(&NAMESPACES),
+            after.iter().any(|said| said == NAMESPACES),
             "lifting one family says nothing about the others: {after:?}"
         );
+    }
+
+    /// A family lifted in part is told by the calls still refused, never by what it was for: the
+    /// one use the wording gives may be the very one the `allow` opened.
+    #[test]
+    fn a_family_lifted_in_part_is_told_by_the_calls_left() {
+        let told = |tokens: &[&str]| {
+            let mut policy = SeccompPolicy::default();
+            for token in tokens {
+                policy.allow(resolve_allow(token).unwrap().0);
+            }
+            refused_families(&policy)
+        };
+        for (tokens, gone, left) in [
+            (
+                &["ptrace"][..],
+                family_of("ptrace").unwrap(),
+                "the calls `process_vm_readv`, `process_vm_writev` and `pidfd_getfd`",
+            ),
+            (
+                &["perf_event_open"],
+                family_of("bpf").unwrap(),
+                "the call `bpf`",
+            ),
+            (
+                &["clone:newuser"],
+                NAMESPACES,
+                "the calls `unshare`, `setns`, `mount`, `umount2`, `pivot_root`, `chroot` and \
+                 `clone` with `CLONE_NEWNS`",
+            ),
+            (
+                &["ioctl:tiocsti"],
+                TERMINAL_INJECTION,
+                "the call `ioctl` with `TIOCLINUX`",
+            ),
+        ] {
+            let after = told(tokens);
+            assert!(
+                !after.iter().any(|said| said == gone),
+                "{tokens:?}: {after:?}"
+            );
+            assert!(
+                after.iter().any(|said| said == left),
+                "{tokens:?}: {after:?}"
+            );
+            assert_eq!(after.len(), told(&[]).len(), "{tokens:?}: {after:?}");
+        }
+        // A bare `clone` or `ioctl` lifts every flag and every request.
+        let bare = told(&["clone", "ioctl"]);
+        assert!(
+            !bare
+                .iter()
+                .any(|said| said.contains("`clone`") || said.contains("`ioctl`")),
+            "{bare:?}"
+        );
+    }
+
+    /// Each row of the guide's table of needs opens what it says it opens: the tokens it gives are
+    /// ones an `allow` takes, and the agent is no longer told that the use is refused.
+    #[test]
+    fn no_need_the_guide_opens_is_still_told_as_refused() {
+        let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs-site/docs/guide/configuration/seccomp.md");
+        let page = std::fs::read_to_string(page).unwrap();
+        let mut opened: Vec<String> = Vec::new();
+        let mut rows = 0;
+        let table = page
+            .lines()
+            .skip_while(|l| !l.starts_with("| Tool / need |"));
+        for row in table.skip(2).take_while(|l| l.starts_with('|')) {
+            rows += 1;
+            let entry = row.split('|').nth(3).unwrap();
+            let own = entry.split('"').skip(1).step_by(2).map(str::to_string);
+            // The one row that adds to the row above it says so.
+            if !entry.contains("the `bwrap` row") {
+                opened.clear();
+            }
+            opened.extend(own);
+            assert!(!opened.is_empty(), "{row}");
+            let mut policy = SeccompPolicy::default();
+            for token in &opened {
+                policy.allow(resolve_allow(token).unwrap().0);
+            }
+            let said = refused_families(&policy);
+            for token in &opened {
+                let call = token.split(':').next().unwrap();
+                let family = match call {
+                    "clone" => Some(NAMESPACES),
+                    _ => family_of(call),
+                };
+                assert!(
+                    !said.iter().any(|told| Some(told.as_str()) == family),
+                    "{row}: {said:?}"
+                );
+            }
+        }
+        assert!(rows > 5, "{rows} row(s) read");
     }
 
     /// Every denied syscall has a description of its own, so none of them reaches the in-cage
@@ -1330,6 +1463,14 @@ mod tests {
             resolve_allow("ioctl"),
             Ok((Allow::Whole(_), Some(Caution::EveryIoctl)))
         ));
+        // The keyrings the cage is handed are the login session's.
+        for token in ["keyctl", "add_key", "request_key"] {
+            let lifted = resolve_allow(token);
+            assert!(
+                matches!(lifted, Ok((Allow::Whole(_), Some(Caution::Keyring)))),
+                "{token}: {lifted:?}"
+            );
+        }
         // The two syscalls with a specific, non-default caution.
         assert!(matches!(
             resolve_allow("umount2"),

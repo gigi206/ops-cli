@@ -248,7 +248,7 @@ pub(crate) struct CageFacts<'a> {
     pub(crate) proc: &'a ProcPolicy,
     /// The families of system call still refused
     /// ([`crate::sandbox::seccomp::refused_families`]).
-    pub(crate) refused_syscalls: &'a [&'a str],
+    pub(crate) refused_syscalls: &'a [String],
     /// The unit properties the launch will really carry
     /// ([`crate::sandbox::cgroup::Scope::properties`]).
     pub(crate) limits: &'a [String],
@@ -359,12 +359,12 @@ fn credentials_section(authenticated: &[String]) -> String {
 /// The section naming what the seccomp filter refuses, by family, or an empty string when a
 /// relaxation has lifted them all.
 ///
-/// The families arrive already phrased ([`crate::sandbox::seccomp::refused_families`]); this only
+/// The entries arrive already phrased ([`crate::sandbox::seccomp::refused_families`]); this only
 /// places them and says what the refusal looks like, which is the part a process gets wrong. An
 /// `EPERM` on a call any program may make on an ordinary host reads as a broken installation, and
 /// the repair it invites — reinstalling, rebuilding, running the thing again under something else
 /// — is both futile and indistinguishable from probing.
-fn syscalls_section(families: &[&str]) -> String {
+fn syscalls_section(families: &[String]) -> String {
     if families.is_empty() {
         return String::new();
     }
@@ -481,10 +481,16 @@ fn limits_section(limits: &[String]) -> String {
     for prop in limits {
         out.push_str(&format!("- {}{}\n", code(prop), limit_gloss(prop)));
     }
-    if limits.iter().any(|prop| prop.starts_with("Memory")) {
+    if bounds_memory(limits) {
         out.push_str(LIMITS_NOTE);
     }
     out
+}
+
+/// Whether `limits` holds a ceiling on memory, which a host that does not delegate the memory
+/// controller leaves out: what is said of the host's own figures is said of one.
+fn bounds_memory(limits: &[String]) -> bool {
+    limits.iter().any(|prop| prop.starts_with("Memory"))
 }
 
 /// What crossing a ceiling does, since a property's name alone does not say whether it throttles
@@ -1056,7 +1062,7 @@ fn summary_exec(proc: &ProcPolicy) -> String {
 }
 
 /// The refused system-call families, as sbx words them.
-fn summary_syscalls(families: &[&str]) -> String {
+fn summary_syscalls(families: &[String]) -> String {
     if families.is_empty() {
         return String::new();
     }
@@ -1079,10 +1085,12 @@ fn summary_limits(limits: &[String]) -> String {
     for prop in limits {
         out.push_str(&format!("- {}{}\n", code(prop), limit_gloss(prop)));
     }
-    out.push_str(
-        "\nA percentage is of the host's RAM. `free` and `/proc/meminfo` report the host, not this\n\
-         cage: size work against the ceilings above.\n",
-    );
+    if bounds_memory(limits) {
+        out.push_str(
+            "\nA percentage is of the host's RAM. `free` and `/proc/meminfo` report the host, not \
+             this\ncage: size work against the ceilings above.\n",
+        );
+    }
     out
 }
 
@@ -1212,7 +1220,7 @@ const SYSCALLS_NOTE: &str = "\
 This is not a broken installation, and not a privilege that can be acquired from in here. The\n\
 refusal belongs to the sandbox and does not depend on how a program is invoked: reinstalling it,\n\
 rebuilding it, or running it under another program meets the same answer. The refusal is narrow\n\
-— these families, not system calls at large.\n";
+— what is listed here, not system calls at large.\n";
 
 /// The head of the covered-paths section. A heading rather than a paragraph, so a process scanning
 /// the document for its own limits finds this the way it finds the reachable hosts.
@@ -1738,8 +1746,8 @@ mod tests {
     #[test]
     fn the_syscalls_section_says_the_refusal_is_deliberate_and_final() {
         let out = syscalls_section(&[
-            "reading or patching another process (a debugger, `strace`, a leak sanitizer)",
-            "the kernel keyring",
+            "reading or patching another process (a debugger, `strace`, a leak sanitizer)".into(),
+            "the kernel keyring".into(),
         ]);
         assert!(out.contains("a debugger, `strace`"), "{out}");
         assert!(out.contains("the kernel keyring"), "{out}");
@@ -1974,7 +1982,7 @@ mod tests {
             authenticated: &["https://api.demo.test".to_string()],
             services: &[broker_service("pg", &[])],
             proc: &proc_policy(ProcMode::Enforce, &[]),
-            refused_syscalls: &["reading or patching another process"],
+            refused_syscalls: &["reading or patching another process".into()],
             limits: &["TasksMax=16384".to_string()],
         });
         let posture = whole.find("no egress at all").expect("the posture");
@@ -2815,6 +2823,11 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("report the host, not this"), "{text}");
+        // On a host that does not delegate the memory controller the count of tasks is left alone,
+        // and nothing above the sentence is a share of the host's RAM.
+        let tasks = summary_limits(&["TasksMax=16384".to_string()]);
+        assert!(tasks.contains("`TasksMax=16384`"), "{tasks}");
+        assert!(!tasks.contains("report the host"), "{tasks}");
     }
 
     // A count agrees with its noun, the one case a template with `(s)` gets wrong being the most

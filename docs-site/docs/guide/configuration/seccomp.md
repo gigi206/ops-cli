@@ -115,6 +115,9 @@ opened:
   [`[network]`](network) neither rules nor logs**. The network rules see the connections the
   proxy carries; a vsock reaches the machine that runs this one as a virtual machine without
   passing it. Where the host loads a protocol's module on request, the call also loads it.
+- **`keyctl`, `add_key`, `request_key`** → reopens **the kernel keyring of the login session**
+  `sbx` was launched from, and the keys kept there. A process is handed the session keyring of the
+  one that started it, so the cage has yours and none of its own.
 - **`umount2`** → reopens **tearing down a mount**, and only one made in a nested
   namespace. The cage's own mounts stay out of reach, control-plane pins and `[fs]` masks
   among them: the cage holds no capability, and a nested namespace receives them locked,
@@ -134,14 +137,16 @@ broken installation, and the repairs it invites (reinstalling the tool, rebuildi
 under something else) are both futile and hard to tell apart from probing. The same reasoning
 wrote the `ping` note one plane over.
 
-Naming the families discloses nothing a single call would not: the refusal is static and total,
-with no human decision to route around, which is what makes this different from
-[`[proc]`](proc#what-the-agent-is-told), where a list of programs would name by complement what
-reaches a person. The families are derived from the **effective** filter, so an `allow` that
-lifts one drops it from the document rather than leaving it asserting a refusal the cage no
-longer makes. The calls answered with `ENOSYS` and the refused kinds of socket are left out: what
-they answer is what a kernel without the call or the kind answers, so a caller falls back and
-carries on.
+Naming the families discloses nothing a single call would not: the refusal is static and
+total, with no human decision to route around, which is what makes this different from
+[`[proc]`](proc#what-the-agent-is-told), where a list of programs would name by complement
+what reaches a person. The families are derived from the **effective** filter, so an `allow`
+that lifts one drops it from the document rather than leaving it asserting a refusal the
+cage no longer makes. One lifted in part is told by the calls still refused, by name: under
+`allow = ["ptrace"]` a debugger works, and what is left is `process_vm_readv`,
+`process_vm_writev` and `pidfd_getfd`. The calls answered with `ENOSYS` and the refused
+kinds of socket are left out: what they answer is what a kernel without the call or the kind
+answers, so a caller falls back and carries on.
 
 ## Why it stays surface-reduction, not a boundary
 
