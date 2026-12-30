@@ -55,10 +55,11 @@ no layer sets one) rather than reaching `systemd-run`:
   suffix, no `i` (so `16G`, not `16GiB` or `16g`). A percentage takes two decimals at
   most and no leading zero (`33.33%`, not `33.333%` or `08%`), and a byte size is at
   least one byte.
-- **Tasks**, `infinity`, or a positive integer (`0` is rejected). A percentage is
-  **not** accepted for tasks (systemd rejects `TasksMax=100%`). A negative number is
-  dropped per field with a warning: values parse signed precisely so one bad field
-  cannot invalidate the whole layer.
+- **Tasks**, `infinity`, or a positive integer with no leading zero (`0` is rejected,
+  and systemd reads `010` as octal, which is 8). A percentage is **not** accepted for
+  tasks (systemd rejects `TasksMax=100%`). A negative number is dropped per field with a
+  warning: values parse signed precisely so one bad field cannot invalidate the whole
+  layer.
 
 ### The bare-number footgun
 
@@ -89,6 +90,10 @@ explains the step that places it there.
 Both ceilings are **per cage**, not for the whole machine: N cages running at once can add up past
 its RAM, and to N times `tasks_max`. What the task cap guarantees is that a fork bomb stops inside
 the cage that started it.
+
+The memory limits are of RAM. sbx sets no limit on **swap**, so on a host that has some, what a cage
+is made to give up under `memory_high` goes there, and the cage can hold more than `memory_max`
+between the two.
 
 ## When a session runs out of memory
 
@@ -293,6 +298,7 @@ Values that are refused, and what they should have been:
 | `memory_max = "16g"` | the suffix is uppercase | `memory_max = "16G"` |
 | `tasks_max = "100%"` | systemd rejects a percentage for tasks | `tasks_max = 16384` |
 | `tasks_max = 0` | a positive integer, or `infinity` | `tasks_max = 1` |
+| `tasks_max = "0512"` | systemd reads a leading zero as octal | `tasks_max = 512` |
 
 Each is dropped with a warning, and the value of the layer below stands, or the built-in
 default where no layer sets one. `sbx config show` is therefore worth a look after editing:

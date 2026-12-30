@@ -338,7 +338,8 @@ scheduler, and a hard quota would mostly just slow legitimate builds.
 
 **Both ceilings are per cage, not for the whole machine.** `MemoryMax=90%` bounds one
 cage relative to total RAM and `TasksMax=16384` the processes of one cage, so *N* cages
-running at once can add up past either.
+running at once can add up past either. The memory ceiling does not cover swap, for which sbx sets
+no limit.
 
 ### Which cages run inside a scope
 

@@ -166,8 +166,10 @@ fn memory_bytes(s: &str) -> Option<u64> {
 pub(crate) fn is_valid_tasks_value(s: &str) -> bool {
     // `u64::parse` rejects a minus sign, whitespace, or any other non-digit but a leading `+`,
     // which systemd takes too, so a positive integer is the only accepted numeric form. `0` is
-    // excluded — systemd refuses `TasksMax=0`.
-    s == "infinity" || matches!(s.parse::<u64>(), Ok(n) if n >= 1)
+    // excluded, since systemd refuses `TasksMax=0`, and so is a leading zero: it has systemd read
+    // the number as octal, so `010` is 8 to it, and `08` an error.
+    let digits = s.strip_prefix('+').unwrap_or(s);
+    s == "infinity" || (!digits.starts_with('0') && s.parse::<u64>().is_ok())
 }
 
 /// A non-negative decimal number — `D+` or `D+.D+`, no sign, space, or other character. Rejects
@@ -1441,11 +1443,15 @@ mod tests {
         }
 
         // Tasks: infinity or a positive integer. Never `0`, a percentage (deliberately
-        // unsupported), a suffix, a sign, a decimal, or whitespace.
-        for ok in ["infinity", "1", "8192", "16384"] {
+        // unsupported), a suffix, a minus sign, a decimal, whitespace, or a leading zero, which
+        // systemd reads as octal.
+        for ok in ["infinity", "1", "+12", "8192", "16384"] {
             assert!(is_valid_tasks_value(ok), "tasks should accept `{ok}`");
         }
-        for bad in ["0", "50%", "100%", "150%", "8K", "-5", "8 ", "", "1.5"] {
+        for bad in [
+            "0", "50%", "100%", "150%", "8K", "-5", "8 ", "", "1.5", "010", "+010", "08", "+0",
+            "++1",
+        ] {
             assert!(!is_valid_tasks_value(bad), "tasks should reject `{bad}`");
         }
     }

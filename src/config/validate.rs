@@ -195,7 +195,8 @@ pub(super) fn validate_tasks_limit(
         Some(token)
     } else {
         warnings.push(format!(
-            "{source}: ignoring invalid `limits.tasks_max` value `{token}`"
+            "{source}: ignoring invalid `limits.tasks_max` value `{token}`: it is a positive \
+             integer with no leading zero, or `infinity`"
         ));
         None
     }
