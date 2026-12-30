@@ -2911,6 +2911,55 @@ fn a_task_that_runs_a_file_the_agent_can_replace_is_warned_about() {
     assert_eq!(warned(reaches("scripts/other.sh"), &held).len(), 1);
 }
 
+/// A task's cage has a network namespace of its own, holding nothing, whatever the session's is and
+/// whatever the task declares: the destinations it names are reached through its own proxy.
+#[test]
+fn a_tasks_cage_never_shares_a_network() {
+    let data = crate::testutil::TmpDir::new();
+    let mut networked = task();
+    networked.network = ["example.com", "tcp://db.internal:5432"]
+        .map(|rule| crate::allowlist::classify(rule).expect("a valid rule"))
+        .to_vec();
+    let mut bare = task();
+    bare.network = Vec::new();
+    for posture in [NetPolicy::Shared, NetPolicy::Isolated] {
+        let project = PathBuf::from("/home/u/proj");
+        let command = vec!["true".into()];
+        let cage = SandboxSpec::new(project.clone(), Vec::new(), Vec::new(), posture, command)
+            .expect("a valid spec");
+        let engine = TaskEngine::from_cage(
+            Path::new("/nonexistent/bwrap"),
+            &cage,
+            &crate::store::Layout::under(data.path()),
+            &project,
+            &project,
+            Vec::new(),
+            super::super::cgroup::Limits::default(),
+            "test",
+            None,
+            CageForwarder {
+                socat: PathBuf::from("/nonexistent/socat"),
+                shell: PathBuf::from("/nonexistent/bash"),
+            },
+            crate::sandbox::redact::MIN_LEN_DEFAULT,
+        );
+        for task in [&networked, &bare] {
+            let nothing = Invocation {
+                number: 1,
+                proxy_binds: &[],
+                tcp: &Default::default(),
+                output: None,
+            };
+            let spec = engine
+                .build_spec(vec![OsString::from("cat")], &[], task, &nothing)
+                .expect("the spec");
+            let argv = super::super::argv::to_argv(&spec);
+            let own = argv.iter().any(|arg| arg == "--unshare-net");
+            assert!(own, "{posture:?}, {:?}: {argv:?}", task.network);
+        }
+    }
+}
+
 /// The engine's own environment holds what the configuration wrote to a name a task inherits, so a
 /// `PATH` that starts in the project decides which program a task's `cmd` names.
 #[test]
