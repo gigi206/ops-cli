@@ -881,6 +881,10 @@ pub(crate) fn alone(entry: &str, with: impl AsRef<OsStr>) -> std::process::Comma
 /// directory under that root can stop the `python3` a host resolves. A client that left before its
 /// answer, as the readiness probe does, is passed over: the write to it would raise, and end the
 /// listener.
+///
+/// It starts under [`env_lock`], which the caller must not hold. A `python3` that is a version
+/// manager's shim reads its settings where the environment says, and does not start on what another
+/// test points it at, so the host would be taken for one with no `python3`.
 pub(crate) fn served_from_another_pid_namespace(
     socket: &Path,
 ) -> Result<ForeignServer, &'static str> {
@@ -888,6 +892,12 @@ pub(crate) fn served_from_another_pid_namespace(
         s=socket.socket(socket.AF_UNIX); s.bind(os.environb[b'SBX_TEST_SOCKET']); s.listen(4)\n\
         while True:\n    c,_=s.accept()\n    try: c.sendall(b'ok\\n')\n    \
         except OSError: pass\n    c.close()\n";
+    assert_eq!(
+        ENV_LOCKS_HELD.with(std::cell::Cell::get),
+        0,
+        "`env_lock()` is held on this thread, which would wait for itself"
+    );
+    let environment = env_lock();
     let child = std::process::Command::new("unshare")
         .args([
             "-Urp",
@@ -904,6 +914,7 @@ pub(crate) fn served_from_another_pid_namespace(
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|_| "`unshare` cannot run")?;
+    drop(environment);
     let mut server = ForeignServer(child);
     let serving = accepts_within(socket, std::time::Duration::from_secs(5), || {
         !server.0.try_wait().is_ok_and(|s| s.is_some())
@@ -2298,6 +2309,44 @@ mod fixture_root_tests {
         assert_eq!(
             mode, 0o555,
             "the removal changed the mode of what the link names"
+        );
+    }
+
+    /// What another test points the environment at meanwhile does not reach the listener of
+    /// [`super::served_from_another_pid_namespace`], whose `python3` may read it to know whether to
+    /// start: it is started once the environment is its own again.
+    #[test]
+    fn a_foreign_listener_starts_in_no_other_tests_environment() {
+        let tmp = TmpDir::new();
+        // Whether this host runs one at all is asked with nothing pinned.
+        if let Err(why) = super::served_from_another_pid_namespace(&tmp.join("probe.sock")) {
+            skip_incapable!("skipping the foreign listener's environment: {why}");
+            return;
+        }
+        let socket = tmp.join("plane.sock");
+        let (tell, told) = std::sync::mpsc::channel();
+        let served = {
+            let _env = super::env_lock();
+            let _pinned = super::EnvVar::set("XDG_STATE_HOME", tmp.path());
+            let served = std::thread::spawn(move || {
+                let _ = tell.send(());
+                super::served_from_another_pid_namespace(&socket)
+            });
+            // Held until the thread has had the time to start one too early.
+            told.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            served
+        };
+        let server = served.join().unwrap().unwrap_or_else(|why| panic!("{why}"));
+        let given = std::fs::read(format!("/proc/{}/environ", server.0.id())).unwrap();
+        let pinned = [
+            b"XDG_STATE_HOME=",
+            tmp.path().as_os_str().as_encoded_bytes(),
+        ]
+        .concat();
+        assert!(
+            given.split(|b| *b == 0).all(|entry| entry != pinned),
+            "the listener was given what another test pinned"
         );
     }
 
