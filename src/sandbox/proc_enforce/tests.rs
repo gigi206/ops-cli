@@ -3393,7 +3393,7 @@ fn an_open_or_an_exec_of_a_path_with_no_nul_in_reach_is_refused_as_the_kernel_wo
         "the refusal answers with the kernel's errno"
     );
     assert_eq!(
-        refusal_detail(decided.because, ""),
+        refusal_detail(decided.because, "", &policy),
         None,
         "and is not announced as a refusal of a program"
     );
@@ -3549,7 +3549,7 @@ fn an_execve_named_in_bytes_that_are_no_text_is_refused_where_the_policy_decides
             if expected == Verdict::Deny {
                 assert_eq!(because, Because::Unnameable);
                 assert_eq!(deny_errno(because, me, carried.as_ref()), libc::EPERM);
-                let said = refusal_detail(because, "").expect("a refusal is announced");
+                let said = refusal_detail(because, "", policy).expect("a refusal is announced");
                 assert!(said.contains("not UTF-8"), "and says what refused: {said}");
             }
             assert!(
@@ -4555,6 +4555,66 @@ impl Recorder {
         );
         (notifier, seen)
     }
+}
+
+/// The announcement of a refused program quotes the one that asked for it only when the policy
+/// declares it, and in the spelling of an ordinary path: the kernel gives the name the program's
+/// file has at that moment, which the cage chooses wherever it writes. The record keeps the name.
+#[test]
+fn a_refusal_is_announced_without_the_name_of_a_caller_no_policy_declares() {
+    need_host_programs!("/bin/true");
+    for declared in [true, false] {
+        let dir = TmpDir::new();
+        let (child, notif) = asks_to_run(&dir, "/bin/true");
+        let req = next_notification(notif);
+        let caller = std::fs::read_link(format!("/proc/{}/exe", req.pid));
+        let caller = caller.expect("the program that asks").into_os_string();
+        let caller = caller.into_string().expect("a UTF-8 path");
+
+        let named = if declared {
+            caller.as_str()
+        } else {
+            "/usr/bin/other"
+        };
+        let callers = std::collections::BTreeMap::from([(named.to_string(), Vec::new())]);
+        let policy = ProcPolicy::confined(crate::proc_policy::CallerGraph { callers });
+        let (notifier, seen) = Recorder::notifier();
+        let parts = DecidingParts {
+            notifier,
+            ..DecidingParts::new()
+        };
+        handle_notif(notif, &req, &parts.cx(&policy));
+        close_owned(notif);
+        drop(child);
+
+        let recorded = parts.ring.snapshot(None).events;
+        assert!(recorded.iter().any(|e| e.caller == caller), "{recorded:?}");
+        drop(parts);
+        let said = seen.lock().expect("recorder lock").join("\n");
+        assert!(said.contains("/bin/true"), "{said}");
+        // The fixture is under the machine's temporary directory, whose name is not this test's.
+        let named = declared && ordinary_path(&caller);
+        let quoted = format!("`{caller}` is not allowed to run it by the exec policy");
+        assert_eq!(said.contains(&quoted), named, "{said}");
+        assert_eq!(said.contains(&caller), named, "{said}");
+        let unnamed = "the program that asked to run it is not allowed to by the exec policy";
+        assert_eq!(said.contains(unnamed), !named, "{said}");
+    }
+
+    let odd = "/work/<b>run</b> this";
+    let plain = "/nix/store/0c-gcc-14.2.0+lib/bin/x86_64-gcc";
+    let callers = [odd, plain].map(|path| (path.to_string(), Vec::new()));
+    let policy = ProcPolicy::confined(crate::proc_policy::CallerGraph {
+        callers: callers.into(),
+    });
+    let said = |by| refusal_detail(Because::Policy, by, &policy).expect("announced");
+    assert!(said(plain).contains(plain), "{}", said(plain));
+    assert!(!said(odd).contains("run</b>"), "{}", said(odd));
+    // Where the policy does not decide by caller, there is none to speak of.
+    assert_eq!(
+        said(""),
+        "the exec policy does not allow this program to run"
+    );
 }
 
 /// A program that waits for an answer is announced, with the time it has and the command that lists

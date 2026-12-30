@@ -284,7 +284,21 @@ pub(crate) struct CallerGraph {
     pub(crate) callers: std::collections::BTreeMap<String, Vec<ProcRule>>,
 }
 
+impl CallerGraph {
+    /// What `caller` may run, or `None` for a program with no node. Folded like a target, so the
+    /// caller's spelling and the node's key meet on one form.
+    fn node(&self, caller: &str) -> Option<&Vec<ProcRule>> {
+        self.callers.get(lexical_path(caller).as_ref())
+    }
+}
+
 impl ProcPolicy {
+    /// Whether `caller` is a program the policy decides by, one its declaration names.
+    pub(crate) fn declares(&self, caller: &str) -> bool {
+        let graph = self.graph.as_ref();
+        graph.is_some_and(|graph| graph.node(caller).is_some())
+    }
+
     /// A disabled policy (the default when `[proc]` is absent).
     pub(crate) fn off() -> ProcPolicy {
         ProcPolicy {
@@ -398,10 +412,7 @@ impl ProcPolicy {
             // Only the caller's own node answers. An overlay `allow` is deliberately not folded in
             // here: it arrives from a live control plane, and a per-caller policy is a task's, whose
             // plane has no such channel — while an overlay `deny`, decided above, still cuts.
-            // Folded like the target, so the caller's spelling and the node's key meet on one form.
-            let allowed = caller
-                .last()
-                .and_then(|c| graph.callers.get(lexical_path(c).as_ref()));
+            let allowed = caller.last().and_then(|c| graph.node(c));
             return match allowed {
                 Some(rules) if rules.iter().any(hit) => Verdict::Allow,
                 _ => self.unmatched(),

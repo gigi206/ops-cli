@@ -1636,7 +1636,7 @@ fn handle_notif(notif_fd: libc::c_int, req: &libc::seccomp_notif, cx: &Deciding<
             // entry — while the run succeeded and nothing was kept from it. Same rule the refusal
             // report applies, for the same reason.
             if recorded == "deny"
-                && let Some(detail) = refusal_detail(*because, by)
+                && let Some(detail) = refusal_detail(*because, by, cx.policy)
             {
                 cx.notifier.block(crate::notify::Block {
                     event: crate::notify::NotifyEvent::Proc,
@@ -1695,8 +1695,18 @@ fn deny_errno(because: Because, pid: u32, carried: Option<&Carried>) -> libc::c_
 }
 
 /// What the announcement of an exec refusal says, or `None` for a refusal that is not announced.
-/// `by` is the calling program, empty where the policy does not decide by caller.
-fn refusal_detail(because: Because, by: &str) -> Option<String> {
+/// `by` is the calling program, empty where `policy` does not decide by caller.
+///
+/// It is quoted only when it is a program the policy declares, spelled in the characters of an
+/// ordinary path. The caller is read from `/proc/<pid>/exe`, which gives the name a running
+/// program's file has at that moment: where the cage writes it, the cage chooses that name, and an
+/// announcement carries no text the cage chose ([`crate::notify::Block::detail`]). The report of
+/// the run names it whole ([`Refusal::caller`]).
+fn refusal_detail(
+    because: Because,
+    by: &str,
+    policy: &crate::proc_policy::ProcPolicy,
+) -> Option<String> {
     Some(match because {
         // Said apart from a rule's refusal, because it is not one: nothing in the policy named
         // this program, and the reader's next move is different.
@@ -1719,10 +1729,22 @@ fn refusal_detail(because: Because, by: &str) -> Option<String> {
         Because::Policy if by.is_empty() => {
             "the exec policy does not allow this program to run".to_string()
         }
-        Because::Policy => format!("`{by}` is not allowed to run it by the exec policy"),
+        Because::Policy if policy.declares(by) && ordinary_path(by) => {
+            format!("`{by}` is not allowed to run it by the exec policy")
+        }
+        Because::Policy => {
+            "the program that asked to run it is not allowed to by the exec policy".to_string()
+        }
         // The kernel's own refusal, given in its place: see [`Because::Unterminated`].
         Because::Unterminated(_) => return None,
     })
+}
+
+/// Whether `path` holds only letters, digits and what the name of an installed program is made of,
+/// none of which a desktop's daemon reads as markup, nor a reader as a sentence.
+fn ordinary_path(path: &str) -> bool {
+    path.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '='))
 }
 
 /// How the caller of a notified `execve` is addressed, when the policy decides by caller at all.
