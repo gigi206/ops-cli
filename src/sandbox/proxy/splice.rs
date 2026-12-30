@@ -93,13 +93,13 @@ pub(super) fn splice_l4(
     // The raw upstream, which the supervisor opens: it decides the splice again from its own copy of
     // the policy, resolves a hostname (an IP-literal target, which a splice alone accepts since it
     // needs no SNI, is used as it is), applies the SSRF guard against its deciding rule (a
-    // private/metadata address is refused unless the rule names this exact host), and dials. No
-    // check comes first: nothing happens between the two on this path. No TLS and no certificate
+    // private address, or one of this machine's own, is refused unless the rule names this exact
+    // host, and a metadata one always is), and dials. No check comes first: nothing happens between the two on this path. No TLS and no certificate
     // validation either: a raw splice is uninspected by design, and the empty netns + the allowlist
     // are the boundary. A refusal is recorded where the answer comes in, and is a clean refusal here
     // rather than a dropped connection.
     let upstream = match ctx.connect(&super::link::Asked::splice(connect_host, port), None, 0) {
-        Ok((stream, _, _)) => stream,
+        Ok(opened) => opened.stream,
         Err(refusal) => {
             return write_refusal(
                 &mut client,

@@ -41,6 +41,8 @@ use std::time::{Duration, Instant};
 
 use rustls::{ClientConnection, StreamOwned};
 
+use super::ssrf::Reached;
+
 /// A validated TLS connection to a real upstream — what the pool holds and hands out.
 pub(super) type UpstreamTls = StreamOwned<ClientConnection, RecordTally>;
 
@@ -54,9 +56,10 @@ pub(super) type UpstreamTls = StreamOwned<ClientConnection, RecordTally>;
 /// and that many bytes of body, in the clear whatever the session encrypts.
 ///
 /// Writes go straight to the socket, and the socket itself is reached through `Deref` for what is
-/// asked of it rather than read from it: timeouts, blocking mode, a peek, its address.
+/// asked of it rather than read from it: timeouts, blocking mode, a peek.
 pub(super) struct RecordTally {
     sock: TcpStream,
+    reached: Reached,
     /// The header of the record being read, as far as it has arrived.
     header: [u8; RECORD_HEADER_LEN],
     /// How many bytes of `header` have arrived; `0` between records and while a body is read.
@@ -69,14 +72,20 @@ pub(super) struct RecordTally {
 const RECORD_HEADER_LEN: usize = 5;
 
 impl RecordTally {
-    /// `sock`, before anything has been read from it.
-    pub(super) fn new(sock: TcpStream) -> Self {
+    /// `sock`, connected to `reached`, before anything has been read from it.
+    pub(super) fn new(sock: TcpStream, reached: Reached) -> Self {
         RecordTally {
             sock,
+            reached,
             header: [0; RECORD_HEADER_LEN],
             header_seen: 0,
             body_left: 0,
         }
+    }
+
+    /// The address it is connected to, which says what requests it may carry.
+    pub(super) fn reached(&self) -> Reached {
+        self.reached
     }
 
     /// Whether everything read so far ends exactly where a record does.
@@ -359,8 +368,7 @@ mod tests {
         let client_config = Arc::new(client_tls(roots));
         let name = ServerName::try_from("upstream.test").unwrap();
         let conn = ClientConnection::new(client_config, name).unwrap();
-        let mut client =
-            StreamOwned::new(conn, RecordTally::new(TcpStream::connect(addr).unwrap()));
+        let mut client = StreamOwned::new(conn, dialled(addr));
         let mut hello = [0u8; 5];
         client.read_exact(&mut hello).unwrap();
         assert_eq!(&hello, b"hello");
@@ -381,8 +389,16 @@ mod tests {
     /// A tally over a socket nothing is read from, so `tally` is driven by hand.
     fn tally() -> RecordTally {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        RecordTally::new(sock)
+        dialled(listener.local_addr().unwrap())
+    }
+
+    /// A connection to `addr`, as the supervisor would hand it over.
+    fn dialled(addr: std::net::SocketAddr) -> RecordTally {
+        let reached = Reached {
+            ip: addr.ip(),
+            own: true,
+        };
+        RecordTally::new(TcpStream::connect(addr).unwrap(), reached)
     }
 
     /// A record header: application data, TLS 1.2 on the wire, `len` bytes of body.

@@ -258,8 +258,8 @@ impl<'a> Ground<'a> {
         let file = self.found.place.file.as_path();
         if allow && asked.never_reached() {
             return Err(Unsaved::because(
-                "no rule opens a link-local address, which is where a cloud machine reads its \
-                 credentials, nor a multicast or unspecified one",
+                "no rule opens a link-local or cloud metadata address, which is where a cloud \
+                 machine reads its credentials, nor a multicast or unspecified one",
             ));
         }
         if asked.decided(&at.policy, allow) {

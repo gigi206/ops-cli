@@ -59,7 +59,7 @@ pub(crate) use judge::{Asked, Judge, Plane};
 
 use super::events::Emitter;
 use super::inject::{CredentialRefresh, Started, Transfer};
-use super::ssrf::ConnectRefusal;
+use super::ssrf::{ConnectRefusal, Reached};
 use crate::allowlist::{EgressPolicy, Rule};
 use crate::sandbox::caller::Identify;
 use crate::sandbox::control::{PendingState, Verdict};
@@ -169,12 +169,12 @@ enum ToProxy<S = Transfer, C = OwnedFd> {
     Flush { id: u64 },
     /// The request checked as `id` may connect.
     Checked { id: u64 },
-    /// The connection asked for as `id`, reached at the `at`th of the `of` addresses its host may
-    /// be reached at.
+    /// The connection asked for as `id`: what an [`Opened`] holds.
     Connected {
         id: u64,
         at: usize,
         of: usize,
+        reached: Reached,
         stream: C,
     },
     /// The check or the connection asked for as `id` is refused, and why.
@@ -221,11 +221,13 @@ impl<S, C> ToProxy<S, C> {
                 id,
                 at,
                 of,
+                reached,
                 stream: s,
             } => ToProxy::Connected {
                 id,
                 at,
                 of,
+                reached,
                 stream: stream(s)?,
             },
             ToProxy::Refused { id, refusal } => ToProxy::Refused { id, refusal },
@@ -337,9 +339,22 @@ enum Reply {
     Verdict(Verdict),
     Refreshed(Option<Transfer>),
     Checked,
-    Connected(TcpStream, usize, usize),
+    Connected(Opened),
     Refused(ConnectRefusal),
     Identified(Option<Named>),
+}
+
+/// A connection the supervisor opened: at which of the addresses its host may be reached at, so a
+/// proxy whose handshake fails on one can ask for the next, and to which address, which says what
+/// else the connection may carry.
+#[derive(Debug)]
+pub(super) struct Opened {
+    pub(super) stream: TcpStream,
+    /// The position of the address among them.
+    pub(super) at: usize,
+    /// How many of them there are.
+    pub(super) of: usize,
+    pub(super) reached: Reached,
 }
 
 /// A request the supervisor cleared to connect: what was asked, and the check that cleared it, for
@@ -475,21 +490,21 @@ impl Link {
 
     /// Ask the supervisor for a connection for the request `asked`, cleared by the check named
     /// `check`, at the first of its host's addresses from the `from`th that answers; and wait for
-    /// it: the connection, the position it was reached at and how many addresses there are, or why
-    /// there is none. [`ConnectRefusal::Unreachable`] when no answer can come.
+    /// it: the connection, or why there is none. [`ConnectRefusal::Unreachable`] when no answer can
+    /// come.
     pub(super) fn connect(
         &self,
         asked: &Asked,
         check: Option<u64>,
         from: usize,
-    ) -> Result<(TcpStream, usize, usize), ConnectRefusal> {
+    ) -> Result<Opened, ConnectRefusal> {
         match self.ask(|id| ToSupervisor::Connect {
             id,
             asked: asked.clone(),
             check,
             from,
         }) {
-            Some(Reply::Connected(stream, at, of)) => Ok((stream, at, of)),
+            Some(Reply::Connected(opened)) => Ok(opened),
             Some(Reply::Refused(refusal)) => Err(refusal),
             _ => Err(ConnectRefusal::Unreachable),
         }
@@ -964,8 +979,20 @@ fn read_supervisor(side: &ProxySide, flushes: &Sender<u64>) {
             ToProxy::Answer { id, verdict } => hand_over(side, id, Reply::Verdict(verdict)),
             ToProxy::Refreshed { id, set } => hand_over(side, id, Reply::Refreshed(set)),
             ToProxy::Checked { id } => hand_over(side, id, Reply::Checked),
-            ToProxy::Connected { id, at, of, stream } => {
-                hand_over(side, id, Reply::Connected(TcpStream::from(stream), at, of));
+            ToProxy::Connected {
+                id,
+                at,
+                of,
+                reached,
+                stream,
+            } => {
+                let opened = Opened {
+                    stream: TcpStream::from(stream),
+                    at,
+                    of,
+                    reached,
+                };
+                hand_over(side, id, Reply::Connected(opened));
             }
             ToProxy::Refused { id, refusal } => hand_over(side, id, Reply::Refused(refusal)),
             ToProxy::Identified { id, caller } => hand_over(side, id, Reply::Identified(caller)),
@@ -1260,11 +1287,12 @@ fn serve_question(side: &Arc<SupervisorSide>, id: u64, question: Question) {
             Question::Connect { asked, check, from } => {
                 judge
                     .connect(&asked, check, from)
-                    .map(|(stream, at, of)| ToProxy::Connected {
+                    .map(|opened| ToProxy::Connected {
                         id,
-                        at,
-                        of,
-                        stream: stream.into(),
+                        at: opened.at,
+                        of: opened.of,
+                        reached: opened.reached,
+                        stream: opened.stream.into(),
                     })
             }
         }))
@@ -1433,6 +1461,12 @@ mod tests {
             overlay("api.test").allow.rules()
         );
     }
+
+    /// What a connection to a listener of this machine's loopback reached.
+    const LOOPBACK: Reached = Reached {
+        ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        own: true,
+    };
 
     /// An older overlay arriving after a newer one does not replace it.
     #[test]
@@ -2497,12 +2531,16 @@ mod tests {
         let checked = link
             .check(&Asked::inspected("api.test", port, "GET", "/"))
             .unwrap();
-        let (stream, at, of) = link.connect(&checked.asked, Some(checked.id), 0).unwrap();
-        assert_eq!((at, of), (0, 1));
+        let opened = link.connect(&checked.asked, Some(checked.id), 0).unwrap();
+        assert_eq!((opened.at, opened.of), (0, 1));
+        assert_eq!(
+            opened.reached, LOOPBACK,
+            "the supervisor says which address it reached, and that this machine holds it"
+        );
         let (accepted, _) = listener.accept().unwrap();
         assert_eq!(
             accepted.peer_addr().unwrap(),
-            stream.local_addr().unwrap(),
+            opened.stream.local_addr().unwrap(),
             "the proxy holds the connection the supervisor opened"
         );
     }
@@ -2600,8 +2638,11 @@ mod tests {
         };
         let mut message = vec![0u8];
         message.extend_from_slice(
-            format!("{{\"Connected\":{{\"id\":{id},\"at\":0,\"of\":1,\"stream\":null}}}}")
-                .as_bytes(),
+            format!(
+                "{{\"Connected\":{{\"id\":{id},\"at\":0,\"of\":1,\
+                 \"reached\":{{\"ip\":\"127.0.0.1\",\"own\":true}},\"stream\":null}}}}"
+            )
+            .as_bytes(),
         );
         supervisor.send_raw(&message, &[]).unwrap();
         assert_eq!(
@@ -2671,6 +2712,7 @@ mod tests {
             id: 7,
             at: 0,
             of: 1,
+            reached: LOOPBACK,
             stream: stream.into(),
         };
         let mut sent = Vec::new();
@@ -2736,6 +2778,7 @@ mod tests {
                     id,
                     at: 0,
                     of: 1,
+                    reached: LOOPBACK,
                     stream,
                 };
                 let (doc, fds) = message.encode().unwrap();

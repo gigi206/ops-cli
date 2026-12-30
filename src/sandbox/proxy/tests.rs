@@ -1439,6 +1439,7 @@ fn a_websocket_grant_does_not_read_what_no_rule_lets_a_get_read() {
         let of = |rules: &[&str]| rules.iter().map(|r| classify(r).unwrap()).collect();
         EgressPolicy::new(of(allow), of(deny))
     };
+    const OWN_PUBLIC: &str = "a public address of this machine no rule names for a GET";
     let ws = ["{WS} upstream.test:*"];
     for (what, policy, refused) in [
         ("WS alone", rules(&ws, &[]), Some("denied-method")),
@@ -1462,7 +1463,16 @@ fn a_websocket_grant_does_not_read_what_no_rule_lets_a_get_read() {
             rules(&ws, &[]).with_default(DefaultAction::Allow),
             Some("ssrf-blocked"),
         ),
+        (
+            OWN_PUBLIC,
+            rules(&ws, &[]).with_default(DefaultAction::Allow),
+            Some("ssrf-blocked"),
+        ),
     ] {
+        let ip = match what {
+            OWN_PUBLIC => IpAddr::from([93, 184, 216, 34]),
+            _ => IpAddr::from([127, 0, 0, 1]),
+        };
         for tunnel in [true, false] {
             let plane = if tunnel { "tunnel" } else { "absolute form" };
             let (addr, upstream_ca, rx) = spawn_upstream_capturing(
@@ -1481,8 +1491,11 @@ fn a_websocket_grant_does_not_read_what_no_rule_lets_a_get_read() {
                     .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
                     .unwrap()
                     .with_pending_silent(pending.clone())
-                    .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
+                    .with_resolver(Box::new(move |_| Ok(vec![ip]))),
             );
+            if what == OWN_PUBLIC {
+                ctx.link.judge().unwrap().hold(ip);
+            }
             let port = addr.port();
             let got = if tunnel {
                 through_proxy_websocket(ctx, proxy_ca_der, "upstream.test", port).unwrap()
@@ -4834,55 +4847,60 @@ fn a_request_no_address_serves_leaves_one_line_naming_the_last_failure() {
 
 /// A parked connection is reused only for a request whose own connection could reach the address
 /// it is connected to. Here the first request is admitted by a rule naming the host, which opens a
-/// private address, and leaves its connection to one behind; the second is admitted by a wildcard,
-/// which does not, while the host now resolves to a public address. The second request passes the
-/// supervisor's check, and must not ride the connection the first left.
+/// private address and this machine's own public one, and leaves its connection to one behind; the
+/// second is admitted by a wildcard, which opens neither, while the host now resolves to another
+/// public address. The second request passes the supervisor's check, and must not ride the
+/// connection the first left.
 #[test]
 fn a_parked_connection_to_an_address_the_request_may_not_reach_is_not_reused() {
-    let (addr, upstream_ca, upstream) =
-        spawn_keepalive_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
-    let (ctx, proxy_ca_der) = reuse_ctx_allowing(
-        upstream_ca,
-        true,
-        vec![],
-        &["{GET} upstream.test:*", "*.test:*"],
-    );
-    let resolved = Arc::new(AtomicUsize::new(0));
-    let ctx = Arc::new(
-        Arc::try_unwrap(ctx)
-            .unwrap_or_else(|_| panic!("the context is not shared yet"))
-            .with_resolver(Box::new(move |_| {
-                Ok(vec![if resolved.fetch_add(1, Ordering::SeqCst) == 0 {
-                    IpAddr::from([127, 0, 0, 1])
-                } else {
-                    IpAddr::from([1, 2, 3, 4])
-                }])
-            })),
-    );
-    let judge = ctx.link.judge().unwrap();
-    let got = through_proxy_repeatedly(
-        ctx,
-        proxy_ca_der,
-        "upstream.test",
-        addr.port(),
-        &[
-            b"GET /one HTTP/1.1\r\nHost: upstream.test\r\n\r\n",
-            b"POST /two HTTP/1.1\r\nHost: upstream.test\r\nContent-Length: 0\r\n\r\n",
-        ],
-    )
-    .unwrap();
-    assert!(got[0].ends_with("hello"), "{:?}", got[0]);
-    assert!(got[1].contains(" 502 "), "{:?}", got[1]);
-    assert_eq!(
-        upstream.heads().len(),
-        1,
-        "the second request never reached the connection the first left"
-    );
-    assert_eq!(
-        judge.dialed(),
-        [IpAddr::from([127, 0, 0, 1]), IpAddr::from([1, 2, 3, 4])],
-        "it asked for a connection of its own, to the address it may reach"
-    );
+    let held = IpAddr::from([93, 184, 216, 34]);
+    for first in [IpAddr::from([127, 0, 0, 1]), held] {
+        let (addr, upstream_ca, upstream) =
+            spawn_keepalive_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        let (ctx, proxy_ca_der) = reuse_ctx_allowing(
+            upstream_ca,
+            true,
+            vec![],
+            &["{GET} upstream.test:*", "*.test:*"],
+        );
+        let resolved = Arc::new(AtomicUsize::new(0));
+        let ctx = Arc::new(
+            Arc::try_unwrap(ctx)
+                .unwrap_or_else(|_| panic!("the context is not shared yet"))
+                .with_resolver(Box::new(move |_| {
+                    Ok(vec![if resolved.fetch_add(1, Ordering::SeqCst) == 0 {
+                        first
+                    } else {
+                        IpAddr::from([1, 2, 3, 4])
+                    }])
+                })),
+        );
+        let judge = ctx.link.judge().unwrap();
+        judge.hold(held);
+        let got = through_proxy_repeatedly(
+            ctx,
+            proxy_ca_der,
+            "upstream.test",
+            addr.port(),
+            &[
+                b"GET /one HTTP/1.1\r\nHost: upstream.test\r\n\r\n",
+                b"POST /two HTTP/1.1\r\nHost: upstream.test\r\nContent-Length: 0\r\n\r\n",
+            ],
+        )
+        .unwrap();
+        assert!(got[0].ends_with("hello"), "{first}: {:?}", got[0]);
+        assert!(got[1].contains(" 502 "), "{first}: {:?}", got[1]);
+        assert_eq!(
+            upstream.heads().len(),
+            1,
+            "{first}: the second request never reached the connection the first left"
+        );
+        assert_eq!(
+            judge.dialed(),
+            [first, IpAddr::from([1, 2, 3, 4])],
+            "it asked for a connection of its own, to the address it may reach"
+        );
+    }
 }
 
 /// The supervisor's copy of the policy is the last word on a connection: one that is ahead of the

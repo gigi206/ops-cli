@@ -105,7 +105,7 @@
 //! | `403` | `ws-injection-refused`   | a WebSocket upgrade named a host a `[secret]` is injected into. The credential rides the handshake and the frames past the `101` are opaque, so nothing can redact a reflection of it — the upgrade is refused rather than opened |
 //! | `403` | `asked-denied`           | the `ask` posture parked the request and it was not allowed — deliberately conflating an explicit `sbx net pending deny`, the ask timeout, and the pending-queue cap (all three mean "no egress" in Mode B) |
 //! | `403` | `http2-ask-unsupported`  | an `ask`-undecided host designated `[network] http2`. Every stream of one HTTP/2 connection is multiplexed onto a single runtime, so parking one to wait for `sbx net pending` would stall its siblings; the stream fails closed under its own reason instead of being parked (see [`AskPosture`]) |
-//! | `403` | `ssrf-blocked`           | the host resolved only to addresses outside the public Internet: loopback, private, link-local or metadata, or a range IANA sets aside (the local-use NAT64 `64:ff9b:1::/48` among them). A rule the operator wrote naming the exact host reaches a private one, a built-in rule never does, and none reaches a link-local one |
+//! | `403` | `ssrf-blocked`           | the host resolved only to addresses outside the public Internet: loopback, private, link-local or metadata, or a range IANA sets aside (the local-use NAT64 `64:ff9b:1::/48` among them); or to addresses this machine's own interfaces hold. A rule the operator wrote naming the exact host reaches a private one or this machine, a built-in rule never does, and none reaches a link-local or metadata one |
 //! | `403` | `supervisor-denied`      | the supervisor's own copy of the policy refused a connection the proxy had admitted. The proxy asks the supervisor for every upstream connection ([`link::Judge`]), and the two copies differ only while a `--session` rule the supervisor has sent is not yet in force in the proxy: refused in the safe direction, and counted as a denial |
 //! | `403` | `ip-literal`             | the CONNECT target was an IP literal on the inspected path (allow it raw with a `tcp://` rule) |
 //! | `403` | `outbound-secret`        | the request head, or an HTTP/2 request's trailers, carried a configured secret value verbatim (leak refused) |
@@ -1075,10 +1075,11 @@ enum UpstreamError {
 fn connect_upstream(ctx: &ProxyCtx, checked: &link::Checked) -> Result<UpstreamTls, UpstreamError> {
     let mut from = 0;
     loop {
-        let (sock, at, of) = ctx
+        let opened = ctx
             .connect(&checked.asked, Some(checked.id), from)
             .map_err(UpstreamError::Refused)?;
-        match handshake(sock, &checked.asked.host, ctx) {
+        let (at, of) = (opened.at, opened.of);
+        match handshake(opened, &checked.asked.host, ctx) {
             Some(stream) => return Ok(stream),
             None if at + 1 < of => from = at + 1,
             None => return Err(UpstreamError::CertRejected),
@@ -1086,13 +1087,13 @@ fn connect_upstream(ctx: &ProxyCtx, checked: &link::Checked) -> Result<UpstreamT
     }
 }
 
-/// The TLS session to `host` over `sock`, its handshake driven and the certificate validated now,
+/// The TLS session to `host` over the connection `opened`, its handshake driven and the certificate validated now,
 /// or `None` when either fails.
-fn handshake(sock: TcpStream, host: &str, ctx: &ProxyCtx) -> Option<UpstreamTls> {
+fn handshake(opened: link::Opened, host: &str, ctx: &ProxyCtx) -> Option<UpstreamTls> {
     let name = upstream_server_name(host).ok()?;
     let mut conn = ClientConnection::new(ctx.upstream.clone(), name).ok()?;
     // Tallied from the first byte, so the pool can tell where the records it was handed end.
-    let mut sock = pool::RecordTally::new(sock);
+    let mut sock = pool::RecordTally::new(opened.stream, opened.reached);
     // drives + validates the TLS handshake now; a forged/self-signed upstream fails here
     conn.complete_io(&mut sock).ok()?;
     Some(StreamOwned::new(conn, sock))
@@ -1109,7 +1110,7 @@ fn handshake(sock: TcpStream, host: &str, ctx: &ProxyCtx) -> Option<UpstreamTls>
 /// reused connection goes to a server that was authenticated for exactly this name; and the address
 /// it is connected to must pass the guard this request's own connection would, against this
 /// request's deciding rule ([`reusable`]), so a connection opened under a rule that named the host
-/// exactly does not carry a request a wildcard admitted to a private address.
+/// exactly does not carry a request a wildcard admitted to a private address or to this machine.
 fn acquire_upstream(
     ctx: &ProxyCtx,
     key: Option<&PoolKey>,
@@ -1126,13 +1127,9 @@ fn acquire_upstream(
 }
 
 /// Whether a parked connection may carry a request to `host` that its policy permitted by
-/// `deciding`: the address it is connected to passes the SSRF guard for that request. A connection
-/// whose address cannot be read is not reused.
+/// `deciding`: the address it is connected to passes the SSRF guard for that request.
 fn reusable(stream: &UpstreamTls, host: &str, deciding: Option<&Rule>) -> bool {
-    stream
-        .sock
-        .peer_addr()
-        .is_ok_and(|peer| ssrf::ip_refusal(peer.ip(), host, deciding).is_none())
+    stream.sock.reached().serves(host, deciding)
 }
 
 /// Refuse a request because its validated upstream could not be had. Every shape is a `502` but the

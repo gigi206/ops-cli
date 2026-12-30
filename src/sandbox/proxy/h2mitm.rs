@@ -28,8 +28,8 @@
 
 use super::capture::CapBuf;
 use super::inject::{CredentialSet, HeaderLookup, RequestFacts, pairs_for as injection_values};
-use super::link::{Asked, Checked};
-use super::ssrf::{ConnectRefusal, ip_refusal};
+use super::link::{Asked, Checked, Opened};
+use super::ssrf::{ConnectRefusal, Reached};
 use super::{
     AskPosture, BY_MISMATCH, BY_MISMATCH_MESSAGE, ProxyCtx, RESERVED_MESSAGE, SIGNER_REFUSED,
     SecretNeedle, StatKind, authority_bound_to, carries_secret, decide_https, header_name_eq,
@@ -43,7 +43,6 @@ use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use http::{Method, Request, Response, StatusCode};
 use std::io;
-use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
@@ -442,9 +441,9 @@ async fn stream(
     // logged (an `Error`/`Blocked` line) but never counted as an allow in `sbx net stats`.
 
     // Whether the stream may connect, asked of the supervisor where the HTTP/1.1 planes ask it: it
-    // decides again, resolves, and applies the SSRF guard against its own deciding rule (a
-    // private/metadata address is refused unless the rule names the exact host), and the
-    // connection this stream opens later names this check.
+    // decides again, resolves, and applies the SSRF guard against its own deciding rule (a private
+    // address, or one of this machine's own, is refused unless the rule names the exact host, and a
+    // metadata one always is), and the connection this stream opens later names this check.
     let asked = Asked::inspected(connect_host, port, method.as_str(), &path);
     let checked = match check(ctx, pool, &asked).await {
         Ok(checked) => checked,
@@ -1532,7 +1531,7 @@ struct Pooled {
     /// across a re-resolution, so without it a connection that carried one value stayed on offer to
     /// a stream carrying the value that replaced it, which the HTTP/1.1 pool keys out the same way.
     generation: u64,
-    peer: IpAddr,
+    reached: Reached,
     send: h2::client::SendRequest<Bytes>,
 }
 
@@ -1586,19 +1585,15 @@ async fn ready_upstream(
     if let Some(send) = pooled(pool, ids, generation, host, deciding).await {
         return Ok(send);
     }
-    let (send, peer) = open_upstream(checked, ctx).await?;
-    // A connection whose address cannot be read carries its stream and is not kept: no later
-    // stream could be shown it may reach it.
-    if let Some(peer) = peer {
-        let mut open = pool.open.borrow_mut();
-        if open.len() < MAX_POOLED {
-            open.push(Pooled {
-                ids: ids.to_vec(),
-                generation,
-                peer,
-                send: send.clone(),
-            });
-        }
+    let (send, reached) = open_upstream(checked, ctx).await?;
+    let mut open = pool.open.borrow_mut();
+    if open.len() < MAX_POOLED {
+        open.push(Pooled {
+            ids: ids.to_vec(),
+            generation,
+            reached,
+            send: send.clone(),
+        });
     }
     Ok(send)
 }
@@ -1620,7 +1615,7 @@ async fn pooled(
         .open
         .borrow()
         .iter()
-        .find(|p| p.serves(ids, generation) && ip_refusal(p.peer, host, deciding).is_none())
+        .find(|p| p.serves(ids, generation) && p.reached.serves(host, deciding))
         .map(|p| p.send.clone())?;
     match send.ready().await {
         Ok(ready) => Some(ready),
@@ -1642,18 +1637,22 @@ async fn pooled(
 async fn open_upstream(
     checked: &Checked,
     ctx: &ProxyCtx,
-) -> Result<(h2::client::SendRequest<Bytes>, Option<IpAddr>), Unopened> {
+) -> Result<(h2::client::SendRequest<Bytes>, Reached), Unopened> {
     let mut from = 0;
     loop {
         let (link, asked, id) = (Arc::clone(&ctx.link), checked.asked.clone(), checked.id);
-        let (tcp, at, of) = answer(ctx, &checked.asked, move || {
+        let Opened {
+            stream: tcp,
+            at,
+            of,
+            reached,
+        } = answer(ctx, &checked.asked, move || {
             link.connect(&asked, Some(id), from)
         })
         .await
         .map_err(Unopened::Refused)?;
-        let peer = tcp.peer_addr().ok().map(|addr| addr.ip());
         match handshaken(tcp, &checked.asked.host, ctx).await {
-            Ok(send) => return Ok((send, peer)),
+            Ok(send) => return Ok((send, reached)),
             Err(_) if at + 1 < of => from = at + 1,
             Err(reason) => return Err(Unopened::Failed(reason)),
         }
@@ -1935,6 +1934,7 @@ mod tests {
     // signature; the tests below still spell their own policy imports where they build one.
     use crate::allowlist::EgressPolicy;
     use crate::sandbox::egress_stats::Counts;
+    use std::net::IpAddr;
 
     /// A header this plane drops from a client is one the HTTP/2 crate refuses on a request it is
     /// asked to send, the authority it writes itself (`host`), or the hop's own credential
@@ -6150,63 +6150,68 @@ mod tests {
 
     /// A kept connection is handed only to a stream whose own connection could reach the address it
     /// is connected to. The first stream is admitted by a rule naming the host, which opens a
-    /// private address, and leaves its connection kept; the second is admitted by a wildcard, which
-    /// does not, while the host now resolves to a public address. The second passes the
-    /// supervisor's check, and must not ride the connection the first left.
+    /// private address and this machine's own public one, and leaves its connection kept; the
+    /// second is admitted by a wildcard, which opens neither, while the host now resolves to
+    /// another public address. The second passes the supervisor's check, and must not ride the
+    /// connection the first left.
     #[test]
     fn a_kept_connection_to_an_address_the_stream_may_not_reach_is_not_shared() {
         use crate::allowlist::classify;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let trace = Arc::new(H2Trace::default());
-        let (addr, upstream_ca) = spawn_h2_upstream(
-            2,
-            vec![b"h2".to_vec()],
-            UpstreamReply::grpc("PONG"),
-            Arc::clone(&trace),
-        );
-        let (ctx, _stats, _log, _dir) = relaying_ctx_under(
-            upstream_ca,
-            EgressPolicy::new(
-                vec![
-                    classify("{GET} grpc.test:*").unwrap(),
-                    classify("*.test:*").unwrap(),
-                ],
-                vec![],
-            ),
-        );
-        let resolved = AtomicUsize::new(0);
-        let ctx = ctx.with_resolver(Box::new(move |_| {
-            Ok(vec![if resolved.fetch_add(1, Ordering::SeqCst) == 0 {
-                IpAddr::from([127, 0, 0, 1])
-            } else {
-                IpAddr::from([1, 2, 3, 4])
-            }])
-        }));
-        let get = Request::builder()
-            .method(Method::GET)
-            .uri("https://grpc.test/pkg.Svc/Method")
-            .header("content-type", "application/grpc")
-            .body(())
-            .unwrap();
-        let answers = through_h2_proxy_streams(
-            &ctx,
-            "grpc.test",
-            addr.port(),
-            vec![(get, None), (grpc_request(&[]), None)],
-            &trace,
-        );
-        assert_eq!(answers[0].status, StatusCode::OK, "{}", trace.render());
-        assert_eq!(answers[1].status, StatusCode::BAD_GATEWAY);
-        assert_eq!(
-            trace.seen.lock().unwrap().len(),
-            1,
-            "the second stream never reached the connection the first left"
-        );
-        assert_eq!(
-            ctx.link.judge().unwrap().dialed(),
-            [IpAddr::from([127, 0, 0, 1]), IpAddr::from([1, 2, 3, 4])],
-            "it asked for a connection of its own, to the address it may reach"
-        );
+        let held = IpAddr::from([93, 184, 216, 34]);
+        for first in [IpAddr::from([127, 0, 0, 1]), held] {
+            let trace = Arc::new(H2Trace::default());
+            let (addr, upstream_ca) = spawn_h2_upstream(
+                2,
+                vec![b"h2".to_vec()],
+                UpstreamReply::grpc("PONG"),
+                Arc::clone(&trace),
+            );
+            let (ctx, _stats, _log, _dir) = relaying_ctx_under(
+                upstream_ca,
+                EgressPolicy::new(
+                    vec![
+                        classify("{GET} grpc.test:*").unwrap(),
+                        classify("*.test:*").unwrap(),
+                    ],
+                    vec![],
+                ),
+            );
+            let resolved = AtomicUsize::new(0);
+            let ctx = ctx.with_resolver(Box::new(move |_| {
+                Ok(vec![if resolved.fetch_add(1, Ordering::SeqCst) == 0 {
+                    first
+                } else {
+                    IpAddr::from([1, 2, 3, 4])
+                }])
+            }));
+            ctx.link.judge().unwrap().hold(held);
+            let get = Request::builder()
+                .method(Method::GET)
+                .uri("https://grpc.test/pkg.Svc/Method")
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let answers = through_h2_proxy_streams(
+                &ctx,
+                "grpc.test",
+                addr.port(),
+                vec![(get, None), (grpc_request(&[]), None)],
+                &trace,
+            );
+            assert_eq!(answers[0].status, StatusCode::OK, "{}", trace.render());
+            assert_eq!(answers[1].status, StatusCode::BAD_GATEWAY);
+            assert_eq!(
+                trace.seen.lock().unwrap().len(),
+                1,
+                "the second stream never reached the connection the first left"
+            );
+            assert_eq!(
+                ctx.link.judge().unwrap().dialed(),
+                [first, IpAddr::from([1, 2, 3, 4])],
+                "it asked for a connection of its own, to the address it may reach"
+            );
+        }
     }
 
     /// A tunnel that ends with a question in flight holds on until the supervisor has answered it:

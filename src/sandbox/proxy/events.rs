@@ -956,7 +956,9 @@ pub(crate) fn reason_in_words(reason: &str) -> &'static str {
         "outbound-secret" => {
             "the request was carrying a configured secret out of the cage (credential leak refused)"
         }
-        "ssrf-blocked" => "the target resolves to a private or link-local address",
+        "ssrf-blocked" => {
+            "the target resolves to a private or link-local address, or to this machine's own"
+        }
         "host-mismatch" => "the request's `Host` did not match the host it was tunnelled to",
         "splice-cap" => "too many raw tunnels are already open for this session",
         "ws-injection-refused" => "a credential cannot be injected into a WebSocket upgrade",

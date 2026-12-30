@@ -27,11 +27,13 @@
 //! credentials the request carries), and one connect in place of both would move those refusals
 //! after them.
 
-use super::Overlay;
+use super::{Opened, Overlay};
 use crate::allowlist::{Decision, EgressPolicy, L4Decision, Rule, is_request_host};
 use crate::sandbox::locks::{locked, read_locked, write_locked};
 use crate::sandbox::proxy::dns::{SharedResolver, caching_resolver};
-use crate::sandbox::proxy::ssrf::{ConnectRefusal, dial_bounded, permitted};
+use crate::sandbox::proxy::ssrf::{
+    ConnectRefusal, OwnAddresses, Reached, dial_bounded, interface_addresses, permitted,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io;
@@ -148,6 +150,9 @@ pub(crate) struct Judge {
     /// connection. Those are as many as an operator allowed within [`GRANT_TTL`].
     kept: Mutex<VecDeque<Kept>>,
     resolve: RwLock<SharedResolver>,
+    /// Lists this machine's own addresses, which the address guard holds to the rule a private one
+    /// is. The supervisor's network is the host's, so the interfaces it reads are the host's.
+    own: RwLock<OwnAddresses>,
     /// How long one dial waits for its handshake.
     timeout: RwLock<Duration>,
     /// The most questions answered at once; one more is refused.
@@ -158,6 +163,9 @@ pub(crate) struct Judge {
     /// Every address a connection was asked for, in order: see [`Self::dial`].
     #[cfg(test)]
     dialed: Mutex<Vec<IpAddr>>,
+    /// The public address a test has this machine hold.
+    #[cfg(test)]
+    held: RwLock<Option<IpAddr>>,
 }
 
 /// An operator's allow for a parked request to `host:port`.
@@ -215,12 +223,15 @@ impl Judge {
             grants: Mutex::new(VecDeque::new()),
             kept: Mutex::new(VecDeque::new()),
             resolve: RwLock::new(Arc::from(resolve)),
+            own: RwLock::new(Arc::new(interface_addresses)),
             timeout: RwLock::new(crate::sandbox::proxy::ctx::UPSTREAM_TIMEOUT),
             cap,
             serving: AtomicUsize::new(0),
             grant_ttl: GRANT_TTL,
             #[cfg(test)]
             dialed: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            held: RwLock::new(None),
         })
     }
 
@@ -272,7 +283,7 @@ impl Judge {
             granted
         })?;
         let ips = self.resolved(asked)?;
-        permitted(&ips, &asked.host, deciding.as_ref())?;
+        self.guarded(&ips, asked, deciding.as_ref())?;
         let mut kept = locked(&self.kept);
         kept.retain(|k| k.at.elapsed() < self.grant_ttl);
         if kept.len() >= self.cap
@@ -292,14 +303,13 @@ impl Judge {
 
     /// A connection for the request `asked`: judged again, the addresses the check named `check`
     /// kept (resolved again when it kept none for this destination) guarded again, and dialled in
-    /// order from the `from`th. The connection, the position it was reached at, and how many
-    /// addresses there are, so a proxy whose handshake fails on one can ask for the next.
+    /// order from the `from`th.
     pub(super) fn connect(
         &self,
         asked: &Asked,
         check: Option<u64>,
         from: usize,
-    ) -> Result<(TcpStream, usize, usize), ConnectRefusal> {
+    ) -> Result<Opened, ConnectRefusal> {
         let kept = check.and_then(|id| {
             locked(&self.kept)
                 .iter()
@@ -314,31 +324,54 @@ impl Judge {
             Some((ips, _)) => ips,
             None => self.resolved(asked)?,
         };
-        let ips = permitted(&ips, &asked.host, deciding.as_ref())?;
+        let ips = self.guarded(&ips, asked, deciding.as_ref())?;
         // Walked in order from `from`. Every address on the list passed the guard just above, so
         // moving on from one that will not connect cannot reach one it refused: the walk is not a
         // second chance at the same question.
         for (at, ip) in ips.iter().enumerate().skip(from) {
             if let Ok(stream) = self.dial(*ip, asked.port) {
-                return Ok((stream, at, ips.len()));
+                let own = Arc::clone(&*read_locked(&self.own));
+                return Ok(Opened {
+                    stream,
+                    at,
+                    of: ips.len(),
+                    reached: Reached::at(*ip, &asked.host, deciding.as_ref(), &own),
+                });
             }
         }
         Err(ConnectRefusal::Unreachable)
     }
 
+    /// The addresses among `ips` the address guard lets `asked`, permitted by `deciding`, reach.
+    fn guarded(
+        &self,
+        ips: &[IpAddr],
+        asked: &Asked,
+        deciding: Option<&Rule>,
+    ) -> Result<Vec<IpAddr>, ConnectRefusal> {
+        let own = Arc::clone(&*read_locked(&self.own));
+        permitted(ips, &asked.host, deciding, &own)
+    }
+
     /// Open one connection to `ip:port`, within this judge's timeout.
     ///
-    /// Under test an address off the loopback is noted and found unreachable without being dialed.
-    /// Tests resolve names to public addresses to put a request past the address guard, and none of
-    /// them may send a packet to the machine such an address belongs to.
+    /// Under test an address off the loopback is noted and found unreachable without being dialed,
+    /// save the one a test has this machine hold (`hold`), which the loopback takes. Tests resolve
+    /// names to public addresses to put a request past the address guard, and none of them may send
+    /// a packet to the machine such an address belongs to.
     fn dial(&self, ip: IpAddr, port: u16) -> io::Result<TcpStream> {
         #[cfg(test)]
         {
             locked(&self.dialed).push(ip);
-            if !ip.is_loopback() {
+            if !ip.is_loopback() && *read_locked(&self.held) != Some(ip) {
                 return Err(io::ErrorKind::NetworkUnreachable.into());
             }
         }
+        #[cfg(test)]
+        let ip = match *read_locked(&self.held) {
+            Some(held) if held == ip => std::net::Ipv4Addr::LOCALHOST.into(),
+            _ => ip,
+        };
         dial_bounded(ip, port, *read_locked(&self.timeout))
     }
 
@@ -413,6 +446,13 @@ impl Judge {
     /// Resolve with `resolve` instead, so a test can map a host to a fixed address.
     pub(crate) fn set_resolver(&self, resolve: SharedResolver) {
         *write_locked(&self.resolve) = resolve;
+    }
+
+    /// Have this machine hold the public address `ip` and no other: a connection to it is taken by
+    /// the loopback, as one to an address of an interface reaches what listens on every one.
+    pub(crate) fn hold(&self, ip: IpAddr) {
+        *write_locked(&self.own) = Arc::new(move || Ok(vec![ip]));
+        *write_locked(&self.held) = Some(ip);
     }
 
     /// Bound a dial by `timeout` instead.
@@ -492,7 +532,8 @@ mod tests {
         judge.grant("api.test", port);
         assert_eq!(judge.check(1, &asked), Ok(()));
         for _ in 0..2 {
-            let (_, at, of) = judge.connect(&asked, Some(1), 0).unwrap();
+            let opened = judge.connect(&asked, Some(1), 0).unwrap();
+            let (at, of) = (opened.at, opened.of);
             assert_eq!((at, of), (0, 1));
         }
         assert_eq!(
@@ -689,6 +730,41 @@ mod tests {
         );
     }
 
+    /// A public address this machine holds is refused at the check and at the connect alike when a
+    /// wildcard admitted the request, and nothing is dialled; a rule naming the host reaches it, and
+    /// the connection says the address is this machine's. A judge nobody told otherwise reads the interfaces of the machine it runs on.
+    #[test]
+    fn a_public_address_of_this_machine_is_dialled_only_for_a_rule_naming_the_host() {
+        let own = IpAddr::from([93, 184, 216, 34]);
+        let (_listener, port) = listening(LOOPBACK);
+        let asked = Asked::inspected("api.test", port, "GET", "/");
+        let reached = Reached { ip: own, own: true };
+        for (entry, checked, connected, dialed) in [
+            (
+                "*.test:*",
+                Err(ConnectRefusal::Ssrf),
+                Err(ConnectRefusal::Ssrf),
+                vec![],
+            ),
+            ("api.test:*", Ok(()), Ok(reached), vec![own]),
+        ] {
+            let judge = judge(&[entry], DefaultAction::Deny, vec![own]);
+            let read = Arc::clone(&*read_locked(&judge.own));
+            assert!(
+                read().unwrap().contains(&IpAddr::from(LOOPBACK)),
+                "the interfaces are read, the loopback just listened on among them"
+            );
+            judge.hold(own);
+            assert_eq!(judge.check(1, &asked), checked, "{entry}");
+            assert_eq!(
+                judge.connect(&asked, Some(1), 0).map(|o| o.reached),
+                connected,
+                "{entry}"
+            );
+            assert_eq!(judge.dialed(), dialed, "{entry}");
+        }
+    }
+
     /// A connection is asked for from a position, and says where it was reached: past an address
     /// that refuses, at the next; from past the last, nowhere.
     #[test]
@@ -703,7 +779,8 @@ mod tests {
         let asked = Asked::inspected("api.test", port, "GET", "/");
         judge.check(1, &asked).unwrap();
         for from in [0, 1] {
-            let (_, at, of) = judge.connect(&asked, Some(1), from).unwrap();
+            let opened = judge.connect(&asked, Some(1), from).unwrap();
+            let (at, of) = (opened.at, opened.of);
             assert_eq!((at, of), (1, 2), "from {from}");
         }
         assert_eq!(

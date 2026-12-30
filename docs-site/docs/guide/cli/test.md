@@ -175,7 +175,8 @@ DENIED   https://api.example.com/admin//../users
 
 A permitted request meets one more check on the wire: the proxy resolves the host and
 runs its [SSRF guard](../networking/architecture#the-ssrf-guard) on the address, which
-admits a private or loopback one only when the deciding rule names **that exact host**.
+admits a private or loopback one, or one of this machine's own, only when the deciding rule
+names **that exact host**.
 `sbx test net` replays that guard, so a target it reports as allowed is not stopped there. It answers
 for the destination and not for the program: [what can still decide
 otherwise](../networking/observability#sbx-test-net) is listed with
@@ -199,11 +200,12 @@ name it exactly (a `re:` regex, a `*.domain`, an allow-by-default posture) it ca
 state the condition:
 
 ```
-  note: if this name resolves to a private or loopback address, the proxy refuses it at connect time (no rule names this exact host)
+  note: if this name resolves to a private or loopback address, or to one of this machine's own, the proxy refuses it at connect time (no rule names this exact host)
 ```
 
-A link-local address (the cloud metadata one among them), a multicast, or the
-unspecified address is refused however the policy is written, exact rule included.
+A link-local, multicast or unspecified address, or one of the
+[cloud metadata endpoints](../networking/architecture#the-ssrf-guard) sbx knows, is refused
+however the policy is written, exact rule included.
 
 ## Examples
 

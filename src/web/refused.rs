@@ -684,6 +684,7 @@ mod tests {
     fn an_address_no_rule_opens_gets_none() {
         for (rules, host, opens) in [
             (REFUSES, "169.254.169.254", false),
+            (REFUSES, "168.63.129.16", false),
             (REFUSES, "fe80::1", false),
             (REFUSES, "224.0.0.1", false),
             (REFUSES, "0.0.0.0", false),

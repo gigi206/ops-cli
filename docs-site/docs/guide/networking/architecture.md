@@ -635,7 +635,9 @@ wrote down. That last exclusion is by authorship, not by shape: a rule you wrote
 one of those same hosts keeps the exception, including where an app profile's
 `default_methods` narrows it to `{GET,HEAD}` and it ends up matching exactly what the
 built-in entry matches. **Cloud-metadata and link-local** addresses are *always*
-refused (no exception, ever). "Private" covers the
+refused (no exception, ever): `169.254.169.254`, which is link-local, and four endpoints
+clouds serve in other ranges, Azure's `168.63.129.16`, Alibaba Cloud's `100.100.100.200`,
+Oracle Cloud's `192.0.0.192` and AWS's `fd00:ec2::254`. "Private" covers the
 RFC 1918 ranges, loopback, the CGNAT shared range `100.64.0.0/10`, the TEST-NET
 documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), the
 benchmarking range `198.18.0.0/15`, the reserved `240.0.0.0/4`, "this network"
@@ -652,6 +654,20 @@ multicast, unspecified and broadcast are blocked
 outright and never reachable. A dial is bounded by the socket timeout, trying
 the permitted addresses in order and reporting the last error; a connection whose TLS
 handshake fails moves on to the next address the same way.
+
+A public address that **this machine itself holds** is treated as a private one: a server's
+own address, or the global IPv6 address of a workstation. A connection to it never leaves
+the machine, so it reaches a service listening on every interface (`0.0.0.0` or `[::]`), one a
+firewall keeps from the Internet included. No range tells such an address from any other, so
+sbx reads the addresses of the host's interfaces when it opens a connection, and only a rule
+that names the *exact* host reaches one of them. If they cannot be read, a request no such rule
+admits fails with `upstream-unreachable`.
+
+What is on none of those interfaces is not covered: an address that a router or a cloud
+translates to this machine, the router's own public address included, and one the kernel takes
+as local by a route alone, as on some load balancers and transparent proxies. Where sbx runs in
+a container or under WSL, the interfaces are the container's or the WSL machine's, not those of
+the computer around it.
 
 The resolution, this guard and the dial are done by sbx's supervisor, not by the proxy,
 which has no network of its own. The proxy asks the supervisor for every upstream

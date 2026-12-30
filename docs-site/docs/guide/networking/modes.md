@@ -223,11 +223,11 @@ proxy's structural guards are untouched, so four refusals survive both:
 - **A WebSocket is opt-in.** An upgrade needs a rule that names [`WS`](rules#method-scoping),
   such as `{WS} api.example.com`: neither the default action nor `re:.*` opens one.
 - **Private addresses stay out of reach.** The [SSRF guard](architecture#the-ssrf-guard)
-  admits a private or loopback address only when the *deciding rule names that exact
-  host*: a regex never does, and an allow-by-default verdict has no deciding rule at
-  all. Under a filtering posture the cage cannot even route to them (its namespace is
-  empty), and the host-side proxy answers `403`: to the `CONNECT` itself for an IP literal, to
-  the request inside the tunnel for a name.
+  admits a private or loopback address, or a public one this machine itself holds, only when
+  the *deciding rule names that exact host*: a regex never does, and an allow-by-default
+  verdict has no deciding rule at all. Under a filtering posture the cage cannot even route
+  to them (its namespace is empty), and the host-side proxy answers `403`: to the `CONNECT`
+  itself for an IP literal, to the request inside the tunnel for a name.
   [`sbx test net`](../cli/test#private-and-internal-addresses) replays that guard: it
   reports the refusal outright for an IP literal, and, since it resolves nothing, notes
   the condition for a name no rule covers exactly.

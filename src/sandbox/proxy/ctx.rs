@@ -22,7 +22,7 @@ use super::ca::{Ca, server_tls, upstream_config, upstream_config_h2};
 use super::inject::Credentials;
 #[cfg(test)]
 use super::inject::{HeaderInjection, SecretNeedle};
-use super::link::{Asked, Checked, Link};
+use super::link::{Asked, Checked, Link, Opened};
 use super::redact_record_in_place;
 use super::ssrf::ConnectRefusal;
 
@@ -652,15 +652,16 @@ impl ProxyCtx {
 
     /// Ask the supervisor for a connection for the request `asked`, cleared by the check named
     /// `check`, at the first of its host's addresses from the `from`th that answers: the connection,
-    /// with this proxy's bound on reads and writes, the position it was reached at and how many
-    /// addresses there are. A refusal is recorded here, once, as [`Self::check`] records one.
+    /// with this proxy's bound on reads and writes. A refusal is recorded here, once, as
+    /// [`Self::check`] records one.
     pub(super) fn connect(
         &self,
         asked: &Asked,
         check: Option<u64>,
         from: usize,
-    ) -> Result<(std::net::TcpStream, usize, usize), ConnectRefusal> {
-        let (stream, at, of) = self.answered(asked, self.link.connect(asked, check, from))?;
+    ) -> Result<Opened, ConnectRefusal> {
+        let opened = self.answered(asked, self.link.connect(asked, check, from))?;
+        let stream = &opened.stream;
         // Unchecked, since none of the three can fail here but by a refusal: the bound is a
         // constant above zero (`UPSTREAM_TIMEOUT`, or a test's own), the socket a TCP connection
         // the supervisor opened and handed over. The proxy's seccomp filter, the only one that
@@ -672,7 +673,7 @@ impl ProxyCtx {
         // Nagle off. Every relay here writes a head and then a body, and on a connection that stays
         // open the second write would wait for the delayed ACK of the first.
         let _ = stream.set_nodelay(true);
-        Ok((stream, at, of))
+        Ok(opened)
     }
 
     /// The supervisor's `answer` to the request `asked`, a refusal recorded on its way through: the

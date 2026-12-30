@@ -1,6 +1,6 @@
 //! The address a connect path is allowed to dial: resolve the host, classify what came back as
-//! public / private / blocked, and decide whether the proxy may connect to it for this host and
-//! deciding rule.
+//! public / private / blocked, set apart the public addresses this machine itself holds, and decide
+//! whether the proxy may connect to it for this host and deciding rule.
 //!
 //! The proxy runs on the host with full network reach, so an allowlisted *hostname* (or a rebound
 //! DNS answer for it) resolving to an internal address would be an SSRF vector; the guard below is
@@ -10,7 +10,11 @@
 //! so a connect path cannot be turned down without the counter, the log and the notification saying
 //! so.
 
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
 
 use crate::allowlist::{self, Rule, RuleKind};
 
@@ -34,29 +38,52 @@ enum IpClass {
     /// configured, with no way to say otherwise. This class is exactly the bargain that case wants:
     /// a wildcard or a regex cannot reach them, and a rule naming the host can.
     Private,
-    /// Link-local (incl. cloud metadata `169.254.169.254` / `fe80::/10`), multicast, or the
-    /// unspecified address — never reachable, even if explicitly listed.
+    /// Link-local (incl. cloud metadata `169.254.169.254` / `fe80::/10`), the metadata endpoints
+    /// clouds serve elsewhere ([`CLOUD_METADATA`]), multicast, or the unspecified address — never
+    /// reachable, even if explicitly listed.
     Blocked,
 }
 
+/// The metadata endpoints clouds serve outside the link-local ranges. Each lies in a range that is
+/// public or that a rule naming the host opens, so its range alone would let a request reach the
+/// credentials of the machine sbx runs on.
+const CLOUD_METADATA: [IpAddr; 4] = [
+    // Azure's WireServer, among the public addresses.
+    IpAddr::V4(Ipv4Addr::new(168, 63, 129, 16)),
+    // Alibaba Cloud's, in the CGNAT range.
+    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+    // Oracle Cloud's, in the IETF protocol assignments.
+    IpAddr::V4(Ipv4Addr::new(192, 0, 0, 192)),
+    // AWS's over IPv6, in the unique-local range.
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)),
+];
+
+/// `ip` as the guard reads it. An IPv6 address that embeds a v4 at a fixed place (mapped,
+/// compatible, NAT64's well-known prefix, 6to4, Teredo) is read as that v4, so an internal/metadata
+/// v4 cannot dodge the v4 guard wearing a v6 spelling (e.g. `64:ff9b::a9fe:a9fe`, NAT64 of
+/// `169.254.169.254`). A prefix a network picks for its own NAT64 is not unwrapped: where its v4
+/// sits depends on that prefix's length, which the address does not carry. The local-use
+/// `64:ff9b:1::/48` is set aside whole by [`classify_v6`] instead.
+fn unwrapped(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => allowlist::embedded_v4(v6).map_or(ip, IpAddr::V4),
+    }
+}
+
 fn classify_ip(ip: IpAddr) -> IpClass {
+    let ip = unwrapped(ip);
+    if CLOUD_METADATA.contains(&ip) {
+        return IpClass::Blocked;
+    }
     match ip {
         IpAddr::V4(v4) => classify_v4(v4),
-        // An IPv6 address that embeds a v4 at a fixed place (mapped, compatible, NAT64's well-known
-        // prefix, 6to4, Teredo) is classified as that v4, so an internal/metadata v4 cannot dodge
-        // the v4 guard wearing a v6 spelling (e.g. `64:ff9b::a9fe:a9fe`, NAT64 of
-        // `169.254.169.254`). A prefix a network picks for its own NAT64 is not unwrapped: where
-        // its v4 sits depends on that prefix's length, which the address does not carry. The
-        // local-use `64:ff9b:1::/48` is set aside whole by `classify_v6` instead.
-        IpAddr::V6(v6) => match allowlist::embedded_v4(v6) {
-            Some(v4) => classify_v4(v4),
-            None => classify_v6(v6),
-        },
+        IpAddr::V6(v6) => classify_v6(v6),
     }
 }
 
 fn classify_v4(v4: Ipv4Addr) -> IpClass {
-    // link-local covers the cloud metadata address 169.254.169.254
+    // link-local covers the cloud metadata address 169.254.169.254; `CLOUD_METADATA` has the others
     if v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
         return IpClass::Blocked;
     }
@@ -145,8 +172,8 @@ fn ietf_assignment_reachable(s: [u16; 8]) -> bool {
 pub(crate) enum AddrRefusal {
     /// A private/loopback address whose deciding rule does not name that exact host.
     PrivateWithoutExactHost,
-    /// Link-local (incl. cloud metadata), multicast, or the unspecified address: never reachable,
-    /// however the policy is written.
+    /// Link-local, cloud metadata, multicast, or the unspecified address: never reachable, however
+    /// the policy is written.
     NeverReachable,
 }
 
@@ -155,8 +182,11 @@ pub(crate) enum AddrRefusal {
 /// is reachable only when [`opens_private_address`] says so (a deliberate internal target — not a
 /// `*.domain`/regex/built-in match, which would turn into an SSRF wildcard); a blocked address never
 /// is. The single decision behind the guard every upstream connection passes ([`permitted`]), the
-/// check a reused connection passes, and the `sbx test net` tester, which would otherwise
-/// mispredict a private target.
+/// check a reused connection passes ([`Reached::serves`]), and the `sbx test net` tester, which
+/// would otherwise mispredict a private target.
+///
+/// It reads the address alone. Whether a public one is this machine's own takes the interfaces of
+/// the host, which the supervisor reads when it opens a connection.
 pub(crate) fn ip_refusal(ip: IpAddr, host: &str, deciding: Option<&Rule>) -> Option<AddrRefusal> {
     match classify_ip(ip) {
         IpClass::Public => None,
@@ -229,11 +259,13 @@ pub(super) enum ConnectRefusal {
     /// one and moves no counter — the whole point of the distinction is that this reads differently
     /// from "we said no".
     Dns,
-    /// Every resolved address was private or never-reachable, and the deciding rule names no exact
-    /// host. A security guard firing, so it is counted and announced like the others.
+    /// Every resolved address was never-reachable, or was private or this machine's own and the
+    /// deciding rule names no exact host. A security guard firing, so it is counted and announced
+    /// like the others.
     Ssrf,
-    /// No permitted address accepted a connection. An error like [`Self::Dns`]: the policy said
-    /// yes and the host did not answer.
+    /// No permitted address accepted a connection, or this machine's own addresses could not be
+    /// read to tell them from the host's. An error like [`Self::Dns`]: the policy said yes and the
+    /// host was not reached.
     Unreachable,
     /// The supervisor's own copy of the policy refused a connection the proxy had admitted. An
     /// honest proxy meets it only when the two copies differ for a moment (a `--session` rule the
@@ -280,9 +312,9 @@ impl ConnectRefusal {
             Self::Dns => format!("DNS resolution failed for `{host}`"),
             Self::Ssrf => format!(
                 "`{host}` resolved only to addresses outside the public Internet (loopback, private, \
-                 link-local or metadata, or a range IANA sets aside); a rule the operator wrote \
-                 naming that exact host reaches a private one, a built-in rule never does, and none \
-                 reaches a link-local one"
+                 link-local or metadata, or a range IANA sets aside) or to this machine's own; a \
+                 rule the operator wrote naming that exact host reaches a private one or this \
+                 machine, a built-in rule never does, and none reaches a link-local or metadata one"
             ),
             Self::Unreachable => format!("`{host}:{port}` is allowed but could not be reached"),
             Self::Supervisor => format!(
@@ -298,25 +330,120 @@ impl ConnectRefusal {
     }
 }
 
+/// Lists this machine's own addresses, injectable so a test can say which they are.
+pub(super) type OwnAddresses = Arc<dyn Fn() -> io::Result<Vec<IpAddr>> + Send + Sync>;
+
+/// The addresses this machine's interfaces hold, in the network namespace of the caller. Read anew
+/// at each call: an interface comes and goes with a VPN or a network, and a list kept from before
+/// would miss the address that just came.
+pub(super) fn interface_addresses() -> io::Result<Vec<IpAddr>> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: the call only writes, through the pointer it is given, the head of a list it allocates.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut found = Vec::new();
+    let mut next = list;
+    // SAFETY: `next` is the head of the list or a link of it, null past the last entry, and every
+    // entry lives until the list is freed below.
+    while let Some(entry) = unsafe { next.as_ref() } {
+        // SAFETY: an entry's address is null or a socket address of the family it states.
+        found.extend(unsafe { socket_address(entry.ifa_addr) });
+        next = entry.ifa_next;
+    }
+    // SAFETY: the list the call above allocated, freed once, with no entry of it still borrowed.
+    unsafe { libc::freeifaddrs(list) };
+    Ok(found)
+}
+
+/// The IP address `addr` holds, or `None` when it is null or of another family.
+///
+/// # Safety
+///
+/// `addr` is null, or points to a socket address of the size the family it states has.
+unsafe fn socket_address(addr: *const libc::sockaddr) -> Option<IpAddr> {
+    // SAFETY: non-null here, and every socket address starts with its family.
+    let family = unsafe { addr.as_ref() }?.sa_family;
+    match i32::from(family) {
+        libc::AF_INET => {
+            // SAFETY: the family says this is a `sockaddr_in`.
+            let v4 = unsafe { addr.cast::<libc::sockaddr_in>().read_unaligned() };
+            // The address is kept in network order, so its bytes in memory are its octets.
+            Some(IpAddr::from(v4.sin_addr.s_addr.to_ne_bytes()))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: the family says this is a `sockaddr_in6`.
+            let v6 = unsafe { addr.cast::<libc::sockaddr_in6>().read_unaligned() };
+            Some(IpAddr::from(v6.sin6_addr.s6_addr))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `ip` is one of `own`, in whichever spelling.
+fn among(ip: IpAddr, own: &[IpAddr]) -> bool {
+    own.contains(&ip) || own.contains(&unwrapped(ip))
+}
+
+/// The address a connection was opened to, as the supervisor that opened it tells the proxy. A
+/// connection outlives the request it was opened for, and the proxy, which has no interface to
+/// read, could not tell by itself that the address is this machine's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Reached {
+    pub(super) ip: IpAddr,
+    /// Whether the address is this machine's own, or may be: the list of them could not be read.
+    pub(super) own: bool,
+}
+
+impl Reached {
+    /// The address `ip`, which [`permitted`] let a request to `host`, permitted by `deciding`,
+    /// reach. The list of `own` addresses is read only under a rule that opens them: under any
+    /// other, [`permitted`] kept none.
+    pub(super) fn at(ip: IpAddr, host: &str, deciding: Option<&Rule>, own: &OwnAddresses) -> Self {
+        let own =
+            opens_private_address(host, deciding) && own().map_or(true, |own| among(ip, &own));
+        Reached { ip, own }
+    }
+
+    /// Whether a connection to this address may carry a request to `host` that its policy permitted
+    /// by `deciding`: the address passes the guard a connection opened for that request would.
+    pub(super) fn serves(self, host: &str, deciding: Option<&Rule>) -> bool {
+        ip_permitted(self.ip, host, deciding)
+            && (!self.own || opens_private_address(host, deciding))
+    }
+}
+
 /// The addresses among `ips` the guard lets a request to `host`, permitted by `deciding`, reach, in
 /// resolution order; or [`ConnectRefusal::Ssrf`] when it lets none. The guard alone, recording
 /// nothing: the supervisor applies it to every connection it opens for the proxy, and the proxy
 /// records what it is told.
+///
+/// `own` lists this machine's own addresses. A public one among them (a server's, or the global IPv6
+/// address of a workstation) is held to the rule a private one is: the kernel delivers what is sent
+/// there without it leaving the machine, so it reaches a service bound to every interface that a
+/// firewall keeps from the Internet, and no range tells it from any other public address. The list is
+/// read only when it can change the answer, and a list that cannot be read leaves no address
+/// cleared.
 pub(super) fn permitted(
     ips: &[IpAddr],
     host: &str,
     deciding: Option<&Rule>,
+    own: &OwnAddresses,
 ) -> Result<Vec<IpAddr>, ConnectRefusal> {
     // *Every* permitted address, in resolution order — not the first one. The guard is applied to
     // each, so nothing here widens what may be dialled; what changes is that a caller can move on
     // from an address that will not connect. Keeping only the first meant a multi-homed host whose
     // first A record was out of service answered `502 upstream-unreachable`, where an ordinary
     // client — which walks the list — would have reached the second.
-    let permitted: Vec<IpAddr> = ips
+    let mut permitted: Vec<IpAddr> = ips
         .iter()
         .copied()
         .filter(|ip| ip_permitted(*ip, host, deciding))
         .collect();
+    if !permitted.is_empty() && !opens_private_address(host, deciding) {
+        let own = own().map_err(|_| ConnectRefusal::Unreachable)?;
+        permitted.retain(|ip| !among(*ip, &own));
+    }
     if permitted.is_empty() {
         return Err(ConnectRefusal::Ssrf);
     }
@@ -455,6 +582,180 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 
+    /// Every metadata endpoint is refused under the rule that opens the most, one naming the address
+    /// itself, whichever range it lies in and in a v6 spelling of a v4 one. The addresses beside each
+    /// keep the class of their range: the refusal is of the endpoint, not of what surrounds it.
+    #[test]
+    fn a_cloud_metadata_endpoint_is_never_reachable() {
+        for endpoint in [
+            "169.254.169.254",
+            "168.63.129.16",
+            "100.100.100.200",
+            "192.0.0.192",
+            "fd00:ec2::254",
+            "::ffff:168.63.129.16",
+            "64:ff9b::a83f:8110",
+        ] {
+            let ip: IpAddr = endpoint.parse().unwrap();
+            let host = unwrapped(ip).to_string();
+            let rule = match unwrapped(ip) {
+                IpAddr::V4(v4) => allowlist::classify(&v4.to_string()).unwrap(),
+                IpAddr::V6(v6) => allowlist::classify(&format!("[{v6}]")).unwrap(),
+            };
+            assert!(
+                names_exact_host(&host, Some(&rule)),
+                "the rule names {host}, so its class is all that refuses it"
+            );
+            assert!(
+                matches!(
+                    ip_refusal(ip, &host, Some(&rule)),
+                    Some(AddrRefusal::NeverReachable)
+                ),
+                "{endpoint} is reachable under a rule naming it"
+            );
+        }
+        let c = |s: &str| classify_ip(s.parse().unwrap());
+        for beside in ["168.63.129.15", "168.63.129.17"] {
+            assert!(matches!(c(beside), IpClass::Public), "{beside}");
+        }
+        for beside in [
+            "100.100.100.199",
+            "100.100.100.201",
+            "192.0.0.191",
+            "192.0.0.193",
+            "fd00:ec2::253",
+            "fd00:ec2::255",
+        ] {
+            assert!(matches!(c(beside), IpClass::Private), "{beside}");
+        }
+    }
+
+    /// A public address this machine holds is reached only under a rule the operator wrote naming
+    /// the host, as a private one is: not under a wildcard, a regex, a built-in rule or an
+    /// allow-by-default verdict, and not in a v6 spelling of it either. Another public address stays
+    /// reachable under all of them, beside it in the same answer included.
+    #[test]
+    fn a_public_address_of_this_machine_takes_a_rule_naming_the_host() {
+        let v4 = IpAddr::from([93, 184, 216, 34]);
+        let v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let other = IpAddr::from([1, 1, 1, 1]);
+        let own: OwnAddresses = Arc::new(move || Ok(vec![v4, v6]));
+
+        let wild = allowlist::classify("*.test").unwrap();
+        let regex = allowlist::classify("re:.*").unwrap();
+        let mut builtin = allowlist::classify("api.test").unwrap();
+        builtin.builtin = true;
+        for deciding in [Some(&wild), Some(&regex), Some(&builtin), None] {
+            for ip in [
+                v4,
+                v6,
+                "::ffff:93.184.216.34".parse().unwrap(),
+                "64:ff9b::5db8:d822".parse().unwrap(),
+            ] {
+                assert_eq!(
+                    permitted(&[ip], "api.test", deciding, &own),
+                    Err(ConnectRefusal::Ssrf),
+                    "{ip} under {deciding:?}"
+                );
+            }
+            assert_eq!(
+                permitted(&[v4, other, v6], "api.test", deciding, &own),
+                Ok(vec![other]),
+                "under {deciding:?}"
+            );
+        }
+
+        let exact = allowlist::classify("api.test").unwrap();
+        assert_eq!(
+            permitted(&[v4, other, v6], "api.test", Some(&exact), &own),
+            Ok(vec![v4, other, v6])
+        );
+    }
+
+    /// An address of this machine that carries a v4 in it is told as the interface holds it, not only
+    /// as the v4 it is read as: a 6to4 address is on an interface where its v4 may not be.
+    #[test]
+    fn an_address_of_this_machine_is_known_in_the_spelling_its_interface_holds() {
+        let six_to_four: IpAddr = "2002:808:808::1".parse().unwrap();
+        let own: OwnAddresses = Arc::new(move || Ok(vec![six_to_four]));
+        let wild = allowlist::classify("*.test").unwrap();
+        assert_eq!(
+            permitted(&[six_to_four], "api.test", Some(&wild), &own),
+            Err(ConnectRefusal::Ssrf)
+        );
+    }
+
+    /// A connection carries a request only where one opened for that request could go. One to this
+    /// machine's own address, public or not, is for a rule naming the host; one to another public
+    /// address is for any; and where the list of own addresses could not be read, the address counts
+    /// as one of them.
+    #[test]
+    fn a_connection_serves_the_requests_that_could_reach_its_address() {
+        let exact = allowlist::classify("api.test").unwrap();
+        let wild = allowlist::classify("*.test").unwrap();
+        let mut builtin = exact.clone();
+        builtin.builtin = true;
+        let mine = IpAddr::from([93, 184, 216, 34]);
+        let holds: OwnAddresses = Arc::new(move || Ok(vec![mine]));
+        let unreadable: OwnAddresses = Arc::new(|| Err(io::ErrorKind::Other.into()));
+        for (ip, own, others) in [
+            (mine, &holds, false),
+            (IpAddr::from([1, 1, 1, 1]), &holds, true),
+            (IpAddr::from([1, 1, 1, 1]), &unreadable, false),
+            (IpAddr::from([10, 0, 0, 5]), &holds, false),
+        ] {
+            let reached = Reached::at(ip, "api.test", Some(&exact), own);
+            assert!(reached.serves("api.test", Some(&exact)), "{reached:?}");
+            for deciding in [Some(&wild), Some(&builtin), None] {
+                assert_eq!(
+                    reached.serves("api.test", deciding),
+                    others,
+                    "{reached:?} under {deciding:?}"
+                );
+            }
+        }
+    }
+
+    /// This machine's addresses are read only where they can change the answer, and a list that
+    /// cannot be read clears nothing: the request fails as one whose host was not reached, since no
+    /// guard refused it.
+    #[test]
+    fn an_unreadable_list_of_own_addresses_clears_no_address() {
+        let public = IpAddr::from([93, 184, 216, 34]);
+        let private = IpAddr::from([10, 0, 0, 5]);
+        let unreadable: OwnAddresses = Arc::new(|| Err(io::Error::other("no interface to read")));
+        let wild = allowlist::classify("*.test").unwrap();
+        let exact = allowlist::classify("api.test").unwrap();
+        for (ip, deciding, want) in [
+            (public, &wild, Err(ConnectRefusal::Unreachable)),
+            // Refused by its range already, whatever the interfaces hold.
+            (private, &wild, Err(ConnectRefusal::Ssrf)),
+            // A rule naming the host reaches this machine's own address too.
+            (public, &exact, Ok(vec![public])),
+        ] {
+            assert_eq!(
+                permitted(&[ip], "api.test", Some(deciding), &unreadable),
+                want,
+                "{ip} under {deciding:?}"
+            );
+        }
+    }
+
+    /// The interfaces' addresses are read in both families. What the kernel lets a socket bind is
+    /// what tells which loopback this machine has, since a namespace may carry neither; a family it
+    /// lacks is recorded as not checked.
+    #[test]
+    fn the_addresses_of_the_interfaces_are_read_in_both_families() {
+        let listed = interface_addresses().unwrap();
+        for loopback in ["127.0.0.1", "::1"] {
+            let ip: IpAddr = loopback.parse().unwrap();
+            match std::net::UdpSocket::bind((ip, 0)) {
+                Ok(_) => assert!(listed.contains(&ip), "{ip} is not in {listed:?}"),
+                Err(e) => skip_incapable!("no interface holds {ip}: {e}"),
+            }
+        }
+    }
+
     /// The refusal of an address the guard keeps out says which addresses those are, the ranges
     /// IANA sets aside among them, and what reaches a private one: a rule the operator wrote naming
     /// the exact host, which a built-in rule naming it is not. A
@@ -466,6 +767,7 @@ mod tests {
         let missing: Vec<&str> = [
             "`api.test`",
             "a range IANA sets aside",
+            "this machine's own",
             "link-local",
             "a rule the operator wrote",
             "a built-in rule never does",

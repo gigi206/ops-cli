@@ -152,9 +152,10 @@ pub(super) fn handle_cleartext(
     }
 
     // 6. The supervisor's check: the verdict again from its own copy, then the resolution and the
-    //    SSRF guard against its deciding rule (a private/metadata address is refused unless the
-    //    `http://` rule names this exact host), the refusal recorded where the answer comes in. A
-    //    resolution failure for an allowed host is a clean 502, distinct from a refusal.
+    //    SSRF guard against its deciding rule (a private address, or one of this machine's own, is
+    //    refused unless the `http://` rule names this exact host, and a metadata one always is), the
+    //    refusal recorded where the answer comes in. A resolution failure for an allowed host is a
+    //    clean 502, distinct from a refusal.
     let checked = match ctx.check(&super::link::Asked::clear(&host, port, method, &path)) {
         Ok(checked) => checked,
         Err(refusal) => {
@@ -185,7 +186,7 @@ pub(super) fn handle_cleartext(
     //    no certificate: an `http://` connection is cleartext by definition, and the empty netns +
     //    the allowlist are the boundary.
     let mut upstream = match ctx.connect(&checked.asked, Some(checked.id), 0) {
-        Ok((stream, _, _)) => stream,
+        Ok(opened) => opened.stream,
         Err(refusal) => {
             return write_refusal(
                 &mut client,

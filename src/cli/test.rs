@@ -779,8 +779,8 @@ fn render_addr_refusal(
              operator wrote it: a built-in rule never opens one"
         }
         sandbox::AddrRefusal::NeverReachable => {
-            "a link-local (the cloud metadata address among them), multicast or unspecified \
-             address is never reachable, however the policy is written"
+            "a link-local, multicast or unspecified address, or a cloud metadata endpoint sbx \
+             knows, is never reachable, however the policy is written"
         }
     };
     let mut o = String::new();
@@ -803,8 +803,8 @@ fn render_private_name_note(pal: &style::Palette) -> String {
     format!(
         "  {}\n",
         style::dim_prose(
-            "note: if this name resolves to a private or loopback address, the proxy refuses it at \
-             connect time (no rule names this exact host)",
+            "note: if this name resolves to a private or loopback address, or to one of this \
+             machine's own, the proxy refuses it at connect time (no rule names this exact host)",
             pal
         )
     )
@@ -1666,12 +1666,18 @@ mod tests {
         // The same address named exactly is the deliberate internal target the guard admits.
         let exact = allowlist::classify("192.168.1.10").unwrap();
         assert!(literal_addr_refusal("192.168.1.10", Some(&exact)).is_none());
-        // The cloud metadata address is refused however the policy is written, exact rule included.
-        let meta = allowlist::classify("169.254.169.254").unwrap();
-        assert!(matches!(
-            literal_addr_refusal("169.254.169.254", Some(&meta)),
-            Some(sandbox::AddrRefusal::NeverReachable)
-        ));
+        // A cloud metadata address is refused however the policy is written, exact rule included,
+        // link-local or not.
+        for metadata in ["169.254.169.254", "168.63.129.16"] {
+            let exact = allowlist::classify(metadata).unwrap();
+            assert!(
+                matches!(
+                    literal_addr_refusal(metadata, Some(&exact)),
+                    Some(sandbox::AddrRefusal::NeverReachable)
+                ),
+                "{metadata}"
+            );
+        }
         // An allow-by-default verdict has no deciding rule, so the exception never applies.
         assert!(matches!(
             literal_addr_refusal("127.0.0.1", None),
@@ -1990,8 +1996,8 @@ mod tests {
         let note = render_private_name_note(&p);
         assert_eq!(
             note,
-            "  note: if this name resolves to a private or loopback address, the proxy refuses it \
-             at connect time (no rule names this exact host)\n"
+            "  note: if this name resolves to a private or loopback address, or to one of this \
+             machine's own, the proxy refuses it at connect time (no rule names this exact host)\n"
         );
     }
 
