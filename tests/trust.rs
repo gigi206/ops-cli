@@ -78,6 +78,146 @@ fn trust_without_a_terminal_or_yes_shows_the_contents_and_records_nothing() {
     assert_eq!(marker_count(state.path()), 0, "nothing was trusted");
 }
 
+/// Run `sbx trust` on `cfg` at a terminal, call `answer` once it asks, and hand back its exit code
+/// with what the terminal showed.
+fn trust_at_a_terminal(
+    cfg: &Path,
+    state: &Path,
+    answer: impl FnOnce(&common::pty::Pty),
+) -> (Option<i32>, String) {
+    let mut pty = common::pty::Pty::open(None);
+    let mut trust = sbx();
+    trust
+        .arg("trust")
+        .arg(cfg)
+        .env("XDG_STATE_HOME", state)
+        .stdin(pty.stdio())
+        .stderr(pty.stdio())
+        .stdout(std::process::Stdio::null());
+    let mut child = common::pty::Reaped(trust.spawn().expect("spawn sbx trust"));
+    // The command holds copies of the terminal for its streams, and the session ends only once
+    // every copy outside the child is closed.
+    drop(trust);
+    pty.release_slave();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut seen = Vec::new();
+    let asked = pty.read_until(&mut seen, deadline, |o| {
+        String::from_utf8_lossy(o).contains("trust these contents? [y/N]")
+    });
+    assert!(asked, "{}", String::from_utf8_lossy(&seen));
+    answer(&pty);
+    let code = loop {
+        if let Some(status) = child.0.try_wait().expect("the command's status") {
+            break status.code();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the answer ends the question: {}",
+            String::from_utf8_lossy(&seen)
+        );
+        if !pty.read_into(&mut seen, 50) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    // What it said last is still in the terminal, whose end is the end of the session.
+    pty.read_until(&mut seen, deadline, |_| false);
+    (code, String::from_utf8_lossy(&seen).into_owned())
+}
+
+/// A person approves by typing `y` or `yes`, in any case, and by nothing else: an empty line,
+/// another word, a line that is no text and the end of the input all leave the project untrusted.
+#[test]
+fn only_an_explicit_yes_at_the_terminal_records_trust() {
+    for (typed, approves) in [
+        (&b"y\n"[..], true),
+        (b" YES \n", true),
+        (b"\n", false),
+        (b"n\n", false),
+        (b"yep\n", false),
+        (b"\x04", false),
+        (b"\xff\n", false),
+    ] {
+        let (state, proj) = (TmpDir::new("trust"), TmpDir::new("trust"));
+        let cfg = proj.path().join(".sbx.toml");
+        std::fs::write(&cfg, b"binds = [\"/srv/data\"]\n").unwrap();
+        let (code, seen) = trust_at_a_terminal(&cfg, state.path(), |pty| pty.send(typed));
+        let case = format!("{}: {seen}", typed.escape_ascii());
+        assert_eq!(code, Some(i32::from(!approves)), "{case}");
+        assert_eq!(marker_count(state.path()), usize::from(approves), "{case}");
+        assert_eq!(seen.contains("not trusting"), !approves, "{case}");
+    }
+}
+
+/// An approval is of what was shown: a file rewritten while the question stands is not approved by
+/// the answer to it.
+#[test]
+fn a_file_rewritten_during_the_question_is_not_what_was_approved() {
+    let (state, proj) = (TmpDir::new("trust"), TmpDir::new("trust"));
+    let cfg = proj.path().join(".sbx.toml");
+    let shown = "binds = [\"/srv/data\"]\n";
+    std::fs::write(&cfg, shown).unwrap();
+    let (code, seen) = trust_at_a_terminal(&cfg, state.path(), |pty| {
+        std::fs::write(&cfg, "binds = [\"/srv/other\"]\n").unwrap();
+        pty.send(b"y\n");
+    });
+    assert_eq!(code, Some(0), "{seen}");
+    assert!(!seen.contains("/srv/other"), "{seen}");
+    let verdict = || {
+        let mut show = sbx();
+        show.args(["trust", "--show"]).arg(&cfg);
+        let out = show.env("XDG_STATE_HOME", state.path()).output();
+        String::from_utf8_lossy(&out.expect("spawn sbx trust --show").stdout).into_owned()
+    };
+    let rewritten = verdict();
+    assert!(
+        rewritten.contains("changed since it was trusted"),
+        "{rewritten}"
+    );
+    std::fs::write(&cfg, shown).unwrap();
+    let as_shown = verdict();
+    assert!(!as_shown.contains("changed"), "{as_shown}");
+}
+
+/// A `y` is an answer where a person was asked: with a pipe in place of the terminal on either
+/// side, the question is not put, and a script says `--yes`.
+#[test]
+fn a_yes_that_comes_through_a_pipe_approves_nothing() {
+    use std::io::Write as _;
+    for typed in [false, true] {
+        let (state, proj) = (TmpDir::new("trust"), TmpDir::new("trust"));
+        let cfg = proj.path().join(".sbx.toml");
+        std::fs::write(&cfg, b"binds = [\"/srv/data\"]\n").unwrap();
+        let pty = common::pty::Pty::open(None);
+        let mut trust = sbx();
+        trust
+            .arg("trust")
+            .arg(&cfg)
+            .env("XDG_STATE_HOME", state.path());
+        // Typed at a terminal nobody reads the question on, or piped below one where it would show.
+        let code = if typed {
+            pty.send(b"y\n");
+            let out = trust.stdin(pty.stdio()).output().expect("spawn sbx trust");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(said.contains("pass --yes"), "{said}");
+            out.status.code()
+        } else {
+            trust
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(pty.stdio());
+            let mut child = common::pty::Reaped(trust.spawn().expect("spawn sbx trust"));
+            let mut pipe = child.0.stdin.take().expect("piped");
+            // The command may have ended without reading it.
+            let _ = pipe.write_all(b"y\n");
+            drop(pipe);
+            child.0.wait().expect("the command's status").code()
+        };
+        assert_eq!(code, Some(1), "typed: {typed}");
+        assert_eq!(marker_count(state.path()), 0, "typed: {typed}");
+    }
+}
+
 /// An editor can save the file and then fail, so what is said of the file comes from the file: one
 /// that was changed is not said to be as it was, and a trusted one is said to need a new approval.
 /// Either way the command fails and nothing is trusted.
