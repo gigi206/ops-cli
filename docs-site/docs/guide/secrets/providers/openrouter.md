@@ -33,11 +33,14 @@ export OPENROUTER_API_KEY=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS https://openrouter.ai/api/v1/key
+sbx run -- curl -sS -w '\n%{http_code}\n' https://openrouter.ai/api/v1/key
 ```
 
-A `200` describing the key means the header arrived; a `401` means it did not, or that the key is not
-a valid one: check the filtering posture and that the allowlist reaches the host (see [Secrets](../)). The model listing proves nothing here, since this service answers it without a key.
+A `200` describing the key means the header arrived. A `401` means it did not, or that the key is
+not a valid one: check the filtering posture, then the key. An answer that says
+`sbx egress refused this request` is sbx's own, not the service's: the allowlist does not reach the
+host (see [Secrets](../)). The model listing proves nothing here, since this service answers it
+without a key.
 
 ---
 

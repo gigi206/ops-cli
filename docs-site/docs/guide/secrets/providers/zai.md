@@ -13,6 +13,7 @@ both plans. The mechanics, posture, and scoping are in [Secrets](../); this page
 ```toml
 # Z.AI — the standard plan.
 [secret."api.z.ai/api/paas/v4/*"]
+name   = "zai"
 from   = "env://ZHIPU_API_KEY"
 header = "Authorization"
 type   = "bearer"
@@ -21,6 +22,7 @@ type   = "bearer"
 ```toml
 # Z.AI Coding Plan — same host, same key, one route apart.
 [secret."api.z.ai/api/coding/paas/v4/*"]
+name   = "zai-coding"
 from   = "env://ZHIPU_API_KEY"
 header = "Authorization"
 type   = "bearer"
@@ -40,8 +42,9 @@ export ZHIPU_API_KEY=…
 - **Variable:** `ZHIPU_API_KEY`, the name is the company's historical one,
   not a typo; both routes read it.
 - **One key, two plans.** `api/paas/v4` is the standard API,
-  `api/coding/paas/v4` the Coding Plan; both take the same `Authorization:
-  Bearer` key, so the two blocks differ only in the path.
+  `api/coding/paas/v4` the Coding Plan; both take the same
+  `Authorization: Bearer` key, so the two blocks differ only in the path and
+  in the `name` a redacted value is shown under.
 - **Trailing `/*` is load-bearing** (same rule as the opencode page): the real
   requests are `/api/paas/v4/chat/completions` and the like, and a path rule
   matches exactly by default; without `/*` the block never matches anything.
@@ -51,11 +54,13 @@ If you only use one plan, drop the other block.
 ## Verifying
 
 ```sh
-sbx run -- curl -sS https://api.z.ai/api/paas/v4/models
+sbx run -- curl -sS -w '\n%{http_code}\n' https://api.z.ai/api/paas/v4/models
 ```
 
-A `200` with the model listing means the header arrived; a `401` means it did
-not: check the filtering posture and that the allowlist reaches the host (see [Secrets](../)).
+A `200` with the model listing means the header arrived. A `401` means it did not, or that the key
+is not a valid one: check the filtering posture, then the key. An answer that says
+`sbx egress refused this request` is sbx's own, not the service's: the allowlist does not reach
+the host (see [Secrets](../)).
 
 ---
 

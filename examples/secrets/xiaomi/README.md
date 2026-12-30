@@ -19,8 +19,9 @@ export MIMO_API_KEY=…
 
 ## Specifics
 
-- **Host:** `api.xiaomimimo.com`, OpenAI-compatible layer at `/v1` (a
-  `/anthropic` variant exists on the same host).
+- **Host:** `api.xiaomimimo.com`, OpenAI-compatible layer at `/v1`. An
+  `/anthropic` variant exists on the same host: add a block for it if the cage
+  reaches it.
 - **Variable:** `MIMO_API_KEY` — the env var the official docs and SDKs use.
   Two credential flavours exist and must not be mixed: pay-as-you-go `sk-…`
   (`api.xiaomimimo.com`) and Token Plan `tp-…`
@@ -35,9 +36,10 @@ export MIMO_API_KEY=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS https://api.xiaomimimo.com/v1/models
+sbx run -- curl -sS -w '\n%{http_code}\n' https://api.xiaomimimo.com/v1/models
 ```
 
-A `200` with the model listing means the header arrived; a `401` means it did
-not — check the filtering posture and that the allowlist reaches the host (see
-the shared page).
+A `200` with the model listing means the header arrived. A `401` means it did not, or that the key
+is not a valid one: check the filtering posture, then the key. An answer that says
+`sbx egress refused this request` is sbx's own, not the service's: the allowlist does not reach
+the host (see the shared page).

@@ -43,12 +43,13 @@ export LUMA_API_KEY=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS https://api.lumalabs.ai/dream-machine/v1/generations
+sbx run -- curl -sS -w '\n%{http_code}\n' https://api.lumalabs.ai/dream-machine/v1/generations
 ```
 
-A `200` means the header arrived (possibly empty history); a `401` means it
-did not: check the filtering posture and that the allowlist reaches the host
-(see [Secrets](../)).
+A `200` means the header arrived (possibly empty history). A `401` means it did not, or that the key
+is not a valid one: check the filtering posture, then the key. An answer that says
+`sbx egress refused this request` is sbx's own, not the service's: the allowlist does not reach the
+host (see [Secrets](../)).
 
 ---
 

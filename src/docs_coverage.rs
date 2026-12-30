@@ -20,6 +20,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+mod pointers;
+
 /// The guide's root, resolved from the crate rather than the working directory so the tests run
 /// from anywhere.
 fn guide() -> PathBuf {

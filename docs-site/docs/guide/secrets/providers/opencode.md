@@ -18,6 +18,7 @@ what is specific to OpenCode.
 # are `/zen/v1/…` (e.g. `/zen/v1/chat/completions`) and a path rule matches
 # exactly by default, so without `/*` the block never matches anything.
 [secret."opencode.ai/zen/v1/*"]
+name   = "opencode-zen"
 from   = "env://OPENCODE_API_KEY"
 header = "Authorization"
 type   = "bearer"
@@ -26,6 +27,7 @@ type   = "bearer"
 ```toml
 # OpenCode Go — same subtree rule, on the Go route.
 [secret."opencode.ai/zen/go/v1/*"]
+name   = "opencode-go"
 from   = "env://OPENCODE_API_KEY"
 header = "Authorization"
 type   = "bearer"
@@ -61,14 +63,16 @@ export OPENCODE_API_KEY=oc_…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS -X POST https://opencode.ai/zen/v1/chat/completions \
+sbx run -- curl -sS -w '\n%{http_code}\n' -X POST https://opencode.ai/zen/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"claude-haiku-4-5","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
-A `200` with an answer means the header arrived; a `401` means it did not, or that the key is not a
-valid one: check the filtering posture and that the allowlist admits `POST` to the path (see [Secrets](../)). Any paid model will do. The model listing and the free models prove nothing here, since
-the gateway answers them without a key.
+A `200` with an answer means the header arrived. A `401` means it did not, or that the key is not a
+valid one: check the filtering posture, then the key. An answer that says
+`sbx egress refused this request` is sbx's own, not the service's: the allowlist does not admit
+`POST` to the path (see [Secrets](../)). Any paid model will do. The model listing and the free
+models prove nothing here, since the gateway answers them without a key.
 
 ---
 

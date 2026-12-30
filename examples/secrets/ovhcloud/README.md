@@ -36,8 +36,9 @@ export OVHCLOUD_API_KEY=…
 OVHcloud answers without a key, so a good answer proves nothing. Send a wrong key instead:
 
 ```sh
-OVHCLOUD_API_KEY=wrong sbx run -- curl -sS https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models
+OVHCLOUD_API_KEY=wrong-key-on-purpose sbx run -- curl -sS -w '\n%{http_code}\n' https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models
 ```
 
-A `403` means the header arrived, and was refused for its value; the model listing means it did not:
-check the filtering posture and that the allowlist reaches the host (see the shared page).
+A `403` from OVHcloud means the header arrived, and was refused for its value. The model listing
+means it did not: check the filtering posture. An answer that says `sbx egress refused this request`
+is sbx's own, not the service's: the allowlist does not reach the host (see the shared page).

@@ -45,9 +45,10 @@ export GITHUB_COPILOT_API_TOKEN=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS https://api.individual.githubcopilot.com/models
+sbx run -- curl -sS -w '\n%{http_code}\n' https://api.individual.githubcopilot.com/models
 ```
 
-A `200` with the model listing means the session header arrived; a `401`/`403`
-means the token in the slot is stale or has no session — re-mint it (or let the
-plugin do it) and check the posture/allowlist (see the shared page).
+A `200` with the model listing means the session header arrived; a `401`/`403` means the token in
+the slot is stale or has no session — re-mint it (or let the plugin do it) and check the filtering
+posture. An answer that says `sbx egress refused this request` is sbx's own, not the service's: the
+allowlist does not reach the host (see the shared page).

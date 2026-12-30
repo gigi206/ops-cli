@@ -28,15 +28,15 @@ export TOKENROUTER_API_KEY=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS https://api.tokenrouter.com/v1/models
+sbx run -- curl -sS -w '\n%{http_code}\n' https://api.tokenrouter.com/v1/models
 ```
 
 This listing reads the credential — a syntactically valid but wrong `Bearer` answers `401 Invalid token` on it — so unlike the Kilo gateway's public listing, a `200` here does prove the header arrived. On a failure, read the **body** and not only the status: TokenRouter answers `401` for three different situations and only the first is an injection problem.
 
 | Body | Meaning |
 |---|---|
-| `Token not provided` | nothing was injected — check the filtering posture and that the allowlist reaches the host (see the shared page) |
+| `Token not provided` | nothing was injected — check the filtering posture (see the shared page) |
 | `Invalid token` | the header arrived and the value was rejected — the injection works, the key does not |
 | a quota message quoting the key masked (`sk-…***…`) | the header arrived and the key was recognised down to its account — the injection works, the account has no budget left |
 
-The quota refusal precedes model routing, so it answers the same way for a free model as for a paid one. A credential-less `GET /v1/models` answers `400` rather than `401`, which is one more way to read "nothing was injected".
+The quota refusal precedes model routing, so it answers the same way for a free model as for a paid one. A credential-less `GET /v1/models` answers `400` rather than `401`, which is one more way to read "nothing was injected". An answer that says `sbx egress refused this request` is sbx's own, not the service's: the allowlist does not reach the host.

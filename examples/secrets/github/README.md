@@ -38,7 +38,7 @@ export GITHUB_TOKEN=ghp_…
 sbx run -- curl -sS https://api.github.com/rate_limit
 ```
 
-`"limit": 5000` (the authenticated ceiling, a separate counter from the
-anonymous 60/hour) means the header arrived; `60` means it did not — the cage
-must be under a filtering network posture and its allowlist must reach
-`api.github.com` (see the shared page).
+`"limit": 5000` (the authenticated ceiling, a separate counter from the anonymous 60/hour) means the
+header arrived; `60` means it did not — the cage must be under a filtering network posture and its
+allowlist must reach `api.github.com` (see the shared page). An answer that says
+`sbx egress refused this request` is sbx's own: the allowlist does not reach the host.

@@ -25,11 +25,13 @@ export VENICE_API_KEY=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS -X POST https://api.venice.ai/api/v1/chat/completions \
+sbx run -- curl -sS -w '\n%{http_code}\n' -X POST https://api.venice.ai/api/v1/chat/completions \
   -H 'Content-Type: application/json' -d '{}'
 ```
 
 A `402` saying `Authentication required` means the header did not arrive, or that the key is not a
-valid one: check the filtering posture and that the allowlist admits `POST` to the host (see the
-shared page). Any other answer, here a complaint about the empty body, means the key was accepted.
-The model listing proves nothing here, since this service answers it without a key.
+valid one: check the filtering posture, then the key. Any other answer of the service, here a
+complaint about the empty body, means the key was accepted. An answer that says
+`sbx egress refused this request` is sbx's own, not the service's: the allowlist does not admit
+`POST` to the host (see the shared page). The model listing proves nothing here, since this service
+answers it without a key.

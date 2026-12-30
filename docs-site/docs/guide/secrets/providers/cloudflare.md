@@ -46,14 +46,15 @@ export CLOUDFLARE_API_TOKEN=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS -X POST \
+sbx run -- curl -sS -w '\n%{http_code}\n' -X POST \
   https://api.cloudflare.com/client/v4/accounts/YOUR_ACCOUNT_ID/ai/v1/chat/completions \
   -H 'Content-Type: application/json' -d '{}'
 ```
 
 A `401` (error `10000`) means the header did not arrive, or that the token is refused: check the
-filtering posture and that the allowlist admits `POST` to the host (see [Secrets](../)). Any other
-answer, here a complaint about the empty body, means the token was accepted.
+filtering posture, then the token. Any other answer of the service, here a complaint about the empty
+body, means the token was accepted. An answer that says `sbx egress refused this request` is sbx's
+own, not the service's: the allowlist does not admit `POST` to the host (see [Secrets](../)).
 
 ---
 

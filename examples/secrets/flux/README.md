@@ -35,11 +35,13 @@ export BFL_API_KEY=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS -X POST https://api.bfl.ai/v1/flux-2-pro \
+sbx run -- curl -sS -w '\n%{http_code}\n' -X POST https://api.bfl.ai/v1/flux-2-pro \
   -H 'Content-Type: application/json' \
   -d '{"prompt":"a red cube","width":256,"height":256}'
 ```
 
-A `200` (or `402`/`429` — the key flowed, quota just not available) means the
-`x-key` reached the wire; a `401` means it did not — check the filtering
-posture and that the allowlist reaches the host (see the shared page).
+This asks for a real image, which the account pays for. A `200` (or `402`/`429` — the key flowed,
+quota just not available) means the `x-key` reached the wire. A `401` means it did not, or that the
+key is not a valid one: check the filtering posture, then the key. An answer that says
+`sbx egress refused this request` is sbx's own, not the service's: the allowlist does not admit
+`POST` to the host (see the shared page).

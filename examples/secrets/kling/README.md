@@ -33,11 +33,13 @@ export KLINGAI_API_KEY=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS -X POST https://api-singapore.klingai.com/v1/videos/text2video \
+sbx run -- curl -sS -w '\n%{http_code}\n' -X POST https://api-singapore.klingai.com/v1/videos/text2video \
   -H 'Content-Type: application/json' \
   -d '{"model_name":"kling-v1","prompt":"a red cube","duration":"5s"}'
 ```
 
-A non-`401` (generation accepted, or a quota/validation error — the key
-flowed) proves the header arrived; a `401` means it did not — check the
-filtering posture and the allowlist (see the shared page).
+This asks for a real video, which the account pays for. Any answer of the service but a `401`
+(generation accepted, or a quota/validation error — the key flowed) means the header arrived. A
+`401` means it did not, or that the key is not a valid one: check the filtering posture, then the
+key. An answer that says `sbx egress refused this request` is sbx's own, not the service's: the
+allowlist does not admit `POST` to the host (see the shared page).

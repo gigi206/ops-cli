@@ -33,10 +33,13 @@ export ANTHROPIC_API_KEY=…
 ## Verifying
 
 ```sh
-sbx run -- curl -sS https://api.anthropic.com/v1/models -H 'anthropic-version: 2026-10-21'
+sbx run -- curl -sS -w '\n%{http_code}\n' https://api.anthropic.com/v1/models -H 'anthropic-version: 2026-10-21'
 ```
 
-A `200` with the model listing means the header arrived; a `401` means it did not: check the filtering posture and that the allowlist reaches the host (see [Secrets](../)).
+A `200` with the model listing means the header arrived. A `401` means it did not, or that the key
+is not a valid one: check the filtering posture, then the key. An answer that says
+`sbx egress refused this request` is sbx's own, not the service's: the allowlist does not reach
+the host (see [Secrets](../)).
 
 That command sends no key header of its own, so it does not tell which one your client sends: see **Header** above.
 
