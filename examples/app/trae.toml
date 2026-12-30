@@ -58,7 +58,9 @@
 #     sbx app run trae --env ANTHROPIC_API_KEY=…
 # (`--env` is an authoritative one-shot override read on the HOST; the value
 # reaches the cage env for that launch only, so the key never lands in the
-# committed profile.)
+# committed profile. The agent can read it there. To keep it out of the cage,
+# add the provider's `[secret]` block and an `[env]` placeholder instead: see
+# docs-site/docs/guide/secrets/providers/.)
 #
 # LOCAL MODELS — Ollama on the HOST loopback is reached by naming its port:
 # a `tcp://localhost:11434` allow rule opens a listener on that exact port

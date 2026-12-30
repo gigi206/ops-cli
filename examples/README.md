@@ -71,9 +71,9 @@ by default (`home_scope`).
 
 Most profiles are **BYOK**: your provider key is read on the host and injected by the egress proxy,
 never entering the cage, once you have [uncommented the block that says
-so](#credentials-the-key-never-enters-the-cage). The others log in to a service **account**, and that token persists in the
-app's isolated `$HOME`, so it does live in the cage, though never in your project shell. Both stay
-bounded by the egress allowlist.
+so](#credentials-the-key-never-enters-the-cage). The others log in to a service **account**, and
+that token persists in the app's isolated `$HOME`, so it does live in the cage, though never in your
+project shell. Both stay bounded by the egress allowlist.
 
 A vendor account is not automatically the second kind. Where the account's token *is* a header
 value, it takes the injected path exactly like a BYOK key and the secret still never enters the
@@ -190,7 +190,9 @@ an app profile. See [`secrets/README.md`](secrets/README.md).
 The real API key is read **on the host** and injected into the matching outbound request by the
 egress proxy. It never enters the sandbox. A profile ships that declaration commented out:
 uncomment its `[secret]` block and the placeholder beside it in `[env]`, then provide the key on
-the host:
+the host. `aionui`, `ante`, `prime-agent`, `t3code` and `trae` ship no such block: a key given to one
+of them with `--env`, or typed into the app, is in the cage until you add the block yourself, from
+[`secrets/`](secrets/README.md).
 
 ```sh
 export ANTHROPIC_API_KEY=sk-ant-…      # for claude-code / opencode

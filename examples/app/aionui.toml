@@ -281,11 +281,11 @@ mute = [
 # AUTHENTICATION — no [secret] block. AionUi stores each provider's API key locally (entered
 # in Settings → Models), so the key lives in the app's PERSISTENT ISOLATED HOME and travels straight
 # from the app to the provider over the MITM-inspected TLS to an allowed host — there is nothing for
-# sbx to inject. (This is AionUi's design: the key is briefly present in the cage's app config,
-# unlike the CLI profiles' never-in-cage header injection. If you would rather sbx inject a single
-# provider's key host-side and keep it out of the cage entirely, add a `[secret."<host>"]` block +
-# an in-cage placeholder like the `codex`/`cline` CLI profiles — but AionUi's multi-key GUI is the
-# intended path.)
+# sbx to inject. (This is AionUi's design: the key stays in the cage's app config, where the agent
+# can read it, unlike the CLI profiles' never-in-cage header injection. If you would rather sbx
+# inject a single provider's key host-side and keep it out of the cage entirely, add a
+# `[secret."<host>"]` block + an in-cage placeholder like the `codex`/`cline` CLI profiles — but
+# AionUi's multi-key GUI is the intended path.)
 
 [env]
 # The cage's summary (/opt/sbx/contract-summary.md: what it may reach, which files it protects,

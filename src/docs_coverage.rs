@@ -1122,6 +1122,41 @@ fn every_shipped_app_profile_is_in_the_catalogue() {
     );
 }
 
+/// A profile the catalogue calls BYOK carries the `[secret]` block its reader is told to uncomment,
+/// or is named among those that have none: the key given to one of these is in the cage, which the
+/// page says is not so of the others.
+#[test]
+fn a_profile_the_catalogue_calls_byok_keeps_the_key_out_or_is_named() {
+    let catalogue = std::fs::read_to_string(guide().join("apps/catalog.md")).expect("the page");
+    let names = |text: &str| -> BTreeSet<String> {
+        let quoted = text.split('`').skip(1).step_by(2);
+        quoted.map(str::to_string).collect()
+    };
+    let told = catalogue
+        .split_once("Some BYOK profiles have no `[secret]` block to uncomment: ")
+        .and_then(|(_, rest)| rest.split_once(". "))
+        .expect("the page names the profiles that carry no block");
+
+    let mut read = 0;
+    let mut without = BTreeSet::new();
+    for path in crate::config::catalogue_tests::shipped_files("examples/app") {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let row = format!("| `{name}` |");
+        let row = catalogue.lines().find(|line| line.starts_with(&row));
+        if !row.is_some_and(|row| row.contains("BYOK")) {
+            continue;
+        }
+        read += 1;
+        let profile = std::fs::read_to_string(&path).expect("a shipped profile");
+        let has = |line: &str| line.trim_start_matches(['#', ' ']).starts_with("[secret");
+        if !profile.lines().any(has) {
+            without.insert(name);
+        }
+    }
+    assert!(read > 30, "{read} row(s) say BYOK");
+    assert_eq!(names(told.0), without, "the profiles that carry no block");
+}
+
 /// Every `sbx upgrade` target has a row in the reference page's table.
 ///
 /// A channel the binary offers but the page never lists is invisible: the reader cannot ask for

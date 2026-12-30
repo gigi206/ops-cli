@@ -82,7 +82,7 @@ The common case: a CLI or TUI that runs in the terminal you launched it from.
 | `openfox` | `nix:nodejs` (+ `mise:npm:openfox`) | **none**: a local LLM you point it at |
 | `pi` | `mise:aqua:earendil-works/pi` | provider-dependent (BYOK) |
 | `pool` | `tarball:resolve` (the vendor's version file) | `*.poolside.ai` (Poolside account) |
-| `prime-agent` | bootstrap `curl app.primeintellect.ai/prime-agent/install.sh` (+ `nix:nodejs`, `nix:uv`, `nix:git`, `nix:ripgrep`, `nix:fd`) | provider-dependent (BYOK: `ANTHROPIC_API_KEY` in the profile, or a `/login` subscription): Prime Intellect's self-improving RLM agent, whose one built-in tool is a persistent IPython kernel |
+| `prime-agent` | bootstrap `curl app.primeintellect.ai/prime-agent/install.sh` (+ `nix:nodejs`, `nix:uv`, `nix:git`, `nix:ripgrep`, `nix:fd`) | provider-dependent (BYOK, or a `/login` subscription): Prime Intellect's self-improving RLM agent, whose one built-in tool is a persistent IPython kernel |
 | `qoder` | `nix:nodejs` (+ `mise:npm:@qoder-ai/qodercli`, `nix:ripgrep`) | `*.qoder.sh` (Qoder account / `QODER_PERSONAL_ACCESS_TOKEN`) |
 | `qwen-code` | `nix:nodejs` (+ `mise:npm:@qwen-code/qwen-code`) | `dashscope.aliyuncs.com` (`DASHSCOPE_API_KEY`) |
 | `reasonix` | `nix:nodejs` (+ `mise:npm:reasonix`) | `api.deepseek.com` (`DEEPSEEK_API_KEY`) |
@@ -167,7 +167,7 @@ referenced with `@name` from an app's or bundle's allow list. See
 ## Two credential postures
 
 - **BYOK** (most profiles): your provider key is read on the host and injected by the
-  proxy, **never entering the cage**. Every such profile ships with its `[secret]` block and the
+  proxy, **never entering the cage**. Such a profile ships with its `[secret]` block and the
   matching `[env]` placeholder **commented out**, so it carries no credential until you choose
   one. Uncomment both in the imported profile, then provide the key on the host:
 
@@ -181,6 +181,12 @@ referenced with `@name` from an app's or bundle's allow list. See
   (`sops://`, `file://`). The in-cage placeholder in `[env]` lets the CLI start; the
   proxy strips it and substitutes the real key on the wire. See
   [Injection](../secrets/injection).
+
+  Some BYOK profiles have no `[secret]` block to uncomment: `aionui`, `ante`, `prime-agent`,
+  `t3code` and `trae`. A key you pass to one of these with `--env`, or type into the app, **is in
+  the cage**, where the agent can read it. To keep it out, add the block and the placeholder of
+  your provider to the imported profile yourself, from the
+  [provider recipes](../secrets/providers/).
 
 - **Account** (`freebuff`, `droid`, `copilot`, `codebuddy`, `amp`, `junie`, and most of the
   desktop profiles): the tool logs in to a service account and the token persists in the
