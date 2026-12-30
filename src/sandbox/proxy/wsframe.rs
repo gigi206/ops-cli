@@ -114,23 +114,31 @@ const CONTROL_MAX: usize = 125;
 ///
 /// Scanning is per **message**, not per stream. A message is one application payload, so a value
 /// split across two of them is two payloads — which a byte-exact scan does not claim to catch, no
-/// more than it catches a re-encoded one. Within a message the pieces are contiguous, so a carry of
-/// `max_len - 1` bytes spans the frame and read boundaries inside it.
+/// more than it catches a re-encoded one. Within a message the pieces are contiguous, so a tail of
+/// `max_len - 1` bytes, kept from one search to the next, spans the frame and read boundaries
+/// inside it.
 ///
 /// Each needle is reported once per direction: a credential that keeps crossing says nothing new
 /// after the first time, and repeating it would turn an alarm into noise.
 struct LeakScan {
-    needles: Vec<SecretNeedle>,
-    /// The tail of the message being scanned, so a value straddling two pieces is still matched.
-    carry: Vec<u8>,
-    /// How much tail to keep: one byte short of the longest needle, the most that can be the start
-    /// of a match completed by the next piece.
+    /// What is looked for, each with whether it has been reported for this direction.
+    needles: Vec<(SecretNeedle, bool)>,
+    /// The message being scanned, as far as it is still of use: a tail already searched, so that a
+    /// value straddling two searches is matched, and behind it what has come since.
+    text: Vec<u8>,
+    /// How many bytes at the end of [`Self::text`] have not been searched.
+    unsearched: usize,
+    /// How much searched tail to keep: one byte short of the longest needle, the most that can be
+    /// the start of a match completed by what comes next.
     keep: usize,
-    /// Which needles have already been reported for this direction.
-    reported: Vec<bool>,
     /// Names seen since the caller last drained them. A name is a label, never the value.
     fresh: Vec<String>,
 }
+
+/// How much of a message [`LeakScan`] gathers before it searches it, short of the message's end and
+/// of the end of what was read. It is what the relay reads at once, so a read holding one message
+/// is searched once.
+const GATHERED: usize = 16 * 1024;
 
 impl LeakScan {
     /// A scanner for `needles`, or `None` when there is nothing to look for. The needles are the
@@ -140,82 +148,103 @@ impl LeakScan {
         if needles.is_empty() {
             return None;
         }
-        let keep = needles
-            .iter()
-            .map(|n| n.as_bytes().len())
-            .max()
-            .unwrap_or(0)
-            .saturating_sub(1);
-        Some(LeakScan {
-            needles: needles.to_vec(),
-            carry: Vec::with_capacity(keep),
-            keep,
-            reported: vec![false; needles.len()],
+        let mut scan = LeakScan {
+            needles: Vec::new(),
+            text: Vec::new(),
+            unsearched: 0,
+            keep: 0,
             fresh: Vec::new(),
-        })
+        };
+        scan.update(needles);
+        Some(scan)
     }
 
-    /// Take on needles the launch learned after this scanner was built.
+    /// Take on the set the launch searches requests for now, which has changed since this scanner
+    /// was built.
     ///
-    /// Additive, and that is the property rather than a simplification. A tunnel outlives the
-    /// request that opened it, so the shared set both grows (the cage signs in somewhere and the
-    /// value is remembered) and turns over (the learned population evicts its oldest). Dropping a
-    /// needle here on the second would take back a value this direction was already watching for,
-    /// on a stream where the watching is the whole control; keeping it costs one search of bytes
-    /// that are being scanned anyway.
+    /// A tunnel outlives the request that opened it, so that set both grows (the cage signs in
+    /// somewhere and the value is remembered) and turns over. A declared value this direction was
+    /// watching for is watched for still, whatever the set does with it: the watching is the whole
+    /// control on this stream, and what is declared is replaced seldom. A value the cage sent for
+    /// itself goes when the set lets go of it. The cage teaches as many of those as it likes, one a
+    /// request, and each kept here would be searched for in every read of the tunnel, while the
+    /// requests beside it no longer look for it.
     ///
     /// What it cannot do is see backwards. A value that had already begun crossing when this ran
-    /// is matched only from the piece the scan is handed next, which is the same limit any needle
-    /// has: the scan is per message and starts where it starts.
-    fn extend(&mut self, needles: &[SecretNeedle]) {
+    /// is matched only if its end is still to come, which is the same limit any needle has: the
+    /// scan is per message and starts where it starts.
+    fn update(&mut self, needles: &[SecretNeedle]) {
+        let same = |a: &SecretNeedle, b: &SecretNeedle| a.as_bytes() == b.as_bytes();
+        self.needles
+            .retain(|(held, _)| !held.is_observed() || needles.iter().any(|n| same(n, held)));
         for needle in needles {
-            if self
-                .needles
-                .iter()
-                .any(|held| held.as_bytes() == needle.as_bytes())
-            {
-                continue;
+            if !self.needles.iter().any(|(held, _)| same(held, needle)) {
+                self.needles.push((needle.clone(), false));
             }
-            self.keep = self.keep.max(needle.as_bytes().len().saturating_sub(1));
-            self.needles.push(needle.clone());
-            self.reported.push(false);
         }
+        let longest = self.needles.iter().map(|(n, _)| n.as_bytes().len()).max();
+        self.keep = longest.unwrap_or(0).saturating_sub(1);
     }
 
     /// A new application message begins: nothing carries across it.
-    fn start_message(&mut self) {
-        self.carry.clear();
+    fn start_message(&mut self, find: Search) {
+        self.search(find);
+        self.text.clear();
     }
 
     /// Scan a payload that stands on its own — a control frame's, which RFC 6455 §5.4 forbids
-    /// fragmenting — without disturbing the carry of the message it may be sitting between.
+    /// fragmenting — without disturbing the message it may be sitting between.
     ///
-    /// The carry is set aside and put back rather than cleared, because a control frame is allowed
+    /// That message is left as it is rather than cleared, because a control frame is allowed
     /// to interleave a fragmented message: clearing it would let a ping sent between two halves of a
     /// secret hide the secret, which is the hole this exists to close wearing a different hat.
     fn take_standalone(&mut self, piece: &[u8], find: Search) {
-        let held = std::mem::take(&mut self.carry);
-        self.take(piece, find);
-        self.carry = held;
+        self.look_in(piece, 0, find);
     }
 
-    /// Scan one decoded piece of the current message by the search `find`.
+    /// Take one decoded piece of the current message, and search what has gathered once there is
+    /// [`GATHERED`] of it, or as much as is kept when that is more.
+    ///
+    /// Gathered rather than searched as it comes, because the sender decides how a message is cut:
+    /// a read of a message in frames of one byte holds thousands of them, and each search goes over
+    /// the tail that is kept as well.
     fn take(&mut self, piece: &[u8], find: Search) {
-        if self.reported.iter().all(|seen| *seen) {
+        if self.needles.iter().all(|(_, reported)| *reported) {
             // Every configured value has already been reported for this direction; there is nothing
             // left this scan could learn, so it stops costing anything.
             return;
         }
-        self.carry.extend_from_slice(piece);
-        let hits: Vec<usize> = (0..self.needles.len())
-            .filter(|&i| !self.reported[i] && find(&self.needles[i], &self.carry, 0).is_some())
-            .collect();
-        for i in hits {
-            self.reported[i] = true;
-            self.fresh.push(self.needles[i].name().to_string());
+        self.text.extend_from_slice(piece);
+        self.unsearched += piece.len();
+        if self.unsearched >= GATHERED.max(self.keep) {
+            self.search(find);
         }
-        let drop = self.carry.len().saturating_sub(self.keep);
-        self.carry.drain(..drop);
+    }
+
+    /// Search what has been taken and not searched yet by the search `find`: at the end of a
+    /// message, and before the relay writes on what it read.
+    fn search(&mut self, find: Search) {
+        if self.unsearched == 0 {
+            return;
+        }
+        let text = std::mem::take(&mut self.text);
+        self.look_in(&text, text.len() - self.unsearched, find);
+        self.text = text;
+        self.unsearched = 0;
+        let drop = self.text.len().saturating_sub(self.keep);
+        self.text.drain(..drop);
+    }
+
+    /// Look for each value not reported yet in `text`, whose first `searched` bytes have been
+    /// looked through: only one that ends behind them is still to be found.
+    fn look_in(&mut self, text: &[u8], searched: usize, find: Search) {
+        for (needle, reported) in &mut self.needles {
+            let from = searched.saturating_sub(needle.as_bytes().len().saturating_sub(1));
+            if !*reported && find(needle, text, from).is_some() {
+                *reported = true;
+                self.fresh.push(needle.name().to_string());
+            }
+        }
     }
 
     /// Take the names seen since the last call, for the caller to report.
@@ -291,7 +320,7 @@ impl Inflater {
     }
 
     /// Inflate `rest`, the next stretch of the message in flight, handing every byte it yields to
-    /// `plaintext` in stream order, the order the scan's carry across pieces relies on.
+    /// `plaintext` in stream order, the order the scan across pieces relies on.
     ///
     /// Driven through the decoder itself rather than `miniz_oxide`'s stream wrapper, whose window
     /// is the same one, for what the wrapper did with it. It copied what a call decoded into the
@@ -566,7 +595,7 @@ impl FrameTee {
             return;
         }
         match self.scan.as_mut() {
-            Some(scan) => scan.extend(needles),
+            Some(scan) => scan.update(needles),
             None => self.scan = LeakScan::new(needles),
         }
     }
@@ -586,7 +615,7 @@ impl FrameTee {
     ///
     /// The compressed path is that caller: its scan is fed as the inflater yields, piece by piece,
     /// and what the capture keeps is filed when the message ends. Scanning here as well would hand
-    /// the scan the kept prefix twice, out of order with what it already saw, and the carry that
+    /// the scan the kept prefix twice, out of order with what it already saw, and the tail that
     /// matches a value straddling two pieces is exactly what that would corrupt.
     fn capture(&mut self, piece: &[u8]) -> bool {
         if self.sink_full {
@@ -646,10 +675,21 @@ impl FrameTee {
     /// Follow `chunk` through the framing, capturing what it carries. Returns whether the sink filled
     /// on this pass — the moment worth showing a long-lived tunnel's transcript, since nothing more
     /// will be captured for this direction.
+    ///
+    /// Every byte of `chunk` has been searched when it returns: the relay writes it on next.
     pub(super) fn push(&mut self, chunk: &[u8]) -> bool {
         if self.done {
             return false;
         }
+        let filled = self.decode(chunk);
+        if let Some(scan) = self.scan.as_mut() {
+            scan.search(self.find);
+        }
+        filled
+    }
+
+    /// The decoding of [`Self::push`], which leaves the scan with what it has gathered.
+    fn decode(&mut self, chunk: &[u8]) -> bool {
         // Accumulated rather than returned on the spot: a filled capture sink no longer ends the
         // decode, because a scan may still want the rest of this chunk.
         let mut filled = false;
@@ -717,7 +757,7 @@ impl FrameTee {
                                     inflater.start();
                                 }
                                 if let Some(scan) = self.scan.as_mut() {
-                                    scan.start_message();
+                                    scan.start_message(self.find);
                                 }
                             }
                         }
@@ -835,7 +875,7 @@ impl FrameTee {
     fn end_of_frame(&mut self) -> bool {
         if self.control {
             // The frame is whole, so its payload can be scanned as the self-contained thing it is
-            // (§5.4 forbids fragmenting a control frame) — and without clearing the carry of the
+            // (§5.4 forbids fragmenting a control frame) — and without clearing the tail of the
             // message it may be interleaving, which is what `take_standalone` is for.
             let payload = std::mem::take(&mut self.control_payload);
             if let Some(scan) = self.scan.as_mut() {
@@ -1967,6 +2007,106 @@ mod tests {
                 assert_eq!(windows > 0, by_window, "{what}: {windows} windows");
             }
         }
+    }
+
+    /// How a message is cut costs the search nothing: one read of it in frames of a single byte has
+    /// it look through as many bytes as one frame does, whatever is kept from one search to the
+    /// next, and here that is as much as the credential the cage sent for itself is long. Read a
+    /// byte at a time, it is compared with a declared value over no more windows.
+    #[test]
+    fn a_message_cut_in_small_frames_costs_no_more_to_search() {
+        use super::super::inject::{searched_in, windows_in};
+
+        let creds = super::super::Credentials::new(Vec::new(), vec![needle()], 8, Vec::new());
+        assert!(creds.observe("authorization", &"k".repeat(15_000), "own.test"));
+        let needles = &creds.snapshot().needles;
+        let text = b"x".repeat(2_000);
+        let measured = |count: fn(&mut dyn FnMut()) -> usize, reads: &[Vec<u8>]| {
+            let mut tee = scanning_tee(needles, None);
+            // The tail of a message this long is what each search would go over again.
+            tee.push(&frame_with_fin(0x1, &b"y".repeat(20_000), None, false));
+            count(&mut || {
+                for read in reads {
+                    tee.push(read);
+                }
+            })
+        };
+        let bytes = |reads: &[Vec<u8>]| measured(|f| searched_in(f), reads);
+        let windows = |reads: &[Vec<u8>]| measured(|f| windows_in(f), reads);
+        let whole = [frame(0x0, &text, None)];
+        let cut: Vec<Vec<u8>> = (0..text.len())
+            .map(|at| frame_with_fin(0x0, &text[at..=at], None, at + 1 == text.len()))
+            .collect();
+        assert!(bytes(&whole) > 15_000, "the tail is looked through again");
+        assert_eq!(bytes(&[cut.concat()]), bytes(&whole), "cut, in one read");
+        assert_eq!(windows(&whole), text.len());
+        assert_eq!(windows(&cut), text.len(), "cut, a read each");
+    }
+
+    /// A value longer than any searched for before it is found across two reads as the others are:
+    /// what is kept from one search to the next follows it.
+    #[test]
+    fn a_longer_value_learned_during_a_tunnel_is_found_across_two_reads() {
+        let longer = SecretNeedle::named("longer", b"z".repeat(3 * needle().as_bytes().len()));
+        let mut tee = scanning_tee(&[needle()], None);
+        tee.refresh_needles(&[needle(), longer.clone()]);
+        let (first, rest) = longer.as_bytes().split_at(longer.as_bytes().len() - 1);
+        tee.push(&frame_with_fin(0x1, first, None, false));
+        assert!(tee.sightings().is_empty());
+        tee.push(&frame(0x0, rest, None));
+        assert_eq!(tee.sightings(), ["longer"]);
+    }
+
+    /// However long what is kept from one search to the next, a message read at once is looked
+    /// through twice at the most, since each search waits for as much again as it goes over again,
+    /// and what is kept is no longer than that.
+    #[test]
+    fn a_long_credential_has_a_message_looked_through_twice_at_the_most() {
+        let creds = super::super::Credentials::new(Vec::new(), Vec::new(), 8, Vec::new());
+        assert!(creds.observe("authorization", &"k".repeat(4 * GATHERED), "own.test"));
+        let mut tee = scanning_tee(&creds.snapshot().needles, None);
+        let (piece, pieces) = (GATHERED / 2, 64);
+        let read: Vec<u8> = (0..pieces)
+            .flat_map(|at| {
+                let op = if at == 0 { 0x1 } else { 0x0 };
+                frame_with_fin(op, &b"x".repeat(piece), None, at + 1 == pieces)
+            })
+            .collect();
+        let searched = super::super::inject::searched_in(|| {
+            tee.push(&read);
+        });
+        assert!(searched <= 2 * piece * pieces, "{searched} bytes");
+        let kept = tee.scan.as_ref().unwrap().text.len();
+        assert_eq!(
+            kept,
+            4 * GATHERED - 1,
+            "and no more of it is kept than may begin a match"
+        );
+    }
+
+    /// A direction goes on watching for a declared value the launch's set has let go of, and not
+    /// for one the cage sent for itself: it sends as many as it likes, and each would be searched
+    /// for in every read until the tunnel closes.
+    #[test]
+    fn a_long_tunnel_keeps_what_is_declared_and_lets_go_of_what_the_cage_teaches() {
+        let creds = super::super::Credentials::new(Vec::new(), Vec::new(), 8, Vec::new());
+        let own = |n: usize| format!("own-token-of-the-cage-{n:04}");
+        let taught = |n: usize| {
+            assert!(creds.observe("authorization", &own(n), "own.test"));
+            creds.snapshot().needles.clone()
+        };
+        let mut t = scanning_tee(&[vec![needle()], taught(0)].concat(), None);
+        let mut held = 0;
+        for n in 1..200 {
+            let now = taught(n);
+            held = held.max(now.len());
+            t.refresh_needles(&now);
+        }
+        let watched = t.scan.as_ref().unwrap().needles.len();
+        assert_eq!(watched, held + 1, "the set's own, and the declared one");
+        let sent = format!("{} {} SECRET-VALUE-0123456789", own(0), own(199));
+        t.push(&frame(0x1, sent.as_bytes(), None));
+        assert_eq!(t.sightings(), ["demo-token", "observed:authorization"]);
     }
 
     /// The same value crossing again says nothing new, so it is reported once. Without this an

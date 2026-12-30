@@ -500,6 +500,9 @@ fn digest(bytes: &[u8]) -> u64 {
 thread_local! {
     /// How many windows [`SecretNeedle::find_in`] has compared on this thread.
     static WINDOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+    /// How many bytes the searches for a needle have been given to look through on this thread.
+    static SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How many windows of a text `searches` has [`SecretNeedle::find_in`] compare.
@@ -508,6 +511,14 @@ pub(crate) fn windows_in(searches: impl FnOnce()) -> usize {
     WINDOWS.set(0);
     searches();
     WINDOWS.get()
+}
+
+/// How many bytes `searches` has the searches for a needle look through, each needle counted.
+#[cfg(test)]
+pub(crate) fn searched_in(searches: impl FnOnce()) -> usize {
+    SEARCHED.set(0);
+    searches();
+    SEARCHED.get()
 }
 
 /// The form a learned needle's destination is recorded and compared under. It is the allowlist's
@@ -745,6 +756,8 @@ impl SecretNeedle {
         if len == 0 || text.len() < len {
             return None;
         }
+        #[cfg(test)]
+        SEARCHED.set(SEARCHED.get() + text.len());
         let (first, rest) = text.split_at(len);
         let mut window = digest(first);
         for (at, (&out, &next)) in text.iter().zip(rest).enumerate() {
@@ -774,6 +787,8 @@ impl SecretNeedle {
         if self.bytes.is_empty() || from > haystack.len() {
             return None;
         }
+        #[cfg(test)]
+        SEARCHED.set(SEARCHED.get() + haystack.len() - from);
         self.finder.find(&haystack[from..]).map(|at| from + at)
     }
 
