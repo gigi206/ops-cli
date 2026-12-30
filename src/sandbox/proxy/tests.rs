@@ -4388,10 +4388,22 @@ fn reuse_ctx_allowing(
     injections: Vec<HeaderInjection>,
     entries: &[&str],
 ) -> (Arc<ProxyCtx>, CertificateDer<'static>) {
+    reuse_ctx_trusting(vec![upstream_ca], pool, injections, entries)
+}
+
+/// [`reuse_ctx_allowing`] for a test with several upstreams, each under an authority of its own.
+fn reuse_ctx_trusting(
+    upstream_cas: Vec<CertificateDer<'static>>,
+    pool: bool,
+    injections: Vec<HeaderInjection>,
+    entries: &[&str],
+) -> (Arc<ProxyCtx>, CertificateDer<'static>) {
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
-    roots.add(upstream_ca).unwrap();
+    for ca in upstream_cas {
+        roots.add(ca).unwrap();
+    }
     let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = ProxyCtx::new(proxy_ca, policy(entries).with_pool(pool))
         .unwrap()
@@ -4403,6 +4415,60 @@ fn reuse_ctx_allowing(
         ctx.with_injections(injections)
     };
     (Arc::new(ctx), proxy_ca_der)
+}
+
+/// A parked connection is offered to the host and the port it was opened to, and to no other: a
+/// request that took one of another host would send it, cookies and all, to that one. In the tunnel
+/// and in absolute form.
+#[test]
+fn a_parked_connection_is_offered_to_its_own_host_and_port_alone() {
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    for absolute in [false, true] {
+        let (one, one_ca, at_one) = spawn_keepalive_upstream(OK);
+        let (two, two_ca, at_two) = spawn_keepalive_upstream(OK);
+        let (ctx, proxy_ca) = reuse_ctx_trusting(
+            vec![one_ca, two_ca],
+            true,
+            Vec::new(),
+            &["one.test:*", "two.test:*"],
+        );
+        let asks = |host: &str, port: u16| {
+            let ctx = Arc::clone(&ctx);
+            let answer = match absolute {
+                true => {
+                    let request = format!(
+                        "GET https://{host}:{port}/ HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n"
+                    );
+                    through_cleartext(ctx, request.as_bytes()).unwrap()
+                }
+                false => {
+                    let request = format!("GET / HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+                    let requests = [request.as_bytes()];
+                    through_proxy_repeatedly(ctx, proxy_ca.clone(), host, port, &requests)
+                        .unwrap()
+                        .remove(0)
+                }
+            };
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+        };
+        let form = if absolute { "absolute form" } else { "tunnel" };
+
+        asks("one.test", one.port());
+        asks("one.test", one.port());
+        assert_eq!(at_one.connections(), 1, "{form}: the control is reused");
+        asks("two.test", one.port());
+        assert_eq!(
+            at_one.connections(),
+            2,
+            "{form}: another host opens its own"
+        );
+        asks("one.test", two.port());
+        assert_eq!(
+            (at_one.heads().len(), at_two.heads().len()),
+            (3, 1),
+            "{form}: another port is another service"
+        );
+    }
 }
 
 /// An upstream that serves one request, waits for its connection to be parked, then destroys it
@@ -14996,7 +15062,7 @@ fn a_reserved_splice_is_refused_before_the_tunnel() {
 }
 
 /// The program the supervisor would name from `exe`.
-fn named(exe: &str) -> super::link::Named {
+pub(super) fn named(exe: &str) -> super::link::Named {
     super::link::Named {
         exe: exe.to_string(),
         sha256: "ab".repeat(32),
