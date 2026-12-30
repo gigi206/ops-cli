@@ -3174,6 +3174,57 @@ mod tests {
         );
     }
 
+    /// A signer is shown the headers its manifest declares and no other: a cookie or a token the
+    /// client sends for itself is not the plugin's to read.
+    #[test]
+    fn a_signer_is_shown_the_headers_it_declares_and_no_other() {
+        use crate::sandbox::signer::{SignRequest, Signature, Signing};
+        let texts = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            let text = |(name, value): &(&str, &str)| (name.to_string(), value.to_string());
+            pairs.iter().map(text).collect()
+        };
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+        struct Witness(Seen);
+        impl Signing for Witness {
+            fn sign(&mut self, req: &SignRequest<'_>) -> Result<Signature, String> {
+                *self.0.lock().unwrap() = req.headers.clone();
+                Ok(Signature {
+                    headers: Vec::new(),
+                    label: None,
+                })
+            }
+        }
+        let headers = texts(&[
+            ("Cookie", "session=1"),
+            ("content-type", "application/json"),
+            ("Authorization", "Bearer the-client's"),
+            ("X-Api-Key", "the-client's"),
+            ("Accept", "*/*"),
+        ]);
+        for (sees, shown) in [
+            (
+                vec!["Accept", "X-Absent", "Content-Type"],
+                vec![("Accept", "*/*"), ("Content-Type", "application/json")],
+            ),
+            (Vec::new(), Vec::new()),
+        ] {
+            let seen = Seen::default();
+            let mut injection = signed_injection(Ok(Vec::new()), None);
+            let Form::Signed(signed) = &mut injection.form else {
+                unreachable!("built signed");
+            };
+            signed.sees = sees.into_iter().map(str::to_string).collect();
+            signed.signer = Signer::asking(Witness(seen.clone()));
+            let creds = CredentialSet {
+                injections: vec![injection],
+                needles: Vec::new(),
+            };
+            *seen.lock().unwrap() = texts(&[("asked", "not yet")]);
+            pairs_for(&creds, &[0], &facts(&headers), None).unwrap_or_else(|e| panic!("{}", e.why));
+            assert_eq!(*seen.lock().unwrap(), texts(&shown));
+        }
+    }
+
     /// What a signer *may* set and what it *did* set are two different lists, and the skip list
     /// `observe_head` is given has to be the second.
     ///
