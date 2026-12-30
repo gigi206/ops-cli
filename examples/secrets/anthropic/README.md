@@ -19,6 +19,7 @@ export ANTHROPIC_API_KEY=…
 
 - **Host:** `api.anthropic.com`, path `/v1`; the binding opencode ships is `https://api.anthropic.com/v1`.
 - **Variable:** `ANTHROPIC_API_KEY` — the env var both the SDK and the docs use.
+- **Header:** name the one your client sends. The API reads a key from `Authorization: Bearer` and from `x-api-key`, its reference asks for one of the two and not both, and clients differ. sbx replaces the header it injects and no other, so with the wrong one the placeholder goes out beside the real key. For a client that sends `x-api-key`, write `header = "x-api-key"` and `type = "raw"`, as the shipped app profiles do.
 - **Trailing `/*` is load-bearing** (same rule as the opencode page): the real requests live below the base path, and a path rule matches exactly by default — without `/*` the block never matches anything.
 - **Reference:** <https://docs.anthropic.com/en/docs/about-claude/models>
 
@@ -29,3 +30,5 @@ sbx run -- curl -sS https://api.anthropic.com/v1/models -H 'anthropic-version: 2
 ```
 
 A `200` with the model listing means the header arrived; a `401` means it did not — check the filtering posture and that the allowlist reaches the host (see the shared page).
+
+That command sends no key header of its own, so it does not tell which one your client sends: see **Header** above.

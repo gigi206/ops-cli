@@ -41,7 +41,7 @@ plugins are in [Resolvers](https://gigi206.github.io/ops-cli/docs/secrets/resolv
 |---|---|---|---|
 | [Alibaba (Qwen)](alibaba/) | `dashscope-intl.aliyuncs.com/compatible-mode/v1/*` | `env://DASHSCOPE_API_KEY` | `Authorization` / `bearer` |
 | [Alibaba (Qwen, CN)](alibaba-cn/) | `dashscope.aliyuncs.com/compatible-mode/v1/*` | `env://DASHSCOPE_API_KEY` | `Authorization` / `bearer` |
-| [Anthropic](anthropic/) | `api.anthropic.com/v1/*` | `env://ANTHROPIC_API_KEY` | `Authorization` / `bearer` |
+| [Anthropic](anthropic/) | `api.anthropic.com/v1/*` | `env://ANTHROPIC_API_KEY` | `Authorization` / `bearer`, or `x-api-key` / `raw` |
 | [Baseten](baseten/) | `inference.baseten.co/v1/*` | `env://BASETEN_API_KEY` | `Authorization` / `bearer` |
 | [ByteDance (Doubao)](bytedance/) | `ark.cn-beijing.volces.com/api/v3/*` | `env://ARK_API_KEY` | `Authorization` / `bearer` |
 | [Cerebras](cerebras/) | `api.cerebras.ai/v1/*` | `env://CEREBRAS_API_KEY` | `Authorization` / `bearer` |

@@ -134,8 +134,15 @@ WebSocket upgrade that would carry the credential is not stripped but refused wi
 redacted; see [OAuth](oauth#limits-worth-knowing-before-you-start). A credential scoped to a path
 leaves the upgrades of the host's other paths alone. An agent that tries to set its
 own `Authorization` header cannot smuggle a value past the broker or observe
-interference: the proxy always presents `sbx`'s credential, and only that, to the
-upstream. Injection is re-matched per request, so it tracks the live,
+interference: in the header the secret names, the proxy always presents `sbx`'s
+credential, and only that, to the upstream.
+
+Another header is left as the client wrote it. Where a service reads its key from
+either of two headers, name the one your client sends: with the other, the
+placeholder the client was given goes out beside the real key, and which of the two
+the service reads is the service's choice.
+
+Injection is re-matched per request, so it tracks the live,
 canonicalized destination rather than a once-computed guess.
 
 ## When the upstream refuses the credential
