@@ -371,9 +371,11 @@ impl ProcPolicy {
     /// Decide one exec target. Deny-wins: a `deny` match is [`Deny`](Verdict::Deny) even if `allow`
     /// also matches. Otherwise an `allow` match is [`Allow`](Verdict::Allow). An **unmatched** target
     /// is [`Allow`](Verdict::Allow) under `enforce` (the denylist default), [`Ask`](Verdict::Ask)
-    /// under `ask`, and [`Deny`](Verdict::Deny) under `confine` (the allowlist default); under a
-    /// non-enforcing mode it is [`Allow`](Verdict::Allow) (decide is never called there, but the
-    /// fallback is the safe, non-blocking one).
+    /// under `ask`, and [`Deny`](Verdict::Deny) under `confine` (the allowlist default).
+    ///
+    /// The mode decides of the unmatched target alone. A launch under one that is not
+    /// [`enforcing`](Self::enforcing) asks nothing of its rules, a `deny` included: a caller that
+    /// tells what a launch would do reads the mode first.
     pub(crate) fn decide(&self, caller: &[String], exec_path: &str) -> Verdict {
         self.decide_chain(caller, exec_path, &[], &[])
     }

@@ -815,6 +815,28 @@ mod tests {
         assert_eq!(all["rule"], already, "{all}");
     }
 
+    /// A mode that enforces nothing lets a program start whatever the rules beside it name: they
+    /// refuse nothing already, and one more would refuse nothing either.
+    #[test]
+    fn a_deny_rule_that_nothing_enforces_is_not_said_to_refuse() {
+        let desk = Desk::new();
+        for mode in ["observe", "off"] {
+            desk.approved(&format!("[proc]\nmode = \"{mode}\"\ndeny = [\"curl\"]\n"));
+            let said = desk.block(None, &started("/usr/bin/curl"));
+            for said in [&said, &said["file"]] {
+                let why = said["rule"]["why"].as_str().unwrap_or_default();
+                let told = format!("the `[proc]` mode is `{mode}`, which ignores allow/deny rules");
+                assert!(why.starts_with(&told), "{said}");
+            }
+            // One its session refused starts in the launches to come.
+            let said = desk.refused(None, &started("/usr/bin/curl"));
+            assert_eq!(said["rule"], json!({ "already": true }), "{said}");
+        }
+        desk.approved("[proc]\nmode = \"enforce\"\ndeny = [\"curl\"]\n");
+        let said = desk.block(None, &started("/usr/bin/curl"));
+        assert_eq!(said["rule"], json!({ "already": true }), "{said}");
+    }
+
     /// The grammar of the rules has no way to write a `*` of a path. The name is refused all the
     /// same, and what has neither has no button.
     #[test]
