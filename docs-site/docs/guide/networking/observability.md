@@ -438,7 +438,7 @@ Every exchange sbx inspects:
   cage is told sbx's own answer about its own connection: `keep-alive` when the tunnel stays
   open for another request, `close` when it does not. The two connections have separate
   lifetimes, so the two may differ on one exchange.
-- **HTTP/2 and gRPC** ([`[network] http2`](rules)): the same, per stream. HTTP/2
+- **HTTP/2 and gRPC** ([`[network] http2`](../configuration/network#http2-and-grpc)): the same, per stream. HTTP/2
   carries a head as compressed pseudo-headers rather than as text, so sbx renders it
   instead of copying it. The pseudo-headers keep their real names, so what you read is
   what crossed:

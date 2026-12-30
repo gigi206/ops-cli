@@ -19,10 +19,12 @@ See also: [Secrets architecture](../secrets/) · [Resolvers](../secrets/resolver
 
 ## The invariant
 
-`sbx` **never places a plaintext secret in the cage**. The value is read **host-side**
-and injected into the matching outbound request on the wire; the plaintext never
-enters the sandbox. So a credential belongs in `[secret]`, **not** in
-[`env`](env) (which is visible inside the cage).
+`sbx` **never places a plaintext secret in the agent's cage**. The value is read
+**host-side** and injected into the matching outbound request on the wire; the
+plaintext never enters the sandbox. So a credential belongs in `[secret]`,
+**not** in [`env`](env) (which is visible inside the cage). A [declared
+operation](../tasks/credentials) can be given one, in a cage of its own that the
+agent cannot read.
 
 ## What the agent is told
 

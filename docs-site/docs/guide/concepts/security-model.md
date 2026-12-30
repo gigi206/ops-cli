@@ -214,11 +214,10 @@ App definitions sit between the two, and the line is the app's provenance rather
 field's. An untrusted project defines its **own** app freely, command included: there is
 nothing trusted for it to steer. What it may not do is supply the `cmd` or the `home_scope`
 of an app a trusted layer defined, even when that layer named neither. A profile publishing
-a posture and no command is exactly the case the gate exists for, since `sbx app <name>`
+a posture and no command is exactly the case the gate exists for, since `sbx app run <name>`
 would otherwise run the repository's command under the profile's network, binds and display
-access. Trust is bound to
-the file's content hash on the direnv model, so any edit re-arms the gate. See
-[The trust gate](trust).
+access. Trust is bound to the file's content hash on the direnv model, so any edit re-arms
+the gate. See [The trust gate](trust).
 
 ### An unfree package is a licensing question, not a trust one
 

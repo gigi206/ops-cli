@@ -4,12 +4,41 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::guide;
+use super::{guide, guide_pages};
+
+/// The heading that says where the shipped profiles, bundles and egress groups come from.
+const SHIPPED: &str = "#get-the-shipped-profiles";
 
 /// The front page of the site, whose commands are its own.
 fn front_page() -> String {
     let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs-site/src/pages/index.tsx");
     std::fs::read_to_string(page).expect("the front page exists")
+}
+
+/// A page that has the reader import a file of `examples/` says where that file is.
+///
+/// An installed `sbx` is the binary alone, so the command fails on a path the reader never had. The
+/// page links the heading that has them get a copy, or gives the `git clone` itself.
+#[test]
+fn a_page_that_imports_a_shipped_file_says_where_it_comes_from() {
+    let import = regex::Regex::new(r"\bsbx (?:app|bundle|net groups) import \S*\bexamples/")
+        .expect("compiles");
+    let (with, without): (Vec<_>, Vec<_>) = guide_pages()
+        .into_iter()
+        .map(|(page, text)| (page.display().to_string(), text))
+        .chain([("docs-site/src/pages/index.tsx".to_string(), front_page())])
+        .filter(|(_, text)| import.is_match(text))
+        .partition(|(_, text)| text.contains(SHIPPED) || text.contains("git clone"));
+    assert!(with.iter().any(|(page, _)| page.ends_with(".tsx")));
+    assert!(with.len() > 4, "the pages no longer import shipped files");
+    let without: Vec<_> = without.iter().map(|(page, _)| page).collect();
+    assert!(
+        without.is_empty(),
+        "these pages import a file of `examples/` without saying where it comes from; link \
+         `apps/{SHIPPED}`: {without:#?}"
+    );
+    let home = std::fs::read_to_string(guide().join("apps/index.md")).expect("the page exists");
+    assert!(home.contains("\n## Get the shipped profiles\n"));
 }
 
 /// A provider's recipe tells the refusal of sbx from the answer of the service.
@@ -39,6 +68,99 @@ fn every_recipe_tells_the_refusal_of_sbx_from_the_services() {
     }
     assert!(read > 40, "{read} recipe(s) read");
     assert!(offenders.is_empty(), "{offenders:#?}");
+}
+
+/// No page says that `sbx config` alone shows something: it prints its help, and `show` or `check`
+/// is what answers.
+#[test]
+fn no_page_reads_an_answer_in_the_bare_config_command() {
+    let bare = r"\[?`sbx config`(?:\]\([^)]*\))?";
+    let said = regex::Regex::new(&format!(
+        r"{bare}\s+(?:shows|names|prints|says|reports|states|lists)\b|\b(?:in|check|read)\s+{bare}"
+    ))
+    .expect("compiles");
+    let found: Vec<String> = guide_pages()
+        .iter()
+        .flat_map(|(page, text)| {
+            said.find_iter(text)
+                .map(|m| format!("{}: {}", page.display(), m.as_str()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(found.is_empty(), "`sbx config` answers nothing: {found:#?}");
+}
+
+/// Every file that reads terminal sequences a program of the cage wrote is in the architecture
+/// page's list of the code that reads what the cage writes.
+///
+/// That list is what a reader checks the trusted code against, and it says it goes module by module.
+#[test]
+fn every_reader_of_terminal_sequences_is_in_the_list_of_trusted_code() {
+    let page =
+        std::fs::read_to_string(guide().join("concepts/architecture.md")).expect("the page exists");
+    let uses =
+        regex::Regex::new(r"use crate::escapes::(?:\{[^}]*\bParser\b|Parser\b)").expect("compiles");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readers: Vec<String> = crate::testutil::crate_sources()
+        .into_iter()
+        .filter(|path| crate::testutil::read_listed(path).is_some_and(|text| uses.is_match(&text)))
+        .map(|path| {
+            path.strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string()
+        })
+        .collect();
+    assert!(
+        readers.len() > 1,
+        "no file reads terminal sequences: {readers:?}"
+    );
+    for reader in &readers {
+        let directory = reader
+            .rsplit_once('/')
+            .map_or("", |(directory, _)| directory);
+        assert!(
+            page.contains(&format!("`{reader}`")) || page.contains(&format!("`{directory}/`")),
+            "{reader} reads what a program of the cage writes, and concepts/architecture.md does \
+             not name it"
+        );
+    }
+}
+
+/// Every environment variable the code reads by a literal name is on the page that says it lists
+/// them all.
+///
+/// A name the page may leave out is one a test makes up for itself: they start with `SBX_TEST_`.
+#[test]
+fn every_variable_the_code_reads_is_on_its_page() {
+    let page = std::fs::read_to_string(guide().join("reference/environment-variables.md"))
+        .expect("the page exists");
+    let read =
+        regex::Regex::new(r#"\benv::var(?:_os)?\(\s*"([A-Z][A-Z0-9_]*)"|\bset\("([A-Z_]+)"\)"#)
+            .expect("compiles");
+    let mut names = BTreeSet::new();
+    for path in crate::testutil::crate_sources() {
+        let Some(text) = crate::testutil::read_listed(&path) else {
+            continue;
+        };
+        for found in read.captures_iter(&text) {
+            let name = found
+                .get(1)
+                .or(found.get(2))
+                .expect("one of the two matched");
+            names.insert(name.as_str().to_string());
+        }
+    }
+    assert!(names.len() > 15, "the reads are no longer found: {names:?}");
+    let missing: Vec<&String> = names
+        .iter()
+        .filter(|name| !name.starts_with("SBX_TEST_"))
+        .filter(|name| !page.contains(&format!("`{name}`")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "reference/environment-variables.md does not name these variables: {missing:?}"
+    );
 }
 
 /// The front page sorts the fields as the page on trust does: what it says any project may set is

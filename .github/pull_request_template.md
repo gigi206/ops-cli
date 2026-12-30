@@ -27,7 +27,7 @@ submitting. Every item that applies to your change should be ticked.
 ## Tests and documentation
 
 - [ ] Added / updated tests that cover the change (or justified below why none was added)
-- [ ] Updated the docs under `docs/` or the README when user-visible behaviour moved
+- [ ] Updated the docs under `docs-site/docs/` or the README when user-visible behaviour moved
 
 ## Notes for reviewers
 

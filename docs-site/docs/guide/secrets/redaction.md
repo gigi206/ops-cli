@@ -67,7 +67,7 @@ floor is still substituted out of the output even when its plaintext does not.
 `[redact]` is a security field: it is honored from the global config or a trusted
 project, and dropped from an untrusted one. Raising the floor is how a project
 would stop `sbx` watching for the very credentials it injects on that project's
-behalf. `sbx config` shows the floor whenever a layer moved it, with the layer it
+behalf. `sbx config show` shows the floor whenever a layer moved it, with the layer it
 came from.
 
 ### Head-only, by design

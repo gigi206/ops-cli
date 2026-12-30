@@ -340,7 +340,7 @@ could not take still counts there.
 The repository ships one bundle per tool (a CLI, a desktop build, a web UI's engine) under
 `examples/bundle/`, each the single source of truth for what that agent needs: the namesake profile in
 `examples/app/` names it with `use` rather than restating the requirements, and the two are held
-in agreement:
+in agreement. From [a copy of the repository](../apps/#get-the-shipped-profiles):
 
 ```sh
 sbx bundle import examples/bundle/opencode.toml

@@ -133,8 +133,10 @@ sbx run -- true             # sbx exits 0
 sbx run -- false            # sbx exits 1
 ```
 
-So a non-zero exit from a launch verb is the tool's result, not an `sbx` error: unless
-it is `2` from an argument/override problem `sbx` caught before launching.
+So a non-zero exit from a launch verb is usually the tool's result. `sbx` uses three of its own
+when the tool never ran: `2` for a request or a configuration it refused, `1` for a launch that
+failed under way (a missing engine, a credential that does not resolve), and `125` for a cage
+that stopped on its own check. Its message on standard error tells them apart from the tool's.
 
 ### A learning run answers for its learning
 

@@ -773,6 +773,9 @@ so a script notices that not everything was covered.
 
 ## Examples
 
+The two imports read [a copy of the repository](../apps/#get-the-shipped-profiles); the launches
+run from your project.
+
 ```sh
 sbx bundle import examples/bundle/claude-code.toml   # what the agent requires
 sbx app import examples/app/claude-code.toml

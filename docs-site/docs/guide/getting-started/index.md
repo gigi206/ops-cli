@@ -1,13 +1,13 @@
 ---
 sidebar_label: "Overview"
-description: "Check the machine can host a cage, build the binary, run something inside one, and know where to look when it refuses."
+description: "Install the binary, run something inside a cage, check the machine when it refuses, and know where to look."
 ---
 
 # Getting started
 
-Four pages, in order: check the machine can host a cage, install the binary, run
-something inside one, and know where to look when it refuses. Fifteen minutes end to
-end on a machine that already has the prerequisites.
+Four pages, in order: install the binary, run something inside a cage, check the
+machine when it refuses, and know where to look. Fifteen minutes end to end on a
+machine that already has the prerequisites.
 
 - [Installation](installation): the one-command install and what it places where, or a
   build from source.

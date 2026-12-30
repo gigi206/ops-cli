@@ -159,7 +159,7 @@ far and asks the binary, through a hidden `__complete` verb, which candidates fi
 
 ```
 $ sbx __complete -- plugins store publ
-publish	sign a directory of plugins into a store
+publish	sign a store repository's plugins into its catalogue
 ```
 
 One name, a tab, one description, per line. The binary answers from the very same table

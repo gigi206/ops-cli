@@ -50,7 +50,7 @@ The agent holds the project read-write by construction, so the realistic path ou
 cage is that it **writes something you run later on the host**: a `postinstall` script, a
 `Makefile` recipe, a git hook, a CI workflow. That is not a hole in the cage; it is the
 boundary being crossed afterwards, by you. The full carrier table, what `sbx fs logs`
-narrows and what it deliberately does not show, and the one carrier `[fs] readonly` closes,
+narrows and what it deliberately does not show, and the one carrier sbx closes by default,
 are in [Where the protection stops](security-model#where-the-protection-stops). It is the
 most important limit on this page and it is not summarised here, because a summary is
 exactly what a reader would act on instead of the table.

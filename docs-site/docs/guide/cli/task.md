@@ -291,20 +291,21 @@ A JSON string holds text alone, so a byte of a stream that is not UTF-8 becomes 
 document. For output that is not text (an archive, a binary dump), leave `--json` out and redirect
 stdout.
 
-A stream the declaration **withholds** is `null`; one that ran and printed nothing is `""`. `redacted`
-is the substitution count **over the streams you received**: a withheld stream's substitutions are
-recorded in `sbx task logs` and are not reported here, because a count over output that was never
-handed over is a number the command could choose and you could read. `refused` lists what
-[`spawn`](../configuration/task) blocked: its paths
-are substituted exactly as the output is, so a credential a command spelled into a program name comes
-back named rather than in the clear, and `output` is
-`{"path": …, "bytes": …}` when the operation declares one. A refusal is a document too: `error` says
-why and `exit` is `null`, because nothing ran; the exit code is still 125. `id` is `null` only when
-the plane declined before admitting the request (an exhausted quota, or an operation the session
-does not declare), where no invocation exists to name. From [`result`](#result), `error` says why
-there is no result to give, which does not mean that nothing ran: the invocation may be running
-still. `id` is then the one you asked for. `task` is `null` only from [`result`](#result), when the session no longer knows which operation
-the invocation ran.
+A stream the declaration **withholds** is `null`; one that ran and printed nothing is `""`.
+`redacted` is the substitution count **over the streams you received**: a withheld stream's
+substitutions are recorded in `sbx task logs` and are not reported here, because a count over output
+that was never handed over is a number the command could choose and you could read. `nonce` is the
+invocation's own part of the [placeholders](../tasks/output) under `nonce = true`, else `null`.
+`refused` lists what [`spawn`](../configuration/task) blocked, one `{"caller": …, "target": …}`
+each, with `caller` at `null` when the target alone decided: its paths are substituted exactly as
+the output is, so a credential a command spelled into a program name comes back named rather than in
+the clear, and `output` is `{"path": …, "bytes": …}` when the operation declares one. A refusal is a
+document too: `error` says why and `exit` is `null`, because nothing ran; the exit code is still
+125. `id` is `null` only when the plane declined before admitting the request (an exhausted quota,
+or an operation the session does not declare), where no invocation exists to name. From
+[`result`](#result), `error` says why there is no result to give, which does not mean that nothing
+ran: the invocation may be running still. `id` is then the one you asked for. `task` is `null` only
+from [`result`](#result), when the session no longer knows which operation the invocation ran.
 
 Inside a cage `--json` is refused, as `--detach` is. `run` prints the streams there, and what sbx
 says goes to stderr, as on the host; `list` and `secrets` print the raw fields, one entry per line.

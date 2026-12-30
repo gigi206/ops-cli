@@ -158,11 +158,16 @@ the executable bit does not reliably survive there.
 The WSL2 kernel has been observed to provide capability-bearing user namespaces, and it does not carry
 the AppArmor restriction that an Ubuntu 24.04 host applies to them, so the boundary
 `sbx` rests on is available with no sysctl to set (if that changes, [`sbx doctor`](doctor)
-reports it before anything else runs). `bubblewrap` is not part of a
-fresh distribution image and is installed from the distribution's own packages.
-Install `nix` as the user that will run `sbx` rather than as `root`: run as root,
-its single-user installer writes a configuration naming a build group it does not
-create, and stops before it has a usable profile.
+reports it before anything else runs).
+
+Run the [installation script](#install-a-released-binary) inside the distribution.
+The released binary carries its own `nix` and `bubblewrap`, so nothing else has to
+be installed but `curl` and `ca-certificates`.
+
+A build from source embeds neither. Install `bubblewrap` from the distribution's own
+packages, and `nix` as the user that will run `sbx` rather than as `root`: run as
+root, its single-user installer writes a configuration naming a build group it does
+not create, and stops before it has a usable profile.
 
 What differs from a native host is **resource limits**, which are hardening rather
 than the boundary and therefore degrade instead of failing:
@@ -176,11 +181,11 @@ than the boundary and therefore degrade instead of failing:
   egress layers are unaffected.
 
 Graphical applications do reach the Windows desktop. WSLg publishes a Wayland socket
-in the distribution, `sbx` binds it into the cage under the `wayland` GUI posture, and
-a window opened by a caged application appears on the desktop with its own taskbar
-entry, like any other window. An X11 application needs an X11 posture rather than the
-Wayland one; asking for Wayland and running an X11 binary fails on the display, which
-says nothing about the platform.
+in the distribution, `sbx` binds it into the cage under the `wayland` GUI posture,
+and a window opened by a caged application appears on the desktop with its own
+taskbar entry, like any other window. An X11-only application has no posture to run
+under: sbx [never offers X11](../configuration/gui#why-wayland-only-never-x11). It
+fails on the display, which says nothing about the platform.
 
 **WSLg belongs to one Windows session, and it is the session that started WSL first.**
 That is the trap worth knowing, because nothing reports it: start the distribution
@@ -277,18 +282,17 @@ Mac-side bridge this repository ships at the release's tag, creates a Lima insta
 `~/.local/bin/sbx`, saying so when that directory is not on your `PATH`, and installs two
 launchd agents, `org.sbx.lima.theme` and `org.sbx.lima.notify`, in
 `~/Library/LaunchAgents`. macOS announces each new agent once with a "Background Items
-Added" banner naming `sbx-bridge`, the program both agents run, and lists it under that name
-in Login Items settings; each is removed with `launchctl bootout gui/$(id -u)/<label>` and the
-deletion of its plist. Beside the bridge it compiles `sbx.app`, the application Notification
-Center shows sbx's notes under, removed by deleting
-`~/.local/share/sbx/lima/sbx.app`. The first start downloads an image
+Added" banner naming `sbx-bridge`, the program both agents run, and lists it under that
+name in Login Items settings; each is removed with
+`launchctl bootout gui/$(id -u)/<label>` and the deletion of its plist. Beside the bridge
+it compiles `sbx.app`, the application Notification Center shows sbx's notes under,
+removed by deleting `~/.local/share/sbx/lima/sbx.app`. The first start downloads an image
 and provisions the guest, including its compositor and sound server, which takes a few
 minutes. An instance named `sbx` that already exists is kept as it is: running the script
-again only reinstalls the wrapper, and an instance keeps the template it was created
-from, so a newer template reaches it only by `limactl delete sbx` and running the script
-again. The
-template and the wrapper carry no checksum; they come from the same origin as the script
-itself.
+again reinstalls what sits on the Mac (the wrapper, the bridge, its two agents and
+`sbx.app`), and an instance keeps the template it was created from, so a newer template
+reaches it only by `limactl delete sbx` and running the script again. The template and the
+wrapper carry no checksum; they come from the same origin as the script itself.
 
 `SBX_LIMA_PROJECTS` names the subtree of your home the guest can see, relative to it, and
 defaults to `Projects`; the script creates it. The same setup by hand, from a checkout of

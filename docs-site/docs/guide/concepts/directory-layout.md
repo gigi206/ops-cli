@@ -33,9 +33,10 @@ Owner-only.
 
 This is the tree that grows: the store, the per-project runtime trees and the app homes
 all live here. [`sbx store`](../cli/store) reports its size and inode count.
-With a volume, the plain directory keeps one file, `storage.toml`, naming the image
-(`sbx-storage.btrfs` beside that directory by default). Without that file, sbx no longer knows
-about the volume.
+With a volume, the plain directory keeps `storage.toml`, naming the image (`sbx-storage.btrfs`
+beside that directory by default), and `.storage-offered`, an empty file that records that the
+first launch has settled where the data lives. Without `storage.toml`, sbx no longer knows about
+the volume.
 On a fresh install that can mount one, the first interactive launch puts it in a compressed
 volume that sbx mounts by itself, and [`sbx storage`](../cli/storage) moves an existing one there
 whole; [`SBX_DATA_DIR`](../reference/environment-variables#sbx_data_dir) relocates it for a

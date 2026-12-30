@@ -63,10 +63,11 @@ no layer sets one) rather than reaching `systemd-run`:
 ### The bare-number footgun
 
 A **bare** memory number is *bytes*, so `memory_max = 90` means 90 **bytes**: a
-percentage written without its `%`, below the kernel floor, which would brick every
-launch. `sbx` catches a bare small memory number (< 1 MiB) at config time, dropping it
-with a `did you mean "90%"?` hint and falling back to the default. (A bare `tasks_max`
-integer is a valid task count, not bytes.)
+percentage written without its `%`, below the kernel floor, which would brick
+every launch. `sbx` catches a bare small memory number (< 1 MiB) at config time,
+dropping it with a `did you mean "90%"?` hint and keeping the value of the layer
+below, or the default. (A bare `tasks_max` integer is a valid task count, not
+bytes.)
 
 `sbx config set` refuses to write a limit the load would drop, with the same reason, so the file
 keeps the value it had.

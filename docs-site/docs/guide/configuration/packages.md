@@ -885,6 +885,7 @@ An app can carry its own posture, which is the narrower and usually better choic
 server serves one application, not every launch on the machine.
 
 ```toml
+# a project's .sbx.toml; for a global app, the bare key in apps/internal-tool.toml
 [app.internal-tool]
 allow_insecure_http = true
 ```
@@ -906,17 +907,23 @@ for the fetches nix performs the difference is not one `sbx` can close today.
 `sbx` fetches distro images itself, and there every hop is checked: a server that answers an
 `https://` request with a redirect to `http://` is refused at that hop rather than followed. The
 `deb:`, `appimage:`, `tarball:` and `binary:` artefacts, and a remote `flake:` reference, are
-fetched by nix instead, inside its own process. nix follows such a redirect, reports the hash and the store path without naming the URL that
-finally answered, and offers no setting that constrains the protocols a redirect may reach. So a
-vendor whose own redirect leaves TLS takes the fetch with it, and neither the lock nor the launch
-output says so: the lock records the URL `sbx` asked for.
+fetched by nix instead, inside its own process. nix follows such a redirect, reports the hash and
+the store path without naming the URL that finally answered, and offers no setting that constrains
+the protocols a redirect may reach. So a vendor whose own redirect leaves TLS takes the fetch with
+it, and neither the lock nor the launch output says so: the lock records the URL `sbx` asked for.
 
 What still holds in that case is the hash, and it holds differently depending on where the hash came
 from. A `.deb` tracked through an `apt:` index carries a digest the index published, and `sbx` hands
 that digest to nix before the fetch, so an artefact that is not the promised one never enters the
-store. Every other backend pins on first sight, and that first sight is the fetch this section is
-about: the pin then records what arrived, which is the same limit the paragraph below describes for
-a URL you wrote as plaintext yourself.
+store (see [Signed apt indexes](#signed-apt-indexes) below). Every other backend pins on first
+sight, and that first sight is the fetch this section is about: the pin then records what arrived,
+which is the same limit the paragraph below describes for a URL you wrote as plaintext yourself.
+
+Such a redirect is not a reason to distrust your lock. It takes a publisher whose own redirect chain
+leaves TLS, a misconfiguration on their side rather than something an attacker can introduce, and it
+costs nothing after the first fetch: every later build refuses anything that does not match the pin.
+Redirects are ordinary here and are not themselves the problem: a GitHub `latest/download` URL is
+one, and it stays on `https://`.
 
 Be clear about what you give up. Over plaintext, anyone on the network path can replace the artefact
 in flight, and the replacement is what gets pinned, unpacked and put on the cage's `PATH`. The
@@ -924,28 +931,6 @@ content hash still does its job, and its job is narrower than it looks: it binds
 arrived first, which is not the same as binding it to your publisher. `sbx config show` reports the
 effective value and the layer that set it, so a project that opened plaintext fetching is visible
 without reading three files.
-
-#### What the refusal covers, and what it does not
-
-The check runs on the URL you wrote, which makes it a check on the **first hop**. If the server that
-URL names answers with a redirect to `http://`, the fetch follows it and the bytes arrive in
-plaintext, whatever the switch says. `sbx` cannot see this: the fetching is done by `nix`, which
-offers no setting to restrict the protocols a redirect may reach and does not report the URL that
-finally answered. So the lock file records the address `sbx` asked for, never the one that replied.
-
-This is worth knowing but it is not a reason to distrust your lock. It needs a publisher whose own
-redirect chain leaves TLS, which is a misconfiguration on their side rather than something an
-attacker can introduce, and it costs nothing after the first fetch: the pin is a content hash, and
-every later build refuses anything that does not match it. Redirects are ordinary here and are not
-themselves the problem: a GitHub `latest/download` URL is one, and it stays on `https://`. The
-exposure is the first fetch of a source whose publisher has that flaw, and the
-`https://` requirement stays worth having, because it keeps that from being the ordinary case rather
-than the rare one.
-
-One source form is unaffected. A `deb:apt:` repository signs a `Release` covering the digest of
-its index, and `sbx` checks the bytes it received against that signature, so how those bytes
-travelled does not decide whether they are accepted. See [Signed apt indexes](#signed-apt-indexes)
-below.
 
 ### Signed apt indexes
 

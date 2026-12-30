@@ -103,7 +103,7 @@ that costs depends on the list:
 `sbx net deny` and `sbx config set` refuse to write a `deny` entry or a `reserve` key that
 names no defined group, so define or import the group first. An `allow` or `mute` entry is
 written, since the group may be defined after it, with a note that says the load ignores it
-until then. Always check `sbx config` (or [`sbx net rules`](observability)) after editing
+until then. Always run `sbx config check` (or read [`sbx net rules`](observability)) after editing
 groups so an undefined reference is caught before a launch.
 
 A group is a **flat list**: a group entry may **not** itself be a `@other`
@@ -197,7 +197,7 @@ See [Egress observability](observability#persisting-rules) for the write scopes.
 The repository ships the lanes that several profiles and bundles share under
 `examples/net-groups/`, one file per group. A bundle's header names the groups it
 needs, and `sbx bundle import` warns about any it references that you have not
-imported, with the file to import:
+imported, with the file to import. From [a copy of the repository](../apps/#get-the-shipped-profiles):
 
 ```bash
 sbx net groups import examples/net-groups/chromium-spellcheck.toml

@@ -66,12 +66,12 @@ The table covers the fields that shape the header. `name`, `description`, `sign`
 
 ### `header` and `type` are required: never silently defaulted
 
-A secret must name a `header` and a `type`, either on the entry itself or via
-`[secret.defaults]`. A secret that supplies **neither** is left out with a warning, never given a
-default: an unnamed header or an unnamed transform would inject the wrong thing quietly. The launch
-goes on without it, so its requests leave unauthenticated;
-[`sbx config check --strict`](../cli/config) fails on one. A per-entry value always overrides
-the default.
+A secret must name a `header` and a `type`, either on the entry itself or via `[secret.defaults]`. A
+secret that supplies **neither** is left out with a warning, never given a default: an unnamed
+header or an unnamed transform would inject the wrong thing quietly. The launch goes on without it,
+so its requests leave unauthenticated, unless its `by_other` is `"deny"`, which stops the launch;
+[`sbx config check --strict`](../cli/config) fails on one. A per-entry value always overrides the
+default.
 
 ### The `type` transforms
 

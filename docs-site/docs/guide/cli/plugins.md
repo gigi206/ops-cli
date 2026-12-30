@@ -204,7 +204,7 @@ The strong form pins the key out of band, so the store cannot vouch for itself:
 
 ```sh
 sbx plugins store add --name mine --url https://git.example.com/plugins.git --key @store.pub
-sbx plugins store list <name>          # what one store offers, each entry marked
+sbx plugins store list mine            # what one store offers, each entry marked
 sbx plugins store install mine kp      # pinned by content hash; no network for the plugin itself
 sbx plugins list                       # kp:// now present, origin: store 'mine'
 ```

@@ -145,4 +145,4 @@ costs the file rather than the value, since the layer below may be keeping them 
 Baseline-only, like [`[redact]`](../secrets/redaction#the-length-floor). The record is a property
 of the session, so an `[app.<name>]` profile does not carry one.
 
-`sbx config` shows the setting only when a layer stated it, with the layer that did.
+`sbx config show` names the setting only when a layer stated it, with the layer that did.

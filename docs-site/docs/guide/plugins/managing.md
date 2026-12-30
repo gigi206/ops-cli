@@ -16,7 +16,7 @@ table in the global config.
 sbx plugins list              # built-in schemes + every installed plugin
                               #   (scheme, name, version, network grant, runnable?, origin)
 sbx plugins info <scheme|name>  # a plugin's manifest, sandbox grant, and origin
-                              #   (a resolver by its scheme, a broker by its name;
+                              #   (a resolver by its scheme, a broker or a signer by its name;
                               #    a built-in scheme is reported as such)
 sbx plugins install <dir>     # copy a local plugin directory in
 sbx plugins rm <name>...      # remove installed plugins (several names in one call)
@@ -158,10 +158,11 @@ sbx: the scheme 'vault' is claimed by 2 installed plugins and resolves to nothin
 until exactly one remains
 ```
 
-`info` exits non-zero: the scheme is unusable, and a secret referencing it fails
-the config with `unknown secret resolver scheme`. Removing all but one claimant
-(`sbx plugins rm <name>`: the **directory** name, which is what the conflict
-lists) restores it immediately.
+`info` exits non-zero: the scheme is unusable. A secret referencing it is left out
+with a warning (`unknown secret resolver scheme`), so its requests leave without
+the credential, and `sbx config check --strict` fails on it. Removing all but one
+claimant (`sbx plugins rm <name>`: the **directory** name, which is what the
+conflict lists) restores it immediately.
 
 An install refused because a plugin placed by hand already holds the scheme or
 the name ends on that plugin's way out: `sbx plugins rm <directory>` where the

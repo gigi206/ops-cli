@@ -14,9 +14,12 @@ never enter the sandbox.
 
 ## The invariant: no plaintext secret in the cage
 
-> **`sbx` never places a plaintext secret inside the cage.** Every resolution is
-> host-side, before the cage starts. The agent receives a *capability*
-> (authenticate to an allowed host), never the secret's bytes.
+> **`sbx` never places a plaintext secret inside the agent's cage.** Every resolution is
+> host-side: before the cage starts, and again when a destination answers `401`. The agent
+> receives a *capability* (authenticate to an allowed host), never the secret's bytes.
+
+A [declared operation](../tasks/credentials) may be given one: the agent asks for the operation, and
+its command, which you wrote, holds the value in a cage of its own that the agent cannot read.
 
 This is a hard line, on the same footing as the capability-bearing-userns
 requirement and the immutable shared store. It is what makes the secret *absent

@@ -9,9 +9,23 @@ An **app** is a named, reusable agent launcher: the flagship surface of `sbx`. I
 bundles a command with a security and tooling overlay so you can run an autonomous
 agent *on* untrusted code, safely and repeatably.
 
+## Get the shipped profiles
+
+The shipped profiles are files of the repository, and an installed `sbx` is the binary alone. Get
+them once, at the release you installed, then import from there:
+
 ```sh
+git clone --depth 1 --branch latest https://github.com/gigi206/ops-cli
+cd ops-cli                                          # the imports read examples/ from here
 sbx bundle import examples/bundle/claude-code.toml  # what the agent requires
 sbx app import examples/app/claude-code.toml        # a deliberate trust act
+```
+
+An import copies what it reads into `~/.config/sbx/`, so the app is launched from your own project
+afterwards:
+
+```sh
+cd ~/projects/my-app
 sbx app run claude-code                             # launch it, sandboxed
 ```
 

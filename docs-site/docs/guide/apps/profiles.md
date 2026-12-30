@@ -44,17 +44,16 @@ agent *on* untrusted code, safely).
 sbx app import <file> [--as <new-name>] [-f|--force] [--with-deps]
 ```
 
-- The **deliberate command is the consent**: an agent in the cage cannot run it, and
-  the profile stays **inert until `sbx app run <name>`** launches it.
-- The **granted posture is printed** (command, home scope, packages, binds, network, each
-  credential by destination + source, never a plaintext value, and every grant that widens
-  what the cage reaches of the host: `devices`, `seccomp allow`,
-  [`ssh_agent`](../configuration/ssh-agent), the one that asks your own agent to sign,
-  `gpu`, `audio`, `dbus`, `forward`, and the profile's own `[task]`/`[service]` entries;
-  and `allow_insecure_http`, which lets the app's packages arrive over plaintext). Any other section the file declares is **named** on a
-  closing `also declares:` line, as is any other key of its `[network]` table (`network.capture`,
-  `network.default_methods`), so a profile never arrives carrying something the report did not
-  mention.
+- The **deliberate command is the consent**: an agent in the cage cannot run it, and the profile
+  stays **inert until `sbx app run <name>`** launches it.
+- The **granted posture is printed** (command, home scope, packages, binds, network, each credential
+  by destination + source, never a plaintext value, and every grant that widens what the cage
+  reaches of the host: `gui`, `devices`, `seccomp allow`, [`ssh_agent`](../configuration/ssh-agent),
+  the one that asks your own agent to sign, `gpu`, `audio`, `dbus`, `forward`, and the profile's own
+  `[task]`/`[service]` entries; and `allow_insecure_http`, which lets the app's packages arrive over
+  plaintext). Any other section the file declares is **named** on a closing `also declares:` line,
+  as is any other key of its `[network]` table (`network.capture`, `network.default_methods`), so a
+  profile never arrives carrying something the report did not mention.
 - What the load will leave out of the file is named as a warning, in the load's own words: a key
   `sbx` does not know, and a `[task]`, `[service]` or `[open]` entry that is not complete.
 - The file must have a `cmd` that names a program (an empty parse is the tell-tale of a wrongly

@@ -173,8 +173,9 @@ secret relayed out through a WebSocket, signing without a prompt, a task command
 run anything, placeholders a command could forge. So would the `deny` of `[apps.network]`, and
 an app's `use`, whose [bundles](bundles) may carry a `deny`.
 
-`binds` may make read-only a path a layer below mounts writable. An entry whose `mode` alone is
-mistyped is bound read-only, and the file loads.
+`binds` may make read-only a path a layer below mounts writable. An entry whose `mode` is a
+word sbx does not know is bound read-only, and the file loads; one whose `mode` is not a
+string costs the file, like any other entry of the list that cannot be read.
 
 A posture would fall back to the layer below or to its default, which may be the wider:
 `network` and `proc` with their `mode`, `gui`, `gpu`, `audio`, `dbus`, `allow_insecure_http`,

@@ -314,7 +314,7 @@ These are the *version-resolution, verification and nix-source* hosts both self-
 front-ends (in-cage nix and the `mise:` backends) need, whatever the tool. GitHub's
 release downloads come with them. The other per-tool *artifact* hosts (npm, a vendor's
 own download host) are **not** in this set: a profile that fetches from them must list
-them explicitly. The whole set is shown in `sbx config` (and in
+them explicitly. The whole set is shown in `sbx config show` (and in
 [`sbx net rules --source builtin`](observability)), so it is never a silent
 allowance, and a `deny` rule can carve any of it back out.
 

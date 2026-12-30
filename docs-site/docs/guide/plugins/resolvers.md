@@ -24,7 +24,7 @@ exit status and the output streams:
 | --- | --- | --- | --- |
 | resolved | `0` | the plaintext | the secret is used (one trailing line ending is stripped) |
 | absent | `0` | empty | a clean fall-through to the next source in the `from` chain |
-| failed | non-zero | ignored | a hard, fail-closed error: the launch aborts, and the next source is **not** tried |
+| failed | non-zero | ignored | a hard, fail-closed error: the launch aborts, unless the entry is [`optional = true`](../configuration/secret#a-secret-entrys-fields), and the next source is **not** tried |
 
 The plaintext must be UTF-8: anything else is a hard error, as a non-zero exit is. Encode a binary
 value.

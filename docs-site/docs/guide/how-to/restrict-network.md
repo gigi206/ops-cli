@@ -44,12 +44,21 @@ belong in an [egress group](../networking/groups), referenced as `@name`:
 
 ## 3. Learn the set from a live session instead of guessing
 
-Launch with ask mode or net-learn, use the tool normally, then turn what it asked
-for into rules:
+Let sbx write the rules. It runs the app under its own posture and, when the app ends, turns
+each refusal into a rule:
 
 ```sh
+sbx app run claude --net-learn --dry-run   # the rules it would write, and nothing written
 sbx app run claude --net-learn
-sbx net pending watch
+```
+
+[Learning an app's egress](../cli/app#learning-an-apps-egress---net-learn) says what it keeps.
+
+Or answer as you go. Under [`ask`](../networking/ask), what no rule names waits for you:
+
+```sh
+sbx app run claude --net ask
+sbx net pending watch                      # from another terminal
 sbx net pending allow 12345.7@9657137 --save -a claude   # writes the rule into the project config
 ```
 

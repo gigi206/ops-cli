@@ -509,6 +509,7 @@ It comes in two tiers, and the difference between them is what a flaw would reac
 | `src/sandbox/observe_feed.rs`, `src/observe.rs` | the command lines of the cage's processes | the agent | `--observe`, or `[proc] mode = "observe"` |
 | `src/sandbox/fs_watch.rs` | the names of what the agent writes in the project | the agent | `--observe` |
 | `src/sandbox/maskkeeper.rs` | what each masked path names in the cage's mounts, from a process of its own that joins them, and the lines a read-only file gained, once the cage has exited | the agent, in what it wrote before the mask was back | an `[fs]` entry, a project with a `.sbx.toml` or a `.git` |
+| `src/sandbox/pty/modes.rs`, `src/escapes.rs` | what the session prints, for the terminal modes to put back when it ends | the agent | a session on a terminal |
 | `src/sandbox/forward.rs` | the name of the socket a forward dials; the bytes are relayed, never read | the agent, names only | `forward = [...]` |
 
 Of the secret sources in the project, a `sops` file is decrypted only as the bytes
@@ -536,6 +537,7 @@ A cage writes the project, its store, its home and its pools, and a later comman
 | `src/config/load.rs`, `src/config/safety.rs`, `src/trust.rs` | the project's `.sbx.toml`, the mise files beside it, and the `sops` files it names | every command that loads the configuration |
 | `src/cli/trust.rs` | the same files, shown for approval | `sbx trust`, `sbx web` |
 | `src/web/api.rs`, `src/web/reconcile.rs`, `src/web/rules/mod.rs`, `src/web/rules/network.rs`, `src/web/rules/groups.rs`, `src/web/rules/programs.rs`, `src/web/rules/files.rs`, `src/web/rules/system.rs`, `src/web/rules/tasks.rs` | the project's `.sbx.toml`, edited as text and as values, and the entries of its lists, described one by one | `sbx web` |
+| `src/web/terminal/`, `src/escapes.rs` | what a program prints in a terminal of the console, drawn as a screen | `sbx web` |
 | `src/sandbox/mise.rs` | what mise answers for the project's environment, from a cage of its own, over the approved bytes | a launch of a trusted project that has a mise file |
 | `src/sandbox/fsmask.rs` | the git configuration of the project and of its submodules, through the host's `git`, their git indexes, and the `.git` files that point at their repositories, at launch and again when a session that protects `.git` ends | a launch in a git repository, or with `[fs]` entries |
 | `src/sandbox/contract.rs` | the names of project files a mask matched, written into the in-cage contract | a launch with masks |
@@ -573,20 +575,19 @@ read-only, for the tap the two sockets it dials, and for the unpack the tree it 
 capability; and a system-call filter that lists what their work calls, where every other
 cage gets a list of what it may not.
 
-Some bytes reach your terminal with no parser of sbx's in between: the agent's own output, in a
-foreground session, through a terminal or in `sbx session logs`. Your terminal reads those
-bytes, not sbx. What the egress proxy writes to its standard error is not among them: the
-supervisor relays it a line at a time, with control characters, the characters that reorder a
-line and the Unicode line and paragraph separators replaced, to the terminal of a foreground
-session or to the log of a detached one. What the commands of a `[distro] run` list print while
-the image is built is relayed the same way. The capture tap's standard error is a pipe of its own
-rather than the session's terminal; when the tap does not come up, what it wrote there is
-quoted, cleaned the same way, in the warning that says so. sbx's own diagnostics (the `sbx: …`
-lines on standard error) quote values sbx did not write, such as a path the cage chose, a
-program's error output or a file a project names; each is printed with its control characters,
-its characters that reorder a line and its Unicode line and paragraph separators written as
-escapes such as `\x1b` or `\u{2028}`. A line break is kept, so a value that carries one can
-still start a line of plain text.
+Some bytes reach your terminal unchanged: the agent's own output, in a foreground session, through a
+terminal or in `sbx session logs`. In a session on a terminal sbx reads them too, only to know which
+terminal modes to put back. What the egress proxy writes to its standard error is not among them:
+the supervisor relays it a line at a time, with control characters, the characters that reorder a
+line and the Unicode line and paragraph separators replaced, to the terminal of a foreground session
+or to the log of a detached one. What the commands of a `[distro] run` list print while the image is
+built is relayed the same way. The capture tap's standard error is a pipe of its own rather than the
+session's terminal; when the tap does not come up, what it wrote there is quoted, cleaned the same
+way, in the warning that says so. sbx's own diagnostics (the `sbx: …` lines on standard error) quote
+values sbx did not write, such as a path the cage chose, a program's error output or a file a
+project names; each is printed with its control characters, its characters that reorder a line and
+its Unicode line and paragraph separators written as escapes such as `\x1b` or `\u{2028}`. A line
+break is kept, so a value that carries one can still start a line of plain text.
 
 ## Where each decision is made
 

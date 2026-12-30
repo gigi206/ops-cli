@@ -187,7 +187,7 @@ afterwards returning to the plain directory rather than to them:
 
 ```console
 $ sbx storage use --image /mnt/other.btrfs
-sbx storage: sbx already uses /run/media/you/sbx-storage.btrfs — adopting another volume would
+sbx storage: sbx already uses /home/you/.local/share/sbx-storage.btrfs — adopting another volume would
 leave its store, projects and app homes behind, not move them.
        `sbx storage unuse` first if you meant to switch, or pass --force.
 ```

@@ -763,17 +763,17 @@ And one is written of a request that was let through: `credential-in-clear`, for
 it, and the client sees nothing of it: [`sbx net logs`](observability#sbx-net-logs) and
 [`sbx logs`](../cli/logs) say it on a line of its own.
 
-The statuses behind them: policy and guard refusals are `403` (`denied-*`,
-`asked-denied`, `asked-abandoned`, `http2-ask-unsupported`, `outbound-secret`, `ssrf-blocked`, `supervisor-denied`, `ip-literal`,
-`ws-injection-refused`, `signer-refused`, `by-mismatch`), a too-large signer body is `413`, the shared
-ceilings are `503` (`splice-cap`, `connection-cap`, `supervisor-busy`,
-`body-buffer-cap`), a fronting mismatch is `421`,
-a malformed request is `400`, a destination-less one `405`, and transport failures are
-`502`. `bad-request` is sub-categorized (`:transfer-encoding`, `:dup-content-length`,
-`:dup-host`, `:dup-transfer-encoding`, `:invalid-content-length`, `:control-char`,
-`:chunked`, `:head`); a well-formed `chunked` body is de-chunked with a synthesized
-`Content-Length`, not refused, except on a cleartext `http://` request, where any
-`Transfer-Encoding` is `400 bad-request:transfer-encoding`: send a `Content-Length` there.
+The statuses behind them: policy and guard refusals are `403` (`denied-*`, `asked-denied`,
+`asked-abandoned`, `http2-ask-unsupported`, `outbound-secret`, `ssrf-blocked`, `supervisor-denied`,
+`ip-literal`, `ws-injection-refused`, `signer-refused`, `by-mismatch`), a too-large signer body is
+`413`, the shared ceilings are `503` (`splice-cap`, `connection-cap`, `supervisor-busy`,
+`body-buffer-cap`), a fronting mismatch is `421`, a malformed request is `400`, a destination-less
+one `405`, and transport failures are `502`, as is `injected-header-invalid`. `bad-request` is
+sub-categorized (`:transfer-encoding`, `:dup-content-length`, `:dup-host`, `:dup-transfer-encoding`,
+`:invalid-content-length`, `:control-char`, `:chunked`, `:head`); a well-formed `chunked` body is
+de-chunked with a synthesized `Content-Length`, not refused, except on a cleartext `http://`
+request, where any `Transfer-Encoding` is `400 bad-request:transfer-encoding`: send a
+`Content-Length` there.
 
 Three ceilings bound the proxy's own memory: at most 256 parked `ask` requests (past
 that, immediate `asked-denied`), 128 concurrent raw `tcp://` splices (`503 splice-cap`),
@@ -896,8 +896,9 @@ residual of [connection reuse](#reusing-a-connection-pool) would surface.
 
 Most of these describe requests the proxy declined to make. Four describe an answer it could not
 relay (`upstream-closed`, `interim-head-cap`, `upstream-head-too-large`, `upstream-not-websocket`):
-there the request had left, and the server may have acted on it. No response is ever refused for how it is framed, per the inbound
-rule above.
+there the request had left, and the server may have acted on it. So does a `denied-method` or a
+`denied-by-rule` on a WebSocket handshake the server declined. No response is ever refused for how
+it is framed, per the inbound rule above.
 
 ---
 

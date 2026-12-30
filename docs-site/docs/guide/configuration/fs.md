@@ -1057,7 +1057,8 @@ deny = ["prod.key", "certs/*.pem"]
 [task.decrypt]
 description = "Decrypt a project file"
 cmd    = ["sops", "-d", "{file}"]
-params = { file = '^[A-Za-z0-9_./-]+\.enc$' }
+params = { file = '^[A-Za-z0-9_][A-Za-z0-9_./-]*\.enc$' }
+env    = { SOPS_AGE_KEY_FILE = "prod.key" }  # sops looks for its key where this says
 unmask = ["prod.key"]          # this task, and it alone, reads the key
 output = true
 
@@ -1067,9 +1068,9 @@ cmd    = ["openssl", "x509", "-noout", "-dates", "-in", "{cert}"]
 params = { cert = '^certs/[A-Za-z0-9_.-]+\.pem$' }
 unmask = ["certs/client.pem"]  # that one certificate, not the key, not the others
 
-[task.fmt]
-description = "Format the code"
-cmd = ["cargo", "fmt"]
+[task.fmt-check]
+description = "Check the formatting"
+cmd = ["cargo", "fmt", "--check"]
                                # no unmask: this task sees the masks like the agent does
 ```
 

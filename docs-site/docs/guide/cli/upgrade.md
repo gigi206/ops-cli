@@ -176,7 +176,7 @@ newest stable tag, and says whether another build is served, without downloading
 
 ### After a roll that moved the store
 
-Three targets resolve to nix store paths, so rolling one **repoints them**: `nix` rolls
+Three channels resolve to nix store paths, so rolling one **repoints them**: `nix` rolls
 the channel, `flake` builds through `nix build`, and `mise` re-resolves the project's
 `nix:` tools. An app home built against the old paths can be left holding a reference to
 one that is gone: a virtualenv is the clear case, since its `bin/python` is a symlink
@@ -203,10 +203,10 @@ exist](../configuration/bundles#rolling-an-install-step-forward). Running `sbx u
 provision` only brings that repair forward, which is worth doing when you would rather
 find a broken build now than at the next launch.
 
-The other targets stay silent here, and on their mechanism rather than by omission:
+The other channels stay silent here, and on their mechanism rather than by omission:
 `deb`, `appimage`, `tarball`, `binary` and `distro` place their own content-hashed
 artifacts, so none of them moves a path a home points into. Under `mise` it is the project's `nix:`
-tools that qualify the target, and only those: the engine runs host-side out of its own
+tools that qualify the channel, and only those: the engine runs host-side out of its own
 private home, and `mise:` packages are downloads inside each app's home, so neither can
 leave a home pointing into the store. `all` says the same thing in its own words, naming
 the channel it does not roll.

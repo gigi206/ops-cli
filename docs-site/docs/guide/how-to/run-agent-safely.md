@@ -17,12 +17,15 @@ Prerequisites: `sbx` installed and `sbx doctor` clean
 
 ## 1. Launch before trusting anything
 
-A fresh project starts untrusted. That is not an error state: security-sensitive
-fields of `.sbx.toml` are dropped until you vouch for the file, while ordinary ones
-apply. Run the agent anyway:
+A fresh project starts untrusted. That is not an error state: security-sensitive fields
+of `.sbx.toml` are dropped until you vouch for the file, while ordinary ones apply. Run
+the agent anyway. The cage has none of your host's programs, so an agent comes in
+through a [profile](../apps/#get-the-shipped-profiles), which you import once from a
+copy of the repository, or through the `[packages]` of the next step:
 
 ```sh
-sbx run -- claude          # foreground session
+sbx app import examples/app/claude-code.toml --with-deps   # from the copy, once
+sbx app run claude-code                                    # from the project: a foreground session
 ```
 
 The cage still bounds the agent; what you are missing at this stage is exactly the
@@ -98,7 +101,8 @@ posture** (`deny` / `allow` / `ask`), because the proxy performs it, and the fie
 Background agents are where observability pays:
 
 ```sh
-sbx run --detach --observe -- claude   # prints the session id
+# its task goes after `--`: a detached agent has no terminal. The launch prints the session id.
+sbx app run claude-code --detach --observe -- -p "Document src/parser" --permission-mode acceptEdits
 sbx proc logs <id> -f                  # what it executed
 sbx fs logs <id> -f                    # what it wrote
 sbx net logs -f                        # where it went, request by request

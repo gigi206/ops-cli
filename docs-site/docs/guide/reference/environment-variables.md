@@ -204,24 +204,28 @@ to reach what the host already runs:
 | `SSH_AUTH_SOCK` | the host agent an [`[ssh_agent]`](../configuration/ssh-agent) grant brokers. Unset or empty means no agent: the launch warns and the cage gets none. The cage's own `SSH_AUTH_SOCK` points at the broker's socket, never at this one |
 | `SSH_ASKPASS` | the helper [`[ssh_agent] confirm`](../configuration/ssh-agent#asking-before-every-signature) prompts through, tried before `ssh-askpass` on `PATH` and OpenSSH's packaged helpers |
 | `WAYLAND_DISPLAY` | under [`gui = "wayland"`](../configuration/gui#wayland), the compositor socket bound read-only into the cage: an absolute value is the socket path, any other a name under `XDG_RUNTIME_DIR`. Unset or empty, the launch warns and runs without a display |
+| `DISPLAY` | set, as `WAYLAND_DISPLAY` is, on a desktop: [`sbx web`](../cli/web) then shows a notification to click, unless the session is remote |
+| `GIT_CONFIG_GLOBAL` | which file is your global git configuration, for what a [writable bind that holds it](../configuration/fs#read-only-without-an-entry-the-project-config-and-git) changes |
 | `NO_COLOR`, `TERM` | whether `sbx` colors its own messages: it does on a terminal, unless `NO_COLOR` is set and not empty, or `TERM` is `dumb` |
 | `SSH_CONNECTION`, `SSH_TTY` | either one set, even empty, marks the session as remote: the first launch then adopts no [storage volume](../cli/storage) on its own and `sbx doctor` does not recommend one, since udisks asks for authentication over SSH |
 
 ## Development and test variables (host)
 
 These are knobs for working **on** sbx, not for running it: the test harness reads the
-first three, and the last four arm a debug dump or a scheduled check. None is part of
+first four, and the last five arm a debug dump or serve a scheduled check. None is part of
 the supported surface, and no ordinary launch needs one.
 
 | Variable | Meaning |
 |---|---|
 | `SBX_REQUIRE_CAPABLE` | set to a non-empty value other than `0`, a test that would skip for a missing host capability (user namespaces, bubblewrap, nix) fails instead |
+| `SBX_REQUIRE_BROWSER` | set to a non-empty value other than `0`, a test of the web console that would skip for want of a Chrome on `PATH` fails instead |
 | `SBX_SKIP_LOG` | a **path**, not a boolean: every skipped test appends one line to that file, so a green run can be audited for what it did not do |
-| `SBX_TEST_TMPDIR` | moves the root under which the test suites build their temporary trees |
+| `SBX_TEST_TMPDIR` | moves the root under which the test suites build their temporary trees, a directory of `XDG_CACHE_HOME` or of `~/.cache` otherwise |
 | `SBX_DEBUG_RESOLVED_DUMP` | a path: appends the resolved configuration each call produced, so two runs can be compared byte for byte; a file it creates is owner-only (0600) |
 | `SBX_DEBUG_SPEC_DUMP` | a path: the same, for the sandbox spec a launch builds |
 | `SBX_CATALOGUE_CHECK` | set to any value (the idiom is `=1`), arms the app catalogue's freshness check; a scheduled run is what arms it, an ordinary launch never does |
 | `SBX_CATALOGUE_MISE` | the `mise` binary that check uses; without one, the specs it would test are reported **unchecked**, never as passing |
+| `GITHUB_TOKEN` | the token that check gives GitHub, whose anonymous quota is small; it works without one |
 
 ## Variables sbx sets inside the cage
 

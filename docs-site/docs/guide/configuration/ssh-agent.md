@@ -397,9 +397,10 @@ by the same config, unless a future field says otherwise.
 
 - **Silent by default.** Without `confirm = true`, every request from an admitted key is
   granted without asking. The prompt is opt-in, not the default posture.
-- **No per-destination fence in sbx.** Destination constraints exist, enforced by your own
-  agent, as above. The log *names* the destination; it does not bound it.
-- **The record is live, not durable.** `sbx ssh-agent logs` reads a ring in the launcher's
-  memory, so it answers "what has this session done" and not "what did last week's session
-  do". That is deliberate, a credential journal on disk is a new thing to protect, but it
-  means an unattended session's history goes with it.
+- **No per-destination fence in sbx.** Destination constraints exist, enforced by your
+  own agent, as above. The log *names* the destination; it does not bound it.
+- **The record is live unless [`[observe] record`](observe) is on.** Without it,
+  `sbx ssh-agent logs` reads a ring in the launcher's memory, so it answers "what has
+  this session done" and not "what did last week's session do". That is deliberate, a
+  credential journal on disk is a new thing to protect, but it means an unattended
+  session's history goes with it.

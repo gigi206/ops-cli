@@ -45,8 +45,10 @@ sibling cage, with a credential the caller never holds. Declared in a
 referenced from any allow/deny list with `@name`. See [Egress groups](../networking/groups).
 
 **Free field**, a config field applied even from an untrusted project:
-[`timezone`](../configuration/timezone), which reads nothing from the host and names no program
-and no file. The opposite of a security field. See [The trust gate](../concepts/trust).
+[`timezone`](../configuration/timezone), which reads nothing from the host and names no
+program and no file. [`[fs]`](../configuration/fs) applies without trust too, since it
+can only close. The opposite of a security field. See [The trust
+gate](../concepts/trust).
 
 **Hermetic FHS**, the minimal, self-contained filesystem the cage presents (`/bin/sh`,
 `/usr/bin/env`, `/usr/bin/ldd`, `/nix`, a synthetic `/etc`), with no host `/usr` or ambient
@@ -89,9 +91,9 @@ plugin scheme). Distinct from the [broker](../secrets/injection) (the sink). See
 file is readable, and the bind layout is the boundary. See
 [Security model](../concepts/security-model).
 
-**Security field**, a config field honored only from a trusted source (binds, network,
-secrets, packages, nixpkgs, gui, limits, apps, net groups). See
-[The trust gate](../concepts/trust).
+**Security field**, a config field honored only from a trusted source: every field but
+`timezone` and `[fs]`, so `env`, binds, network, secrets, packages, nixpkgs, gui,
+limits, apps and the rest. See [The trust gate](../concepts/trust).
 
 **Self-equip**, an agent installing its own toolchain from inside the cage, into the
 per-project store. See [`sbx mise`](../cli/mise).

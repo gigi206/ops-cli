@@ -217,7 +217,7 @@ beating the one before it:
 ```toml
 # ~/.config/sbx/sbx.toml: every project on this machine
 [env]
-MISE_MINIMUM_RELEASE_AGE = "0"
+EDITOR = "vim"
 ```
 
 ```toml

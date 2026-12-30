@@ -30,21 +30,20 @@ body_digest = "sha256"                               # optional: be told a diges
 
 What bounds a signer is not a new argument, it is an inherited one:
 
-- **The window is one host.** A signer is named by a `[[secret]]`, and a declaration's
-  destination is its section key: a single concrete host (a `*.` wildcard or a `re:`
-  regex is refused at validation). So a signer is shown the requests of exactly the host its own
-  declaration names, which is the host that already receives that credential on
-  every request. No spelling of a manifest widens that: the destination comes from
-  the config, never from the plugin.
+- **The window is one host.** A signer is named by a `[secret."<host>"]` entry, and a
+  declaration's destination is its section key: a single concrete host (a `*.` wildcard
+  or a `re:` regex is refused at validation). So a signer is shown the requests of
+  exactly the host its own declaration names, which is the host that already receives
+  that credential on every request. No spelling of a manifest widens that: the
+  destination comes from the config, never from the plugin.
 - **The plugin is a pure filter**, on the same terms as a broker: no listening
   socket, no network descriptor, no host resource. It speaks to `sbx` alone, over
   stdin and stdout, from a host-side cage with an empty network namespace.
 
-Together those are the ceiling: **a signer plugin can never place more than
-the `[[secret]]` naming it already puts on the wire.** It is meant to place it far
-better, bound to one request instead of replayable on any. What it may *see* is bounded by its
-manifest instead: `sees_headers` can name a header the cage set for itself, so read that list
-before installing one.
+Together those are the ceiling: **a signer plugin can never place more than the `[secret."<host>"]`
+entry naming it already puts on the wire.** It is meant to place it far better, bound to one request
+instead of replayable on any. What it may *see* is bounded by its manifest instead: `sees_headers`
+can name a header the cage set for itself, so read that list before installing one.
 
 The rules a signer manifest is held to, each refused at load rather than at launch:
 
@@ -80,7 +79,7 @@ The rules a signer manifest is held to, each refused at load rather than at laun
 :::note What a signer plugin does not reach
 A signer is given no `scheme`, so nothing a secret's `from` names routes to it, and
 it may not declare `brokers` of its own: a broker fences a cage's access to a host
-resource, and a signer has no cage and reaches no resource.
+resource, and a signer reaches none.
 :::
 
 The rest of `[sandbox]` is declared exactly as it is on a resolver: `programs`,
@@ -201,12 +200,13 @@ instead of signing as though the request had none.
 
 Two consequences worth knowing before you meet them:
 
-- A body larger than the buffer sbx holds is **refused**, and which refusal depends on
-  how the client framed it. A `Content-Length` above the ceiling is read off the head,
-  so it is refused with `413` and the reason `signer-body-too-large` before the client
-  is invited to send: an oversized upload is answered rather than received. A `chunked`
-  body declares no length, so it is discovered at the ceiling while being read, and gets
-  the `400 bad-request:chunked` that an over-cap chunked body already got before any
+- A body larger than [`[network] body_max_mb`](../configuration/network) (64 MiB by
+  default) is **refused**, and which refusal depends on how the client framed it. A
+  `Content-Length` above the ceiling is read off the head, so it is refused with `413`
+  and the reason `signer-body-too-large` before the client is invited to send: an
+  oversized upload is answered rather than received. A `chunked` body declares no
+  length, so it is discovered at the ceiling while being read, and gets the
+  `400 bad-request:chunked` that an over-cap chunked body already got before any
   signer was involved.
 - Below that ceiling, a client's `Expect: 100-continue` is answered before the body is
   read, so the body arrives before the *plugin* can refuse the request. A signer refusal

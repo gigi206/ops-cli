@@ -110,8 +110,9 @@ host, unfiltered".
 | `default_methods` | an **app's** read-by-default verbs (see below) |
 
 Every duration field (`ask_timeout`, `idle_timeout`, a task's `timeout`, a service's
-`ready.timeout`, `[notify] repeat_after`) shares one grammar: a whole number with an
-optional `s`, `m` or `h` suffix, where a bare number is seconds. A value above one year
+`ready.timeout`, `[notify] repeat_after`) shares one grammar: a quoted whole number with
+an optional `s`, `m` or `h` suffix, where `"90"` and `"90s"` are the same. An unquoted
+`90` is a number and not a duration: it is ignored with a warning. A value above one year
 (`8760h`) is refused as malformed, alongside `"soon"` and `"9x"`: a duration that long is
 past every deadline sbx can hold, and each field then falls back the way it does for any
 other malformed value.
@@ -217,15 +218,15 @@ tunnels it opened first, `"block"` is the setting that does it.
 
 Because the cage runs in an empty network namespace, the host-side proxy resolves each allowed
 host's name. A long build (a `nix`/flake build fetching from `cache.nixos.org` thousands of times)
-would otherwise re-resolve the same host on every request. The proxy therefore **caches** each host's
-address for `dns_cache_ttl` seconds (default 60; `0` disables it, resolving every request). The
-per-request SSRF address check still runs on the cached address: the cache only skips re-resolving,
-never the security check. It is trusted/global-only like the rest of the table, and invisible from
-inside the cage in the same way, so [`sbx config`](../cli/config) names it whenever a layer set one,
-and `sbx config show --details` names the built-in 60 seconds as well, so the effective posture is
-on the screen rather than something you have to know.
-(There is no proxy-level retry: the client, `nix`/`git`/`curl`, already retries the whole request,
-which re-triggers resolution, so a retry here would be redundant.)
+would otherwise re-resolve the same host on every request. The proxy therefore **caches** each
+host's address for `dns_cache_ttl` seconds (default 60; `0` disables it, resolving every request).
+The per-request SSRF address check still runs on the cached address: the cache only skips
+re-resolving, never the security check. It is trusted/global-only like the rest of the table, and
+invisible from inside the cage in the same way, so [`sbx config show`](../cli/config) names it
+whenever a layer set one, and its `--details` names the built-in 60 seconds as well, so the
+effective posture is on the screen rather than something you have to know. (There is no proxy-level
+retry: the client, `nix`/`git`/`curl`, already retries the whole request, which re-triggers
+resolution, so a retry here would be redundant.)
 
 A lookup the host's resolver does not answer is given up on after at most 10 seconds, and the
 connection that asked is refused. The released binary gives up sooner: after 5 seconds, or after
@@ -354,8 +355,8 @@ allow = ["cache.nixos.org", "api.example.com"]
 pool  = false   # every request opens its own connection, on both legs
 ```
 
-Because it is on by default, [`sbx config`](../cli/config) prints a line only for a launch that
-turned it **off**; `sbx config show --details` states the posture either way.
+Because it is on by default, [`sbx config show`](../cli/config) prints a line only for a launch that
+turned it **off**; its `--details` states the posture either way.
 
 ### What it does not change
 
@@ -459,11 +460,12 @@ max_connections = 1024   # default 512
 A tunnel that serves several requests holds one connection for all of them, so this counts
 callers rather than requests, and the default is far above any realistic parallel fetch
 from one cage. Raise it for a workload that genuinely fetches in that much parallel and is
-being refused for it, and [`sbx net logs`](../networking/observability) names that refusal.
-Leave it alone otherwise: the direction that matters is up, and raising it raises exactly
-what the cap bounds. It also lowers what each HTTP/2 connection may
-[hold of small messages](../networking/architecture) nobody has read yet, since they share one
-part of the host's memory. Zero is warned and ignored; a cage that should reach nothing is
+being refused for it, and [`sbx net logs`](../networking/observability) names that
+refusal. Leave it alone otherwise: the direction that matters is up, and raising it raises
+exactly what the cap bounds. It also lowers what each HTTP/2 connection may [hold of small
+messages](../networking/architecture) nobody has read yet, since they share one part of
+the host's memory. Raw `tcp://` tunnels have a ceiling of their own, 128 at once, which
+this field does not move. Zero is warned and ignored; a cage that should reach nothing is
 `network = "none"`.
 
 A connection is held for as long as its client keeps sending. A body the proxy holds is capped
@@ -475,7 +477,7 @@ cut off an upload that is slow for an honest reason.
 
 Like the rest of the table this is trusted and global-only, so a global config can set it for
 a project that has no way to observe it: nothing in the cage can tell whether a connection
-was reused. Whenever a layer turns it off, [`sbx config`](../cli/config) says so.
+was reused. Whenever a layer turns it off, [`sbx config show`](../cli/config) says so.
 
 One property of serving a connection is worth knowing before a long session, because this
 cap bounds how many are served at once but not how many are served in total. Each TLS

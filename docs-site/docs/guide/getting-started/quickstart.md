@@ -32,6 +32,9 @@ to you. The host home and the rest of the host filesystem are **absent** from th
 [security model](../concepts/security-model) is confidentiality by absence. The
 command's exit status is propagated.
 
+The first launch downloads the cage's base tools. On most desktops it also sets up a
+[compressed volume](../cli/storage#adopted-on-first-launch) for sbx's data, and says so.
+
 The `--` separates `sbx`'s own flags from the command's, so `sbx run -- --version`
 runs the literal `--version`.
 
@@ -70,11 +73,19 @@ backends and the four prebuilt ones.
 
 An **app** is a named, reusable launcher with its own isolated `$HOME`, package set,
 network allowlist, and host-side credential injection. The repository ships
-[importable starter profiles](../apps/catalog):
+[importable starter profiles](../apps/catalog), which the installation does not bring:
 
 ```sh
+git clone --depth 1 --branch latest https://github.com/gigi206/ops-cli
+cd ops-cli                  # the imports read examples/ from here
 sbx bundle import examples/bundle/claude-code.toml
 sbx app import examples/app/claude-code.toml
+```
+
+An import copies what it reads into `~/.config/sbx/`, so launch the app from your own project:
+
+```sh
+cd ~/projects/my-app
 sbx app run claude-code
 ```
 

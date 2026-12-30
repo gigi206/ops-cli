@@ -13,7 +13,8 @@ declared it, so it is the application's, not `sbx`'s.
 This page is about moving it out. The application keeps a **placeholder**, the
 real token lives host-side in a resolver plugin's private state, and `sbx`
 substitutes it on the wire. What an attacker finds inside the cage is a string
-worth nothing.
+worth nothing, and for `codex` the `id_token` too, which names the account but
+opens nothing.
 
 :::note
 
@@ -175,7 +176,7 @@ engineering that breaks at the next release.
 |---|---|
 | Refresh token | the plugin's state, host-side, owner-only, outside every sandbox |
 | Access token | `sbx`'s memory and the plugin's state |
-| Inside the cage | a placeholder, worth nothing to anyone |
+| Inside the cage | a placeholder, worth nothing to anyone, and for `codex` the `id_token`, which names the account but opens nothing |
 
 ## See also
 

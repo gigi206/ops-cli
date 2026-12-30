@@ -74,11 +74,14 @@ The `<id>` is the NAME or the PID `sbx session ls` shows.
 another terminal:
 
 ```sh
-sbx app run claude-code --detach
+sbx app run claude-code --detach -- -p "Document src/parser" --permission-mode acceptEdits
 sbx session ls
 sbx session attach <id>   # look in
 sbx session stop <id>     # done
 ```
+
+A detached agent has no terminal and an empty standard input: its task goes on its command
+line, after `--`.
 
 [Run an agent in the background and check on it](../how-to/background-agent) walks the
 whole path once, feeds included.

@@ -20,7 +20,7 @@ See also: [The feeds of a session](../concepts/observability#the-feeds) · [Netw
 | [`rules`](#sbx-net-rules) | list the effective allow/deny rules by source |
 | [`groups`](#sbx-net-groups) | list the reusable egress groups, or resolve one |
 | [`allow`](#sbx-net-allow-and-deny) / [`deny`](#sbx-net-allow-and-deny) | persist a rule to config |
-| [`unallow`](#sbx-net-unallow-undeny-and-unmute) / [`undeny`](#sbx-net-unallow-undeny-and-unmute) | take a persisted rule back out |
+| [`unallow`](#sbx-net-unallow-undeny-and-unmute) / [`undeny`](#sbx-net-unallow-undeny-and-unmute) | take a rule back out, from a config or from running sessions |
 | [`mute`](#sbx-net-mute) / [`unmute`](#sbx-net-unallow-undeny-and-unmute) | add / remove a log-suppression (`dontaudit`) rule |
 | [`pending`](#sbx-net-pending) | list and answer `ask`-mode parked requests |
 | [`stats`](#sbx-net-stats) | per-host allow/deny/blocked decision counters |
@@ -384,11 +384,11 @@ session answered. See [Egress observability](../networking/observability).
 
 ### Build an allowlist from nothing
 
-`allow` on a config with no filtering posture bootstraps a deny-by-default
-allowlist, so the first rule is also what turns filtering on:
+A cage nobody configured already refuses every host outside the built-in set. The
+first `allow` writes that posture down, `mode = "deny"`, with the rule:
 
 ```sh
-sbx net allow api.example.com          # deny-by-default from here on
+sbx net allow api.example.com          # sets mode = "deny", with this rule
 sbx net allow '*.example.com'          # a subdomain wildcard
 sbx net allow '{GET,HEAD} https://docs.example.com'   # read-only, verb-scoped
 sbx net allow tcp://db.example.com:5432               # a raw L4 tunnel, not inspected

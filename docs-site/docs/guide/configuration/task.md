@@ -110,7 +110,7 @@ request.
 ```toml
 [task.fmt-check]
 description = "Report formatting drift without writing"
-cmd         = ["cargo", "fmt", "--check"]
+cmd         = ["rustfmt", "--check", "src/main.rs"]
 spawn       = []              # a supervisor that permits nothing beyond the command
 ```
 
@@ -119,10 +119,9 @@ accepted, and it must match the whole value.
 
 ```toml
 [task.gh-issue]
-description = "List a repository's open issues"
-cmd         = ["gh", "issue", "list", "--repo", "{repo}"]
+description = "List a public repository's open issues"
+cmd         = ["curl", "-sS", "https://api.github.com/repos/{repo}/issues"]
 params      = { repo = "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" }
-packages    = ["mise:aqua:cli/gh"]
 network     = ["api.github.com"]
 ```
 
@@ -152,8 +151,8 @@ the wire.
 
 ```toml
 [task.gh-comment]
-description = "Post a comment on an issue"
-cmd         = ["curl", "-sS", "-XPOST", "-d", "{body}",
+description = "Post a comment on an issue; body is GitHub's JSON, {\"body\": \"the text\"}"
+cmd         = ["curl", "-sS", "-XPOST", "--data-raw", "{body}",
                "https://api.github.com/repos/demo-org/demo-app/issues/{n}/comments"]
 params      = { n = "^[0-9]{1,7}$", body = "^.{1,2000}$" }
 network     = ["api.github.com"]

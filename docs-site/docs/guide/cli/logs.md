@@ -41,7 +41,7 @@ feeds — session 4019373 [demo-app] ~/dev/demo-app
   signer: no signer plugin — no credential in this config declares `sign`
   task: no declared operations — this config has no `[task]`
   12:04:31  proc  observe   curl -s https://api.example.com
-  12:04:31  net   deny      api.example.com:443  (no-rule)
+  12:04:31  net   deny      api.example.com:443  (denied-default)
   12:04:32  fs    write     ./retry.sh
   12:04:33  proc  observe   sh ./retry.sh
 ```
@@ -191,7 +191,7 @@ in full is asked again. The feeds are independent, so one ending is not the sess
 `--json` emits one object per line (NDJSON), each with a `feed` field:
 
 ```json
-{"session_pid":4019373,"at_epoch_ms":1786539871204,"feed":"net","token":"deny","subject":"api.example.com:443  (no-rule)"}
+{"session_pid":4019373,"at_epoch_ms":1786539871204,"feed":"net","token":"deny","subject":"api.example.com:443  (denied-default)"}
 ```
 
 ## What this is not

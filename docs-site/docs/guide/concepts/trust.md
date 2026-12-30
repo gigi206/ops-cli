@@ -93,9 +93,9 @@ launch loads the config, it recomputes the hash of the exact bytes it parses and
 compares:
 
 - **Trusted**: the hash matches; security fields apply.
-- **Changed**, a trust record exists but the file's bytes differ; security fields
-  are dropped, with a warning distinct from the untrusted one (so you know a
-  previously-trusted file was edited).
+- **Changed**: a trust record exists but the file's bytes differ; a launch stops
+  until you approve the file again, and the read-only verbs answer with its security
+  fields held back.
 - **Untrusted**: no trust record; security fields are dropped.
 
 ```mermaid
@@ -105,7 +105,7 @@ flowchart TB
     GATE -- "passes" --> HASH["<b>SHA-256 of the whole file</b><br/><i>with the mise and sops files, if any</i>"]
     HASH --> REC{"<b>a trust record?</b>"}
     REC -- "no" --> UNTRUSTED["<b>untrusted</b><br/><i>security fields dropped</i>"]
-    REC -- "yes, bytes differ" --> CHANGED["<b>changed</b><br/><i>dropped, with its own warning</i>"]
+    REC -- "yes, bytes differ" --> CHANGED["<b>changed</b><br/><i>the launch stops</i>"]
     REC -- "yes, hash matches" --> TRUSTED["<b>trusted</b><br/><i>security fields apply</i>"]
 
     classDef hs fill:#F4E4DA,stroke:#B4552F,stroke-width:1.5px,color:#7E3B1F

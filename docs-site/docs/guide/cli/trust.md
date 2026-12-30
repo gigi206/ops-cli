@@ -32,8 +32,8 @@ keyed by the config's canonical path. A launch then compares the hash of the exa
 bytes it parses:
 
 - **Trusted**: the hash matches; security fields apply.
-- **Changed**, a record exists but the bytes differ; security fields are dropped
-  (distinct from untrusted).
+- **Changed**: a record exists but the bytes differ; a launch stops until you approve the
+  file again, and the read-only verbs answer with its security fields held back.
 - **Untrusted**: no record; security fields are dropped.
 
 Before recording, `sbx trust` prints what the trust grants, twice over. First in the
@@ -55,8 +55,8 @@ rule or from the web console.
 
 The review matters because the project tree is writable from inside the cage. A
 re-approval prompted by a change you did not make is exactly the moment to read the
-diff: a launch names each bind it drops from a changed file, and `sbx trust` shows the
-line that added it.
+diff: a launch stops on a changed file, `sbx config show` names each bind held back, and
+`sbx trust` shows the line that added it.
 
 For the same reason, the review never lets a line act on your terminal. A control
 character (an escape sequence, a carriage return) is printed as an escape such as `\x1b`
@@ -85,8 +85,8 @@ instead, `scan_max_kb` and `git_writable`, are gated like any security field. Se
 
 ```text
 sbx: .sbx.toml changed since it was trusted; trusting it grants:
-  !! secret: https://api.github.com (Authorization) — a credential is injected here
   !! binds: /home/u/.aws (rw) — writable from the cage
+  !! secret: https://api.github.com (Authorization) — a credential is injected here
   !  network: allow https://*.amazonaws.com — every subdomain
   !  app claude, forward: 1455 — host loopback port, reachable by every local user
   !  apps claude and codex, binds: /srv/media (ro) — readable from the cage

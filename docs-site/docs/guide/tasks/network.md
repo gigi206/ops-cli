@@ -62,7 +62,8 @@ has a fresh `$HOME`, no `known_hosts` and no terminal to accept a host key on, a
 Each of these is the whole declaration: the difference between them is only what the
 `network` entry gets in the cage.
 
-**HTTP, through the proxy.** An `http_proxy`-aware tool needs nothing else.
+**HTTP, through the proxy.** An `http_proxy`-aware tool needs nothing else to reach the host. `gh`
+runs only with a token, so this one is given [its own](credentials).
 
 ```toml
 [task.gh-issue]
@@ -70,6 +71,9 @@ cmd      = ["gh", "issue", "list", "--repo", "{repo}"]
 params   = { repo = "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" }
 packages = ["mise:aqua:cli/gh"]
 network  = ["api.github.com"]
+
+[task.gh-issue.secret]
+GH_TOKEN = "env://GH_TOKEN"
 ```
 
 **A database wire, spliced raw.** A named port gets a listener and an `/etc/hosts`

@@ -5,7 +5,8 @@ description: "The importable starter profiles in the repository, what each one l
 # Profile catalog
 
 The repository's `examples/app/` directory ships **76 importable
-starter profiles**. `sbx` ships **no built-in apps**: you import each deliberately:
+starter profiles**. `sbx` ships **no built-in apps**: you import each deliberately, from
+[a copy of the repository](./#get-the-shipped-profiles):
 
 ```sh
 sbx bundle import examples/bundle/claude-code.toml
@@ -147,6 +148,9 @@ port to your host loopback, and you open it in your own browser.
 | `odysseus` | `nix:git` (+ `nix:python312`, `nix:uv`, …) | multi-provider (BYOK), self-hosted workspace |
 | `open-design` | `nix:nodejs_24` (+ `nix:git`, `nix:python3`, …) | none directly: renders through the `opencode` bundle |
 | `opencode-web` | `tarball:resolve` (the newest v1 release) | provider-dependent (BYOK) |
+
+`open-design` also asks for `gui = "wayland"`, for its native folder chooser: its header says how
+to do without.
 
 Each profile gets its own persistent, isolated [`$HOME`](home), shared across projects by
 default (`home_scope = "global"`).

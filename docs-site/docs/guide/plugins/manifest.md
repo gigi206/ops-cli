@@ -28,9 +28,8 @@ state       = false                # true = a private writable directory that su
 brokers     = []                   # broker plugins whose fenced socket replaces the resource
 ```
 
-- `type` is `"resolver"` here. The discriminator is explicit so a second type
-  could be added without breaking the registry, and one has been: see
-  [The broker type](broker).
+- `type` is `"resolver"` here. The discriminator is explicit: the two other
+  types are [the broker](broker) and [the signer](signer).
 - `scheme` cannot be a built-in (`env`, `file`, `sops`): the built-in always
   wins, and a plugin claiming one is dropped. It holds lowercase letters, digits,
   `+`, `-` and `.`, starting with a lowercase letter.

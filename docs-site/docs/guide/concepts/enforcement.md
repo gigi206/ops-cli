@@ -108,10 +108,12 @@ there is no setuid binary to attack. The hardening flags below are emitted
 > lost the bubblewrap process that supervised it holds nothing anyone still controls.
 
 The cage's `/dev` is also **minimal and hostless**: `null`/`zero`/`urandom`/`tty` and the
-standard descriptor symlinks, never a real host device. A tool that genuinely needs the GPU,
-a VPN tunnel, KVM, or FUSE can bind a specific device node with a trusted
-[`[devices]`](../configuration/devices) grant; like the seccomp relaxation below, this is
-trusted-only surface reduction undone, not a change to the namespace/capability boundary.
+standard descriptor symlinks, never a real host device. A tool that needs KVM or a serial
+adapter can bind that node with a trusted [`[devices]`](../configuration/devices) grant,
+and the GPU has [`gpu = true`](../configuration/gpu). A node whose use needs a capability,
+such as `/dev/fuse` or `/dev/net/tun`, is not made usable by binding it. Like the seccomp
+relaxation below, a grant is trusted-only surface reduction undone, not a change to the
+namespace/capability boundary.
 
 Mounts are also what closes a path *inside* the project tree. An [`[fs]`](../configuration/fs)
 entry mounts a decoy over a project path (an empty mode-000 file, or an empty directory), or

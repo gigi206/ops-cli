@@ -7,9 +7,10 @@ description: "The SOURCE layer: `env://`, `file://` and `sops://`, terse keys, a
 
 A **resolver** answers one question: *where does this secret's plaintext come
 from?* It turns a reference, `scheme://locator`, into the credential's bytes,
-**on the host, before the cage starts**. The resolved value is handed to the
-[broker](injection), which injects it on the wire; it is never written into a
-cage file, a cage environment variable, or a cage bind.
+**on the host**: before the cage starts, and again when a destination answers
+`401`. The resolved value is handed to the [broker](injection), which injects it
+on the wire; it is never written into a cage file, a cage environment variable,
+or a cage bind.
 
 This page covers the three built-in resolver schemes and the two ways to name a
 source: the verbose `from` ref and the terse `key` form expanded through
@@ -272,16 +273,17 @@ Without a reference it does the same for every credential the configuration decl
 
 ## Everything is host-side
 
-Whichever scheme and form you use, the resolution runs in `sbx`'s host process
-before the cage exists. The plaintext stays in the host memory of the running session, where the
-broker uses it, and is discarded when the session ends. It is never an argument to a cage process, never
-a cage file, never a cage variable. A resolver *plugin* also runs host-side (in
-the trusted computing base, sandboxed under bubblewrap): see
-[Plugins](../plugins/). That sandbox is the one difference that shows: the
-built-in resolvers run in `sbx`'s own process and therefore see your `PATH` and
-your `HOME`, while a plugin gets the cage's minimal `PATH` and a private `HOME`,
-and reaches only what its manifest binds. A tool `sops://` finds on your `PATH`
-is not automatically within a plugin's reach.
+Whichever scheme and form you use, the resolution runs in `sbx`'s host process, never in
+the cage. The plaintext stays in the host memory of the running session, where the
+broker uses it, and is discarded when the session ends. It is never an argument to a
+process of the agent's cage, never a file or a variable of it. A [declared
+operation](../tasks/credentials) can be given one, in the environment of its own cage. A
+resolver *plugin* also runs host-side (in the trusted computing base, sandboxed under
+bubblewrap): see [Plugins](../plugins/). That sandbox is the one difference that shows:
+the built-in resolvers run in `sbx`'s own process and therefore see your `PATH` and your
+`HOME`, while a plugin gets the cage's minimal `PATH` and a private `HOME`, and reaches
+only what its manifest binds. A tool `sops://` finds on your `PATH` is not automatically
+within a plugin's reach.
 
 ## See also
 

@@ -16,8 +16,14 @@ the flags are [`sbx session`](../cli/session).
 ## 1. Launch it detached, with observation on
 
 ```sh
-sbx app run claude-code --detach --observe
+sbx app run claude-code --detach --observe -- -p "Document src/parser" --permission-mode acceptEdits
 ```
+
+A detached agent has no terminal and an empty standard input, so its task goes on its
+command line, after `--`: here `-p`, which has Claude Code work on it and stop. Nobody
+is there to approve a step either, so the agent's own options say what it may do without
+asking: `acceptEdits` lets this one write files. An agent that must ask you something
+belongs in a terminal.
 
 `--detach` registers a background session and prints its id; `--observe` turns on the
 process and filesystem lenses, which cost little (a `/proc` poll, and one inotify watch per project

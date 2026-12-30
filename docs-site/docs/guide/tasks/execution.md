@@ -188,7 +188,7 @@ program can be declared and still refused, to whoever reached for it:
 
 ```console
 sbx: warning: the operation was not allowed to run:
-  /nix/store/…/bin/git  →  /nix/store/…/libexec/git-core/git-remote-https
+  /nix/store/…/bin/git  ->  /nix/store/…/libexec/git-core/git-remote-https
 sbx: note: this operation declares `spawn`; list the target there when the caller is the command
        itself, and under `[task.<name>.exec.<caller>]` otherwise.
 ```
@@ -225,7 +225,7 @@ spawn = ["git"]                   # bash runs git
 ```
 
 Leave the second line out and the refusal reads
-`/nix/store/…/bin/coreutils  →  /nix/store/…/bin/bash`: `coreutils` because `env` is one of its
+`/nix/store/…/bin/coreutils  ->  /nix/store/…/bin/bash`: `coreutils` because `env` is one of its
 hundred names, as [above](#what-each-program-may-run-in-turn-execprogram). That caller is the
 command's own entry point, so what it may run is `spawn`.
 
@@ -248,6 +248,8 @@ cmd      = ["gh", "issue", "list", "--repo", "{repo}"]
 params   = { repo = "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" }
 packages = ["mise:aqua:cli/gh"]
 ```
+
+To run, it also needs [its network and its token](network#examples-by-protocol).
 
 `packages` takes **`mise:` entries only**: every other backend is already covered above, and the
 error message says so if you write one. `mise:nix:…` is refused too: mise's `nix:` backend builds

@@ -141,7 +141,7 @@ lookup would fail in exactly the case this command exists for: finding out why a
 agent stopped. Reading an exited session works the same as reading a running one.
 
 ```sh
-sbx app run claude --detach
+sbx app run claude --detach -- -p "Document src/parser" --permission-mode acceptEdits
 # sbx: started `app:claude` as detached session 12345 (logs: ~/.local/share/sbx/logs/12345.log)
 # sbx: `sbx session logs 12345` shows its output (`-f` to follow), …
 
@@ -363,7 +363,8 @@ The four subcommands are one workflow. Launch it, find it, watch it, look inside
 end it:
 
 ```sh
-sbx app run claude-code --detach --observe   # start it; the launch prints the id
+# start it, its task after `--` since it has no terminal; the launch prints the id
+sbx app run claude-code --detach --observe -- -p "Document src/parser" --permission-mode acceptEdits
 sbx session ls                               # …or find it later, by app name
 
 sbx session logs 12345 -f                    # its output, as it comes
